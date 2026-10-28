@@ -124,6 +124,7 @@ export interface ThreadRuntimeSummary {
   /** The record `lastError` came from, with its change time so a repeated failure differs. */
   readonly lastErrorSource?: string | null;
   readonly usageLimitResetAt?: string | null;
+  readonly proxyRecoveryId?: string | null;
   readonly updatedAt: string;
 }
 
@@ -304,6 +305,7 @@ export function shellRuntime(thread: OrchestrationV2ThreadShell): ThreadRuntimeS
     lastErrorClass: thread.lastErrorClass ?? null,
     lastErrorCode: thread.lastErrorCode ?? null,
     usageLimitResetAt: thread.usageLimitResetAt ?? null,
+    proxyRecoveryId: thread.proxyRecoveryId ?? null,
     updatedAt: iso(thread.updatedAt),
   };
 }

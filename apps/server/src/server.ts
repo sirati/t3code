@@ -89,6 +89,9 @@ import * as GitManager from "./git/GitManager.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
+import * as HostedProviderSessionBackend from "./provider/HostedProviderSessionBackend.ts";
+import * as ProviderPrivateTransport from "./provider/ProviderPrivateTransport.ts";
+import * as ProviderSessionTransport from "./provider/ProviderSessionTransport.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
@@ -650,7 +653,19 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ),
 );
 
+const layerHostedProviderBackend = Layer.unwrap(
+  Effect.map(Effect.serviceOption(ProviderPrivateTransport.HostTransportConfig), (config) =>
+    Option.isSome(config)
+      ? HostedProviderSessionBackend.layer.pipe(
+          Layer.provideMerge(ProviderSessionTransport.layerClient),
+          Layer.provide(Layer.succeed(ProviderPrivateTransport.HostTransportConfig, config.value)),
+        )
+      : Layer.empty,
+  ),
+);
+
 const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
+  Layer.provideMerge(layerHostedProviderBackend),
   Layer.provideMerge(layerPtyAdapter),
   Layer.provideMerge(AcpRegistrySupport.layerFromHost.pipe(Layer.provide(ProviderHostLive.layer))),
   Layer.provideMerge(
@@ -706,6 +721,50 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provideMerge(ServerLifecycleEvents.layer),
   Layer.provide(NetService.layer),
 );
+
+export const layerProviderSessionInfrastructure =
+  ProviderAdapterRegistry.layerFromProviderInstanceRegistry.pipe(
+    Layer.provideMerge(ProviderInstanceRegistryHydration.layer),
+    Layer.provideMerge(layerPortScanner),
+    Layer.provideMerge(
+      Layer.mergeAll(
+        AntigravityInstallation.AntigravityInstallation.layer,
+        CodexInstallation.CodexInstallation.layer,
+      ),
+    ),
+    Layer.provideMerge(layerPtyAdapter),
+    Layer.provideMerge(
+      Layer.mergeAll(
+        layerProviderEventLoggers,
+        ModelManifest.layerModelCatalog.pipe(Layer.provideMerge(ModelManifest.layer)),
+        ResetCreditCoordinator.layer,
+        ProviderLatestVersions.layer,
+        McpProviderSessions.layer,
+      ),
+    ),
+    Layer.provideMerge(
+      OpenCodeRuntime.layer.pipe(
+        Layer.provide(
+          Layer.unwrap(
+            Effect.gen(function* () {
+              const config = yield* ServerConfig.ServerConfig;
+              return OpenCodeServerLedger.layer({ stateDir: config.stateDir });
+            }),
+          ),
+        ),
+      ),
+    ),
+    Layer.provideMerge(CodexManagedTokenBroker.layer),
+    Layer.provideMerge(layerServerEnvironment),
+    Layer.provideMerge(layerBackground),
+    Layer.provideMerge(layerServerSettings),
+    Layer.provideMerge(ServerSecretStore.layer),
+    Layer.provide(layerResourceAttribution),
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(AgentScopeLive.layer),
+    Layer.provide(ProcessRunner.layer),
+    Layer.provide(layerPlatformServices),
+  );
 
 const layerCommandReadiness = HttpRouter.middleware(
   (httpEffect) =>

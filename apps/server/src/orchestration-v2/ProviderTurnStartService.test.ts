@@ -262,6 +262,7 @@ it.each([
 });
 
 function makeLocalCommandHarness(input: {
+  readonly adoption?: boolean;
   readonly text: string;
   readonly worktreePath?: string;
   readonly worktreesDir?: string;
@@ -621,11 +622,13 @@ function makeLocalCommandHarness(input: {
   const startRootRun = vi.fn<
     (input: RunExecutionService.RunExecutionServiceV2StartRootRunInput) => Effect.Effect<void>
   >(() =>
-    input.failReadsAfterRunning === true || input.previousTurn !== undefined
-      ? Effect.suspend(() =>
-          providerBusy ? Effect.die("The previous provider turn is still running.") : Effect.void,
-        )
-      : Effect.die("A local command must not start a native turn."),
+    input.adoption === true
+      ? Effect.void
+      : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+        ? Effect.suspend(() =>
+            providerBusy ? Effect.die("The previous provider turn is still running.") : Effect.void,
+          )
+        : Effect.die("A local command must not start a native turn."),
   );
   const failReadIfRunning = Effect.suspend(() =>
     input.failReadsAfterRunning === true &&
@@ -717,6 +720,7 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getThreadRecords,
+          getThreadProjection: () => Effect.succeed(projection),
           getTurnStartContext,
           getRuntimeRecoveryProjection: () =>
             Effect.as(failReadIfRunning, {
@@ -757,6 +761,20 @@ function makeLocalCommandHarness(input: {
     ),
   );
   return {
+    adopt: (terminal?: ProviderAdapter.ProviderAdapterV2TerminalEvent, attemptId?: RunAttemptId) =>
+      Effect.gen(function* () {
+        yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).adopt({
+          threadId,
+          runId,
+          ...(terminal === undefined ? {} : { terminal }),
+          ...(attemptId === undefined ? {} : { attemptId }),
+          session: {
+            instanceId: newInstanceId,
+            driver: providerThread.driver,
+            providerSessionId,
+          } as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+        });
+      }).pipe(Effect.provide(layer)),
     getThreadRecords,
     getTurnStartContext,
     setProjection: (next: OrchestrationV2ThreadProjection) => {
@@ -786,6 +804,156 @@ function makeLocalCommandHarness(input: {
     }).pipe(Effect.provide(layer)),
   };
 }
+
+effectIt.effect(
+  "adopts an accepted turn without rewriting its state or opening another provider",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({ text: "keep running", adoption: true });
+      const before = harness.projection();
+      harness.setProjection({
+        ...before,
+        runs: before.runs.map((run) => ({ ...run, status: "running" })),
+      });
+      yield* harness.adopt();
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.tryHandlePromptCommand).not.toHaveBeenCalled();
+      expect(harness.events).toEqual([]);
+      const adopted = harness.startRootRun.mock.calls[0]![0];
+      expect(adopted.run.status).toBe("running");
+      expect(adopted.attempt.id).toBe(harness.attemptId);
+      expect(adopted.adoptExistingTurn).toBeDefined();
+      expect(
+        adopted.adoptExistingTurn!.lifecycleEvents.some(
+          (event) => event.type === "provider_thread.updated",
+        ),
+      ).toBe(true);
+      expect(yield* adopted.shouldFinalizeRun!()).toBe(true);
+      const current = harness.projection();
+      harness.setProjection({
+        ...current,
+        runs: current.runs.map((run) => ({
+          ...run,
+          activeAttemptId: RunAttemptId.make("replacement-attempt"),
+        })),
+      });
+      expect(yield* adopted.shouldFinalizeRun!()).toBe(false);
+      harness.setProjection({
+        ...current,
+        runs: current.runs.map((run) => ({ ...run, status: "completed" })),
+      });
+      const rejected = yield* harness.adopt().pipe(Effect.result);
+      expect(rejected._tag).toBe("Failure");
+      expect(harness.startRootRun).toHaveBeenCalledTimes(1);
+      const turnId = ProviderTurnId.make("retained-terminal");
+      const completed = harness.projection();
+      harness.setProjection({
+        ...completed,
+        attempts: completed.attempts.map((attempt) => ({
+          ...attempt,
+          providerTurnId: turnId,
+          status: "completed",
+        })),
+        nodes: completed.nodes.map((node) =>
+          node.id === adopted.attempt.rootNodeId ? { ...node, status: "completed" } : node,
+        ),
+        providerTurns: [
+          {
+            id: turnId,
+            providerThreadId: adopted.providerThread.id,
+            nodeId: adopted.rootNode.id,
+            runAttemptId: adopted.attempt.id,
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "completed",
+            startedAt: completed.runs[0]!.requestedAt,
+            completedAt: completed.runs[0]!.requestedAt,
+          },
+        ],
+      });
+      const terminal: ProviderAdapter.ProviderAdapterV2TerminalEvent = {
+        type: "turn.terminal",
+        driver: adopted.session.driver,
+        providerThreadId: adopted.providerThread.id,
+        providerTurnId: turnId,
+        runOrdinal: adopted.run.ordinal,
+        status: "completed",
+        failure: null,
+        threadDisposition: "reusable",
+      };
+      yield* harness.adopt(terminal);
+      expect(
+        harness.startRootRun.mock.calls[1]![0].adoptExistingTurn!.lifecycleEvents.at(-1),
+      ).toEqual(terminal);
+      const wrongRun = yield* harness
+        .adopt({ ...terminal, runOrdinal: terminal.runOrdinal + 1 })
+        .pipe(Effect.result);
+      expect(wrongRun._tag).toBe("Failure");
+      expect(harness.startRootRun).toHaveBeenCalledTimes(2);
+      const settled = harness.projection();
+      const currentChild = {
+        id: NodeId.make("current-child"),
+        threadId: adopted.appThread.id,
+        runId: adopted.run.id,
+        parentNodeId: NodeId.make("new-root"),
+        origin: "provider_native" as const,
+        createdBy: "agent" as const,
+        driver: adopted.session.driver,
+        providerInstanceId: adopted.session.instanceId,
+        providerThreadId: ProviderThreadId.make("current-child-native"),
+        childThreadId: ThreadId.make("current-child-thread"),
+        nativeTaskRef: null,
+        prompt: "current attempt",
+        title: null,
+        model: null,
+        status: "running" as const,
+        result: null,
+        startedAt: completed.runs[0]!.requestedAt,
+        completedAt: null,
+        updatedAt: completed.runs[0]!.requestedAt,
+      };
+
+      harness.setProjection({
+        ...settled,
+        nodes: [
+          ...settled.nodes,
+          {
+            ...adopted.rootNode,
+            id: NodeId.make("new-root"),
+            rootNodeId: NodeId.make("new-root"),
+            status: "running",
+          },
+        ],
+        subagents: [currentChild],
+        runs: settled.runs.map((run) => ({
+          ...run,
+          status: "running",
+          activeAttemptId: RunAttemptId.make("new-attempt"),
+          providerThreadId: ProviderThreadId.make("new-owner"),
+          rootNodeId: NodeId.make("new-root"),
+        })),
+      });
+      yield* harness.adopt(terminal, harness.attemptId);
+      const historical = harness.startRootRun.mock.calls[2]![0];
+      expect(historical.attempt.id).toBe(harness.attemptId);
+      expect(historical.rootNode.id).toBe(adopted.rootNode.id);
+      expect(historical.providerThread.id).toBe(adopted.providerThread.id);
+      expect(historical.run.status).toBe("completed");
+      expect(
+        historical.adoptExistingTurn!.lifecycleEvents.some(
+          (event) => event.type === "subagent.updated" && event.subagent.id === currentChild.id,
+        ),
+      ).toBe(false);
+      expect(
+        historical.adoptExistingTurn!.lifecycleEvents.some(
+          (event) => event.type === "node.updated" && event.node.id === "new-root",
+        ),
+      ).toBe(false);
+      expect(yield* historical.shouldFinalizeRun!()).toBe(false);
+      expect(harness.projection().runs[0]!.activeAttemptId).toBe("new-attempt");
+      expect(harness.events).toEqual([]);
+    }),
+);
 
 effectIt.effect(
   "recovers the thread branch tip, falls back to the current project branch, and rejects detached HEAD",

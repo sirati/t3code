@@ -27,6 +27,7 @@ import {
 import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -560,6 +561,11 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly attempt: OrchestrationV2RunAttempt;
   readonly attemptId: RunAttemptId;
   readonly providerTurnOrdinal: number;
+  readonly adoptExistingTurn?: {
+    readonly consumerReady?: Effect.Effect<void>;
+    readonly awaitStartup?: Effect.Effect<void, ProviderAdapter.ProviderAdapterV2Error>;
+    readonly lifecycleEvents: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>;
+  };
   readonly nativeThreadHasTurns?: boolean;
   readonly loadInheritedBackgroundTurnItems?: () => Effect.Effect<
     ReadonlyArray<InheritedBackgroundTurnItemRoute>,
@@ -916,22 +922,24 @@ export const layer: Layer.Layer<
                   .responseStreamingMode,
             ),
           );
-          yield* checkpointService
-            .captureBaseline({
-              scope: input.checkpointScope,
-              ordinalWithinScope: Math.max(0, input.run.ordinal - 1),
-            })
-            .pipe(
-              Effect.catchCauseIf(
-                (cause) => !Cause.hasInterruptsOnly(cause),
-                (_cause) =>
-                  Effect.logWarning(
-                    "orchestration V2 checkpoint baseline capture failed; starting provider without a baseline",
-                    { runId: input.run.id },
-                  ),
-              ),
-            );
+          if (input.adoptExistingTurn === undefined)
+            yield* checkpointService
+              .captureBaseline({
+                scope: input.checkpointScope,
+                ordinalWithinScope: Math.max(0, input.run.ordinal - 1),
+              })
+              .pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (_cause) =>
+                    Effect.logWarning(
+                      "orchestration V2 checkpoint baseline capture failed; starting provider without a baseline",
+                      { runId: input.run.id },
+                    ),
+                ),
+              );
           if (
+            input.adoptExistingTurn === undefined &&
             input.shouldStartProviderTurn !== undefined &&
             !(yield* input.shouldStartProviderTurn())
           ) {
@@ -994,14 +1002,27 @@ export const layer: Layer.Layer<
           attemptId: input.attempt.id,
           providerThreadId: input.providerThread.id,
         };
-        const eventSubscription =
-          input.session.subscribeEvents === undefined
-            ? { events: input.session.events, close: Effect.void }
-            : yield* input.session.subscribeEvents;
+        const receiptFor = (event: ProviderAdapter.ProviderAdapterV2Event, operation: string) => {
+          const delivery = input.session.eventDelivery?.receiptFor(event);
+          return delivery === undefined
+            ? undefined
+            : {
+                ...delivery,
+                consumer: `run:${input.run.id.length}:${input.run.id}:${input.attempt.id}`,
+                operation,
+              };
+        };
+        let workerOwnsSubscription = false;
+        const eventSubscription: ProviderAdapter.ProviderAdapterV2EventSubscription =
+          yield* Effect.acquireRelease(
+            input.session.subscribeEvents ??
+              Effect.succeed({ events: input.session.events, close: Effect.void }),
+            (subscription: ProviderAdapter.ProviderAdapterV2EventSubscription) =>
+              workerOwnsSubscription ? Effect.void : subscription.close,
+          );
         const inheritedBackgroundTurnItems = yield* (
           input.loadInheritedBackgroundTurnItems?.() ?? Effect.succeed([])
         ).pipe(
-          Effect.onError(() => eventSubscription.close),
           Effect.mapError(
             (cause) =>
               new RunExecutionStartError({
@@ -1279,12 +1300,70 @@ export const layer: Layer.Layer<
         // Held text writes nothing, so its item would take a position only
         // when finally written, behind every item that began after it.
         const reservedHeldTurnItemIds = new Set<TurnItemId>();
+        for (const event of input.adoptExistingTurn?.lifecycleEvents ?? []) {
+          const previous = yield* Ref.get(eventRouting);
+          const [accepted, routing] = routeProviderEvent(event, routeIdentity, previous);
+          yield* Ref.set(eventRouting, routing);
+          if (!accepted) continue;
+          if (
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.runAttemptId === input.attempt.id
+          )
+            yield* Ref.set(latestRootProviderTurn, event.providerTurn);
+          if (event.type === "turn_item.updated")
+            yield* Ref.update(latestTurnItemOrdinal, (ordinal) =>
+              Math.max(ordinal, event.turnItem.ordinal),
+            );
+          if (event.type === "turn.terminal") {
+            yield* Ref.set(terminalEvent, event);
+            yield* Ref.set(rootTerminalSeen, true);
+            yield* Ref.set(rootRunFinalized, true);
+          }
+          yield* trackChildLifecycle(event, true);
+        }
         // Ends once the root turn and the children it drives settle. Background commands such
         // as a dev server keep this consumer alive afterwards and must not pin preview focus.
         const endPreviewActivity = yield* previewAgentActivity.begin(input.run.threadId);
-        const providerEventFiber = yield* eventSubscription.events.pipe(
+        const hostedRunConsumer: ProviderAdapter.ProviderAdapterV2RunConsumer = {
+          threadId: input.run.threadId,
+          runId: input.run.id,
+          attemptId: input.attempt.id,
+        };
+        const releaseHostedConsumer = Ref.get(terminalEvent).pipe(
+          Effect.flatMap(
+            (terminal) =>
+              input.session.eventDelivery?.releaseRunConsumer?.({
+                ...hostedRunConsumer,
+                ...(terminal === null ? {} : { providerTurnId: terminal.providerTurnId }),
+              }) ?? Effect.void,
+          ),
+          Effect.catchCause(() =>
+            Effect.logWarning("Could not release hosted run consumer", {
+              runId: input.run.id,
+              attemptId: input.attempt.id,
+            }),
+          ),
+        );
+        const replayCaughtUp = input.session.eventDelivery?.awaitCaughtUp;
+        const consumerEvents =
+          input.adoptExistingTurn === undefined || replayCaughtUp === undefined
+            ? eventSubscription.events
+            : eventSubscription.events.pipe(
+                Stream.merge(Stream.fromEffect(replayCaughtUp).pipe(Stream.map(() => null))),
+              );
+        const workerReady = yield* Deferred.make<void>();
+        const providerEventTask = Stream.unwrap(
+          Deferred.succeed(workerReady, undefined).pipe(Effect.as(consumerEvents)),
+        ).pipe(
           Stream.mapEffect((event) =>
             Effect.gen(function* () {
+              if (event === null) return { event, accepted: false };
+              const processedReceipt = receiptFor(event, "consumer-complete");
+              if (
+                processedReceipt !== undefined &&
+                (yield* eventSink.readProviderReceipt(processedReceipt)) !== undefined
+              )
+                return { event, accepted: false };
               const previous = yield* Ref.get(eventRouting);
               const [accepted, routing] = routeProviderEvent(event, routeIdentity, previous);
               yield* Ref.set(eventRouting, routing);
@@ -1360,7 +1439,7 @@ export const layer: Layer.Layer<
           ),
           Stream.tap(({ event, accepted }) =>
             Effect.gen(function* () {
-              if (!accepted) return;
+              if (!accepted || event === null) return;
               if (
                 event.type === "provider_turn.updated" &&
                 event.providerTurn.runAttemptId === input.attempt.id &&
@@ -1395,6 +1474,9 @@ export const layer: Layer.Layer<
                   runId: input.run.id,
                   nodeId: input.rootNode.id,
                   event: deliveredEvent,
+                  ...(receiptFor(event, "event") === undefined
+                    ? {}
+                    : { providerReceipt: receiptFor(event, "event")! }),
                   ...(isRootProviderThreadUpdate
                     ? rootTerminalAlreadySeen
                       ? {
@@ -1458,9 +1540,14 @@ export const layer: Layer.Layer<
             }),
           ),
           // Also after events this run does not accept, such as a child handed to another run.
-          Stream.tap(() =>
+          Stream.tap(({ event }) =>
             Effect.gen(function* () {
               if (yield* agentTurnsSettled) yield* endPreviewActivity;
+              if (event === null) return;
+              const providerReceipt = receiptFor(event, "consumer-complete");
+              if (providerReceipt !== undefined)
+                yield* eventSink.write({ events: [], providerReceipt });
+              yield* eventSubscription.acknowledge?.(event) ?? Effect.void;
             }),
           ),
           Stream.takeUntilEffect(() => shouldStopProviderEventIngestion),
@@ -1593,9 +1680,35 @@ export const layer: Layer.Layer<
                 );
               }),
           ),
+          Effect.interruptible,
+          Effect.onExit((exit) =>
+            Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+              ? Effect.void
+              : releaseHostedConsumer,
+          ),
           Effect.ensuring(endPreviewActivity),
           Effect.ensuring(eventSubscription.close),
-          Effect.forkDetach,
+        );
+        const providerEventFiber = yield* Effect.gen(function* () {
+          yield* (
+            input.session.eventDelivery?.retainRunConsumer?.(hostedRunConsumer) ?? Effect.void
+          ).pipe(
+            Effect.mapError(
+              (cause) =>
+                new RunExecutionStartError({
+                  commandId: input.commandId,
+                  runId: input.run.id,
+                  cause,
+                }),
+            ),
+          );
+          const fiber = yield* providerEventTask.pipe(Effect.forkDetach);
+          yield* Deferred.await(workerReady);
+          workerOwnsSubscription = true;
+          return fiber;
+        }).pipe(
+          Effect.uninterruptible,
+          Effect.onError(() => endPreviewActivity),
         );
 
         // A provider turn is a sign that the session is still alive. Keep
@@ -1608,6 +1721,72 @@ export const layer: Layer.Layer<
           }),
         );
         yield* touchMcpCredential;
+        const keepMcpCredentialAlive = Fiber.await(providerEventFiber).pipe(
+          Effect.raceFirst(touchMcpCredential.pipe(Effect.delay("1 hour"), Effect.forever)),
+          Effect.forkDetach,
+          Effect.asVoid,
+        );
+        const onStartFailure = Effect.fn("RunExecutionService.onStartFailure")(function* (
+          cause: Cause.Cause<unknown>,
+          failureClass: OrchestrationV2ProviderFailure["class"],
+        ) {
+          if (Cause.hasInterruptsOnly(cause)) return yield* Effect.interrupt;
+          return yield* Effect.logError("orchestration V2 provider turn start failed", {
+            runId: input.run.id,
+            cause,
+          }).pipe(
+            Effect.andThen(Fiber.interrupt(providerEventFiber)),
+            Effect.andThen(Ref.get(latestProviderThread)),
+            Effect.flatMap((providerThread) =>
+              Ref.get(latestTurnItemOrdinal).pipe(
+                Effect.flatMap((latestItemOrdinal) =>
+                  Ref.get(openRunOwnedSubagents).pipe(
+                    Effect.flatMap((openSubagents) =>
+                      writeFinalRunEvents({
+                        run: input.run,
+                        rootNode: input.rootNode,
+                        checkpointScope: input.checkpointScope,
+                        providerThread,
+                        attempt: input.attempt,
+                        writeIfRunCurrent: {
+                          activeAttemptId: input.attempt.id,
+                          expectedStatus: "running",
+                        },
+                        openRunOwnedSubagents: openSubagents,
+                        terminal: makeFailedTerminalEvent(
+                          makeProviderFailure({
+                            cause: Cause.squash(cause),
+                            class: failureClass,
+                          }),
+                          latestItemOrdinal + 1,
+                        ),
+                        failureItemPersisted: false,
+                        refreshAfterTurn,
+                      }),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Effect.tap(() => releaseHostedConsumer),
+            Effect.mapError(
+              (writeCause) =>
+                new RunExecutionStartError({
+                  commandId: input.commandId,
+                  runId: input.run.id,
+                  cause: { start: cause, write: writeCause },
+                }),
+            ),
+          );
+        });
+        if (input.adoptExistingTurn !== undefined) {
+          yield* input.adoptExistingTurn.consumerReady ?? Effect.void;
+          yield* (input.adoptExistingTurn.awaitStartup ?? Effect.void).pipe(
+            Effect.tap(() => keepMcpCredentialAlive),
+            Effect.catchCause((cause) => onStartFailure(cause, "provider_error")),
+          );
+          return;
+        }
         const appContext = (yield* mcpAppModelContext
           .forThread(input.run.threadId)
           .pipe(
@@ -1653,6 +1832,7 @@ export const layer: Layer.Layer<
             : yield* Effect.exit(input.shouldStartProviderTurn());
         if (Exit.isSuccess(shouldStart) && !shouldStart.value) {
           yield* Fiber.interrupt(providerEventFiber);
+          yield* releaseHostedConsumer;
           return;
         }
 
@@ -1674,62 +1854,12 @@ export const layer: Layer.Layer<
         yield* Effect.andThen(shouldStart, startTurn).pipe(
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
-          Effect.tap(() =>
-            Fiber.await(providerEventFiber).pipe(
-              Effect.raceFirst(touchMcpCredential.pipe(Effect.delay("1 hour"), Effect.forever)),
-              Effect.forkDetach,
-            ),
-          ),
+          Effect.tap(() => keepMcpCredentialAlive),
           Effect.catchCause((cause) =>
-            Effect.logError("orchestration V2 provider turn start failed", {
-              runId: input.run.id,
-              cause,
-            }).pipe(
-              Effect.andThen(Fiber.interrupt(providerEventFiber)),
-              Effect.andThen(Ref.get(latestProviderThread)),
-              Effect.flatMap((providerThread) =>
-                Ref.get(latestTurnItemOrdinal).pipe(
-                  Effect.flatMap((latestItemOrdinal) =>
-                    Ref.get(openRunOwnedSubagents).pipe(
-                      Effect.flatMap((openSubagents) =>
-                        writeFinalRunEvents({
-                          run: input.run,
-                          rootNode: input.rootNode,
-                          checkpointScope: input.checkpointScope,
-                          providerThread,
-                          attempt: input.attempt,
-                          writeIfRunCurrent: {
-                            activeAttemptId: input.attempt.id,
-                            expectedStatus: "running",
-                          },
-                          openRunOwnedSubagents: openSubagents,
-                          terminal: makeFailedTerminalEvent(
-                            makeProviderFailure({
-                              cause: Cause.squash(cause),
-                              class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
-                            }),
-                            latestItemOrdinal + 1,
-                          ),
-                          failureItemPersisted: false,
-                          refreshAfterTurn,
-                        }),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              Effect.mapError(
-                (writeCause) =>
-                  new RunExecutionStartError({
-                    commandId: input.commandId,
-                    runId: input.run.id,
-                    cause: { start: cause, write: writeCause },
-                  }),
-              ),
-            ),
+            onStartFailure(cause, Exit.isFailure(shouldStart) ? "unknown" : "provider_error"),
           ),
         );
-      }),
+      }, Effect.scoped),
     } satisfies RunExecutionServiceV2Shape);
   }),
 );

@@ -111,6 +111,14 @@ const refusedBeforePrompt = (error: unknown): boolean =>
   (Predicate.hasProperty(error, "cause") && refusedBeforePrompt(error.cause));
 
 export interface ProviderTurnStartServiceV2Shape {
+  readonly adopt: (input: {
+    readonly consumerReady?: Effect.Effect<void>;
+    readonly attemptId?: OrchestrationV2RunAttempt["id"];
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    readonly terminal?: ProviderAdapter.ProviderAdapterV2TerminalEvent;
+  }) => Effect.Effect<void, ProviderTurnStartError>;
   readonly start: (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
@@ -793,16 +801,24 @@ export const layer: Layer.Layer<
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
+      const measuredContext = latestNativeContextUsage(projection, providerThread);
+      const previousSelection =
+        measuredContext?.modelSelection ??
+        projection.runs.findLast(
+          (source) =>
+            source.ordinal < run.ordinal &&
+            source.startedAt !== null &&
+            source.providerThreadId === providerThread.id,
+        )?.modelSelection;
+      const contextPolicy =
+        session.readContextPolicy === undefined
+          ? undefined
+          : yield* session.readContextPolicy({
+              previous: previousSelection ?? null,
+              next: run.modelSelection,
+              cwd: resolvedRuntimePolicy.cwd,
+            });
       const handoffContextForThread = (loadedProviderThread: OrchestrationV2ProviderThread) => {
-        const measuredContext = latestNativeContextUsage(projection, providerThread);
-        const previousSelection =
-          measuredContext?.modelSelection ??
-          projection.runs.findLast(
-            (source) =>
-              source.ordinal < run.ordinal &&
-              source.startedAt !== null &&
-              source.providerThreadId === providerThread.id,
-          )?.modelSelection;
         const sameSelection =
           previousSelection === undefined ||
           modelSelectionsEqual(previousSelection, run.modelSelection);
@@ -816,11 +832,12 @@ export const layer: Layer.Layer<
         const reuseTelemetry =
           sameSelection ||
           (previousSelection !== undefined &&
-            session.canReuseContextUsage?.(previousSelection, run.modelSelection) === true);
-        const knownModelWindow = session.getModelContextWindow?.(
-          run.modelSelection,
-          resolvedRuntimePolicy.cwd,
-        );
+            (contextPolicy?.reusable ??
+              session.canReuseContextUsage?.(previousSelection, run.modelSelection)) === true);
+        const knownModelWindow =
+          contextPolicy === undefined
+            ? session.getModelContextWindow?.(run.modelSelection, resolvedRuntimePolicy.cwd)
+            : (contextPolicy.modelWindow ?? undefined);
         const handoffUsage = contextUsageForHandoff({
           sameNativeThread,
           sameSelection,
@@ -1519,7 +1536,236 @@ export const layer: Layer.Layer<
       });
     });
 
+    const adopt: ProviderTurnStartServiceV2Shape["adopt"] = Effect.fn(
+      "ProviderTurnStartService.adopt",
+    )(
+      function* (input) {
+        const terminal = input.terminal;
+        const projection = yield* projectionStore.getThreadProjection(input.threadId);
+        const run = projection.runs.find((candidate) => candidate.id === input.runId);
+        const attempt = projection.attempts.find(
+          (candidate) => candidate.id === (input.attemptId ?? run?.activeAttemptId),
+        );
+        const rootNode = projection.nodes.find((candidate) => candidate.id === attempt?.rootNodeId);
+        const providerThread = projection.providerThreads.find(
+          (candidate) => candidate.id === attempt?.providerThreadId,
+        );
+        const checkpointScope = projection.checkpointScopes.find(
+          (candidate) => candidate.id === rootNode?.checkpointScopeId,
+        );
+        const message = projection.messages.find(
+          (candidate) => candidate.id === run?.userMessageId,
+        );
+        if (
+          run === undefined ||
+          rootNode === undefined ||
+          attempt === undefined ||
+          providerThread === undefined ||
+          checkpointScope === undefined ||
+          message === undefined ||
+          providerThread.providerSessionId !== input.session.providerSessionId ||
+          attempt.runId !== run.id ||
+          attempt.providerInstanceId !== input.session.instanceId ||
+          providerThread.driver !== input.session.driver ||
+          (terminal === undefined
+            ? !(
+                attempt.id === run.activeAttemptId &&
+                (run.status === "starting" || run.status === "running" || run.status === "waiting")
+              )
+            : !(
+                terminal.providerTurnId === attempt.providerTurnId &&
+                terminal.providerThreadId === providerThread.id &&
+                terminal.runOrdinal === run.ordinal &&
+                terminal.driver === input.session.driver &&
+                terminal.status === rootNode.status &&
+                (attempt.status === terminal.status || attempt.status === "superseded") &&
+                projection.providerTurns.some(
+                  (turn) =>
+                    turn.id === terminal.providerTurnId &&
+                    turn.runAttemptId === attempt.id &&
+                    turn.status === terminal.status,
+                )
+              ))
+        )
+          return yield* new ProviderTurnStartError({ runId: input.runId });
+        const inheritedBackgroundTurnItems = RunExecutionService.selectInheritedBackgroundTurnItems(
+          {
+            threadId: input.threadId,
+            currentProviderThreadId: providerThread.id,
+            currentRunOrdinal: run.ordinal,
+            runs: projection.runs,
+            turnItems: projection.turnItems,
+          },
+        );
+        const controls = makeRunControls({
+          threadId: input.threadId,
+          runId: run.id,
+          attemptId: attempt.id,
+          providerThreadId: providerThread.id,
+          runOrdinal: run.ordinal,
+          inheritedBackgroundTurnItems,
+        });
+        const attemptNodeIds = new Set(
+          projection.nodes
+            .filter((node) => node.id === rootNode.id || node.rootNodeId === rootNode.id)
+            .map((node) => node.id),
+        );
+        const subagents = projection.subagents.filter(
+          (subagent) =>
+            subagent.runId === run.id &&
+            (attemptNodeIds.has(subagent.id) || attemptNodeIds.has(subagent.parentNodeId)),
+        );
+        const relatedThreadIds = subagents.flatMap((subagent) =>
+          subagent.childThreadId === null ? [] : [subagent.childThreadId],
+        );
+        const relatedProviderThreadIds = subagents.flatMap((subagent) =>
+          subagent.providerThreadId === null ? [] : [subagent.providerThreadId],
+        );
+        const ownedProviderThreads = new Set([providerThread.id, ...relatedProviderThreadIds]);
+        const inheritedItemIds = new Set(inheritedBackgroundTurnItems.map((item) => item.id));
+        const attemptTurnIds = new Set(
+          projection.providerTurns
+            .filter((turn) => turn.runAttemptId === attempt.id)
+            .map((turn) => turn.id),
+        );
+        const lifecycleEvents: Array<ProviderAdapter.ProviderAdapterV2Event> = [
+          ...subagents.map((subagent) => ({
+            type: "subagent.updated" as const,
+            driver: input.session.driver,
+            subagent,
+          })),
+          ...projection.providerThreads
+            .filter((thread) => ownedProviderThreads.has(thread.id))
+            .map((providerThread) => ({
+              type: "provider_thread.updated" as const,
+              driver: input.session.driver,
+              providerThread,
+            })),
+          ...projection.providerTurns
+            .filter(
+              (turn) =>
+                turn.runAttemptId === attempt.id ||
+                relatedProviderThreadIds.includes(turn.providerThreadId),
+            )
+            .map((providerTurn) => ({
+              type: "provider_turn.updated" as const,
+              driver: input.session.driver,
+              providerTurn,
+            })),
+          ...projection.nodes
+            .filter(
+              (node) => attemptNodeIds.has(node.id) || relatedThreadIds.includes(node.threadId),
+            )
+            .map((node) => ({
+              type: "node.updated" as const,
+              driver: input.session.driver,
+              node,
+            })),
+          ...projection.turnItems
+            .filter(
+              (item) =>
+                (item.runId === run.id &&
+                  ((item.nodeId !== null && attemptNodeIds.has(item.nodeId)) ||
+                    (item.providerTurnId !== null && attemptTurnIds.has(item.providerTurnId)) ||
+                    (attempt.id === run.activeAttemptId &&
+                      item.nodeId === null &&
+                      item.providerTurnId === null))) ||
+                inheritedItemIds.has(item.id) ||
+                relatedThreadIds.includes(item.threadId),
+            )
+            .map((turnItem) => ({
+              type: "turn_item.updated" as const,
+              driver: input.session.driver,
+              turnItem,
+            })),
+        ];
+        const modelSelection =
+          run.modelSelection.instanceId === input.session.instanceId
+            ? run.modelSelection
+            : {
+                instanceId: input.session.instanceId,
+                model: input.session.providerSession.model ?? run.modelSelection.model,
+              };
+        yield* runExecution.startRootRun({
+          commandId: CommandId.make(`command:provider-adopt:${run.id}:${attempt.id}`),
+          appThread: projection.thread,
+          providerSessionId: input.session.providerSessionId,
+          session: input.session,
+          run: {
+            ...run,
+            activeAttemptId: attempt.id,
+            rootNodeId: rootNode.id,
+            providerThreadId: providerThread.id,
+            providerInstanceId: attempt.providerInstanceId,
+            status: terminal?.status ?? run.status,
+            modelSelection,
+          },
+          rootNode,
+          checkpointScope,
+          providerThread,
+          attempt,
+          attemptId: attempt.id,
+          providerTurnOrdinal: Math.max(
+            1,
+            ...projection.providerTurns
+              .filter((turn) => turn.runAttemptId === attempt.id)
+              .map((turn) => turn.ordinal),
+          ),
+          adoptExistingTurn: {
+            ...(input.consumerReady === undefined ? {} : { consumerReady: input.consumerReady }),
+            ...(terminal !== undefined || input.session.eventDelivery?.awaitTurnStart === undefined
+              ? {}
+              : {
+                  awaitStartup: input.session.eventDelivery.awaitTurnStart(
+                    {
+                      threadId: input.threadId,
+                      runId: run.id,
+                      attemptId: attempt.id,
+                    },
+                    message.attachments.length === 0 &&
+                      message.text.trim().toLowerCase() === "/compact"
+                      ? "compact"
+                      : "start",
+                  ),
+                }),
+            lifecycleEvents:
+              terminal === undefined ? lifecycleEvents : [...lifecycleEvents, terminal],
+          },
+          loadInheritedBackgroundTurnItems: controls.loadInheritedBackgroundTurnItems,
+          relatedThreadIds,
+          relatedProviderThreadIds,
+          shouldFinalizeRun: controls.shouldFinalizeRun,
+          hasUnpairedRunInterruptRequest: controls.hasUnpairedRunInterruptRequest,
+          loadRunInterruptReason: controls.loadRunInterruptReason,
+          message: {
+            messageId: message.id,
+            text: message.text,
+            attachments: message.attachments,
+            createdBy: message.createdBy,
+            creationSource: message.creationSource,
+            ...(message.scheduledTaskId === undefined
+              ? {}
+              : { scheduledTaskId: message.scheduledTaskId }),
+          },
+          modelSelection,
+          runtimePolicy: yield* runtimePolicy.resolve({
+            thread: projection.thread,
+            modelSelection,
+          }),
+        });
+      },
+      (effect, input) =>
+        effect.pipe(
+          Effect.mapError((cause) =>
+            isProviderTurnStartError(cause)
+              ? cause
+              : new ProviderTurnStartError({ runId: input.runId, cause }),
+          ),
+        ),
+    );
+
     return ProviderTurnStartServiceV2.of({
+      adopt,
       start: Effect.fn("ProviderTurnStartService.start")(
         function* (input) {
           // Storage cleanup removes worktrees under the same lease. Only startup

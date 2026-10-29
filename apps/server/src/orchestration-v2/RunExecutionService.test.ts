@@ -2971,8 +2971,103 @@ it.effect("keeps completed runs completed when pull request refresh fails", () =
   }),
 );
 
+it.effect(
+  "adopts an existing provider turn without starting a model or capturing a new baseline",
+  () =>
+    Effect.gen(function* () {
+      const { observed } = yield* captureRootRunTermination({
+        key: "handover:existing-turn",
+        adoptExistingTurn: { lifecycleEvents: [] },
+        captureBaseline: Effect.die("must retain the original checkpoint baseline"),
+        appContext: Effect.die("must not rebuild a prompt for an existing turn"),
+        shouldStartProviderTurn: () => Effect.die("must not request permission for a new turn"),
+        shouldFinalizeRun: () => Effect.succeed(true),
+        startTurn: () => Effect.die("must not execute a model during adoption"),
+        interruptTurn: () => Effect.die("must not interrupt the retained model"),
+        events: (ids) => Stream.make(rootTerminalEvent(ids, "completed")),
+      });
+      assert.deepEqual(observed, ["run:waiting", "pull-requests-refreshed"]);
+    }),
+);
+
+it.effect("retains unfinished background work when adopting an already completed root turn", () =>
+  Effect.gen(function* () {
+    const key = "handover:background-command";
+    const ids = backgroundScenarioIds(key);
+    const ingested = yield* Ref.make<ReadonlyArray<string>>([]);
+    const { observed } = yield* captureRootRunTermination({
+      key,
+      adoptExistingTurn: {
+        lifecycleEvents: [
+          backgroundTurnItemEvent(ids, "command_execution", "running", 1),
+          rootTerminalEvent(ids, "completed"),
+        ],
+      },
+      shouldFinalizeRun: () => Effect.die("the completed root turn must not finalize twice"),
+      startTurn: () => Effect.die("must not restart the model"),
+      events: () =>
+        Stream.make(
+          rootTerminalEvent(ids, "completed"),
+          backgroundTurnItemEvent(ids, "command_execution", "completed", 2),
+        ),
+      ingestNormalized: (input) =>
+        Ref.update(ingested, (events) => [
+          ...events,
+          input.event.type === "turn_item.updated" ? input.event.turnItem.status : input.event.type,
+        ]).pipe(Effect.as([])),
+    });
+    assert.include(yield* Ref.get(ingested), "completed");
+    assert.deepEqual(observed, []);
+  }),
+);
+
+it.effect("releases a settled adopted consumer once its journal replay is acknowledged", () =>
+  Effect.gen(function* () {
+    const key = "handover:empty-replay";
+    const caughtUp = yield* Deferred.make<void>();
+    let released = false;
+    const result = yield* captureRootRunTermination({
+      key,
+      adoptExistingTurn: {
+        lifecycleEvents: [rootTerminalEvent(backgroundScenarioIds(key), "completed")],
+      },
+      shouldFinalizeRun: () => Effect.die("must retain the committed terminal state"),
+      startTurn: () => Effect.die("must not start another model turn"),
+      events: () => Stream.never,
+      eventDelivery: {
+        receiptFor: () => undefined,
+        acknowledge: () => Effect.void,
+        resume: Effect.void,
+        awaitCaughtUp: Deferred.await(caughtUp),
+        releaseRunConsumer: () =>
+          Effect.sync(() => {
+            released = true;
+          }),
+      },
+      afterStart: (closed) =>
+        Effect.gen(function* () {
+          assert.isFalse(yield* Deferred.isDone(closed));
+          assert.isFalse(released);
+          yield* Deferred.succeed(caughtUp, undefined);
+        }),
+    });
+    assert.isTrue(released);
+    assert.isTrue(result.previewActivityEnded);
+    assert.isEmpty(result.finalEvents);
+  }),
+);
+
 function captureRootRunTermination(input: {
   readonly key: string;
+  readonly loadInheritedBackgroundTurnItems?: RunExecutionService.RunExecutionServiceV2StartRootRunInput["loadInheritedBackgroundTurnItems"];
+  readonly adoptExistingTurn?: RunExecutionService.RunExecutionServiceV2StartRootRunInput["adoptExistingTurn"];
+  readonly eventDelivery?: ProviderAdapter.ProviderAdapterV2SessionRuntime["eventDelivery"];
+  readonly acknowledgeEvent?: ProviderAdapter.ProviderAdapterV2EventSubscription["acknowledge"];
+  readonly readProviderReceipt?: EventSink.EventSinkV2["Service"]["readProviderReceipt"];
+  readonly onSinkWrite?: (
+    input: Parameters<EventSink.EventSinkV2["Service"]["write"]>[0],
+  ) => Effect.Effect<void>;
+  readonly captureBaseline?: Effect.Effect<void>;
   readonly shouldFinalizeRun: () => Effect.Effect<boolean, ProjectionStore.ProjectionStoreV2Error>;
   readonly rejectTerminalWrite?: boolean;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
@@ -3038,11 +3133,17 @@ function captureRootRunTermination(input: {
           Layer.mock(McpAppModelContext.McpAppModelContext)({
             forThread: () => input.appContext ?? Effect.succeed([]),
           }),
-          Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
+          Layer.mock(CheckpointService.CheckpointServiceV2)({
+            captureBaseline: () => input.captureBaseline ?? Effect.void,
+          }),
           layerTurnItemPositionsTest,
           Layer.mock(EventSink.EventSinkV2)({
+            ...(input.readProviderReceipt === undefined
+              ? {}
+              : { readProviderReceipt: input.readProviderReceipt }),
             write: (payload) =>
               Effect.gen(function* () {
+                yield* input.onSinkWrite?.(payload) ?? Effect.void;
                 for (const event of payload.events) {
                   if (event.type === "turn-item.updated") {
                     yield* captureTurnItem(event.payload);
@@ -3093,12 +3194,22 @@ function captureRootRunTermination(input: {
     const previewActivityEnded = yield* Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       const start = runExecution.startRootRun({
+        ...(input.loadInheritedBackgroundTurnItems === undefined
+          ? {}
+          : { loadInheritedBackgroundTurnItems: input.loadInheritedBackgroundTurnItems }),
+        ...(input.adoptExistingTurn === undefined
+          ? {}
+          : { adoptExistingTurn: input.adoptExistingTurn }),
         commandId: CommandId.make(`command:${input.key}`),
         appThread: rootAppThread(ids.threadId),
         providerSessionId: ProviderSessionId.make(`session:${input.key}`),
         session: {
           events: Stream.empty,
+          ...(input.eventDelivery === undefined ? {} : { eventDelivery: input.eventDelivery }),
           subscribeEvents: Effect.succeed({
+            ...(input.acknowledgeEvent === undefined
+              ? {}
+              : { acknowledge: input.acknowledgeEvent }),
             events:
               input.events?.(ids) ??
               Stream.fromIterable([
@@ -3725,5 +3836,225 @@ it.effect("keeps a failed root's still-running native children live while the ru
       written.some((event) => event.type === "subagent.updated"),
       "a child that outlives the failed root must not be settled with it",
     );
+  }),
+);
+
+it.effect(
+  "acknowledges adopted events after durable completion and skips an already consumed delivery",
+  () =>
+    Effect.gen(function* () {
+      const receipts = new WeakMap<
+        ProviderAdapter.ProviderAdapterV2Event,
+        { incarnation: string; sequence: number }
+      >();
+      const completed = new Set<number>();
+      const order: string[] = [];
+      const released = yield* Deferred.make<void>();
+      yield* captureRootRunTermination({
+        key: "handover:consumer-ack",
+        adoptExistingTurn: { lifecycleEvents: [] },
+        captureBaseline: Effect.die("must retain the original baseline"),
+        startTurn: () => Effect.die("must not start another model turn"),
+        shouldFinalizeRun: () => Effect.succeed(true),
+        events: (ids) => {
+          const item = backgroundTurnItemEvent(ids, "command_execution", "completed", 1);
+          const terminal = rootTerminalEvent(ids, "completed");
+          receipts.set(item, { incarnation: "retained-harness", sequence: 1 });
+          receipts.set(terminal, { incarnation: "retained-harness", sequence: 2 });
+          return Stream.make(item, item, terminal);
+        },
+        eventDelivery: {
+          receiptFor: (event) => receipts.get(event),
+          acknowledge: () => Effect.die("only the session manager acknowledges the host"),
+          resume: Effect.void,
+          retainRunConsumer: (consumer) =>
+            Effect.sync(() => {
+              assert.equal(consumer.runId, backgroundScenarioIds("handover:consumer-ack").runId);
+              order.push("retain");
+            }),
+          releaseRunConsumer: () =>
+            Effect.sync(() => {
+              order.push("release");
+            }).pipe(Effect.andThen(Deferred.succeed(released, undefined)), Effect.asVoid),
+        },
+        readProviderReceipt: (key) =>
+          Effect.sync(() =>
+            completed.has(key.sequence) ? { committed: true, storedEvents: [] } : undefined,
+          ),
+        onSinkWrite: (input) =>
+          Effect.sync(() => {
+            if (
+              input.providerReceipt?.operation === "consumer-complete" &&
+              !completed.has(input.providerReceipt.sequence)
+            ) {
+              const ids = backgroundScenarioIds("handover:consumer-ack");
+              assert.equal(
+                input.providerReceipt.consumer,
+                `run:${ids.runId.length}:${ids.runId}:${ids.attemptId}`,
+              );
+              completed.add(input.providerReceipt.sequence);
+              order.push(`persist:${input.providerReceipt.sequence}`);
+            }
+          }),
+        acknowledgeEvent: (event) =>
+          Effect.sync(() => {
+            const sequence = receipts.get(event)!.sequence;
+            assert.isTrue(completed.has(sequence));
+            order.push(`ack:${sequence}`);
+          }),
+        ingestNormalized: (input) =>
+          Effect.sync(() => {
+            order.push(`ingest:${receipts.get(input.event)!.sequence}`);
+            return [];
+          }),
+        beforeTerminalWrite: () =>
+          Effect.sync(() => {
+            order.push("finalize");
+            return true;
+          }),
+      });
+      yield* Deferred.await(released);
+      assert.deepEqual(order, [
+        "retain",
+        "ingest:1",
+        "persist:1",
+        "ack:1",
+        "ack:1",
+        "ingest:2",
+        "finalize",
+        "persist:2",
+        "ack:2",
+        "release",
+      ]);
+    }),
+);
+
+it.effect("retains the hosted run manifest when core shutdown interrupts ingestion", () =>
+  Effect.gen(function* () {
+    const retained: ProviderAdapter.ProviderAdapterV2RunConsumer[] = [];
+    const released: ProviderAdapter.ProviderAdapterV2RunConsumer[] = [];
+    const observed = yield* captureRootRunTermination({
+      key: "handover:interrupted-consumer",
+      adoptExistingTurn: { lifecycleEvents: [] },
+      shouldFinalizeRun: () => Effect.die("must not finalize an interrupted consumer"),
+      events: () => Stream.fromEffect(Effect.interrupt),
+      eventDelivery: {
+        receiptFor: () => undefined,
+        acknowledge: () => Effect.void,
+        resume: Effect.void,
+        retainRunConsumer: (consumer) =>
+          Effect.sync(() => {
+            retained.push(consumer);
+          }),
+        releaseRunConsumer: (consumer) =>
+          Effect.sync(() => {
+            released.push(consumer);
+          }),
+      },
+    });
+    assert.lengthOf(retained, 1);
+    assert.isEmpty(released);
+    assert.isEmpty(observed.finalEvents);
+  }),
+);
+
+it.effect("records a retained startup failure without executing a replacement model", () =>
+  Effect.gen(function* () {
+    let released = 0;
+    const result = yield* captureRootRunTermination({
+      key: "handover:failed-admission",
+      adoptExistingTurn: {
+        lifecycleEvents: [],
+        awaitStartup: Effect.fail(
+          new ProviderAdapter.ProviderAdapterProtocolError({
+            driver,
+            detail: "retained startup refusal",
+          }),
+        ),
+      },
+      appContext: Effect.die("must not reconstruct a prompt"),
+      startTurn: () => Effect.die("must not retry the original model call"),
+      events: () => Stream.never,
+      shouldFinalizeRun: () => Effect.succeed(true),
+      eventDelivery: {
+        receiptFor: () => undefined,
+        acknowledge: () => Effect.void,
+        resume: Effect.void,
+        releaseRunConsumer: () =>
+          Effect.sync(() => {
+            released += 1;
+          }),
+      },
+    });
+    assert.deepEqual(
+      result.finalEvents.flatMap((event) =>
+        event.type === "run.updated" ? [event.payload.status] : [],
+      ),
+      ["failed"],
+    );
+    assert.equal(released, 1);
+  }),
+);
+
+it.effect(
+  "does not fail a retained run when core shutdown interrupts startup acknowledgement",
+  () =>
+    Effect.gen(function* () {
+      const closed = yield* Deferred.make<void>();
+      let writes = 0;
+      let releases = 0;
+      const result = yield* captureRootRunTermination({
+        key: "handover:interrupted-admission",
+        adoptExistingTurn: { lifecycleEvents: [], awaitStartup: Effect.interrupt },
+        events: () => Stream.fromEffect(Effect.interrupt),
+        shouldFinalizeRun: () => Effect.die("must preserve the active attempt"),
+        onSinkWrite: () =>
+          Effect.sync(() => {
+            writes += 1;
+          }),
+        onSubscriptionClose: Deferred.succeed(closed, undefined).pipe(Effect.asVoid),
+        eventDelivery: {
+          receiptFor: () => undefined,
+          acknowledge: () => Effect.void,
+          resume: Effect.void,
+          releaseRunConsumer: () =>
+            Effect.sync(() => {
+              releases += 1;
+            }),
+        },
+      }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(result) && Cause.hasInterruptsOnly(result.cause));
+      yield* Deferred.await(closed);
+      assert.equal(writes, 0);
+      assert.equal(releases, 0);
+    }),
+);
+
+it.effect("closes an event subscription when adoption is cancelled before its worker starts", () =>
+  Effect.gen(function* () {
+    let closed = 0;
+    let retained = 0;
+    const result = yield* captureRootRunTermination({
+      key: "handover:cancelled-setup",
+      adoptExistingTurn: { lifecycleEvents: [] },
+      loadInheritedBackgroundTurnItems: () => Effect.interrupt,
+      events: () => Stream.never,
+      shouldFinalizeRun: () => Effect.die("must not finalize during interrupted setup"),
+      onSubscriptionClose: Effect.sync(() => {
+        closed += 1;
+      }),
+      eventDelivery: {
+        receiptFor: () => undefined,
+        acknowledge: () => Effect.void,
+        resume: Effect.void,
+        retainRunConsumer: () =>
+          Effect.sync(() => {
+            retained += 1;
+          }),
+      },
+    }).pipe(Effect.exit);
+    assert.isTrue(Exit.isFailure(result) && Cause.hasInterruptsOnly(result.cause));
+    assert.equal(closed, 1);
+    assert.equal(retained, 0);
   }),
 );

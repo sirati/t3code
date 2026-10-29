@@ -75,6 +75,43 @@ export const ProviderAdapterV2SessionStatus = Schema.Literals([
 ]);
 export type ProviderAdapterV2SessionStatus = typeof ProviderAdapterV2SessionStatus.Type;
 
+export const ProviderAdapterV2RunConsumer = Schema.Struct({
+  providerTurnId: Schema.optionalKey(ProviderTurnId),
+  threadId: ThreadId,
+  runId: RunId,
+  attemptId: RunAttemptId,
+});
+export type ProviderAdapterV2RunConsumer = typeof ProviderAdapterV2RunConsumer.Type;
+
+export const ProviderAdapterV2TerminalEvent = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("turn.terminal"),
+    driver: ProviderDriverKind,
+    providerThreadId: ProviderThreadId,
+    providerTurnId: ProviderTurnId,
+    runOrdinal: PositiveInt,
+    status: Schema.Literals(["completed", "interrupted", "cancelled"]),
+    failure: Schema.Null,
+    threadDisposition: Schema.Literals(["reusable", "broken"]),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("turn.terminal"),
+    driver: ProviderDriverKind,
+    providerThreadId: ProviderThreadId,
+    providerTurnId: ProviderTurnId,
+    runOrdinal: PositiveInt,
+    failureItemOrdinal: PositiveInt,
+    status: Schema.Literal("failed"),
+    failure: OrchestrationV2ProviderFailure,
+    retry: Schema.optional(OrchestrationV2ProviderRetry),
+    retryStartedAt: Schema.optional(Schema.DateTimeUtc),
+    threadDisposition: Schema.Literals(["reusable", "broken"]),
+    /** Child turns outlive root failure and report their own terminals; otherwise open children settle. */
+    childTurnsContinue: Schema.optional(Schema.Literal(true)),
+  }),
+]);
+export type ProviderAdapterV2TerminalEvent = typeof ProviderAdapterV2TerminalEvent.Type;
+
 export const ProviderAdapterV2Event = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("app_thread.created"),
@@ -138,31 +175,7 @@ export const ProviderAdapterV2Event = Schema.Union([
     driver: ProviderDriverKind,
     plan: OrchestrationV2PlanArtifact,
   }),
-  Schema.Struct({
-    type: Schema.Literal("turn.terminal"),
-    driver: ProviderDriverKind,
-    providerThreadId: ProviderThreadId,
-    providerTurnId: ProviderTurnId,
-    runOrdinal: PositiveInt,
-    status: Schema.Literals(["completed", "interrupted", "cancelled"]),
-    failure: Schema.Null,
-    threadDisposition: Schema.Literals(["reusable", "broken"]),
-  }),
-  Schema.Struct({
-    type: Schema.Literal("turn.terminal"),
-    driver: ProviderDriverKind,
-    providerThreadId: ProviderThreadId,
-    providerTurnId: ProviderTurnId,
-    runOrdinal: PositiveInt,
-    failureItemOrdinal: PositiveInt,
-    status: Schema.Literal("failed"),
-    failure: OrchestrationV2ProviderFailure,
-    retry: Schema.optional(OrchestrationV2ProviderRetry),
-    retryStartedAt: Schema.optional(Schema.DateTimeUtc),
-    threadDisposition: Schema.Literals(["reusable", "broken"]),
-    /** Child turns outlive root failure and report their own terminals; otherwise open children settle. */
-    childTurnsContinue: Schema.optional(Schema.Literal(true)),
-  }),
+  ...ProviderAdapterV2TerminalEvent.members,
 ]);
 export type ProviderAdapterV2Event = typeof ProviderAdapterV2Event.Type;
 
@@ -494,6 +507,7 @@ export interface ProviderAdapterV2ForkThreadInput {
 
 export interface ProviderAdapterV2EventSubscription {
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
+  readonly acknowledge?: (event: ProviderAdapterV2Event) => Effect.Effect<void>;
   readonly close: Effect.Effect<void>;
 }
 
@@ -545,6 +559,27 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly providerSessionId: ProviderSessionId;
   readonly providerSession: OrchestrationV2ProviderSession;
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
+  readonly eventDelivery?: {
+    readonly receiptFor: (event: ProviderAdapterV2Event) =>
+      | {
+          readonly incarnation: string;
+          readonly sequence: number;
+        }
+      | undefined;
+    readonly acknowledge: (through: number) => Effect.Effect<void, ProviderAdapterV2Error>;
+    readonly resume: Effect.Effect<void>;
+    readonly awaitCaughtUp?: Effect.Effect<void>;
+    readonly awaitTurnStart?: (
+      consumer: ProviderAdapterV2RunConsumer,
+      kind: "start" | "compact",
+    ) => Effect.Effect<void, ProviderAdapterV2Error>;
+    readonly retainRunConsumer?: (
+      consumer: ProviderAdapterV2RunConsumer,
+    ) => Effect.Effect<void, ProviderAdapterV2Error>;
+    readonly releaseRunConsumer?: (
+      consumer: ProviderAdapterV2RunConsumer,
+    ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  };
   /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */
   readonly subscribeEvents?: Effect.Effect<ProviderAdapterV2EventSubscription>;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
@@ -560,6 +595,17 @@ export interface ProviderAdapterV2SessionRuntime {
     cwd?: string | null,
   ) => number | undefined;
   readonly canReuseContextUsage?: (previous: ModelSelection, next: ModelSelection) => boolean;
+  readonly readContextPolicy?: (input: {
+    readonly previous: ModelSelection | null;
+    readonly next: ModelSelection;
+    readonly cwd: string | null;
+  }) => Effect.Effect<
+    {
+      readonly reusable: boolean;
+      readonly modelWindow: number | null;
+    },
+    ProviderAdapterV2Error
+  >;
   readonly ensureThread: (
     input: ProviderAdapterV2EnsureThreadInput,
   ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;

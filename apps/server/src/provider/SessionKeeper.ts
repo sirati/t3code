@@ -122,6 +122,8 @@ const KeptSession = Schema.Struct({
   pending: Schema.Array(Schema.String),
   /** Native turns in flight, for providers that must be told which turn they continue. */
   nativeTurnIds: Schema.Array(Schema.String),
+  /** Whether a continuation run picks the session up, or its next turn reattaches it. */
+  continueRun: Schema.Boolean,
 });
 export type KeptSession = typeof KeptSession.Type;
 const decodeKeptSession = Schema.decodeUnknownOption(Schema.fromJsonString(KeptSession));
@@ -133,6 +135,8 @@ export interface SessionActivity {
   readonly threadId: ThreadId;
   readonly providerThreadId: ProviderThreadId;
   readonly nativeTurnIds?: ReadonlyArray<string>;
+  /** False when no turn could carry what the provider does next; its next turn reattaches. */
+  readonly continueRun?: boolean;
 }
 
 /** A provider process running under a keeper on this server. */
@@ -159,6 +163,17 @@ export interface SessionKeeperShape {
   readonly keptThreadIds: () => ReadonlySet<ThreadId>;
   /** Starts a continuation run for each session kept by the previous server. */
   readonly resumeKept: Effect.Effect<void>;
+  /** Holds a reattached session's provider output until its adapter registers the kept turns. */
+  readonly holdReattached: (
+    providerSessionId: ProviderSessionId,
+    nativeTurnIds: ReadonlyArray<string>,
+  ) => Promise<void>;
+  /** The kept native turns a reattached session continues, taken once, and the release. */
+  readonly reattachedTurns: (
+    providerSessionId: ProviderSessionId,
+  ) =>
+    | { readonly nativeTurnIds: ReadonlyArray<string>; readonly release: Effect.Effect<void> }
+    | undefined;
 }
 
 export class SessionKeeper extends Context.Service<SessionKeeper, SessionKeeperShape>()(
@@ -199,6 +214,10 @@ export const make = Effect.gen(function* () {
   const socketFor = (providerSessionId: ProviderSessionId) =>
     NodePath.join(socketDir, `${socketPrefix}${hash(providerSessionId)}.sock`);
   const sessions = new Map<ProviderSessionId, KeeperBackedSession>();
+  const reattached = new Map<
+    ProviderSessionId,
+    { readonly nativeTurnIds: ReadonlyArray<string>; readonly release: Effect.Effect<void> }
+  >();
   const kept = new Map<ProviderSessionId, KeptSession>();
   const keptThreads = new Set<ThreadId>();
 
@@ -238,6 +257,7 @@ export const make = Effect.gen(function* () {
       unit: session.unit ?? null,
       pending: session.pending.lines(),
       nativeTurnIds: activity.nativeTurnIds ?? [],
+      continueRun: activity.continueRun ?? true,
     };
     const file = NodePath.join(recordsDir, `${hash(session.providerSessionId)}.json`);
     NodeFS.writeFileSync(file, encodeKeptSession(record), { mode: 0o600 });
@@ -283,8 +303,21 @@ export const make = Effect.gen(function* () {
       return keptThreads;
     }).pipe(Effect.withSpan("SessionKeeper.detachBusy")),
     keptThreadIds: () => keptThreads,
+    holdReattached: (providerSessionId, nativeTurnIds) => {
+      let release = () => {};
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      reattached.set(providerSessionId, { nativeTurnIds, release: Effect.sync(() => release()) });
+      return released;
+    },
+    reattachedTurns: (providerSessionId) => {
+      const turns = reattached.get(providerSessionId);
+      reattached.delete(providerSessionId);
+      return turns;
+    },
     resumeKept: Effect.forEach(
-      [...kept.values()],
+      [...kept.values()].filter((session) => session.continueRun),
       (session) =>
         Effect.logInfo("Continuing a provider session kept across the restart", {
           threadId: session.threadId,
@@ -310,4 +343,7 @@ export const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(SessionKeeper, make);
+// Shares the continuation worker's request queue through the same layer reference.
+export const layer = Layer.effect(SessionKeeper, make).pipe(
+  Layer.provide(ProviderContinuationRequests.layer),
+);

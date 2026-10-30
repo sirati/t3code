@@ -1021,7 +1021,11 @@ export const layerQueryRunner: Layer.Layer<
               ? undefined
               : () => void runFork(agentScope.stop(unit));
           const spawnKept = (spawnOptions: ClaudeSpawnOptions) => {
-            if (keeperPath === undefined || keeperSocket === undefined || sessionKeeper === undefined) {
+            if (
+              keeperPath === undefined ||
+              keeperSocket === undefined ||
+              sessionKeeper === undefined
+            ) {
               return undefined;
             }
             const child = spawnKeeperBackedProcess(spawnOptions, {
@@ -1048,7 +1052,9 @@ export const layerQueryRunner: Layer.Layer<
               unit: unit ?? undefined,
               pending,
               activity: () =>
-                input.activity === undefined ? Promise.resolve(undefined) : runPromise(input.activity),
+                input.activity === undefined
+                  ? Promise.resolve(undefined)
+                  : runPromise(input.activity),
               exited: new Promise((resolve) => child.once("exit", () => resolve())),
             });
             child.once("exit", unregister);
@@ -4666,7 +4672,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const steeredTurns = yield* Ref.make(new Set<OrchestrationV2ProviderTurn["id"]>());
         const queryContext = yield* Ref.make<ClaudeLiveQueryContext | null>(null);
         // The session's turn state is defined further down; the runner reads it lazily.
-        let sessionActivity: Effect.Effect<SessionActivity | undefined> = Effect.sync(() => undefined);
+        let sessionActivity: Effect.Effect<SessionActivity | undefined> = Effect.sync(
+          () => undefined,
+        );
         // A worktree handoff changes the project settings even within one session.
         let bypassCache: { cwd: string | null; availability: ClaudeBypassAvailability } | null =
           null;
@@ -10809,7 +10817,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             active !== null ||
             (yield* Ref.get(pendingRuntimeRequests)).size > 0 ||
             (yield* pendingBackgroundWork);
-          return { busy, threadId: turnInput.threadId, providerThreadId: turnInput.providerThread.id };
+          return {
+            busy,
+            threadId: turnInput.threadId,
+            providerThreadId: turnInput.providerThread.id,
+          };
         });
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
           instanceId: adapterOptions.instanceId,

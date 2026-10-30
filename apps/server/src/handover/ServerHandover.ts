@@ -409,11 +409,7 @@ const handOver = async (
     await killSuccessor(successor);
     return { _tag: "Refused", error: cause as Error };
   }
-  // This copy only exists for a rollback; whatever it accepts meanwhile belongs to the successor.
-  echoed.deliverTo((socket) => {
-    if (!successor.connected) return socket.destroy();
-    successor.send({ t: "connection" } satisfies ToSuccessor, socket, { keepOpen: false });
-  });
+  // This copy exists for a rollback. What it accepts waits until it is clear who serves it.
 
   // From here this server stops; any failure rolls back onto the copies it keeps.
   const exits = new Map<string, ProviderChildExit>();
@@ -464,6 +460,10 @@ const handOver = async (
     const incoming = rollbackIncoming(echoed, detached, exits);
     return { _tag: "RolledBack", error: cause as Error, incoming };
   }
+  echoed.deliverTo((socket) => {
+    if (!successor.connected) return socket.destroy();
+    successor.send({ t: "connection" } satisfies ToSuccessor, socket, { keepOpen: false });
+  });
   echoed.close();
   for (const entry of detached) {
     for (const name of STREAM_NAMES) entry.streams[name]?.destroy();

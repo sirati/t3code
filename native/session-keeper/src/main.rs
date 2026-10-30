@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::{env, fs, process, thread};
 
@@ -306,8 +306,13 @@ fn serve(socket: &str, command: &[String]) -> ! {
 // ---------------------------------------------------------------- frontend
 
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+/// Set once the server asked to detach: input it writes after that must not reach the CLI.
+static DETACHING: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn forward_signal(signal: libc::c_int) {
+    if signal == libc::SIGUSR1 {
+        DETACHING.store(true, Ordering::SeqCst);
+    }
     let byte = signal as u8;
     let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
     unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
@@ -360,6 +365,9 @@ fn frontend(mut stream: UnixStream, mut signals: fs::File) -> ! {
             while let Ok(read) = stdin.read(&mut buffer) {
                 if read == 0 {
                     break;
+                }
+                if DETACHING.load(Ordering::SeqCst) {
+                    continue;
                 }
                 let mut stream = writer.lock().unwrap_or_else(|p| p.into_inner());
                 if write_frame(&mut stream, STDIN, &buffer[..read]).is_err() {

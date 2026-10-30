@@ -63,7 +63,7 @@ import {
   SessionKeeper,
   type SessionActivity,
 } from "../../provider/SessionKeeper.ts";
-import { spawnKeeperBackedProcess, trackPendingRequests } from "../../provider/keeperProcess.ts";
+import { spawnKeeperBackedProcess } from "../../provider/keeperProcess.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import {
@@ -944,7 +944,7 @@ export const layerQueryRunner: Layer.Layer<
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     const hostEnvironment = yield* HostProcess.Environment;
     const portDiscovery = yield* PortScanner.PortDiscovery;
-    const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+    const runSync = Effect.runSyncWith(yield* Effect.context<never>());
     const sessionKeeper = Option.getOrUndefined(yield* Effect.serviceOption(SessionKeeper));
 
     return ClaudeAgentSdkQueryRunner.of({
@@ -1033,6 +1033,10 @@ export const layerQueryRunner: Layer.Layer<
               socket: keeperSocket,
               reattach,
               serveIncluded: launch !== undefined && launch.args.length > 0,
+              released:
+                reattach === undefined
+                  ? undefined
+                  : sessionKeeper.holdReattached(input.providerSessionId, []),
               ...(options.stderr === undefined ? {} : { stderr: options.stderr }),
             });
             child.once("exit", (code, signal) => {
@@ -1043,18 +1047,14 @@ export const layerQueryRunner: Layer.Layer<
               } catch {}
               stopScope?.();
             });
-            const pending = trackPendingRequests(child, "claude");
             const unregister = sessionKeeper.register({
               providerSessionId: input.providerSessionId,
               driver: CLAUDE_PROVIDER,
               pid: child.pid ?? 0,
               socket: keeperSocket,
               unit: unit ?? undefined,
-              pending,
-              activity: () =>
-                input.activity === undefined
-                  ? Promise.resolve(undefined)
-                  : runPromise(input.activity),
+              pending: undefined,
+              activity: () => (input.activity === undefined ? undefined : runSync(input.activity)),
               exited: new Promise((resolve) => child.once("exit", () => resolve())),
             });
             child.once("exit", unregister);
@@ -4443,6 +4443,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     BUNDLED_CLAUDE_MODEL_CATALOG,
     adapterOptions.settings.customModels,
   );
+  const sessionKeeper = Option.getOrUndefined(yield* Effect.serviceOption(SessionKeeper));
   const continuationRequests = adapterOptions.continuationRequests ?? {
     offer: () => Effect.void,
   };
@@ -9742,8 +9743,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           });
         });
 
-        const canUseTool: CanUseTool = (toolName, toolInput, callbackOptions) =>
-          runPromise(canUseToolEffect(toolName, toolInput, callbackOptions));
+        const canUseTool: CanUseTool = async (toolName, toolInput, callbackOptions) => {
+          // A reattached CLI re-sends its open prompts on initialize, before the continuation turn attaches.
+          await sessionKeeper?.whenReattached(input.providerSessionId);
+          return runPromise(canUseToolEffect(toolName, toolInput, callbackOptions));
+        };
 
         const onUserDialog: NonNullable<ClaudeQueryOptions["onUserDialog"]> = (
           request,
@@ -10246,9 +10250,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               gatedFramesBeforeEcho: 0,
               heldRootFrames: [],
             };
+            // Set when this continuation picks up a turn kept across a server restart.
+            let reattached = false;
             const attachTurn = Effect.gen(function* () {
               querySession.lastTurn = context;
               yield* Ref.set(activeTurn, context);
+              // A session kept across a restart releases its held output into this continuation.
+              const kept = isClaudeProviderContinuationTurn(turnInput)
+                ? sessionKeeper?.reattachedTurns(input.providerSessionId)
+                : undefined;
+              if (kept !== undefined) {
+                reattached = true;
+                // The kept native turn is already open, so no wake-turn start is coming.
+                context.nativeWakeStarted = true;
+                yield* kept.release;
+              }
               if (
                 !isClaudeProviderContinuationTurn(turnInput) &&
                 permissionModeForClaudeRuntimePolicy(turnInput.runtimePolicy) ===
@@ -10341,7 +10357,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   updated.delete(nativeThreadId);
                   return updated;
                 });
-                if (drained.length === 0) {
+                // A kept turn's output is still on its way; the CLI's own result ends it.
+                if (drained.length === 0 && !reattached) {
                   const completedAt = yield* DateTime.now;
                   yield* finalizeActiveTurn({ context, status: "completed", completedAt });
                   return;

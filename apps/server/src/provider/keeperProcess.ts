@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Keeper-backed providers are native children with piped stdio.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeStream from "node:stream";
 
 import type { ProviderDriverKind, ProviderSessionId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -26,10 +27,7 @@ export interface KeeperLaunch {
 }
 
 /** The keeper arguments that start `command`, or reattach the session a predecessor kept. */
-export const keeperArgs = (
-  launch: KeeperLaunch,
-  command: ReadonlyArray<string>,
-): ReadonlyArray<string> =>
+const keeperArgs = (launch: KeeperLaunch, command: ReadonlyArray<string>): ReadonlyArray<string> =>
   launch.reattach !== undefined
     ? ["attach", launch.socket]
     : [
@@ -41,14 +39,6 @@ export const keeperArgs = (
           : [launch.keeperPath, "serve", launch.socket, "--", ...command]),
       ];
 
-/** Output a reattached session starts with: the requests its provider is still waiting on. */
-export const replayedRequests = (launch: {
-  readonly reattach: KeptSession | undefined;
-}): Buffer | undefined => {
-  const pending = launch.reattach?.pending ?? [];
-  return pending.length === 0 ? undefined : Buffer.from(`${pending.join("\n")}\n`);
-};
-
 export const spawnKeeperBackedProcess = (
   options: {
     readonly command: string;
@@ -57,7 +47,11 @@ export const spawnKeeperBackedProcess = (
     readonly env: NodeJS.ProcessEnv | Record<string, string | undefined>;
     readonly signal?: AbortSignal | undefined;
   },
-  launch: KeeperLaunch & { readonly stderr?: (chunk: string) => void },
+  launch: KeeperLaunch & {
+    readonly stderr?: (chunk: string) => void;
+    /** Set on reattach: output waits until the adapter attached the continuation turn. */
+    readonly released?: Promise<void> | undefined;
+  },
 ): NodeChildProcess.ChildProcess => {
   const child = NodeChildProcess.spawn(
     launch.keeperPath,
@@ -71,27 +65,46 @@ export const spawnKeeperBackedProcess = (
     },
   );
   child.stderr?.setEncoding("utf8").on("data", (chunk: string) => launch.stderr?.(chunk));
-  const replay = replayedRequests(launch);
-  if (replay !== undefined) child.stdout?.unshift(replay);
+  const source = child.stdout;
+  if (launch.released === undefined || source === null) return child;
+  // The adapter reads `stdout`; a reattached session's output waits behind this gate.
+  Object.defineProperty(child, "stdout", {
+    value: holdClaudeOutput(source, launch.released),
+  });
   return child;
 };
 
-/** Watches a provider's stdio for requests still waiting for an answer. It changes nothing. */
-export const trackPendingRequests = (
-  child: NodeChildProcess.ChildProcess,
-  protocol: "claude" | "jsonrpc",
-): PendingRequests => {
-  const pending = new PendingRequests(protocol);
-  child.stdout?.on("data", (chunk: Buffer) => pending.output(chunk));
-  const stdin = child.stdin;
-  if (stdin !== null) {
-    const write = stdin.write.bind(stdin) as (...args: Array<unknown>) => boolean;
-    stdin.write = ((chunk: unknown, ...rest: Array<unknown>) => {
-      if (typeof chunk === "string" || Buffer.isBuffer(chunk)) pending.input(chunk);
-      return write(chunk, ...rest);
-    }) as typeof stdin.write;
-  }
-  return pending;
+/**
+ * Holds a reattached Claude CLI's output until its continuation turn is attached. Control
+ * responses pass, so the SDK can finish opening the session.
+ */
+const holdClaudeOutput = (
+  source: NodeStream.Readable,
+  released: Promise<void>,
+): NodeStream.Readable => {
+  const gated = new NodeStream.PassThrough();
+  const held: Array<string> = [];
+  let open = false;
+  let tail = "";
+  source.on("data", (chunk: Buffer) => {
+    const lines = (tail + chunk.toString()).split("\n");
+    tail = lines.pop() ?? "";
+    for (const line of lines) {
+      if (open || line.includes('"type":"control_response"')) gated.write(`${line}\n`);
+      else held.push(`${line}\n`);
+    }
+  });
+  source.on("end", () => {
+    if (tail.length > 0 && open) gated.write(tail);
+    else if (tail.length > 0) held.push(tail);
+    if (open) gated.end();
+  });
+  void released.then(() => {
+    open = true;
+    for (const line of held.splice(0)) gated.write(line);
+    if (source.readableEnded) gated.end();
+  });
+  return gated;
 };
 
 const decodeLine = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
@@ -103,16 +116,27 @@ const isRpcResponse = (line: string) => {
   );
 };
 
+const requestId = (line: string): string | undefined => {
+  if (!line.includes('"method"')) return undefined;
+  const message = Option.getOrUndefined(decodeLine(line));
+  return typeof message === "object" && message !== null && "method" in message && "id" in message
+    ? String(message.id)
+    : undefined;
+};
+
 /**
  * Holds a reattached JSON-RPC provider's notifications and requests until its adapter registered
- * the turn they belong to, in their original order. Responses pass, so the adapter can start up.
+ * the turn they belong to, replayed requests first. Responses pass, so the adapter can start up.
+ * Codex re-sends some open requests on `thread/resume`; one that was replayed already is dropped.
  */
 export const holdUntilReleased = <E, R>(
   stdout: Stream.Stream<Uint8Array, E, R>,
   released: Effect.Effect<void>,
+  replay: ReadonlyArray<string>,
 ): Stream.Stream<Uint8Array, E, R> =>
   Stream.suspend(() => {
-    const held: Array<string> = [];
+    const held = [...replay];
+    const replayed = new Set(replay.flatMap((line) => requestId(line) ?? []));
     let open = false;
     const lines = stdout.pipe(
       Stream.decodeText,
@@ -128,6 +152,8 @@ export const holdUntilReleased = <E, R>(
           open = true;
           return held.splice(0);
         }
+        const id = replayed.size === 0 ? undefined : requestId(item.line);
+        if (id !== undefined && replayed.delete(id)) return [];
         if (open || isRpcResponse(item.line)) return [item.line];
         held.push(item.line);
         return [];
@@ -154,14 +180,16 @@ export const keeperBackedHandle = Effect.fn("SessionKeeper.keeperBackedHandle")(
     readonly activity: Effect.Effect<SessionActivity | undefined> | undefined;
   },
 ) {
-  const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
-  const pending = new PendingRequests("jsonrpc");
-  const replay = input.reattach === undefined ? undefined : replayedRequests(input);
+  const context = yield* Effect.context<never>();
+  const runPromise = Effect.runPromiseWith(context);
+  const runSync = Effect.runSyncWith(context);
+  const replay = input.reattach?.pending ?? [];
+  const pending = new PendingRequests();
+  // Replayed requests stay open until answered, so another restart keeps them too.
+  for (const line of replay) pending.output(`${line}\n`);
   const tracked = handle.stdout.pipe(
     Stream.tap((chunk) => Effect.sync(() => pending.output(Buffer.from(chunk)))),
   );
-  const withReplay =
-    replay === undefined ? tracked : Stream.concat(Stream.succeed(new Uint8Array(replay)), tracked);
   // Registered now, so the adapter finds the kept turns before its continuation starts.
   const released =
     input.reattach === undefined
@@ -169,10 +197,11 @@ export const keeperBackedHandle = Effect.fn("SessionKeeper.keeperBackedHandle")(
       : input.keeper.holdReattached(input.providerSessionId, input.reattach.nativeTurnIds);
   const stdout =
     released === undefined
-      ? withReplay
+      ? tracked
       : holdUntilReleased(
-          withReplay,
+          tracked,
           Effect.promise(() => released),
+          replay,
         );
   const stdin = Sink.mapInput(handle.stdin, (chunk: Uint8Array) => {
     pending.input(Buffer.from(chunk));
@@ -186,7 +215,7 @@ export const keeperBackedHandle = Effect.fn("SessionKeeper.keeperBackedHandle")(
     socket: input.socket,
     unit: undefined,
     pending,
-    activity: () => (activity === undefined ? Promise.resolve(undefined) : runPromise(activity)),
+    activity: () => (activity === undefined ? undefined : runSync(activity)),
     exited: runPromise(Effect.ignore(handle.exitCode)).then(() => unregister()),
   });
   return ChildProcessSpawner.makeHandle({

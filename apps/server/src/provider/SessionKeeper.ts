@@ -1,12 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off - Kept sessions are native processes found through unix sockets and record files.
 // @effect-diagnostics globalTimers:off -- A detach waits on a native child's exit and clears its deadline on every path.
 /**
- * Keeps busy provider sessions running across a server restart.
- *
- * With the opt-in, Claude and Codex run under `t3-session-keeper`, which owns the CLI and only
- * copies its stdio. At shutdown a session with work in flight detaches instead of stopping: its
- * keeper keeps the CLI running and holds its output. The next server reattaches it through a
- * continuation run, and replays the provider requests that were still waiting for an answer.
+ * Opt-in: Claude and Codex run under `t3-session-keeper`, which owns the CLI and only copies its
+ * stdio. At shutdown a busy session detaches instead of stopping; its keeper holds the output until
+ * the next server reattaches it through a continuation run.
  */
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
@@ -29,43 +26,42 @@ import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 
-export const KEEP_SESSIONS_ENV = "T3CODE_KEEP_SESSIONS";
-export const SESSION_KEEPER_PATH_ENV = "T3CODE_SESSION_KEEPER_PATH";
+const KEEP_SESSIONS_ENV = "T3CODE_KEEP_SESSIONS";
+const SESSION_KEEPER_PATH_ENV = "T3CODE_SESSION_KEEPER_PATH";
 /** The keeper's exit code after letting go of a session that keeps running. */
-export const DETACHED_EXIT_CODE = 75;
+const DETACHED_EXIT_CODE = 75;
 const DETACH_DEADLINE_MS = 10_000;
+const SHUTDOWN_SIGNALS = ["SIGTERM", "SIGINT"] as const;
 
 /** Whether a launcher exit was a detach, after which its session lives on in the keeper. */
 export const isDetachedExit = (code: number | null, signal: NodeJS.Signals | null) =>
   code === DETACHED_EXIT_CODE || signal === "SIGUSR1";
 
-type Protocol = "claude" | "jsonrpc";
-
 /**
- * Remembers provider requests still waiting for an answer, so a successor can show them again.
- * It only reads the stream.
+ * Remembers JSON-RPC requests a provider still waits on, so a successor can show them again.
+ * It only reads the stream. Claude needs none: its CLI re-sends open prompts on `initialize`.
  */
 export class PendingRequests {
   private readonly open = new Map<string, string>();
   private outputTail = "";
   private inputTail = "";
-  private readonly protocol: Protocol;
-
-  constructor(protocol: Protocol) {
-    this.protocol = protocol;
-  }
+  private inputFrozen = false;
 
   output(chunk: Buffer | string): void {
     this.outputTail = this.scan(this.outputTail + chunk.toString(), (line, message) => {
-      const id = this.requestId(message);
-      if (id !== undefined) this.open.set(id, line);
+      if ("method" in message && "id" in message) this.open.set(String(message.id), line);
     });
   }
 
+  /** Answers written after a detach request never reach the provider, so they no longer count. */
+  freezeInput(): void {
+    this.inputFrozen = true;
+  }
+
   input(chunk: Buffer | string): void {
+    if (this.inputFrozen) return;
     this.inputTail = this.scan(this.inputTail + chunk.toString(), (_line, message) => {
-      const id = this.responseId(message);
-      if (id !== undefined) this.open.delete(id);
+      if (!("method" in message) && "id" in message) this.open.delete(String(message.id));
     });
   }
 
@@ -77,36 +73,14 @@ export class PendingRequests {
     const lines = text.split("\n");
     const tail = lines.pop() ?? "";
     for (const line of lines) {
-      // Cheap filter before parsing: only requests and responses matter here.
-      if (!line.includes(this.protocol === "claude" ? '"control_' : '"id"')) continue;
+      // Cheap filter before parsing: only requests and responses carry an id.
+      if (!line.includes('"id"')) continue;
       const message = Option.getOrUndefined(decodeLine(line));
       if (typeof message === "object" && message !== null) {
         visit(line, message as Record<string, unknown>);
       }
     }
     return tail;
-  }
-
-  private requestId(message: Record<string, unknown>): string | undefined {
-    if (this.protocol === "claude") {
-      return message.type === "control_request" && typeof message.request_id === "string"
-        ? message.request_id
-        : undefined;
-    }
-    return "method" in message && "id" in message ? String(message.id) : undefined;
-  }
-
-  private responseId(message: Record<string, unknown>): string | undefined {
-    if (this.protocol === "claude") {
-      const response = message.response;
-      return message.type === "control_response" &&
-        typeof response === "object" &&
-        response !== null &&
-        typeof (response as { request_id?: unknown }).request_id === "string"
-        ? (response as { request_id: string }).request_id
-        : undefined;
-    }
-    return !("method" in message) && "id" in message ? String(message.id) : undefined;
   }
 }
 
@@ -146,8 +120,10 @@ export interface KeeperBackedSession {
   readonly pid: number;
   readonly socket: string;
   readonly unit: string | undefined;
-  readonly pending: PendingRequests;
-  readonly activity: () => Promise<SessionActivity | undefined>;
+  /** Unanswered JSON-RPC requests, for providers that do not re-send them to a new client. */
+  readonly pending: PendingRequests | undefined;
+  /** Read synchronously, so a shutdown can decide before anything is interrupted. */
+  readonly activity: () => SessionActivity | undefined;
   readonly exited: Promise<void>;
 }
 
@@ -168,6 +144,8 @@ export interface SessionKeeperShape {
     providerSessionId: ProviderSessionId,
     nativeTurnIds: ReadonlyArray<string>,
   ) => Promise<void>;
+  /** Settles once a reattached session's continuation turn is attached; undefined otherwise. */
+  readonly whenReattached: (providerSessionId: ProviderSessionId) => Promise<void> | undefined;
   /** The kept native turns a reattached session continues, taken once, and the release. */
   readonly reattachedTurns: (
     providerSessionId: ProviderSessionId,
@@ -203,7 +181,7 @@ const stopKeeper = (keeperPath: string, socket: string) =>
     NodeChildProcess.execFile(keeperPath, ["stop", socket], () => resolve());
   });
 
-export const make = Effect.gen(function* () {
+const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const continuations = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const keeperPath =
@@ -219,6 +197,7 @@ export const make = Effect.gen(function* () {
     { readonly nativeTurnIds: ReadonlyArray<string>; readonly release: Effect.Effect<void> }
   >();
   const kept = new Map<ProviderSessionId, KeptSession>();
+  const awaitingTurn = new Map<ProviderSessionId, Promise<void>>();
   const keptThreads = new Set<ThreadId>();
 
   // Sessions the previous server kept wait here; keepers nobody recorded end like on a restart.
@@ -245,28 +224,43 @@ export const make = Effect.gen(function* () {
     });
   }
 
-  const detachOne = async (session: KeeperBackedSession) => {
-    const activity = await session.activity();
-    if (activity === undefined || !activity.busy) return undefined;
-    const record: KeptSession = {
-      providerSessionId: session.providerSessionId,
-      driver: session.driver,
-      threadId: activity.threadId,
-      providerThreadId: activity.providerThreadId,
-      socket: session.socket,
-      unit: session.unit ?? null,
-      pending: session.pending.lines(),
-      nativeTurnIds: activity.nativeTurnIds ?? [],
-      continueRun: activity.continueRun ?? true,
-    };
-    const file = NodePath.join(recordsDir, `${hash(session.providerSessionId)}.json`);
-    NodeFS.writeFileSync(file, encodeKeptSession(record), { mode: 0o600 });
-    try {
-      process.kill(session.pid, "SIGUSR1");
-    } catch {
-      NodeFS.rmSync(file, { force: true });
-      return undefined;
+  const detaching = new Map<
+    ProviderSessionId,
+    { session: KeeperBackedSession; activity: SessionActivity }
+  >();
+  // Runs before anything else in shutdown: a teardown must not answer or interrupt kept work.
+  const detachBusyNow = () => {
+    for (const session of sessions.values()) {
+      if (detaching.has(session.providerSessionId)) continue;
+      // Runs inside a signal listener, so one session failing must not stop the others or the exit.
+      try {
+        const activity = session.activity();
+        if (activity === undefined || !activity.busy) continue;
+        process.kill(session.pid, "SIGUSR1");
+        session.pending?.freezeInput();
+        detaching.set(session.providerSessionId, { session, activity });
+      } catch {}
     }
+  };
+  if (keeperPath !== undefined) {
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        for (const signal of SHUTDOWN_SIGNALS) process.prependListener(signal, detachBusyNow);
+      }),
+      () =>
+        Effect.sync(() => {
+          for (const signal of SHUTDOWN_SIGNALS) process.removeListener(signal, detachBusyNow);
+        }),
+    );
+  }
+
+  const recordDetached = async ({
+    session,
+    activity,
+  }: {
+    readonly session: KeeperBackedSession;
+    readonly activity: SessionActivity;
+  }) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const detached = await Promise.race([
       session.exited.then(() => true),
@@ -275,9 +269,23 @@ export const make = Effect.gen(function* () {
       }),
     ]);
     clearTimeout(timer);
-    // A launcher that never let go ends with this server, so the record must not outlive it.
-    if (!detached) NodeFS.rmSync(file, { force: true });
-    return detached ? activity.threadId : undefined;
+    // A launcher that never let go ends with this server.
+    if (!detached) return undefined;
+    // Only now is the list final: requests the CLI sent until it let go still wait for an answer.
+    const record: KeptSession = {
+      providerSessionId: session.providerSessionId,
+      driver: session.driver,
+      threadId: activity.threadId,
+      providerThreadId: activity.providerThreadId,
+      socket: session.socket,
+      unit: session.unit ?? null,
+      pending: session.pending?.lines() ?? [],
+      nativeTurnIds: activity.nativeTurnIds ?? [],
+      continueRun: activity.continueRun ?? true,
+    };
+    const file = NodePath.join(recordsDir, `${hash(session.providerSessionId)}.json`);
+    NodeFS.writeFileSync(file, encodeKeptSession(record), { mode: 0o600 });
+    return activity.threadId;
   };
 
   return SessionKeeper.of({
@@ -298,7 +306,8 @@ export const make = Effect.gen(function* () {
     },
     detachBusy: Effect.promise(async () => {
       if (keeperPath === undefined) return keptThreads;
-      const detached = await Promise.all([...sessions.values()].map(detachOne));
+      detachBusyNow();
+      const detached = await Promise.all([...detaching.values()].map(recordDetached));
       for (const threadId of detached) if (threadId !== undefined) keptThreads.add(threadId);
       return keptThreads;
     }).pipe(Effect.withSpan("SessionKeeper.detachBusy")),
@@ -308,9 +317,17 @@ export const make = Effect.gen(function* () {
       const released = new Promise<void>((resolve) => {
         release = resolve;
       });
-      reattached.set(providerSessionId, { nativeTurnIds, release: Effect.sync(() => release()) });
+      awaitingTurn.set(providerSessionId, released);
+      reattached.set(providerSessionId, {
+        nativeTurnIds,
+        release: Effect.sync(() => {
+          awaitingTurn.delete(providerSessionId);
+          release();
+        }),
+      });
       return released;
     },
+    whenReattached: (providerSessionId) => awaitingTurn.get(providerSessionId),
     reattachedTurns: (providerSessionId) => {
       const turns = reattached.get(providerSessionId);
       reattached.delete(providerSessionId);

@@ -474,12 +474,12 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           cause: "Server runtime is shutting down.",
         }),
       );
+      // Before anything stops or interrupts turns: busy sessions keep running in their keepers.
+      if (sessionKeeper !== undefined) yield* sessionKeeper.detachBusy;
       const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
       if (workerFiber !== null) {
         yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
       }
-      // Before anything stops providers: busy sessions keep running in their keepers.
-      if (sessionKeeper !== undefined) yield* sessionKeeper.detachBusy;
       yield* providerRuntimeRecovery.prepareForShutdown.pipe(
         Effect.ensuring(providerSessions.shutdown),
       );

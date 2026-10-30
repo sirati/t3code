@@ -72,10 +72,7 @@ export const reloadCommand = Command.make("reload", {
         onNone: () => ({ command: process.execPath, args: [process.argv[1] ?? ""], env }),
         onSome: (command) => ({ command, args: [], env }),
       });
-      const result = yield* sendReloadRequest(
-        handoverSocketPath(config.stateDir),
-        request,
-      );
+      const result = yield* sendReloadRequest(handoverSocketPath(config.stateDir), request);
       if (!result.ok) return yield* new ReloadError({ message: result.error });
       yield* Console.log("The server was replaced.");
     }),

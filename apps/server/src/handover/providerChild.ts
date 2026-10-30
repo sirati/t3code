@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Provider stdio is handed between servers as native stream handles.
-import { EventEmitter, once } from "node:events";
+import * as NodeEvents from "node:events";
 import type * as NodeChildProcess from "node:child_process";
 import type * as NodeNet from "node:net";
 import * as NodeStream from "node:stream";
@@ -32,7 +32,7 @@ type Source =
  * time, which is how every provider protocol is read anyway, so a server can stop at a line
  * boundary and hand the process to its successor.
  */
-export class ProviderChild extends EventEmitter {
+export class ProviderChild extends NodeEvents.EventEmitter {
   readonly pid: number | undefined;
   readonly stdin: NodeStream.Writable;
   readonly stdout = new NodeStream.PassThrough();
@@ -98,14 +98,16 @@ export class ProviderChild extends EventEmitter {
     this.provisional = false;
     if (this.reading || this.detached) return;
     this.reading = true;
-    const stdout = this.source.kind === "spawned" ? this.source.child.stdout : this.source.streams.stdout;
+    const stdout =
+      this.source.kind === "spawned" ? this.source.child.stdout : this.source.streams.stdout;
     stdout?.on("data", this.forward);
     stdout?.on("end", this.finish);
     // A stream paused by a predecessor's detach stays paused until resumed explicitly.
     stdout?.resume();
     // A detach stopped libuv underneath the stream, which never asks for those reads again itself.
-    const handle = (stdout as unknown as { _handle?: { reading?: boolean; readStart?: () => number } })
-      ?._handle;
+    const handle = (
+      stdout as unknown as { _handle?: { reading?: boolean; readStart?: () => number } }
+    )?._handle;
     if (handle?.reading === false) {
       handle.reading = true;
       handle.readStart?.();
@@ -187,13 +189,14 @@ export class ProviderChild extends EventEmitter {
       buffered.push(chunk);
     }
     // Same tick as the drain: pausing alone lets libuv keep filling a buffer the successor never sees.
-    const handle = (stdout as unknown as { _handle?: { reading?: boolean; readStop?: () => number } })
-      ._handle;
+    const handle = (
+      stdout as unknown as { _handle?: { reading?: boolean; readStop?: () => number } }
+    )._handle;
     handle?.readStop?.();
     // Node only restarts reads it believes stopped, which a rollback onto this socket needs.
     if (handle !== undefined) handle.reading = false;
     this.detached = true;
-    if (stdin.writableLength > 0) await once(stdin, "drain");
+    if (stdin.writableLength > 0) await new Promise((resolve) => stdin.once("drain", resolve));
     const pending = Buffer.concat(buffered);
     this.tail = Buffer.alloc(0);
     return {
@@ -217,7 +220,8 @@ export class ProviderChild extends EventEmitter {
         : chunk.subarray(0, end + 1);
     this.tail = Buffer.from(chunk.subarray(end + 1));
     if (this.stdout.write(complete)) return;
-    const source = this.source.kind === "spawned" ? this.source.child.stdout : this.source.streams.stdout;
+    const source =
+      this.source.kind === "spawned" ? this.source.child.stdout : this.source.streams.stdout;
     source?.pause();
     this.stdout.once("drain", () => {
       if (!this.detached) source?.resume();

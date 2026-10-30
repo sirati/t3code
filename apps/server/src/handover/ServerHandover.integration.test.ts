@@ -1,13 +1,17 @@
 // @effect-diagnostics nodeBuiltinImport:off - Runs real server processes that hand native handles to each other.
 import * as NodeChildProcess from "node:child_process";
-import { once } from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "@effect/vitest";
+
+const next = (
+  emitter: { once(event: string, listener: (...args: Array<unknown>) => void): unknown },
+  event: string,
+) => new Promise<Array<unknown>>((resolve) => emitter.once(event, (...args) => resolve(args)));
 
 import { handoverSocketPath, type ReloadResult } from "./ServerHandover.ts";
 
@@ -31,7 +35,7 @@ afterEach(() => {
 
 const startServer = () => {
   const stateDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-handover-"));
-  const env = { ...process.env, T3_TEST_STATE_DIR: stateDir };
+  const env: NodeJS.ProcessEnv = { ...process.env, T3_TEST_STATE_DIR: stateDir };
   delete env.XDG_RUNTIME_DIR;
   delete env.NOTIFY_SOCKET;
   const server = NodeChildProcess.spawn(process.execPath, [FIXTURE], {
@@ -42,7 +46,7 @@ const startServer = () => {
   // Successors inherit this stdout, so every server in the chain reports here.
   const reports = NodeReadline.createInterface({ input: server.stdout });
   const serving = async (): Promise<Serving> => {
-    const [line] = (await once(reports, "line")) as [string];
+    const [line] = (await next(reports, "line")) as [string];
     const report = JSON.parse(line) as Serving;
     started.push(report.serving, report.provider);
     return report;
@@ -87,9 +91,11 @@ describe("server handover", () => {
     const second = await successor;
     expect(second.serving).not.toBe(first.serving);
     expect(second.provider).toBe(first.provider);
-    expect(await ask(first.port)).toBe(`${second.serving} ${first.provider} echo-${second.serving}`);
+    expect(await ask(first.port)).toBe(
+      `${second.serving} ${first.provider} echo-${second.serving}`,
+    );
 
-    const predecessorExit = once(server, "exit");
+    const predecessorExit = next(server, "exit");
     process.kill(first.provider, "SIGTERM");
     await predecessorExit;
   });

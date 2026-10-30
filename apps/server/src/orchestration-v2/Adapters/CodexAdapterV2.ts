@@ -1540,7 +1540,8 @@ export const layerAppServerClientFactory: Layer.Layer<
           const unregister = registry.registerProcess({
             key,
             child,
-            snapshot: async () => ((await runPromise(idleForHandover)) ? { fingerprint } : undefined),
+            snapshot: async () =>
+              (await runPromise(idleForHandover)) ? { fingerprint } : undefined,
           });
           child.once("exit", unregister);
           return providerChildHandle(child);

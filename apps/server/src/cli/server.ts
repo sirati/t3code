@@ -13,7 +13,7 @@ import { runServer } from "../server.ts";
 import { type CliServerFlags, resolveServerConfig, sharedServerCommandFlags } from "./config.ts";
 
 /** Set by service definitions that reload the server in place instead of restarting it. */
-export const RELOADABLE_ENV = "T3CODE_RELOADABLE";
+const RELOADABLE_ENV = "T3CODE_RELOADABLE";
 
 const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
 
@@ -36,15 +36,14 @@ const runServerCommand = Effect.fn("server.runServerCommand")(function* (
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveServerConfig(flags, logLevel, options);
   const run = runServer.pipe(Effect.provideService(ServerConfig.ServerConfig, config));
-  const reloadable =
-    process.env[RELOADABLE_ENV] === "1" || process.env[HANDOVER_ENV] === "1";
+  const reloadable = process.env[RELOADABLE_ENV] === "1" || process.env[HANDOVER_ENV] === "1";
   // Providers must not inherit the opt-in; a reload passes the service's environment again.
   delete process.env[RELOADABLE_ENV];
   if (
     options?.replaceable === true &&
     reloadable &&
     config.mode !== "desktop" &&
-    process.platform !== "win32"
+    (yield* HostProcess.Platform) !== "win32"
   ) {
     return yield* serveReplaceable(run, config.stateDir);
   }

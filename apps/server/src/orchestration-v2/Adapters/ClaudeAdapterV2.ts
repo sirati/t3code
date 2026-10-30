@@ -340,7 +340,7 @@ export function spawnClaudeProcessGroup(
   return watchClaudeProcessGroup(startClaudeProcessGroup(options), onExit) as ClaudeSpawnedProcess;
 }
 
-export function startClaudeProcessGroup(options: ClaudeSpawnOptions): NodeChildProcess.ChildProcess {
+function startClaudeProcessGroup(options: ClaudeSpawnOptions): NodeChildProcess.ChildProcess {
   return NodeChildProcess.spawn(
     "/bin/sh",
     ["-c", CLAUDE_GROUP_WATCH_SCRIPT, "t3-claude", options.command, ...options.args],
@@ -354,8 +354,11 @@ export function startClaudeProcessGroup(options: ClaudeSpawnOptions): NodeChildP
   );
 }
 
-export function watchClaudeProcessGroup<
-  Child extends { readonly pid?: number | undefined; once(event: "exit", listener: () => void): unknown },
+function watchClaudeProcessGroup<
+  Child extends {
+    readonly pid?: number | undefined;
+    once(event: "exit", listener: () => void): unknown;
+  },
 >(child: Child, onExit?: () => void): Child {
   child.once("exit", () => {
     try {
@@ -379,7 +382,7 @@ const CLAUDE_VOLATILE_LAUNCH_KEYS = new Set([
 ]);
 
 /** A running CLI can only serve a query its launch options already match; the rest is per query. */
-export function claudeLaunchFingerprint(options: object): string {
+function claudeLaunchFingerprint(options: object): string {
   return JSON.stringify(options, (key, value: unknown) =>
     typeof value === "function" || CLAUDE_VOLATILE_LAUNCH_KEYS.has(key) ? undefined : value,
   );
@@ -417,7 +420,8 @@ const retireAdoptedClaudeProcess = Effect.fn("ClaudeAdapterV2.retireAdoptedProce
   yield* exited.pipe(
     Effect.timeoutOrElse({
       duration: "5 seconds",
-      orElse: () => signal("SIGKILL").pipe(Effect.andThen(exited.pipe(Effect.timeout("5 seconds")))),
+      orElse: () =>
+        signal("SIGKILL").pipe(Effect.andThen(exited.pipe(Effect.timeout("5 seconds")))),
     }),
     Effect.ignore,
   );
@@ -1080,8 +1084,12 @@ export const layerQueryRunner: Layer.Layer<
           const stopScope =
             unit === undefined ? undefined : () => void runFork(agentScope.stop(unit));
           const idleForHandover = input.idleForHandover ?? Effect.succeed(false);
-          const spawnHandoverProcess = (spawnOptions: ClaudeSpawnOptions, registry: ServerHandoverShape) => {
-            const child = adopted ?? ProviderChild.fromSpawned(startClaudeProcessGroup(spawnOptions));
+          const spawnHandoverProcess = (
+            spawnOptions: ClaudeSpawnOptions,
+            registry: ServerHandoverShape,
+          ) => {
+            const child =
+              adopted ?? ProviderChild.fromSpawned(startClaudeProcessGroup(spawnOptions));
             adopted = undefined;
             watchClaudeProcessGroup(child, stopScope);
             const unregister = registry.registerProcess({

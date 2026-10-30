@@ -83,7 +83,7 @@ export interface IncomingProcess {
  * A listener received over IPC. Node starts accepting on it immediately, so connections queue
  * here until a server takes the handle over.
  */
-export class HeldListener {
+class HeldListener {
   private readonly queued: Array<NodeNet.Socket> = [];
   private target: ((socket: NodeNet.Socket) => void) | undefined;
 
@@ -301,7 +301,9 @@ const notifyMainPid = async (): Promise<void> => {
   await run("systemd-notify", [`--pid=${process.pid}`]);
   // A main PID systemd did not take means the service stops when the predecessor exits.
   const cgroup = NodeFS.readFileSync("/proc/self/cgroup", "utf8");
-  const unit = [...(cgroup.trim().split("\n").at(-1) ?? "").matchAll(/\/([^/]+\.service)(?=\/|$)/g)].at(-1)?.[1];
+  const unit = [
+    ...(cgroup.trim().split("\n").at(-1) ?? "").matchAll(/\/([^/]+\.service)(?=\/|$)/g),
+  ].at(-1)?.[1];
   if (unit === undefined) throw new Error("This process is not in a systemd service.");
   const scope = cgroup.includes("/user@") ? ["--user"] : [];
   for (let attempt = 0; attempt < 10; attempt++) {
@@ -396,11 +398,15 @@ const handOver = async (
       return value === undefined ? [] : [[name, value]];
     }),
   );
-  const successor = NodeChildProcess.spawn(request.command, [...request.args, ...process.argv.slice(2)], {
-    cwd: process.cwd(),
-    env: { ...request.env, ...serviceContext, [HANDOVER_ENV]: "1" },
-    stdio: ["ignore", "inherit", "inherit", "ipc"],
-  });
+  const successor = NodeChildProcess.spawn(
+    request.command,
+    [...request.args, ...process.argv.slice(2)],
+    {
+      cwd: process.cwd(),
+      env: { ...request.env, ...serviceContext, [HANDOVER_ENV]: "1" },
+      stdio: ["ignore", "inherit", "inherit", "ipc"],
+    },
+  );
   let echoed: HeldListener;
   try {
     await waitFor(successor, "ready", SUCCESSOR_READY_DEADLINE_MS);

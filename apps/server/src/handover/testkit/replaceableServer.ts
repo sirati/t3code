@@ -17,7 +17,9 @@ const runServer = Effect.gen(function* () {
   const incoming = handover.takeProcess("cat");
   const child =
     incoming?.child ??
-    ProviderChild.fromSpawned(NodeChildProcess.spawn("cat", [], { stdio: ["pipe", "pipe", "ignore"] }));
+    ProviderChild.fromSpawned(
+      NodeChildProcess.spawn("cat", [], { stdio: ["pipe", "pipe", "ignore"] }),
+    );
   handover.registerProcess({ key: "cat", child, snapshot: async () => ({}) });
   const lines: Array<(line: string) => void> = [];
   let buffered = "";
@@ -46,7 +48,10 @@ const runServer = Effect.gen(function* () {
   handover.registerListener(server);
   const address = server.address() as NodeNet.AddressInfo;
   yield* handover.markServing;
-  process.stdout.write(`${JSON.stringify({ serving: process.pid, port: address.port, provider: child.pid })}\n`);
+  const serving = { serving: process.pid, port: address.port, provider: child.pid };
+  // @effect-diagnostics-next-line preferSchemaOverJson:off - A test report read by the integration test.
+  const report = JSON.stringify(serving);
+  process.stdout.write(`${report}\n`);
   if (process.env.T3_TEST_FAIL_AFTER_TAKEOVER === "1") process.exit(3);
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {

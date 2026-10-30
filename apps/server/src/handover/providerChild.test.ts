@@ -1,8 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off - Exercises native child stdio handles.
 import * as NodeChildProcess from "node:child_process";
-import { once } from "node:events";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "@effect/vitest";
+
+const next = (
+  emitter: { once(event: string, listener: (...args: Array<unknown>) => void): unknown },
+  event: string,
+) => new Promise<Array<unknown>>((resolve) => emitter.once(event, (...args) => resolve(args)));
 
 import { ProviderChild } from "./providerChild.ts";
 
@@ -14,7 +18,7 @@ const spawnCat = () => {
   return child;
 };
 
-const nextChunk = async (child: ProviderChild) => String((await once(child.stdout, "data"))[0]);
+const nextChunk = async (child: ProviderChild) => String((await next(child.stdout, "data"))[0]);
 
 afterEach(() => {
   for (const child of spawned.splice(0)) child.kill("SIGKILL");

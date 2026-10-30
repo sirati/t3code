@@ -24,6 +24,9 @@ const EXIT: u8 = 3;
 const SIGNAL: u8 = 4;
 const DETACH: u8 = 5;
 const DETACHED: u8 = 6;
+/// The first frame on a connection says what it is: a frontend taking over, or a liveness probe.
+const ATTACH: u8 = 7;
+const PROBE: u8 = 8;
 
 /// `launch` and `attach` exit with this after letting go of a session that keeps running.
 const DETACHED_EXIT_CODE: i32 = 75;
@@ -261,8 +264,15 @@ fn serve(socket: &str, command: &[String]) -> ! {
     {
         let keeper = Arc::clone(&keeper);
         thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                keeper.attach(stream);
+            for mut stream in listener.incoming().flatten() {
+                let keeper = Arc::clone(&keeper);
+                thread::spawn(move || match read_frame(&mut stream) {
+                    Some((ATTACH, _)) => keeper.attach(stream),
+                    Some((PROBE, _)) => {
+                        let _ = write_frame(&mut stream, PROBE, &[]);
+                    }
+                    _ => {}
+                });
             }
         });
     }
@@ -318,7 +328,10 @@ fn catch_signals() -> fs::File {
     }
 }
 
-fn frontend(stream: UnixStream, mut signals: fs::File) -> ! {
+fn frontend(mut stream: UnixStream, mut signals: fs::File) -> ! {
+    if write_frame(&mut stream, ATTACH, &[]).is_err() {
+        fail("cannot attach to the session", 1);
+    }
     let writer = Arc::new(Mutex::new(match stream.try_clone() {
         Ok(writer) => writer,
         Err(error) => fail(&format!("cannot use the session socket: {error}"), 1),
@@ -441,6 +454,7 @@ fn launch(socket: &str, command: &[String], signals: fs::File) -> ! {
 
 fn stop(socket: &str) -> ! {
     let Ok(mut stream) = UnixStream::connect(socket) else { process::exit(0) };
+    let _ = write_frame(&mut stream, ATTACH, &[]);
     let _ = write_frame(&mut stream, SIGNAL, &libc::SIGTERM.to_be_bytes());
     if let Ok(mut escalate) = stream.try_clone() {
         thread::spawn(move || {

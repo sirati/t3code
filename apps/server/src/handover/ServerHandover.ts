@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - A handover passes native listener and stdio handles over Node IPC.
 // @effect-diagnostics globalTimers:off -- Handover deadlines belong to native IPC waits and are cleared on every completion path.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
@@ -17,10 +18,17 @@ import {
 } from "./providerChild.ts";
 
 export const HANDOVER_ENV = "T3CODE_HANDOVER";
-export const HANDOVER_SOCKET_FILE = "handover.sock";
+/** Unix socket paths are capped near 108 bytes, so the socket lives under a short per-user directory. */
+export const handoverSocketPath = (stateDir: string): string => {
+  const runtimeDir = process.env.XDG_RUNTIME_DIR;
+  const name = `t3-handover-${NodeCrypto.createHash("sha256").update(stateDir).digest("hex").slice(0, 16)}.sock`;
+  return NodePath.join(runtimeDir ? runtimeDir : stateDir, name);
+};
 // Neither deadline touches user work: they only end a handover that cannot finish.
 const SUCCESSOR_READY_DEADLINE_MS = 2 * 60_000;
 const SUCCESSOR_TAKEOVER_DEADLINE_MS = 35 * 60_000;
+
+const SERVICE_CONTEXT_ENV = ["NOTIFY_SOCKET", "INVOCATION_ID", "JOURNAL_STREAM"] as const;
 
 type StreamName = "stdin" | "stdout" | "stderr" | "watch";
 const STREAM_NAMES: ReadonlyArray<StreamName> = ["stdin", "stdout", "stderr", "watch"];
@@ -84,7 +92,9 @@ export class HeldListener {
     const handle = (server as unknown as { _handle: { onconnection: unknown } })._handle;
     handle.onconnection = (error: number, clientHandle: unknown) => {
       if (error) return;
-      this.accept(new NodeNet.Socket({ handle: clientHandle, readable: true, writable: true } as never));
+      // Unread, so a forwarded connection still carries its request.
+      const options = { handle: clientHandle, readable: true, writable: true, pauseOnCreate: true };
+      this.accept(new NodeNet.Socket(options as never));
     };
   }
 
@@ -277,13 +287,27 @@ const receiveFromPredecessor = (): Promise<Incoming | undefined> => {
 };
 
 /** Under systemd the successor must become the main process before its predecessor exits. */
-const notifyMainPid = (): Promise<void> => {
-  if (!process.env.NOTIFY_SOCKET) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    NodeChildProcess.execFile("systemd-notify", [`MAINPID=${process.pid}`], (error) =>
-      error ? reject(new Error("systemd did not accept the new main process.", { cause: error })) : resolve(),
+const notifyMainPid = async (): Promise<void> => {
+  if (!process.env.NOTIFY_SOCKET) return;
+  const run = (command: string, args: ReadonlyArray<string>) =>
+    new Promise<string>((resolve, reject) =>
+      NodeChildProcess.execFile(command, args, (error, stdout) =>
+        error ? reject(error) : resolve(stdout),
+      ),
     );
-  });
+  // The MAINPID= variable form is dropped by systemd 262; --pid is honoured.
+  await run("systemd-notify", [`--pid=${process.pid}`]);
+  // A main PID systemd did not take means the service stops when the predecessor exits.
+  const cgroup = NodeFS.readFileSync("/proc/self/cgroup", "utf8");
+  const unit = [...(cgroup.trim().split("\n").at(-1) ?? "").matchAll(/\/([^/]+\.service)(?=\/|$)/g)].at(-1)?.[1];
+  if (unit === undefined) throw new Error("This process is not in a systemd service.");
+  const scope = cgroup.includes("/user@") ? ["--user"] : [];
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const mainPid = await run("systemctl", [...scope, "show", unit, "-p", "MainPID", "--value"]);
+    if (Number(mainPid.trim()) === process.pid) return;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error(`systemd kept another main process for ${unit}.`);
 };
 
 const waitFor = <T extends ToPredecessor["t"]>(
@@ -363,9 +387,16 @@ const handOver = async (
   if (listener === undefined) {
     return { _tag: "Refused", error: new Error("This server has no listener to hand over.") };
   }
+  // The service manager's context belongs to this service, not to whoever ran `t3 reload`.
+  const serviceContext = Object.fromEntries(
+    SERVICE_CONTEXT_ENV.flatMap((name) => {
+      const value = process.env[name];
+      return value === undefined ? [] : [[name, value]];
+    }),
+  );
   const successor = NodeChildProcess.spawn(request.command, [...request.args, ...process.argv.slice(2)], {
     cwd: process.cwd(),
-    env: { ...request.env, [HANDOVER_ENV]: "1" },
+    env: { ...request.env, ...serviceContext, [HANDOVER_ENV]: "1" },
     stdio: ["ignore", "inherit", "inherit", "ipc"],
   });
   let echoed: HeldListener;
@@ -403,6 +434,9 @@ const handOver = async (
     detached.push({ process: candidate, state, streams, spawned });
   }
   registry.handingOver = true;
+  // Stop accepting before teardown: a server shutting down would take connections it never answers.
+  listener.close();
+  (listener as Partial<{ closeIdleConnections: () => void }>).closeIdleConnections?.();
   await stopServer();
 
   try {
@@ -469,8 +503,10 @@ const relayExits = (
 ): Promise<void> =>
   new Promise((resolve) => {
     const waiting = new Set(detached.map((entry) => entry.process.key));
+    // The successor is this process's OS child; it must not keep this relay alive once it is done.
     const finish = () => {
       if (successor.connected) successor.disconnect();
+      successor.unref();
       resolve();
     };
     const forward = (key: string, exit: ProviderChildExit) => {
@@ -479,7 +515,10 @@ const relayExits = (
       if (waiting.size === 0) finish();
     };
     // Without a successor the processes end as they would after any server exit.
-    successor.once("disconnect", resolve);
+    successor.once("disconnect", () => {
+      successor.unref();
+      resolve();
+    });
     if (waiting.size === 0) return finish();
     for (const entry of detached) {
       const key = entry.process.key;
@@ -496,7 +535,7 @@ const listenForReloads = (
   onRequest: (request: ReloadRequest) => Promise<ReloadResult>,
 ): Promise<NodeNet.Server> =>
   new Promise((resolve, reject) => {
-    const path = NodePath.join(stateDir, HANDOVER_SOCKET_FILE);
+    const path = handoverSocketPath(stateDir);
     // This server owns the T3 home, so a socket left here belongs to a server that is gone.
     NodeFS.rmSync(path, { force: true });
     let busy = false;

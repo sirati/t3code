@@ -323,7 +323,11 @@ const layerHttpServer = Layer.unwrap(
           handover.registerListener(server);
           if (inherited !== undefined) {
             server.once("listening", () =>
-              inherited.deliverTo((socket) => server.emit("connection", socket)),
+              inherited.deliverTo((socket) => {
+                server.emit("connection", socket);
+                // Held connections are accepted paused so they can be forwarded unread.
+                socket.resume();
+              }),
             );
           }
         }

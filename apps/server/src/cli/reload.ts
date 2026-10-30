@@ -4,12 +4,11 @@ import * as NodeNet from "node:net";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { Command, Flag, GlobalFlag } from "effect/cli";
 
 import {
-  HANDOVER_SOCKET_FILE,
+  handoverSocketPath,
   type ReloadRequest,
   type ReloadResult,
 } from "../handover/ServerHandover.ts";
@@ -63,7 +62,6 @@ export const reloadCommand = Command.make("reload", {
         startupPresentation: "headless",
         forceAutoBootstrapProjectFromCwd: false,
       });
-      const path = yield* Path.Path;
       const env = Object.fromEntries(
         Object.entries(process.env).filter(
           (entry): entry is [string, string] => entry[1] !== undefined,
@@ -75,7 +73,7 @@ export const reloadCommand = Command.make("reload", {
         onSome: (command) => ({ command, args: [], env }),
       });
       const result = yield* sendReloadRequest(
-        path.join(config.stateDir, HANDOVER_SOCKET_FILE),
+        handoverSocketPath(config.stateDir),
         request,
       );
       if (!result.ok) return yield* new ReloadError({ message: result.error });

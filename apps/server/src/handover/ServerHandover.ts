@@ -19,8 +19,10 @@ import {
 
 export const HANDOVER_ENV = "T3CODE_HANDOVER";
 /** Unix socket paths are capped near 108 bytes, so the socket lives under a short per-user directory. */
-export const handoverSocketPath = (stateDir: string): string => {
-  const runtimeDir = process.env.XDG_RUNTIME_DIR;
+export const handoverSocketPath = (
+  stateDir: string,
+  runtimeDir: string | undefined = process.env.XDG_RUNTIME_DIR,
+): string => {
   const name = `t3-handover-${NodeCrypto.createHash("sha256").update(stateDir).digest("hex").slice(0, 16)}.sock`;
   return NodePath.join(runtimeDir ? runtimeDir : stateDir, name);
 };

@@ -101,6 +101,15 @@ export class ProviderChild extends EventEmitter {
     const stdout = this.source.kind === "spawned" ? this.source.child.stdout : this.source.streams.stdout;
     stdout?.on("data", this.forward);
     stdout?.on("end", this.finish);
+    // A stream paused by a predecessor's detach stays paused until resumed explicitly.
+    stdout?.resume();
+    // A detach stopped libuv underneath the stream, which never asks for those reads again itself.
+    const handle = (stdout as unknown as { _handle?: { reading?: boolean; readStart?: () => number } })
+      ?._handle;
+    if (handle?.reading === false) {
+      handle.reading = true;
+      handle.readStart?.();
+    }
     const pending = this.pending;
     this.pending = Buffer.alloc(0);
     if (pending.length > 0) this.deliver(pending);
@@ -178,7 +187,11 @@ export class ProviderChild extends EventEmitter {
       buffered.push(chunk);
     }
     // Same tick as the drain: pausing alone lets libuv keep filling a buffer the successor never sees.
-    (stdout as unknown as { _handle?: { readStop?: () => number } })._handle?.readStop?.();
+    const handle = (stdout as unknown as { _handle?: { reading?: boolean; readStop?: () => number } })
+      ._handle;
+    handle?.readStop?.();
+    // Node only restarts reads it believes stopped, which a rollback onto this socket needs.
+    if (handle !== undefined) handle.reading = false;
     this.detached = true;
     if (stdin.writableLength > 0) await once(stdin, "drain");
     const pending = Buffer.concat(buffered);

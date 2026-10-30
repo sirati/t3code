@@ -106,6 +106,11 @@ export class ProviderChild extends EventEmitter {
     if (pending.length > 0) this.deliver(pending);
   }
 
+  /** True once this server let go of the process for a successor. */
+  get handedOver(): boolean {
+    return this.detached;
+  }
+
   /** The OS child behind this process, while this server is its parent. */
   get spawned(): NodeChildProcess.ChildProcess | undefined {
     return this.source.kind === "spawned" ? this.source.child : undefined;

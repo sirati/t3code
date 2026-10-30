@@ -66,7 +66,7 @@ export type ReloadResult = { readonly ok: true } | { readonly ok: false; readonl
 export interface HandoverProcess {
   readonly key: string;
   readonly child: ProviderChild;
-  /** Adapter state needed to keep working on the process; read once its output has stopped. */
+  /** Adapter state needed to keep working on the process, or undefined when it cannot move now. */
   readonly snapshot: () => Promise<unknown>;
 }
 
@@ -420,6 +420,8 @@ const handOver = async (
   ];
   for (const candidate of candidates) {
     const state = "snapshot" in candidate ? await candidate.snapshot() : candidate.state;
+    // Work that cannot continue elsewhere stays here and ends with this server, as on a restart.
+    if (state === undefined) continue;
     const spawned = candidate.child.spawned;
     const streams = await candidate.child.detach();
     if (spawned !== undefined) {

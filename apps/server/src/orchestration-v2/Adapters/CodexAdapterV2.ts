@@ -40,6 +40,13 @@ import {
 } from "@t3tools/contracts";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { ServerHandover } from "../../handover/ServerHandover.ts";
+import {
+  ownProviderChild,
+  providerChildHandle,
+  retireProviderChild,
+  spawnProviderChild,
+} from "../../handover/providerChildHandle.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   COMPUTER_USE_TOOL_SOURCE,
@@ -1297,6 +1304,8 @@ export interface CodexAppServerClientFactoryShape {
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly settings: CodexSettings;
     readonly environment: NodeJS.ProcessEnv;
+    /** Whether the session could continue on a successor server right now. */
+    readonly idleForHandover?: Effect.Effect<boolean>;
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"],
     ProviderAdapter.ProviderAdapterOpenSessionError,
@@ -1488,6 +1497,9 @@ export const layerAppServerClientFactory: Layer.Layer<
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const { native: nativeEventLogger } = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
+    // Only a server that can be replaced in place tracks its app-servers for a successor.
+    const handover = Option.getOrUndefined(yield* Effect.serviceOption(ServerHandover));
+    const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
 
     return CodexAppServerClientFactory.of({
       open: Effect.fn("CodexAdapterV2.open")(function* (input) {
@@ -1496,15 +1508,48 @@ export const layerAppServerClientFactory: Layer.Layer<
           ...codexAppServerEnvironment(input.environment),
           ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
         };
-        const command = yield* makeCodexAppServerSpawnCommand({
-          command: input.settings.binaryPath || "codex",
-          args: codexAppServerArgs(
-            resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
-          ),
+        const binary = input.settings.binaryPath || "codex";
+        const args = codexAppServerArgs(
+          resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
+        );
+        const spawnCommand = makeCodexAppServerSpawnCommand({
+          command: binary,
+          args,
           env: environment,
           threadId: input.threadId,
         }).pipe(Effect.provideService(AgentScope, agentScope));
-        const handle = yield* spawner.spawn(command).pipe(
+        const spawnHandoverProcess = Effect.fn("CodexAdapterV2.spawnHandoverProcess")(function* (
+          registry: NonNullable<typeof handover>,
+        ) {
+          // An app-server this session ran on the previous server continues when it launched the same way.
+          const key = `codex:${input.providerSessionId}`;
+          // @effect-diagnostics-next-line preferSchemaOverJson:off - An opaque launch fingerprint, never parsed.
+          const fingerprint = JSON.stringify({ binary, args, environment });
+          const incoming = registry.takeProcess(key);
+          const matches =
+            incoming !== undefined &&
+            typeof incoming.state === "object" &&
+            incoming.state !== null &&
+            Reflect.get(incoming.state, "fingerprint") === fingerprint;
+          if (incoming !== undefined && !matches) yield* retireProviderChild(incoming.child);
+          const child =
+            incoming !== undefined && matches
+              ? yield* ownProviderChild(incoming.child)
+              : yield* spawnProviderChild(yield* spawnCommand);
+          const idleForHandover = input.idleForHandover ?? Effect.succeed(false);
+          const unregister = registry.registerProcess({
+            key,
+            child,
+            snapshot: async () => ((await runPromise(idleForHandover)) ? { fingerprint } : undefined),
+          });
+          child.once("exit", unregister);
+          return providerChildHandle(child);
+        });
+        const handle = yield* (
+          handover === undefined
+            ? spawnCommand.pipe(Effect.flatMap((command) => spawner.spawn(command)))
+            : spawnHandoverProcess(handover)
+        ).pipe(
           Effect.provideService(Scope.Scope, scope),
           Effect.mapError(
             (cause) =>
@@ -1646,7 +1691,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
+        // The session's turn state exists only once its client is open, so the check reads it lazily.
+        let idleForHandover: Effect.Effect<boolean> = Effect.succeed(false);
         const client = yield* clientFactory.open({
+          idleForHandover: Effect.suspend(() => idleForHandover),
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
@@ -6716,6 +6764,35 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ),
         };
 
+        const pendingBackgroundWork = Effect.gen(function* () {
+          for (const items of (yield* Ref.get(runningCommandItemsByTurn)).values()) {
+            if (items.size > 0) {
+              return true;
+            }
+          }
+          for (const items of (yield* Ref.get(runningDynamicToolsByTurn)).values()) {
+            if (items.size > 0) {
+              return true;
+            }
+          }
+          if ((yield* Ref.get(pendingMcpAppCaptures)).size > 0) {
+            return true;
+          }
+          for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
+            if (subagent.task.status === "running") {
+              return true;
+            }
+          }
+          return false;
+        });
+        // A session can move to a successor only between turns, with nothing waiting on its process.
+        idleForHandover = Effect.gen(function* () {
+          if ((yield* Ref.get(activeTurns)).size > 0) return false;
+          if ((yield* Ref.get(pendingRootTurns)).size > 0) return false;
+          if ((yield* Ref.get(pendingSubagentTurns)).size > 0) return false;
+          if ((yield* Ref.get(pendingRuntimeRequests)).size > 0) return false;
+          return !(yield* pendingBackgroundWork);
+        });
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
           instanceId: adapterOptions.instanceId,
           driver: CODEX_PROVIDER,
@@ -6724,27 +6801,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           events: Stream.fromEffectRepeat(Queue.take(events)),
           canReuseContextUsage: canReuseCodexContextUsage,
           // Idle release can beat delayed subagent resumes: Codex reports them completed between turns with no resume-expected signal.
-          hasPendingBackgroundWork: Effect.gen(function* () {
-            for (const items of (yield* Ref.get(runningCommandItemsByTurn)).values()) {
-              if (items.size > 0) {
-                return true;
-              }
-            }
-            for (const items of (yield* Ref.get(runningDynamicToolsByTurn)).values()) {
-              if (items.size > 0) {
-                return true;
-              }
-            }
-            if ((yield* Ref.get(pendingMcpAppCaptures)).size > 0) {
-              return true;
-            }
-            for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
-              if (subagent.task.status === "running") {
-                return true;
-              }
-            }
-            return false;
-          }),
+          hasPendingBackgroundWork: pendingBackgroundWork,
           hasPendingBackgroundWorkForThread: Effect.fn(
             "CodexAdapterV2.hasPendingBackgroundWorkForThread",
           )(function* (providerThread) {

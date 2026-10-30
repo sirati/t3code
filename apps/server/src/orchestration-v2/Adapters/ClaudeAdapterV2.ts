@@ -58,6 +58,8 @@ import * as NodeUtil from "node:util";
 import { parseCliArgs } from "@t3tools/shared/cliArgs";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { ProviderChild } from "../../handover/providerChild.ts";
+import { ServerHandover, type ServerHandoverShape } from "../../handover/ServerHandover.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import {
@@ -334,7 +336,12 @@ export function spawnClaudeProcessGroup(
   options: ClaudeSpawnOptions,
   onExit?: () => void,
 ): ClaudeSpawnedProcess {
-  const child = NodeChildProcess.spawn(
+  // Node's typings make stdin and stdout nullable once stdio has a fourth entry; both are pipes.
+  return watchClaudeProcessGroup(startClaudeProcessGroup(options), onExit) as ClaudeSpawnedProcess;
+}
+
+function startClaudeProcessGroup(options: ClaudeSpawnOptions): NodeChildProcess.ChildProcess {
+  return NodeChildProcess.spawn(
     "/bin/sh",
     ["-c", CLAUDE_GROUP_WATCH_SCRIPT, "t3-claude", options.command, ...options.args],
     {
@@ -345,15 +352,80 @@ export function spawnClaudeProcessGroup(
       detached: true,
     },
   );
+}
+
+function watchClaudeProcessGroup<
+  Child extends {
+    readonly pid?: number | undefined;
+    once(event: "exit", listener: () => void): unknown;
+  },
+>(child: Child, onExit?: () => void): Child {
   child.once("exit", () => {
     try {
       signalProcessGroup(child.pid ?? 0, "SIGKILL");
     } catch {}
     onExit?.();
   });
-  // Node's typings make stdin and stdout nullable once stdio has a fourth entry; both are pipes.
-  return child as ClaudeSpawnedProcess;
+  return child;
 }
+
+const CLAUDE_VOLATILE_LAUNCH_KEYS = new Set([
+  "abortController",
+  "env",
+  "forkSession",
+  "mcpServers",
+  "resume",
+  "resumeSessionAt",
+  "sessionId",
+  "spawnClaudeCodeProcess",
+  "stderr",
+]);
+
+/** A running CLI can only serve a query its launch options already match; the rest is per query. */
+function claudeLaunchFingerprint(options: object): string {
+  return JSON.stringify(options, (key, value: unknown) =>
+    typeof value === "function" || CLAUDE_VOLATILE_LAUNCH_KEYS.has(key) ? undefined : value,
+  );
+}
+
+interface ClaudeHandoverState {
+  readonly fingerprint: string;
+  readonly unit: string | undefined;
+}
+
+function claudeHandoverState(state: unknown): ClaudeHandoverState | undefined {
+  if (typeof state !== "object" || state === null) return undefined;
+  const fingerprint = Reflect.get(state, "fingerprint");
+  const unit = Reflect.get(state, "unit");
+  return typeof fingerprint === "string" && (unit === undefined || typeof unit === "string")
+    ? { fingerprint, unit }
+    : undefined;
+}
+
+/** Stops an adopted CLI the way its own server would have before starting a replacement. */
+const retireAdoptedClaudeProcess = Effect.fn("ClaudeAdapterV2.retireAdoptedProcess")(function* (
+  child: ProviderChild,
+) {
+  const exited = Effect.callback<void>((resume) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resume(Effect.void);
+    child.once("exit", () => resume(Effect.void));
+  });
+  const signal = (name: NodeJS.Signals) =>
+    Effect.sync(() => {
+      try {
+        signalProcessGroup(child.pid ?? 0, name);
+      } catch {}
+    });
+  yield* signal("SIGTERM");
+  yield* exited.pipe(
+    Effect.timeoutOrElse({
+      duration: "5 seconds",
+      orElse: () =>
+        signal("SIGKILL").pipe(Effect.andThen(exited.pipe(Effect.timeout("5 seconds")))),
+    }),
+    Effect.ignore,
+  );
+});
 
 export const ClaudeProviderCapabilitiesV2 = {
   sessions: {
@@ -502,6 +574,8 @@ export interface ClaudeAgentSdkQueryOpenInput {
   readonly options: ClaudeAgentSdkQueryOptions;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
+  /** Whether the session could continue on a successor server right now. */
+  readonly idleForHandover?: Effect.Effect<boolean>;
 }
 
 export interface ClaudeAgentSdkQuerySession {
@@ -934,8 +1008,11 @@ export const layerQueryRunner: Layer.Layer<
     const agentScope = yield* AgentScope;
     const platform = yield* HostProcess.Platform;
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
+    const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
     const hostEnvironment = yield* HostProcess.Environment;
     const portDiscovery = yield* PortScanner.PortDiscovery;
+    // Only a server that can be replaced in place tracks its CLIs for a successor.
+    const handover = Option.getOrUndefined(yield* Effect.serviceOption(ServerHandover));
 
     return ClaudeAgentSdkQueryRunner.of({
       allocateSessionId: crypto
@@ -968,9 +1045,23 @@ export const layerQueryRunner: Layer.Layer<
               [PortScanner.AGENT_THREAD_ENV]: input.threadId,
             },
           };
+          // A CLI this session ran on the previous server continues here when it launched the same way.
+          const handoverKey = `claude:${input.providerSessionId}`;
+          const fingerprint = handover === undefined ? "" : claudeLaunchFingerprint(queryOptions);
+          const incoming = handover?.takeProcess(handoverKey);
+          const incomingState = claudeHandoverState(incoming?.state);
+          let adopted =
+            incoming !== undefined && incomingState?.fingerprint === fingerprint
+              ? incoming.child
+              : undefined;
+          if (incoming !== undefined && adopted === undefined) {
+            yield* retireAdoptedClaudeProcess(incoming.child);
+            if (incomingState?.unit !== undefined) yield* agentScope.stop(incomingState.unit);
+          }
           // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
           const binaryPath = queryOptions.pathToClaudeCodeExecutable;
           const launch =
+            adopted !== undefined ||
             binaryPath === undefined ||
             CLAUDE_SCRIPT_EXTENSIONS.some((ext) => binaryPath.endsWith(ext))
               ? undefined
@@ -989,13 +1080,35 @@ export const layerQueryRunner: Layer.Layer<
                   pathToClaudeCodeExecutable: launch.command,
                   executableArgs: [...launch.args, ...(queryOptions.executableArgs ?? [])],
                 };
-          const unit = launch?.unit;
+          const unit = adopted !== undefined ? incomingState?.unit : launch?.unit;
           const stopScope =
             unit === undefined ? undefined : () => void runFork(agentScope.stop(unit));
+          const idleForHandover = input.idleForHandover ?? Effect.succeed(false);
+          const spawnHandoverProcess = (
+            spawnOptions: ClaudeSpawnOptions,
+            registry: ServerHandoverShape,
+          ) => {
+            const child =
+              adopted ?? ProviderChild.fromSpawned(startClaudeProcessGroup(spawnOptions));
+            adopted = undefined;
+            watchClaudeProcessGroup(child, stopScope);
+            const unregister = registry.registerProcess({
+              key: handoverKey,
+              child,
+              snapshot: async () =>
+                (await runPromise(idleForHandover)) ? { fingerprint, unit } : undefined,
+            });
+            child.once("exit", unregister);
+            return child as unknown as ClaudeSpawnedProcess;
+          };
           const spawnProcess =
             options.spawnClaudeCodeProcess ??
             ((spawnOptions: ClaudeSpawnOptions) => {
-              if (platform !== "win32") return spawnClaudeProcessGroup(spawnOptions, stopScope);
+              if (platform !== "win32") {
+                return handover === undefined
+                  ? spawnClaudeProcessGroup(spawnOptions, stopScope)
+                  : spawnHandoverProcess(spawnOptions, handover);
+              }
               const child = NodeChildProcess.spawn(spawnOptions.command, spawnOptions.args, {
                 cwd: spawnOptions.cwd,
                 env: spawnOptions.env,
@@ -9950,6 +10063,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               threadId: turnInput.threadId,
               providerSessionId: input.providerSessionId,
               options: queryOptions,
+              idleForHandover,
             })
             .pipe(
               Effect.onError(() =>
@@ -10706,6 +10820,39 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           },
         );
 
+        const pendingBackgroundWork = Effect.gen(function* () {
+          for (const roster of (yield* Ref.get(pendingBackgroundTasksByNativeThread)).values()) {
+            if (roster.size > 0) {
+              return true;
+            }
+          }
+          for (const subagent of (yield* Ref.get(sessionSubagentsByTaskId)).values()) {
+            if (subagent.task.status === "running") {
+              return true;
+            }
+          }
+          const buffers = yield* Ref.get(wakeBuffers);
+          for (const entry of buffers.values()) {
+            if (
+              entry.messages.some(
+                (message) =>
+                  message.type === "user" ||
+                  message.type === "assistant" ||
+                  message.type === "result",
+              )
+            ) {
+              return true;
+            }
+          }
+          return false;
+        });
+        // A session can move to a successor only between turns, with nothing waiting on its process.
+        const idleForHandover = Effect.gen(function* () {
+          if ((yield* Ref.get(activeTurn)) !== null) return false;
+          if ((yield* Ref.get(pendingRuntimeRequests)).size > 0) return false;
+          if ((yield* Ref.get(queryContext))?.stopping === true) return false;
+          return !(yield* pendingBackgroundWork);
+        });
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
           instanceId: adapterOptions.instanceId,
           driver: CLAUDE_PROVIDER,
@@ -10715,32 +10862,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             resolveClaudeCatalogContextWindowTokens(BUNDLED_CLAUDE_MODEL_CATALOG, selection),
           events: Stream.fromEffectRepeat(Queue.take(events)),
           backgroundTasksEndWithProcess: true,
-          hasPendingBackgroundWork: Effect.gen(function* () {
-            for (const roster of (yield* Ref.get(pendingBackgroundTasksByNativeThread)).values()) {
-              if (roster.size > 0) {
-                return true;
-              }
-            }
-            for (const subagent of (yield* Ref.get(sessionSubagentsByTaskId)).values()) {
-              if (subagent.task.status === "running") {
-                return true;
-              }
-            }
-            const buffers = yield* Ref.get(wakeBuffers);
-            for (const entry of buffers.values()) {
-              if (
-                entry.messages.some(
-                  (message) =>
-                    message.type === "user" ||
-                    message.type === "assistant" ||
-                    message.type === "result",
-                )
-              ) {
-                return true;
-              }
-            }
-            return false;
-          }),
+          hasPendingBackgroundWork: pendingBackgroundWork,
           hasPendingBackgroundWorkForThread: Effect.fn(
             "ClaudeAdapterV2.hasPendingBackgroundWorkForThread",
           )(function* (providerThread, options) {

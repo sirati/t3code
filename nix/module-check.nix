@@ -64,6 +64,23 @@ let
       ];
     };
   };
+  reloadSystem = systemConfig {
+    users.users.alice = {
+      isNormalUser = true;
+      group = "users";
+    };
+    services.t3code = {
+      enable = true;
+      user = "alice";
+      seamlessReload = true;
+    };
+  };
+  reloadHome = homeConfig {
+    services.t3code = {
+      enable = true;
+      seamlessReload = true;
+    };
+  };
   disabledSystem = systemConfig { };
   disabledHome = homeConfig { };
   invalidUid = systemConfig {
@@ -106,6 +123,21 @@ assert builtins.elem (builtins.toJSON "EXAMPLE=space \"quote\" \\ $VAR %%h")
 assert
   home.systemd.user.services.t3code.Service.EnvironmentFile
   == [ (builtins.toJSON "/run/secrets/t3 env") ];
+assert !(system.systemd.services.t3code.serviceConfig ? ExecReload);
+assert !(home.systemd.user.services.t3code.Service ? ExecReload);
+assert !(home.systemd.user.services.t3code.Unit ? X-SwitchMethod);
+assert reloadSystem.systemd.services.t3code.reloadIfChanged;
+assert reloadSystem.systemd.services.t3code.serviceConfig.NotifyAccess == "all";
+assert lib.hasInfix (builtins.toJSON "reload")
+  reloadSystem.systemd.services.t3code.serviceConfig.ExecReload;
+assert builtins.elem (builtins.toJSON "T3CODE_RELOADABLE=1")
+  reloadSystem.systemd.services.t3code.serviceConfig.Environment;
+assert reloadHome.systemd.user.services.t3code.Unit.X-SwitchMethod == "reload";
+assert reloadHome.systemd.user.services.t3code.Service.NotifyAccess == "all";
+assert lib.hasInfix (builtins.toJSON "--executable")
+  reloadHome.systemd.user.services.t3code.Service.ExecReload;
+assert builtins.elem (builtins.toJSON "T3CODE_RELOADABLE=1")
+  reloadHome.systemd.user.services.t3code.Service.Environment;
 assert !(lib.all (x: x.assertion) invalidUid.assertions);
 assert !(lib.all (x: x.assertion) invalidNumeric.assertions);
 assert !(lib.all (x: x.assertion) invalid.assertions);

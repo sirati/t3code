@@ -153,6 +153,11 @@ uses Tailscale Serve:
 }
 ```
 
+Set `seamlessReload = true` to have a reload, and a configuration switch, replace
+the running server with the new package in place instead of restarting it; see
+[Reload without restarting](../user/background-service.md#reload-without-restarting).
+`systemctl reload` then runs `t3 reload`, so a stop and start is still a restart.
+
 Both modules accept `package`, `stateDirectory`, `workingDirectory`,
 `pathPackages`, `environment`, `environmentFiles`, and `extraArgs`. For example, `extraArgs = [ "--host"
 "127.0.0.1" "--port" "3000" ];` configures the listener. Tailscale Serve is

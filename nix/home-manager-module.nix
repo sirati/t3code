@@ -20,13 +20,18 @@ let
   ++ cfg.extraArgs;
   escapeExec = value: lib.replaceStrings [ "%" "$" ] [ "%%" "$$" ] (builtins.toJSON value);
   escapeEnvironment = value: lib.replaceStrings [ "%" ] [ "%%" ] (builtins.toJSON value);
-  env = cfg.environment // {
-    PATH = lib.makeBinPath cfg.pathPackages;
-  };
+  reload = import ./reload-service.nix { inherit lib; };
+  env =
+    cfg.environment
+    // reload.environment cfg
+    // {
+      PATH = lib.makeBinPath cfg.pathPackages;
+    };
 in
 {
   options.services.t3code = {
     enable = mkEnableOption "the T3 Code headless server";
+    seamlessReload = reload.option;
     package = mkOption {
       type = types.package;
       default = pkgs.t3code;
@@ -64,7 +69,8 @@ in
         Description = "T3 Code server";
         After = [ "network-online.target" ];
         Wants = [ "network-online.target" ];
-      };
+      }
+      // lib.optionalAttrs cfg.seamlessReload { X-SwitchMethod = "reload"; };
       Install.WantedBy = [ "default.target" ];
       Service = {
         ExecStart = lib.concatMapStringsSep " " escapeExec ([ "${cfg.package}/bin/t3" ] ++ args);
@@ -73,7 +79,8 @@ in
         RestartSec = 5;
         Environment = lib.mapAttrsToList (name: value: escapeEnvironment "${name}=${value}") env;
         EnvironmentFile = map escapeEnvironment cfg.environmentFiles;
-      };
+      }
+      // reload.serviceConfig cfg escapeExec;
     };
   };
 }

@@ -20,13 +20,18 @@ let
   ++ cfg.extraArgs;
   escapeExec = value: lib.replaceStrings [ "%" "$" ] [ "%%" "$$" ] (builtins.toJSON value);
   escapeEnvironment = value: lib.replaceStrings [ "%" ] [ "%%" ] (builtins.toJSON value);
-  env = cfg.environment // {
-    PATH = lib.makeBinPath cfg.pathPackages;
-  };
+  reload = import ./reload-service.nix { inherit lib; };
+  env =
+    cfg.environment
+    // reload.environment cfg
+    // {
+      PATH = lib.makeBinPath cfg.pathPackages;
+    };
 in
 {
   options.services.t3code = {
     enable = mkEnableOption "the T3 Code headless server";
+    seamlessReload = reload.option;
     package = mkOption {
       type = types.package;
       default = pkgs.t3code;
@@ -88,17 +93,20 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
-      serviceConfig = {
-        ExecStart = lib.concatMapStringsSep " " escapeExec ([ "${cfg.package}/bin/t3" ] ++ args);
-        User = cfg.user;
-        WorkingDirectory = lib.replaceStrings [ "%" ] [ "%%" ] cfg.workingDirectory;
-        StateDirectory = lib.mkIf (cfg.stateDirectory == "/var/lib/t3code") "t3code";
-        Environment = lib.mapAttrsToList (name: value: escapeEnvironment "${name}=${value}") env;
-        EnvironmentFile = map escapeEnvironment cfg.environmentFiles;
-        Restart = "on-failure";
-        RestartSec = 5;
-      }
-      // lib.optionalAttrs (cfg.group != null) { Group = cfg.group; };
+      reloadIfChanged = cfg.seamlessReload;
+      serviceConfig =
+        reload.serviceConfig cfg escapeExec
+        // {
+          ExecStart = lib.concatMapStringsSep " " escapeExec ([ "${cfg.package}/bin/t3" ] ++ args);
+          User = cfg.user;
+          WorkingDirectory = lib.replaceStrings [ "%" ] [ "%%" ] cfg.workingDirectory;
+          StateDirectory = lib.mkIf (cfg.stateDirectory == "/var/lib/t3code") "t3code";
+          Environment = lib.mapAttrsToList (name: value: escapeEnvironment "${name}=${value}") env;
+          EnvironmentFile = map escapeEnvironment cfg.environmentFiles;
+          Restart = "on-failure";
+          RestartSec = 5;
+        }
+        // lib.optionalAttrs (cfg.group != null) { Group = cfg.group; };
     };
   };
 }

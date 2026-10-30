@@ -40,6 +40,21 @@ downloaded versions after showing you the list and asking once. Your projects,
 threads, and settings under `~/.t3/userdata` are kept, along with `service.env`
 under T3 home. Pass `--yes` from a script.
 
+## Reload without restarting
+
+On Linux, a server run by the NixOS or Home Manager `services.t3code` module
+with `seamlessReload = true` can be replaced in place:
+`systemctl --user reload t3code` (or `systemctl reload t3code` for a system
+service), and a configuration switch, start the new build and hand it the
+running server's address and its idle Claude and Codex sessions. Those agents
+keep their process and conversation; their
+next turn runs on the new build. Connected windows reconnect by themselves.
+
+A thread whose agent is in the middle of a turn, waiting for an approval, or
+running background work restarts the way it would on a normal restart. If the
+new build fails to start, the old one keeps serving and the reload reports the
+error.
+
 ## Local network access
 
 The service listens on your local network and Tailscale addresses, so the

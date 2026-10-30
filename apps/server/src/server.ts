@@ -90,6 +90,7 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
+import { ServerHandover } from "./handover/ServerHandover.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
 import * as ServerSettings from "./serverSettings.ts";
@@ -304,6 +305,8 @@ const layerRelayClient = Layer.unwrap(
 const layerHttpServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
+    const handover = Option.getOrUndefined(yield* Effect.serviceOption(ServerHandover));
+    const inherited = handover?.listener;
     return NodeHttpServer.layer(
       () => {
         const server = rejectRequestsUntilServing(
@@ -316,9 +319,23 @@ const layerHttpServer = Layer.unwrap(
             }
           });
         }
+        if (handover !== undefined) {
+          handover.registerListener(server);
+          if (inherited !== undefined) {
+            server.once("listening", () =>
+              inherited.deliverTo((socket) => {
+                server.emit("connection", socket);
+                // Held connections are accepted paused so they can be forwarded unread.
+                socket.resume();
+              }),
+            );
+          }
+        }
         return server;
       },
       {
+        // A predecessor's listener keeps its address; `listen` takes the handle in place of binding.
+        ...(inherited === undefined ? {} : { handle: inherited.handle }),
         host: config.host ?? "127.0.0.1",
         port: config.port,
         gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
@@ -781,6 +798,8 @@ const layerMakeServer = Layer.unwrap(
     const config = yield* ServerConfig.ServerConfig;
     // Before anything opens the database: one server per T3 home.
     const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
+    const handover = Option.getOrUndefined(yield* Effect.serviceOption(ServerHandover));
+    const handoverInProgress = () => handover?.isHandingOver() === true;
     const activation = yield* Deferred.make<void>();
     const awaitActivation = Deferred.await(activation);
     const layerActivation = Layer.succeed(ServerActivation.ServerActivation, awaitActivation);
@@ -859,7 +878,8 @@ const layerMakeServer = Layer.unwrap(
               );
             }),
             (configured) =>
-              configured
+              // A successor serves the same port, so Tailscale keeps proxying to it.
+              configured && !handoverInProgress()
                 ? disableTailscaleServe({ servePort: configured.servePort }).pipe(
                     Effect.tap(() =>
                       Effect.logInfo("Tailscale Serve disabled", {
@@ -1079,9 +1099,25 @@ const layerMakeServer = Layer.unwrap(
       withUntracedRequests,
       Layer.tap(() => Deferred.succeed(routesReady, undefined).pipe(Effect.orDie)),
     );
+    const layerHandoverServing =
+      handover === undefined
+        ? Layer.empty
+        : Layer.effectDiscard(
+            Effect.gen(function* () {
+              const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+              yield* startup.awaitCommandReady.pipe(
+                Effect.andThen(handover.markServing),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Server startup failed; it cannot take over", { cause }),
+                ),
+                Effect.forkScoped,
+              );
+            }),
+          );
     const layerServerApplication = Layer.mergeAll(
       layerRoutes,
       layerHttpListening,
+      layerHandoverServing,
       layerRuntimeState.pipe(Layer.provide(layerLauncher)),
       layerTailscaleServe,
       layerCloudDesiredLinkReconcile,

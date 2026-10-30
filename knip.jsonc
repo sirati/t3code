@@ -52,6 +52,8 @@
         "scripts/update-test-shard-weights.ts",
         "scripts/verify-background-live.ts",
         "src/provider/testFixtures/*.mjs",
+        // Started by path from the handover integration test.
+        "src/handover/testkit/replaceableServer.ts",
         // graphqlgen reads its config.
         "graphql.config.ts",
       ],

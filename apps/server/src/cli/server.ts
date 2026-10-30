@@ -7,9 +7,13 @@ import { Command, GlobalFlag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
 import * as ServerConfig from "../config.ts";
+import { HANDOVER_ENV, serveReplaceable } from "../handover/ServerHandover.ts";
 import { awaitLauncherLoss } from "../launcherWatch.ts";
 import { runServer } from "../server.ts";
 import { type CliServerFlags, resolveServerConfig, sharedServerCommandFlags } from "./config.ts";
+
+/** Set by service definitions that reload the server in place instead of restarting it. */
+const RELOADABLE_ENV = "T3CODE_RELOADABLE";
 
 const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
 
@@ -26,11 +30,23 @@ const runServerCommand = Effect.fn("server.runServerCommand")(function* (
     readonly startupPresentation?: ServerConfig.StartupPresentation;
     readonly forceAutoBootstrapProjectFromCwd?: boolean;
     readonly rejectRunningServer?: boolean;
+    readonly replaceable?: boolean;
   },
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveServerConfig(flags, logLevel, options);
   const run = runServer.pipe(Effect.provideService(ServerConfig.ServerConfig, config));
+  const reloadable = process.env[RELOADABLE_ENV] === "1" || process.env[HANDOVER_ENV] === "1";
+  // Providers must not inherit the opt-in; a reload passes the service's environment again.
+  delete process.env[RELOADABLE_ENV];
+  if (
+    options?.replaceable === true &&
+    reloadable &&
+    config.mode !== "desktop" &&
+    (yield* HostProcess.Platform) !== "win32"
+  ) {
+    return yield* serveReplaceable(run, config.stateDir);
+  }
   if (config.mode !== "desktop" || config.desktopBootstrapToken === undefined) return yield* run;
   yield* Effect.sync(() => {
     process.stdout.on("error", ignoreClosedLauncherPipe);
@@ -81,6 +97,7 @@ export const serveCommand = Command.make("serve", { ...sharedServerCommandFlags 
     runServerCommand(flags, {
       startupPresentation: "headless",
       forceAutoBootstrapProjectFromCwd: false,
+      replaceable: true,
     }),
   ),
 );

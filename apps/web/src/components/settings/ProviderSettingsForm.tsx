@@ -114,6 +114,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   ["API key", msg("API key")],
   ["GCP project", msg("GCP project")],
   ["GCP location", msg("GCP location")],
+  ["CLIProxyAPI URL", msg("CLIProxyAPI URL")],
   ["ACP source", msg("ACP source")],
   ["Registry agent ID", msg("Registry agent ID")],
   ["Executable override", msg("Executable override")],
@@ -178,6 +179,12 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   [
     "Region for Gemini Enterprise or Agent Platform.",
     msg("Region for Gemini Enterprise or Agent Platform."),
+  ],
+  [
+    "Base URL of the CLIProxyAPI relay that holds the Google sign-in. Enter its client key as the API key.",
+    msg(
+      "Base URL of the CLIProxyAPI relay that holds the Google sign-in. Enter its client key as the API key.",
+    ),
   ],
   [
     "Custom ACP executable. Leave empty to select automatically.",
@@ -252,6 +259,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   ["Never", msg("Never", { $context: "option, never compact idle threads" })],
   ["Use default", msg("Use default")],
   ["Google account", msg("Google account")],
+  ["Google account via CLIProxyAPI", msg("Google account via CLIProxyAPI")],
   ["Gemini API key", msg("Gemini API key")],
   ["Local command", msg("Local command")],
 ]);

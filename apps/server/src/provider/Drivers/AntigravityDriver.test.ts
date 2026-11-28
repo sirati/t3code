@@ -537,6 +537,52 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
   );
 
   it.effect.skipIf(windowsHost)(
+    "signs in through the CLIProxyAPI relay as a Google account without a browser",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          config: {
+            authMethod: "cliproxy-relay",
+            apiKey: "proxy-client-key",
+            relayUrl: "http://127.0.0.1:8317",
+          },
+          environment: [{ name: "GOOGLE_GEMINI_BASE_URL", value: "http://127.0.0.1:8317" }],
+        });
+        yield* h.refresh();
+        expect((yield* h.instance.snapshot.getSnapshot).auth).toMatchObject({
+          status: "authenticated",
+          type: "cliproxy-relay",
+        });
+        const [launch] = h.launches.filter((entry) => entry.tempDirectory !== undefined);
+        expect(launch?.args).toEqual([
+          "acp",
+          "--gemini-dir",
+          h.profileDirectory,
+          "--app-data-dir",
+          "antigravity-acp",
+          "--cloud_code_endpoint",
+          "http://127.0.0.1:8317",
+          "--disable-telemetry",
+        ]);
+        expect(launch?.environment.USER_INFO_OVERRIDE_URL).toBe(
+          "http://127.0.0.1:8317/oauth2/v2/userinfo",
+        );
+        expect(launch?.environment.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
+        expect(launch?.credentialKeys).toEqual([]);
+        expect(
+          (yield* h.readRequests)
+            .filter((request) => request.method === "auth/login")
+            .map((request) => request.params?.methodId),
+        ).toEqual(["oauth-personal"]);
+        const token = yield* h.fs.readFileString(
+          h.path.join(h.profileDirectory, "antigravity-acp", "antigravity-oauth-token"),
+        );
+        expect(token).toContain('"access_token":"proxy-client-key"');
+        yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
     "refuses to open a session on a PATH executable older than 1.5",
     () =>
       Effect.gen(function* () {

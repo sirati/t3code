@@ -84,7 +84,20 @@ describe("ProviderSettingsForm helpers", () => {
       "gcpLocation",
       "binaryPath",
     ]);
-    expect(keysFor()).toEqual(["authMethod", "apiKey", "gcpProject", "gcpLocation", "binaryPath"]);
+    expect(keysFor({ authMethod: "cliproxy-relay" })).toEqual([
+      "authMethod",
+      "relayUrl",
+      "apiKey",
+      "binaryPath",
+    ]);
+    expect(keysFor()).toEqual([
+      "authMethod",
+      "relayUrl",
+      "apiKey",
+      "gcpProject",
+      "gcpLocation",
+      "binaryPath",
+    ]);
   });
 
   it("does not store a text value its field's schema rejects", () => {

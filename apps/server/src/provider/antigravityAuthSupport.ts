@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 
 import type { AntigravityAuthMethod, ProviderInstanceId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -49,6 +50,24 @@ const ProfileSettingsFile = Schema.Struct({
   ),
 });
 const encodeProfileSettings = Schema.encodeSync(Schema.fromJsonString(ProfileSettingsFile));
+const RelayTokenFile = Schema.Struct({
+  token: Schema.Struct({
+    access_token: Schema.String,
+    token_type: Schema.String,
+    refresh_token: Schema.String,
+    expiry: Schema.String,
+    expires_in: Schema.Number,
+  }),
+  auth_method: Schema.String,
+});
+const encodeRelayToken = Schema.encodeSync(Schema.fromJsonString(RelayTokenFile));
+const decodeStoredRefreshToken = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ token: Schema.Struct({ refresh_token: Schema.String }) })),
+);
+// agy treats a far-future token as signed in and never refreshes it. CLIProxyAPI reads the
+// access token as its client key and holds the real Google sign-in.
+const ANTIGRAVITY_RELAY_REFRESH_TOKEN = "managed-by-cliproxyapi";
+const ANTIGRAVITY_RELAY_TOKEN_EXPIRY = "2099-01-01T00:00:00Z";
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 const isAcpTransportError = Schema.is(AcpErrors.AcpTransportError);
 
@@ -58,6 +77,13 @@ const browserHelperSource =
   `"${ANTIGRAVITY_AUTH_BROWSER_MARKER}"+JSON.stringify(process.argv[1])+"\\n",` +
   `()=>process.exit(0))`;
 const browserPreflightUrl = "https://example.invalid/t3-antigravity-browser-preflight";
+
+// The relay sets its own endpoints; an API-key base URL from the instance must not reach it.
+const relayRemovedEnvironmentKeys = new Set([
+  "GOOGLE_GEMINI_BASE_URL",
+  "CLOUD_CODE_URL",
+  "USER_INFO_OVERRIDE_URL",
+]);
 
 const removedEnvironmentKeys = new Set([
   "GEMINI_API_KEY",
@@ -96,6 +122,7 @@ export interface AntigravityAuthConfig {
   readonly apiKey: string;
   readonly gcpProject: string;
   readonly gcpLocation: string;
+  readonly relayUrl?: string;
 }
 
 const ANTIGRAVITY_PERSONAL_AUTH: AntigravityAuthConfig = {
@@ -104,6 +131,28 @@ const ANTIGRAVITY_PERSONAL_AUTH: AntigravityAuthConfig = {
   gcpProject: "",
   gcpLocation: "",
 };
+
+/** The relay is a Google account sign-in whose calls all go to CLIProxyAPI, which holds the real one. */
+export function antigravityAgentAuthMethod(authMethod: AntigravityAuthMethod) {
+  return authMethod === "cliproxy-relay" ? "oauth-personal" : authMethod;
+}
+
+/** Undefined unless the method is the relay and its URL is a plain http(s) URL. */
+function antigravityRelayBaseUrl(auth: AntigravityAuthConfig): string | undefined {
+  const url =
+    auth.authMethod === "cliproxy-relay" && auth.relayUrl ? URL.parse(auth.relayUrl) : null;
+  if (
+    url === null ||
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    return undefined;
+  }
+  return `${url.origin}${url.pathname.replace(/\/+$/u, "")}`;
+}
 
 export function antigravityAuthUsesBrowser(authMethod: AntigravityAuthMethod): boolean {
   return authMethod === "oauth-personal" || authMethod === "oauth-business";
@@ -119,6 +168,8 @@ export function antigravityAuthLabel(authMethod: AntigravityAuthMethod): string 
       return "Gemini API key";
     case "agent-platform":
       return "Agent Platform";
+    case "cliproxy-relay":
+      return "Google account via CLIProxyAPI";
   }
 }
 
@@ -136,6 +187,12 @@ export function antigravityAuthConfigIssue(auth: AntigravityAuthConfig): string 
       return auth.apiKey || (auth.gcpProject && auth.gcpLocation)
         ? null
         : "Agent Platform needs an API key, or a GCP project and location, in the Antigravity provider settings.";
+    case "cliproxy-relay":
+      return antigravityRelayBaseUrl(auth) === undefined
+        ? "Enter an http(s) CLIProxyAPI URL in the Antigravity provider settings."
+        : auth.apiKey
+          ? null
+          : "Enter the CLIProxyAPI client key as the API key in the Antigravity provider settings.";
   }
 }
 
@@ -149,7 +206,7 @@ function antigravityProfileSettings(auth: AntigravityAuthConfig): string {
     ...(auth.gcpLocation ? { location: auth.gcpLocation } : {}),
   };
   return `${encodeProfileSettings({
-    auth: { type: auth.authMethod },
+    auth: { type: antigravityAgentAuthMethod(auth.authMethod) },
     ...(Object.keys(gcp).length > 0 ? { gcp } : {}),
   })}\n`;
 }
@@ -205,10 +262,17 @@ function antigravityEnvironment(
   auth: AntigravityAuthConfig,
   runtimeTempDirectory?: string,
 ) {
+  const relayBaseUrl = antigravityRelayBaseUrl(auth);
   const environment: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     // Windows treats environment keys as case-insensitive. Remove aliases too.
-    if (!removedEnvironmentKeys.has(key.toUpperCase())) environment[key] = value;
+    const name = key.toUpperCase();
+    if (
+      !removedEnvironmentKeys.has(name) &&
+      !(auth.authMethod === "cliproxy-relay" && relayRemovedEnvironmentKeys.has(name))
+    ) {
+      environment[key] = value;
+    }
   }
   // Put the GCP pair in settings.json because GOOGLE_API_KEY takes precedence in the environment.
   const credential =
@@ -229,9 +293,12 @@ function antigravityEnvironment(
       : {}),
     // The 1.5 CLI ignores AGY_ACP_FORCE_FILE_STORAGE and keeps Google sign-ins in one OS keyring
     // entry for every profile, unless it believes it runs over SSH. Sign-in then uses `--login`.
-    ...(auth.authMethod === "oauth-personal"
+    ...(antigravityAgentAuthMethod(auth.authMethod) === "oauth-personal"
       ? { SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0" }
       : {}),
+    ...(relayBaseUrl === undefined
+      ? {}
+      : { USER_INFO_OVERRIDE_URL: `${relayBaseUrl}/oauth2/v2/userinfo` }),
     GEMINI_HOME: profile.geminiHome,
     AGY_ACP_FORCE_FILE_STORAGE: "1",
     // agy's troubleshooting docs specify "true"; the interactive CLI keeps self-updating with "1".
@@ -401,6 +468,8 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   readonly tempDirectory?: string;
 }) {
   const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
+  const relayIssue = auth.authMethod === "cliproxy-relay" ? antigravityAuthConfigIssue(auth) : null;
+  if (relayIssue !== null) return yield* authSupportError(relayIssue);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -467,7 +536,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     platform,
     geminiHome,
     acpDirectory,
-    tokenPath: path.join(acpDirectory, "acp_token.json"),
+    tokenPath: path.join(acpDirectory, "antigravity-oauth-token"),
     tempDirectory,
     browserCommand,
     ...(caBundlePath === undefined ? {} : { caBundlePath }),
@@ -537,12 +606,58 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         authSupportError("The Antigravity profile settings could not be written."),
       ),
     );
+  if (auth.authMethod === "cliproxy-relay") {
+    // Rewritten on every launch so a changed client key takes effect.
+    yield* writeFileStringAtomically({
+      filePath: profile.tokenPath,
+      contents: `${encodeRelayToken({
+        token: {
+          access_token: auth.apiKey,
+          token_type: "Bearer",
+          refresh_token: ANTIGRAVITY_RELAY_REFRESH_TOKEN,
+          expiry: ANTIGRAVITY_RELAY_TOKEN_EXPIRY,
+          expires_in: 0,
+        },
+        auth_method: "consumer",
+      })}\n`,
+    }).pipe(
+      Effect.andThen(platform === "win32" ? Effect.void : fs.chmod(profile.tokenPath, 0o600)),
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+      Effect.mapError(() => authSupportError("The CLIProxyAPI sign-in could not be written.")),
+    );
+  } else {
+    // Another method must not keep signing in with the relay placeholder.
+    const stored = yield* fs.readFileString(profile.tokenPath).pipe(Effect.option);
+    if (
+      Option.exists(
+        Option.flatMap(stored, decodeStoredRefreshToken),
+        (file) => file.token.refresh_token === ANTIGRAVITY_RELAY_REFRESH_TOKEN,
+      )
+    ) {
+      yield* fs
+        .remove(profile.tokenPath)
+        .pipe(
+          Effect.mapError(() =>
+            authSupportError("The previous CLIProxyAPI sign-in could not be removed."),
+          ),
+        );
+    }
+  }
   yield* linkAntigravityUserConfig({ profileDirectory: geminiHome, userHome, platform });
   if (platform === "win32") {
     yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });
   }
   return profile;
 });
+
+function antigravityRelayArguments(auth: AntigravityAuthConfig): ReadonlyArray<string> {
+  const relayBaseUrl = antigravityRelayBaseUrl(auth);
+  // Telemetry would otherwise carry the placeholder token to Google.
+  return relayBaseUrl === undefined
+    ? []
+    : ["--cloud_code_endpoint", relayBaseUrl, "--disable-telemetry"];
+}
 
 export function buildAntigravityAcpSpawnInput(input: {
   readonly installation: { readonly executablePath: string };
@@ -561,6 +676,7 @@ export function buildAntigravityAcpSpawnInput(input: {
       "--app-data-dir",
       // The CLI joins this beneath gemini-dir, including when the value is absolute.
       "antigravity-acp",
+      ...antigravityRelayArguments(input.auth ?? ANTIGRAVITY_PERSONAL_AUTH),
     ],
     cwd: input.cwd,
     env: antigravityEnvironment(

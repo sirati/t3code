@@ -51,7 +51,7 @@ describe("Antigravity process environment", () => {
     platform: "linux",
     geminiHome: "/t3/userdata/providers/antigravity/profile",
     acpDirectory: "/t3/userdata/providers/antigravity/profile/antigravity-acp",
-    tokenPath: "/t3/userdata/providers/antigravity/profile/antigravity-acp/acp_token.json",
+    tokenPath: "/t3/userdata/providers/antigravity/profile/antigravity-acp/antigravity-oauth-token",
     tempDirectory: "/t3/userdata/providers/antigravity/profile/antigravity-acp/tmp",
     browserCommand: "managed-browser-helper",
   };
@@ -112,15 +112,27 @@ describe("Antigravity process environment", () => {
   });
 
   it("passes only the configured method's credential and keeps the GCP pair out of the environment", () => {
-    const baseEnv = { PATH: "/usr/bin", GOOGLE_API_KEY: "ambient-key" };
-    const spawnFor = (auth: AntigravityAuthConfig) =>
+    const baseEnv = {
+      PATH: "/usr/bin",
+      GOOGLE_API_KEY: "ambient-key",
+      GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:8317",
+    };
+    const launch = (auth: AntigravityAuthConfig) =>
       buildAntigravityAcpSpawnInput({
         installation: { executablePath: "/usr/bin/agy" },
         profile,
         cwd: "/project",
         baseEnv,
         auth,
-      }).env ?? {};
+      });
+    const spawnFor = (auth: AntigravityAuthConfig) => launch(auth).env ?? {};
+    const profileArgs = [
+      "acp",
+      "--gemini-dir",
+      profile.geminiHome,
+      "--app-data-dir",
+      "antigravity-acp",
+    ];
 
     const geminiKey = spawnFor({
       authMethod: "gemini-api-key",
@@ -131,6 +143,34 @@ describe("Antigravity process environment", () => {
     expect(geminiKey.GEMINI_API_KEY).toBe("gemini-secret");
     expect(geminiKey.GOOGLE_API_KEY).toBeUndefined();
     expect(geminiKey.GOOGLE_CLOUD_PROJECT).toBeUndefined();
+    expect(geminiKey.GOOGLE_GEMINI_BASE_URL).toBe("http://127.0.0.1:8317");
+    expect(geminiKey.USER_INFO_OVERRIDE_URL).toBeUndefined();
+    expect(
+      launch({ authMethod: "gemini-api-key", apiKey: "k", gcpProject: "", gcpLocation: "" }).args,
+    ).toEqual(profileArgs);
+
+    // The relay signs agy in as a Google account and sends every Google call to CLIProxyAPI.
+    const relay = launch({
+      authMethod: "cliproxy-relay",
+      apiKey: "proxy-client-key",
+      gcpProject: "",
+      gcpLocation: "",
+      relayUrl: "http://127.0.0.1:8317/",
+    });
+    expect(relay.args).toEqual([
+      ...profileArgs,
+      "--cloud_code_endpoint",
+      "http://127.0.0.1:8317",
+      "--disable-telemetry",
+    ]);
+    expect(relay.env).toMatchObject({
+      SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
+      USER_INFO_OVERRIDE_URL: "http://127.0.0.1:8317/oauth2/v2/userinfo",
+    });
+    for (const key of ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"]) {
+      expect(relay.env?.[key]).toBeUndefined();
+    }
+    expect(JSON.stringify(relay)).not.toContain("proxy-client-key");
 
     const vertexKey = spawnFor({
       authMethod: "agent-platform",
@@ -163,7 +203,8 @@ describe("Antigravity process environment", () => {
       platform: "win32",
       geminiHome: "C:\\state\\providers\\antigravity\\profile",
       acpDirectory: "C:\\state\\providers\\antigravity\\profile\\antigravity-acp",
-      tokenPath: "C:\\state\\providers\\antigravity\\profile\\antigravity-acp\\acp_token.json",
+      tokenPath:
+        "C:\\state\\providers\\antigravity\\profile\\antigravity-acp\\antigravity-oauth-token",
       tempDirectory: "C:\\state\\providers\\antigravity\\profile\\antigravity-acp\\tmp",
       browserCommand: "managed-browser-helper",
     };
@@ -634,6 +675,56 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       yield* fs.writeFileString(profile.tokenPath, "synthetic-token-fixture");
       yield* prepareAntigravityProfile({ profileDirectory: profile.geminiHome });
       expect(yield* fs.readFileString(profile.tokenPath)).toBe("synthetic-token-fixture");
+    }),
+  );
+
+  it.effect("rewrites the CLIProxyAPI sign-in on every launch and drops it for other methods", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+      const prepare = (auth: AntigravityAuthConfig) =>
+        prepareAntigravityProfile({
+          profileDirectory: path.join(temporaryDirectory, "profile"),
+          userHome: path.join(temporaryDirectory, "home"),
+          auth,
+        });
+      const relay = (apiKey: string, relayUrl: string) =>
+        ({
+          authMethod: "cliproxy-relay",
+          apiKey,
+          gcpProject: "",
+          gcpLocation: "",
+          relayUrl,
+        }) satisfies AntigravityAuthConfig;
+
+      const invalid = yield* prepare(relay("first-key", "ftp://127.0.0.1")).pipe(Effect.flip);
+      expect(invalid.detail).toBe(
+        "Enter an http(s) CLIProxyAPI URL in the Antigravity provider settings.",
+      );
+      expect(yield* fs.exists(path.join(temporaryDirectory, "profile"))).toBe(false);
+
+      const profile = yield* prepare(relay("first-key", "http://127.0.0.1:8317"));
+      const ownerOnly = (yield* HostProcess.Platform) !== "win32";
+      if (ownerOnly) yield* fs.chmod(profile.tokenPath, 0o644);
+      yield* prepare(relay("second-key", "http://127.0.0.1:8317"));
+      expect(decodeJson(yield* fs.readFileString(profile.tokenPath))).toEqual({
+        token: {
+          access_token: "second-key",
+          token_type: "Bearer",
+          refresh_token: "managed-by-cliproxyapi",
+          expiry: "2099-01-01T00:00:00Z",
+          expires_in: 0,
+        },
+        auth_method: "consumer",
+      });
+      if (ownerOnly) expect((yield* fs.stat(profile.tokenPath)).mode & 0o777).toBe(0o600);
+      expect(
+        decodeJson(yield* fs.readFileString(path.join(profile.acpDirectory, "settings.json"))),
+      ).toEqual({ auth: { type: "oauth-personal" } });
+
+      yield* prepare({ authMethod: "oauth-personal", apiKey: "", gcpProject: "", gcpLocation: "" });
+      expect(yield* fs.exists(profile.tokenPath)).toBe(false);
     }),
   );
 

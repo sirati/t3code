@@ -880,6 +880,7 @@ export const ANTIGRAVITY_AUTH_METHODS = [
   { value: "oauth-business", label: "Gemini Enterprise" },
   { value: "gemini-api-key", label: "Gemini API key" },
   { value: "agent-platform", label: "Agent Platform (Vertex AI)" },
+  { value: "cliproxy-relay", label: "Google account via CLIProxyAPI" },
 ] as const satisfies ReadonlyArray<ProviderSettingsFormOption>;
 export const AntigravityAuthMethod = Schema.Literals(
   ANTIGRAVITY_AUTH_METHODS.map((method) => method.value),
@@ -919,7 +920,23 @@ export const AntigravitySettings = makeProviderSettingsSchema(
           control: "password",
           placeholder: "Optional",
           clearWhenEmpty: "omit",
-          visibleWhen: { field: "authMethod", values: ["gemini-api-key", "agent-platform"] },
+          visibleWhen: {
+            field: "authMethod",
+            values: ["gemini-api-key", "agent-platform", "cliproxy-relay"],
+          },
+        },
+      }),
+    ),
+    relayUrl: TrimmedString.pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "CLIProxyAPI URL",
+        description:
+          "Base URL of the CLIProxyAPI relay that holds the Google sign-in. Enter its client key as the API key.",
+        providerSettingsForm: {
+          placeholder: "http://127.0.0.1:8317",
+          clearWhenEmpty: "omit",
+          visibleWhen: { field: "authMethod", values: ["cliproxy-relay"] },
         },
       }),
     ),
@@ -961,7 +978,7 @@ export const AntigravitySettings = makeProviderSettingsSchema(
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
-  { order: ["authMethod", "apiKey", "gcpProject", "gcpLocation", "binaryPath"] },
+  { order: ["authMethod", "relayUrl", "apiKey", "gcpProject", "gcpLocation", "binaryPath"] },
 );
 export type AntigravitySettings = typeof AntigravitySettings.Type;
 

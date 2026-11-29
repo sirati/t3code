@@ -43,7 +43,9 @@ Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigr
 
 ## Connect a CLIProxyAPI hub
 
-Open **Settings → Providers → Usage providers → Add hub**, choose the environment, and enter the hub URL and management key. Pools Codex, Claude, and Grok accounts under **Usage → Limits** (including Codex **Use reset**). Configure the provider's endpoint to the same URL if you want threads to display that hub's limits.
+Open **Settings → Providers → Usage providers → Add hub**, choose the environment, and enter the hub URL and management key. Pools Codex, Claude, Grok, and Antigravity accounts under **Usage → Limits** (including Codex **Use reset**). Configure the provider's endpoint to the same URL if you want threads to display that hub's limits.
+
+Antigravity limits come from the hub's Antigravity relay, which keeps the quota the official Antigravity client last fetched; T3 Code never asks Google for them. They appear once Antigravity runs a session through the hub, and show when that client last checked. Older hubs without the relay show no Antigravity limits.
 
 ## Connect an HTTP quota source
 

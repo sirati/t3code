@@ -60,6 +60,7 @@ function fixture(
     upstream?: (request: RequestBody) => { status: number; body: unknown };
     cooldownStatus?: number;
     models?: (name: string) => Response;
+    antigravityQuota?: () => Response;
   } = {},
 ) {
   const requests: Array<{ path: string; body?: RequestBody }> = [];
@@ -77,6 +78,11 @@ function fixture(
           request,
           options.models?.(new URL(request.url).searchParams.get("name")!) ??
             Response.json({}, { status: 404 }),
+        );
+      if (path === "/v8/management/antigravity/quota")
+        return HttpClientResponse.fromWeb(
+          request,
+          options.antigravityQuota?.() ?? Response.json({}, { status: 404 }),
         );
       if (path.endsWith("/auth-files"))
         return HttpClientResponse.fromWeb(
@@ -514,6 +520,201 @@ describe("CLIProxyAPI built-in management API", () => {
     }),
   );
 
+  const antigravityAccount = {
+    id: "antigravity-g@example.com.json",
+    auth_index: "g",
+    provider: "antigravity",
+    email: "g@example.com",
+  };
+  const relayed = (credential: Record<string, unknown>) => () =>
+    Response.json({
+      credentials: [
+        {
+          auth_index: "g",
+          auth_name: antigravityAccount.id,
+          email: "g@example.com",
+          models: { queried_at: null, items: [] },
+          summary: { queried_at: null, groups: [] },
+          credits: { queried_at: null, tier: null, available_credits: null },
+          ...credential,
+        },
+      ],
+    });
+
+  it.effect(
+    "reads Antigravity limits the hub relayed, as of the client's request, without api-call",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-28T12:30:00Z"));
+        const test = fixture({
+          accounts: [antigravityAccount, { ...antigravityAccount, id: "other.json" }],
+          antigravityQuota: relayed({
+            summary: {
+              queried_at: "2026-11-28T10:00:00Z",
+              groups: [
+                {
+                  display_name: "Gemini Models",
+                  description: "Models within this group: Gemini 3 Pro",
+                  buckets: [
+                    {
+                      bucket_id: "gemini-5h",
+                      display_name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remaining_fraction: 0.75,
+                      remaining_amount: null,
+                      reset_time: "2026-11-28T12:00:00Z",
+                      disabled: false,
+                    },
+                    // Untouched: its reset is a full window from the request, not a real refill.
+                    {
+                      bucket_id: "gemini-weekly",
+                      display_name: "Weekly Limit Remaining",
+                      window: "weekly",
+                      remaining_fraction: 1,
+                      remaining_amount: null,
+                      reset_time: "2026-12-05T10:00:30Z",
+                      disabled: false,
+                    },
+                  ],
+                },
+                {
+                  display_name: "Claude and GPT Models",
+                  description: "",
+                  buckets: [
+                    // Google leaves out a zero fraction, so a spent bucket has only its reset.
+                    {
+                      bucket_id: "3p-5h",
+                      display_name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remaining_fraction: null,
+                      remaining_amount: null,
+                      reset_time: "2026-11-28T11:00:00Z",
+                      disabled: false,
+                    },
+                    {
+                      bucket_id: "3p-weekly",
+                      display_name: "Weekly Limit Remaining",
+                      window: "weekly",
+                      remaining_fraction: 1,
+                      remaining_amount: null,
+                      reset_time: null,
+                      disabled: true,
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+        });
+        const [account, other] = yield* (yield* test.api).readAccounts(config);
+        expect(account).toMatchObject({ driver: "antigravity", email: "g@example.com" });
+        expect(account?.usageLimits).toEqual({
+          checkedAt: "2026-11-28T10:00:00.000Z",
+          windows: [
+            {
+              id: "3p-5h",
+              label: "Claude & GPT (shared) · 5-hour",
+              kind: "session",
+              usedPercent: 100,
+              resetsAt: "2026-11-28T11:00:00.000Z",
+              windowDurationMins: 300,
+            },
+            {
+              id: "gemini-5h",
+              label: "Gemini · 5-hour",
+              kind: "session",
+              usedPercent: 25,
+              resetsAt: "2026-11-28T12:00:00.000Z",
+              windowDurationMins: 300,
+            },
+            {
+              id: "gemini-weekly",
+              label: "Gemini · Weekly",
+              kind: "weekly",
+              usedPercent: 0,
+              windowDurationMins: 10080,
+            },
+          ],
+        });
+        expect(other?.usageLimits.windows).toEqual(account?.usageLimits.windows);
+        const paths = test.requests.map((request) => request.path);
+        expect(paths.filter((path) => path === "/v8/management/antigravity/quota")).toHaveLength(1);
+        expect(paths).not.toContain("/v0/management/api-call");
+      }),
+  );
+
+  it.effect("falls back to per-model Antigravity quotas when the summary has none", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [antigravityAccount],
+        antigravityQuota: relayed({
+          summary: { queried_at: "2026-11-28T09:00:00Z", groups: [] },
+          models: {
+            queried_at: "2026-11-28T10:06:00Z",
+            items: [
+              { model: "gemini-3-pro-high", display_name: null, remaining_fraction: 0.8 },
+              { model: "gemini-3-flash", remaining_fraction: 0.5, reset_time: null },
+              { model: "claude-sonnet-4-5", reset_time: "2026-11-28T15:00:00Z" },
+              { model: "chat_internal", remaining_fraction: 0 },
+            ],
+          },
+        }),
+      });
+      const [account] = yield* (yield* test.api).readAccounts(config);
+      expect(account?.usageLimits.checkedAt).toBe("2026-11-28T10:06:00.000Z");
+      expect(account?.usageLimits.windows).toEqual([
+        {
+          id: "claude-quota",
+          label: "Claude · Reported quota",
+          kind: "other",
+          usedPercent: 100,
+          resetsAt: "2026-11-28T15:00:00.000Z",
+        },
+        { id: "gemini-quota", label: "Gemini · Reported quota", kind: "other", usedPercent: 50 },
+      ]);
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "a credential the Antigravity client has not used yet",
+      quota: relayed({}),
+      message: "Antigravity limits appear once Antigravity runs a session through this hub.",
+    },
+    {
+      name: "a credential missing from the relay",
+      quota: () => Response.json({ credentials: [] }),
+      message: "Antigravity limits appear once Antigravity runs a session through this hub.",
+    },
+    {
+      name: "a hub without the Antigravity relay",
+      quota: () => Response.json({}, { status: 404 }),
+      message: "Update the hub's CLIProxyAPI to show Antigravity limits.",
+    },
+    {
+      name: "a failing quota read",
+      quota: () => Response.json({ error: "secret detail" }, { status: 500 }),
+      message: "The hub answered with HTTP 500.",
+    },
+    {
+      name: "a malformed quota answer",
+      quota: () => Response.json({ credentials: "x" }),
+      message: "The hub returned an unexpected Antigravity quota response.",
+    },
+  ])("shows no Antigravity limits for $name", ({ quota, message }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-28T12:30:00Z"));
+      const test = fixture({ accounts: [antigravityAccount], antigravityQuota: quota });
+      const [account] = yield* (yield* test.api).readAccounts(config);
+      expect(account).toMatchObject({ driver: "antigravity", email: "g@example.com" });
+      expect(account?.usageLimits).toEqual({
+        checkedAt: "2026-11-28T12:30:00.000Z",
+        windows: [],
+        unavailable: { reason: "probeFailed", message },
+      });
+    }),
+  );
+
   it.effect.each([
     { name: "a refused xAI call", provider: "xai", status: 403, body: { error: "denied" } },
     { name: "a malformed xAI answer", provider: "xai", status: 200, body: { config: "x" } },
@@ -540,7 +741,7 @@ describe("CLIProxyAPI built-in management API", () => {
         upstream: () => ({ status: 200, body: { five_hour: { utilization: 1, resets_at: null } } }),
       });
       const result = yield* (yield* test.api).readAccounts(config);
-      expect(result.map((account) => account.driver)).toEqual(["claudeAgent"]);
+      expect(result.map((account) => account.driver)).toEqual(["antigravity", "claudeAgent"]);
       expect(test.requests.map((request) => request.body?.auth_index)).not.toContain("k");
       expect(test.requests.map((request) => request.body?.auth_index)).not.toContain("g");
     }),

@@ -48,7 +48,7 @@ function DockedDictation({ session, label }: { session: DictationSessionView; la
               type="button"
               size="icon-sm-pill"
               variant="ghost"
-              aria-label={gt("Cancel dictation")}
+              aria-label={gt`Cancel dictation`}
               onPointerDown={keepFocus}
               onClick={() => dictationState.getState().cancel?.(session.session)}
               className="pointer-events-auto shrink-0"
@@ -57,12 +57,12 @@ function DockedDictation({ session, label }: { session: DictationSessionView; la
         >
           <XIcon />
         </TooltipTrigger>
-        <TooltipPopup side="top">{gt("Cancel dictation")}</TooltipPopup>
+        <TooltipPopup side="top">{gt`Cancel dictation`}</TooltipPopup>
       </Tooltip>
       <div
         role="status"
         aria-live={recording ? "off" : "polite"}
-        aria-label={gt("{status}: {field}", { status, field: label })}
+        aria-label={gt`${{ status }}: ${{ field: label }}`}
         className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden pe-2.5"
       >
         {recording ? (
@@ -95,7 +95,7 @@ function InlineDictation({ session, label }: { session: DictationSessionView; la
   return (
     <span
       role="status"
-      aria-label={gt("{status}: {field}", { status, field: label })}
+      aria-label={gt`${{ status }}: ${{ field: label }}`}
       className="flex h-6 w-10 items-center justify-center overflow-hidden rounded-md bg-muted/48 px-1 ring-1 ring-border ring-inset"
     >
       {session.phase === "recording" && !session.moving ? (
@@ -339,11 +339,8 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
                   size="icon-xs"
                   aria-label={
                     count > 1
-                      ? gt("Move dictation here: {field} ({provider})", {
-                          field: field.label,
-                          provider: session.provider,
-                        })
-                      : gt("Move dictation here: {field}", { field: field.label })
+                      ? gt`Move dictation here: ${{ field: field.label }} (${{ provider: session.provider }})`
+                      : gt`Move dictation here: ${{ field: field.label }}`
                   }
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => {
@@ -356,7 +353,7 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
                   </span>
                 </Button>
               </TooltipTrigger>
-              <TooltipPopup>{gt("Move ongoing dictation here")}</TooltipPopup>
+              <TooltipPopup>{gt`Move ongoing dictation here`}</TooltipPopup>
             </Tooltip>
           ) : null,
         )}

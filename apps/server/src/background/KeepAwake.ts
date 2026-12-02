@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
@@ -160,6 +161,7 @@ export const layer = Layer.effectDiscard(
         WHERE status IN ('preparing', 'starting', 'running')
       ) AS active
     `.pipe(
+      NodeSqliteClient.readOnly,
       Effect.map((rows) => rows[0]?.active === 1),
       retryWithBackoff("keep-awake could not read active runs"),
     );

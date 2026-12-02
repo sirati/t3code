@@ -146,7 +146,12 @@ export const make = Effect.gen(function* () {
 
   const readThreadSnapshot = ({ threadId, backfill }: RefreshRequest) =>
     orchestrator.getPullRequestSnapshot(
-      threadId === null ? { unsettledOnly: !(backfill || pendingBackfill.size > 0) } : { threadId },
+      threadId === null
+        ? {
+            unsettledOnly: !(backfill || pendingBackfill.size > 0),
+            excludeSubagents: true,
+          }
+        : { threadId },
     );
 
   // The tracked repositories a thread changed each have their own branch, so an open pull

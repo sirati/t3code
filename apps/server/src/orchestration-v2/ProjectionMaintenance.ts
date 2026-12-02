@@ -583,8 +583,12 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         );
         deletedEventCount += legacy.deletedEventCount;
 
-        const freelistRows = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-        const pageSizeRows = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
+        const freelistRows = yield* sql<{
+          readonly freelist_count: number;
+        }>`PRAGMA freelist_count`.pipe(NodeSqliteClient.readOnly);
+        const pageSizeRows = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`.pipe(
+          NodeSqliteClient.readOnly,
+        );
         const reclaimableBytes =
           (freelistRows[0]?.freelist_count ?? 0) * (pageSizeRows[0]?.page_size ?? 0);
 

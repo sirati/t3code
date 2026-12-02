@@ -85,6 +85,8 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
       // Keep statement journals and sort spills off the disk.
       // Large statements and open savepoints can increase peak memory use.
       yield* sql`PRAGMA temp_store = MEMORY;`;
+      // Keep hot B-tree index pages resident on large multi-GB databases (lazily allocated up to 64 MiB).
+      yield* sql`PRAGMA cache_size = -65536;`;
       // PASSIVE checkpoints retain peak WAL size until the last connection closes.
       yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
       yield* migrate;
@@ -98,7 +100,107 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
     }).pipe(Effect.withSpan("Sqlite.setup")),
   );
 
-const layerSetup = makeLayerSetup(runMigrations());
+// Fork performance indexes live outside Migrations.ts so upstream's sequential migration IDs never
+// collide with local schema history. Each index is created idempotently after migrations finish.
+const ensurePerformanceIndexes = Effect.fn("SqlitePersistence.ensurePerformanceIndexes")(
+  function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const threadTables = yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_schema
+      WHERE type = 'table' AND name = 'orchestration_v2_projection_threads'
+    `;
+    if (threadTables.length === 0) return;
+
+    const existing = new Set(
+      (yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_schema
+          WHERE type = 'index' AND tbl_name = 'orchestration_v2_projection_threads'
+        `).map((row) => row.name),
+    );
+
+    if (!existing.has("orchestration_v2_projection_threads_active_shell_v2_idx")) {
+      // Covers every column ProjectionStore.listActiveShellIndex reads, including delegatedFrom.*
+      // added after Migration 098, avoiding main-table payload reads across thousands of subagents.
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_active_shell_v2_idx
+        ON orchestration_v2_projection_threads(
+          updated_at,
+          thread_id,
+          project_id,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.relationshipToParent') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.parentThreadId') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.rootThreadId') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.sideChat') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.delegatedFrom.environmentId') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.delegatedFrom.threadId') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.delegatedFrom.title') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pinnedAt') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pinOrderKey') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.snoozedUntil') END
+        )
+        WHERE deleted_at IS NULL AND archived_at IS NULL
+      `;
+    }
+    if (existing.has("orchestration_v2_projection_threads_active_shell_idx")) {
+      // Drop the superseded index so SQLite chooses active_shell_v2_idx deterministically and
+      // thread updates do not maintain two overlapping 15-expression indexes.
+      yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_threads_active_shell_idx`;
+    }
+    if (!existing.has("orchestration_v2_projection_threads_settlement_candidates_idx")) {
+      // Lets getSettlementCandidates visit only unsettled/unpinned active threads in updated_at order
+      // instead of full-scanning every settled subagent thread on each settlement sweep.
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_settlement_candidates_idx
+        ON orchestration_v2_projection_threads(updated_at, thread_id)
+        WHERE deleted_at IS NULL
+          AND archived_at IS NULL
+          AND CASE WHEN json_valid(payload_json) THEN
+            json_extract(payload_json, '$.settledOverride') IS NULL
+            AND json_extract(payload_json, '$.pinnedAt') IS NULL
+            AND json_extract(payload_json, '$.autoSettleDisabledAt') IS NULL
+          ELSE 0 END
+      `;
+    }
+    if (!existing.has("orchestration_v2_projection_threads_limit_recovery_wake_idx")) {
+      // Covers getLimitRecoveryWakeAt without scanning every thread on each scheduler tick.
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_limit_recovery_wake_idx
+        ON orchestration_v2_projection_threads(
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.resetAt') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.snoozedUntil') END
+        )
+        WHERE deleted_at IS NULL
+          AND CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.limitRecovery.autoResume') = 1
+            ELSE 0 END
+      `;
+    }
+    if (!existing.has("orchestration_v2_projection_threads_active_listed_idx")) {
+      // Keeps PR sweeps, agent-awareness snapshots, and older-settled queries off settled subagent rows.
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_active_listed_idx
+        ON orchestration_v2_projection_threads(
+          updated_at,
+          thread_id,
+          project_id,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.sideChat') END,
+          CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.delegatedFrom') END
+        )
+        WHERE deleted_at IS NULL
+          AND archived_at IS NULL
+          AND CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+            ELSE 0 END
+      `;
+    }
+  },
+);
+
+const layerSetup = makeLayerSetup(runMigrations().pipe(Effect.andThen(ensurePerformanceIndexes())));
 
 const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<never, E, R>) =>
   Effect.fn("makeSqlitePersistenceLive")(function* (dbPath: string) {
@@ -111,6 +213,8 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
       NodeSqliteClient.layer({
         filename: dbPath,
         readerWorker: true,
+        // Lazy workers: extra slots stay unspawned when idle and keep interactive reads moving during sweeps.
+        readerPoolSize: 8,
         // A slow disk then delays writes instead of freezing every client.
         writerWorker: true,
         spanAttributes: {

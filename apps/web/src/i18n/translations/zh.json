@@ -21513,5 +21513,7 @@
   "cae9a2562d292fb2": "退出 T3 Connect 或切换账号时会被移除。",
   "d26940b4c84bc412": "无法直接配对",
   "cf60d69dc03bf548": "配对期间，此线路已更改或移除。",
-  "7fb949a3145125c8": "正在配对…"
+  "7fb949a3145125c8": "正在配对…",
+  "914b5dcf2dba8acf": "Waiting for provider availability",
+  "6dd3f03aa4b535a7": "Resume when available"
 }

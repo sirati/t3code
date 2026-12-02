@@ -86,3 +86,7 @@ Usually the provider CLI is not installed, not signed in, or not on the `PATH` o
 ## Do agent commands end up in my shell history?
 
 No. Claude and Codex run their commands in shells that skip your `~/.bashrc`, and Codex's shells are interactive, so bash would save their commands to `~/.bash_history` on exit and cut the file to its default 500 lines. T3 Code starts both with an empty `HISTFILE`, which every shell they open inherits, so bash saves nothing. Running `codex` or `claude` yourself outside T3 Code does not get this.
+
+## Do agents get my project's nix or direnv dev shell?
+
+Yes, on macOS and Linux when `direnv` or `nix` is on the server's `PATH`. When a project's main checkout has an allowed `.envrc` or a `flake.nix`, T3 Code captures the dev shell once per project (preferring `direnv export json` when `.envrc` is present and falling back to `nix develop --profile` with a Nix GC root) and shares that capture across all worktrees of the project, relocating project-root paths to each worktree when agent shells source it. New worktrees get the dev shell right away without running Nix again. Only the first time a project's dev shell is captured do commands wait for it, for up to five minutes; the session itself starts right away. Staleness checks run on demand when a session prepares a directory (not on a background polling timer), and if a refresh fails, agents keep the last working dev shell. Set `T3CODE_NIX_DEV_SHELL=0` on the server to turn this off.

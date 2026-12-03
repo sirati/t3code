@@ -79,6 +79,7 @@ struct State {
     exit: Option<Vec<u8>>,
     exit_delivered: bool,
     kill_requested: bool,
+    detached: bool,
 }
 
 struct Keeper {
@@ -108,6 +109,11 @@ impl Keeper {
                 self.lose_frontend(&mut state);
                 continue;
             }
+            // A killed or abruptly lost session has no successor; drop trailing output so
+            // reader threads never block on MAX_HELD_BYTES while serve waits to join them.
+            if state.kill_requested || (state.next_frontend > 0 && !state.detached) {
+                return;
+            }
             if state.held_bytes < MAX_HELD_BYTES || state.held.is_empty() {
                 state.held_bytes += payload.len();
                 state.held.push_back((kind, payload));
@@ -117,11 +123,17 @@ impl Keeper {
         }
     }
 
-    /// A server that asked for the CLI to stop and then vanished still wants it stopped.
+    /// A frontend that vanishes without sending DETACH (for example after the server force-kills
+    /// it while a slow CLI is still shutting down) has no successor: kill the CLI and let `serve`
+    /// exit instead of holding the socket open forever.
     fn lose_frontend(&self, state: &mut State) {
         state.frontend = None;
-        if state.kill_requested && state.exit.is_none() {
-            self.signal_cli(libc::SIGKILL);
+        if !state.detached {
+            state.kill_requested = true;
+            if state.exit.is_none() {
+                self.signal_cli(libc::SIGKILL);
+            }
+            self.changed.notify_all();
         }
     }
 
@@ -149,6 +161,7 @@ impl Keeper {
         let id = state.next_frontend;
         state.next_frontend += 1;
         state.kill_requested = false;
+        state.detached = false;
         state.frontend = Some((id, stream));
         drop(state);
         let keeper = Arc::clone(self);
@@ -173,6 +186,7 @@ impl Keeper {
                 DETACH => {
                     let mut state = self.lock();
                     if state.frontend.as_ref().is_some_and(|(current, _)| *current == id) {
+                        state.detached = true;
                         if let Some((_, mut stream)) = state.frontend.take() {
                             let _ = write_frame(&mut stream, DETACHED, &[]);
                         }
@@ -239,6 +253,7 @@ fn serve(socket: &str, command: &[String]) -> ! {
             exit: None,
             exit_delivered: false,
             kill_requested: false,
+            detached: false,
         }),
         changed: Condvar::new(),
         cli_stdin: Mutex::new(child.stdin.take()),
@@ -294,9 +309,23 @@ fn serve(socket: &str, command: &[String]) -> ! {
         state.exit_delivered = write_frame(stream, EXIT, &exit).is_ok();
     }
     state.exit = Some(exit);
-    // The exit status waits for a server to collect it, so the session never ends unseen.
-    while !state.exit_delivered {
-        state = keeper.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Hold an undelivered exit only before the launcher's first attach or while intentionally
+    // detached across a server restart; killed or abruptly lost sessions must free their socket.
+    let initial_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !state.exit_delivered && (state.detached || state.next_frontend == 0) {
+        if !state.detached && state.next_frontend == 0 {
+            let remaining = initial_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, _) = keeper
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        } else {
+            state = keeper.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
     }
     drop(state);
     let _ = fs::remove_file(socket);

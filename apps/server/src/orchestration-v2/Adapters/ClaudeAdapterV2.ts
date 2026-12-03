@@ -1834,8 +1834,8 @@ export const layerQueryRunner: Layer.Layer<
       };
       // With a keeper, the CLI runs under it and can outlive this server; a kept one is reattached.
       const keeperPath = sessionKeeper?.keeperPath;
-      const keeperSocket = sessionKeeper?.socketFor(input.providerSessionId);
       const reattach = sessionKeeper?.takeReattach(input.providerSessionId);
+      const keeperSocket = reattach?.socket ?? sessionKeeper?.socketFor(input.providerSessionId);
       // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
       const binaryPath = queryOptions.pathToClaudeCodeExecutable;
       const launch =

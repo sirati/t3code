@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeStream from "node:stream";
 
 import type { ProviderDriverKind, ProviderSessionId } from "@t3tools/contracts";
+import type { AgentScopeShape } from "@t3tools/shared/AgentScope";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -11,6 +12,7 @@ import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 
 import {
+  isDetachedExit,
   type KeptSession,
   PendingRequests,
   type SessionActivity,
@@ -176,6 +178,8 @@ export const keeperBackedHandle = Effect.fn("SessionKeeper.keeperBackedHandle")(
     readonly providerSessionId: ProviderSessionId;
     readonly driver: ProviderDriverKind;
     readonly socket: string;
+    readonly unit?: string | undefined;
+    readonly agentScope?: AgentScopeShape | undefined;
     readonly reattach: KeptSession | undefined;
     readonly activity: Effect.Effect<SessionActivity | undefined> | undefined;
   },
@@ -214,15 +218,31 @@ export const keeperBackedHandle = Effect.fn("SessionKeeper.keeperBackedHandle")(
     return chunk;
   });
   const activity = input.activity;
+  const stopScopeIfNotDetached = (code: number | null) =>
+    input.unit === undefined || input.agentScope === undefined || isDetachedExit(code, null)
+      ? Effect.void
+      : input.agentScope.stop(input.unit).pipe(Effect.ignore);
   const unregister = input.keeper.register({
     providerSessionId: input.providerSessionId,
     driver: input.driver,
     pid: Number(handle.pid),
     socket: input.socket,
-    unit: undefined,
+    unit: input.unit,
     pending,
     activity: () => (activity === undefined ? undefined : runSync(activity)),
-    exited: runPromise(Effect.ignore(handle.exitCode)).then(() => unregister()),
+    exited: runPromise(
+      handle.exitCode.pipe(
+        Effect.matchEffect({
+          onSuccess: (code) =>
+            Effect.sync(() => unregister()).pipe(
+              Effect.andThen(stopScopeIfNotDetached(Number(code))),
+            ),
+          onFailure: () =>
+            Effect.sync(() => unregister()).pipe(Effect.andThen(stopScopeIfNotDetached(null))),
+        }),
+        Effect.ensuring(Effect.sync(() => unregister())),
+      ),
+    ),
   });
   return ChildProcessSpawner.makeHandle({
     ...handle,

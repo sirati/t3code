@@ -16,7 +16,12 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { PendingRequests, type KeptSession, type SessionKeeperShape } from "./SessionKeeper.ts";
+import {
+  isDetachedExit,
+  PendingRequests,
+  type KeptSession,
+  type SessionKeeperShape,
+} from "./SessionKeeper.ts";
 
 const SESSION_SETUP: ReadonlyArray<string> = ["session/new", "session/resume", "session/load"];
 const HANDSHAKE_METHODS: ReadonlySet<string> = new Set([
@@ -224,6 +229,8 @@ const acpKeeperHandle = Effect.fn("SessionKeeper.acpKeeperHandle")(function* (
     readonly providerSessionId: ProviderSessionId;
     readonly driver: ProviderDriverKind;
     readonly socket: string;
+    readonly unit: string | undefined;
+    readonly agentScope: AgentScopeShape;
     readonly reattach: KeptSession | undefined;
     readonly activity: Effect.Effect<AcpSessionActivity | undefined>;
   },
@@ -288,15 +295,31 @@ const acpKeeperHandle = Effect.fn("SessionKeeper.acpKeeperHandle")(function* (
           released: Effect.promise(() => released),
           replay,
         });
+  const stopScopeIfNotDetached = (code: number | null) =>
+    input.unit === undefined || isDetachedExit(code, null)
+      ? Effect.void
+      : input.agentScope.stop(input.unit).pipe(Effect.ignore);
   const unregister = input.keeper.register({
     providerSessionId: input.providerSessionId,
     driver: input.driver,
     pid: Number(handle.pid),
     socket: input.socket,
-    unit: undefined,
+    unit: input.unit,
     pending,
     activity: () => runSync(input.activity),
-    exited: runPromise(Effect.ignore(handle.exitCode)).then(() => unregister()),
+    exited: runPromise(
+      handle.exitCode.pipe(
+        Effect.matchEffect({
+          onSuccess: (code) =>
+            Effect.sync(() => unregister()).pipe(
+              Effect.andThen(stopScopeIfNotDetached(Number(code))),
+            ),
+          onFailure: () =>
+            Effect.sync(() => unregister()).pipe(Effect.andThen(stopScopeIfNotDetached(null))),
+        }),
+        Effect.ensuring(Effect.sync(() => unregister())),
+      ),
+    ),
   });
   return ChildProcessSpawner.makeHandle({
     ...handle,
@@ -338,8 +361,9 @@ export const makeAcpKeeperSpawner = (input: {
   ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
       if (!ChildProcess.isStandardCommand(command)) return yield* input.spawner.spawn(command);
-      const socket = input.keeper.socketFor(input.providerSessionId);
       const reattach = input.keeper.takeReattach(input.providerSessionId);
+      const socket = reattach?.socket ?? input.keeper.socketFor(input.providerSessionId);
+      let unit: string | undefined = reattach?.unit ?? undefined;
       const launch =
         reattach !== undefined
           ? ChildProcess.make(input.keeperPath, ["attach", socket], command.options)
@@ -353,13 +377,14 @@ export const makeAcpKeeperSpawner = (input: {
                 survivesRestart: true,
               })
               .pipe(
-                Effect.map((scoped) =>
-                  ChildProcess.make(
+                Effect.map((scoped) => {
+                  unit = scoped.unit;
+                  return ChildProcess.make(
                     input.keeperPath,
                     ["launch", socket, "--", scoped.command, ...scoped.args],
                     command.options,
-                  ),
-                ),
+                  );
+                }),
               );
       const handle = yield* input.spawner.spawn(launch);
       return yield* acpKeeperHandle(handle, {
@@ -367,6 +392,8 @@ export const makeAcpKeeperSpawner = (input: {
         providerSessionId: input.providerSessionId,
         driver: input.driver,
         socket,
+        unit,
+        agentScope: input.agentScope,
         reattach,
         activity: input.activity,
       });

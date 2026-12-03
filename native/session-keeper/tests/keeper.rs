@@ -148,3 +148,43 @@ fn stop_ends_a_session_nobody_will_reattach() {
     assert!(Command::new(KEEPER).arg("stop").arg(&session.socket).status().unwrap().success());
     assert_eq!(session.attach().status().code(), Some(125));
 }
+
+fn wait_until_socket_gone(socket: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while socket.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!socket.exists(), "keeper left socket behind: {}", socket.display());
+}
+
+#[test]
+fn force_killing_frontend_after_sigterm_exits_keeper_and_frees_socket() {
+    let session = Session::new();
+    // Simulate a slow CLI that ignores SIGTERM longer than the server's force-kill grace.
+    let mut frontend = session.launch("trap '' TERM; echo started; while true; do sleep 1; done");
+    assert_eq!(frontend.line(), "started");
+    frontend.signal(libc::SIGTERM);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    frontend.signal(libc::SIGKILL);
+    assert_eq!(frontend.status().signal(), Some(libc::SIGKILL));
+
+    wait_until_socket_gone(&session.socket);
+    assert_eq!(session.attach().status().code(), Some(125));
+
+    // A fresh session on the same socket must launch cleanly without colliding.
+    let mut relaunched = session.launch("echo reopened; exit 0");
+    assert_eq!(relaunched.line(), "reopened");
+    assert_eq!(relaunched.status().code(), Some(0));
+}
+
+#[test]
+fn force_killing_frontend_without_sigterm_stops_cli_and_frees_socket() {
+    let session = Session::new();
+    let mut frontend = session.launch("echo started; exec sleep 600");
+    assert_eq!(frontend.line(), "started");
+    frontend.signal(libc::SIGKILL);
+    assert_eq!(frontend.status().signal(), Some(libc::SIGKILL));
+
+    wait_until_socket_gone(&session.socket);
+    assert_eq!(session.attach().status().code(), Some(125));
+}

@@ -2132,8 +2132,8 @@ export const layerAppServerClientFactory: Layer.Layer<
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
         // With a keeper, the app-server runs under it and can outlive this server.
         const keeperPath = sessionKeeper?.keeperPath;
-        const keeperSocket = sessionKeeper?.socketFor(input.providerSessionId);
         const reattach = sessionKeeper?.takeReattach(input.providerSessionId);
+        const keeperSocket = reattach?.socket ?? sessionKeeper?.socketFor(input.providerSessionId);
         const appServerCommand = makeCodexAppServerSpawnCommand(
           keeperPath === undefined || keeperSocket === undefined
             ? { command: binaryPath, args, env: environment, threadId: input.threadId }
@@ -2146,6 +2146,7 @@ export const layerAppServerClientFactory: Layer.Layer<
               },
         ).pipe(Effect.provideService(AgentScope, agentScope));
         let command: ChildProcess.Command;
+        let keeperUnit: string | undefined = reattach?.unit ?? undefined;
         if (keeperPath === undefined || keeperSocket === undefined) {
           const launched = yield* appServerCommand;
           // Finalizers run in reverse order: reap detached work after terminating the app-server.
@@ -2156,7 +2157,8 @@ export const layerAppServerClientFactory: Layer.Layer<
         } else if (reattach !== undefined) {
           command = ChildProcess.make(keeperPath, ["attach", keeperSocket], { env: environment });
         } else {
-          const { command: inner } = yield* appServerCommand;
+          const { command: inner, unit: launchedUnit } = yield* appServerCommand;
+          keeperUnit = launchedUnit;
           command = ChildProcess.make(
             keeperPath,
             ["launch", keeperSocket, "--", inner.command, ...inner.args],
@@ -2186,6 +2188,8 @@ export const layerAppServerClientFactory: Layer.Layer<
                 providerSessionId: input.providerSessionId,
                 driver: CODEX_PROVIDER,
                 socket: keeperSocket,
+                unit: keeperUnit,
+                agentScope,
                 reattach,
                 activity: input.activity,
               });

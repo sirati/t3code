@@ -254,8 +254,13 @@ const make = Effect.gen(function* () {
   const recordsDir = NodePath.join(config.stateDir, "kept-sessions");
   const socketDir = environment.XDG_RUNTIME_DIR || recordsDir;
   const socketPrefix = `t3-keeper-${hash(config.stateDir)}-`;
+  // Each fresh launch gets its own socket so replacement runtimes and rapid reopenings never
+  // collide with a previous keeper finishing teardown; reattach uses KeptSession.socket.
   const socketFor = (providerSessionId: ProviderSessionId) =>
-    NodePath.join(socketDir, `${socketPrefix}${hash(providerSessionId)}.sock`);
+    NodePath.join(
+      socketDir,
+      `${socketPrefix}${hash(providerSessionId).slice(0, 8)}-${NodeCrypto.randomBytes(4).toString("hex")}.sock`,
+    );
   const sessions = new Map<ProviderSessionId, KeeperBackedSession>();
   const reattached = new Map<
     ProviderSessionId,

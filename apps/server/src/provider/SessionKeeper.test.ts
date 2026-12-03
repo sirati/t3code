@@ -87,6 +87,11 @@ it.live("reattaches every conversation in a shared process before releasing its 
         assert.deepEqual(first.nativeTurnIds, ["native-first"]);
         yield* first.release;
         yield* Fiber.join(releaseWait);
+        const firstSocket = keeper.socketFor(sessionId);
+        const secondSocket = keeper.socketFor(sessionId);
+        assert.notEqual(firstSocket, secondSocket);
+        assert.isTrue(path.basename(firstSocket).startsWith("t3-keeper-"));
+        assert.isTrue(path.basename(secondSocket).startsWith("t3-keeper-"));
       }).pipe(
         Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
         Effect.provideService(HostProcess.Environment, {

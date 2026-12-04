@@ -2,6 +2,7 @@ import { expect, it, vi } from "vite-plus/test";
 
 vi.mock("./appInit", () => ({ startAppServices: () => ({ load: async () => {} }) }));
 vi.mock("./AppRoot", () => ({ AppRoot: () => null }));
+vi.mock("./components/ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 vi.mock("./i18n/runtime", () => ({ whenLocaleReady: async () => {} }));
 vi.mock("react-dom/client", () => ({ default: { createRoot: () => ({ render: () => {} }) } }));
 
@@ -34,4 +35,41 @@ it("reloads only once when a lazy chunk fails after every boot", async () => {
 
   expect(await bootThenFailLazyChunk(sessionStorage)).toHaveBeenCalledTimes(1);
   expect(await bootThenFailLazyChunk(sessionStorage)).not.toHaveBeenCalled();
+});
+
+it("starts broker dictation target routing when the desktop bridge is present without HMR", async () => {
+  vi.resetModules();
+  const unsubscribe = vi.fn();
+  const onEvent = vi.fn(() => unsubscribe);
+  const page = Object.assign(new EventTarget(), {
+    desktopBridge: {
+      dictation: {
+        onEvent,
+        respond: vi.fn(async () => {}),
+        move: vi.fn(async () => 1),
+        cancel: vi.fn(async () => {}),
+        acknowledge: vi.fn(async () => {}),
+      },
+    },
+    sessionStorage: {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {},
+    },
+    location: { reload: vi.fn() },
+  });
+  vi.stubGlobal("window", page);
+  vi.stubGlobal("document", { getElementById: () => ({}) });
+  try {
+    const { startup } = await import("./main");
+    await startup;
+    await vi.waitFor(
+      () => {
+        expect(onEvent).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 5000 },
+    );
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

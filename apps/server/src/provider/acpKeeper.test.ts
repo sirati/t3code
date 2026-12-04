@@ -188,6 +188,10 @@ it.effect(
             return ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(1000 + exitDeferreds.length),
               exitCode: Deferred.await(exitDeferred),
+              exitStatus: Effect.map(Deferred.await(exitDeferred), (code) => ({
+                _tag: "Exited",
+                code,
+              })),
               isRunning: Deferred.isDone(exitDeferred).pipe(Effect.map((done) => !done)),
               kill: () => Effect.void,
               unref: Effect.succeed(Effect.void),

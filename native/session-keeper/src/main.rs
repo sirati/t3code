@@ -87,6 +87,7 @@ struct Keeper {
     changed: Condvar,
     cli_stdin: Mutex<Option<process::ChildStdin>>,
     cli_group: i32,
+    socket: String,
 }
 
 impl Keeper {
@@ -151,6 +152,9 @@ impl Keeper {
         }
         self.changed.notify_all();
         if let Some(exit) = state.exit.clone() {
+            // Unlink the socket before sending EXIT so a caller that exits on EXIT cannot
+            // race with the dying keeper on an immediate attach or launch.
+            let _ = fs::remove_file(&self.socket);
             if write_frame(&mut stream, EXIT, &exit).is_ok() {
                 state.exit_delivered = true;
                 self.changed.notify_all();
@@ -258,6 +262,7 @@ fn serve(socket: &str, command: &[String]) -> ! {
         changed: Condvar::new(),
         cli_stdin: Mutex::new(child.stdin.take()),
         cli_group: child.id() as i32,
+        socket: socket.to_owned(),
     });
     let readers: Vec<_> = [(STDOUT, child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>)),
         (STDERR, child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>))]
@@ -306,6 +311,9 @@ fn serve(socket: &str, command: &[String]) -> ! {
     let exit = encode_exit(code, signal);
     let mut state = keeper.lock();
     if let Some((_, stream)) = state.frontend.as_mut() {
+        // Unlink the socket before sending EXIT so a caller that exits on EXIT cannot
+        // race with the dying keeper on an immediate attach or launch.
+        let _ = fs::remove_file(&keeper.socket);
         state.exit_delivered = write_frame(stream, EXIT, &exit).is_ok();
     }
     state.exit = Some(exit);

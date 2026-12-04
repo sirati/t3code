@@ -173,9 +173,29 @@ export function devShellScript(input: {
 }
 
 /**
- * Picks the dev shell of the directory a command runs in; most specific directory first. While the
- * `loading` file of a flake without a dev shell exists, its first capture is running, and the
- * command waits for it.
+ * Applies dev-shell hook variables over `target`, overriding inherited host values (which the
+ * hook scripts already chain) while preserving explicit per-instance or per-thread overrides.
+ */
+export function mergeDevShellEnvironment(
+  target: NodeJS.ProcessEnv,
+  devShellEnv: Readonly<Record<string, string>> | undefined,
+  hostEnvironment: Readonly<Record<string, string | undefined>>,
+): NodeJS.ProcessEnv {
+  if (devShellEnv === undefined) return target;
+  let merged: Record<string, string | undefined> | undefined;
+  for (const [key, value] of Object.entries(devShellEnv)) {
+    const current = target[key];
+    if (current === undefined || current === hostEnvironment[key]) {
+      merged ??= { ...target };
+      merged[key] = value;
+    }
+  }
+  return merged ?? target;
+}
+
+/**
+ * Picks the dev shell for `$PWD` (most specific route first, falling back to any git worktree's
+ * main checkout with `__t3_root` relocated to the worktree root) and waits on its `loading` marker.
  */
 export function dispatcherScript(
   entries: ReadonlyArray<{
@@ -194,13 +214,66 @@ export function dispatcherScript(
   return [
     "# T3 Code: loads the project dev shell for the directory an agent command runs in.",
     `if [ -n "\${BASH_VERSION-}" ]; then`,
-    `  case "$PWD/" in`,
+    `  __t3_pick() {`,
+    `    case "\${1%/}/" in`,
     ...sorted.map(({ cwd, root, file, loading }) => {
       const prefix = cwd === "/" ? "/" : `${cwd}/`;
-      return `    ${quote(prefix)}*) __t3_file=${quote(file)} __t3_loading=${quote(loading)} __t3_root=${quote(root)} ;;`;
+      return `      ${quote(prefix)}*) __t3_file=${quote(file)} __t3_loading=${quote(loading)} __t3_root=${quote(root)} ;;`;
     }),
-    `    *) __t3_file= __t3_loading= __t3_root= ;;`,
-    `  esac`,
+    `      *) __t3_file= __t3_loading= __t3_root= ;;`,
+    `    esac`,
+    `  }`,
+    `  __t3_pick "\${PWD-}"`,
+    `  __t3_dir=\${PWD-}`,
+    `  __t3_wt_root=`,
+    `  __t3_wt_main=`,
+    `  while [ -n "$__t3_dir" ]; do`,
+    `    if [ -f "$__t3_dir/.git" ]; then`,
+    `      __t3_gitdir=`,
+    `      IFS= read -r __t3_gitdir < "$__t3_dir/.git" 2>/dev/null || :`,
+    `      case "$__t3_gitdir" in`,
+    `        "gitdir: "*)`,
+    `          __t3_gitdir=\${__t3_gitdir#gitdir: }`,
+    `          __t3_gitdir=\${__t3_gitdir%$'\\r'}`,
+    `          case "$__t3_gitdir" in`,
+    `            /*) ;;`,
+    `            *) __t3_gitdir=\${__t3_dir%/}/$__t3_gitdir ;;`,
+    `          esac`,
+    `          case "$__t3_gitdir" in`,
+    `            */.git/worktrees/*)`,
+    `              __t3_wt_main=\${__t3_gitdir%%/.git/worktrees/*}`,
+    `              case "$__t3_wt_main" in`,
+    `                */../*|*/..|*/./*|*/.)`,
+    `                  __t3_wt_main=$(cd -P -- "$__t3_wt_main" 2>/dev/null && printf '%s' "$PWD" || printf '%s' "$__t3_wt_main")`,
+    `                  ;;`,
+    `              esac`,
+    `              __t3_wt_root=$__t3_dir`,
+    `              ;;`,
+    `          esac`,
+    `          ;;`,
+    `      esac`,
+    `      break`,
+    `    elif [ -d "$__t3_dir/.git" ]; then`,
+    `      break`,
+    `    fi`,
+    `    [ "$__t3_dir" != "/" ] || break`,
+    `    __t3_dir=\${__t3_dir%/*}`,
+    `    [ -n "$__t3_dir" ] || __t3_dir=/`,
+    `  done`,
+    `  if [ -n "$__t3_wt_main" ]; then`,
+    `    __t3_use_wt=0`,
+    `    if [ -z "$__t3_file" ] || [ "$__t3_root" = "/" ]; then`,
+    `      __t3_use_wt=1`,
+    `    elif [ "$__t3_root" != "$__t3_wt_root" ]; then`,
+    `      case "$__t3_wt_root/" in`,
+    `        "$__t3_root/"*) __t3_use_wt=1 ;;`,
+    `      esac`,
+    `    fi`,
+    `    if [ "$__t3_use_wt" = 1 ]; then`,
+    `      __t3_pick "$__t3_wt_main"`,
+    `      [ -z "$__t3_file" ] || __t3_root=$__t3_wt_root`,
+    `    fi`,
+    `  fi`,
     `  if [ -n "$__t3_file" ]; then`,
     `    __t3_wait=0`,
     `    while [ ! -r "$__t3_file" ] && [ -e "$__t3_loading" ] && [ "$__t3_wait" -lt ${FIRST_SHELL_WAIT_STEPS} ]; do`,
@@ -209,7 +282,8 @@ export function dispatcherScript(
     `    done`,
     `    [ ! -r "$__t3_file" ] || . "$__t3_file"`,
     `  fi`,
-    `  unset __t3_file __t3_loading __t3_root __t3_wait`,
+    `  unset -f __t3_pick`,
+    `  unset __t3_file __t3_loading __t3_root __t3_wait __t3_dir __t3_gitdir __t3_wt_root __t3_wt_main __t3_use_wt`,
     `fi`,
     "",
   ].join("\n");
@@ -465,6 +539,7 @@ const make = Effect.gen(function* () {
   yield* fsTry(() => NodeFSP.mkdir(flakesDir, { recursive: true, mode: 0o700 })).pipe(Effect.orDie);
 
   const dispatcher = NodePath.join(directory, "agent-shell.sh");
+  const bashEnvFile = NodePath.join(directory, "bash-env.sh");
   const claudeEnvFile = NodePath.join(directory, "claude-env.sh");
   const routesFile = NodePath.join(directory, "routes.json");
   const capturePermits = yield* Semaphore.make(2);
@@ -551,12 +626,31 @@ const make = Effect.gen(function* () {
           .map(([cwd, flake]) => ({ cwd, flake }))
           .sort((a, b) => compareCodePoints(a.cwd, b.cwd));
         const payload: StoredRoutesFile = { version: 2, routes: routeEntries };
-        const dispatcherEntries = routeEntries.map(({ cwd, flake }) => {
+        // Always publish every known flake root alongside explicit routes so unregistered git
+        // worktrees can resolve their main checkout's flake dynamically in `agent-shell.sh`.
+        const dispatcherByCwd = new Map<
+          string,
+          {
+            readonly cwd: string;
+            readonly root: string;
+            readonly file: string;
+            readonly loading: string;
+          }
+        >();
+        for (const entry of flakes.values()) {
+          dispatcherByCwd.set(entry.flake, {
+            cwd: entry.flake,
+            root: entry.flake,
+            file: entry.file,
+            loading: entry.loading,
+          });
+        }
+        for (const { cwd, flake } of routeEntries) {
           const entry = flakeEntryFor(flake);
-          return { cwd, root: cwd, file: entry.file, loading: entry.loading };
-        });
+          dispatcherByCwd.set(cwd, { cwd, root: cwd, file: entry.file, loading: entry.loading });
+        }
         yield* writeAtomic(routesFile, `${encodeJson(payload)}\n`);
-        yield* writeAtomic(dispatcher, dispatcherScript(dispatcherEntries));
+        yield* writeAtomic(dispatcher, dispatcherScript([...dispatcherByCwd.values()]));
       }).pipe(
         Effect.catch((error) =>
           Effect.logWarning("Could not write dev shell dispatcher routes", { cause: error.cause }),
@@ -1113,6 +1207,7 @@ const make = Effect.gen(function* () {
     if (
       name === "flakes" ||
       name === "agent-shell.sh" ||
+      name === "bash-env.sh" ||
       name === "claude-env.sh" ||
       name === "routes.json"
     ) {
@@ -1163,7 +1258,10 @@ const make = Effect.gen(function* () {
   yield* persistRoutes({ prune: true }).pipe(Effect.orDie);
 
   // Claude Code reads CLAUDE_ENV_FILE once per session, so it only points at the live dispatcher.
-  const userClaudeEnvFile = hostEnvironment.CLAUDE_ENV_FILE;
+  const userClaudeEnvFile =
+    hostEnvironment.CLAUDE_ENV_FILE && hostEnvironment.CLAUDE_ENV_FILE !== claudeEnvFile
+      ? hostEnvironment.CLAUDE_ENV_FILE
+      : undefined;
   yield* writeAtomic(
     claudeEnvFile,
     [
@@ -1175,12 +1273,40 @@ const make = Effect.gen(function* () {
     ].join("\n"),
   ).pipe(Effect.orDie);
 
+  const userBashEnv =
+    hostEnvironment.BASH_ENV &&
+    hostEnvironment.BASH_ENV !== dispatcher &&
+    hostEnvironment.BASH_ENV !== bashEnvFile
+      ? hostEnvironment.BASH_ENV
+      : undefined;
+  let effectiveBashEnv = dispatcher;
+  if (userBashEnv) {
+    yield* writeAtomic(
+      bashEnvFile,
+      [
+        `[ ! -r ${quote(userBashEnv)} ] || . ${quote(userBashEnv)}`,
+        `[ ! -r ${quote(dispatcher)} ] || . ${quote(dispatcher)}`,
+        "",
+      ].join("\n"),
+    ).pipe(Effect.orDie);
+    effectiveBashEnv = bashEnvFile;
+  } else {
+    yield* removePath(bashEnvFile);
+  }
+
+  const userPromptCommand = hostEnvironment.PROMPT_COMMAND?.trim();
+  const dispatcherPromptCommand = `. ${quote(dispatcher)}`;
+  const effectivePromptCommand =
+    userPromptCommand && !userPromptCommand.includes(dispatcher)
+      ? `${userPromptCommand.replace(/;\s*$/, "")}; ${dispatcherPromptCommand}`
+      : dispatcherPromptCommand;
+
   for (const { entry, cwd } of unfinished.values()) {
     yield* scheduleFlakeCheck(entry, cwd, { registerRoute: false });
   }
 
   return DevShellEnvironment.of({
-    environment: { BASH_ENV: dispatcher, PROMPT_COMMAND: `. ${quote(dispatcher)}` },
+    environment: { BASH_ENV: effectiveBashEnv, PROMPT_COMMAND: effectivePromptCommand },
     claudeEnvironment: { CLAUDE_ENV_FILE: claudeEnvFile },
     prepare,
     drain: drain(),

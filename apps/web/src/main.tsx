@@ -26,8 +26,19 @@ const DictationIndicators = dictationAvailable
     )
   : null;
 if (dictationAvailable) {
+  let disposed = false;
+  let stopDictationTargets: (() => void) | undefined;
+  import.meta.hot?.dispose(() => {
+    disposed = true;
+    stopDictationTargets?.();
+  });
   void import("./lib/dictationTargets").then(({ startDictationTargets }) => {
-    import.meta.hot?.dispose(startDictationTargets());
+    const stop = startDictationTargets();
+    if (disposed) {
+      stop();
+      return;
+    }
+    stopDictationTargets = stop;
   });
 }
 

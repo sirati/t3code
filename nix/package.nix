@@ -22,6 +22,7 @@
   fetchPnpmDeps,
   t3code-pnpm,
   t3code-resource-monitor,
+  t3code-dictation-addon,
   git,
   git-lfs,
   pnpmConfigHook,
@@ -104,10 +105,12 @@ stdenv.mkDerivation (
         ;
 
       fetcherVersion = 4;
-      hash = "sha256-3+pvKjQJqK6UP+Ur/SVR4ntor+7cYLTOq3NZDDjhwjA=";
+      hash = "sha256-7Zg8sdpwxjnCnqibnBm5uXnEL3Bx955c0n0NAe0Ewao=";
     };
 
     preBuild = ''
+      dictation_package=$(readlink -f apps/desktop/node_modules/@dictation-api/client)
+      cp ${t3code-dictation-addon}/lib/*.node "$dictation_package/bindings/node/"
       export pnpm_config_verify_deps_before_run=false
       export npm_config_nodedir=${nodejs}
       export ELECTRON_SKIP_BINARY_DOWNLOAD=1

@@ -50,6 +50,7 @@ import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failu
 import { resolveProviderCompatibility } from "../providerCompatibility.ts";
 import { writeProviderStatusCache } from "../providerStatusCache.ts";
 import { AntigravityDriver } from "./AntigravityDriver.ts";
+import { DevShellEnvironment } from "../DevShellEnvironment.ts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
@@ -1126,6 +1127,125 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           }),
         );
         expect(levelOf(yield* h.instance.snapshot.getSnapshot, "gemini-test-low")).toBe("high");
+        yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "prepares the project dev shell and injects BASH_ENV and PROMPT_COMMAND into Antigravity sessions",
+    () =>
+      Effect.gen(function* () {
+        const prepared: Array<string> = [];
+        const devShellLayer = Layer.succeed(
+          DevShellEnvironment,
+          DevShellEnvironment.of({
+            environment: {
+              BASH_ENV: "/t3/dev-shells/agent-shell.sh",
+              PROMPT_COMMAND: ". '/t3/dev-shells/agent-shell.sh'",
+            },
+            claudeEnvironment: {},
+            prepare: (cwd) =>
+              Effect.sync(() => {
+                prepared.push(cwd);
+              }),
+            drain: Effect.void,
+          }),
+        );
+        const hostBaseEnv = yield* HostProcess.Environment;
+        const h = yield* makeHarness().pipe(
+          Effect.provide(devShellLayer),
+          Effect.provideService(HostProcess.Environment, {
+            ...hostBaseEnv,
+            BASH_ENV: "/host/inherited-bash-env.sh",
+            PROMPT_COMMAND: "host_prompt",
+          }),
+        );
+        const modelSelection = {
+          instanceId: h.instance.instanceId,
+          model: ANTIGRAVITY_DEFAULT_MODEL,
+        };
+        const threadId = ThreadId.make("thread-antigravity-devshell");
+        const workspace = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const scopedWorkspace = yield* h.fs.makeTempDirectoryScoped({
+              prefix: "t3-ag-devshell-",
+            });
+            const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: scopedWorkspace,
+            });
+            const session = yield* h.instance.orchestrationAdapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("provider-session-antigravity-devshell"),
+              modelSelection,
+              runtimePolicy,
+            });
+            const providerThread = yield* session.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy,
+            });
+            const now = yield* DateTime.now;
+            yield* session.startTurn({
+              appThread: {
+                createdBy: "user",
+                creationSource: "web",
+                id: threadId,
+                projectId: ProjectId.make("project-antigravity-devshell"),
+                title: "Antigravity dev shell",
+                providerInstanceId: h.instance.instanceId,
+                modelSelection,
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: providerThread.id,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: threadId,
+                },
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+              threadId,
+              runId: RunId.make("run-antigravity-devshell"),
+              runOrdinal: 1,
+              providerTurnOrdinal: 1,
+              attemptId: RunAttemptId.make("attempt-antigravity-devshell"),
+              rootNodeId: NodeId.make("node-antigravity-devshell"),
+              providerThread,
+              message: {
+                createdBy: "user",
+                creationSource: "web",
+                messageId: MessageId.make("message-antigravity-devshell"),
+                text: "Say ok.",
+                attachments: [],
+              },
+              modelSelection,
+              runtimePolicy,
+            });
+            yield* session.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runDrain,
+            );
+            return scopedWorkspace;
+          }),
+        );
+
+        const agentLaunch = h.launches.find((launch) => launch.agent && launch.cwd === workspace);
+        expect(agentLaunch).toBeDefined();
+        expect(agentLaunch?.environment.BASH_ENV).toBe("/t3/dev-shells/agent-shell.sh");
+        expect(agentLaunch?.environment.PROMPT_COMMAND).toBe(". '/t3/dev-shells/agent-shell.sh'");
+        // Prepared once on runtime startup and again on turn prompt so flake edits refresh on demand.
+        expect(prepared).toEqual([workspace, workspace]);
         yield* h.assertClosed;
       }),
   );

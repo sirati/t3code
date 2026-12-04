@@ -33,6 +33,8 @@ export const GH_PROCESS_CONCURRENCY = { key: "gh", limit: 4 } as const;
 
 const TOKEN_TTL = Duration.minutes(5);
 const MISSING_TTL = Duration.seconds(10);
+// A missing `gh` binary rarely changes second-to-second; avoid spawning it on every 10 s sweep.
+const CLI_MISSING_TTL = Duration.minutes(5);
 
 export const GitHubCredentialSource = Schema.Literals(["settings", "app", "env", "gh"]);
 export type GitHubCredentialSource = typeof GitHubCredentialSource.Type;
@@ -254,17 +256,15 @@ export const make = Effect.gen(function* () {
 
   const cache = yield* Cache.makeWith(lookup, {
     capacity: 32,
-    timeToLive: (exit) =>
-      Exit.isSuccess(exit)
-        ? TOKEN_TTL
-        : Exit.findErrorOption(exit).pipe(
-              Option.exists(
-                (error) =>
-                  error._tag === "GitHubCliFailedError" || error._tag === "GitHubCliTimeoutError",
-              ),
-            )
-          ? Duration.zero
-          : MISSING_TTL,
+    timeToLive: (exit) => {
+      if (Exit.isSuccess(exit)) return TOKEN_TTL;
+      const error = Option.getOrUndefined(Exit.findErrorOption(exit));
+      if (error?._tag === "GitHubCliFailedError" || error?._tag === "GitHubCliTimeoutError") {
+        return Duration.zero;
+      }
+      if (error?._tag === "GitHubCliMissingError") return CLI_MISSING_TTL;
+      return MISSING_TTL;
+    },
   });
 
   const saved = Effect.fn("GitHubCredentials.saved")(function* (rawHost: string) {

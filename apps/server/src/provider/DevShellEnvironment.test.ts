@@ -18,6 +18,7 @@ import {
   devShellScript,
   dispatcherScript,
   layer,
+  mergeDevShellEnvironment,
 } from "./DevShellEnvironment.ts";
 
 const tempDir = () => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-dev-shell-"));
@@ -300,6 +301,164 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("dev shell scri
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("dynamically resolves unregistered external, nested, and relative git worktrees in pure bash", () => {
+    const dir = tempDir();
+    try {
+      const file = (name: string) => {
+        const path = NodePath.join(dir, `${name}.sh`);
+        NodeFS.writeFileSync(path, `export PICKED="${name}:$__t3_root"\n`);
+        return path;
+      };
+      const project = NodePath.join(dir, "project with spaces");
+      const externalWt = NodePath.join(dir, "external-wt");
+      const externalSub = NodePath.join(externalWt, "packages", "app");
+      const externalNestedFlake = NodePath.join(externalWt, "nested-flake");
+      const nestedWt = NodePath.join(project, ".claude", "worktrees", "rev17");
+      const nestedWtSub = NodePath.join(nestedWt, "src");
+      const relativeWt = NodePath.join(dir, "rel", "wt");
+      const submodule = NodePath.join(dir, "submodule-dir");
+      const unrelatedWt = NodePath.join(project, ".claude", "worktrees", "other-repo-wt");
+      const otherRepo = NodePath.join(dir, "other-repo");
+
+      NodeFS.mkdirSync(NodePath.join(project, ".git", "worktrees", "external-wt"), {
+        recursive: true,
+      });
+      NodeFS.mkdirSync(externalSub, { recursive: true });
+      NodeFS.mkdirSync(externalNestedFlake, { recursive: true });
+      NodeFS.mkdirSync(nestedWtSub, { recursive: true });
+      NodeFS.mkdirSync(relativeWt, { recursive: true });
+      NodeFS.mkdirSync(submodule, { recursive: true });
+      NodeFS.mkdirSync(unrelatedWt, { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(otherRepo, ".git", "worktrees", "other"), { recursive: true });
+
+      NodeFS.writeFileSync(
+        NodePath.join(externalWt, ".git"),
+        `gitdir: ${project}/.git/worktrees/external-wt\n`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(nestedWt, ".git"),
+        `gitdir: ${project}/.git/worktrees/rev17\n`,
+      );
+      // Relative gitdir with CR/LF and `..` segments.
+      NodeFS.writeFileSync(
+        NodePath.join(relativeWt, ".git"),
+        `gitdir: ../../project with spaces/.git/worktrees/rel-wt\r\n`,
+      );
+      // Submodule `.git` does not point into `/.git/worktrees/*`.
+      NodeFS.writeFileSync(
+        NodePath.join(submodule, ".git"),
+        `gitdir: ${project}/.git/modules/sub\n`,
+      );
+      // Nested worktree of an unrelated repo inside `project` must not inherit `project`'s shell.
+      NodeFS.writeFileSync(
+        NodePath.join(unrelatedWt, ".git"),
+        `gitdir: ${otherRepo}/.git/worktrees/other\n`,
+      );
+
+      const dispatcher = NodePath.join(dir, "dispatcher.sh");
+      const loading = NodePath.join(dir, "nothing.loading");
+      NodeFS.writeFileSync(
+        dispatcher,
+        dispatcherScript([
+          { cwd: project, file: file("project"), loading },
+          { cwd: externalNestedFlake, file: file("nested-flake"), loading },
+        ]),
+      );
+
+      // External unregistered worktree and its subdirectories resolve to project with __t3_root = externalWt.
+      assert.equal(
+        bash(
+          `set -euo pipefail; printf '%s|%s' "$PICKED" "$(declare -F __t3_pick || echo clean)"`,
+          { PATH: "/usr/bin:/bin", BASH_ENV: dispatcher },
+          externalSub,
+        ),
+        `project:${externalWt}|clean`,
+      );
+
+      // Explicit nested route inside the worktree still takes precedence over worktree fallback.
+      assert.equal(
+        bash(
+          `set -euo pipefail; printf '%s' "$PICKED"`,
+          { PATH: "/usr/bin:/bin", BASH_ENV: dispatcher },
+          externalNestedFlake,
+        ),
+        `nested-flake:${externalNestedFlake}`,
+      );
+
+      // Nested worktree inside the main checkout relocates __t3_root to the worktree root, not main.
+      assert.equal(
+        bash(
+          `set -euo pipefail; printf '%s' "$PICKED"`,
+          { PATH: "/usr/bin:/bin", BASH_ENV: dispatcher },
+          nestedWtSub,
+        ),
+        `project:${nestedWt}`,
+      );
+
+      // Relative gitdir with `..` segments and CRLF resolves cleanly.
+      assert.equal(
+        bash(
+          `set -euo pipefail; printf '%s' "$PICKED"`,
+          { PATH: "/usr/bin:/bin", BASH_ENV: dispatcher },
+          relativeWt,
+        ),
+        `project:${relativeWt}`,
+      );
+
+      // Submodule and unrelated nested worktree do not inherit project's dev shell.
+      assert.equal(
+        bash(
+          `set -euo pipefail; printf '%s' "\${PICKED-none}"`,
+          { PATH: "/usr/bin:/bin", BASH_ENV: dispatcher },
+          submodule,
+        ),
+        "none",
+      );
+      assert.equal(
+        bash(
+          `set -euo pipefail; printf '%s' "\${PICKED-none}"`,
+          { PATH: "/usr/bin:/bin", BASH_ENV: dispatcher },
+          unrelatedWt,
+        ),
+        "none",
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("merges dev-shell hooks over inherited host values while preserving explicit overrides", () => {
+    const host = {
+      BASH_ENV: "/host/bash-env.sh",
+      PROMPT_COMMAND: "host_prompt",
+      CLAUDE_ENV_FILE: "/host/claude-env.sh",
+    };
+    const devShell = {
+      BASH_ENV: "/t3/bash-env.sh",
+      PROMPT_COMMAND: "host_prompt; . '/t3/agent-shell.sh'",
+    };
+
+    // Inherited host values are replaced because the dev-shell hooks already chain them.
+    assert.deepEqual(mergeDevShellEnvironment({ ...host, OTHER: "1" }, devShell, host), {
+      ...host,
+      OTHER: "1",
+      ...devShell,
+    });
+
+    // Explicit per-instance or per-thread overrides are kept untouched.
+    assert.deepEqual(
+      mergeDevShellEnvironment(
+        { BASH_ENV: "/custom/bash-env.sh", PROMPT_COMMAND: host.PROMPT_COMMAND },
+        devShell,
+        host,
+      ),
+      {
+        BASH_ENV: "/custom/bash-env.sh",
+        PROMPT_COMMAND: devShell.PROMPT_COMMAND,
+      },
+    );
+  });
 });
 
 describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("DevShellEnvironment", () => {
@@ -355,6 +514,32 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("DevShellEnviro
           `one|${worktreeTwo}/outputs/out|${worktreeTwo}/node_modules/.bin:${worktreeTwo}/tools:${path}`,
         );
         yield* devShells.drain;
+        assert.equal(readCount(countFile), 1);
+
+        // A third external worktree and a nested .claude/worktrees worktree that were NEVER
+        // passed to `prepare` still load the cached shell via BASH_ENV with relocated roots.
+        const unregisteredExternal = NodePath.join(dir, "wt-unregistered");
+        const unregisteredNested = NodePath.join(project, ".claude", "worktrees", "nested-wt");
+        git("worktree", "add", "-q", unregisteredExternal);
+        git("worktree", "add", "-q", unregisteredNested);
+        const nestedSubDir = NodePath.join(unregisteredNested, "pkg");
+        NodeFS.mkdirSync(nestedSubDir, { recursive: true });
+        assert.equal(
+          yield* bashAsync(
+            `printf '%s|%s' "$FROM_FLAKE" "$PROJECT_OUT"`,
+            { ...environment, ...devShells.environment },
+            unregisteredExternal,
+          ),
+          `one|${unregisteredExternal}/outputs/out`,
+        );
+        assert.equal(
+          yield* bashAsync(
+            `printf '%s|%s' "$FROM_FLAKE" "$PROJECT_OUT"`,
+            { ...environment, ...devShells.environment },
+            nestedSubDir,
+          ),
+          `one|${unregisteredNested}/outputs/out`,
+        );
         assert.equal(readCount(countFile), 1);
 
         // Editing flake.nix does NOT trigger any background polling even after 5 minutes.
@@ -673,6 +858,49 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("DevShellEnviro
       );
     },
   );
+
+  it.effect("chains host BASH_ENV and PROMPT_COMMAND before the dev-shell dispatcher", () => {
+    const dir = tempDir();
+    const project = NodePath.join(dir, "project");
+    NodeFS.mkdirSync(project);
+    NodeFS.writeFileSync(NodePath.join(project, "flake.nix"), "{ outputs = _: {}; }\n");
+    NodeFS.writeFileSync(NodePath.join(project, "value"), "chained");
+    const hostBashEnv = NodePath.join(dir, "host-bash-env.sh");
+    NodeFS.writeFileSync(hostBashEnv, `export FROM_HOST_BASH_ENV="yes"\n`);
+
+    const { binDir } = installFakeNix(dir);
+    const hostTools = minimalToolPath(dir);
+    const environment = {
+      PATH: `${binDir}:${hostTools}`,
+      HOME: dir,
+      BASH_ENV: hostBashEnv,
+      PROMPT_COMMAND: "export HOST_PROMPT_RAN=1",
+    };
+
+    return Effect.gen(function* () {
+      const devShells = yield* DevShellEnvironment;
+      assert.include(devShells.environment.PROMPT_COMMAND ?? "", "export HOST_PROMPT_RAN=1; . '");
+      yield* devShells.prepare(project);
+      yield* devShells.drain;
+      assert.equal(
+        yield* bashAsync(
+          `printf '%s|%s' "$FROM_HOST_BASH_ENV" "$FROM_FLAKE"`,
+          { ...environment, ...devShells.environment },
+          project,
+        ),
+        "yes|chained",
+      );
+    }).pipe(
+      Effect.provide(
+        layer.pipe(
+          Layer.provide(ServerConfig.layerTest(dir, { prefix: "t3-dev-shell-chain-" })),
+          Layer.provide(NodeServices.layer),
+          Layer.provide(Layer.succeed(HostProcess.Environment, environment)),
+        ),
+      ),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true }))),
+    );
+  });
 
   it.effect("stays out of the way when turned off", () =>
     Effect.gen(function* () {

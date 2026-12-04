@@ -82,6 +82,7 @@ import {
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
 import { ProviderDriverError } from "../Errors.ts";
 import { makeAcpKeeperSpawner, unscopedAgentScope } from "../acpKeeper.ts";
+import { DevShellEnvironment, mergeDevShellEnvironment } from "../DevShellEnvironment.ts";
 import { SessionKeeper } from "../SessionKeeper.ts";
 import {
   AntigravityProbeIncompatibility,
@@ -217,6 +218,8 @@ export const AntigravityDriver: ProviderDriver<
     // With the session keeper on, agents outlive a server restart while they work.
     const sessionKeeper = Option.getOrUndefined(yield* Effect.serviceOption(SessionKeeper));
     const keeperPath = sessionKeeper?.keeperPath;
+    const hostEnvironment = yield* HostProcess.Environment;
+    const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
     const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
     const settings = { ...config, enabled } satisfies AntigravitySettings;
     const auth: AntigravityAuthConfig = {
@@ -468,14 +471,21 @@ export const AntigravityDriver: ProviderDriver<
       AcpErrors.AcpError | ProviderSetupError,
       Scope.Scope
     > {
-      // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables only reach the
-      // agent's shell through `baseEnv`.
+      // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables and project
+      // dev-shell hooks only reach the agent's shell through `baseEnv`.
       const { processEnvironment: threadEnvironment, session, ...runtimeInput } = input;
+      if (devShells !== undefined) {
+        yield* devShells.prepare(runtimeInput.cwd);
+      }
       const { executable, spawn } = yield* prepareSpawn(
         runtimeInput.cwd,
-        threadEnvironment === undefined
-          ? processEnvironment
-          : { ...processEnvironment, ...threadEnvironment },
+        mergeDevShellEnvironment(
+          threadEnvironment === undefined
+            ? processEnvironment
+            : { ...processEnvironment, ...threadEnvironment },
+          devShells?.environment,
+          hostEnvironment,
+        ),
       );
       const agentScope = yield* AgentScope;
       const kept =
@@ -526,6 +536,12 @@ export const AntigravityDriver: ProviderDriver<
       });
       return {
         ...runtime,
+        prompt: (payload, promptOptions) =>
+          devShells === undefined
+            ? runtime.prompt(payload, promptOptions)
+            : devShells
+                .prepare(runtimeInput.cwd)
+                .pipe(Effect.andThen(runtime.prompt(payload, promptOptions))),
         setMode: (modeId: string) =>
           runtime.getModeState.pipe(
             Effect.flatMap((modeState) =>

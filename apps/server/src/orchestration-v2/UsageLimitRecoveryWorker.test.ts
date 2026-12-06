@@ -251,6 +251,7 @@ it.effect("watches account cooldowns for a thread whose ticket the proxy forgot"
       ReadonlyArray<ProjectionStore.ProjectionLimitRecoveryCandidate>
     >([
       proxyCandidate("lost", now, { providerInstanceId: "claudeAgent", model: "claude-opus-5-5" }),
+      proxyCandidate("lost-ag", now, { providerInstanceId: "antigravity", model: "gemini-4-neon" }),
     ]);
     const resumed: Array<string> = [];
     yield* Effect.gen(function* () {
@@ -259,11 +260,17 @@ it.effect("watches account cooldowns for a thread whose ticket the proxy forgot"
       yield* Effect.yieldNow;
       yield* sweep();
       assert.lengthOf(resumed, 0);
-      assert.deepEqual(routes, [{ provider: "claude", model: "claude-opus-5-5" }]);
+      assert.deepEqual(routes, [
+        { provider: "claude", model: "claude-opus-5-5" },
+        { provider: "antigravity", model: "gemini-4-neon" },
+      ]);
       yield* Deferred.succeed(freed, undefined);
       yield* Effect.yieldNow;
       yield* sweep();
       assert.deepEqual(resumed, ["recover:lost"]);
+      yield* TestClock.adjust("10 seconds");
+      yield* sweep();
+      assert.deepEqual(resumed, ["recover:lost", "recover:lost-ag"]);
     }).pipe(
       Effect.provide(
         proxyWorkerLayer({

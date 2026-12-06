@@ -729,11 +729,26 @@ export const make = Effect.gen(function* () {
         }).pipe(
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
-            (cause) =>
-              Effect.logWarning("automatic thread settlement skipped", {
-                threadIds: group.map((thread) => thread.id),
-                cause: Cause.pretty(cause),
-              }).pipe(Effect.andThen(settleDeferred(group))),
+            (cause) => {
+              const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
+              const isMissingTool =
+                typeof failure === "object" &&
+                failure !== null &&
+                "_tag" in failure &&
+                failure._tag === "SourceControlProviderError" &&
+                "reason" in failure &&
+                failure.reason === "missing-tool";
+              return (
+                isMissingTool
+                  ? Effect.logDebug("automatic thread settlement skipped (missing tool)", {
+                      threadIds: group.map((thread) => thread.id),
+                    })
+                  : Effect.logWarning("automatic thread settlement skipped", {
+                      threadIds: group.map((thread) => thread.id),
+                      cause: Cause.pretty(cause),
+                    })
+              ).pipe(Effect.andThen(settleDeferred(group)));
+            },
           ),
         ),
       { concurrency: 8, discard: true },

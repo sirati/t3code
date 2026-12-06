@@ -828,9 +828,10 @@ export const layerWithOptions = (
                   dropMcpCredentialReservation(threadId, existing.providerSessionId);
                 }
                 // The old bearer's gateway routes end with it, before routing the new one can be
-                // interrupted, so its open relays don't outlive the revocation.
+                // interrupted, so its open relays don't outlive the revocation. Preserve tokens
+                // restored for kept processes that survived a server restart until the session stops.
                 yield* mcpSessionRegistry
-                  .revokeThread(threadId)
+                  .revokeThread(threadId, { preserveKept: true })
                   .pipe(
                     Effect.andThen(
                       Option.isSome(mcpGateway)

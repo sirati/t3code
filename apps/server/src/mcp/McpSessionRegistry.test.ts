@@ -261,3 +261,61 @@ it.effect.each(["provider-session", "thread", "all"] as const)(
       expect(yield* registry.resolve(token)).toBeUndefined();
     }),
 );
+
+it.effect(
+  "exports and restores credentials across restarts and preserves kept tokens on re-ensure",
+  () =>
+    Effect.gen(function* () {
+      let timestamp = 1_000;
+      const firstServer = yield* makeRegistry(() => timestamp);
+      const threadId = ThreadId.make("thread-kept");
+      const otherThreadId = ThreadId.make("thread-other");
+      const keptIssued = yield* firstServer.issue({
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+        capabilities: new Set(["preview", "device"]),
+        subagent: true,
+      });
+      yield* firstServer.issue({
+        threadId: otherThreadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        capabilities: new Set(),
+      });
+      const keptToken = keptIssued.config.authorizationHeader.replace(/^Bearer\s+/, "");
+
+      const exported = yield* firstServer.exportThreadCredentials!(new Set([threadId]));
+      expect(exported).toHaveLength(1);
+      expect(exported[0]?.threadId).toBe(threadId);
+      expect(exported[0]?.subagent).toBe(true);
+      expect(exported[0]?.tokenHash).not.toContain(keptToken);
+
+      // Next server instance restores only matching environmentId credentials.
+      const secondServer = yield* makeRegistry(() => timestamp);
+      yield* secondServer.restoreCredentials!([
+        ...exported,
+        {
+          ...exported[0]!,
+          tokenHash: "wrong-env-hash",
+          environmentId: EnvironmentId.make("environment-other"),
+        },
+      ]);
+      const restored = yield* secondServer.resolve(keptToken);
+      expect(restored?.thread.threadId).toBe(threadId);
+      expect(restored?.thread.subagent).toBe(true);
+      expect(restored?.capabilities.has("device")).toBe(true);
+
+      // Re-ensuring a fresh token with preserveKept keeps the restored subprocess token alive,
+      // while revoking older non-kept tokens and still allowing full revocation on stop.
+      const fresh1 = yield* secondServer.issue({
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+      });
+      const fresh1Token = fresh1.config.authorizationHeader.replace(/^Bearer\s+/, "");
+      yield* secondServer.revokeThread(threadId, { preserveKept: true });
+      expect(yield* secondServer.resolve(keptToken)).toBeDefined();
+      expect(yield* secondServer.resolve(fresh1Token)).toBeUndefined();
+
+      yield* secondServer.revokeThread(threadId);
+      expect(yield* secondServer.resolve(keptToken)).toBeUndefined();
+    }),
+);

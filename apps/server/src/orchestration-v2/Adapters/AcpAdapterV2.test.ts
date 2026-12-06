@@ -5468,6 +5468,46 @@ describe("AcpAdapterV2", () => {
   );
 
   it.effect(
+    "does not fail an active turn or its tools when the session keeper detaches with exit code 75",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          environment: () => ({ T3_ACP_EMIT_TOOL_CALLS: "1" }),
+          runtimeMode: "approval-required",
+        });
+        const observed: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const sawPendingRequest = yield* Deferred.make<void>();
+        const collector = yield* harness.runtime.events.pipe(
+          Stream.runForEach((event) =>
+            Effect.gen(function* () {
+              observed.push(event);
+              if (
+                event.type === "runtime_request.updated" &&
+                event.runtimeRequest.status === "pending"
+              ) {
+                yield* Deferred.succeed(sawPendingRequest, undefined);
+              }
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        yield* harness.startTurn(1);
+        yield* Deferred.await(sawPendingRequest);
+
+        yield* harness.natives[0]!.notify("_test/exit", { code: 75 });
+        yield* TestClock.adjust("500 millis");
+        yield* Fiber.interrupt(collector);
+
+        assert.isFalse(observed.some((event) => event.type === "turn.terminal"));
+        assert.isFalse(
+          observed.some(
+            (event) => event.type === "turn_item.updated" && event.turnItem.status === "failed",
+          ),
+        );
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
     "holds the inactivity timeout on a kept reattached prompt while its pass-through stays alive",
     () =>
       Effect.gen(function* () {

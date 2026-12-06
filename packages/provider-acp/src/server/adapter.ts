@@ -11481,6 +11481,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   rollbackOfferedAppContext();
                   if (context.finalized || superseded()) return;
                   const error = Cause.findError(cause);
+                  // A session-keeper detach (exit code 75 / SIGUSR1) hands the running agent to
+                  // the next server instance; never mark its tools, subagents, or turn failed.
+                  if (
+                    Result.isSuccess(error) &&
+                    error.success._tag === "AcpProcessExitedError" &&
+                    (error.success.code === 75 || error.success.signal === "SIGUSR1")
+                  ) {
+                    return;
+                  }
                   // Native close rejects prompts cancelled before insertion with -32800.
                   const interrupted =
                     context.interrupted ||

@@ -277,6 +277,32 @@ it.effect(
         yield* Deferred.succeed(exitDeferreds[1]!, ChildProcessSpawner.ExitCode(75));
         yield* Effect.promise(() => registeredExits[1]!);
         assert.deepEqual(stoppedUnits, ["t3code-acp-1.scope"]);
+
+        // Second consecutive hop (Instance 1 -> Instance 2 -> Instance 3): attaches again to the
+        // same keeper socket and still preserves the original scope unit across another exit 75.
+        reattachRecord = {
+          providerSessionId,
+          driver,
+          threadId: ThreadId.make("thread-1"),
+          providerThreadId: ProviderThreadId.make("provider-thread-1"),
+          socket: "/tmp/kept-old.sock",
+          unit: "t3code-acp-kept.scope",
+          pending: [],
+          nativeTurnIds: [],
+          continueRun: false,
+          replies: record.replies,
+          clientRequests: record.clientRequests,
+        };
+        yield* spawner.spawn(ChildProcess.make("agy", ["acp"]));
+        assert.deepEqual(launchedCommands[2]?.args, ["attach", "/tmp/kept-old.sock"]);
+        assert.deepEqual(registeredUnits, [
+          "t3code-acp-1.scope",
+          "t3code-acp-kept.scope",
+          "t3code-acp-kept.scope",
+        ]);
+        yield* Deferred.succeed(exitDeferreds[2]!, ChildProcessSpawner.ExitCode(75));
+        yield* Effect.promise(() => registeredExits[2]!);
+        assert.deepEqual(stoppedUnits, ["t3code-acp-1.scope"]);
       }),
     ),
 );

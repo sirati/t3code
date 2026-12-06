@@ -234,3 +234,106 @@ it.live("reports pass-through liveness from registered keeper sockets", () =>
     ),
   ),
 );
+
+it.live(
+  "carries unattached kept sessions and their MCP credentials across multi-hop restarts",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const config = yield* ServerConfig.ServerConfig;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-multihop-" });
+        const socket =
+          platform === "win32"
+            ? `\\\\.\\pipe\\t3-multihop-${NodeCrypto.randomUUID()}`
+            : path.join(root, "hop.sock");
+        yield* Effect.acquireRelease(
+          Effect.promise(async () => {
+            const server = NodeNet.createServer((client) =>
+              client.once("data", () => client.end(Buffer.from([8, 0, 0, 0, 0]))),
+            );
+            await new Promise<void>((resolve, reject) => {
+              server.once("error", reject);
+              server.listen(socket, resolve);
+            });
+            return server;
+          }),
+          (server) =>
+            Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+        );
+
+        const sessionId = ProviderSessionId.make("multihop-antigravity");
+        const threadId = ThreadId.make("thread-multihop");
+        const providerThreadId = ProviderThreadId.make("provider-multihop");
+        const mcpCredential = {
+          tokenHash: "abc123hash",
+          environmentId: "env-1",
+          requestNamespace: "ns-1",
+          threadId,
+          providerSessionId: sessionId,
+          providerInstanceId: "antigravity",
+          subagent: false,
+          capabilities: ["orchestration", "worktree", "pull-requests", "issues"],
+          issuedAt: 1_000,
+        };
+        const records = path.join(config.stateDir, "kept-sessions");
+        yield* fs.makeDirectory(records, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(records, "hop1.json"),
+          JSON.stringify({
+            providerSessionId: sessionId,
+            driver: "antigravity",
+            threadId,
+            providerThreadId,
+            socket,
+            unit: "t3code-hop.scope",
+            pending: [],
+            nativeTurnIds: ["turn-1"],
+            continueRun: true,
+            mcpCredentials: [mcpCredential],
+          }),
+        );
+
+        const env = {
+          T3CODE_KEEP_SESSIONS: "1",
+          T3CODE_SESSION_KEEPER_PATH: "/unused",
+          XDG_RUNTIME_DIR: root,
+        };
+
+        // Instance 2 boots, sees the kept credential, never calls takeReattach, then shuts down.
+        yield* Effect.gen(function* () {
+          const keeper = yield* SessionKeeper.SessionKeeper;
+          assert.lengthOf(keeper.keptMcpCredentials?.() ?? [], 1);
+          assert.equal(keeper.keptMcpCredentials?.()?.[0]?.tokenHash, "abc123hash");
+          const keptIds = yield* keeper.detachBusy;
+          assert.isTrue(keptIds.has(threadId));
+        }).pipe(
+          Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+          Effect.provideService(HostProcess.Environment, env),
+        );
+
+        // Instance 3 boots and still receives the session, its scope unit, and its MCP credential.
+        yield* Effect.gen(function* () {
+          const keeper = yield* SessionKeeper.SessionKeeper;
+          assert.lengthOf(keeper.keptMcpCredentials?.() ?? [], 1);
+          assert.equal(keeper.keptMcpCredentials?.()?.[0]?.tokenHash, "abc123hash");
+          const reattach = keeper.takeReattach(sessionId);
+          assert.isDefined(reattach);
+          assert.equal(reattach?.socket, socket);
+          assert.equal(reattach?.unit, "t3code-hop.scope");
+          assert.lengthOf(reattach?.mcpCredentials ?? [], 1);
+        }).pipe(
+          Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+          Effect.provideService(HostProcess.Environment, env),
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-multihop-config-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);

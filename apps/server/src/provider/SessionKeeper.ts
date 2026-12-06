@@ -26,6 +26,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import {
+  exportActiveThreadCredentials,
+  PersistedMcpCredential,
+} from "../mcp/McpSessionRegistry.ts";
 
 const KEEP_SESSIONS_ENV = "T3CODE_KEEP_SESSIONS";
 const SESSION_KEEPER_PATH_ENV = "T3CODE_SESSION_KEEPER_PATH";
@@ -159,6 +163,8 @@ const KeptSession = Schema.Struct({
   clientRequests: Schema.optionalKey(
     Schema.Array(Schema.Struct({ id: Schema.String, method: Schema.String })),
   ),
+  /** SHA-256 hashes and scopes of MCP bearer tokens still held by the kept subprocess. */
+  mcpCredentials: Schema.optionalKey(Schema.Array(PersistedMcpCredential)),
 });
 export type KeptSession = typeof KeptSession.Type;
 const decodeKeptSession = Schema.decodeUnknownOption(Schema.fromJsonString(KeptSession));
@@ -199,6 +205,8 @@ export interface SessionKeeperShape {
   /** Detaches every busy session at shutdown and returns their threads. */
   readonly detachBusy: Effect.Effect<ReadonlySet<ThreadId>>;
   readonly keptThreadIds: () => ReadonlySet<ThreadId>;
+  /** MCP credentials saved by the previous server for still-alive kept sessions. */
+  readonly keptMcpCredentials?: () => ReadonlyArray<PersistedMcpCredential>;
   /** Starts a continuation run for each session kept by the previous server. */
   readonly resumeKept: Effect.Effect<void>;
   /** Holds a reattached session's provider output until its adapter registers the kept turns. */
@@ -281,6 +289,7 @@ const make = Effect.gen(function* () {
     >
   >();
   const kept = new Map<ProviderSessionId, KeptSession>();
+  const keptCredentials: Array<PersistedMcpCredential> = [];
   const awaitingTurn = new Map<ProviderSessionId, Promise<void>>();
   const keptThreads = new Set<ThreadId>();
 
@@ -297,6 +306,9 @@ const make = Effect.gen(function* () {
         if (session !== undefined && (await isAlive(session.socket))) {
           kept.set(session.providerSessionId, session);
           recorded.add(session.socket);
+          if (session.mcpCredentials !== undefined) {
+            keptCredentials.push(...session.mcpCredentials);
+          }
         }
       }
       for (const name of NodeFS.existsSync(socketDir) ? NodeFS.readdirSync(socketDir) : []) {
@@ -338,26 +350,33 @@ const make = Effect.gen(function* () {
     );
   }
 
-  const recordDetached = async ({
+  const recordDetached = Effect.fn("SessionKeeper.recordDetached")(function* ({
     session,
     activity,
   }: {
     readonly session: KeeperBackedSession;
     readonly activity: SessionActivity;
-  }) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const detached = await Promise.race([
-      session.exited.then(() => true),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), DETACH_DEADLINE_MS);
-      }),
-    ]);
-    clearTimeout(timer);
+  }) {
+    const detached = yield* Effect.promise(async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = await Promise.race([
+        session.exited.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), DETACH_DEADLINE_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      return done;
+    });
     // A launcher that never let go ends with this server.
     if (!detached) return undefined;
     // Only now is the list final: requests the CLI sent until it let go still wait for an answer.
     const replies = session.pending?.replyResults() ?? [];
     const clientRequests = session.pending?.clientRequests() ?? [];
+    const threadIds = activity.consumers?.map((consumer) => consumer.threadId) ?? [
+      activity.threadId,
+    ];
+    const mcpCredentials = yield* exportActiveThreadCredentials(new Set(threadIds));
     const record: KeptSession = {
       providerSessionId: session.providerSessionId,
       driver: session.driver,
@@ -371,11 +390,12 @@ const make = Effect.gen(function* () {
       continueRun: activity.continueRun ?? true,
       ...(replies.length === 0 ? {} : { replies }),
       ...(clientRequests.length === 0 ? {} : { clientRequests }),
+      ...(mcpCredentials.length === 0 ? {} : { mcpCredentials }),
     };
     const file = NodePath.join(recordsDir, `${hash(session.providerSessionId)}.json`);
     NodeFS.writeFileSync(file, encodeKeptSession(record), { mode: 0o600 });
-    return activity.consumers?.map((consumer) => consumer.threadId) ?? [activity.threadId];
-  };
+    return threadIds;
+  });
 
   return SessionKeeper.of({
     keeperPath,
@@ -393,15 +413,30 @@ const make = Effect.gen(function* () {
       kept.delete(providerSessionId);
       return session;
     },
-    detachBusy: Effect.promise(async () => {
+    detachBusy: Effect.gen(function* () {
       if (keeperPath === undefined) return keptThreads;
       detachBusyNow();
-      const detached = await Promise.all([...detaching.values()].map(recordDetached));
+      const detached = yield* Effect.forEach([...detaching.values()], recordDetached, {
+        concurrency: "unbounded",
+      });
       for (const threadIds of detached)
         for (const threadId of threadIds ?? []) keptThreads.add(threadId);
+      // Carry forward any kept sessions from the previous server that were not yet reattached
+      // before this server shut down, so multi-hop restarts never drop or kill them.
+      for (const unattached of kept.values()) {
+        if (detaching.has(unattached.providerSessionId)) continue;
+        if (!(yield* Effect.promise(() => isAlive(unattached.socket)))) continue;
+        const file = NodePath.join(recordsDir, `${hash(unattached.providerSessionId)}.json`);
+        NodeFS.writeFileSync(file, encodeKeptSession(unattached), { mode: 0o600 });
+        const ids = unattached.consumers?.map((consumer) => consumer.threadId) ?? [
+          unattached.threadId,
+        ];
+        for (const threadId of ids) keptThreads.add(threadId);
+      }
       return keptThreads;
     }).pipe(Effect.withSpan("SessionKeeper.detachBusy")),
     keptThreadIds: () => keptThreads,
+    keptMcpCredentials: () => keptCredentials,
     holdReattached: (providerSessionId, nativeTurnIds, consumers) => {
       let release = () => {};
       const released = new Promise<void>((resolve) => {

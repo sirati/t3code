@@ -23,6 +23,7 @@ import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts"
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -1384,7 +1385,22 @@ const layerMakeServer = Layer.unwrap(
       ),
       Layer.provideMerge(AgentMcpServers.layer),
       Layer.provideMerge(McpServerIcons.layer),
-      Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
+      Layer.provideMerge(
+        McpSessionRegistry.layer.pipe(
+          Layer.tap((context) =>
+            Effect.gen(function* () {
+              const sessionKeeper = Option.getOrUndefined(
+                yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
+              );
+              const credentials = sessionKeeper?.keptMcpCredentials?.() ?? [];
+              if (credentials.length === 0) return;
+              const registry = Context.get(context, McpSessionRegistry.McpSessionRegistry);
+              yield* registry.restoreCredentials?.(credentials) ?? Effect.void;
+            }),
+          ),
+          Layer.provide(layerServerEnvironment),
+        ),
+      ),
       Layer.provide(layerActivation),
       Layer.provideMerge(
         RelayTracing.layerServerRelayBroker.pipe(Layer.provide(ManagedPolicy.layer)),

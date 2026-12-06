@@ -32,7 +32,14 @@ function proxyRouteFor(
 ): CliproxyRecovery.RecoveryRoute | undefined {
   if (thread.providerInstanceId === undefined) return undefined;
   const driver = providerDrivers[thread.providerInstanceId] ?? thread.providerInstanceId;
-  const provider = driver === "claudeAgent" ? "claude" : driver === "codex" ? "codex" : undefined;
+  const provider =
+    driver === "claudeAgent"
+      ? "claude"
+      : driver === "codex"
+        ? "codex"
+        : driver === "antigravity"
+          ? "antigravity"
+          : undefined;
   return provider === undefined ? undefined : { provider, model: thread.model };
 }
 

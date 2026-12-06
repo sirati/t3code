@@ -626,11 +626,17 @@ export const AntigravityDriver: ProviderDriver<
             }),
         ),
       );
+      const devShellsDirectory =
+        devShells?.environment.BASH_ENV !== undefined &&
+        path.isAbsolute(devShells.environment.BASH_ENV)
+          ? path.dirname(devShells.environment.BASH_ENV)
+          : undefined;
       const profile = yield* prepareAntigravityProfile({
         profileDirectory,
         baseEnv: processEnvironment,
         auth,
         userHome,
+        ...(devShellsDirectory !== undefined ? { sandboxReadOnlyPaths: [devShellsDirectory] } : {}),
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),

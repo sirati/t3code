@@ -1181,13 +1181,18 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
     "prepares the project dev shell and injects BASH_ENV and PROMPT_COMMAND into Antigravity sessions",
     () =>
       Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const devShellsDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-devshell-dir-" });
+        const bashEnvPath = path.join(devShellsDir, "agent-shell.sh");
+        const promptCommand = `. '${bashEnvPath}'`;
         const prepared: Array<string> = [];
         const devShellLayer = Layer.succeed(
           DevShellEnvironment,
           DevShellEnvironment.of({
             environment: {
-              BASH_ENV: "/t3/dev-shells/agent-shell.sh",
-              PROMPT_COMMAND: ". '/t3/dev-shells/agent-shell.sh'",
+              BASH_ENV: bashEnvPath,
+              PROMPT_COMMAND: promptCommand,
             },
             claudeEnvironment: {},
             prepare: (cwd) =>
@@ -1288,8 +1293,18 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
 
         const agentLaunch = h.launches.find((launch) => launch.agent && launch.cwd === workspace);
         expect(agentLaunch).toBeDefined();
-        expect(agentLaunch?.environment.BASH_ENV).toBe("/t3/dev-shells/agent-shell.sh");
-        expect(agentLaunch?.environment.PROMPT_COMMAND).toBe(". '/t3/dev-shells/agent-shell.sh'");
+        expect(agentLaunch?.environment.BASH_ENV).toBe(bashEnvPath);
+        expect(agentLaunch?.environment.PROMPT_COMMAND).toBe(promptCommand);
+        const profileDirectory = agentLaunch?.profileDirectory;
+        expect(profileDirectory).toBeDefined();
+        const projectConfigPath = path.join(
+          profileDirectory!,
+          "config",
+          "projects",
+          "default-cli-project.json",
+        );
+        const projectConfig = yield* fs.readFileString(projectConfigPath);
+        expect(projectConfig).toContain(`read_file(${devShellsDir})`);
         // Prepared once on runtime startup and again on turn prompt so flake edits refresh on demand.
         expect(prepared).toEqual([workspace, workspace]);
         yield* h.assertClosed;

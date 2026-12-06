@@ -237,6 +237,7 @@ it.effect(
           holdReattached: () => Promise.resolve(),
           whenReattached: () => undefined,
           reattachedTurns: () => undefined,
+          isSessionAlive: () => Effect.succeed(false),
         };
 
         const spawner = makeAcpKeeperSpawner({

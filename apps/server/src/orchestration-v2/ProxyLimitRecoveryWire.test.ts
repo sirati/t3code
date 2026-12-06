@@ -132,3 +132,21 @@ it.effect("API answers lose such recoveries in whole and streamed JSON bodies on
     assert.strictEqual(yield* read("/text"), body);
   }).pipe(Effect.scoped),
 );
+
+it("skips heavy transcript subtrees by reference while still stripping thread limitRecovery", () => {
+  const turnItems = [{ id: "item-1", content: "large payload", limitRecovery: waiting }];
+  const messages = [{ id: "msg-1", text: "assistant reply", limitRecovery: waiting }];
+  const projects = [{ id: "proj-1", title: "repo", limitRecovery: waiting }];
+  const payload = {
+    thread: { id: "thread-1", limitRecovery: { ...waiting } },
+    turnItems,
+    messages,
+    projects,
+  };
+  const output = ProxyLimitRecoveryWire.withoutProxyLimitRecoveries(payload);
+
+  expect(output.thread.limitRecovery).toBeNull();
+  expect(output.turnItems).toBe(turnItems);
+  expect(output.messages).toBe(messages);
+  expect(output.projects).toBe(projects);
+});

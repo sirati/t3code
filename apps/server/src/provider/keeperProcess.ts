@@ -191,20 +191,25 @@ export const keeperBackedHandle = Effect.fn("SessionKeeper.keeperBackedHandle")(
   const pending = new PendingRequests();
   // Replayed requests stay open until answered, so another restart keeps them too.
   for (const line of replay) pending.output(`${line}\n`);
+  let resolveDrained = () => {};
+  const drained = new Promise<void>((resolve) => {
+    resolveDrained = resolve;
+  });
   const tracked = handle.stdout.pipe(
     Stream.tap((chunk) => Effect.sync(() => pending.output(Buffer.from(chunk)))),
+    Stream.ensuring(Effect.sync(resolveDrained)),
   );
   // Registered now, so the adapter finds the kept turns before its continuation starts.
   const released =
     input.reattach === undefined
       ? undefined
-      : input.keeper.holdReattached(
-          input.providerSessionId,
-          input.reattach.nativeTurnIds,
-          input.reattach.continueRun
-            ? (input.reattach.consumers ?? [{ ...input.reattach, nativeTurnIds: [] }])
-            : [],
-        );
+      : input.reattach.continueRun
+        ? input.keeper.holdReattached(
+            input.providerSessionId,
+            input.reattach.nativeTurnIds,
+            input.reattach.consumers ?? [{ ...input.reattach, nativeTurnIds: [] }],
+          )
+        : input.keeper.holdReattached(input.providerSessionId, [], [], { idle: true });
   const stdout =
     released === undefined
       ? tracked
@@ -230,6 +235,7 @@ export const keeperBackedHandle = Effect.fn("SessionKeeper.keeperBackedHandle")(
     unit: input.unit,
     pending,
     activity: () => (activity === undefined ? undefined : runSync(activity)),
+    drained,
     exited: runPromise(
       handle.exitCode.pipe(
         Effect.matchEffect({

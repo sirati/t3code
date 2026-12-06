@@ -178,7 +178,7 @@ const ensurePerformanceIndexes = Effect.fn("SqlitePersistence.ensurePerformanceI
       `;
     }
     if (!existing.has("orchestration_v2_projection_threads_active_listed_idx")) {
-      // Keeps PR sweeps, agent-awareness snapshots, and older-settled queries off settled subagent rows.
+      // Keeps PR sweeps and agent-awareness snapshots off settled subagent rows.
       yield* sql`
         CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_active_listed_idx
         ON orchestration_v2_projection_threads(
@@ -195,6 +195,27 @@ const ensurePerformanceIndexes = Effect.fn("SqlitePersistence.ensurePerformanceI
           AND CASE WHEN json_valid(payload_json)
             THEN json_extract(payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
             ELSE 0 END
+      `;
+    }
+    if (!existing.has("orchestration_v2_projection_threads_older_settled_idx")) {
+      // Covers listOlderSettledThreads in (settledAt DESC, thread_id ASC) order without
+      // scanning unsettled threads, subagents, or sorting with a temp B-tree even after ANALYZE.
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_older_settled_idx
+        ON orchestration_v2_projection_threads(
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END DESC,
+          thread_id ASC,
+          project_id
+        )
+        WHERE deleted_at IS NULL
+          AND archived_at IS NULL
+          AND CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+            ELSE 0 END
+          AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.sideChat') END IS NOT 1
+          AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.delegatedFrom') END IS NOT 'object'
+          AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END = 'settled'
+          AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END IS NOT NULL
       `;
     }
   },

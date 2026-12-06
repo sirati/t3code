@@ -12448,8 +12448,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       assert.isTrue(
         olderSettledPlan.some((detail) =>
-          detail.includes("orchestration_v2_projection_threads_active_listed_idx"),
+          detail.includes("orchestration_v2_projection_threads_older_settled_idx"),
         ),
+        olderSettledPlan.join("\n"),
+      );
+      assert.isFalse(
+        olderSettledPlan.some((detail) => detail === "SCAN t" || detail.includes("TEMP B-TREE")),
         olderSettledPlan.join("\n"),
       );
     }),

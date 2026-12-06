@@ -576,4 +576,133 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       });
     }),
   );
+
+  caTest(
+    "configures read-only Nix and dev-shell sandbox mounts in default-cli-project.json and preserves existing grants",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+        const profileDirectory = path.join(temporaryDirectory, "profile");
+        const userHome = path.join(temporaryDirectory, "home");
+        const devShellsDir = path.join(temporaryDirectory, "dev-shells");
+        yield* fs.makeDirectory(devShellsDir, { recursive: true });
+        const projectConfigPath = path.join(
+          profileDirectory,
+          "config",
+          "projects",
+          "default-cli-project.json",
+        );
+
+        const withExists = (presentPaths: ReadonlySet<string>) =>
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            exists: (candidate) =>
+              presentPaths.has(candidate)
+                ? Effect.succeed(true)
+                : candidate.startsWith("/nix/") || candidate === "/run/current-system"
+                  ? Effect.succeed(false)
+                  : fs.exists(candidate),
+          });
+
+        // Non-Nix hosts without dev-shell paths leave default-cli-project.json uncreated.
+        yield* prepareAntigravityProfile({
+          profileDirectory,
+          userHome,
+          platform: "linux",
+          runtimeExecutablePath: process.execPath,
+        }).pipe(withExists(new Set()));
+        expect(yield* fs.exists(projectConfigPath)).toBe(false);
+
+        // Windows never writes Linux/POSIX sandbox mounts.
+        yield* prepareAntigravityProfile({
+          profileDirectory,
+          userHome,
+          platform: "win32",
+          runtimeExecutablePath: process.execPath,
+          sandboxReadOnlyPaths: [devShellsDir],
+        }).pipe(withExists(new Set(["/nix/store", "/run/current-system", devShellsDir])));
+        expect(yield* fs.exists(projectConfigPath)).toBe(false);
+
+        // NixOS host with active dev-shell directory populates read_file rules.
+        yield* prepareAntigravityProfile({
+          profileDirectory,
+          userHome,
+          platform: "linux",
+          runtimeExecutablePath: process.execPath,
+          sandboxReadOnlyPaths: [devShellsDir, "/", `${devShellsDir}/bad)`],
+        }).pipe(
+          withExists(
+            new Set(["/nix/store", "/run/current-system", "/nix/var/nix/profiles", devShellsDir]),
+          ),
+        );
+        expect(decodeJson(yield* fs.readFileString(projectConfigPath))).toEqual({
+          id: "default-cli-project",
+          permissionGrants: {
+            permissionGrants: {
+              allow: [
+                "read_file(/nix/store)",
+                "read_file(/run/current-system)",
+                "read_file(/nix/var/nix/profiles)",
+                `read_file(${devShellsDir})`,
+              ],
+            },
+            v2Migrated: true,
+          },
+        });
+
+        // Existing user grants, deny rules, extra fields, and snake_case fields are preserved cleanly.
+        yield* fs.writeFileString(
+          projectConfigPath,
+          encodeUnknownJson({
+            id: "default-cli-project",
+            name: "agy",
+            permission_grants: {
+              permission_grants: {
+                allow: ["command(git)", "read_file(/nix/store)"],
+                deny: ["command(sudo)"],
+                ask: ["command(rm)"],
+              },
+              v2_migrated: true,
+            },
+          }),
+        );
+        yield* prepareAntigravityProfile({
+          profileDirectory,
+          userHome,
+          platform: "linux",
+          runtimeExecutablePath: process.execPath,
+          sandboxReadOnlyPaths: [devShellsDir],
+        }).pipe(withExists(new Set(["/nix/store", "/run/current-system", devShellsDir])));
+        expect(decodeJson(yield* fs.readFileString(projectConfigPath))).toEqual({
+          id: "default-cli-project",
+          name: "agy",
+          permissionGrants: {
+            permissionGrants: {
+              allow: [
+                "command(git)",
+                "read_file(/nix/store)",
+                "read_file(/run/current-system)",
+                `read_file(${devShellsDir})`,
+              ],
+              deny: ["command(sudo)"],
+              ask: ["command(rm)"],
+            },
+            v2Migrated: true,
+          },
+        });
+
+        // Malformed files are left untouched instead of clobbered.
+        yield* fs.writeFileString(projectConfigPath, "{not-valid-json");
+        yield* prepareAntigravityProfile({
+          profileDirectory,
+          userHome,
+          platform: "linux",
+          runtimeExecutablePath: process.execPath,
+          sandboxReadOnlyPaths: [devShellsDir],
+        }).pipe(withExists(new Set(["/nix/store", devShellsDir])));
+        expect(yield* fs.readFileString(projectConfigPath)).toBe("{not-valid-json");
+      }),
+  );
 });

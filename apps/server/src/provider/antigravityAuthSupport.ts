@@ -2,6 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 
 import type { AntigravityAuthMethod, ProviderInstanceId } from "@t3tools/contracts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
 import * as Digest from "effect/crypto/Digest";
@@ -49,6 +50,11 @@ const ProfileSettingsFile = Schema.Struct({
   ),
 });
 const encodeProfileSettings = Schema.encodeSync(Schema.fromJsonString(ProfileSettingsFile));
+const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const encodeUnknownJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const ANTIGRAVITY_DEFAULT_PROJECT_ID = "default-cli-project";
+const NIX_SANDBOX_STORE_PATH = "/nix/store";
+const NIX_SANDBOX_EXTRA_PATHS = ["/run/current-system", "/nix/var/nix/profiles"] as const;
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 const isAcpTransportError = Schema.is(AcpErrors.AcpTransportError);
 
@@ -388,6 +394,161 @@ const RuleCopiesJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema
 const decodeRuleCopies = Schema.decodeUnknownOption(RuleCopiesJson);
 const encodeRuleCopies = Schema.encodeSync(RuleCopiesJson);
 
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+function formatSandboxReadRule(directory: string): string | undefined {
+  if (directory.length === 0 || directory === "/" || /[)\r\n\0]/.test(directory)) {
+    return undefined;
+  }
+  return `read_file(${directory})`;
+}
+
+/**
+ * Antigravity's Linux sandbox mounts only classic FHS paths, so NixOS shells fail before bash
+ * starts unless the Nix store, system profile, and active T3 dev-shell scripts are mounted
+ * read-only via the default ACP project's permission grants.
+ */
+const syncAntigravitySandboxProjectConfig = Effect.fn("syncAntigravitySandboxProjectConfig")(
+  function* (input: {
+    readonly profileDirectory: string;
+    readonly platform: NodeJS.Platform;
+    readonly extraReadOnlyPaths?: ReadonlyArray<string>;
+  }): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+    if (input.platform === "win32") return;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const exists = (candidate: string) =>
+      fs.exists(candidate).pipe(Effect.orElseSucceed(() => false));
+
+    const readOnlyDirs = new Set<string>();
+    if (yield* exists(NIX_SANDBOX_STORE_PATH)) {
+      readOnlyDirs.add(NIX_SANDBOX_STORE_PATH);
+      for (const candidate of NIX_SANDBOX_EXTRA_PATHS) {
+        if (yield* exists(candidate)) {
+          readOnlyDirs.add(candidate);
+        }
+      }
+    }
+    for (const candidate of input.extraReadOnlyPaths ?? []) {
+      if (candidate.length === 0 || !path.isAbsolute(candidate)) continue;
+      if (!(yield* exists(candidate))) continue;
+      const normalized = path.resolve(candidate);
+      if (normalized !== "/") {
+        readOnlyDirs.add(normalized);
+      }
+    }
+
+    const requiredRules = [...readOnlyDirs]
+      .map(formatSandboxReadRule)
+      .filter((rule): rule is string => rule !== undefined);
+    if (requiredRules.length === 0) return;
+
+    const projectConfigPath = path.join(
+      input.profileDirectory,
+      "config",
+      "projects",
+      `${ANTIGRAVITY_DEFAULT_PROJECT_ID}.json`,
+    );
+
+    yield* Effect.gen(function* () {
+      const isSymlink = yield* fs.readLink(projectConfigPath).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+      if (isSymlink) return;
+
+      const existingText = yield* fs
+        .readFileString(projectConfigPath)
+        .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+      let root: Record<string, unknown> = {};
+      if (existingText !== undefined && existingText.trim().length > 0) {
+        const parsed = decodeUnknownJson(existingText);
+        if (Option.isNone(parsed) || !isPlainRecord(parsed.value)) {
+          yield* Effect.logWarning(
+            "Skipping Antigravity sandbox project config update because the existing file is not a JSON object.",
+            { projectConfigPath },
+          );
+          return;
+        }
+        root = { ...parsed.value };
+      }
+
+      const rawGrants = isPlainRecord(root.permissionGrants)
+        ? root.permissionGrants
+        : isPlainRecord(root.permission_grants)
+          ? root.permission_grants
+          : {};
+      const hadSnakeGrants =
+        root.permissionGrants === undefined && isPlainRecord(root.permission_grants);
+      const nextGrants: Record<string, unknown> = { ...rawGrants };
+      const rawInner = isPlainRecord(nextGrants.permissionGrants)
+        ? nextGrants.permissionGrants
+        : isPlainRecord(nextGrants.permission_grants)
+          ? nextGrants.permission_grants
+          : {};
+      const hadSnakeInner =
+        nextGrants.permissionGrants === undefined && isPlainRecord(nextGrants.permission_grants);
+      const nextInner: Record<string, unknown> = { ...rawInner };
+      const existingAllow = Array.isArray(nextInner.allow)
+        ? nextInner.allow.filter((entry): entry is string => typeof entry === "string")
+        : [];
+      const mergedAllow = [...existingAllow];
+      for (const rule of requiredRules) {
+        if (!mergedAllow.includes(rule)) {
+          mergedAllow.push(rule);
+        }
+      }
+
+      const hasId = typeof root.id === "string" && root.id.length > 0;
+      const hasV2 = nextGrants.v2Migrated === true || nextGrants.v2_migrated === true;
+      const hadSnakeV2 =
+        nextGrants.v2Migrated === undefined && nextGrants.v2_migrated !== undefined;
+      if (
+        existingText !== undefined &&
+        hasId &&
+        hasV2 &&
+        !hadSnakeGrants &&
+        !hadSnakeInner &&
+        !hadSnakeV2 &&
+        mergedAllow.length === existingAllow.length
+      ) {
+        return;
+      }
+
+      if (hadSnakeGrants) delete root.permission_grants;
+      if (hadSnakeInner) delete nextGrants.permission_grants;
+      if (hadSnakeV2) delete nextGrants.v2_migrated;
+
+      const next: Record<string, unknown> = {
+        ...root,
+        id: hasId ? root.id : ANTIGRAVITY_DEFAULT_PROJECT_ID,
+        permissionGrants: {
+          ...nextGrants,
+          permissionGrants: {
+            ...nextInner,
+            allow: mergedAllow,
+          },
+          v2Migrated: true,
+        },
+      };
+
+      yield* fs.makeDirectory(path.dirname(projectConfigPath), { recursive: true, mode: 0o700 });
+      yield* writeFileStringAtomically({
+        filePath: projectConfigPath,
+        contents: `${encodeUnknownJson(next)}\n`,
+      }).pipe(Effect.provideService(HostProcess.Platform, input.platform));
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Antigravity sandbox project configuration could not be updated.", {
+          projectConfigPath,
+          error,
+        }),
+      ),
+    );
+  },
+);
+
 /** Copies refresh each launch; the recorded copy keeps a file the profile owns or edited untouched. */
 const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles")(
   function* (input: {
@@ -449,6 +610,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   readonly platform?: NodeJS.Platform;
   readonly auth?: AntigravityAuthConfig;
   readonly userHome?: string;
+  readonly sandboxReadOnlyPaths?: ReadonlyArray<string>;
 }) {
   const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
   const fs = yield* FileSystem.FileSystem;
@@ -566,6 +728,13 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
       ),
     );
   yield* linkAntigravityUserConfig({ profileDirectory: geminiHome, userHome, platform });
+  yield* syncAntigravitySandboxProjectConfig({
+    profileDirectory: geminiHome,
+    platform,
+    ...(input.sandboxReadOnlyPaths !== undefined
+      ? { extraReadOnlyPaths: input.sandboxReadOnlyPaths }
+      : {}),
+  });
   if (platform === "win32") {
     yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });
   }

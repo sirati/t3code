@@ -45,14 +45,13 @@ if (dictationAvailable) {
 const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
 
 const app = (
-  <>
-    <AppRoot router={router} />
+  <AppRoot router={router}>
     {DictationIndicators ? (
       <React.Suspense fallback={null}>
         <DictationIndicators />
       </React.Suspense>
     ) : null}
-  </>
+  </AppRoot>
 );
 
 // Split by runtime to keep Clerk out of local startup and clerk-js out of browser builds.

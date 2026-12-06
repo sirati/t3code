@@ -1,5 +1,5 @@
 import { msg, useGT, useMessages } from "gt-react";
-import { useLayoutEffect, useState } from "react";
+import { Component, useLayoutEffect, useState, type ErrorInfo, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useStore } from "zustand";
 import { AudioLines, ArrowDownToLine, XIcon } from "lucide-react";
@@ -107,9 +107,32 @@ function InlineDictation({ session, label }: { session: DictationSessionView; la
   );
 }
 
+class DictationIndicatorsBoundary extends Component<
+  { readonly children: ReactNode },
+  { readonly failed: boolean }
+> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  override componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("Dictation indicators failed", { error, componentStack: info.componentStack });
+  }
+
+  override render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
+
 export function DictationIndicators() {
   const sessions = useStore(dictationState, (state) => state.sessions);
-  return sessions.length ? <ActiveDictationIndicators sessions={sessions} /> : null;
+  return sessions.length ? (
+    <DictationIndicatorsBoundary>
+      <ActiveDictationIndicators sessions={sessions} />
+    </DictationIndicatorsBoundary>
+  ) : null;
 }
 
 function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationSessionView[] }) {

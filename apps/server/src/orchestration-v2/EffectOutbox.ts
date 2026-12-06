@@ -161,6 +161,14 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "delegated-tasks.stop",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
 
+const KEPT_SESSION_PRESERVABLE_PENDING_EFFECT_TYPES = [
+  "provider-session.apply-model-selection",
+  "provider-session.apply-thread-title",
+  "provider-turn.interrupt",
+  "provider-turn.steer",
+  "runtime-request.respond",
+] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
+
 export const PROCESS_BOUND_EFFECT_TYPES = [
   "provider-session.apply-model-selection",
   "provider-session.apply-thread-title",
@@ -260,6 +268,9 @@ export interface EffectOutboxV2Shape {
     { readonly requeued: number; readonly cancelled: number },
     EffectOutboxError
   >;
+  readonly reconcileAfterProcessLossPreserving?: (
+    preserveThreadIds: ReadonlySet<ThreadId>,
+  ) => Effect.Effect<{ readonly requeued: number; readonly cancelled: number }, EffectOutboxError>;
   readonly claimNext: (input: {
     readonly workerId: string;
     readonly excludeRestartContinuations?: boolean;
@@ -640,6 +651,51 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         if (requeuedRows.length > 0) yield* notifyAvailable(requeuedRows.length);
         return { requeued: requeuedRows.length, cancelled: cancelledRows.length };
       }).pipe(
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "reconcile-process-loss", cause }),
+        ),
+      ),
+      reconcileAfterProcessLossPreserving: Effect.fn(
+        "EffectOutbox.reconcileAfterProcessLossPreserving",
+      )(
+        function* (preserveThreadIds: ReadonlySet<ThreadId>) {
+          const preserved = [...preserveThreadIds];
+          if (preserved.length === 0) return yield* service.reconcileAfterProcessLoss;
+          const now = DateTime.formatIso(yield* DateTime.now);
+          // Preserve pending interactive controls for kept sessions (steers, stops, approvals);
+          // still clear every stale running lease so no thread's effect lane can wedge.
+          const cancelledRows = yield* sql<{ readonly effect_id: string }>`
+            UPDATE orchestration_v2_effect_outbox
+            SET
+              status = 'cancelled',
+              lease_owner = NULL,
+              completed_at = ${now},
+              updated_at = ${now},
+              last_error = 'Cancelled because the server process ended before the effect completed.'
+            WHERE status IN ('pending', 'running')
+              AND effect_type IN ${sql.in(PROCESS_BOUND_EFFECT_TYPES)}
+              AND NOT (
+                status = 'pending'
+                AND thread_id IN ${sql.in(preserved)}
+                AND effect_type IN ${sql.in(KEPT_SESSION_PRESERVABLE_PENDING_EFFECT_TYPES)}
+              )
+            RETURNING effect_id
+          `;
+          const requeuedRows = yield* sql<{ readonly effect_id: string }>`
+            UPDATE orchestration_v2_effect_outbox
+            SET
+              status = 'pending',
+              lease_owner = NULL,
+              available_at = ${now},
+              updated_at = ${now},
+              last_error = 'Requeued after the previous server process ended.'
+            WHERE status = 'running'
+              AND effect_type IN ${sql.in(REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS)}
+            RETURNING effect_id
+          `;
+          if (requeuedRows.length > 0) yield* notifyAvailable(requeuedRows.length);
+          return { requeued: requeuedRows.length, cancelled: cancelledRows.length };
+        },
         Effect.mapError(
           (cause) => new EffectOutboxError({ operation: "reconcile-process-loss", cause }),
         ),

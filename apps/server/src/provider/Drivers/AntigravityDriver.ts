@@ -1192,8 +1192,18 @@ export const AntigravityDriver: ProviderDriver<
                       promptInFlight: turns.nativeTurnIds.length > 0,
                       release: turns.release,
                       isAlive: sessionKeeper.isSessionAlive(providerSessionId),
+                      ...(turns.consumer?.acpTurn === undefined
+                        ? {}
+                        : { acpTurn: turns.consumer.acpTurn }),
                     };
               }),
+            isDetaching: (providerSessionId) =>
+              sessionKeeper.isDetaching?.(providerSessionId) === true,
+            releaseIdleKeptSession: (providerSessionId) =>
+              sessionKeeper.releaseIdleReattach?.(providerSessionId),
+            isReattaching: (providerSessionId) =>
+              sessionKeeper.peekReattach?.(providerSessionId) !== undefined ||
+              sessionKeeper.whenReattached(providerSessionId) !== undefined,
           }),
       nativeLogging: (threadId) =>
         makeNativeLogger({

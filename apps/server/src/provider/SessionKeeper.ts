@@ -15,6 +15,9 @@ import {
   ProviderDriverKind,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -133,13 +136,124 @@ export class PendingRequests {
   }
 }
 
+const KeptTextSegment = Schema.Struct({
+  nativeItemId: Schema.String,
+  sourceMessageId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  text: Schema.String,
+  startedAt: Schema.String,
+  finalAnswer: Schema.optionalKey(Schema.Boolean),
+});
+export type KeptTextSegment = typeof KeptTextSegment.Type;
+
+const KeptAcpToolState = Schema.Struct({
+  toolCallId: Schema.String,
+  kind: Schema.optionalKey(Schema.String),
+  title: Schema.optionalKey(Schema.String),
+  status: Schema.optionalKey(
+    Schema.Literals(["pending", "inProgress", "requiresAction", "completed", "failed"]),
+  ),
+  command: Schema.optionalKey(Schema.String),
+  detail: Schema.optionalKey(Schema.String),
+  data: Schema.Record(Schema.String, Schema.Unknown),
+  startedAt: Schema.optionalKey(Schema.String),
+  backgroundCommandTaskId: Schema.optionalKey(Schema.String),
+});
+export type KeptAcpToolState = typeof KeptAcpToolState.Type;
+
+const KeptAcpTurnSnapshot = Schema.Struct({
+  nativeTurnId: Schema.String,
+  nextAssistantSegment: Schema.Number,
+  nextReasoningSegment: Schema.Number,
+  nextUserSegment: Schema.Number,
+  assistant: Schema.optionalKey(KeptTextSegment),
+  reasoning: Schema.optionalKey(KeptTextSegment),
+  closedNamedAssistant: Schema.optionalKey(Schema.Array(KeptTextSegment)),
+  closedNamedReasoning: Schema.optionalKey(Schema.Array(KeptTextSegment)),
+  itemOrdinals: Schema.Array(Schema.Tuple([Schema.String, Schema.Number])),
+  promptSettled: Schema.optionalKey(Schema.Boolean),
+  replyOpen: Schema.optionalKey(Schema.Boolean),
+  openTools: Schema.optionalKey(Schema.Array(KeptAcpToolState)),
+  runningBackgroundTaskIds: Schema.optionalKey(Schema.Array(Schema.String)),
+});
+export type KeptAcpTurnSnapshot = typeof KeptAcpTurnSnapshot.Type;
+
+const KeptClaudeTurnSnapshot = Schema.Struct({
+  nativeTurnId: Schema.String,
+  streamMessageId: Schema.NullOr(Schema.String),
+  assistantNextBlockIndex: Schema.Array(Schema.Tuple([Schema.String, Schema.Number])),
+  assistantSnapshotBlockIndex: Schema.Array(Schema.Tuple([Schema.String, Schema.Number])),
+  reasoningNextBlockIndex: Schema.Array(Schema.Tuple([Schema.String, Schema.Number])),
+  assistantStreamBlocks: Schema.Array(
+    Schema.Struct({
+      blockIndex: Schema.Number,
+      itemId: Schema.String,
+      text: Schema.String,
+      startedAt: Schema.String,
+    }),
+  ),
+  reasoningStreamBlocks: Schema.Array(
+    Schema.Struct({
+      blockIndex: Schema.Number,
+      itemId: Schema.String,
+      text: Schema.String,
+      startedAt: Schema.String,
+      ordinal: Schema.Number,
+    }),
+  ),
+  itemOrdinals: Schema.Array(Schema.Tuple([Schema.String, Schema.Number])),
+  emittedAssistantItemIds: Schema.Array(Schema.String),
+});
+export type KeptClaudeTurnSnapshot = typeof KeptClaudeTurnSnapshot.Type;
+
+const KeptCodexTurnSnapshot = Schema.Struct({
+  nativeTurnId: Schema.String,
+  agentMessages: Schema.Array(
+    Schema.Struct({
+      itemId: Schema.String,
+      text: Schema.String,
+    }),
+  ),
+  reasoningParts: Schema.Array(
+    Schema.Struct({
+      key: Schema.String,
+      nativeItemId: Schema.String,
+      stream: Schema.Literals(["summary", "content"]),
+      index: Schema.Number,
+      text: Schema.String,
+    }),
+  ),
+  planItems: Schema.Array(
+    Schema.Struct({
+      itemId: Schema.String,
+      text: Schema.String,
+    }),
+  ),
+  itemPositions: Schema.Array(
+    Schema.Tuple([
+      Schema.String,
+      Schema.Struct({
+        ordinal: Schema.Number,
+        startedAt: Schema.String,
+      }),
+    ]),
+  ),
+});
+export type KeptCodexTurnSnapshot = typeof KeptCodexTurnSnapshot.Type;
+
 /** What a busy session needs to continue on the next server. */
 const KeptConsumer = Schema.Struct({
   threadId: ThreadId,
   providerThreadId: ProviderThreadId,
   nativeTurnIds: Schema.Array(Schema.String),
+  runId: Schema.optionalKey(RunId),
+  attemptId: Schema.optionalKey(RunAttemptId),
+  providerTurnId: Schema.optionalKey(ProviderTurnId),
+  providerTurnOrdinal: Schema.optionalKey(Schema.Number),
+  acpTurn: Schema.optionalKey(KeptAcpTurnSnapshot),
+  claudeTurn: Schema.optionalKey(KeptClaudeTurnSnapshot),
+  codexTurn: Schema.optionalKey(KeptCodexTurnSnapshot),
 });
-type KeptConsumer = typeof KeptConsumer.Type;
+export type KeptConsumer = typeof KeptConsumer.Type;
 
 const KeptSession = Schema.Struct({
   providerSessionId: ProviderSessionId,
@@ -163,6 +277,8 @@ const KeptSession = Schema.Struct({
   clientRequests: Schema.optionalKey(
     Schema.Array(Schema.Struct({ id: Schema.String, method: Schema.String })),
   ),
+  /** Running ACP background task ids when detached between turns. */
+  acpRunningBackgroundTaskIds: Schema.optionalKey(Schema.Array(Schema.String)),
   /** SHA-256 hashes and scopes of MCP bearer tokens still held by the kept subprocess. */
   mcpCredentials: Schema.optionalKey(Schema.Array(PersistedMcpCredential)),
 });
@@ -177,7 +293,16 @@ export interface SessionActivity {
   readonly providerThreadId: ProviderThreadId;
   readonly nativeTurnIds?: ReadonlyArray<string>;
   readonly consumers?: ReadonlyArray<KeptConsumer>;
-  /** False when no turn could carry what the provider does next; its next turn reattaches. */
+  /** Active run identity for single-consumer sessions when a turn is in flight. */
+  readonly runId?: RunId;
+  readonly attemptId?: RunAttemptId;
+  readonly providerTurnId?: ProviderTurnId;
+  readonly providerTurnOrdinal?: number;
+  readonly acpTurn?: KeptAcpTurnSnapshot;
+  readonly claudeTurn?: KeptClaudeTurnSnapshot;
+  readonly codexTurn?: KeptCodexTurnSnapshot;
+  readonly acpRunningBackgroundTaskIds?: ReadonlyArray<string>;
+  /** False when no active turn is in flight (e.g. background work running between turns). */
   readonly continueRun?: boolean;
 }
 
@@ -193,6 +318,14 @@ export interface KeeperBackedSession {
   /** Read synchronously, so a shutdown can decide before anything is interrupted. */
   readonly activity: () => SessionActivity | undefined;
   readonly exited: Promise<void>;
+  /** Optional promise that settles once the adapter finishes draining pre-detach output. */
+  readonly drained?: Promise<void> | undefined;
+}
+
+export interface ReattachedKeptTurns {
+  readonly nativeTurnIds: ReadonlyArray<string>;
+  readonly release: Effect.Effect<void>;
+  readonly consumer?: KeptConsumer | undefined;
 }
 
 export interface SessionKeeperShape {
@@ -202,28 +335,53 @@ export interface SessionKeeperShape {
   readonly register: (session: KeeperBackedSession) => () => void;
   /** The kept session the next spawn for this provider session reattaches, taken once. */
   readonly takeReattach: (providerSessionId: ProviderSessionId) => KeptSession | undefined;
+  /** Peeks a pending kept session without consuming it. */
+  readonly peekReattach?: (providerSessionId: ProviderSessionId) => KeptSession | undefined;
   /** Detaches every busy session at shutdown and returns their threads. */
   readonly detachBusy: Effect.Effect<ReadonlySet<ThreadId>>;
   readonly keptThreadIds: () => ReadonlySet<ThreadId>;
+  /** Provider sessions currently protected from teardown or recovery across a restart. */
+  readonly keptProviderSessionIds?: () => ReadonlySet<ProviderSessionId>;
+  /** Whether this provider session is currently detaching for a smooth restart. */
+  readonly isDetaching?: (providerSessionId: ProviderSessionId) => boolean;
+  /** Live kept sessions discovered on startup that still need reattachment. */
+  readonly takePendingResumeSessions?: () => ReadonlyArray<KeptSession>;
+  /** Drops a thread from startup kept protection (e.g. if reattachment failed). */
+  readonly forgetKeptThread?: (threadId: ThreadId, providerSessionId?: ProviderSessionId) => void;
+  /** Clears startup kept-thread protection once all kept sessions have been reattached. */
+  readonly clearStartupKept?: () => void;
   /** MCP credentials saved by the previous server for still-alive kept sessions. */
   readonly keptMcpCredentials?: () => ReadonlyArray<PersistedMcpCredential>;
-  /** Starts a continuation run for each session kept by the previous server. */
+  /** Starts a legacy continuation run for each session kept by the previous server. */
   readonly resumeKept: Effect.Effect<void>;
+  /** Legacy fallback for pre-upgrade records whose prior run was cancelled before restart. */
+  readonly offerLegacyContinuation?: (session: {
+    readonly threadId: ThreadId;
+    readonly providerThreadId: ProviderThreadId;
+    readonly providerSessionId: ProviderSessionId;
+    readonly driver: ProviderDriverKind;
+  }) => Effect.Effect<void>;
   /** Holds a reattached session's provider output until its adapter registers the kept turns. */
   readonly holdReattached: (
     providerSessionId: ProviderSessionId,
     nativeTurnIds: ReadonlyArray<string>,
     consumers?: ReadonlyArray<KeptConsumer>,
+    options?: {
+      readonly idle?: boolean;
+      readonly acpRunningBackgroundTaskIds?: ReadonlyArray<string>;
+    },
   ) => Promise<void>;
+  /** Releases held output for a session reattached between turns (no active turn). */
+  readonly releaseIdleReattach?: (
+    providerSessionId: ProviderSessionId,
+  ) => { readonly acpRunningBackgroundTaskIds?: ReadonlyArray<string> } | undefined;
   /** Settles once a reattached session's continuation turn is attached; undefined otherwise. */
   readonly whenReattached: (providerSessionId: ProviderSessionId) => Promise<void> | undefined;
   /** The kept native turns a reattached session continues, taken once, and the release. */
   readonly reattachedTurns: (
     providerSessionId: ProviderSessionId,
     providerThreadId?: ProviderThreadId,
-  ) =>
-    | { readonly nativeTurnIds: ReadonlyArray<string>; readonly release: Effect.Effect<void> }
-    | undefined;
+  ) => ReattachedKeptTurns | undefined;
   /** Whether a registered session's keeper pass-through is still alive and answering probes. */
   readonly isSessionAlive: (providerSessionId: ProviderSessionId) => Effect.Effect<boolean>;
 }
@@ -264,6 +422,46 @@ const stopKeeper = (keeperPath: string, socket: string) =>
     NodeChildProcess.execFile(keeperPath, ["stop", socket], () => resolve());
   });
 
+const DETACH_DRAIN_GRACE_MS = 500;
+
+const keptSessionThreadIds = (session: Pick<KeptSession, "threadId" | "consumers">) =>
+  session.consumers !== undefined && session.consumers.length > 0
+    ? session.consumers.map((consumer) => consumer.threadId)
+    : [session.threadId];
+
+const consumersFromActivity = (
+  activity: SessionActivity,
+): ReadonlyArray<KeptConsumer> | undefined => {
+  if (activity.consumers !== undefined) return activity.consumers;
+  if (
+    activity.runId === undefined &&
+    activity.attemptId === undefined &&
+    activity.providerTurnId === undefined &&
+    activity.providerTurnOrdinal === undefined &&
+    activity.acpTurn === undefined &&
+    activity.claudeTurn === undefined &&
+    activity.codexTurn === undefined
+  ) {
+    return undefined;
+  }
+  return [
+    {
+      threadId: activity.threadId,
+      providerThreadId: activity.providerThreadId,
+      nativeTurnIds: activity.nativeTurnIds ?? [],
+      ...(activity.runId === undefined ? {} : { runId: activity.runId }),
+      ...(activity.attemptId === undefined ? {} : { attemptId: activity.attemptId }),
+      ...(activity.providerTurnId === undefined ? {} : { providerTurnId: activity.providerTurnId }),
+      ...(activity.providerTurnOrdinal === undefined
+        ? {}
+        : { providerTurnOrdinal: activity.providerTurnOrdinal }),
+      ...(activity.acpTurn === undefined ? {} : { acpTurn: activity.acpTurn }),
+      ...(activity.claudeTurn === undefined ? {} : { claudeTurn: activity.claudeTurn }),
+      ...(activity.codexTurn === undefined ? {} : { codexTurn: activity.codexTurn }),
+    },
+  ];
+};
+
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const continuations = yield* ProviderContinuationRequests.ProviderContinuationRequests;
@@ -283,15 +481,23 @@ const make = Effect.gen(function* () {
   const sessions = new Map<ProviderSessionId, KeeperBackedSession>();
   const reattached = new Map<
     ProviderSessionId,
-    Map<
-      ProviderThreadId | undefined,
-      { readonly nativeTurnIds: ReadonlyArray<string>; readonly release: Effect.Effect<void> }
-    >
+    Map<ProviderThreadId | undefined, ReattachedKeptTurns>
+  >();
+  const idleReleases = new Map<
+    ProviderSessionId,
+    {
+      readonly release: () => void;
+      readonly acpRunningBackgroundTaskIds?: ReadonlyArray<string>;
+    }
   >();
   const kept = new Map<ProviderSessionId, KeptSession>();
+  const pendingResume = new Map<ProviderSessionId, KeptSession>();
   const keptCredentials: Array<PersistedMcpCredential> = [];
   const awaitingTurn = new Map<ProviderSessionId, Promise<void>>();
-  const keptThreads = new Set<ThreadId>();
+  const startupKeptThreads = new Set<ThreadId>();
+  const startupKeptSessionIds = new Set<ProviderSessionId>();
+  const shutdownKeptThreads = new Set<ThreadId>();
+  const shutdownKeptSessionIds = new Set<ProviderSessionId>();
 
   // Sessions the previous server kept wait here; keepers nobody recorded end like on a restart.
   if (keeperPath !== undefined) {
@@ -305,6 +511,11 @@ const make = Effect.gen(function* () {
         NodeFS.rmSync(file, { force: true });
         if (session !== undefined && (await isAlive(session.socket))) {
           kept.set(session.providerSessionId, session);
+          pendingResume.set(session.providerSessionId, session);
+          startupKeptSessionIds.add(session.providerSessionId);
+          for (const threadId of keptSessionThreadIds(session)) {
+            startupKeptThreads.add(threadId);
+          }
           recorded.add(session.socket);
           if (session.mcpCredentials !== undefined) {
             keptCredentials.push(...session.mcpCredentials);
@@ -332,9 +543,15 @@ const make = Effect.gen(function* () {
       try {
         const activity = session.activity();
         if (activity === undefined || !activity.busy) continue;
-        process.kill(session.pid, "SIGUSR1");
-        session.pending?.freezeInput();
+        // Mark detaching before signaling so EOF handlers preserve in-memory turn snapshots.
         detaching.set(session.providerSessionId, { session, activity });
+        try {
+          process.kill(session.pid, "SIGUSR1");
+        } catch (error) {
+          detaching.delete(session.providerSessionId);
+          throw error;
+        }
+        session.pending?.freezeInput();
       } catch {}
     }
   };
@@ -366,36 +583,100 @@ const make = Effect.gen(function* () {
         }),
       ]);
       clearTimeout(timer);
+      if (done && session.drained !== undefined) {
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          session.drained.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, DETACH_DRAIN_GRACE_MS);
+          }),
+        ]);
+        clearTimeout(drainTimer);
+      }
       return done;
     });
     // A launcher that never let go ends with this server.
-    if (!detached) return undefined;
+    if (!detached) {
+      detaching.delete(session.providerSessionId);
+      return undefined;
+    }
+    // Re-read activity after the frontend drained pre-DETACH bytes so no streamed text is lost.
+    const latestActivity = (() => {
+      try {
+        const refreshed = session.activity();
+        return refreshed !== undefined && refreshed.busy ? refreshed : activity;
+      } catch {
+        return activity;
+      }
+    })();
     // Only now is the list final: requests the CLI sent until it let go still wait for an answer.
     const replies = session.pending?.replyResults() ?? [];
     const clientRequests = session.pending?.clientRequests() ?? [];
-    const threadIds = activity.consumers?.map((consumer) => consumer.threadId) ?? [
-      activity.threadId,
-    ];
+    const consumers = consumersFromActivity(latestActivity);
+    const threadIds =
+      consumers !== undefined && consumers.length > 0
+        ? consumers.map((consumer) => consumer.threadId)
+        : [latestActivity.threadId];
     const mcpCredentials = yield* exportActiveThreadCredentials(new Set(threadIds));
     const record: KeptSession = {
       providerSessionId: session.providerSessionId,
       driver: session.driver,
-      threadId: activity.threadId,
-      providerThreadId: activity.providerThreadId,
+      threadId: latestActivity.threadId,
+      providerThreadId: latestActivity.providerThreadId,
       socket: session.socket,
       unit: session.unit ?? null,
       pending: session.pending?.lines() ?? [],
-      nativeTurnIds: activity.nativeTurnIds ?? [],
-      ...(activity.consumers === undefined ? {} : { consumers: activity.consumers }),
-      continueRun: activity.continueRun ?? true,
+      nativeTurnIds: latestActivity.nativeTurnIds ?? [],
+      ...(consumers === undefined ? {} : { consumers }),
+      continueRun: latestActivity.continueRun ?? true,
       ...(replies.length === 0 ? {} : { replies }),
       ...(clientRequests.length === 0 ? {} : { clientRequests }),
+      ...(latestActivity.acpRunningBackgroundTaskIds === undefined ||
+      latestActivity.acpRunningBackgroundTaskIds.length === 0
+        ? {}
+        : { acpRunningBackgroundTaskIds: latestActivity.acpRunningBackgroundTaskIds }),
       ...(mcpCredentials.length === 0 ? {} : { mcpCredentials }),
     };
     const file = NodePath.join(recordsDir, `${hash(session.providerSessionId)}.json`);
     NodeFS.writeFileSync(file, encodeKeptSession(record), { mode: 0o600 });
-    return threadIds;
+    return { providerSessionId: session.providerSessionId, threadIds };
   });
+
+  const offerLegacyContinuation: NonNullable<SessionKeeperShape["offerLegacyContinuation"]> = (
+    session,
+  ) =>
+    Effect.logInfo("Continuing a provider session kept across the restart", {
+      threadId: session.threadId,
+      providerSessionId: session.providerSessionId,
+    }).pipe(
+      Effect.andThen(
+        continuations.offer({
+          threadId: session.threadId,
+          providerThreadId: session.providerThreadId,
+          driver: session.driver,
+          detail: null,
+          delivery: "adapter_buffered",
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "updated",
+            summary: "Continued after T3 Code restarted",
+          },
+        }),
+      ),
+    );
+
+  const releaseIdleReattach: NonNullable<SessionKeeperShape["releaseIdleReattach"]> = (
+    providerSessionId,
+  ) => {
+    const entry = idleReleases.get(providerSessionId);
+    if (entry === undefined) return undefined;
+    idleReleases.delete(providerSessionId);
+    awaitingTurn.delete(providerSessionId);
+    entry.release();
+    return entry.acpRunningBackgroundTaskIds === undefined
+      ? {}
+      : { acpRunningBackgroundTaskIds: entry.acpRunningBackgroundTaskIds };
+  };
 
   return SessionKeeper.of({
     keeperPath,
@@ -413,14 +694,18 @@ const make = Effect.gen(function* () {
       kept.delete(providerSessionId);
       return session;
     },
+    peekReattach: (providerSessionId) => kept.get(providerSessionId),
     detachBusy: Effect.gen(function* () {
-      if (keeperPath === undefined) return keptThreads;
+      if (keeperPath === undefined) return new Set<ThreadId>();
       detachBusyNow();
       const detached = yield* Effect.forEach([...detaching.values()], recordDetached, {
         concurrency: "unbounded",
       });
-      for (const threadIds of detached)
-        for (const threadId of threadIds ?? []) keptThreads.add(threadId);
+      for (const entry of detached) {
+        if (entry === undefined) continue;
+        shutdownKeptSessionIds.add(entry.providerSessionId);
+        for (const threadId of entry.threadIds) shutdownKeptThreads.add(threadId);
+      }
       // Carry forward any kept sessions from the previous server that were not yet reattached
       // before this server shut down, so multi-hop restarts never drop or kill them.
       for (const unattached of kept.values()) {
@@ -428,34 +713,63 @@ const make = Effect.gen(function* () {
         if (!(yield* Effect.promise(() => isAlive(unattached.socket)))) continue;
         const file = NodePath.join(recordsDir, `${hash(unattached.providerSessionId)}.json`);
         NodeFS.writeFileSync(file, encodeKeptSession(unattached), { mode: 0o600 });
-        const ids = unattached.consumers?.map((consumer) => consumer.threadId) ?? [
-          unattached.threadId,
-        ];
-        for (const threadId of ids) keptThreads.add(threadId);
+        shutdownKeptSessionIds.add(unattached.providerSessionId);
+        for (const threadId of keptSessionThreadIds(unattached)) shutdownKeptThreads.add(threadId);
       }
-      return keptThreads;
+      return shutdownKeptThreads;
     }).pipe(Effect.withSpan("SessionKeeper.detachBusy")),
-    keptThreadIds: () => keptThreads,
+    keptThreadIds: () => new Set([...startupKeptThreads, ...shutdownKeptThreads]),
+    keptProviderSessionIds: () => new Set([...startupKeptSessionIds, ...shutdownKeptSessionIds]),
+    isDetaching: (providerSessionId) => detaching.has(providerSessionId),
+    takePendingResumeSessions: () => {
+      const list = [...pendingResume.values()];
+      pendingResume.clear();
+      return list;
+    },
+    forgetKeptThread: (threadId, providerSessionId) => {
+      startupKeptThreads.delete(threadId);
+      if (providerSessionId !== undefined) {
+        startupKeptSessionIds.delete(providerSessionId);
+        kept.delete(providerSessionId);
+        pendingResume.delete(providerSessionId);
+      }
+    },
+    clearStartupKept: () => {
+      startupKeptThreads.clear();
+      startupKeptSessionIds.clear();
+    },
     keptMcpCredentials: () => keptCredentials,
-    holdReattached: (providerSessionId, nativeTurnIds, consumers) => {
+    holdReattached: (providerSessionId, nativeTurnIds, consumers, options) => {
       let release = () => {};
       const released = new Promise<void>((resolve) => {
         release = resolve;
       });
       awaitingTurn.set(providerSessionId, released);
+      if (options?.idle === true) {
+        idleReleases.set(providerSessionId, {
+          release,
+          ...(options.acpRunningBackgroundTaskIds === undefined
+            ? {}
+            : { acpRunningBackgroundTaskIds: options.acpRunningBackgroundTaskIds }),
+        });
+        return released;
+      }
       const pending = new Set(
         consumers?.map((consumer) => consumer.providerThreadId) ?? [undefined],
       );
-      const entries = consumers?.map(
-        (consumer) => [consumer.providerThreadId, consumer.nativeTurnIds] as const,
-      ) ?? [[undefined, nativeTurnIds] as const];
+      const entries: ReadonlyArray<
+        readonly [ProviderThreadId | undefined, ReadonlyArray<string>, KeptConsumer | undefined]
+      > = consumers?.map(
+        (consumer) => [consumer.providerThreadId, consumer.nativeTurnIds, consumer] as const,
+      ) ?? [[undefined, nativeTurnIds, undefined] as const];
       reattached.set(
         providerSessionId,
         new Map(
-          entries.map(([id, ids]) => [
+          entries.map(([id, ids, consumer]) => [
             id,
             {
               nativeTurnIds: ids,
+              ...(consumer === undefined ? {} : { consumer }),
               release: Effect.sync(() => {
                 pending.delete(id);
                 if (pending.size > 0) return;
@@ -474,12 +788,25 @@ const make = Effect.gen(function* () {
       }
       return released;
     },
+    releaseIdleReattach,
     whenReattached: (providerSessionId) => awaitingTurn.get(providerSessionId),
     reattachedTurns: (providerSessionId, providerThreadId) => {
       const consumers = reattached.get(providerSessionId);
-      const turns = consumers?.get(providerThreadId);
-      consumers?.delete(providerThreadId);
-      return turns;
+      if (consumers !== undefined) {
+        if (consumers.has(providerThreadId)) {
+          const turns = consumers.get(providerThreadId);
+          consumers.delete(providerThreadId);
+          return turns;
+        }
+        if (providerThreadId === undefined && consumers.size === 1) {
+          const [key, turns] = [...consumers.entries()][0]!;
+          consumers.delete(key);
+          return turns;
+        }
+      }
+      // If a turn starts on an idle-reattached session before explicit idle release, unblock it.
+      releaseIdleReattach(providerSessionId);
+      return undefined;
     },
     isSessionAlive: Effect.fn("SessionKeeper.isSessionAlive")(function* (
       providerSessionId: ProviderSessionId,
@@ -491,32 +818,14 @@ const make = Effect.gen(function* () {
         return sessions.get(providerSessionId) === session;
       });
     }),
+    offerLegacyContinuation,
     resumeKept: Effect.forEach(
       [...kept.values()]
         .filter((session) => session.continueRun)
         .flatMap((session) =>
           (session.consumers ?? [session]).map((consumer) => ({ ...session, ...consumer })),
         ),
-      (session) =>
-        Effect.logInfo("Continuing a provider session kept across the restart", {
-          threadId: session.threadId,
-          providerSessionId: session.providerSessionId,
-        }).pipe(
-          Effect.andThen(
-            continuations.offer({
-              threadId: session.threadId,
-              providerThreadId: session.providerThreadId,
-              driver: session.driver,
-              detail: null,
-              delivery: "adapter_buffered",
-              notification: {
-                source: { kind: "background_task" },
-                outcome: "updated",
-                summary: "Continued after T3 Code restarted",
-              },
-            }),
-          ),
-        ),
+      offerLegacyContinuation,
       { discard: true },
     ),
   });

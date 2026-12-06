@@ -58,7 +58,11 @@ import {
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { AgentScope } from "@t3tools/shared/AgentScope";
-import { SessionKeeper, type SessionActivity } from "../../provider/SessionKeeper.ts";
+import {
+  SessionKeeper,
+  type KeptConsumer,
+  type SessionActivity,
+} from "../../provider/SessionKeeper.ts";
 import { keeperBackedHandle } from "../../provider/keeperProcess.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
@@ -2356,6 +2360,7 @@ export interface CodexAdapterV2Options {
 type KeptCodexTurns = {
   readonly nativeTurnIds: ReadonlyArray<string>;
   readonly release: Effect.Effect<void>;
+  readonly consumer?: KeptConsumer | undefined;
 };
 
 export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
@@ -8730,11 +8735,47 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return yield* toProtocolError(
                 "The retained Codex conversation has no turn to resume.",
               );
-            yield* registerRootTurn({
+            const context = yield* registerRootTurn({
               turnInput,
               nativeTurnId,
               startedAt: yield* DateTime.now,
             });
+            const savedCodexTurn = kept.consumer?.codexTurn;
+            if (savedCodexTurn !== undefined && savedCodexTurn.nativeTurnId === nativeTurnId) {
+              for (const [nativeItemId, position] of savedCodexTurn.itemPositions) {
+                context.itemPositions.set(nativeItemId, {
+                  ordinal: position.ordinal,
+                  startedAt: DateTime.makeUnsafe(position.startedAt),
+                });
+              }
+              for (const msg of savedCodexTurn.agentMessages) {
+                yield* agentMessageDeltas.seed({
+                  turnId: nativeTurnId,
+                  itemId: msg.itemId,
+                  text: msg.text,
+                });
+              }
+              for (const part of savedCodexTurn.reasoningParts) {
+                reasoningParts.set(part.key, {
+                  turnId: nativeTurnId,
+                  nativeItemId: part.nativeItemId,
+                  stream: part.stream,
+                  index: part.index,
+                });
+                yield* reasoningDeltas.seed({
+                  turnId: nativeTurnId,
+                  itemId: part.key,
+                  text: part.text,
+                });
+              }
+              for (const plan of savedCodexTurn.planItems) {
+                yield* planDeltas.seed({
+                  turnId: nativeTurnId,
+                  itemId: plan.itemId,
+                  text: plan.text,
+                });
+              }
+            }
           },
           (effect, _turnInput, kept) => effect.pipe(Effect.ensuring(kept.release)),
         );
@@ -9000,27 +9041,87 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             (turn) => turn.subagent === null,
           );
           const latest = roots.at(-1) ?? [...(yield* Ref.get(settledTurns)).values()].at(-1);
-          if (latest === undefined) return undefined;
+          const fallbackThread =
+            latest === undefined ? [...rootProviderThreads.values()].at(-1) : undefined;
+          const fallbackThreadId =
+            latest?.projectionThreadId ?? fallbackThread?.appThreadId ?? undefined;
+          const fallbackProviderThreadId = latest?.providerThread.id ?? fallbackThread?.id;
+          if (fallbackThreadId === undefined || fallbackProviderThreadId === undefined) {
+            return undefined;
+          }
           const busy =
             roots.length > 0 ||
             (yield* Ref.get(pendingRootTurns)).size > 0 ||
             (yield* Ref.get(pendingSubagentTurns)).size > 0 ||
             (yield* Ref.get(pendingRuntimeRequests)).size > 0 ||
             (yield* pendingBackgroundWork);
+          const consumers: Array<KeptConsumer> = [];
+          for (const id of new Set(roots.map((turn) => turn.providerThread.id))) {
+            const turns = roots.filter((turn) => turn.providerThread.id === id);
+            const primary = turns.at(-1)!;
+            const agentMessages = yield* agentMessageDeltas.snapshotTurn(primary.nativeTurnId);
+            const reasoningBuffered = new Map(
+              (yield* reasoningDeltas.snapshotTurn(primary.nativeTurnId)).map((entry) => [
+                entry.itemId,
+                entry.text,
+              ]),
+            );
+            const savedReasoningParts = [...reasoningParts.entries()].flatMap(([key, part]) => {
+              if (part.turnId !== primary.nativeTurnId) return [];
+              const text = reasoningBuffered.get(key) ?? "";
+              return text.length === 0
+                ? []
+                : [
+                    {
+                      key,
+                      nativeItemId: part.nativeItemId,
+                      stream: part.stream,
+                      index: part.index,
+                      text,
+                    },
+                  ];
+            });
+            const planItems = yield* planDeltas.snapshotTurn(primary.nativeTurnId);
+            consumers.push({
+              threadId: primary.projectionThreadId,
+              providerThreadId: id,
+              nativeTurnIds: turns.map((turn) => turn.nativeTurnId),
+              runId: primary.input.runId,
+              attemptId: primary.input.attemptId,
+              providerTurnId: primary.providerTurnId,
+              providerTurnOrdinal: primary.providerTurnOrdinal,
+              codexTurn: {
+                nativeTurnId: primary.nativeTurnId,
+                agentMessages: [...agentMessages],
+                reasoningParts: savedReasoningParts,
+                planItems: [...planItems],
+                itemPositions: [...primary.itemPositions.entries()].map(
+                  ([nativeItemId, position]) =>
+                    [
+                      nativeItemId,
+                      {
+                        ordinal: position.ordinal,
+                        startedAt: DateTime.formatIso(position.startedAt),
+                      },
+                    ] as const,
+                ),
+              },
+            });
+          }
+          if (consumers.length === 0 && busy) {
+            consumers.push({
+              threadId: fallbackThreadId,
+              providerThreadId: fallbackProviderThreadId,
+              nativeTurnIds: [],
+            });
+          }
           return {
             busy,
-            threadId: latest.projectionThreadId,
-            providerThreadId: latest.providerThread.id,
+            threadId: fallbackThreadId,
+            providerThreadId: fallbackProviderThreadId,
             nativeTurnIds: roots.map((turn) => turn.nativeTurnId),
-            consumers: [...new Set(roots.map((turn) => turn.providerThread.id))].map((id) => {
-              const turns = roots.filter((turn) => turn.providerThread.id === id);
-              return {
-                threadId: turns[0]!.projectionThreadId,
-                providerThreadId: id,
-                nativeTurnIds: turns.map((turn) => turn.nativeTurnId),
-              };
-            }),
-            // Codex does not wake by itself, so only a turn in flight needs a continuation run.
+            consumers,
+            // Codex does not wake by itself, so only a turn in flight adopts an active run.
             continueRun: roots.length > 0,
           };
         });
@@ -9176,6 +9277,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               } satisfies OrchestrationV2ProviderThread;
               rootProviderThreads.set(nativeThreadId, resumed);
               yield* releaseGoalUpdates(nativeThreadId);
+              sessionKeeper?.releaseIdleReattach?.(input.providerSessionId);
               return rootProviderThreads.get(nativeThreadId) ?? resumed;
             },
             (effect, threadInput) =>
@@ -9263,8 +9365,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
             return Effect.gen(function* () {
               yield* rejectIfRetired;
-              // The continuation of a session kept across a restart picks up its turn in flight.
+              // The continuation or in-place handover of a kept session picks up its turn in flight.
               const kept =
+                turnInput.keptHandover === true ||
                 turnInput.restartContinuationOfRunId !== undefined ||
                 (turnInput.message.createdBy === "agent" &&
                   turnInput.message.creationSource === "provider")

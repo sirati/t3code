@@ -247,23 +247,27 @@ const acpKeeperHandle = Effect.fn("SessionKeeper.acpKeeperHandle")(function* (
   const rewrite = reattach === undefined ? undefined : new AcpReattachment(reattach);
   const answers = yield* Queue.unbounded<{ readonly line: string; readonly afterHeld: boolean }>();
   const keptTurnIds = rewrite?.keptPrompt === undefined ? [] : [rewrite.keptPrompt];
+  const existingConsumer = reattach?.consumers?.[0];
   // Registered now, so the adapter finds the kept turn before its continuation starts.
   const released =
     reattach === undefined
       ? undefined
-      : input.keeper.holdReattached(
-          input.providerSessionId,
-          keptTurnIds,
-          reattach.continueRun
-            ? [
-                {
-                  threadId: reattach.threadId,
-                  providerThreadId: reattach.providerThreadId,
-                  nativeTurnIds: keptTurnIds,
-                },
-              ]
-            : [],
-        );
+      : reattach.continueRun
+        ? input.keeper.holdReattached(input.providerSessionId, keptTurnIds, [
+            {
+              ...(existingConsumer ?? {
+                threadId: reattach.threadId,
+                providerThreadId: reattach.providerThreadId,
+              }),
+              nativeTurnIds: keptTurnIds,
+            },
+          ])
+        : input.keeper.holdReattached(input.providerSessionId, [], [], {
+            idle: true,
+            ...(reattach.acpRunningBackgroundTaskIds === undefined
+              ? {}
+              : { acpRunningBackgroundTaskIds: reattach.acpRunningBackgroundTaskIds }),
+          });
   const encoder = new TextEncoder();
   const clientLines = new LineSplitter();
   const stdin = Sink.mapInput(handle.stdin, (chunk: Uint8Array) => {
@@ -283,8 +287,13 @@ const acpKeeperHandle = Effect.fn("SessionKeeper.acpKeeperHandle")(function* (
     pending.input(forwarded);
     return encoder.encode(forwarded);
   });
+  let resolveDrained = () => {};
+  const drained = new Promise<void>((resolve) => {
+    resolveDrained = resolve;
+  });
   const tracked = handle.stdout.pipe(
     Stream.tap((chunk) => Effect.sync(() => pending.output(Buffer.from(chunk)))),
+    Stream.ensuring(Effect.sync(resolveDrained)),
   );
   const stdout =
     rewrite === undefined || released === undefined
@@ -307,6 +316,7 @@ const acpKeeperHandle = Effect.fn("SessionKeeper.acpKeeperHandle")(function* (
     unit: input.unit,
     pending,
     activity: () => runSync(input.activity),
+    drained,
     exited: runPromise(
       handle.exitCode.pipe(
         Effect.matchEffect({

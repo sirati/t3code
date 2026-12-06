@@ -6,6 +6,9 @@ import {
   ProviderDriverKind,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -332,6 +335,198 @@ it.live(
     ).pipe(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-multihop-config-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.live(
+  "preserves startup kept thread/session ids, turn snapshots, and idle reattach release",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const config = yield* ServerConfig.ServerConfig;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-snapshot-" });
+        const makeSocket = (name: string) =>
+          Effect.gen(function* () {
+            const socket =
+              platform === "win32"
+                ? `\\\\.\\pipe\\t3-snapshot-${name}-${NodeCrypto.randomUUID()}`
+                : path.join(root, `${name}.sock`);
+            yield* Effect.acquireRelease(
+              Effect.promise(async () => {
+                const server = NodeNet.createServer((client) =>
+                  client.once("data", () => client.end("alive")),
+                );
+                await new Promise<void>((resolve, reject) => {
+                  server.once("error", reject);
+                  server.listen(socket, resolve);
+                });
+                return server;
+              }),
+              (server) =>
+                Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+            );
+            return socket;
+          });
+
+        const activeSocket = yield* makeSocket("active");
+        const idleSocket = yield* makeSocket("idle");
+        const activeSessionId = ProviderSessionId.make("session-active-acp");
+        const idleSessionId = ProviderSessionId.make("session-idle-acp");
+        const activeThreadId = ThreadId.make("thread-active-acp");
+        const idleThreadId = ThreadId.make("thread-idle-acp");
+        const activeProviderThreadId = ProviderThreadId.make("provider-active-acp");
+        const idleProviderThreadId = ProviderThreadId.make("provider-idle-acp");
+        const runId = RunId.make("run-active-acp");
+        const attemptId = RunAttemptId.make("attempt-active-acp");
+        const providerTurnId = ProviderTurnId.make("pturn-active-acp");
+
+        const records = path.join(config.stateDir, "kept-sessions");
+        yield* fs.makeDirectory(records, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(records, "active.json"),
+          JSON.stringify({
+            providerSessionId: activeSessionId,
+            driver: "antigravity",
+            threadId: activeThreadId,
+            providerThreadId: activeProviderThreadId,
+            socket: activeSocket,
+            unit: null,
+            pending: [],
+            nativeTurnIds: ["sess-1:turn:106"],
+            consumers: [
+              {
+                threadId: activeThreadId,
+                providerThreadId: activeProviderThreadId,
+                nativeTurnIds: ["sess-1:turn:106"],
+                runId,
+                attemptId,
+                providerTurnId,
+                providerTurnOrdinal: 106,
+                acpTurn: {
+                  nativeTurnId: "sess-1:turn:106",
+                  nextAssistantSegment: 6,
+                  nextReasoningSegment: 2,
+                  nextUserSegment: 1,
+                  assistant: {
+                    nativeItemId: "sess-1:turn:106:assistant:5",
+                    startedAt: "2026-12-06T22:00:00.000Z",
+                    sourceMessageId: null,
+                    text: "- [PR 1A](t3-thread",
+                  },
+                  itemOrdinals: [["sess-1:turn:106:assistant:5", 42]],
+                  openTools: [
+                    {
+                      toolCallId: "tool-1",
+                      title: "Running verification",
+                      status: "inProgress",
+                      data: { command: "vp test" },
+                      startedAt: "2026-12-06T22:00:01.000Z",
+                    },
+                  ],
+                  runningBackgroundTaskIds: ["bg-task-1"],
+                },
+              },
+            ],
+            continueRun: true,
+          }),
+        );
+        yield* fs.writeFileString(
+          path.join(records, "idle.json"),
+          JSON.stringify({
+            providerSessionId: idleSessionId,
+            driver: "antigravity",
+            threadId: idleThreadId,
+            providerThreadId: idleProviderThreadId,
+            socket: idleSocket,
+            unit: null,
+            pending: [],
+            nativeTurnIds: [],
+            consumers: [
+              {
+                threadId: idleThreadId,
+                providerThreadId: idleProviderThreadId,
+                nativeTurnIds: [],
+              },
+            ],
+            continueRun: false,
+            acpRunningBackgroundTaskIds: ["bg-idle-1", "bg-idle-2"],
+          }),
+        );
+
+        yield* Effect.gen(function* () {
+          const keeper = yield* SessionKeeper.SessionKeeper;
+          assert.isTrue(keeper.keptThreadIds().has(activeThreadId));
+          assert.isTrue(keeper.keptThreadIds().has(idleThreadId));
+          assert.isTrue(keeper.keptProviderSessionIds?.().has(activeSessionId));
+          assert.isTrue(keeper.keptProviderSessionIds?.().has(idleSessionId));
+
+          const pending = keeper.takePendingResumeSessions?.() ?? [];
+          assert.lengthOf(pending, 2);
+          assert.lengthOf(keeper.takePendingResumeSessions?.() ?? [], 0);
+
+          const activeRecord = keeper.takeReattach(activeSessionId);
+          assert.isDefined(activeRecord);
+          const activeWaiting = keeper.holdReattached(
+            activeSessionId,
+            activeRecord!.nativeTurnIds,
+            activeRecord!.consumers,
+          );
+          const reattached = keeper.reattachedTurns(activeSessionId, activeProviderThreadId);
+          assert.isDefined(reattached);
+          assert.equal(reattached?.consumer?.runId, runId);
+          assert.equal(reattached?.consumer?.attemptId, attemptId);
+          assert.equal(reattached?.consumer?.providerTurnId, providerTurnId);
+          assert.equal(reattached?.consumer?.providerTurnOrdinal, 106);
+          assert.equal(reattached?.consumer?.acpTurn?.assistant?.text, "- [PR 1A](t3-thread");
+          assert.deepEqual(reattached?.consumer?.acpTurn?.runningBackgroundTaskIds, ["bg-task-1"]);
+          yield* reattached!.release;
+          yield* Effect.promise(() => activeWaiting);
+
+          const idleRecord = keeper.takeReattach(idleSessionId);
+          assert.isDefined(idleRecord);
+          assert.equal(idleRecord?.continueRun, false);
+          assert.deepEqual(idleRecord?.acpRunningBackgroundTaskIds, ["bg-idle-1", "bg-idle-2"]);
+          const idleReleased = yield* Deferred.make<void>();
+          const idleWaiting = keeper.holdReattached(idleSessionId, [], [], {
+            idle: true,
+            ...(idleRecord?.acpRunningBackgroundTaskIds === undefined
+              ? {}
+              : { acpRunningBackgroundTaskIds: idleRecord.acpRunningBackgroundTaskIds }),
+          });
+          const idleWaiter = yield* Effect.promise(() => idleWaiting).pipe(
+            Effect.andThen(Deferred.succeed(idleReleased, undefined)),
+            Effect.forkScoped,
+          );
+          assert.isTrue(Option.isNone(yield* Deferred.poll(idleReleased)));
+          const idleMeta = keeper.releaseIdleReattach?.(idleSessionId);
+          assert.deepEqual(idleMeta?.acpRunningBackgroundTaskIds, ["bg-idle-1", "bg-idle-2"]);
+          yield* Fiber.join(idleWaiter);
+
+          keeper.forgetKeptThread?.(activeThreadId, activeSessionId);
+          assert.isFalse(keeper.keptThreadIds().has(activeThreadId));
+          assert.isFalse(keeper.keptProviderSessionIds?.().has(activeSessionId));
+          assert.isTrue(keeper.keptThreadIds().has(idleThreadId));
+          keeper.clearStartupKept?.();
+          assert.equal(keeper.keptThreadIds().size, 0);
+          assert.equal(keeper.keptProviderSessionIds?.().size, 0);
+        }).pipe(
+          Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+          Effect.provideService(HostProcess.Environment, {
+            T3CODE_KEEP_SESSIONS: "1",
+            T3CODE_SESSION_KEEPER_PATH: "/unused",
+            XDG_RUNTIME_DIR: root,
+          }),
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-snapshot-config-" }).pipe(
           Layer.provideMerge(NodeServices.layer),
         ),
       ),

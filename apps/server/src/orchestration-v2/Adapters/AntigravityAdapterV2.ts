@@ -2,6 +2,7 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   ProviderDriverKind,
   ProviderInstanceId,
+  type ProviderSessionId,
   type OrchestrationV2ProviderCapabilities,
   type ProviderSetupError,
 } from "@t3tools/contracts";
@@ -123,6 +124,9 @@ export interface AntigravityAdapterV2Options {
   readonly profileDirectory?: string;
   /** Picks up a session the session keeper held through a server restart. */
   readonly keptTurn?: AcpAdapterV2Flavor["keptTurn"];
+  readonly isDetaching?: AcpAdapterV2Flavor["isDetaching"];
+  readonly releaseIdleKeptSession?: AcpAdapterV2Flavor["releaseIdleKeptSession"];
+  readonly isReattaching?: (providerSessionId: ProviderSessionId) => boolean;
 }
 
 /**
@@ -175,7 +179,11 @@ export function makeAntigravityAcpAdapterFlavor(
     function* (input: AcpAdapterV2RuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
       const spawnedAt = yield* Clock.currentTimeMillis;
-      let profileMcpChecked = profileDirectory === undefined;
+      // A reattached agy process already finished its initial MCP startup before the restart.
+      let profileMcpChecked =
+        profileDirectory === undefined ||
+        (input.session !== undefined &&
+          options.isReattaching?.(input.session.providerSessionId) === true);
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
       const runtime = yield* options
         .withProcess(
@@ -290,6 +298,10 @@ export function makeAntigravityAcpAdapterFlavor(
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
     makeRuntime,
     ...(options.keptTurn === undefined ? {} : { keptTurn: options.keptTurn }),
+    ...(options.isDetaching === undefined ? {} : { isDetaching: options.isDetaching }),
+    ...(options.releaseIdleKeptSession === undefined
+      ? {}
+      : { releaseIdleKeptSession: options.releaseIdleKeptSession }),
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
         input: text,

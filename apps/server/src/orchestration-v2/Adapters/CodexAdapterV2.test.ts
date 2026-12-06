@@ -1293,7 +1293,7 @@ describe("CodexAdapterV2 session initialize", () => {
   const replayPreamble = (nativeThreadId: string) =>
     codexReplayPreamble({ nativeThreadId, nativeTurnId: "unused", prompt: "unused" });
 
-  it.effect.each(["provider", "restart", "legacy"] as const)(
+  it.effect.each(["provider", "restart", "legacy", "handover"] as const)(
     "adopts both shared-process turns without submitting empty input: %s",
     (source) =>
       Effect.gen(function* () {
@@ -1367,7 +1367,7 @@ describe("CodexAdapterV2 session initialize", () => {
               ],
             }),
           );
-          const expected = [];
+          const expected: Array<SessionKeeper.KeptConsumer> = [];
           for (const name of ["first", "second"]) {
             const providerThread = yield* session.ensureThread(`app-${name}`);
             const turnInput = makeCodexTestTurnInput({
@@ -1387,22 +1387,172 @@ describe("CodexAdapterV2 session initialize", () => {
               ...turnInput,
               ...(source === "restart"
                 ? { restartContinuationOfRunId: RunId.make(`old-${name}`) }
-                : {
-                    message: {
-                      ...turnInput.message,
-                      createdBy: "agent" as const,
-                      creationSource: "provider" as const,
-                    },
-                  }),
+                : source === "handover"
+                  ? { keptHandover: true as const }
+                  : {
+                      message: {
+                        ...turnInput.message,
+                        createdBy: "agent" as const,
+                        creationSource: "provider" as const,
+                      },
+                    }),
             });
             expected.push({
               threadId: turnInput.threadId,
               providerThreadId: providerThread.id,
               nativeTurnIds: [`turn-${name}`],
+              runId: turnInput.runId,
+              attemptId: turnInput.attemptId,
+              providerTurnId: ProviderTurnId.make(
+                `provider-turn:provider:codex:native-turn:turn-${name}`,
+              ),
+              providerTurnOrdinal: turnInput.providerTurnOrdinal,
+              codexTurn: {
+                nativeTurnId: `turn-${name}`,
+                agentMessages: [],
+                reasoningParts: [],
+                planItems: [],
+                itemPositions: [],
+              },
             });
           }
           assert.deepEqual((yield* session.activity())?.consumers, expected);
           assert.deepEqual(released, ["first", "second"]);
+        }).pipe(Effect.provide(keeper));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "continues a streamed agent message and preserves item position across a kept handover",
+    () =>
+      Effect.gen(function* () {
+        const preRestartStartedAt = "2026-12-06T22:00:00.000Z";
+        const nativeThreadId = "kept-stream-thread";
+        const nativeTurnId = "turn-kept-stream";
+        const nativeItemId = "item-kept-msg";
+        const held = new Map<
+          ProviderThreadId,
+          {
+            nativeTurnIds: string[];
+            release: Effect.Effect<void>;
+            consumer: SessionKeeper.KeptConsumer;
+          }
+        >();
+        const releaseGate = yield* Deferred.make<void>();
+        const keeper = Layer.mock(SessionKeeper.SessionKeeper)({
+          keeperPath: undefined,
+          socketFor: () => "unused",
+          register: () => () => {},
+          takeReattach: () => undefined,
+          keptThreadIds: () => new Set(),
+          holdReattached: () => Promise.resolve(),
+          whenReattached: () => undefined,
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = held.get(id);
+            held.delete(id);
+            return value;
+          },
+        });
+        yield* Effect.gen(function* () {
+          const session = yield* openReplaySession(
+            makeCodexReplayTranscript({
+              scenario: "kept-handover-stream",
+              entries: [
+                ...replayPreamble(nativeThreadId).slice(0, 5),
+                {
+                  type: "emit_inbound",
+                  label: "post-restart delta",
+                  frame: {
+                    method: "item/agentMessage/delta",
+                    params: {
+                      threadId: nativeThreadId,
+                      turnId: nativeTurnId,
+                      itemId: nativeItemId,
+                      delta: "144-4cd48a7a8e4d)",
+                    },
+                  },
+                },
+                {
+                  type: "emit_inbound",
+                  label: "turn completed",
+                  frame: {
+                    method: "turn/completed",
+                    params: {
+                      threadId: nativeThreadId,
+                      turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                    },
+                  },
+                },
+              ],
+            }),
+            (entry) =>
+              entry.label === "post-restart delta" ? Deferred.await(releaseGate) : Effect.void,
+          );
+          const providerThread = yield* session.ensureThread("app-kept-stream");
+          const turnInput = makeCodexTestTurnInput({
+            threadId: ThreadId.make("app-kept-stream"),
+            providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-kept-stream"),
+            text: "Original user message",
+          });
+          held.set(providerThread.id, {
+            nativeTurnIds: [nativeTurnId],
+            release: Deferred.succeed(releaseGate, undefined).pipe(Effect.asVoid),
+            consumer: {
+              threadId: turnInput.threadId,
+              providerThreadId: providerThread.id,
+              nativeTurnIds: [nativeTurnId],
+              codexTurn: {
+                nativeTurnId,
+                agentMessages: [{ itemId: nativeItemId, text: "- [PR 1A](t3-thread" }],
+                reasoningParts: [],
+                planItems: [],
+                itemPositions: [[nativeItemId, { ordinal: 7, startedAt: preRestartStartedAt }]],
+              },
+            },
+          });
+
+          const collectedFiber = yield* session.runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkChild({ startImmediately: true }),
+          );
+
+          yield* session.runtime.startTurn({
+            ...turnInput,
+            keptHandover: true,
+          });
+          const events = Array.from(yield* Fiber.join(collectedFiber));
+          const assistantMessages = events.flatMap((event) =>
+            event.type === "message.updated" && event.message.role === "assistant"
+              ? [event.message]
+              : [],
+          );
+          assert.isNotEmpty(assistantMessages);
+          assert.equal(assistantMessages.at(-1)?.text, "- [PR 1A](t3-thread144-4cd48a7a8e4d)");
+          const assistantTurnItems = events.flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+              ? [event.turnItem]
+              : [],
+          );
+          assert.isNotEmpty(assistantTurnItems);
+          assert.equal(assistantTurnItems.at(-1)?.ordinal, 7);
+          assert.equal(
+            DateTime.formatIso(assistantTurnItems.at(-1)!.startedAt!),
+            preRestartStartedAt,
+          );
         }).pipe(Effect.provide(keeper));
       }).pipe(
         Effect.scoped,

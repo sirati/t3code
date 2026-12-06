@@ -12360,4 +12360,100 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         );
       }),
   );
+
+  it.effect("uses performance indexes instead of full thread table scans", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const planFor = <A, E>(effect: Effect.Effect<A, E>) =>
+        Effect.gen(function* () {
+          const { statements, tracer } = traceSqlStatements();
+          yield* effect.pipe(Effect.withTracer(tracer));
+          const plans: Array<string> = [];
+          for (const statement of statements.filter((query) =>
+            query.includes("orchestration_v2_projection_threads"),
+          )) {
+            const rows = yield* sql.unsafe<{ readonly detail: string }>(
+              `EXPLAIN QUERY PLAN ${statement}`,
+            );
+            plans.push(...rows.map((row) => row.detail));
+          }
+          return plans;
+        });
+
+      const activeIndexPlan = yield* planFor(store.listActiveShellIndex());
+      assert.isTrue(
+        activeIndexPlan.some((detail) =>
+          detail.includes("orchestration_v2_projection_threads_active_shell_v2_idx"),
+        ),
+        activeIndexPlan.join("\n"),
+      );
+      assert.isTrue(
+        activeIndexPlan.some((detail) =>
+          detail.includes("orchestration_v2_projection_threads_pull_requests_idx"),
+        ),
+        activeIndexPlan.join("\n"),
+      );
+
+      const settlementPlan = yield* planFor(store.getSettlementCandidates());
+      assert.isTrue(
+        settlementPlan.some((detail) =>
+          detail.includes("orchestration_v2_projection_threads_settlement_candidates_idx"),
+        ),
+        settlementPlan.join("\n"),
+      );
+      assert.isFalse(
+        settlementPlan.some((detail) => detail === "SCAN t" || detail.includes("TEMP B-TREE")),
+        settlementPlan.join("\n"),
+      );
+
+      const limitWakePlan = yield* planFor(store.getLimitRecoveryWakeAt(now));
+      assert.isTrue(
+        limitWakePlan.some((detail) =>
+          detail.includes("orchestration_v2_projection_threads_limit_recovery_wake_idx"),
+        ),
+        limitWakePlan.join("\n"),
+      );
+
+      const prSweepPlan = yield* planFor(
+        store.getPullRequestSnapshot({ unsettledOnly: true, excludeSubagents: true }),
+      );
+      assert.isTrue(
+        prSweepPlan.some((detail) =>
+          detail.includes("orchestration_v2_projection_threads_active_listed_idx"),
+        ),
+        prSweepPlan.join("\n"),
+      );
+
+      const subagentIdsPlan = yield* planFor(store.listActiveSubagentThreadIds());
+      assert.isTrue(
+        subagentIdsPlan.some((detail) =>
+          detail.includes("orchestration_v2_projection_threads_active_shell_v2_idx"),
+        ),
+        subagentIdsPlan.join("\n"),
+      );
+
+      const awarenessPlan = yield* planFor(store.getAgentAwarenessSnapshot());
+      assert.isTrue(
+        awarenessPlan.some((detail) =>
+          detail.includes("orchestration_v2_projection_threads_active_listed_idx"),
+        ),
+        awarenessPlan.join("\n"),
+      );
+
+      const olderSettledPlan = yield* planFor(
+        store.listOlderSettledThreads({
+          before: { settledAt: DateTime.formatIso(now) },
+          limit: 25,
+        }),
+      );
+      assert.isTrue(
+        olderSettledPlan.some((detail) =>
+          detail.includes("orchestration_v2_projection_threads_active_listed_idx"),
+        ),
+        olderSettledPlan.join("\n"),
+      );
+    }),
+  );
 });

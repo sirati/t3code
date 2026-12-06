@@ -133,3 +133,39 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
     }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
   );
 });
+
+it.effect("installs performance indexes and tunes reader/writer SQLite pragmas", () => {
+  const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sqlite-perf-"));
+  const dbPath = NodePath.join(tempDir, "state.sqlite");
+  const persistence = SqlitePersistence.layerFromPath(dbPath).pipe(
+    Layer.provide(NodeServices.layer),
+  );
+
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const indexes = (yield* sql<{ readonly name: string }>`
+        SELECT name FROM sqlite_schema
+        WHERE type = 'index' AND tbl_name = 'orchestration_v2_projection_threads'
+      `).map((row) => row.name);
+    assert.include(indexes, "orchestration_v2_projection_threads_active_shell_v2_idx");
+    assert.include(indexes, "orchestration_v2_projection_threads_settlement_candidates_idx");
+    assert.include(indexes, "orchestration_v2_projection_threads_limit_recovery_wake_idx");
+    assert.include(indexes, "orchestration_v2_projection_threads_active_listed_idx");
+    assert.notInclude(indexes, "orchestration_v2_projection_threads_active_shell_idx");
+
+    const writerCache = yield* sql<{ readonly cache_size: number }>`PRAGMA cache_size`;
+    assert.equal(writerCache[0]?.cache_size, -65536);
+
+    const readerCache = yield* sql<{ readonly cache_size: number }>`PRAGMA cache_size`.pipe(
+      NodeSqliteClient.readOnly,
+    );
+    const readerTempStore = yield* sql<{ readonly temp_store: number }>`PRAGMA temp_store`.pipe(
+      NodeSqliteClient.readOnly,
+    );
+    assert.equal(readerCache[0]?.cache_size, -32768);
+    assert.equal(readerTempStore[0]?.temp_store, 2);
+  }).pipe(
+    Effect.provide(persistence),
+    Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),
+  );
+});

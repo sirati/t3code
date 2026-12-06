@@ -151,6 +151,7 @@ it.effect("installs performance indexes and tunes reader/writer SQLite pragmas",
     assert.include(indexes, "orchestration_v2_projection_threads_settlement_candidates_idx");
     assert.include(indexes, "orchestration_v2_projection_threads_limit_recovery_wake_idx");
     assert.include(indexes, "orchestration_v2_projection_threads_active_listed_idx");
+    assert.include(indexes, "orchestration_v2_projection_threads_older_settled_idx");
     assert.notInclude(indexes, "orchestration_v2_projection_threads_active_shell_idx");
 
     const writerCache = yield* sql<{ readonly cache_size: number }>`PRAGMA cache_size`;

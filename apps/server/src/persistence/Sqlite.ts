@@ -218,6 +218,63 @@ const ensurePerformanceIndexes = Effect.fn("SqlitePersistence.ensurePerformanceI
           AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END IS NOT NULL
       `;
     }
+    if (!existing.has("orchestration_v2_projection_threads_active_worktree_idx")) {
+      // Covers getThreadWorktreePaths without scanning every active thread payload.
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_active_worktree_idx
+        ON orchestration_v2_projection_threads(
+          thread_id,
+          CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END
+        )
+        WHERE deleted_at IS NULL
+          AND archived_at IS NULL
+          AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END IS NOT NULL
+      `;
+    }
+
+    const otherIndexes = new Set(
+      (yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_schema
+          WHERE type = 'index'
+            AND tbl_name IN (
+              'orchestration_v2_projection_turn_items',
+              'orchestration_v2_projection_provider_threads',
+              'orchestration_v2_projection_run_attempts'
+            )
+        `).map((row) => row.name),
+    );
+    if (!otherIndexes.has("orchestration_v2_projection_turn_items_timeline_index_idx")) {
+      // Covers ProjectionStore.readTimelineIndex without loading multi-KB payload_json rows for tool items.
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_turn_items_timeline_index_idx
+        ON orchestration_v2_projection_turn_items(
+          thread_id,
+          ordinal,
+          turn_item_id,
+          run_id,
+          node_id,
+          parent_item_id,
+          type,
+          status,
+          inline_work_output
+        )
+      `;
+    }
+    if (!otherIndexes.has("orchestration_v2_projection_provider_threads_active_idx")) {
+      // Lets runtime recovery find active provider threads without scanning thousands of stopped rows.
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_provider_threads_active_idx
+        ON orchestration_v2_projection_provider_threads(provider_thread_id, thread_id, owner_node_id)
+        WHERE status = 'active'
+      `;
+    }
+    if (!otherIndexes.has("orchestration_v2_projection_run_attempts_thread_run_ordinal_idx")) {
+      // Covers getThreadRecords(attempts) ordering without a temp B-tree sort.
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_run_attempts_thread_run_ordinal_idx
+        ON orchestration_v2_projection_run_attempts(thread_id, run_id, attempt_ordinal)
+      `;
+    }
   },
 );
 

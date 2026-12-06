@@ -2,7 +2,12 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { ProviderSessionId, ProviderThreadId, ThreadId } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  ProviderSessionId,
+  ProviderThreadId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -104,6 +109,126 @@ it.live("reattaches every conversation in a shared process before releasing its 
   ).pipe(
     Effect.provide(
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-kept-config-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
+it.live("reports pass-through liveness from registered keeper sockets", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const platform = yield* HostProcess.Platform;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-keeper-alive-" });
+      const liveSocket =
+        platform === "win32"
+          ? `\\\\.\\pipe\\t3-keeper-live-${NodeCrypto.randomUUID()}`
+          : path.join(root, "live.sock");
+      const silentSocket =
+        platform === "win32"
+          ? `\\\\.\\pipe\\t3-keeper-silent-${NodeCrypto.randomUUID()}`
+          : path.join(root, "silent.sock");
+      const probes: Array<Buffer> = [];
+      const liveServer = yield* Effect.acquireRelease(
+        Effect.promise(async () => {
+          const server = NodeNet.createServer((client) =>
+            client.once("data", (chunk) => {
+              probes.push(Buffer.from(chunk));
+              client.end(Buffer.from([8, 0, 0, 0, 0]));
+            }),
+          );
+          await new Promise<void>((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(liveSocket, resolve);
+          });
+          return server;
+        }),
+        (server) =>
+          Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+      );
+      const silentClients: Array<NodeNet.Socket> = [];
+      yield* Effect.acquireRelease(
+        Effect.promise(async () => {
+          const server = NodeNet.createServer((client) => {
+            silentClients.push(client);
+          });
+          await new Promise<void>((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(silentSocket, resolve);
+          });
+          return server;
+        }),
+        (server) =>
+          Effect.promise(async () => {
+            for (const client of silentClients) client.destroy();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+          }),
+      );
+      yield* Effect.gen(function* () {
+        const keeper = yield* SessionKeeper.SessionKeeper;
+        const sessionId = ProviderSessionId.make("kept-antigravity");
+        const silentSessionId = ProviderSessionId.make("silent-antigravity");
+        assert.isFalse(yield* keeper.isSessionAlive(sessionId));
+
+        const unregister = keeper.register({
+          providerSessionId: sessionId,
+          driver: ProviderDriverKind.make("antigravity"),
+          pid: process.pid,
+          socket: liveSocket,
+          unit: undefined,
+          pending: undefined,
+          activity: () => undefined,
+          exited: new Promise<void>(() => {}),
+        });
+        assert.isTrue(yield* keeper.isSessionAlive(sessionId));
+        assert.lengthOf(probes, 1);
+        assert.deepEqual([...probes[0]!], [8, 0, 0, 0, 0]);
+
+        const unregisterSilent = keeper.register({
+          providerSessionId: silentSessionId,
+          driver: ProviderDriverKind.make("antigravity"),
+          pid: process.pid,
+          socket: silentSocket,
+          unit: undefined,
+          pending: undefined,
+          activity: () => undefined,
+          exited: new Promise<void>(() => {}),
+        });
+        assert.isFalse(yield* keeper.isSessionAlive(silentSessionId));
+        unregisterSilent();
+
+        unregister();
+        assert.isFalse(yield* keeper.isSessionAlive(sessionId));
+
+        const unregisterAfterClose = keeper.register({
+          providerSessionId: sessionId,
+          driver: ProviderDriverKind.make("antigravity"),
+          pid: process.pid,
+          socket: liveSocket,
+          unit: undefined,
+          pending: undefined,
+          activity: () => undefined,
+          exited: new Promise<void>(() => {}),
+        });
+        yield* Effect.promise(
+          () => new Promise<void>((resolve) => liveServer.close(() => resolve())),
+        );
+        assert.isFalse(yield* keeper.isSessionAlive(sessionId));
+        unregisterAfterClose();
+      }).pipe(
+        Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+        Effect.provideService(HostProcess.Environment, {
+          T3CODE_KEEP_SESSIONS: "1",
+          T3CODE_SESSION_KEEPER_PATH: "/unused",
+          XDG_RUNTIME_DIR: root,
+        }),
+      );
+    }),
+  ).pipe(
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-keeper-alive-config-" }).pipe(
         Layer.provideMerge(NodeServices.layer),
       ),
     ),

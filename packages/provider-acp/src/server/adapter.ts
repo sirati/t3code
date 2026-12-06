@@ -472,16 +472,19 @@ type AcpPromptOutcomeCheck = (
 
 export interface AcpAdapterV2Flavor {
   /**
-   * A continuation turn on a session the host kept running through its restart. With
-   * `promptInFlight` the turn takes over that prompt: the host answers this turn's
-   * `session/prompt` with the kept one's result. `release` lets the session's held output
-   * through, once the turn is registered.
+   * A continuation turn on a kept session: `promptInFlight` takes over its prompt, `release` lets
+   * held output through once registered, and `isAlive` pauses prompt inactivity while live.
    */
   readonly keptTurn?: (input: {
     readonly providerSessionId: ProviderSessionId;
     readonly providerThreadId: ProviderThreadId;
   }) => Effect.Effect<
-    { readonly promptInFlight: boolean; readonly release: Effect.Effect<void> } | undefined
+    | {
+        readonly promptInFlight: boolean;
+        readonly release: Effect.Effect<void>;
+        readonly isAlive?: Effect.Effect<boolean>;
+      }
+    | undefined
   >;
   readonly buildAttachmentPrompt?: (input: {
     readonly text: string;
@@ -2168,6 +2171,8 @@ interface ActiveAcpTurn {
   lastProgressAt: number;
   inactivityWatchdog: Fiber.Fiber<void> | undefined;
   inactivityOutcomeCheck: AcpPromptOutcomeCheck | undefined;
+  /** Liveness check for a kept pass-through whose prompt started before a server restart. */
+  keptPromptAlive: Effect.Effect<boolean> | undefined;
   /** The outcome check of the turn's first prompt, which later prompt-steers build on. */
   turnOutcomeCheck: AcpPromptOutcomeCheck | undefined;
   /** Per-turn steer boundary classifier supplied by `flavor.promptSteerBoundary`. */
@@ -2179,6 +2184,7 @@ interface ActiveAcpTurn {
 }
 
 const PROMPT_OUTCOME_CHECK_TIMEOUT = Duration.seconds(5);
+const ACP_KEPT_LIVENESS_CHECK_TIMEOUT = Duration.seconds(5);
 
 type AcpRuntimeTeardownState =
   | { readonly _tag: "Idle" }
@@ -10870,6 +10876,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           for (const subagent of context.subagents.values()) {
             if (acpSubagentStatusBlocksTurnSettlement(subagent.task.status)) return true;
           }
+          if (
+            context.keptPromptAlive !== undefined &&
+            (yield* context.keptPromptAlive.pipe(
+              Effect.timeoutOption(ACP_KEPT_LIVENESS_CHECK_TIMEOUT),
+              Effect.catchCause(() => Effect.succeed(Option.none<boolean>())),
+              Effect.map((alive) => Option.isSome(alive) && alive.value),
+            ))
+          ) {
+            return true;
+          }
           return false;
         });
 
@@ -11743,6 +11759,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               lastProgressAt: 0,
               inactivityWatchdog: undefined,
               inactivityOutcomeCheck: undefined,
+              keptPromptAlive: kept?.promptInFlight === true ? kept.isAlive : undefined,
               turnOutcomeCheck: undefined,
               steerBoundary: flavor.promptSteerBoundary?.(),
               pendingPromptSteers: [],
@@ -12112,6 +12129,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   if (previousPromptSettled) {
                     context.promptWireSettled = yield* Deferred.make<void, never>();
                     context.promptDispatched = yield* Deferred.make<void, never>();
+                    context.keptPromptAlive = undefined;
                   }
                   if (promptInactivityTimeoutMillis !== undefined) {
                     context.inactivityOutcomeCheck = checkPromptOutcome;

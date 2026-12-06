@@ -1,4 +1,5 @@
 import { DictationIndicators } from "../components/DictationIndicators";
+import { I18nProvider } from "../i18n/I18nProvider";
 import { dictationState } from "./dictationState";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
@@ -670,4 +671,55 @@ it("inserts into a transferred destination even if delivery arrives before its m
   expect(original.dispose).toHaveBeenCalledOnce();
   expect(candidate.dispose).toHaveBeenCalledOnce();
   expect(dictationState.getState().sessions).toEqual([]);
+});
+
+it("renders active dictation indicators inside I18nProvider and isolates missing-provider failures", async () => {
+  await using insideProvider = await render(
+    <I18nProvider>
+      <input aria-label="provider-field" />
+      <DictationIndicators />
+    </I18nProvider>,
+    { router: false, locale: false },
+  );
+  using bridge = installDictationBridge();
+  const stop = startDictationTargets();
+  using _cleanup = { [Symbol.dispose]: stop };
+  const input = insideProvider
+    .getByRole("textbox", { name: "provider-field" })
+    .element() as HTMLInputElement;
+  input.focus();
+  await bridge.deliver({ kind: "offer", session: "in-provider" });
+  await bridge.deliver({
+    kind: "active",
+    phase: "recording",
+    session: "in-provider",
+    provider: "Speech",
+    owned: true,
+    canMove: false,
+    revision: 0,
+    audio: { level: true, spectrum: false },
+  });
+  await expect
+    .element(page.getByRole("status", { name: "Recording: provider-field", exact: true }))
+    .toBeVisible();
+  await bridge.deliver({ kind: "cancelled", session: "in-provider" });
+
+  // Outside I18nProvider, the boundary catches gt-react's error so sibling app UI stays mounted.
+  using consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  await using withoutProvider = await render(
+    <>
+      <main>App stays visible</main>
+      <input aria-label="orphan-field" />
+      <DictationIndicators />
+    </>,
+    { router: false, locale: false },
+  );
+  const orphan = withoutProvider
+    .getByRole("textbox", { name: "orphan-field" })
+    .element() as HTMLInputElement;
+  orphan.focus();
+  await bridge.deliver({ kind: "offer", session: "outside-provider" });
+  await expect.element(withoutProvider.getByText("App stays visible")).toBeVisible();
+  expect(consoleError).toHaveBeenCalled();
+  await bridge.deliver({ kind: "cancelled", session: "outside-provider" });
 });

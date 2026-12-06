@@ -1,10 +1,15 @@
+import type { ReactElement, ReactNode } from "react";
 import { expect, it, vi } from "vite-plus/test";
+
+const renderSpy = vi.fn();
 
 vi.mock("./appInit", () => ({ startAppServices: () => ({ load: async () => {} }) }));
 vi.mock("./AppRoot", () => ({ AppRoot: () => null }));
 vi.mock("./components/ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 vi.mock("./i18n/runtime", () => ({ whenLocaleReady: async () => {} }));
-vi.mock("react-dom/client", () => ({ default: { createRoot: () => ({ render: () => {} }) } }));
+vi.mock("react-dom/client", () => ({
+  default: { createRoot: () => ({ render: renderSpy }) },
+}));
 
 // Boots the entry in a fresh page that shares the tab's sessionStorage, as a reload does.
 async function bootThenFailLazyChunk(sessionStorage: Map<string, string>) {
@@ -37,8 +42,9 @@ it("reloads only once when a lazy chunk fails after every boot", async () => {
   expect(await bootThenFailLazyChunk(sessionStorage)).not.toHaveBeenCalled();
 });
 
-it("starts broker dictation target routing when the desktop bridge is present without HMR", async () => {
+it("starts broker dictation target routing and mounts indicators inside AppRoot without HMR", async () => {
   vi.resetModules();
+  renderSpy.mockClear();
   const unsubscribe = vi.fn();
   const onEvent = vi.fn(() => unsubscribe);
   const page = Object.assign(new EventTarget(), {
@@ -61,6 +67,7 @@ it("starts broker dictation target routing when the desktop bridge is present wi
   vi.stubGlobal("window", page);
   vi.stubGlobal("document", { getElementById: () => ({}) });
   try {
+    const { AppRoot } = await import("./AppRoot");
     const { startup } = await import("./main");
     await startup;
     await vi.waitFor(
@@ -69,6 +76,11 @@ it("starts broker dictation target routing when the desktop bridge is present wi
       },
       { timeout: 5000 },
     );
+    // DictationIndicators calls gt-react hooks and must mount inside AppRoot's I18nProvider.
+    const rootTree = renderSpy.mock.calls[0]?.[0] as ReactElement<{ children?: ReactNode }>;
+    const appElement = rootTree.props.children as ReactElement<{ children?: ReactNode }>;
+    expect(appElement.type).toBe(AppRoot);
+    expect(appElement.props.children).toBeTruthy();
   } finally {
     vi.unstubAllGlobals();
   }

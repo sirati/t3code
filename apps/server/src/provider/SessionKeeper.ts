@@ -216,6 +216,8 @@ export interface SessionKeeperShape {
   ) =>
     | { readonly nativeTurnIds: ReadonlyArray<string>; readonly release: Effect.Effect<void> }
     | undefined;
+  /** Whether a registered session's keeper pass-through is still alive and answering probes. */
+  readonly isSessionAlive: (providerSessionId: ProviderSessionId) => Effect.Effect<boolean>;
 }
 
 export class SessionKeeper extends Context.Service<SessionKeeper, SessionKeeperShape>()(
@@ -227,17 +229,26 @@ const hash = (value: string) =>
 
 // A probe frame gets an answer without taking over the session or its held output.
 const PROBE_FRAME = Buffer.from([8, 0, 0, 0, 0]);
+const PROBE_TIMEOUT_MS = 2_000;
 
 const isAlive = (socket: string) =>
   new Promise<boolean>((resolve) => {
+    let settled = false;
     const probe = NodeNet.connect(socket);
-    probe.once("connect", () => probe.write(PROBE_FRAME));
-    probe.once("data", () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (alive: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
       probe.destroy();
-      resolve(true);
-    });
-    probe.once("error", () => resolve(false));
-    probe.once("close", () => resolve(false));
+      resolve(alive);
+    };
+    timer = setTimeout(() => finish(false), PROBE_TIMEOUT_MS);
+    timer.unref?.();
+    probe.once("connect", () => probe.write(PROBE_FRAME));
+    probe.once("data", () => finish(true));
+    probe.once("error", () => finish(false));
+    probe.once("close", () => finish(false));
   });
 
 const stopKeeper = (keeperPath: string, socket: string) =>
@@ -435,6 +446,16 @@ const make = Effect.gen(function* () {
       consumers?.delete(providerThreadId);
       return turns;
     },
+    isSessionAlive: Effect.fn("SessionKeeper.isSessionAlive")(function* (
+      providerSessionId: ProviderSessionId,
+    ) {
+      return yield* Effect.promise(async () => {
+        const session = sessions.get(providerSessionId);
+        if (session === undefined) return false;
+        if (!(await isAlive(session.socket))) return false;
+        return sessions.get(providerSessionId) === session;
+      });
+    }),
     resumeKept: Effect.forEach(
       [...kept.values()]
         .filter((session) => session.continueRun)

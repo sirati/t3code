@@ -1166,7 +1166,11 @@ export const AntigravityDriver: ProviderDriver<
                 const turns = sessionKeeper.reattachedTurns(providerSessionId, providerThreadId);
                 return turns === undefined
                   ? undefined
-                  : { promptInFlight: turns.nativeTurnIds.length > 0, release: turns.release };
+                  : {
+                      promptInFlight: turns.nativeTurnIds.length > 0,
+                      release: turns.release,
+                      isAlive: sessionKeeper.isSessionAlive(providerSessionId),
+                    };
               }),
           }),
       nativeLogging: (threadId) =>

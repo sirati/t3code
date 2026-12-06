@@ -483,6 +483,7 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
   readonly environment: (runtimeOrdinal: number) => Readonly<Record<string, string>>;
   readonly runtimeMode?: "full-access" | "approval-required";
   readonly watchPromptOutcome?: AcpAdapterV2Flavor["watchPromptOutcome"];
+  readonly keptTurn?: AcpAdapterV2Flavor["keptTurn"];
   readonly wrapPrompt?: (
     prompt: AcpSessionRuntime.AcpSessionRuntime["Service"]["prompt"],
   ) => AcpSessionRuntime.AcpSessionRuntime["Service"]["prompt"];
@@ -502,6 +503,7 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
       ...(input.watchPromptOutcome === undefined
         ? {}
         : { watchPromptOutcome: input.watchPromptOutcome }),
+      ...(input.keptTurn === undefined ? {} : { keptTurn: input.keptTurn }),
       ...(input.followAgentWorkState === true ? { followAgentWorkState: true } : {}),
       makeRuntime: makeMockRuntime({
         childProcessSpawner,
@@ -542,11 +544,21 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
     ? opened
     : opened.pipe(Effect.provideService(Scope.Scope, input.sessionScope));
   const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
-  const startTurn = (ordinal: number) =>
+  const startTurn = (ordinal: number, options?: { readonly continuation?: boolean }) =>
     DateTime.now.pipe(
       Effect.flatMap((now) =>
         runtime.startTurn(
-          makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal }),
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal,
+            ...(options?.continuation === true
+              ? { messageCreatedBy: "agent" as const, messageCreationSource: "provider" as const }
+              : {}),
+          }),
         ),
       ),
     );
@@ -5452,6 +5464,81 @@ describe("AcpAdapterV2", () => {
       assert.notEqual(silent?.providerTurnId, exited?.providerTurnId);
       assert.equal(next?.status, "completed");
       assert.lengthOf(harness.natives, 3);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "holds the inactivity timeout on a kept reattached prompt while its pass-through stays alive",
+    () =>
+      Effect.gen(function* () {
+        const promptResult = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        let aliveChecks = 0;
+        let keptTaken = false;
+        const harness = yield* makePromptInactivityHarness({
+          environment: () => ({}),
+          keptTurn: () =>
+            Effect.sync(() => {
+              if (keptTaken) return undefined;
+              keptTaken = true;
+              return {
+                promptInFlight: true,
+                release: Effect.void,
+                isAlive: Effect.sync(() => {
+                  aliveChecks += 1;
+                  return true;
+                }),
+              };
+            }),
+          wrapPrompt: () => (_payload, promptOptions) =>
+            (promptOptions?.dispatched === undefined
+              ? Effect.void
+              : Deferred.succeed(promptOptions.dispatched, undefined)
+            ).pipe(Effect.andThen(Deferred.await(promptResult))),
+        });
+
+        yield* harness.startTurn(1, { continuation: true });
+        yield* TestClock.adjust("35 minutes");
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        assert.isAtLeast(aliveChecks, 2);
+
+        yield* Deferred.succeed(promptResult, { stopReason: "end_turn" });
+        const [completed] = yield* harness.terminals(1);
+        assert.equal(completed?.status, "completed");
+        assert.lengthOf(harness.natives, 1);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("retires a silent kept reattached prompt once its pass-through stops answering", () =>
+    Effect.gen(function* () {
+      let passThroughAlive = true;
+      let keptTaken = false;
+      const harness = yield* makePromptInactivityHarness({
+        environment: (runtimeOrdinal) =>
+          runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        keptTurn: () =>
+          Effect.sync(() => {
+            if (keptTaken) return undefined;
+            keptTaken = true;
+            return {
+              promptInFlight: true,
+              release: Effect.void,
+              isAlive: Effect.sync(() => passThroughAlive),
+            };
+          }),
+      });
+
+      yield* harness.startTurn(1, { continuation: true });
+      yield* TestClock.adjust("20 minutes");
+      assert.isTrue(yield* harness.nextTurnRejected(2));
+
+      passThroughAlive = false;
+      yield* TestClock.adjust("15 minutes");
+      yield* harness.startTurn(2);
+      const [silent, next] = yield* harness.terminals(2);
+      assert.equal(silent?.status, "failed");
+      assert.include(silent?.failure?.message, "15 minutes");
+      assert.equal(next?.status, "completed");
+      assert.lengthOf(harness.natives, 2);
     }).pipe(Effect.provide(layerTest)),
   );
 

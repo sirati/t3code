@@ -851,8 +851,8 @@ export const make = Effect.gen(function* () {
       if (settledAt === null || settledAtMs === null) return yield* dequeue;
       // The run that started this settlement's script dequeues it once its command is written.
       if (settleActionRunAt.get(threadId) === settledAtMs) return;
-      // The parent's worktree belongs to the parent; shared-worktree children
-      // (subagents, forks, side chats) skip duplicate cleanup there.
+      // The parent's worktree (or another live thread sharing it after reparenting) owns
+      // cleanup for shared checkouts; children skip duplicate cleanup there.
       if (thread.lineage.parentThreadId !== null) {
         const parent = yield* projections.getThread(thread.lineage.parentThreadId).pipe(
           Effect.catchTags({
@@ -860,6 +860,14 @@ export const make = Effect.gen(function* () {
           }),
         );
         if (parent?.worktreePath === worktreePath) return yield* dequeue;
+        if (
+          thread.lineage.relationshipToParent === "subagent" &&
+          (yield* projections
+            .hasOtherLiveThreadUsingWorktree(threadId, worktreePath)
+            .pipe(Effect.orElseSucceed(() => false)))
+        ) {
+          return yield* dequeue;
+        }
       }
       const run = yield* projectScripts.runForThread({
         threadId,

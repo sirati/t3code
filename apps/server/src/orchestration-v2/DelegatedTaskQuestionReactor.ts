@@ -174,6 +174,57 @@ const make = Effect.gen(function* () {
         );
         return;
       }
+      if (event.type === "subagent.reparented") {
+        const { childThreadId } = event.payload;
+        const { runtimeRequests } = yield* projections.getThreadRecords(childThreadId, [
+          "runtimeRequests",
+        ]);
+        const pendingQuestions = runtimeRequests.filter(
+          (request) => request.kind === "user_input" && request.status === "pending",
+        );
+        if (pendingQuestions.length === 0) return;
+        if (event.payload.role === "source_parent") {
+          yield* cancelQueuedWakes(
+            event.payload.previousParentThreadId,
+            pendingQuestions.map((request) => request.id),
+          );
+          return;
+        }
+        const targetParent = yield* projections.getThreadRecords(
+          event.payload.targetParentThreadId,
+          ["subagents"],
+          { subagentIds: [event.payload.newTaskId] },
+        );
+        const task = targetParent.subagents.find(
+          (candidate) =>
+            candidate.id === event.payload.newTaskId &&
+            candidate.origin === "app_owned" &&
+            candidate.childThreadId === childThreadId &&
+            !["completed", "failed", "cancelled", "interrupted"].includes(candidate.status),
+        );
+        if (
+          task === undefined ||
+          targetParent.thread.archivedAt !== null ||
+          targetParent.thread.deletedAt !== null
+        ) {
+          return;
+        }
+        for (const request of pendingQuestions) {
+          yield* wakeParent(task, request).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning(
+                "re-notifying target parent of a reparented subagent question failed",
+                {
+                  taskId: task.id,
+                  requestId: request.id,
+                  cause,
+                },
+              ),
+            ),
+          );
+        }
+        return;
+      }
       if (event.type !== "runtime-request.updated" || event.payload.kind !== "user_input") {
         return;
       }
@@ -236,6 +287,8 @@ const make = Effect.gen(function* () {
         return Effect.succeed(event.threadId);
       case "subagent.updated":
         return Effect.succeed(event.payload.threadId);
+      case "subagent.reparented":
+        return Effect.succeed(event.threadId);
       case "runtime-request.updated":
         return event.payload.kind === "user_input"
           ? projections

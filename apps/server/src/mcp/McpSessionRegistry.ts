@@ -284,6 +284,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
             providerSessionId: entry.providerSessionId,
             providerInstanceId: entry.providerInstanceId,
             subagent: entry.subagent,
+            keptAcrossRestart: true,
           },
           client: undefined,
           capabilities: new Set<McpInvocationContext.McpCapability>(entry.capabilities),

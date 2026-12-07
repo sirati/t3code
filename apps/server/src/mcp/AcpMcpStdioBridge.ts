@@ -1,6 +1,7 @@
 // Relay JSON-RPC verbatim; schema decoding would reject foreign payloads.
 // @effect-diagnostics globalJsonInEffect:off
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Fiber from "effect/Fiber";
@@ -46,6 +47,7 @@ const decodeJsonLine = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.U
 interface JsonRpcEnvelope {
   readonly id?: unknown;
   readonly method?: unknown;
+  readonly params?: unknown;
   readonly error?: unknown;
   readonly result?: unknown;
 }
@@ -215,6 +217,10 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
   return Effect.gen(function* () {
     let sessionId: string | null = null;
     let protocolVersion: string | null = null;
+    let lastInitializeParams: unknown;
+    let hasInitializeParams = false;
+    let reinitSequence = 0;
+    let reinitInFlight: Deferred.Deferred<boolean> | null = null;
     const running = new Set<Fiber.Fiber<void>>();
 
     const writeMessage = (message: unknown): Effect.Effect<void> =>
@@ -242,29 +248,124 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
         error: { code, message },
       });
 
+    const postMcp = (
+      body: string,
+      headerOverrides?: {
+        readonly includeSession?: boolean;
+        readonly includeProtocolVersion?: boolean;
+      },
+    ) =>
+      Effect.tryPromise({
+        try: (signal) =>
+          fetchImplementation(options.endpoint, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+              authorization: options.authorization,
+              ...(options.toolExposure === undefined
+                ? {}
+                : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
+              ...(headerOverrides?.includeSession === false || sessionId === null
+                ? {}
+                : { "mcp-session-id": sessionId }),
+              ...(headerOverrides?.includeProtocolVersion === false || protocolVersion === null
+                ? {}
+                : { "mcp-protocol-version": protocolVersion }),
+            },
+            body,
+            signal,
+          }),
+        catch: bridgeError,
+      });
+
+    // Per the Streamable HTTP MCP spec, HTTP 404 invalidates the server-side session
+    // (for example after a T3 Code restart). Re-run initialize + notifications/initialized
+    // once and replay the caller's request without emitting the synthetic handshake on stdout.
+    const reinitializeSession = (staleSessionId: string): Effect.Effect<boolean> =>
+      Effect.suspend(() => {
+        if (!hasInitializeParams) return Effect.succeed(false);
+        if (sessionId !== null && sessionId !== staleSessionId) {
+          return Effect.succeed(true);
+        }
+        if (reinitInFlight !== null) {
+          return Deferred.await(reinitInFlight);
+        }
+        return Effect.uninterruptible(
+          Effect.gen(function* () {
+            const deferred = yield* Deferred.make<boolean>();
+            reinitInFlight = deferred;
+            let ok = false;
+            return yield* Effect.gen(function* () {
+              const initBody = JSON.stringify({
+                jsonrpc: "2.0",
+                id: `t3-bridge-reinit-${++reinitSequence}`,
+                method: "initialize",
+                ...(lastInitializeParams === undefined ? {} : { params: lastInitializeParams }),
+              });
+              const initResponse = yield* postMcp(initBody, {
+                includeSession: false,
+                includeProtocolVersion: false,
+              });
+              const nextSessionId = initResponse.headers.get("mcp-session-id");
+              if (!initResponse.ok || nextSessionId === null) {
+                yield* discardResponseBody(initResponse);
+                return false;
+              }
+              sessionId = nextSessionId;
+              yield* Stream.runForEach(responsePayloads(initResponse, bridgeError), (payload) =>
+                Effect.sync(() => {
+                  for (const entry of Array.isArray(payload) ? payload : [payload]) {
+                    protocolVersion = protocolVersionOf(entry) ?? protocolVersion;
+                  }
+                }),
+              );
+              const notifResponse = yield* postMcp(
+                JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+              );
+              yield* discardResponseBody(notifResponse);
+              ok = true;
+              return true;
+            }).pipe(
+              Effect.catchCause(() => Effect.succeed(false)),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (reinitInFlight === deferred) reinitInFlight = null;
+                }).pipe(
+                  Effect.andThen(
+                    Effect.suspend(() => Deferred.succeed(deferred, ok)).pipe(Effect.ignore),
+                  ),
+                ),
+              ),
+            );
+          }),
+        );
+      });
+
     const forward: (line: string, envelope: JsonRpcEnvelope) => Effect.Effect<void> = Effect.fn(
       "AcpMcpStdioBridge.forward",
     )(
       function* (line: string, envelope: JsonRpcEnvelope) {
-        const response = yield* Effect.tryPromise({
-          try: (signal) =>
-            fetchImplementation(options.endpoint, {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                accept: "application/json, text/event-stream",
-                authorization: options.authorization,
-                ...(options.toolExposure === undefined
-                  ? {}
-                  : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
-                ...(sessionId === null ? {} : { "mcp-session-id": sessionId }),
-                ...(protocolVersion === null ? {} : { "mcp-protocol-version": protocolVersion }),
-              },
-              body: line,
-              signal,
-            }),
-          catch: bridgeError,
-        });
+        if (envelope.method === "initialize") {
+          lastInitializeParams = envelope.params;
+          hasInitializeParams = true;
+        }
+        const canReinitialize =
+          envelope.method !== "initialize" && envelope.method !== "notifications/initialized";
+        const usedSessionId = sessionId;
+        let response = yield* postMcp(line);
+        if (response.status === 404 && canReinitialize && usedSessionId !== null) {
+          yield* discardResponseBody(response);
+          const reinitialized = yield* reinitializeSession(usedSessionId);
+          if (reinitialized) {
+            response = yield* postMcp(line);
+          } else {
+            if (envelope.id !== undefined) {
+              yield* respondWithError(envelope.id, "T3 Code MCP endpoint responded with HTTP 404.");
+            }
+            return;
+          }
+        }
         sessionId = response.headers.get("mcp-session-id") ?? sessionId;
         if (!response.ok) {
           if (envelope.id !== undefined) {

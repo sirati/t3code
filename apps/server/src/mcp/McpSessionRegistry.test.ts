@@ -302,6 +302,7 @@ it.effect(
       const restored = yield* secondServer.resolve(keptToken);
       expect(restored?.thread.threadId).toBe(threadId);
       expect(restored?.thread.subagent).toBe(true);
+      expect(restored?.thread.keptAcrossRestart).toBe(true);
       expect(restored?.capabilities.has("device")).toBe(true);
 
       // Re-ensuring a fresh token with preserveKept keeps the restored subprocess token alive,
@@ -311,6 +312,7 @@ it.effect(
         providerInstanceId: ProviderInstanceId.make("antigravity"),
       });
       const fresh1Token = fresh1.config.authorizationHeader.replace(/^Bearer\s+/, "");
+      expect((yield* secondServer.resolve(fresh1Token))?.thread.keptAcrossRestart).toBeUndefined();
       yield* secondServer.revokeThread(threadId, { preserveKept: true });
       expect(yield* secondServer.resolve(keptToken)).toBeDefined();
       expect(yield* secondServer.resolve(fresh1Token)).toBeUndefined();

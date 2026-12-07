@@ -166,4 +166,72 @@ describe("AcpMcpOverAcpBridge", () => {
       expect(yield* Fiber.join(wait)).toEqual({ content: [] });
     }),
   );
+
+  it.effect("re-initializes transparently when a negotiated session returns HTTP 404", () =>
+    Effect.gen(function* () {
+      let activeSessionId = "session-old";
+      let initializeCount = 0;
+      let initializedCount = 0;
+      const bridge = yield* makeAcpMcpOverAcpBridge({
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorization: "Bearer bridge-test",
+        allocateConnectionId: Effect.succeed("connection-1"),
+        fetchImplementation: async (_url, init) => {
+          const headers = new Headers(init?.headers);
+          const body = JSON.parse(String(init?.body)) as {
+            readonly id?: unknown;
+            readonly method?: string;
+            readonly params?: { readonly name?: string };
+          };
+          if (body.method === "initialize") {
+            initializeCount += 1;
+            activeSessionId = initializeCount === 1 ? "session-old" : "session-new";
+            return Response.json(
+              { jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18" } },
+              { headers: { "mcp-session-id": activeSessionId } },
+            );
+          }
+          if (headers.get("mcp-session-id") !== activeSessionId) {
+            return new Response("Unknown or expired MCP-Session-Id", { status: 404 });
+          }
+          if (body.method === "notifications/initialized") {
+            initializedCount += 1;
+            return new Response(null, { status: 202 });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { called: body.params?.name, session: activeSessionId },
+          });
+        },
+      });
+
+      const { connectionId } = yield* bridge.connect({ serverId: "t3-code" });
+      yield* bridge.message({
+        connectionId,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "test", version: "1.0" },
+        },
+      });
+
+      // Simulate server restart losing "session-old".
+      activeSessionId = "server-restarted";
+
+      const [first, second] = yield* Effect.all(
+        [
+          bridge.message({ connectionId, method: "tools/call", params: { name: "first" } }),
+          bridge.message({ connectionId, method: "tools/call", params: { name: "second" } }),
+        ],
+        { concurrency: "unbounded" },
+      );
+
+      expect(first).toEqual({ called: "first", session: "session-new" });
+      expect(second).toEqual({ called: "second", session: "session-new" });
+      expect(initializeCount).toBe(2);
+      expect(initializedCount).toBe(1);
+    }),
+  );
 });

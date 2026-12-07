@@ -3,6 +3,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -18,7 +19,14 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import type * as Types from "effect/Types";
 import { AiError, McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
-import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import {
+  Headers,
+  HttpBody,
+  HttpEffect,
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
 import {
   AuthSessionId,
   DeviceToolError,
@@ -202,6 +210,74 @@ const normalizeMcpHttpResponse = (
 
 // The first protocol is the fallback for clients that offer an unknown version.
 const mcpProtocols = [McpProtocol.v2025_06_18, McpProtocol.v2026_07_28] as const;
+const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const KEPT_REBIND_PROTOCOL_VERSION = McpProtocol.v2025_06_18.protocolVersion;
+const MAX_REBOUND_KEPT_SESSIONS = 2_048;
+const HOP_BY_HOP_REQUEST_HEADERS = new Set([
+  "connection",
+  "content-length",
+  "host",
+  "keep-alive",
+  "origin",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+const buildSyntheticMcpRequest = (
+  baseRequest: HttpServerRequest.HttpServerRequest,
+  input: {
+    readonly body: string;
+    readonly omitHeaders?: ReadonlySet<string>;
+    readonly setHeaders?: Readonly<Record<string, string>>;
+  },
+): HttpServerRequest.HttpServerRequest => {
+  const url = Option.getOrElse(
+    requestUrl(baseRequest),
+    () => new URL(baseRequest.url, "http://127.0.0.1"),
+  );
+  const headers = new globalThis.Headers();
+  for (const [key, value] of Object.entries(baseRequest.headers)) {
+    const lower = key.toLowerCase();
+    if (HOP_BY_HOP_REQUEST_HEADERS.has(lower) || input.omitHeaders?.has(lower) === true) {
+      continue;
+    }
+    if (value !== undefined) {
+      headers.set(lower, value);
+    }
+  }
+  for (const [key, value] of Object.entries(input.setHeaders ?? {})) {
+    headers.set(key.toLowerCase(), value);
+  }
+  return HttpServerRequest.fromWeb(
+    new Request(url.toString(), {
+      method: "POST",
+      headers,
+      body: input.body,
+    }),
+  );
+};
+
+const rememberBoundedMap = <K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void => {
+  map.delete(key);
+  map.set(key, value);
+  for (const oldest of map.keys()) {
+    if (map.size <= maxSize) break;
+    map.delete(oldest);
+  }
+};
+
+const rememberBoundedSet = <K>(set: Set<K>, key: K, maxSize: number): void => {
+  set.delete(key);
+  set.add(key);
+  for (const oldest of set) {
+    if (set.size <= maxSize) break;
+    set.delete(oldest);
+  }
+};
 
 /**
  * Effect answers 400 to a notification a sessionless protocol does not define, because it requires
@@ -421,6 +497,13 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
+  // Kept provider subprocesses survive a T3 Code restart holding their pre-restart MCP-Session-Id.
+  // Rebind those stale session IDs onto a fresh stateful MCP session on the new server so already-
+  // running bridges and external CLIs (Claude, Codex, Antigravity) never get stuck on HTTP 404.
+  const reboundKeptSessions = new Map<string, string>();
+  const terminatedKeptSessions = new Set<string>();
+  const rebindKeptInFlight = new Map<string, Deferred.Deferred<string | undefined>>();
+
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
   return Effect.fnUntraced(function* (httpEffect) {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -430,20 +513,177 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
     const linkExpiresAt = admitted.client?.linkExpiresAt;
-    return yield* httpEffect.pipe(
-      Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
-      Effect.map(normalizeMcpHttpResponse),
-      Effect.map((response) => endWithSession(response, request, admitted.client)),
-      Effect.map((response) =>
-        linkExpiresAt === undefined
-          ? response
-          : HttpServerResponse.setHeader(
-              response,
-              McpInvocationContext.LINK_EXPIRES_AT_HEADER,
-              DateTime.formatIso(linkExpiresAt),
-            ),
-      ),
-    );
+    const finalizeResponse = (response: HttpServerResponse.HttpServerResponse) => {
+      const normalized = endWithSession(
+        normalizeMcpHttpResponse(response),
+        request,
+        admitted.client,
+      );
+      return linkExpiresAt === undefined
+        ? normalized
+        : HttpServerResponse.setHeader(
+            normalized,
+            McpInvocationContext.LINK_EXPIRES_AT_HEADER,
+            DateTime.formatIso(linkExpiresAt),
+          );
+    };
+    const runEffectWithRequest = (targetRequest: HttpServerRequest.HttpServerRequest) =>
+      httpEffect.pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+        targetRequest === request
+          ? (effect) => effect
+          : Effect.provideService(HttpServerRequest.HttpServerRequest, targetRequest),
+      );
+    const runSyntheticRequest = Effect.fnUntraced(function* (
+      syntheticRequest: HttpServerRequest.HttpServerRequest,
+    ) {
+      let captured: HttpServerResponse.HttpServerResponse | undefined;
+      // Run inside a child fiber so HttpEffect.toHandled's RequestFrame, Scope, and
+      // uninterruptible entry stay completely isolated from the outer request fiber.
+      const fiber = yield* HttpEffect.toHandled(
+        httpEffect.pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, admitted)),
+        (_req, response) =>
+          Effect.sync(() => {
+            captured = response;
+          }),
+      ).pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, syntheticRequest),
+        Effect.forkChild,
+      );
+      yield* Fiber.await(fiber);
+      return captured;
+    });
+    const rebindKeptSession = (rebindKey: string): Effect.Effect<string | undefined> =>
+      Effect.suspend(() => {
+        const existing = reboundKeptSessions.get(rebindKey);
+        if (existing !== undefined) return Effect.succeed(existing);
+        const pending = rebindKeptInFlight.get(rebindKey);
+        if (pending !== undefined) return Deferred.await(pending);
+        return Effect.uninterruptible(
+          Effect.gen(function* () {
+            const deferred = yield* Deferred.make<string | undefined>();
+            rebindKeptInFlight.set(rebindKey, deferred);
+            let reboundSessionId: string | undefined;
+            return yield* Effect.gen(function* () {
+              const initRequest = buildSyntheticMcpRequest(request, {
+                omitHeaders: new Set([
+                  "mcp-session-id",
+                  "mcp-protocol-version",
+                  "mcp-method",
+                  "mcp-name",
+                ]),
+                setHeaders: {
+                  "content-type": "application/json",
+                  accept: "application/json, text/event-stream",
+                },
+                body: encodeJsonText({
+                  jsonrpc: "2.0",
+                  id: "t3-kept-rebind-init",
+                  method: "initialize",
+                  params: {
+                    protocolVersion: KEPT_REBIND_PROTOCOL_VERSION,
+                    capabilities: {},
+                    clientInfo: { name: "t3-code-kept-session", version: packageJson.version },
+                  },
+                }),
+              });
+              const initResponse = yield* runSyntheticRequest(initRequest);
+              const nextSessionId =
+                initResponse?.status === 200 ? initResponse.headers["mcp-session-id"] : undefined;
+              if (nextSessionId === undefined) return undefined;
+              const negotiatedVersion =
+                initResponse?.headers["mcp-protocol-version"] ?? KEPT_REBIND_PROTOCOL_VERSION;
+              const initializedRequest = buildSyntheticMcpRequest(request, {
+                omitHeaders: new Set(["mcp-method", "mcp-name"]),
+                setHeaders: {
+                  "content-type": "application/json",
+                  accept: "application/json, text/event-stream",
+                  "mcp-session-id": nextSessionId,
+                  "mcp-protocol-version": negotiatedVersion,
+                },
+                body: encodeJsonText({
+                  jsonrpc: "2.0",
+                  method: "notifications/initialized",
+                }),
+              });
+              yield* runSyntheticRequest(initializedRequest);
+              rememberBoundedMap(
+                reboundKeptSessions,
+                rebindKey,
+                nextSessionId,
+                MAX_REBOUND_KEPT_SESSIONS,
+              );
+              reboundSessionId = nextSessionId;
+              yield* Effect.logDebug("rebound kept MCP session across restart", {
+                threadId: admitted.thread?.threadId,
+                providerSessionId: admitted.thread?.providerSessionId,
+              });
+              return nextSessionId;
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  rebindKeptInFlight.delete(rebindKey);
+                }).pipe(
+                  Effect.andThen(
+                    Effect.suspend(() => Deferred.succeed(deferred, reboundSessionId)).pipe(
+                      Effect.ignore,
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }),
+        );
+      });
+
+    const clientSessionId = request.headers["mcp-session-id"];
+    if (admitted.thread?.keptAcrossRestart === true && clientSessionId !== undefined) {
+      const rebindKey = `${admitted.thread.providerSessionId}\0${clientSessionId}`;
+      if (request.method === "DELETE") {
+        rememberBoundedSet(terminatedKeptSessions, rebindKey, MAX_REBOUND_KEPT_SESSIONS);
+        const mapped = reboundKeptSessions.get(rebindKey);
+        if (mapped !== undefined) {
+          reboundKeptSessions.delete(rebindKey);
+          const deleteRequest = request.modify({
+            headers: Headers.set(request.headers, "mcp-session-id", mapped),
+          });
+          return finalizeResponse(yield* runEffectWithRequest(deleteRequest));
+        }
+        return finalizeResponse(yield* runEffectWithRequest(request));
+      }
+      if (request.method === "POST" && !terminatedKeptSessions.has(rebindKey)) {
+        const mapped = reboundKeptSessions.get(rebindKey);
+        if (mapped !== undefined) {
+          const mappedRequest = request.modify({
+            headers: Headers.set(request.headers, "mcp-session-id", mapped),
+          });
+          const mappedResponse = yield* runEffectWithRequest(mappedRequest);
+          if (mappedResponse.status === 404) {
+            reboundKeptSessions.delete(rebindKey);
+          }
+          return finalizeResponse(mappedResponse);
+        }
+        const firstResponse = yield* runEffectWithRequest(request);
+        if (firstResponse.status !== 404) {
+          return finalizeResponse(firstResponse);
+        }
+        const bodyText = yield* request.text.pipe(Effect.orElseSucceed(() => undefined));
+        if (bodyText === undefined) {
+          return finalizeResponse(firstResponse);
+        }
+        const reboundSessionId = yield* rebindKeptSession(rebindKey);
+        if (reboundSessionId === undefined) {
+          return finalizeResponse(firstResponse);
+        }
+        const retryRequest = buildSyntheticMcpRequest(request, {
+          setHeaders: { "mcp-session-id": reboundSessionId },
+          body: bodyText,
+        });
+        return finalizeResponse(yield* runEffectWithRequest(retryRequest));
+      }
+    }
+
+    return finalizeResponse(yield* runEffectWithRequest(request));
   }) satisfies McpAuthMiddleware;
 }).pipe(Effect.withSpan("McpHttpServer.makeAuthMiddleware"));
 
@@ -460,7 +700,6 @@ const MAX_SNAPSHOT_LOG_ENTRIES = 40;
 const MAX_SNAPSHOT_LOG_TEXT_CHARS = 500;
 const MAX_SNAPSHOT_IDENTIFIER_CHARS = 2_048;
 
-const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const utf8Length = (text: string) => Buffer.byteLength(text, "utf8");
 const cutText = (text: string, max: number) => {
   if (text.length <= max) return text;

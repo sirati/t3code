@@ -20,6 +20,7 @@ const DISCONNECT_TIMEOUT = "5 seconds";
 interface JsonRpcEnvelope {
   readonly id?: unknown;
   readonly method?: unknown;
+  readonly params?: unknown;
   readonly error?: unknown;
   readonly result?: unknown;
 }
@@ -28,6 +29,8 @@ interface Connection {
   readonly mutex: Semaphore.Semaphore;
   sessionId: string | null;
   protocolVersion: string | null;
+  initializeParams?: unknown;
+  hasInitializeParams: boolean;
   nextRequestId: number;
 }
 
@@ -119,6 +122,86 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
       connection.protocolVersion === null ? connection.mutex.withPermits(1)(effect) : effect,
     );
 
+  const postConnection = (
+    connection: Connection,
+    body: string,
+    headerOverrides?: {
+      readonly includeSession?: boolean;
+      readonly includeProtocolVersion?: boolean;
+    },
+  ) =>
+    Effect.tryPromise({
+      try: (signal) =>
+        fetchImplementation(options.endpoint, {
+          method: "POST",
+          signal,
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            authorization: options.authorization,
+            ...(options.toolExposure === undefined
+              ? {}
+              : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
+            ...(headerOverrides?.includeSession === false || connection.sessionId === null
+              ? {}
+              : { "mcp-session-id": connection.sessionId }),
+            ...(headerOverrides?.includeProtocolVersion === false ||
+            connection.protocolVersion === null
+              ? {}
+              : { "mcp-protocol-version": connection.protocolVersion }),
+          },
+          body,
+        }),
+      catch: bridgeError,
+    });
+
+  const reinitializeConnection = (
+    connection: Connection,
+    staleSessionId: string,
+  ): Effect.Effect<boolean, AcpMcpOverAcpError> =>
+    connection.mutex.withPermits(1)(
+      Effect.gen(function* () {
+        if (!connection.hasInitializeParams) return false;
+        if (connection.sessionId !== null && connection.sessionId !== staleSessionId) {
+          return true;
+        }
+        const initBody = JSON.stringify({
+          jsonrpc: "2.0",
+          id: ++connection.nextRequestId,
+          method: "initialize",
+          ...(connection.initializeParams === undefined
+            ? {}
+            : { params: connection.initializeParams }),
+        });
+        const initResponse = yield* postConnection(connection, initBody, {
+          includeSession: false,
+          includeProtocolVersion: false,
+        });
+        const nextSessionId = initResponse.headers.get("mcp-session-id");
+        if (!initResponse.ok || nextSessionId === null) {
+          yield* Effect.promise(
+            () => initResponse.body?.cancel().catch(() => undefined) ?? Promise.resolve(),
+          );
+          return false;
+        }
+        connection.sessionId = nextSessionId;
+        const initPayloads = [
+          ...(yield* Stream.runCollect(responsePayloads(initResponse, bridgeError))),
+        ];
+        for (const payload of initPayloads) {
+          connection.protocolVersion = protocolVersionOf(payload) ?? connection.protocolVersion;
+        }
+        const notifResponse = yield* postConnection(
+          connection,
+          JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+        );
+        yield* Effect.promise(
+          () => notifResponse.body?.cancel().catch(() => undefined) ?? Promise.resolve(),
+        );
+        return true;
+      }),
+    );
+
   const sendNow = (
     connection: Connection,
     message: unknown,
@@ -126,33 +209,32 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
     untilNegotiated(
       connection,
       Effect.gen(function* () {
+        const envelope = asEnvelope(message);
+        if (envelope?.method === "initialize") {
+          connection.initializeParams = envelope.params;
+          connection.hasInitializeParams = true;
+        }
         const body = JSON.stringify(message);
         if (Buffer.byteLength(body) > MAX_MESSAGE_BYTES) {
           return yield* new AcpMcpOverAcpError({ message: "MCP-over-ACP message exceeds 8 MiB." });
         }
-        const response = yield* Effect.tryPromise({
-          try: (signal) =>
-            fetchImplementation(options.endpoint, {
-              method: "POST",
-              signal,
-              headers: {
-                "content-type": "application/json",
-                accept: "application/json, text/event-stream",
-                authorization: options.authorization,
-                ...(options.toolExposure === undefined
-                  ? {}
-                  : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
-                ...(connection.sessionId === null
-                  ? {}
-                  : { "mcp-session-id": connection.sessionId }),
-                ...(connection.protocolVersion === null
-                  ? {}
-                  : { "mcp-protocol-version": connection.protocolVersion }),
-              },
-              body,
-            }),
-          catch: bridgeError,
-        });
+        const canReinitialize =
+          envelope?.method !== "initialize" && envelope?.method !== "notifications/initialized";
+        const usedSessionId = connection.sessionId;
+        let response = yield* postConnection(connection, body);
+        if (response.status === 404 && canReinitialize && usedSessionId !== null) {
+          yield* Effect.promise(
+            () => response.body?.cancel().catch(() => undefined) ?? Promise.resolve(),
+          );
+          const reinitialized = yield* reinitializeConnection(connection, usedSessionId);
+          if (reinitialized) {
+            response = yield* postConnection(connection, body);
+          } else {
+            return yield* new AcpMcpOverAcpError({
+              message: "T3 Code MCP endpoint responded with HTTP 404.",
+            });
+          }
+        }
         connection.sessionId = response.headers.get("mcp-session-id") ?? connection.sessionId;
         if (!response.ok) {
           yield* Effect.promise(
@@ -249,6 +331,7 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
         mutex: yield* Semaphore.make(1),
         sessionId: null,
         protocolVersion: null,
+        hasInitializeParams: false,
         nextRequestId: 0,
       });
       return { connectionId };

@@ -238,8 +238,9 @@ function isMcpToolError(result: unknown): boolean {
 function createMcpClient(endpoint: string, token: string) {
   let nextId = 1;
   let sessionId: string | undefined;
+  let reconnecting: Promise<void> | undefined;
 
-  const headers = (): Record<string, string> => {
+  const headers = (includeSession = true): Record<string, string> => {
     const next: Record<string, string> = {
       accept: "application/json, text/event-stream",
       authorization: token.startsWith("Bearer ") ? token : \`Bearer \${token}\`,
@@ -249,18 +250,57 @@ function createMcpClient(endpoint: string, token: string) {
       // header; initialize itself does not require it.
       "mcp-protocol-version": PROTOCOL,
     };
-    if (sessionId !== undefined) next["mcp-session-id"] = sessionId;
+    if (includeSession && sessionId !== undefined) next["mcp-session-id"] = sessionId;
     return next;
   };
 
-  const request = async (method: string, params?: unknown, signal?: AbortSignal) => {
+  const reconnect = async (staleSessionId: string, signal?: AbortSignal) => {
+    if (sessionId !== undefined && sessionId !== staleSessionId) return;
+    if (reconnecting === undefined) {
+      reconnecting = (async () => {
+        await request(
+          "initialize",
+          {
+            protocolVersion: PROTOCOL,
+            capabilities: {},
+            clientInfo: { name: "t3-pi-mcp", version: "1.0.0" },
+          },
+          undefined,
+          false,
+        );
+        await notify("notifications/initialized", {}).catch(() => undefined);
+      })().finally(() => {
+        reconnecting = undefined;
+      });
+    }
+    await reconnecting;
+    signal?.throwIfAborted();
+  };
+
+  const request = async (
+    method: string,
+    params?: unknown,
+    signal?: AbortSignal,
+    allowReconnect = true,
+  ): Promise<unknown> => {
     const id = nextId++;
+    const usedSessionId = sessionId;
     const response = await fetch(endpoint, {
       method: "POST",
-      headers: headers(),
+      headers: headers(method !== "initialize"),
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
       signal,
     });
+    if (
+      response.status === 404 &&
+      allowReconnect &&
+      method !== "initialize" &&
+      usedSessionId !== undefined
+    ) {
+      await response.body?.cancel().catch(() => undefined);
+      await reconnect(usedSessionId, signal);
+      return request(method, params, signal, false);
+    }
     const nextSession = response.headers.get("mcp-session-id");
     if (nextSession) sessionId = nextSession;
     const body = await response.text();

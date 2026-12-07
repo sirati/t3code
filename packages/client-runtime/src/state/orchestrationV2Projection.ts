@@ -410,6 +410,8 @@ export function applyOrchestrationV2ProjectionEvent(
           ),
         ),
       };
+    case "subagent.reparented":
+      return base;
     case "provider-session.attached":
     case "provider-session.updated":
       return {

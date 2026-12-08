@@ -390,7 +390,7 @@ describe("RpcSessionFactory", () => {
       const socket = yield* awaitSocket(sockets);
 
       expect(socket.url).toBe(
-        `${PREPARED.socketUrl}&frameParts=1&ackWindow=${DEFAULT_SOCKET_ACK_WINDOW}`,
+        `${PREPARED.socketUrl}&frameParts=1&framePartsV2=1&ackWindow=${DEFAULT_SOCKET_ACK_WINDOW}`,
       );
       socket.open();
       yield* completeInitialConfig(socket);

@@ -21,6 +21,20 @@ export const THREAD_HISTORY_PAGE_POLICY = {
   trimUnmatchedTurn: true,
 } as const;
 
+// Tighter initial window for remote / slow WAN links so a single bounded snapshot stays ~35-55 KiB
+// deflated and never traps unary RPCs behind megabytes of queued frames; clients page older turns
+// on demand over HTTP via historyCursor.
+export const REMOTE_THREAD_HISTORY_PAGE_POLICY = {
+  maxUserTurns: 5,
+  maxItems: 45,
+  maxTurnItems: 200,
+  maxEncodedBytes: 262_144,
+  trimUnmatchedTurn: true,
+} as const;
+
+export const REMOTE_THREAD_HISTORY_SNAPSHOT_ROW_LIMIT =
+  REMOTE_THREAD_HISTORY_PAGE_POLICY.maxItems + 2;
+
 export const THREAD_HISTORY_INLINE_WORK_ITEM_LIMIT = 150;
 
 export const OLDER_THREAD_USER_TURN_LIMIT = 40;
@@ -683,9 +697,13 @@ function messagesForBoundedProjection(
   turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
 ): OrchestrationV2ThreadProjection["messages"] {
   const retainedMessageIds = new Set<string>();
+  const turnItemRunIds = new Set<string>();
   for (const item of turnItems) {
     if ("messageId" in item) {
       retainedMessageIds.add(String(item.messageId));
+    }
+    if (item.runId !== null) {
+      turnItemRunIds.add(String(item.runId));
     }
   }
 
@@ -706,13 +724,19 @@ function messagesForBoundedProjection(
       retainedRunIds.add(String(run.id));
       retainedMessageIds.add(String(run.userMessageId));
     }
+    if (
+      run.delegatedCompletion?.delivery?.messageId !== undefined &&
+      (retainedRunIds.has(String(run.id)) || turnItemRunIds.has(String(run.id)))
+    ) {
+      retainedMessageIds.add(String(run.delegatedCompletion.delivery.messageId));
+    }
   }
 
   return projection.messages.filter(
     (message) =>
       retainedMessageIds.has(String(message.id)) ||
       (message.runId !== null && retainedRunIds.has(String(message.runId))) ||
-      message.delegatedCompletion !== undefined ||
+      message.streaming ||
       // Keep the workflow script outside the history window; clients use it to open the coordinator thread.
       message.workflowScript === true,
   );

@@ -92,6 +92,8 @@ import {
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadStreamItem,
+  isListedThreadLineage,
+  isLiveSubagentShell,
   type ApplicationStoredEvent,
   type ProjectEntriesFailure,
   type ProjectFileFailure,
@@ -209,8 +211,11 @@ import {
 } from "./orchestration-v2/ThreadStream.ts";
 import {
   buildBoundedThreadProjection,
+  REMOTE_THREAD_HISTORY_PAGE_POLICY,
+  REMOTE_THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
   THREAD_HISTORY_PAGE_POLICY,
   THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+  type ThreadHistoryPagePolicy,
 } from "./orchestration-v2/threadHistoryPaging.ts";
 import {
   compactThreadStreamItemForWire,
@@ -247,8 +252,14 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
-import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
+import {
+  makeClientLinkProfile,
+  terminalOutputStream,
+  withOutputWindow,
+  type ClientLinkProfile,
+} from "./terminal/OutputProtocol.ts";
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
+import { withPrioritySocketWriter } from "./socketWriteScheduler.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
@@ -333,9 +344,10 @@ import { isNetworkPath } from "@t3tools/shared/path";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import {
   parseSocketAckWindow,
+  SERVER_ADVERTISED_SOCKET_ACK_WINDOW,
   SOCKET_ACK_WINDOW_QUERY_PARAM,
   SOCKET_FRAME_PARTS_QUERY_PARAM,
-  splitLargeSocketFrames,
+  SOCKET_FRAME_PARTS_V2_QUERY_PARAM,
 } from "@t3tools/shared/socketFrameParts";
 import { isTelemetryIdHash } from "@t3tools/shared/telemetryId";
 import {
@@ -1407,6 +1419,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     readonly acceptTextDeltas?: boolean;
     readonly acceptCompactItemBodies?: boolean;
     readonly acceptPrunedOffWindowMessages?: boolean;
+    readonly snapshotPolicy?: ThreadHistoryPagePolicy;
+    readonly snapshotRowLimit?: number;
   }) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const dedupeBodies = input.acceptDedupedBodies === true;
@@ -1444,10 +1458,12 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     const loadThreadSnapshotItem = Effect.fn("ws.orchestrationV2.loadThreadSnapshotItem")(
       function* () {
         const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
+        const snapshotPolicy = input.snapshotPolicy ?? THREAD_HISTORY_PAGE_POLICY;
+        const snapshotRowLimit = input.snapshotRowLimit ?? THREAD_HISTORY_SNAPSHOT_ROW_LIMIT;
         const snapshot = yield* (
           useBoundedSnapshot
             ? threadManagement.getThreadSnapshotWindow(input.threadId, {
-                rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+                rowLimit: snapshotRowLimit,
                 deferWork:
                   input.acceptDeferredWork === true
                     ? input.acceptDeferredTurns === true
@@ -1455,7 +1471,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
                       : true
                     : false,
                 pruneOffWindowMessages,
-                userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+                userTurnLimit: snapshotPolicy.maxUserTurns,
               })
             : threadManagement.getThreadSnapshot(input.threadId)
         ).pipe(
@@ -1472,6 +1488,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         const snapshotItem: OrchestrationV2ThreadStreamItem = useBoundedSnapshot
           ? buildBoundedThreadStreamSnapshot({
               ...snapshot,
+              policy: snapshotPolicy,
               compactTurnItems: input.acceptCompactTurnItems === true,
               dedupeBodies,
               compactIds: input.acceptCompactIds === true,
@@ -2044,6 +2061,26 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
                   projectEnrichment,
                 ),
               ),
+              input.afterSequence === undefined
+                ? undefined
+                : {
+                    resolveResumedAncestor: (ancestorId) =>
+                      threadManagement.getThreadShell(ancestorId).pipe(
+                        Effect.map((ancestor) => {
+                          if (ancestor === null || ancestor.archivedAt !== null) {
+                            return "absent" as const;
+                          }
+                          if (isListedThreadLineage(ancestor.lineage)) {
+                            return { held: true as const, next: null };
+                          }
+                          if (isLiveSubagentShell(ancestor)) {
+                            return { held: true as const, next: ancestor.lineage.parentThreadId };
+                          }
+                          return "reload" as const;
+                        }),
+                        Effect.orElseSucceed(() => "reload" as const),
+                      ),
+                  },
             ),
           )
         : stream;
@@ -2072,6 +2109,7 @@ export const layerWsRpc = (
   serverBrowser: ServerBrowser.ServerBrowser["Service"],
   reportProfiles: ServerBrowser.ProfileReporter,
   settingsClient: ServerSettings.SettingsClient,
+  linkProfile?: ClientLinkProfile,
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -3190,7 +3228,17 @@ export const layerWsRpc = (
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(threadViewers.view(input.threadId)),
-              Effect.andThen(subscribeOrchestrationV2Thread(input)),
+              Effect.andThen(
+                subscribeOrchestrationV2Thread(
+                  linkProfile?.shouldUseCompactSnapshots()
+                    ? {
+                        ...input,
+                        snapshotPolicy: REMOTE_THREAD_HISTORY_PAGE_POLICY,
+                        snapshotRowLimit: REMOTE_THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+                      }
+                    : input,
+                ),
+              ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
@@ -4834,9 +4882,12 @@ export const layer = Layer.unwrap(
         const clientAnalyticsProps = readClientAnalyticsProps(request);
         yield* analytics.recordOwners(readClientOwners(request), "client");
         const reportProfiles = yield* serverBrowser.profileReporter;
-        const ackWindow = parseSocketAckWindow(
-          url.value.searchParams.get(SOCKET_ACK_WINDOW_QUERY_PARAM),
+        const ackWindow = Math.min(
+          parseSocketAckWindow(url.value.searchParams.get(SOCKET_ACK_WINDOW_QUERY_PARAM)),
+          SERVER_ADVERTISED_SOCKET_ACK_WINDOW,
         );
+        const isRemoteClient = session.subject !== "desktop-bootstrap";
+        const linkState = makeClientLinkProfile(isRemoteClient);
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
           yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
@@ -4844,6 +4895,8 @@ export const layer = Layer.unwrap(
               RpcServer.Protocol,
               withOutputWindow(ProxyLimitRecoveryWire.forClientUrl(url.value, protocol), {
                 ackWindow,
+                isRemoteClient,
+                onLinkStateChange: linkState.update,
               }),
             ),
             Effect.provide(
@@ -4877,6 +4930,7 @@ export const layer = Layer.unwrap(
               serverBrowser,
               reportProfiles,
               readSettingsClient(url.value),
+              linkState.profile,
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.
@@ -4927,7 +4981,10 @@ export const layer = Layer.unwrap(
             ),
           ),
         );
-        const splitFrames = url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
+        const splitFrames =
+          url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM) ||
+          url.value.searchParams.has(SOCKET_FRAME_PARTS_V2_QUERY_PARAM);
+        const interleavedParts = url.value.searchParams.has(SOCKET_FRAME_PARTS_V2_QUERY_PARAM);
         const framedRpcWebSocketHttpEffect = rpcWebSocketHttpEffect.pipe(
           Effect.provideService(
             HttpServerRequest.HttpServerRequest,
@@ -4936,7 +4993,13 @@ export const layer = Layer.unwrap(
             Object.create(request, {
               upgrade: {
                 value: Effect.map(request.upgrade, (socket) =>
-                  withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
+                  withSocketHeartbeat(
+                    withPrioritySocketWriter(socket, {
+                      splitFrames,
+                      interleavedParts,
+                      isSlowLink: linkState.profile.isSlowLink,
+                    }),
+                  ),
                 ),
               },
             }),

@@ -13,7 +13,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { Rpc, RpcGroup, RpcMessage, RpcSerialization, RpcServer } from "effect/rpc";
 
-import { terminalOutputStream, withOutputWindow } from "./OutputProtocol.ts";
+import { makeClientLinkProfile, terminalOutputStream, withOutputWindow } from "./OutputProtocol.ts";
 
 const eventWith = (
   field: "data" | "message" | "threadId",
@@ -272,6 +272,268 @@ describe("terminal output window", () => {
 
         yield* write(0, { _tag: "Interrupt", requestId: "1" });
         assert.equal((yield* Queue.take(responses))._tag, "Exit");
+      }).pipe(Effect.provide(RpcSerialization.layerJson)),
+  );
+
+  it.effect(
+    "caps concurrent stream bytes client-wide while letting unary Exit replies bypass backpressure",
+    () =>
+      Effect.gen(function* () {
+        const streamTag = ORCHESTRATION_V2_WS_METHODS.subscribeThread;
+        const unaryTag = WS_METHODS.serverGetConfig;
+        const group = RpcGroup.make(
+          Rpc.make(streamTag, { success: TerminalAttachStreamEventSchema, stream: true }),
+          Rpc.make(unaryTag, { success: TerminalAttachStreamEventSchema }),
+        );
+        const outputs = new Map<string, Queue.Queue<TerminalAttachStreamEvent>>();
+        const streamA = yield* Queue.unbounded<TerminalAttachStreamEvent>();
+        const streamB = yield* Queue.unbounded<TerminalAttachStreamEvent>();
+        outputs.set("1", streamA);
+        outputs.set("2", streamB);
+        let nextStream = 0;
+        const queues = [streamA, streamB];
+        const responses = yield* Queue.unbounded<RpcMessage.FromServerEncoded>();
+        const receive = yield* Deferred.make<Parameters<RpcServer.Protocol["Service"]["run"]>[0]>();
+        const protocol = yield* RpcServer.Protocol.make((write) =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(receive, write);
+            const serialization = yield* RpcSerialization.RpcSerialization;
+            return {
+              disconnects: yield* Queue.unbounded<number>(),
+              send: (_clientId, response) => Queue.offer(responses, response),
+              end: () => Effect.void,
+              clientIds: Effect.succeed(new Set([0])),
+              initialMessage: Effect.succeedNone,
+              supportsAck: true,
+              supportsTransferables: false,
+              supportsSpanPropagation: false,
+              supportsNotifications: true,
+              codecFor: serialization.codecFor,
+            };
+          }),
+        );
+        yield* RpcServer.make(group).pipe(
+          Effect.provide(
+            group.toLayer({
+              [streamTag]: () => Stream.fromQueue(queues[nextStream++]!),
+              [unaryTag]: () => Effect.succeed(eventWith("data", "pong")),
+            }),
+          ),
+          Effect.provideService(
+            RpcServer.Protocol,
+            withOutputWindow(protocol, {
+              ackWindow: 1,
+              maxClientPendingBytes: 128 * 1024,
+              maxClientPendingChunks: 8,
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        const write = yield* Deferred.await(receive);
+        yield* write(0, { _tag: "Request", id: "1", tag: streamTag, payload: null, headers: [] });
+        yield* write(0, { _tag: "Request", id: "2", tag: streamTag, payload: null, headers: [] });
+
+        // Fill the 128 KiB client-wide cap on stream 1 with two 80 KiB chunks.
+        const a1 = eventWith("data", "a".repeat(80 * 1024));
+        const a2 = eventWith("data", "b".repeat(80 * 1024));
+        yield* Queue.offer(streamA, a1);
+        yield* TestClock.adjust(0);
+        assert.equal((yield* Queue.take(responses))._tag, "Chunk");
+        yield* Queue.offer(streamA, a2);
+        yield* TestClock.adjust(0);
+        assert.equal((yield* Queue.take(responses))._tag, "Chunk");
+
+        // Stream 2 must wait on the client-wide byte budget until stream 1 is acked.
+        const b1 = eventWith("data", "c".repeat(16 * 1024));
+        yield* Queue.offer(streamB, b1);
+        yield* TestClock.adjust(0);
+        assert.equal(yield* Queue.size(responses), 0);
+
+        // Unary Exit replies still bypass the saturated stream budget immediately.
+        yield* write(0, { _tag: "Request", id: "3", tag: unaryTag, payload: null, headers: [] });
+        yield* TestClock.adjust(0);
+        const unaryReply = yield* Queue.take(responses);
+        assert.equal(unaryReply._tag, "Exit");
+        if (unaryReply._tag === "Exit") assert.equal(unaryReply.requestId, "3");
+
+        // Acking stream 1's two chunks frees the client budget and delivers stream 2's chunk.
+        yield* write(0, { _tag: "Ack", requestId: "1" });
+        yield* write(0, { _tag: "Ack", requestId: "1" });
+        yield* TestClock.adjust(0);
+        const resumed = yield* Queue.take(responses);
+        assert.equal(resumed._tag, "Chunk");
+        if (resumed._tag === "Chunk") {
+          assert.equal(resumed.requestId, "2");
+          assert.deepEqual(resumed.values, [b1]);
+        }
+
+        yield* write(0, { _tag: "Interrupt", requestId: "1" });
+        yield* write(0, { _tag: "Interrupt", requestId: "2" });
+      }).pipe(Effect.provide(RpcSerialization.layerJson)),
+  );
+
+  it.effect(
+    "keeps healthy 320ms RTT fiber links uncongested at full budget while tightening only on real excess-delay congestion",
+    () =>
+      Effect.gen(function* () {
+        const configTag = WS_METHODS.subscribeServerConfig;
+        const shellTag = ORCHESTRATION_V2_WS_METHODS.subscribeShell;
+        const threadTag = ORCHESTRATION_V2_WS_METHODS.subscribeThread;
+        const smallUnaryTag = WS_METHODS.serverProbe;
+        const bulkUnaryTag = WS_METHODS.reviewGetDiffPreview;
+        const group = RpcGroup.make(
+          Rpc.make(configTag, { success: TerminalAttachStreamEventSchema, stream: true }),
+          Rpc.make(shellTag, { success: TerminalAttachStreamEventSchema, stream: true }),
+          Rpc.make(threadTag, { success: TerminalAttachStreamEventSchema, stream: true }),
+          Rpc.make(smallUnaryTag, { success: TerminalAttachStreamEventSchema }),
+          Rpc.make(bulkUnaryTag, { success: TerminalAttachStreamEventSchema }),
+        );
+        const configQueue = yield* Queue.unbounded<TerminalAttachStreamEvent>();
+        const shellQueue = yield* Queue.unbounded<TerminalAttachStreamEvent>();
+        const thread1Queue = yield* Queue.unbounded<TerminalAttachStreamEvent>();
+        const thread2Queue = yield* Queue.unbounded<TerminalAttachStreamEvent>();
+        const thread3Queue = yield* Queue.unbounded<TerminalAttachStreamEvent>();
+        const threadQueues = [thread1Queue, thread2Queue, thread3Queue];
+        let nextThread = 0;
+
+        const responses = yield* Queue.unbounded<RpcMessage.FromServerEncoded>();
+        const receive = yield* Deferred.make<Parameters<RpcServer.Protocol["Service"]["run"]>[0]>();
+        const link = makeClientLinkProfile(true);
+        const protocol = yield* RpcServer.Protocol.make((write) =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(receive, write);
+            const serialization = yield* RpcSerialization.RpcSerialization;
+            return {
+              disconnects: yield* Queue.unbounded<number>(),
+              send: (_clientId, response) => Queue.offer(responses, response),
+              end: () => Effect.void,
+              clientIds: Effect.succeed(new Set([0])),
+              initialMessage: Effect.succeedNone,
+              supportsAck: true,
+              supportsTransferables: false,
+              supportsSpanPropagation: false,
+              supportsNotifications: true,
+              codecFor: serialization.codecFor,
+            };
+          }),
+        );
+        yield* RpcServer.make(group).pipe(
+          Effect.provide(
+            group.toLayer({
+              [configTag]: () => Stream.fromQueue(configQueue),
+              [shellTag]: () => Stream.fromQueue(shellQueue),
+              [threadTag]: () => Stream.fromQueue(threadQueues[nextThread++]!),
+              [smallUnaryTag]: () => Effect.succeed(eventWith("data", "ok")),
+              [bulkUnaryTag]: () => Effect.succeed(eventWith("data", "d".repeat(48 * 1024))),
+            }),
+          ),
+          Effect.provideService(
+            RpcServer.Protocol,
+            withOutputWindow(protocol, {
+              ackWindow: 1,
+              isRemoteClient: true,
+              onLinkStateChange: link.update,
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        const write = yield* Deferred.await(receive);
+        const requestIdOf = (msg: RpcMessage.FromServerEncoded) =>
+          "requestId" in msg ? msg.requestId : undefined;
+        yield* write(0, { _tag: "Request", id: "cfg", tag: configTag, payload: null, headers: [] });
+        yield* write(0, { _tag: "Request", id: "sh", tag: shellTag, payload: null, headers: [] });
+        yield* write(0, { _tag: "Request", id: "t1", tag: threadTag, payload: null, headers: [] });
+        yield* write(0, { _tag: "Request", id: "t2", tag: threadTag, payload: null, headers: [] });
+        yield* write(0, { _tag: "Request", id: "t3", tag: threadTag, payload: null, headers: [] });
+
+        // Healthy 320ms RTT intercontinental fiber: normal snapshots stay enabled and 380ms Ack widens to 768 KiB.
+        assert.isFalse(link.profile.shouldUseCompactSnapshots());
+        yield* Queue.offer(shellQueue, eventWith("data", "s".repeat(200 * 1024)));
+        yield* TestClock.adjust(0);
+        assert.equal(requestIdOf(yield* Queue.take(responses)), "sh");
+        yield* TestClock.adjust("320 millis");
+        yield* write(0, { _tag: "Ack", requestId: "sh" });
+        yield* TestClock.adjust(0);
+        assert.isFalse(link.profile.isSlowLink());
+        assert.isFalse(link.profile.shouldUseCompactSnapshots());
+
+        // Widened 768 KiB budget fits a 520 KiB snapshot + 260 KiB second snapshot before gating.
+        yield* Queue.offer(thread1Queue, eventWith("data", "1".repeat(520 * 1024)));
+        yield* Queue.offer(shellQueue, eventWith("data", "s".repeat(260 * 1024)));
+        yield* TestClock.adjust(0);
+        assert.equal(requestIdOf(yield* Queue.take(responses)), "t1");
+        assert.equal(requestIdOf(yield* Queue.take(responses)), "sh");
+        assert.equal(yield* Queue.size(responses), 0);
+
+        // Enqueue a bulk unary reply (> 32 KiB), older hover t2, and newer click t3 while full.
+        yield* write(0, {
+          _tag: "Request",
+          id: "diff",
+          tag: bulkUnaryTag,
+          payload: null,
+          headers: [],
+        });
+        yield* Queue.offer(thread2Queue, eventWith("data", "2".repeat(140 * 1024)));
+        yield* Queue.offer(thread3Queue, eventWith("data", "3".repeat(140 * 1024)));
+        yield* TestClock.adjust(0);
+        assert.equal(yield* Queue.size(responses), 0);
+
+        // Both subscribeServerConfig and small unary probe bypass the saturated budget immediately.
+        yield* Queue.offer(configQueue, eventWith("data", "cfg"));
+        yield* write(0, {
+          _tag: "Request",
+          id: "probe",
+          tag: smallUnaryTag,
+          payload: null,
+          headers: [],
+        });
+        yield* TestClock.adjust(0);
+        const immediateA = yield* Queue.take(responses);
+        const immediateB = yield* Queue.take(responses);
+        assert.deepEqual(
+          new Set([requestIdOf(immediateA), requestIdOf(immediateB)]),
+          new Set(["cfg", "probe"]),
+        );
+        // Client Acks the small config chunk promptly at normal 320ms RTT.
+        yield* TestClock.adjust("320 millis");
+        yield* write(0, { _tag: "Ack", requestId: "cfg" });
+        yield* TestClock.adjust(0);
+
+        // Interrupting hover t2 while waiting prevents it from ever sending a byte.
+        yield* write(0, { _tag: "Interrupt", requestId: "t2" });
+        yield* TestClock.adjust(0);
+        const t2Exit = yield* Queue.take(responses);
+        assert.equal(t2Exit._tag, "Exit");
+        assert.equal(requestIdOf(t2Exit), "t2");
+
+        // Real congestion stall (2400ms total Ack = >2s excess delay above 320ms baseline) trips congestion
+        // and tightens budget to 128 KiB; t3 wakes when budget clears and keeps diff held (140 KiB >= 128 KiB).
+        yield* TestClock.adjust("2080 millis");
+        yield* write(0, { _tag: "Ack", requestId: "t1" });
+        yield* write(0, { _tag: "Ack", requestId: "sh" });
+        yield* TestClock.adjust(0);
+        assert.isTrue(link.profile.isSlowLink());
+        assert.isTrue(link.profile.shouldUseCompactSnapshots());
+
+        const t3Chunk = yield* Queue.take(responses);
+        assert.equal(t3Chunk._tag, "Chunk");
+        assert.equal(requestIdOf(t3Chunk), "t3");
+        assert.equal(yield* Queue.size(responses), 0);
+
+        // When packet loss clears and t3 Acks in 380ms (60ms excess delay), congestion clears and diff releases.
+        yield* TestClock.adjust("380 millis");
+        yield* write(0, { _tag: "Ack", requestId: "t3" });
+        yield* TestClock.adjust(0);
+        assert.isFalse(link.profile.isSlowLink());
+        assert.isFalse(link.profile.shouldUseCompactSnapshots());
+
+        const diffExit = yield* Queue.take(responses);
+        assert.equal(diffExit._tag, "Exit");
+        assert.equal(requestIdOf(diffExit), "diff");
+
+        for (const id of ["cfg", "sh", "t1", "t3"]) {
+          yield* write(0, { _tag: "Interrupt", requestId: id });
+        }
       }).pipe(Effect.provide(RpcSerialization.layerJson)),
   );
 });

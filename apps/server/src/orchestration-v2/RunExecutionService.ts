@@ -631,6 +631,18 @@ export const RunExecutionServiceV2Error = Schema.Union([
 ]);
 export type RunExecutionServiceV2Error = typeof RunExecutionServiceV2Error.Type;
 
+export interface RunExecutionAdoptedState {
+  readonly rootProviderTurn: OrchestrationV2ProviderTurn | null;
+  readonly latestTurnItemOrdinal: number;
+  readonly openSubagents: ReadonlyArray<OrchestrationV2Subagent>;
+  readonly openSubagentTurnItems: ReadonlyArray<SubagentTurnItem>;
+  readonly openChildTurnItems: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly openNodes: ReadonlyArray<OrchestrationV2ExecutionNode>;
+  readonly openRootToolCallIds: ReadonlyArray<TurnItemId>;
+  readonly activeBackgroundTurnItemIds: ReadonlyArray<TurnItemId>;
+  readonly rootSnapshotPendingWork: boolean;
+}
+
 export interface RunExecutionServiceV2StartRootRunInput {
   readonly commandId: CommandId;
   readonly appThread: OrchestrationV2AppThread;
@@ -685,6 +697,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly message: ProviderAdapter.ProviderAdapterV2TurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  /** Reattaching in place to an active run whose provider process survived a server restart. */
+  readonly adopted?: RunExecutionAdoptedState;
 }
 
 type RunBaselineInput = Pick<
@@ -1171,7 +1185,9 @@ export const layer: Layer.Layer<
                   .responseStreamingMode,
             ),
           );
-          yield* input.baseline ?? captureRunBaseline(input);
+          if (input.adopted === undefined) {
+            yield* input.baseline ?? captureRunBaseline(input);
+          }
           if (
             input.shouldStartProviderTurn !== undefined &&
             !(yield* input.shouldStartProviderTurn())
@@ -1226,11 +1242,16 @@ export const layer: Layer.Layer<
           return;
         }
         const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
-        const latestTurnItemOrdinal = yield* Ref.make(input.providerTurnOrdinal * 100);
+        const latestTurnItemOrdinal = yield* Ref.make(
+          Math.max(input.providerTurnOrdinal * 100, input.adopted?.latestTurnItemOrdinal ?? 0),
+        );
         const latestProviderThread = yield* Ref.make(input.providerThread);
-        const latestRootProviderTurn = yield* Ref.make<OrchestrationV2ProviderTurn | null>(null);
+        const latestRootProviderTurn = yield* Ref.make<OrchestrationV2ProviderTurn | null>(
+          input.adopted?.rootProviderTurn ?? null,
+        );
         // Later root turns in one attempt are provider continuations, such as Codex goal turns.
-        let firstRootProviderTurnId: ProviderTurnId | undefined;
+        let firstRootProviderTurnId: ProviderTurnId | undefined =
+          input.adopted?.rootProviderTurn?.id;
         const analyticsContext = {
           runId: input.run.id,
           modelSelection: input.modelSelection,
@@ -1241,7 +1262,7 @@ export const layer: Layer.Layer<
             ? {}
             : { restartContinuation: true }),
         } satisfies ProviderUsageAnalytics.ProviderTurnAnalyticsContext;
-        if (input.attempt.reason === "initial") {
+        if (input.adopted === undefined && input.attempt.reason === "initial") {
           yield* turnAnalytics.runStarted({
             runId: input.run.id,
             driver: input.providerThread.driver,
@@ -1278,7 +1299,7 @@ export const layer: Layer.Layer<
           makeProviderEventRoutingState({
             identity: routeIdentity,
             inheritedBackgroundTurnItems,
-            providerTurnId: input.attempt.providerTurnId,
+            providerTurnId: input.adopted?.rootProviderTurn?.id ?? input.attempt.providerTurnId,
             ...(input.relatedThreadIds === undefined
               ? {}
               : { relatedThreadIds: input.relatedThreadIds }),
@@ -1292,19 +1313,54 @@ export const layer: Layer.Layer<
         const providerThreadOwnerLost = yield* Ref.make(false);
         const pendingBackgroundProviderTurns = new Set<ProviderTurnId>();
         const activeChildProviderTurns = yield* Ref.make<ReadonlySet<ProviderTurnId>>(new Set());
-        const activeChildSubagents = yield* Ref.make<ReadonlyMap<NodeId, ThreadId>>(new Map());
+        const activeChildSubagents = yield* Ref.make<ReadonlyMap<NodeId, ThreadId>>(
+          new Map(
+            (input.adopted?.openSubagents ?? []).map((subagent) => [
+              subagent.id,
+              subagent.threadId,
+            ]),
+          ),
+        );
         const activeBackgroundTurnItems = yield* Ref.make<
           ReadonlySet<OrchestrationV2TurnItem["id"]>
-        >(new Set(inheritedBackgroundTurnItemsById.keys()));
-        const openRunOwnedSubagents = yield* Ref.make(emptyOpenRunOwnedSubagentProjection());
+        >(
+          new Set([
+            ...inheritedBackgroundTurnItemsById.keys(),
+            ...(input.adopted?.activeBackgroundTurnItemIds ?? []),
+          ]),
+        );
+        const initialOpenSubagents: OpenRunOwnedSubagentProjection =
+          input.adopted === undefined
+            ? emptyOpenRunOwnedSubagentProjection()
+            : {
+                subagents: new Map(
+                  input.adopted.openSubagents.map((subagent) => [subagent.id, subagent]),
+                ),
+                turnItems: new Map(
+                  input.adopted.openSubagentTurnItems.map((item) => [item.subagentId, item]),
+                ),
+                childTurnItems: new Map(
+                  input.adopted.openChildTurnItems.map((item) => [item.id, item]),
+                ),
+                nodes: new Map(input.adopted.openNodes.map((node) => [node.id, node])),
+                linkedChildThreadIds: new Set([
+                  ...input.adopted.openSubagents.flatMap((subagent) =>
+                    subagent.childThreadId === null ? [] : [subagent.childThreadId],
+                  ),
+                  ...input.adopted.openSubagentTurnItems.flatMap((item) =>
+                    item.childThreadId === null ? [] : [item.childThreadId],
+                  ),
+                ]),
+              };
+        const openRunOwnedSubagents = yield* Ref.make(initialOpenSubagents);
         // Open tool calls on the root thread, to end from their stored rows if the runtime is lost.
-        const openRootToolCalls = new Set<TurnItemId>();
+        const openRootToolCalls = new Set<TurnItemId>(input.adopted?.openRootToolCallIds ?? []);
         // The last stored root snapshot still reports background work, by flag or task roster.
-        let rootSnapshotPendingWork = false;
+        let rootSnapshotPendingWork = input.adopted?.rootSnapshotPendingWork ?? false;
         // Owned child threads whose last snapshot reported pending work, such as a queued native
         // continuation. Unlike the root's, these must hold the stream past owner loss.
         const childSnapshotPendingWork = new Set<ProviderThreadId>();
-        let rootTurnOwnershipChecked = false;
+        let rootTurnOwnershipChecked = input.adopted?.rootProviderTurn != null;
         const assistantStreaming = makeAssistantStreamingFilter(responseStreamingMode);
         // Set when ingestion ends or finalization settles the run's open items, which a later
         // streaming snapshot must not reopen.
@@ -2311,6 +2367,7 @@ export const layer: Layer.Layer<
             : {
                 restartContinuationOfRunId: input.run.restartContinuationOfRunId,
               }),
+          ...(input.adopted === undefined ? {} : { keptHandover: true as const }),
           attemptId: input.attemptId,
           rootNodeId: input.rootNode.id,
           providerThread: input.providerThread,

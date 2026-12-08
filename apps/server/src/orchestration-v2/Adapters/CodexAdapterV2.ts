@@ -58,6 +58,12 @@ import {
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import {
+  SessionKeeper,
+  type KeptConsumer,
+  type SessionActivity,
+} from "../../provider/SessionKeeper.ts";
+import { keeperBackedHandle } from "../../provider/keeperProcess.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   COMPUTER_USE_TOOL_SOURCE,
@@ -1719,6 +1725,8 @@ export interface CodexAppServerClientFactoryShape {
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly settings: CodexSettings;
     readonly environment: NodeJS.ProcessEnv;
+    /** What the session is doing, so a busy one can outlive a server restart. */
+    readonly activity?: Effect.Effect<SessionActivity | undefined>;
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"],
     ProviderAdapter.ProviderAdapterOpenSessionError,
@@ -1911,6 +1919,7 @@ export const makeCodexAppServerSpawnCommand = Effect.fn(
   readonly env?: NodeJS.ProcessEnv | undefined;
   readonly extendEnv?: boolean | undefined;
   readonly threadId?: string | undefined;
+  readonly survivesRestart?: boolean | undefined;
 }) {
   const launch = yield* (yield* AgentScope).wrap({
     command: input.command,
@@ -1919,6 +1928,7 @@ export const makeCodexAppServerSpawnCommand = Effect.fn(
     threadId: input.threadId,
     env: input.env,
     shared: true,
+    ...(input.survivesRestart === true ? { survivesRestart: true } : {}),
   });
   const spawnCommand = yield* resolveSpawnCommand(launch.command, launch.args, {
     ...(input.env === undefined ? {} : { env: input.env }),
@@ -2108,6 +2118,7 @@ export const layerAppServerClientFactory: Layer.Layer<
     const { native: nativeEventLogger } = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
     const portDiscovery = yield* PortScanner.PortDiscovery;
+    const sessionKeeper = Option.getOrUndefined(yield* Effect.serviceOption(SessionKeeper));
 
     return CodexAppServerClientFactory.of({
       open: Effect.fn("CodexAdapterV2.open")(function* (input) {
@@ -2123,15 +2134,42 @@ export const layerAppServerClientFactory: Layer.Layer<
           cwd: yield* HostProcess.WorkingDirectory,
           environment,
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
-        const { command, unit } = yield* makeCodexAppServerSpawnCommand({
-          command: binaryPath,
-          args,
-          env: environment,
-          threadId: input.threadId,
-        }).pipe(Effect.provideService(AgentScope, agentScope));
-        // Finalizers run in reverse order: reap detached work after terminating the app-server.
-        if (unit !== undefined) yield* Scope.addFinalizer(scope, agentScope.stop(unit));
-        const handle = yield* spawner.spawn(command).pipe(
+        // With a keeper, the app-server runs under it and can outlive this server.
+        const keeperPath = sessionKeeper?.keeperPath;
+        const reattach = sessionKeeper?.takeReattach(input.providerSessionId);
+        const keeperSocket = reattach?.socket ?? sessionKeeper?.socketFor(input.providerSessionId);
+        const appServerCommand = makeCodexAppServerSpawnCommand(
+          keeperPath === undefined || keeperSocket === undefined
+            ? { command: binaryPath, args, env: environment, threadId: input.threadId }
+            : {
+                command: keeperPath,
+                args: ["serve", keeperSocket, "--", binaryPath, ...args],
+                env: environment,
+                threadId: input.threadId,
+                survivesRestart: true,
+              },
+        ).pipe(Effect.provideService(AgentScope, agentScope));
+        let command: ChildProcess.Command;
+        let keeperUnit: string | undefined = reattach?.unit ?? undefined;
+        if (keeperPath === undefined || keeperSocket === undefined) {
+          const launched = yield* appServerCommand;
+          // Finalizers run in reverse order: reap detached work after terminating the app-server.
+          if (launched.unit !== undefined) {
+            yield* Scope.addFinalizer(scope, agentScope.stop(launched.unit));
+          }
+          command = launched.command;
+        } else if (reattach !== undefined) {
+          command = ChildProcess.make(keeperPath, ["attach", keeperSocket], { env: environment });
+        } else {
+          const { command: inner, unit: launchedUnit } = yield* appServerCommand;
+          keeperUnit = launchedUnit;
+          command = ChildProcess.make(
+            keeperPath,
+            ["launch", keeperSocket, "--", inner.command, ...inner.args],
+            inner.options,
+          );
+        }
+        const spawned = yield* spawner.spawn(command).pipe(
           Effect.provideService(Scope.Scope, scope),
           Effect.mapError(
             (cause) =>
@@ -2146,6 +2184,19 @@ export const layerAppServerClientFactory: Layer.Layer<
         yield* Effect.acquireRelease(Effect.sync(portDiscovery.trackAgent), (release) =>
           Effect.sync(release),
         );
+        const handle =
+          keeperSocket === undefined || sessionKeeper === undefined || keeperPath === undefined
+            ? spawned
+            : yield* keeperBackedHandle(spawned, {
+                keeper: sessionKeeper,
+                providerSessionId: input.providerSessionId,
+                driver: CODEX_PROVIDER,
+                socket: keeperSocket,
+                unit: keeperUnit,
+                agentScope,
+                reattach,
+                activity: input.activity,
+              });
         const protocolLogger = makeCodexAppServerProtocolLogger({
           nativeEventLogger,
           providerSessionId: input.providerSessionId,
@@ -2260,6 +2311,13 @@ export interface CodexAdapterV2Options {
   readonly watchCommandStops?: PortScanner.PortDiscovery["Service"]["watchAgentCommandStops"];
 }
 
+/** The kept native turns a reattached Codex session continues, and their release. */
+type KeptCodexTurns = {
+  readonly nativeTurnIds: ReadonlyArray<string>;
+  readonly release: Effect.Effect<void>;
+  readonly consumer?: KeptConsumer | undefined;
+};
+
 export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   adapterOptions: CodexAdapterV2Options,
 ) {
@@ -2283,6 +2341,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   // Codex restarts a thread's MCP servers on each resume, and an idle thread or app-server
   // is released after minutes, so a server that keeps failing would repeat its notice.
   const shownMcpStartupFailures = new Map<string, Map<string, string>>();
+  const sessionKeeper = Option.getOrUndefined(yield* Effect.serviceOption(SessionKeeper));
 
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
@@ -2310,7 +2369,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
+        // The session's turn state is defined further down; the factory reads it lazily.
+        let sessionActivity: Effect.Effect<SessionActivity | undefined> = Effect.undefined;
         const client = yield* clientFactory.open({
+          activity: Effect.suspend(() => sessionActivity),
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
@@ -8636,6 +8698,76 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           );
         });
 
+        // A session kept across a restart already runs this turn; it is registered, not started.
+        const resumeKeptTurn = Effect.fn("CodexAdapterV2.resumeKeptTurn")(
+          function* (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput, kept: KeptCodexTurns) {
+            // Older records mixed turns from different conversations in one list.
+            const nativeTurnId =
+              kept.nativeTurnIds[0] ??
+              (yield* client
+                .request("thread/read", {
+                  threadId: yield* getNativeThreadId(turnInput.providerThread),
+                  includeTurns: true,
+                })
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderAdapter.ProviderAdapterProtocolError({
+                        driver: CODEX_PROVIDER,
+                        detail: "Cannot read the retained Codex conversation.",
+                        cause,
+                      }),
+                  ),
+                )).thread.turns.at(-1)?.id;
+            if (nativeTurnId === undefined)
+              return yield* toProtocolError(
+                "The retained Codex conversation has no turn to resume.",
+              );
+            const context = yield* registerRootTurn({
+              turnInput,
+              nativeTurnId,
+              startedAt: yield* DateTime.now,
+            });
+            const savedCodexTurn = kept.consumer?.codexTurn;
+            if (savedCodexTurn !== undefined && savedCodexTurn.nativeTurnId === nativeTurnId) {
+              for (const [nativeItemId, position] of savedCodexTurn.itemPositions) {
+                context.itemPositions.set(nativeItemId, {
+                  ordinal: position.ordinal,
+                  startedAt: DateTime.makeUnsafe(position.startedAt),
+                });
+              }
+              for (const msg of savedCodexTurn.agentMessages) {
+                yield* agentMessageDeltas.seed({
+                  turnId: nativeTurnId,
+                  itemId: msg.itemId,
+                  text: msg.text,
+                });
+              }
+              for (const part of savedCodexTurn.reasoningParts) {
+                reasoningParts.set(part.key, {
+                  turnId: nativeTurnId,
+                  nativeItemId: part.nativeItemId,
+                  stream: part.stream,
+                  index: part.index,
+                });
+                yield* reasoningDeltas.seed({
+                  turnId: nativeTurnId,
+                  itemId: part.key,
+                  text: part.text,
+                });
+              }
+              for (const plan of savedCodexTurn.planItems) {
+                yield* planDeltas.seed({
+                  turnId: nativeTurnId,
+                  itemId: plan.itemId,
+                  text: plan.text,
+                });
+              }
+            }
+          },
+          (effect, _turnInput, kept) => effect.pipe(Effect.ensuring(kept.release)),
+        );
+
         /**
          * Setting or resuming a goal starts the first goal turn with this run's
          * turn configuration (approvals, sandbox, model, plan mode), since a
@@ -8867,6 +8999,120 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }
         });
 
+        const pendingBackgroundWork = Effect.gen(function* () {
+          for (const items of (yield* Ref.get(runningCommandItemsByTurn)).values()) {
+            if (items.size > 0) {
+              return true;
+            }
+          }
+          for (const items of (yield* Ref.get(runningDynamicToolsByTurn)).values()) {
+            if (items.size > 0) {
+              return true;
+            }
+          }
+          if ((yield* Ref.get(pendingMcpAppCaptures)).size > 0) {
+            return true;
+          }
+          for (const state of imageTurns.values()) {
+            if (state.running.size > 0 || state.saved.size > 0) return true;
+          }
+          for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
+            if (subagent.task.status === "running") {
+              return true;
+            }
+          }
+          return false;
+        });
+        // A turn, a request, or background work in flight keeps the session through a restart.
+        sessionActivity = Effect.gen(function* () {
+          const roots = [...(yield* Ref.get(activeTurns)).values()].filter(
+            (turn) => turn.subagent === null,
+          );
+          const latest = roots.at(-1) ?? [...(yield* Ref.get(settledTurns)).values()].at(-1);
+          const fallbackThread =
+            latest === undefined ? [...rootProviderThreads.values()].at(-1) : undefined;
+          const fallbackThreadId =
+            latest?.projectionThreadId ?? fallbackThread?.appThreadId ?? undefined;
+          const fallbackProviderThreadId = latest?.providerThread.id ?? fallbackThread?.id;
+          if (fallbackThreadId === undefined || fallbackProviderThreadId === undefined) {
+            return undefined;
+          }
+          const busy =
+            roots.length > 0 ||
+            (yield* Ref.get(pendingRootTurns)).size > 0 ||
+            (yield* Ref.get(pendingSubagentTurns)).size > 0 ||
+            (yield* Ref.get(pendingRuntimeRequests)).size > 0 ||
+            (yield* pendingBackgroundWork);
+          const consumers: Array<KeptConsumer> = [];
+          for (const id of new Set(roots.map((turn) => turn.providerThread.id))) {
+            const turns = roots.filter((turn) => turn.providerThread.id === id);
+            const primary = turns.at(-1)!;
+            const agentMessages = yield* agentMessageDeltas.snapshotTurn(primary.nativeTurnId);
+            const reasoningBuffered = new Map(
+              (yield* reasoningDeltas.snapshotTurn(primary.nativeTurnId)).map((entry) => [
+                entry.itemId,
+                entry.text,
+              ]),
+            );
+            const savedReasoningParts = [...reasoningParts.entries()].flatMap(([key, part]) => {
+              if (part.turnId !== primary.nativeTurnId) return [];
+              const text = reasoningBuffered.get(key) ?? "";
+              return text.length === 0
+                ? []
+                : [
+                    {
+                      key,
+                      nativeItemId: part.nativeItemId,
+                      stream: part.stream,
+                      index: part.index,
+                      text,
+                    },
+                  ];
+            });
+            const planItems = yield* planDeltas.snapshotTurn(primary.nativeTurnId);
+            consumers.push({
+              threadId: primary.projectionThreadId,
+              providerThreadId: id,
+              nativeTurnIds: turns.map((turn) => turn.nativeTurnId),
+              runId: primary.input.runId,
+              attemptId: primary.input.attemptId,
+              providerTurnId: primary.providerTurnId,
+              providerTurnOrdinal: primary.providerTurnOrdinal,
+              codexTurn: {
+                nativeTurnId: primary.nativeTurnId,
+                agentMessages: [...agentMessages],
+                reasoningParts: savedReasoningParts,
+                planItems: [...planItems],
+                itemPositions: [...primary.itemPositions.entries()].map(
+                  ([nativeItemId, position]) =>
+                    [
+                      nativeItemId,
+                      {
+                        ordinal: position.ordinal,
+                        startedAt: DateTime.formatIso(position.startedAt),
+                      },
+                    ] as const,
+                ),
+              },
+            });
+          }
+          if (consumers.length === 0 && busy) {
+            consumers.push({
+              threadId: fallbackThreadId,
+              providerThreadId: fallbackProviderThreadId,
+              nativeTurnIds: [],
+            });
+          }
+          return {
+            busy,
+            threadId: fallbackThreadId,
+            providerThreadId: fallbackProviderThreadId,
+            nativeTurnIds: roots.map((turn) => turn.nativeTurnId),
+            consumers,
+            // Codex does not wake by itself, so only a turn in flight adopts an active run.
+            continueRun: roots.length > 0,
+          };
+        });
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
           instanceId: adapterOptions.instanceId,
           driver: CODEX_PROVIDER,
@@ -8881,30 +9127,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           // Exec sessions, background terminals and subagents all live in the app-server process.
           backgroundTasksEndWithProcess: true,
           // Idle release can beat delayed subagent resumes: Codex reports them completed between turns with no resume-expected signal.
-          hasPendingBackgroundWork: Effect.gen(function* () {
-            for (const items of (yield* Ref.get(runningCommandItemsByTurn)).values()) {
-              if (items.size > 0) {
-                return true;
-              }
-            }
-            for (const items of (yield* Ref.get(runningDynamicToolsByTurn)).values()) {
-              if (items.size > 0) {
-                return true;
-              }
-            }
-            if ((yield* Ref.get(pendingMcpAppCaptures)).size > 0) {
-              return true;
-            }
-            for (const state of imageTurns.values()) {
-              if (state.running.size > 0 || state.saved.size > 0) return true;
-            }
-            for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
-              if (subagent.task.status === "running") {
-                return true;
-              }
-            }
-            return false;
-          }),
+          hasPendingBackgroundWork: pendingBackgroundWork,
           // Untraced: the run's event stream calls this once per provider event.
           hasPendingBackgroundWorkForThread: Effect.fnUntraced(function* (providerThread) {
             const contexts = [
@@ -9042,6 +9265,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               } satisfies OrchestrationV2ProviderThread;
               rootProviderThreads.set(nativeThreadId, resumed);
               yield* releaseGoalUpdates(nativeThreadId);
+              sessionKeeper?.releaseIdleReattach?.(input.providerSessionId);
               return rootProviderThreads.get(nativeThreadId) ?? resumed;
             },
             (effect, threadInput) =>
@@ -9129,6 +9353,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
             return Effect.gen(function* () {
               yield* rejectIfRetired;
+              // The continuation or in-place handover of a kept session picks up its turn in flight.
+              const kept =
+                turnInput.keptHandover === true ||
+                turnInput.restartContinuationOfRunId !== undefined ||
+                (turnInput.message.createdBy === "agent" &&
+                  turnInput.message.creationSource === "provider")
+                  ? sessionKeeper?.reattachedTurns(
+                      input.providerSessionId,
+                      turnInput.providerThread.id,
+                    )
+                  : undefined;
+              if (kept !== undefined) return yield* resumeKeptTurn(turnInput, kept);
               const projectedGoal = turnInput.providerThread.goal;
               if (
                 !continuation &&

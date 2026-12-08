@@ -2217,3 +2217,133 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect("rebinds stale pre-restart MCP-Session-Id headers only for kept thread credentials", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const keptToken = "keptProviderTokenWithoutDots";
+      const freshToken = "freshProviderTokenWithoutDots";
+      const keptScope: McpInvocationContext.McpThreadInvocationScope = {
+        environmentId,
+        requestNamespace: "provider-session-kept",
+        thread: {
+          threadId: ThreadId.make("thread-kept"),
+          providerSessionId: "provider-session-kept",
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+          keptAcrossRestart: true,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const freshScope: McpInvocationContext.McpThreadInvocationScope = {
+        environmentId,
+        requestNamespace: "provider-session-fresh",
+        thread: {
+          threadId: ThreadId.make("thread-fresh"),
+          providerSessionId: "provider-session-fresh",
+          providerInstanceId: ProviderInstanceId.make("antigravity"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const EchoToolkit = Toolkit.make(
+        Tool.make("echo", {
+          description: "Echoes text.",
+          parameters: Schema.Struct({ text: Schema.String }),
+          success: Schema.Struct({ echoed: Schema.String }),
+        }),
+      );
+      const layerServer = McpHttpServer.layerMcpTransport(
+        McpHttpServer.toolkitRegistration(
+          EchoToolkit,
+          McpToolAccess.toLayer(EchoToolkit, {
+            echo: McpToolAccess.reads(({ text }) => Effect.succeed({ echoed: text })),
+          }),
+        ),
+      ).pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+            resolve: (presented) =>
+              Effect.succeed(
+                presented === keptToken
+                  ? keptScope
+                  : presented === freshToken
+                    ? freshScope
+                    : undefined,
+              ),
+          }),
+        ),
+      );
+      yield* HttpRouter.serve(layerServer, {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(Layer.build);
+
+      const httpClient = yield* HttpClient.HttpClient;
+      const callEcho = (token: string, sessionId: string, id: number, text: string) =>
+        httpClient.post("/mcp", {
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: "application/json, text/event-stream",
+            "mcp-session-id": sessionId,
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: HttpBody.text(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              method: "tools/call",
+              params: { name: "echo", arguments: { text } },
+            }),
+            "application/json",
+          ),
+        });
+
+      // Concurrent calls from a kept subprocess carrying its pre-restart MCP-Session-Id rebind cleanly.
+      const [first, second] = yield* Effect.all(
+        [
+          callEcho(keptToken, "pre-restart-session-1", 1, "one"),
+          callEcho(keptToken, "pre-restart-session-1", 2, "two"),
+        ],
+        { concurrency: "unbounded" },
+      );
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect(yield* first.json).toMatchObject({
+        id: 1,
+        result: { structuredContent: { echoed: "one" } },
+      });
+      expect(yield* second.json).toMatchObject({
+        id: 2,
+        result: { structuredContent: { echoed: "two" } },
+      });
+
+      // Follow-up calls reuse the rebound session directly.
+      const third = yield* callEcho(keptToken, "pre-restart-session-1", 3, "three");
+      expect(third.status).toBe(200);
+      expect(yield* third.json).toMatchObject({
+        id: 3,
+        result: { structuredContent: { echoed: "three" } },
+      });
+
+      // Explicit DELETE terminates the rebound session so later calls receive 404.
+      const deleted = yield* httpClient.del("/mcp", {
+        headers: {
+          authorization: `Bearer ${keptToken}`,
+          "mcp-session-id": "pre-restart-session-1",
+          "mcp-protocol-version": "2025-06-18",
+        },
+      });
+      expect(deleted.status).toBe(204);
+      const afterDelete = yield* callEcho(keptToken, "pre-restart-session-1", 4, "four");
+      expect(afterDelete.status).toBe(404);
+
+      // Fresh (non-kept) credentials still receive HTTP 404 for unknown session IDs.
+      const freshUnknown = yield* callEcho(freshToken, "unknown-session-id", 5, "five");
+      expect(freshUnknown.status).toBe(404);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

@@ -63,6 +63,16 @@ export async function loadMcpBridge(
     readonly allowsTool?: (name: string) => boolean;
     readonly runtimeMode?: string;
     readonly inputSchema?: Record<string, unknown>;
+    readonly onFetch?: (input: {
+      readonly url: string;
+      readonly headers: Record<string, string>;
+      readonly request: {
+        readonly id?: number;
+        readonly method: string;
+        readonly params?: unknown;
+      };
+      readonly signal: AbortSignal | undefined;
+    }) => Response | Promise<Response> | undefined;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
@@ -124,11 +134,18 @@ export async function loadMcpBridge(
         signal: transport.signal,
       });
       const request = JSON.parse(transport.body) as {
-        id: number;
+        id?: number;
         method: string;
         params?: unknown;
       };
       requests.push(request);
+      const custom = await options.onFetch?.({
+        url,
+        headers: transport.headers,
+        request,
+        signal: transport.signal,
+      });
+      if (custom !== undefined) return custom;
       const result =
         request.method === "tools/list"
           ? { tools: catalog }

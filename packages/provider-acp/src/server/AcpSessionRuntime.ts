@@ -1381,10 +1381,23 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           }),
         );
 
+  // `t3-session-keeper` exits with code 75 (or SIGUSR1) when detaching a kept session at server
+  // shutdown. The underlying agent stays alive in the keeper, so treat detach as a quiet handoff
+  // rather than failing active turns and subagents during shutdown.
+  const isKeeperDetachedExit = (error: EffectAcpErrors.AcpError): boolean =>
+    error._tag === "AcpProcessExitedError" && (error.code === 75 || error.signal === "SIGUSR1");
+
   const recordTermination = Effect.fn("AcpSessionRuntime.recordTermination")(function* (
     error: EffectAcpErrors.AcpError,
   ) {
     if (yield* Ref.get(stoppingRef)) {
+      return;
+    }
+    if (isKeeperDetachedExit(error)) {
+      yield* Ref.update(terminationErrorRef, (current) =>
+        Option.isSome(current) ? current : Option.some(error),
+      );
+      yield* Deferred.succeed(terminationRecorded, undefined);
       return;
     }
     const enriched = yield* enrichProcessExitWithStderr(error);

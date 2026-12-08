@@ -13,6 +13,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import * as DevShellEnvironment from "./DevShellEnvironment.ts";
 import * as SessionKeeper from "./SessionKeeper.ts";
 
 export type ProviderOrchestrationAdapterInfrastructure =
@@ -21,6 +22,7 @@ export type ProviderOrchestrationAdapterInfrastructure =
   | CursorAgentSdk.CursorAgentSdkRunner
   | CursorSdk.CursorSdk
   | IdAllocator.IdAllocatorV2
+  | DevShellEnvironment.DevShellEnvironment
   | SessionKeeper.SessionKeeper;
 
 // Subagent threads created before short ids keep their stored id when an adapter resumes them.
@@ -76,5 +78,7 @@ export const layer = Layer.mergeAll(
   CursorSdk.layer,
   layerIdAllocator,
   ProviderContinuationRequests.layer,
-  // The Claude runner and Codex factory spawn through the keeper, so it sits underneath them.
-).pipe(Layer.provideMerge(SessionKeeper.layer));
+  // The Claude runner and Codex factory spawn through the keeper in their project's dev shell.
+).pipe(
+  Layer.provideMerge(Layer.mergeAll(SessionKeeper.layer, DevShellEnvironment.layer)),
+);

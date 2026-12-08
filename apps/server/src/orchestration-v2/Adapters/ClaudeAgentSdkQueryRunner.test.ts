@@ -25,6 +25,7 @@ import { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEven
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import { DevShellEnvironment } from "../../provider/DevShellEnvironment.ts";
 import * as SessionKeeper from "../../provider/SessionKeeper.ts";
 import {
   ClaudeAgentSdkQueryRunner,
@@ -756,6 +757,81 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         yield* Effect.promise(() => agentReleased);
         assert.equal(runningAgents, 0);
       }).pipe(Effect.provide(runner));
+    },
+  );
+
+  it.effect(
+    "applies CLAUDE_ENV_FILE over inherited host CLAUDE_ENV_FILE while preserving explicit overrides",
+    () => {
+      const prepared: Array<string> = [];
+      const hostEnv = { ...process.env, CLAUDE_ENV_FILE: "/host/inherited-claude-env.sh" };
+      const runnerLayer = layerQueryRunner.pipe(
+        Layer.provide(PortScanner.layerTest),
+        Layer.provide(
+          Layer.succeed(ProviderEventLoggers, { native: undefined, canonical: undefined }),
+        ),
+        Layer.provide(
+          Layer.succeed(
+            DevShellEnvironment,
+            DevShellEnvironment.of({
+              environment: {},
+              claudeEnvironment: { CLAUDE_ENV_FILE: "/t3/dev-shells/claude-env.sh" },
+              prepare: (cwd) =>
+                Effect.sync(() => {
+                  prepared.push(cwd);
+                }),
+              drain: Effect.void,
+            }),
+          ),
+        ),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provide(Layer.succeed(HostProcess.Environment, hostEnv)),
+      );
+
+      return Effect.gen(function* () {
+        const capturedEnvs: Array<Record<string, string | undefined> | undefined> = [];
+        const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation((input) => {
+          capturedEnvs.push(input.options?.env);
+          return { close: vi.fn() } as unknown as ClaudeSdk.Query;
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+        const runner = yield* ClaudeAgentSdkQueryRunner;
+        const baseOptions = {
+          model: "claude-sonnet-4-6",
+          tools: [] as Array<string>,
+          permissionMode: "default" as const,
+        };
+
+        // Inherited host CLAUDE_ENV_FILE is replaced by T3's chaining claude-env.sh.
+        const first = yield* runner.open({
+          threadId: ThreadId.make("thread-claude-devshell-1"),
+          providerSessionId: ProviderSessionId.make("session-claude-devshell-1"),
+          options: {
+            ...baseOptions,
+            sessionId: "00000000-0000-4000-8000-000000000001",
+            cwd: "/repo/wt1",
+            env: { ...hostEnv },
+          },
+        });
+        yield* first.close;
+
+        // An explicit per-instance CLAUDE_ENV_FILE override is preserved.
+        const second = yield* runner.open({
+          threadId: ThreadId.make("thread-claude-devshell-2"),
+          providerSessionId: ProviderSessionId.make("session-claude-devshell-2"),
+          options: {
+            ...baseOptions,
+            sessionId: "00000000-0000-4000-8000-000000000002",
+            cwd: "/repo/wt2",
+            env: { ...hostEnv, CLAUDE_ENV_FILE: "/custom/override-claude-env.sh" },
+          },
+        });
+        yield* second.close;
+
+        assert.equal(capturedEnvs[0]?.CLAUDE_ENV_FILE, "/t3/dev-shells/claude-env.sh");
+        assert.equal(capturedEnvs[1]?.CLAUDE_ENV_FILE, "/custom/override-claude-env.sh");
+        assert.deepEqual(prepared, ["/repo/wt1", "/repo/wt2"]);
+      }).pipe(Effect.provide(runnerLayer));
     },
   );
 });

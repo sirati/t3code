@@ -146,7 +146,12 @@ export const make = Effect.gen(function* () {
 
   const readThreadSnapshot = ({ threadId, backfill }: RefreshRequest) =>
     orchestrator.getPullRequestSnapshot(
-      threadId === null ? { unsettledOnly: !(backfill || pendingBackfill.size > 0) } : { threadId },
+      threadId === null
+        ? {
+            unsettledOnly: !(backfill || pendingBackfill.size > 0),
+            excludeSubagents: true,
+          }
+        : { threadId },
     );
 
   // The tracked repositories a thread changed each have their own branch, so an open pull
@@ -492,11 +497,26 @@ export const make = Effect.gen(function* () {
         }).pipe(
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
-            (cause) =>
-              Effect.logWarning("thread branch pull request lookup failed", {
-                threadIds: group.map((thread) => thread.id),
-                cause: Cause.pretty(cause),
-              }).pipe(Effect.tap(() => Effect.sync(() => failBackfill(group)))),
+            (cause) => {
+              const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
+              const isMissingTool =
+                typeof failure === "object" &&
+                failure !== null &&
+                "_tag" in failure &&
+                failure._tag === "SourceControlProviderError" &&
+                "reason" in failure &&
+                failure.reason === "missing-tool";
+              return (
+                isMissingTool
+                  ? Effect.logDebug("thread branch pull request lookup skipped (missing tool)", {
+                      threadIds: group.map((thread) => thread.id),
+                    })
+                  : Effect.logWarning("thread branch pull request lookup failed", {
+                      threadIds: group.map((thread) => thread.id),
+                      cause: Cause.pretty(cause),
+                    })
+              ).pipe(Effect.tap(() => Effect.sync(() => failBackfill(group))));
+            },
           ),
         ),
       // Batch concurrent branch lookups into one GitHub GraphQL document.

@@ -22,18 +22,24 @@ const MAX_PENDING_BYTES = 64 * 1024;
 // subscribeThread/subscribeShell bursts cannot saturate TCP Send-Q and starve unary RPCs.
 const MAX_CLIENT_PENDING_CHUNKS = 16;
 const MAX_CLIENT_PENDING_BYTES = 768 * 1024;
-// Remote clients start with a conservative in-flight budget so reconnects and hover storms cannot
-// dump megabytes into reverse-proxy buffers before Ack latency proves a fast LAN link.
-const REMOTE_INITIAL_CLIENT_PENDING_BYTES = 128 * 1024;
-const REMOTE_SLOW_CLIENT_PENDING_BYTES = 64 * 1024;
+// Remote clients start at 512 KiB (high enough to saturate high-BDP 300ms fiber links) and only
+// tighten to 128 KiB when excess delay above baseline RTT proves real congestion or packet loss.
+const REMOTE_INITIAL_CLIENT_PENDING_BYTES = 512 * 1024;
+const REMOTE_CONGESTED_CLIENT_PENDING_BYTES = 128 * 1024;
 // Small unary replies (server.probe, dispatchCommand, thread.visit) always bypass stream pressure;
 // bulk unary payloads (> 32 KiB, such as review.getDiffPreview or getArchivedShellSnapshot) share
 // the client wire budget so they cannot trap interactive replies behind megabytes of queued frames.
 const LARGE_UNARY_EXIT_THRESHOLD_BYTES = 32 * 1024;
 const LARGE_CHUNK_LATENCY_SAMPLE_BYTES = 16 * 1024;
-const FAST_ACK_LATENCY_MS = 120;
-const SLOW_ACK_LATENCY_MS = 300;
-const SLOW_UNACKED_WAIT_MS = 400;
+// Cap baseline propagation RTT used in excess-delay math so an initial stall cannot hide congestion.
+const MAX_BASELINE_RTT_MS = 600;
+const CONGESTION_EXCESS_DELAY_MS = 1_200;
+const CONGESTION_ABSOLUTE_ACK_MS = 2_000;
+const CONGESTION_INFLIGHT_MIN_STALL_MS = 2_000;
+const RECOVERY_EXCESS_DELAY_MS = 400;
+const RECOVERY_ABSOLUTE_ACK_MS = 1_500;
+const WIDEN_EXCESS_DELAY_MS = 250;
+const WIDEN_ABSOLUTE_ACK_MS = 1_000;
 const MAX_ESTIMATE_STEPS = 32_768;
 // Charge an envelope so tiny events cannot bypass the byte budget.
 const EVENT_OVERHEAD = 128;
@@ -153,7 +159,7 @@ interface ClientState {
   budgetBytes: number;
   slowLink: boolean;
   fastLinkConfirmed: boolean;
-  ewmaAckMs: number | undefined;
+  minAckMs: number | undefined;
   readonly sendWaiters: Array<SendWaiter>;
   readonly ackWaiters: Array<PendingSyntheticAck>;
 }
@@ -172,17 +178,15 @@ export function makeClientLinkProfile(isRemoteClient: boolean): {
   }) => void;
 } {
   let slowLink = false;
-  let fastLinkConfirmed = !isRemoteClient;
   return {
     profile: {
       isRemoteClient,
       isSlowLink: () => slowLink,
-      // Remote clients stay on compact bounded snapshots until fast LAN Acks prove low latency.
-      shouldUseCompactSnapshots: () => isRemoteClient && (slowLink || !fastLinkConfirmed),
+      // Only shrink initial snapshots when real congestion/loss is observed, never for healthy high-RTT fiber.
+      shouldUseCompactSnapshots: () => isRemoteClient && slowLink,
     },
     update: (next) => {
       slowLink = next.slowLink;
-      fastLinkConfirmed = next.fastLinkConfirmed;
     },
   };
 }
@@ -249,7 +253,7 @@ export function withOutputWindow(
         budgetBytes: initialClientPendingBytes,
         slowLink: false,
         fastLinkConfirmed: !isRemoteClient,
-        ewmaAckMs: undefined,
+        minAckMs: undefined,
         sendWaiters: [],
         ackWaiters: [],
       };
@@ -270,21 +274,28 @@ export function withOutputWindow(
     if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return;
     const prevSlow = client.slowLink;
     const prevFast = client.fastLinkConfirmed;
-    client.ewmaAckMs =
-      client.ewmaAckMs === undefined ? elapsedMs : client.ewmaAckMs * 0.7 + elapsedMs * 0.3;
-    if (elapsedMs >= SLOW_ACK_LATENCY_MS || client.ewmaAckMs >= SLOW_ACK_LATENCY_MS) {
+    if (client.minAckMs === undefined || elapsedMs < client.minAckMs) {
+      client.minAckMs = elapsedMs;
+    }
+    const baselineRttMs = Math.min(client.minAckMs, MAX_BASELINE_RTT_MS);
+    const excessDelayMs = Math.max(0, elapsedMs - baselineRttMs);
+    if (excessDelayMs >= CONGESTION_EXCESS_DELAY_MS || elapsedMs >= CONGESTION_ABSOLUTE_ACK_MS) {
       client.slowLink = true;
       client.fastLinkConfirmed = false;
-      client.budgetBytes = Math.min(maxClientPendingBytes, REMOTE_SLOW_CLIENT_PENDING_BYTES);
+      client.budgetBytes = Math.min(maxClientPendingBytes, REMOTE_CONGESTED_CLIENT_PENDING_BYTES);
     } else if (
       ackedBytes >= LARGE_CHUNK_LATENCY_SAMPLE_BYTES &&
-      elapsedMs <= FAST_ACK_LATENCY_MS &&
-      client.ewmaAckMs <= FAST_ACK_LATENCY_MS
+      excessDelayMs <= WIDEN_EXCESS_DELAY_MS &&
+      elapsedMs <= WIDEN_ABSOLUTE_ACK_MS
     ) {
       client.slowLink = false;
       client.fastLinkConfirmed = true;
       client.budgetBytes = maxClientPendingBytes;
-    } else if (client.ewmaAckMs <= FAST_ACK_LATENCY_MS * 1.5 && client.slowLink) {
+    } else if (
+      client.slowLink &&
+      excessDelayMs <= RECOVERY_EXCESS_DELAY_MS &&
+      elapsedMs <= RECOVERY_ABSOLUTE_ACK_MS
+    ) {
       client.slowLink = false;
       client.budgetBytes = Math.min(maxClientPendingBytes, REMOTE_INITIAL_CLIENT_PENDING_BYTES);
     }
@@ -295,13 +306,15 @@ export function withOutputWindow(
 
   const checkInFlightStall = (client: ClientState, nowNanos: bigint) => {
     if (!isRemoteClient || client.slowLink || client.ackableBytes === 0) return;
-    const thresholdNanos = BigInt(SLOW_UNACKED_WAIT_MS) * 1_000_000n;
+    const baselineRttMs = Math.min(client.minAckMs ?? 0, MAX_BASELINE_RTT_MS);
+    const stallThresholdMs = Math.max(CONGESTION_INFLIGHT_MIN_STALL_MS, baselineRttMs * 4);
+    const thresholdNanos = BigInt(Math.round(stallThresholdMs)) * 1_000_000n;
     for (const window of client.windows.values()) {
       const oldest = window.sentAtNanos[0];
       if (oldest !== undefined && nowNanos - oldest >= thresholdNanos) {
         client.slowLink = true;
         client.fastLinkConfirmed = false;
-        client.budgetBytes = Math.min(maxClientPendingBytes, REMOTE_SLOW_CLIENT_PENDING_BYTES);
+        client.budgetBytes = Math.min(maxClientPendingBytes, REMOTE_CONGESTED_CLIENT_PENDING_BYTES);
         notifyLinkState(client);
         return;
       }

@@ -241,9 +241,10 @@ const retainLiveStream = Effect.fn("LiveStreamBudget.retainLiveStream")(function
 });
 
 /** Coalesce queued full states; delivered states stay charged until the next pull ACKs them. */
-export const bufferLatestLiveStream = <A extends { readonly sequence: number }, E, R>(
+export const bufferLatestLiveStream = <A extends object, E, R>(
   source: Stream.Stream<A, E, R>,
   key: (value: A) => string,
+  sequenceOf: (value: A) => number,
   limits?: LiveStreamLimits,
 ) =>
   Stream.unwrap(
@@ -277,7 +278,7 @@ export const bufferLatestLiveStream = <A extends { readonly sequence: number }, 
               if (closed) return;
               const identity = key(value);
               const previous = pending.get(identity);
-              if (previous && previous.value.sequence >= value.sequence) return;
+              if (previous && sequenceOf(previous.value) >= sequenceOf(value)) return;
               const wasEmpty = pending.size === 0;
               const [item] = yield* budget.replace(previous ? [previous] : [], [value]);
               pending.set(identity, item!);
@@ -302,7 +303,7 @@ export const bufferLatestLiveStream = <A extends { readonly sequence: number }, 
                 mutex.withPermit(
                   Effect.sync(() => {
                     const items = Array.from(pending.values()).sort(
-                      (left, right) => left.value.sequence - right.value.sequence,
+                      (left, right) => sequenceOf(left.value) - sequenceOf(right.value),
                     );
                     pending.clear();
                     // Moving to delivery preserves the budget charge until ACK.

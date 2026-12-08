@@ -41,6 +41,9 @@ import type { ActiveShellIndexEntry } from "./ProjectionStore.ts";
 import type { ShellChanges } from "./ShellChangeLog.ts";
 
 type ShellDelta = Extract<OrchestrationV2ShellStreamItem, { readonly sequence: number }>;
+export type ShellLiveItem =
+  | ShellDelta
+  | Extract<OrchestrationV2ShellStreamItem, { readonly kind: "snapshot" }>;
 
 // Replaying each intervening event costs a shell refetch; past this gap a
 // single O(active-threads) snapshot is cheaper and bounded.
@@ -77,6 +80,9 @@ export const planShellResume = Effect.fnUntraced(function* (
   if (replayGap < 0) return { kind: "snapshot" } satisfies ShellResumePlan;
   if (replayGap <= SHELL_RESUME_MAX_GAP && afterSequence >= (yield* events.prunedThroughSequence)) {
     const stats = yield* events.getReplayStats({ afterSequence, throughSequence: headSequence });
+    if (stats.hasSnapshotResetEvent === true) {
+      return { kind: "snapshot" } satisfies ShellResumePlan;
+    }
     if (stats.rawPayloadBytes <= SHELL_REPLAY_PAYLOAD_BUDGET_BYTES) {
       return { kind: "events", throughSequence: headSequence } satisfies ShellResumePlan;
     }
@@ -162,13 +168,15 @@ export function resumeIdentityRoots(input: {
 
 /** Snapshots, synchronization, and enrichment markers must bypass full-state coalescing. */
 export const bufferShellLiveStream = <E, R>(
-  source: Stream.Stream<ShellDelta, E, R>,
+  source: Stream.Stream<ShellLiveItem, E, R>,
   limits?: { readonly maxItems?: number; readonly maxSerializedBytes?: number },
 ) =>
   bufferLatestLiveStream(
     source,
     (item) => {
       switch (item.kind) {
+        case "snapshot":
+          return "snapshot";
         case "cursor":
           return "cursor";
         case "project.updated":
@@ -183,6 +191,7 @@ export const bufferShellLiveStream = <E, R>(
           return `thread:${item.location}:${item.threadId}`;
       }
     },
+    (item) => (item.kind === "snapshot" ? item.snapshot.snapshotSequence : item.sequence),
     limits,
   );
 
@@ -565,6 +574,7 @@ export type ShellApplicationEvent =
       readonly sequence: number;
       readonly event: Pick<OrchestrationV2StoredEvent["event"], "threadId">;
       readonly acknowledgesCommand?: true;
+      readonly requiresSnapshot?: true;
     };
 
 /** Optimistic client updates wait for these receipts, even when the command changed nothing. */
@@ -634,6 +644,7 @@ export function toShellApplicationEvent(stored: ApplicationStoredEvent): ShellAp
         sequence: stored.sequence,
         event: { threadId: stored.event.threadId },
         ...(ACKNOWLEDGED_THREAD_EVENTS.has(stored.event.type) && { acknowledgesCommand: true }),
+        ...(stored.event.type === "subagent.reparented" && { requiresSnapshot: true as const }),
       };
 }
 
@@ -647,10 +658,22 @@ export function coalesceShellApplicationEvents<A extends ShellApplicationEvent>(
         ? `project:${stored.aggregateId}`
         : `thread:${stored.event.threadId}`;
     const previous = latestByAggregate.get(key);
+    const keepAck =
+      previous !== undefined &&
+      "acknowledgesCommand" in previous &&
+      previous.acknowledgesCommand === true;
+    const keepSnapshot =
+      previous !== undefined &&
+      "requiresSnapshot" in previous &&
+      previous.requiresSnapshot === true;
     latestByAggregate.set(
       key,
-      previous && "acknowledgesCommand" in previous
-        ? { ...stored, acknowledgesCommand: true }
+      keepAck || keepSnapshot
+        ? {
+            ...stored,
+            ...(keepAck && { acknowledgesCommand: true }),
+            ...(keepSnapshot && { requiresSnapshot: true }),
+          }
         : stored,
     );
   }

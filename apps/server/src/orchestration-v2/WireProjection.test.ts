@@ -488,6 +488,39 @@ describe("live body deduper", () => {
 
     expect(delivered[2]).toBe(fallbackReply);
   });
+
+  it("clears retained dedupe state when a mid-stream snapshot replaces the projection", () => {
+    const dedupe = makeLiveBodyDeduper();
+    const initial = message(1, "before-reset");
+    dedupe(initial);
+    // Mid-stream replacement snapshot without that message must clear prior messageText entries.
+    dedupe({
+      kind: "snapshot",
+      snapshotSequence: 2,
+      projection: {
+        thread: {} as never,
+        providerSessions: [],
+        providerThreads: [],
+        runs: [],
+        attempts: [],
+        nodes: [],
+        providerTurns: [],
+        messages: [],
+        subagents: [],
+        plans: [],
+        runtimeRequests: [],
+        turnItems: [],
+        checkpointScopes: [],
+        checkpoints: [],
+        contextHandoffs: [],
+        contextTransfers: [],
+        visibleTurnItems: [],
+        updatedAt: at,
+      },
+    });
+    const afterReset = reply(3, "before-reset");
+    expect(dedupe(afterReset)).toBe(afterReset);
+  });
 });
 
 describe("compactItemBodies wire projection", () => {

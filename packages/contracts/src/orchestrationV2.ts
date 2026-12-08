@@ -1183,6 +1183,19 @@ export function isOrchestrationV2WorkActive(
   return status === "pending" || status === "running" || status === "waiting";
 }
 
+export const OrchestrationV2SubagentReparented = Schema.Struct({
+  role: Schema.Literals(["source_parent", "target_parent"]),
+  childThreadId: ThreadId,
+  previousParentThreadId: ThreadId,
+  targetParentThreadId: ThreadId,
+  previousTaskIds: Schema.Array(NodeId),
+  newTaskId: NodeId,
+  removedNodeIds: Schema.Array(NodeId),
+  removedTurnItemIds: Schema.Array(TurnItemId),
+  updatedAt: Schema.DateTimeUtc,
+});
+export type OrchestrationV2SubagentReparented = typeof OrchestrationV2SubagentReparented.Type;
+
 export const OrchestrationV2CheckpointScope = Schema.Struct({
   id: CheckpointScopeId,
   threadId: ThreadId,
@@ -2471,6 +2484,11 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("subagent.reparented"),
+    payload: OrchestrationV2SubagentReparented,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
     type: Schema.Literals(["provider-session.attached", "provider-session.updated"]),
     payload: OrchestrationV2ProviderSession,
   }),
@@ -3059,6 +3077,15 @@ export const OrchestrationV2SubagentJson = OrchestrationV2Subagent.mapFields((fi
 }));
 export type OrchestrationV2SubagentJson = typeof OrchestrationV2SubagentJson.Type;
 
+export const OrchestrationV2SubagentReparentedJson = OrchestrationV2SubagentReparented.mapFields(
+  (fields) => ({
+    ...fields,
+    updatedAt: Schema.DateTimeUtcFromString,
+  }),
+);
+export type OrchestrationV2SubagentReparentedJson =
+  typeof OrchestrationV2SubagentReparentedJson.Type;
+
 export const OrchestrationV2CheckpointScopeJson = OrchestrationV2CheckpointScope.mapFields(
   (fields) => ({
     ...fields,
@@ -3587,6 +3614,11 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("subagent.updated"),
     payload: OrchestrationV2SubagentJson,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("subagent.reparented"),
+    payload: OrchestrationV2SubagentReparentedJson,
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,

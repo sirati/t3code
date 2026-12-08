@@ -31,6 +31,20 @@ export const THREAD_HISTORY_PAGE_POLICY = {
   trimUnmatchedTurn: true,
 } as const;
 
+// Tighter initial window for remote / slow WAN links so a single bounded snapshot stays ~35-55 KiB
+// deflated and never traps unary RPCs behind megabytes of queued frames; clients page older turns
+// on demand over HTTP via historyCursor.
+export const REMOTE_THREAD_HISTORY_PAGE_POLICY = {
+  maxUserTurns: 5,
+  maxItems: 45,
+  maxTurnItems: 200,
+  maxEncodedBytes: 262_144,
+  trimUnmatchedTurn: true,
+} as const;
+
+export const REMOTE_THREAD_HISTORY_SNAPSHOT_ROW_LIMIT =
+  REMOTE_THREAD_HISTORY_PAGE_POLICY.maxItems + 2;
+
 export const THREAD_HISTORY_INLINE_WORK_ITEM_LIMIT = 150;
 
 export const OLDER_THREAD_USER_TURN_LIMIT = 40;

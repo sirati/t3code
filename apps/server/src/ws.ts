@@ -91,6 +91,8 @@ import {
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadStreamItem,
+  isListedThreadLineage,
+  isLiveSubagentShell,
   type ApplicationStoredEvent,
   type ProjectEntriesFailure,
   type ProjectFileFailure,
@@ -1982,6 +1984,26 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
                   projectEnrichment,
                 ),
               ),
+              input.afterSequence === undefined
+                ? undefined
+                : {
+                    resolveResumedAncestor: (ancestorId) =>
+                      threadManagement.getThreadShell(ancestorId).pipe(
+                        Effect.map((ancestor) => {
+                          if (ancestor === null || ancestor.archivedAt !== null) {
+                            return "absent" as const;
+                          }
+                          if (isListedThreadLineage(ancestor.lineage)) {
+                            return { held: true as const, next: null };
+                          }
+                          if (isLiveSubagentShell(ancestor)) {
+                            return { held: true as const, next: ancestor.lineage.parentThreadId };
+                          }
+                          return "reload" as const;
+                        }),
+                        Effect.orElseSucceed(() => "reload" as const),
+                      ),
+                  },
             ),
           )
         : stream;

@@ -30,11 +30,51 @@ const isPlainObject = (value: unknown): value is Readonly<Record<string, unknown
 const waitsForProxy = (value: unknown) =>
   isPlainObject(value) && value.resetAt === null && typeof value.runId === "string";
 
+// Subtrees that never hold a thread's `limitRecovery`; skipping them avoids recursively walking
+// multi-MB turn-item timelines, diffs, and server config objects for legacy clients.
+const SKIP_STRIP_KEYS: ReadonlySet<string> = new Set([
+  "turnItems",
+  "messages",
+  "runs",
+  "attempts",
+  "nodes",
+  "subagents",
+  "checkpoints",
+  "artifacts",
+  "providerThreads",
+  "providerSessions",
+  "projects",
+  "keybindings",
+  "settings",
+  "sparseSettings",
+  "providers",
+  "modelCapabilityProfiles",
+  "files",
+  "hunks",
+  "entries",
+  "diff",
+  "content",
+  "output",
+  "stdout",
+  "stderr",
+  "body",
+  "text",
+  "reasoning",
+  "attachments",
+  "pullRequests",
+  "issues",
+  "worktrees",
+  "branches",
+  "refs",
+  "workspaceSnapshots",
+]);
+
 function strip(value: unknown): unknown {
   if (Array.isArray(value)) {
     let copy: Array<unknown> | undefined;
     for (let index = 0; index < value.length; index++) {
       const item: unknown = value[index];
+      if (item === null || typeof item !== "object") continue;
       const next = strip(item);
       if (next !== item) (copy ??= value.slice())[index] = next;
     }
@@ -43,7 +83,9 @@ function strip(value: unknown): unknown {
   if (!isPlainObject(value)) return value;
   let copy: Record<string, unknown> | undefined;
   for (const key of Object.keys(value)) {
+    if (SKIP_STRIP_KEYS.has(key)) continue;
     const item = value[key];
+    if (item === null || typeof item !== "object") continue;
     const next = key === "limitRecovery" && waitsForProxy(item) ? null : strip(item);
     if (next !== item) (copy ??= { ...value })[key] = next;
   }
@@ -77,9 +119,12 @@ export function forClientUrl(
   return {
     ...protocol,
     send: (clientId, response, transferables) =>
-      Effect.suspend(() =>
-        protocol.send(clientId, withoutProxyLimitRecoveries(response), transferables),
-      ),
+      Effect.suspend(() => {
+        if (response._tag !== "Chunk" && response._tag !== "Exit") {
+          return protocol.send(clientId, response, transferables);
+        }
+        return protocol.send(clientId, withoutProxyLimitRecoveries(response), transferables);
+      }),
   };
 }
 

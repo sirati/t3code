@@ -3,7 +3,15 @@ import { expect, it, vi } from "vite-plus/test";
 
 const renderSpy = vi.fn();
 
-vi.mock("./appInit", () => ({ startAppServices: () => ({ load: async () => {} }) }));
+vi.mock("./appInit", () => ({
+  startAppServices: () => ({
+    load: async () => {},
+    routesById: { "/_chat": {} },
+    state: { location: { pathname: "/" } },
+    getMatchedRoutes: () => ({ matchedRoutes: [] }),
+    loadRouteChunk: () => Promise.resolve(),
+  }),
+}));
 vi.mock("./AppRoot", () => ({ AppRoot: () => null }));
 vi.mock("./components/ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 vi.mock("./i18n/runtime", () => ({ whenLocaleReady: async () => {} }));

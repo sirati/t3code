@@ -34,6 +34,51 @@ function dictationStatus(session: DictationSessionView, resolve: MessageResolver
 
 const keepFocus = (event: { preventDefault(): void }) => event.preventDefault();
 
+function SessionVoiceWaveform({ session, enabled }: { session: string; enabled: boolean }) {
+  const level = useStore(dictationState, (state) =>
+    enabled ? (state.audio[session]?.level ?? 0) : 0,
+  );
+  return <VoiceWaveform level={level} />;
+}
+
+function isIndicatorNode(node: Node): boolean {
+  return (
+    node instanceof Element &&
+    (node.matches("[data-dictation-indicators]") ||
+      node.closest("[data-dictation-indicators]") !== null)
+  );
+}
+
+function isOwnDictationMutation(record: MutationRecord): boolean {
+  if (record.target instanceof Element && record.target.closest("[data-dictation-indicators]")) {
+    return true;
+  }
+  if (record.type === "childList") {
+    const count = record.addedNodes.length + record.removedNodes.length;
+    if (count > 0) {
+      for (const node of record.addedNodes) {
+        if (!isIndicatorNode(node)) return false;
+      }
+      for (const node of record.removedNodes) {
+        if (!isIndicatorNode(node)) return false;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function topElementIgnoringIndicators(x: number, y: number): Element | null {
+  if (typeof document.elementsFromPoint === "function") {
+    for (const hit of document.elementsFromPoint(x, y)) {
+      if (!hit.closest("[data-dictation-indicators]")) return hit;
+    }
+    return null;
+  }
+  const hit = document.elementFromPoint(x, y);
+  return hit && !hit.closest("[data-dictation-indicators]") ? hit : null;
+}
+
 // The composer gets the capsule in-app voice input uses, with the broker's provider in place of a timer.
 function DockedDictation({ session, label }: { session: DictationSessionView; label: string }) {
   const gt = useGT();
@@ -73,7 +118,7 @@ function DockedDictation({ session, label }: { session: DictationSessionView; la
             </span>
             {session.levelSupported ? (
               <div className="flex w-16 min-w-0 shrink grow">
-                <VoiceWaveform level={session.level ?? 0} />
+                <SessionVoiceWaveform session={session.session} enabled />
               </div>
             ) : null}
           </>
@@ -99,7 +144,7 @@ function InlineDictation({ session, label }: { session: DictationSessionView; la
       className="flex h-6 w-10 items-center justify-center overflow-hidden rounded-md bg-muted/48 px-1 ring-1 ring-border ring-inset"
     >
       {session.phase === "recording" && !session.moving ? (
-        <VoiceWaveform level={session.levelSupported ? (session.level ?? 0) : 0} />
+        <SessionVoiceWaveform session={session.session} enabled={session.levelSupported} />
       ) : (
         <Spinner aria-hidden size="sm" tone="muted" />
       )}
@@ -145,16 +190,52 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
   useLayoutEffect(() => {
     const destinations = JSON.parse(layoutKey) as readonly (readonly [string | null, boolean])[];
     let stopped = false;
-    let queued = false;
+    let frame: number | null = null;
+    let needsDiscovery = false;
     let elements: HTMLElement[] = [];
+    const resized = new Map<HTMLElement, () => void>();
+    const noPadding = new WeakSet<HTMLElement>();
     const padding = new Map<HTMLElement, { value: string; priority: string; applied: string }>();
+    let changed: MutationObserver | null = null;
+    const cancelScheduled = () => {
+      if (frame === null) return;
+      cancelAnimationFrame(frame);
+      frame = null;
+    };
+    const schedule = (discover: boolean) => {
+      if (stopped) return;
+      if (discover) needsDiscovery = true;
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        if (stopped) return;
+        if (needsDiscovery) {
+          needsDiscovery = false;
+          refresh();
+        } else {
+          measure();
+        }
+      });
+    };
+    const scheduleMeasure = () => schedule(false);
+    const scheduleRefresh = () => schedule(true);
+    const mutateStyleQuietly = (fn: () => void) => {
+      const prior = changed?.takeRecords() ?? [];
+      if (prior.length > 0 && !prior.every(isOwnDictationMutation)) {
+        scheduleRefresh();
+      }
+      fn();
+      changed?.takeRecords();
+    };
     const restore = (element: HTMLElement) => {
       const original = padding.get(element);
       if (!original) return;
       if (element.style.paddingInlineEnd === original.applied) {
-        if (original.value)
-          element.style.setProperty("padding-inline-end", original.value, original.priority);
-        else element.style.removeProperty("padding-inline-end");
+        mutateStyleQuietly(() => {
+          if (original.value)
+            element.style.setProperty("padding-inline-end", original.value, original.priority);
+          else element.style.removeProperty("padding-inline-end");
+        });
       }
       padding.delete(element);
     };
@@ -163,6 +244,7 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
       const next: Field[] = [];
       for (const element of elements) {
         const id = dictationTargetId(element);
+        const isTarget = destinations.some(([targetId]) => targetId === id);
         const visibleCount = destinations.filter(
           ([targetId, canMove]) => targetId === id || canMove,
         ).length;
@@ -184,6 +266,7 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
           restore(element);
           continue;
         }
+        const indicatorWidth = visibleCount * 44 - 4;
         const rect = (dock?.parentElement ?? element).getBoundingClientRect();
         let left = Math.max(0, rect.left),
           top = Math.max(0, rect.top);
@@ -201,25 +284,42 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
             bottom = Math.min(bottom, bounds.bottom);
           }
         }
-        if (right - left < 28 || bottom - top < 20 || (!dock && right < rect.right - 1)) {
-          restore(element);
+        const minWidth = dock || isTarget ? 28 : indicatorWidth + 8;
+        if (right - left < minWidth || bottom - top < 20 || (!dock && right < rect.right - 1)) {
+          if (padding.has(element)) {
+            noPadding.add(element);
+            restore(element);
+          }
           continue;
         }
-        const hit = document.elementFromPoint(left + 3, top + Math.min(8, (bottom - top) / 2));
+        const hit = topElementIgnoringIndicators(left + 3, top + Math.min(8, (bottom - top) / 2));
         if (!dock && (!hit || !element.contains(hit))) {
           restore(element);
           continue;
         }
-        if (dock) restore(element);
-        else if (!padding.has(element)) {
-          const width = visibleCount * 44 - 4;
-          const applied = `${Math.max(width + 8, parseFloat(getComputedStyle(element).paddingInlineEnd) || 0)}px`;
-          padding.set(element, {
-            value: element.style.getPropertyValue("padding-inline-end"),
-            priority: element.style.getPropertyPriority("padding-inline-end"),
-            applied,
-          });
-          element.style.paddingInlineEnd = applied;
+        if (dock) {
+          restore(element);
+        } else if (!padding.has(element) && !noPadding.has(element)) {
+          const computed = getComputedStyle(element);
+          if (computed.boxSizing === "border-box" && rect.width >= indicatorWidth + 24) {
+            const applied = `${Math.max(indicatorWidth + 8, parseFloat(computed.paddingInlineEnd) || 0)}px`;
+            padding.set(element, {
+              value: element.style.getPropertyValue("padding-inline-end"),
+              priority: element.style.getPropertyPriority("padding-inline-end"),
+              applied,
+            });
+            mutateStyleQuietly(() => {
+              element.style.paddingInlineEnd = applied;
+            });
+            const afterRect = element.getBoundingClientRect();
+            if (
+              Math.abs(afterRect.right - rect.right) > 1 ||
+              Math.abs(afterRect.width - rect.width) > 1
+            ) {
+              noPadding.add(element);
+              restore(element);
+            }
+          }
         }
         const labels =
           element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement
@@ -234,10 +334,10 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
             labels?.[0]?.textContent?.trim() ??
             element.getAttribute("placeholder") ??
             m(msg("text field")),
-          left,
-          top,
-          width: right - left,
-          height: bottom - top,
+          left: dock ? 0 : left,
+          top: dock ? 0 : top,
+          width: dock ? 0 : right - left,
+          height: dock ? 0 : bottom - top,
         });
       }
       setFields((previous) =>
@@ -260,9 +360,7 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
           : next,
       );
     };
-    const resized = new Map<HTMLElement, () => void>();
     const refresh = () => {
-      queued = false;
       if (stopped) return;
       const next = [
         ...document.querySelectorAll<HTMLElement>("input, textarea, [contenteditable=true]"),
@@ -275,23 +373,14 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
         }
       for (const element of next)
         if (!elements.includes(element)) {
-          resized.set(element, observeResize(element, measure));
+          resized.set(element, observeResize(element, scheduleMeasure));
         }
       elements = next;
       measure();
     };
-    const changed = new MutationObserver((records) => {
-      if (
-        queued ||
-        records.every(
-          (record) =>
-            record.target instanceof Element &&
-            record.target.closest("[data-dictation-indicators]"),
-        )
-      )
-        return;
-      queued = true;
-      queueMicrotask(refresh);
+    changed = new MutationObserver((records) => {
+      if (records.every(isOwnDictationMutation)) return;
+      scheduleRefresh();
     });
     refresh();
     changed.observe(document.body, {
@@ -308,15 +397,16 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
         "class",
       ],
     });
-    window.addEventListener("resize", measure);
-    document.addEventListener("scroll", measure, true);
+    window.addEventListener("resize", scheduleMeasure);
+    document.addEventListener("scroll", scheduleMeasure, true);
     return () => {
       stopped = true;
-      changed.disconnect();
+      cancelScheduled();
+      changed?.disconnect();
       for (const unobserve of resized.values()) unobserve();
       resized.clear();
-      window.removeEventListener("resize", measure);
-      document.removeEventListener("scroll", measure, true);
+      window.removeEventListener("resize", scheduleMeasure);
+      document.removeEventListener("scroll", scheduleMeasure, true);
       for (const element of padding.keys()) restore(element);
       elements = [];
     };
@@ -326,6 +416,7 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
       (session) => session.targetId === field.id || session.canMove,
     );
     if (!visibleSessions.length) return null;
+    const indicatorWidth = visibleSessions.length * 44 - 4;
     return createPortal(
       <span
         data-dictation-indicators=""
@@ -338,7 +429,13 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
           field.dock
             ? undefined
             : {
-                left: field.left + field.width - (visibleSessions.length * 44 - 4) - 4,
+                left: Math.max(
+                  0,
+                  Math.min(
+                    window.innerWidth - indicatorWidth,
+                    Math.max(field.left, field.left + field.width - indicatorWidth - 4),
+                  ),
+                ),
                 top: field.top + Math.max(0, (Math.min(field.height, 32) - 24) / 2),
               }
         }

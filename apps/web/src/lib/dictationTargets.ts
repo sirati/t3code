@@ -6,7 +6,11 @@ import {
 import { msg } from "gt-react";
 import { toastManager } from "../components/ui/toast";
 import { m } from "~/i18n/messages";
-import { dictationState, type DictationSessionView } from "./dictationState";
+import {
+  dictationState,
+  type DictationAudioView,
+  type DictationSessionView,
+} from "./dictationState";
 
 export interface DictationTarget {
   apply(text: string, submit: boolean): boolean;
@@ -139,19 +143,36 @@ export function startDictationTargets() {
   const bridge = window.desktopBridge?.dictation;
   if (!bridge) return () => {};
   const publish = () =>
-    dictationState.setState({
-      sessions: [...sessions].map(([session, entry]) => ({
-        session,
-        provider: entry.provider,
-        targetId: entry.targetId,
-        canMove: entry.canMove && !entry.moving,
-        moving: entry.moving,
-        phase: entry.phase,
-        levelSupported: entry.levelSupported,
-        level: entry.level,
-        spectrum: entry.spectrum,
-      })),
+    dictationState.setState((state) => {
+      let audio = state.audio;
+      for (const session of Object.keys(state.audio)) {
+        const entry = sessions.get(session);
+        if (!entry || entry.phase !== "recording") {
+          if (audio === state.audio) audio = { ...state.audio };
+          delete (audio as Record<string, DictationAudioView>)[session];
+        }
+      }
+      return {
+        sessions: [...sessions].map(([session, entry]) => ({
+          session,
+          provider: entry.provider,
+          targetId: entry.targetId,
+          canMove: entry.canMove && !entry.moving,
+          moving: entry.moving,
+          phase: entry.phase,
+          levelSupported: entry.levelSupported,
+        })),
+        audio,
+      };
     });
+  const publishAudio = (
+    session: string,
+    level: number | null,
+    spectrum: readonly number[] | null,
+  ) =>
+    dictationState.setState((state) => ({
+      audio: { ...state.audio, [session]: { level, spectrum } },
+    }));
   const reportTimeout = (session: string, error = DICTATION_SESSION_TIMEOUT_ERROR) => {
     console.error(error, { session });
     toastManager.add({
@@ -189,8 +210,6 @@ export function startDictationTargets() {
     moving: false,
     phase: "recording",
     levelSupported,
-    level: null,
-    spectrum: null,
   });
   const commitMove = async (session: string, entry: Session) => {
     try {
@@ -290,10 +309,6 @@ export function startDictationTargets() {
       entry.provider = event.provider;
       entry.canMove = event.canMove;
       entry.phase = event.phase;
-      if (event.phase !== "recording") {
-        entry.level = null;
-        entry.spectrum = null;
-      }
       entry.levelSupported = event.audio.level || event.audio.spectrum;
       if (!event.owned && !entry.moving) releaseTargets(entry);
       if (
@@ -315,9 +330,7 @@ export function startDictationTargets() {
     } else if (event.kind === "audio") {
       const entry = sessions.get(event.session);
       if (!entry || entry.phase !== "recording") return;
-      entry.level = event.level;
-      entry.spectrum = event.spectrum;
-      publish();
+      publishAudio(event.session, event.level, event.spectrum);
     } else if (event.kind === "transcript") {
       const entry = sessions.get(event.session);
       let applied = false;
@@ -352,6 +365,6 @@ export function startDictationTargets() {
     unsubscribe();
     sessions.clear();
     if (dictationState.getState().move === move)
-      dictationState.setState({ sessions: [], move: null, cancel: null });
+      dictationState.setState({ sessions: [], audio: {}, move: null, cancel: null });
   };
 }

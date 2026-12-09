@@ -723,3 +723,208 @@ it("renders active dictation indicators inside I18nProvider and isolates missing
   expect(consoleError).toHaveBeenCalled();
   await bridge.deliver({ kind: "cancelled", session: "outside-provider" });
 });
+
+it("stays responsive and avoids oscillation with narrow, content-box, and overflow-clipped inputs", async () => {
+  // router: false because this regression test verifies overlay layout stability directly.
+  await using screen = await render(
+    <>
+      <textarea aria-label="composer" style={{ width: 320, height: 80 }} />
+      <div style={{ width: 120, overflow: "hidden", display: "flex" }}>
+        <input type="search" aria-label="Search threads" style={{ width: 36, height: 24 }} />
+        <input type="search" aria-label="Medium search" style={{ width: 44, height: 24 }} />
+      </div>
+      <div style={{ width: 128, overflow: "hidden" }}>
+        <input
+          aria-label="Content box field"
+          style={{ boxSizing: "content-box", width: 120, height: 24, padding: 0, border: 0 }}
+        />
+      </div>
+      <DictationIndicators />
+    </>,
+    { router: false },
+  );
+  using bridge = installDictationBridge();
+  const stop = startDictationTargets();
+  let portalMutations = 0;
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      for (const node of [...record.addedNodes, ...record.removedNodes]) {
+        if (node instanceof Element && node.matches("[data-dictation-indicators]")) {
+          portalMutations += 1;
+        }
+      }
+    }
+  });
+  observer.observe(document.body, { childList: true });
+  using _cleanup = {
+    [Symbol.dispose]() {
+      observer.disconnect();
+      stop();
+    },
+  };
+
+  const composer = screen
+    .getByRole("textbox", { name: "composer" })
+    .element() as HTMLTextAreaElement;
+  const narrowSearch = screen
+    .getByRole("searchbox", { name: "Search threads" })
+    .element() as HTMLInputElement;
+  const contentBox = screen
+    .getByRole("textbox", { name: "Content box field" })
+    .element() as HTMLInputElement;
+  const originalContentBoxWidth = contentBox.getBoundingClientRect().width;
+
+  composer.focus();
+  await bridge.deliver({
+    kind: "offer",
+    session: "narrow-loop",
+    provider: "Speech",
+    audio: { level: true, spectrum: false },
+  });
+  await bridge.deliver({
+    kind: "active",
+    phase: "recording",
+    session: "narrow-loop",
+    provider: "Speech",
+    owned: true,
+    canMove: true,
+    revision: 0,
+    audio: { level: true, spectrum: false },
+  });
+
+  const composerStatus = page.getByRole("status", { name: "Recording: composer", exact: true });
+  await expect.element(composerStatus).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Move dictation here: Content box field" }))
+    .toBeVisible();
+
+  for (let i = 1; i <= 10; i += 1) {
+    await bridge.deliver({
+      kind: "audio",
+      session: "narrow-loop",
+      level: i / 10,
+      spectrum: null,
+    });
+  }
+  // Force extra layout and observer passes while verifying the macrotask queue stays responsive.
+  window.dispatchEvent(new Event("resize"));
+  await bridge.deliver({
+    kind: "audio",
+    session: "narrow-loop",
+    level: 0.7,
+    spectrum: null,
+  });
+  await vi.waitFor(() => {
+    const bars = composerStatus.element().querySelectorAll<HTMLElement>("span");
+    expect(bars[bars.length - 1]?.style.transform).toBe("scaleY(0.7)");
+  });
+
+  expect(portalMutations).toBeLessThanOrEqual(4);
+  expect(narrowSearch.style.paddingInlineEnd).toBe("");
+  expect(contentBox.style.paddingInlineEnd).toBe("");
+  expect(contentBox.getBoundingClientRect().width).toBeCloseTo(originalContentBoxWidth, 1);
+  await expect
+    .element(page.getByRole("button", { name: "Move dictation here: Search threads" }))
+    .not.toBeInTheDocument();
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "narrow-loop",
+    text: "still responsive",
+    submit: false,
+  });
+  expect(composer.value).toBe("still responsive");
+  expect(bridge.acknowledge).toHaveBeenCalledWith("narrow-loop", true, null);
+});
+
+it("keeps a narrow active dictation target mounted without self-occlusion", async () => {
+  // router: false because this test checks overlay self-occlusion on a narrow active input.
+  await using screen = await render(
+    <>
+      <div style={{ width: 40, overflow: "hidden" }}>
+        <input
+          type="search"
+          aria-label="Narrow active"
+          style={{ width: 36, height: 24, padding: 0, border: 0 }}
+        />
+      </div>
+      <DictationIndicators />
+    </>,
+    { router: false },
+  );
+  using bridge = installDictationBridge();
+  const stop = startDictationTargets();
+  let portalMutations = 0;
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      for (const node of [...record.addedNodes, ...record.removedNodes]) {
+        if (node instanceof Element && node.matches("[data-dictation-indicators]")) {
+          portalMutations += 1;
+        }
+      }
+    }
+  });
+  observer.observe(document.body, { childList: true });
+  using _cleanup = {
+    [Symbol.dispose]() {
+      observer.disconnect();
+      stop();
+    },
+  };
+
+  const narrow = screen
+    .getByRole("searchbox", { name: "Narrow active" })
+    .element() as HTMLInputElement;
+  narrow.focus();
+  await bridge.deliver({
+    kind: "offer",
+    session: "narrow-active",
+    provider: "Speech",
+    audio: { level: true, spectrum: false },
+  });
+  await bridge.deliver({
+    kind: "active",
+    phase: "recording",
+    session: "narrow-active",
+    provider: "Speech",
+    owned: true,
+    canMove: true,
+    revision: 0,
+    audio: { level: true, spectrum: false },
+  });
+
+  const narrowStatus = page.getByRole("status", { name: "Recording: Narrow active", exact: true });
+  await expect.element(narrowStatus).toBeVisible();
+  for (let i = 1; i <= 5; i += 1) {
+    await bridge.deliver({
+      kind: "audio",
+      session: "narrow-active",
+      level: i / 5,
+      spectrum: null,
+    });
+  }
+  window.dispatchEvent(new Event("resize"));
+  await bridge.deliver({
+    kind: "audio",
+    session: "narrow-active",
+    level: 0.6,
+    spectrum: null,
+  });
+  await vi.waitFor(() => {
+    const bars = narrowStatus.element().querySelectorAll<HTMLElement>("span");
+    expect(bars[bars.length - 1]?.style.transform).toBe("scaleY(0.6)");
+  });
+
+  expect(portalMutations).toBeLessThanOrEqual(2);
+  expect(narrow.style.paddingInlineEnd).toBe("");
+  await expect.element(narrowStatus).toBeVisible();
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "narrow-active",
+    text: "ok",
+    submit: false,
+  });
+  expect(narrow.value).toBe("ok");
+  expect(bridge.acknowledge).toHaveBeenCalledWith("narrow-active", true, null);
+});

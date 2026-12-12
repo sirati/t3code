@@ -345,7 +345,12 @@ export const make = Effect.gen(function* () {
               Option.exists((error) => error._tag === "GitHubCliFailedError"),
             )
           ? Duration.zero
-          : Option.exists(Exit.findErrorOption(exit), (error) => error._tag === "GitHubCliMissingError") ? CLI_MISSING_TTL : MISSING_TTL,
+          : Option.exists(
+                Exit.findErrorOption(exit),
+                (error) => error._tag === "GitHubCliMissingError",
+              )
+            ? CLI_MISSING_TTL
+            : MISSING_TTL,
   });
 
   const saved = Effect.fn("GitHubCredentials.saved")(function* (rawHost: string) {

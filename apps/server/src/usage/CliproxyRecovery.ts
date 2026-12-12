@@ -243,7 +243,8 @@ export const make = Effect.gen(function* () {
       if (error?.result._tag === "Failure") return yield* error.result.failure;
       return "expired" as const;
     },
-    Effect.retry(Schedule.spaced("5 seconds")),
+    Effect.retry(Schedule.spaced("5 seconds").pipe(Schedule.upTo({ duration: "24 hours" }))),
+    Effect.orElseSucceed(() => "expired" as const),
   );
   const listings = new Map<string, { readonly at: number; readonly body: Promise<unknown> }>();
   const readAuthFiles = (config: UsageLimitSourceConfig, nowMs: number) =>

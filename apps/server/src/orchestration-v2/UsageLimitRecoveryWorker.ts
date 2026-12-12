@@ -1,7 +1,4 @@
-import {
-  type UsageLimitSourceConfig,
-  type OrchestrationV2Command,
-} from "@t3tools/contracts";
+import { type UsageLimitSourceConfig, type OrchestrationV2Command } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -39,7 +36,6 @@ function proxyRouteFor(
           : undefined;
   return provider === undefined ? undefined : { provider, model: thread.model };
 }
-
 
 // Events that can make a thread a candidate or change its command; streaming items cannot.
 const affectsLimitRecovery = (event: OrchestrationV2DomainEvent) =>

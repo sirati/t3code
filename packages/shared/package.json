@@ -4,6 +4,10 @@
   "type": "module",
   "exports": {
     "./read-aloud": "./src/readAloud.ts",
+    "./dictationSessionTargets": {
+      "types": "./src/dictationSessionTargets.ts",
+      "import": "./src/dictationSessionTargets.ts"
+    },
     "./formatBytes": {
       "types": "./src/formatBytes.ts",
       "import": "./src/formatBytes.ts"

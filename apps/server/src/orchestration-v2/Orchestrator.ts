@@ -17187,7 +17187,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // that run does not settle an open follow-up.
       if (
         existingResultTransfer !== undefined &&
-        (task.id === forkedFrom.nodeId || task.completedAt !== null)
+        (!isOrchestrationV2WorkActive(task.status) ||
+          task.completedAt !== null ||
+          task.result !== null)
       ) {
         return;
       }
@@ -20712,3 +20714,4 @@ export const layer: Layer.Layer<
   // Layers memoize by reference, so this is the tracker ThreadLaunchService holds workspaces in.
   Layer.provide(Layer.merge(ThreadCommandExecutor.layer, WorktreeSetupTracker.layer)),
 );
+

@@ -1911,7 +1911,13 @@ export const make = Effect.gen(function* () {
               ),
             )
           : Effect.succeed(null);
-        return Effect.logWarning("PR lookup failed.").pipe(
+        const logFailure =
+          isSourceControlProviderError(error) && error.reason === "missing-tool"
+            ? Effect.logDebug(
+                "PR lookup skipped because source control CLI/credentials are missing.",
+              )
+            : Effect.logWarning("PR lookup failed.");
+        return logFailure.pipe(
           Effect.annotateLogs({
             operation: "lookupStatusPr",
             branch: details.branch,

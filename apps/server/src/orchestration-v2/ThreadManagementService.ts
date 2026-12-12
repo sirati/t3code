@@ -582,6 +582,7 @@ export interface ThreadManagementServiceShape {
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
   readonly cancelDelegatedTask: Orchestrator.OrchestratorV2["Service"]["cancelDelegatedTask"];
+  readonly reparentDelegatedTask: Orchestrator.OrchestratorV2["Service"]["reparentDelegatedTask"];
   readonly delegatedTaskResultPending: Orchestrator.OrchestratorV2["Service"]["delegatedTaskResultPending"];
   readonly streamStoredEvents: Orchestrator.OrchestratorV2["Service"]["streamStoredEvents"];
   readonly streamStoredEventsFrom: Orchestrator.OrchestratorV2["Service"]["streamStoredEventsFrom"];
@@ -2025,9 +2026,13 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = Effect.fn(
+  const stopDelegatedTasksInner: (
+    input: Parameters<ThreadManagementServiceShape["stopDelegatedTasks"]>[0],
+    visited: Set<ThreadId>,
+  ) => ReturnType<ThreadManagementServiceShape["stopDelegatedTasks"]> = Effect.fn(
     "ThreadManagementService.stopDelegatedTasks",
-  )(function* (input) {
+  )(function* (input, visited) {
+    visited.add(input.threadId);
     const { subagents } = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"]);
     const failures: Array<
       Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -2041,7 +2046,6 @@ const make = Effect.gen(function* () {
           : [],
       ),
     );
-    const stoppedChildThreadIds = new Set<ThreadId>();
     for (const task of subagents) {
       if (task.origin !== "app_owned") continue;
       if (task.childThreadId === null) {
@@ -2080,9 +2084,9 @@ const make = Effect.gen(function* () {
         continue;
       }
       const threadId = task.childThreadId;
-      // Follow-up tasks reuse a child thread; walk its subtree only once.
-      if (stoppedChildThreadIds.has(threadId)) continue;
-      stoppedChildThreadIds.add(threadId);
+      // Follow-up tasks reuse a child thread; walk each thread in the subtree at most once.
+      if (visited.has(threadId)) continue;
+      visited.add(threadId);
       yield* Effect.gen(function* () {
         let shouldStop = activeChildThreadIds.has(threadId);
         let hasAppOwnedChildren = true;
@@ -2110,7 +2114,10 @@ const make = Effect.gen(function* () {
           });
         }
         if (hasAppOwnedChildren) {
-          yield* stopDelegatedTasks({ threadId, commandId: input.commandId, reason: input.reason });
+          yield* stopDelegatedTasksInner(
+            { threadId, commandId: input.commandId, reason: input.reason },
+            visited,
+          );
         }
       }).pipe(
         Effect.catch((error) =>
@@ -2124,6 +2131,9 @@ const make = Effect.gen(function* () {
     }
     if (failures[0] !== undefined) return yield* failures[0];
   });
+
+  const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = (input) =>
+    stopDelegatedTasksInner(input, new Set<ThreadId>());
 
   return ThreadManagementService.of({
     ensureLegacyTranscript,
@@ -2235,6 +2245,7 @@ const make = Effect.gen(function* () {
     getThreadEventSequence: orchestrator.getThreadEventSequence,
     recoverDelegatedTask: orchestrator.recoverDelegatedTask,
     cancelDelegatedTask: orchestrator.cancelDelegatedTask,
+    reparentDelegatedTask: orchestrator.reparentDelegatedTask,
     delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
     streamStoredEvents: orchestrator.streamStoredEvents,
     streamStoredEventsFrom: orchestrator.streamStoredEventsFrom,

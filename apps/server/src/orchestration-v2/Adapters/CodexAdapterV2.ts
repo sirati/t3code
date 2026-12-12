@@ -130,6 +130,7 @@ import {
   resolveAttachmentPathById,
 } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import { AGENT_SHELL_HISTORY_ENVIRONMENT } from "../../provider/agentShellHistory.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -1875,6 +1876,14 @@ function codexMcpServerNames(mcpServers: unknown): CodexMcpServerNames {
     all: entries.map(([name]) => name),
   };
 }
+/** Per-thread shell variables, which reach every shell Codex starts for the thread. */
+const codexShellEnvironmentConfig = (environment: Readonly<Record<string, string>>) =>
+  Object.fromEntries(
+    Object.entries(environment).map(([name, value]) => [
+      `shell_environment_policy.set.${name}`,
+      value,
+    ]),
+  );
 
 function codexThreadRuntimeParams(input: {
   readonly threadId: ThreadId | null;
@@ -1947,6 +1956,7 @@ function codexThreadRuntimeParams(input: {
                 ]),
             ),
           }),
+      ...codexShellEnvironmentConfig(AGENT_SHELL_HISTORY_ENVIRONMENT),
       ...mcpServerConfig,
       // A partial entry for a server Codex has no definition of fails the thread, so only the
       // names its config defines are switched off.

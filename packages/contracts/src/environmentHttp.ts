@@ -101,6 +101,10 @@ import {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadTranscript,
 } from "./orchestrationV2.ts";
+import {
+  OrchestratorMcpClientRequestId,
+  OrchestratorMcpThreadSendResult,
+} from "./orchestratorMcp.ts";
 import { Project, ProjectMutation, ProjectSnapshot } from "./project.ts";
 import {
   PullRequestDiffInput,
@@ -137,6 +141,8 @@ export const EnvironmentRequestInvalidReason = Schema.Literals([
   "invalid_scope",
   "scope_not_granted",
   "invalid_command",
+  "thread_not_sendable",
+  "notification_id_conflict",
   "project_not_empty",
   "invalid_history_cursor",
   "thread_transcript_too_large",
@@ -185,6 +191,7 @@ export const EnvironmentInternalErrorReason = Schema.Literals([
   "connect_device_revoke_failed",
   "project_snapshot_failed",
   "project_mutation_failed",
+  "orchestration_notification_failed",
   "orchestration_snapshot_failed",
   "orchestration_thread_snapshot_failed",
   "orchestration_thread_bounded_snapshot_failed",
@@ -820,7 +827,23 @@ const EnvironmentOrchestrationThreadHistoryErrors = [
   EnvironmentInternalError,
 ] as const;
 
+export const ThreadNotification = Schema.Struct({
+  message: TrimmedNonEmptyString.check(Schema.isMaxLength(32_768)),
+  mode: Schema.optionalKey(Schema.Literals(["auto", "queue", "steer"])),
+  clientRequestId: Schema.optionalKey(OrchestratorMcpClientRequestId),
+});
+export type ThreadNotification = typeof ThreadNotification.Type;
+
 class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
+  .add(
+    HttpApiEndpoint.post("notifyThread", "/api/orchestration/threads/:threadId/messages", {
+      headers: OptionalBearerHeaders,
+      params: EnvironmentOrchestrationThreadSnapshotParams,
+      payload: ThreadNotification,
+      success: OrchestratorMcpThreadSendResult,
+      error: EnvironmentOrchestrationThreadHistoryErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
   .add(
     HttpApiEndpoint.get("shellSnapshot", "/api/orchestration/shell", {
       headers: OrchestrationProtocolHeaders,

@@ -14971,5 +14971,7 @@
   ],
   "c868b348e6b2f4b0": "Убрать из очереди",
   "a8edc9a3b31cf829": "Убрать из очереди?",
-  "eaf3beb8101eccd9": "Ничего не выбрано"
+  "eaf3beb8101eccd9": "Ничего не выбрано",
+  "0965c262072e3576": "Waiting for provider availability.",
+  "6dd3f03aa4b535a7": "Resume when available"
 }

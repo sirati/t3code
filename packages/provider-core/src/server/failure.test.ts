@@ -87,6 +87,16 @@ it("reports an oversized provider request as not retryable instead of the gatewa
   }
 });
 
+it("retains proxy recovery tickets before truncating messages, including failures with no reset time", () => {
+  const failure = makeProviderFailure({
+    class: "provider_error",
+    message: `${"busy ".repeat(1000)}[cliproxy-recovery:K5wVx3M9Sq1zAx7B]`,
+  });
+  assert.equal(failure.class, "usage_limit");
+  assert.equal(failure.proxyRecoveryId, "K5wVx3M9Sq1zAx7B");
+  assert.isUndefined(failure.resetAt);
+  assert.isUndefined(makeProviderFailure({ message: "[cliproxy-recovery:short]" }).proxyRecoveryId);
+});
 it("does not expose arbitrary cause messages and preserves explicit messages", () => {
   const cause = new Error("Adapter failed", {
     cause: new Error("Session expired. Sign in again."),

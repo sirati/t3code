@@ -264,6 +264,56 @@ describe("watchAntigravityPromptOutcome", () => {
           resetAt: "1970-01-01T00:00:42.000Z",
         }),
       );
+      // Relay recovery markers survive both hardcoded QUOTA_EXHAUSTED messages and 429/5xx responses.
+      const relayQuotaError = errorPayload(
+        "Error 429, Message: Quota exhausted. [cliproxy-recovery:AgQuota123456789], Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com reason:QUOTA_EXHAUSTED]]",
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, relayQuotaError],
+        ]),
+        reusable({
+          class: "usage_limit",
+          message: "You have reached your Antigravity quota for this period.",
+          code: "RESOURCE_EXHAUSTED",
+          retryable: true,
+          proxyRecoveryId: "AgQuota123456789",
+        }),
+      );
+      const relayRateLimitError = errorPayload(
+        "Error 429, Message: Every Antigravity credential of the proxy has exhausted its quota for this call. [cliproxy-recovery:AgRate1234567890], Status: RESOURCE_EXHAUSTED, Details: []",
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, relayRateLimitError],
+        ]),
+        reusable({
+          class: "usage_limit",
+          message:
+            "Every Antigravity credential of the proxy has exhausted its quota for this call. [cliproxy-recovery:AgRate1234567890]",
+          code: "RESOURCE_EXHAUSTED",
+          retryable: true,
+          proxyRecoveryId: "AgRate1234567890",
+        }),
+      );
+      const relayUnavailableError = errorPayload(
+        "Error 503, Message: Cloud Code is unavailable. [cliproxy-recovery:AgOutage12345678], Status: UNAVAILABLE, Details: []",
+      );
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [ERROR_MESSAGE, relayUnavailableError],
+        ]),
+        reusable({
+          class: "usage_limit",
+          message: "Cloud Code is unavailable. [cliproxy-recovery:AgOutage12345678]",
+          code: "UNAVAILABLE",
+          retryable: true,
+          proxyRecoveryId: "AgOutage12345678",
+        }),
+      );
       assert.deepEqual(
         yield* turn([
           [USER_INPUT, input],

@@ -24950,5 +24950,7 @@
   "ada607e0e83e0900": "Could not move dictation",
   "b66b0ccd35d5c585": "The session may already be finishing. Try again while dictation is active.",
   "d5e0a9f118570b74": "Could not cancel dictation",
-  "a8b5b77883c23807": "The session may already be finishing."
+  "a8b5b77883c23807": "The session may already be finishing.",
+  "914b5dcf2dba8acf": "Waiting for provider availability",
+  "6dd3f03aa4b535a7": "Resume when available"
 }

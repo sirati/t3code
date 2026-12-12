@@ -1,5 +1,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 
 import { assert, describe, it } from "vite-plus/test";

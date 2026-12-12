@@ -420,6 +420,8 @@ export function applyOrchestrationV2ProjectionEvent(
           ),
         ),
       };
+    case "subagent.reparented":
+      return base;
     // Session lifecycle is not activity, as on the server.
     case "provider-session.attached":
     case "provider-session.updated":

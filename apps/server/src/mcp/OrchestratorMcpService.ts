@@ -36,6 +36,8 @@ import {
   type OrchestratorMcpTarget,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
+  type OrchestratorMcpTaskReparentInput,
+  type OrchestratorMcpTaskReparentResult,
   type OrchestratorMcpUpdateScheduledTaskInput,
   type OrchestratorMcpListScheduledTasksInput,
   type ProjectId,
@@ -147,6 +149,7 @@ import {
   runtimeModeRank,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
+import { assertSameLink } from "./linkOrigin.ts";
 import {
   assertSendableThread,
   DEFAULT_WAIT_TIMEOUT_MS,
@@ -226,6 +229,10 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpTaskCancelInput,
   ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
+  readonly reparentTask: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpTaskReparentInput,
+  ) => Effect.Effect<OrchestratorMcpTaskReparentResult, OrchestratorMcpFailure>;
   readonly createThreads: (
     scope: McpInvocationScope,
     input: OrchestratorMcpCreateThreadsInput,
@@ -3430,7 +3437,10 @@ const make = Effect.gen(function* () {
       // delegated. All of them are checked before anything is stopped.
       const assertStoppable = Effect.fn("OrchestratorMcpService.assertStoppable")(function* (
         threadId: ThreadId,
+        visited: Set<ThreadId> = new Set(),
       ): Effect.fn.Return<void, OrchestratorMcpFailure> {
+        if (visited.has(threadId)) return;
+        visited.add(threadId);
         const shell = yield* threadManagement
           .getThreadShell(threadId)
           .pipe(Effect.mapError(threadManagementFailure));
@@ -3445,7 +3455,7 @@ const make = Effect.gen(function* () {
           .listAppOwnedChildThreadIds(threadId)
           .pipe(Effect.mapError(threadManagementFailure));
         for (const childThreadId of childThreadIds) {
-          yield* assertStoppable(childThreadId);
+          yield* assertStoppable(childThreadId, visited);
         }
       });
       yield* assertStoppable(childThreadId);
@@ -3624,6 +3634,261 @@ const make = Effect.gen(function* () {
         taskId: input.taskId,
         status: "cancel_requested",
       };
+    }),
+    reparentTask: Effect.fn("OrchestratorMcpService.reparentTask")(function* (callerScope, input) {
+      const scope = yield* requireThreadScope(callerScope, "task_reparent");
+      yield* requireCapability(scope);
+      if (input.taskId === undefined && input.childThreadId === undefined) {
+        return yield* failure(
+          "invalid_request",
+          "Pass either `taskId` or `childThreadId` to identify the subagent to reparent.",
+        );
+      }
+
+      const callerShell = yield* threadManagement
+        .getThreadShell(scope.thread.threadId)
+        .pipe(Effect.mapError(threadManagementFailure));
+      if (callerShell === null || callerShell.deletedAt !== null) {
+        return yield* failure("thread_not_found", "The calling thread was not found.");
+      }
+      if (!isLiveCallerShell(callerShell, scope.thread.providerInstanceId)) {
+        return yield* failure(
+          "parent_not_active",
+          "The calling provider no longer owns an active thread run.",
+        );
+      }
+      const callerLimits = {
+        runtimeMode: callerShell.runtimeMode,
+        interactionMode: callerShell.interactionMode,
+      };
+      const callerLinkContext = { scope, caller: callerShell };
+
+      const getShellOrNull = Effect.fnUntraced(function* (threadId: ThreadId) {
+        return yield* threadManagement
+          .getThreadShell(threadId)
+          .pipe(Effect.mapError(threadManagementFailure));
+      });
+
+      const isStrictAncestor = Effect.fnUntraced(function* (
+        ancestorId: ThreadId,
+        descendantId: ThreadId,
+      ) {
+        const seen = new Set<ThreadId>();
+        let current: ThreadId | null = descendantId;
+        while (current !== null && !seen.has(current)) {
+          seen.add(current);
+          const shell: OrchestrationV2ThreadShell | null = yield* getShellOrNull(current);
+          if (shell === null || shell.deletedAt !== null) return false;
+          const parent: ThreadId | null = shell.lineage.parentThreadId;
+          if (parent === ancestorId) return true;
+          current = parent;
+        }
+        return false;
+      });
+
+      const formatResult = Effect.fnUntraced(function* (moved: {
+        readonly taskId: NodeId;
+        readonly previousTaskIds: ReadonlyArray<NodeId>;
+        readonly childThreadId: ThreadId;
+        readonly previousParentThreadId: ThreadId;
+        readonly targetParentThreadId: ThreadId;
+      }) {
+        const targetReadScope: McpThreadInvocationScope = {
+          ...scope,
+          thread: { ...scope.thread, threadId: moved.targetParentThreadId },
+        };
+        const taskState = yield* readTask(targetReadScope, moved.taskId, false, false);
+        const targetShell = yield* getShellOrNull(moved.targetParentThreadId);
+        return {
+          taskId: moved.taskId,
+          previousTaskIds: [...moved.previousTaskIds],
+          childThreadId: moved.childThreadId,
+          ...(taskState.link === undefined ? {} : { link: taskState.link }),
+          previousParentThreadId: moved.previousParentThreadId,
+          targetParentThreadId: moved.targetParentThreadId,
+          ...(targetShell === null
+            ? {}
+            : {
+                targetParentLink: threadLinkFor(scope, targetShell.id, targetShell.title),
+              }),
+          status: taskState.status,
+          workState: taskState.workState,
+        } satisfies OrchestratorMcpTaskReparentResult;
+      });
+
+      const key = yield* requestKey(input.clientRequestId);
+      const commandId = stableCommandId({ scope, requestKey: key, operation: "reparent-task" });
+
+      let resolvedChildThreadId: ThreadId;
+      let resolvedPreviousParentThreadId: ThreadId | undefined;
+      if (input.taskId !== undefined) {
+        const ownerThreadId = yield* threadManagement
+          .findAppOwnedTaskThreadId(input.taskId)
+          .pipe(Effect.mapError(threadManagementFailure));
+        if (ownerThreadId === null) {
+          // Idempotent clientRequestId retries may arrive after the old taskId was replaced.
+          if (
+            input.clientRequestId !== undefined &&
+            (yield* threadManagement.hasReceipt(commandId).pipe(Effect.orElseSucceed(() => false)))
+          ) {
+            const replayed = yield* threadManagement
+              .reparentDelegatedTask({
+                commandId,
+                ...(input.childThreadId === undefined
+                  ? {}
+                  : { childThreadId: input.childThreadId }),
+                targetParentThreadId: input.targetParentThreadId,
+                createdBy: "agent",
+                creationSource: "mcp",
+              })
+              .pipe(Effect.option);
+            if (Option.isSome(replayed) && replayed.value.replayed === true) {
+              return yield* formatResult(replayed.value);
+            }
+          }
+          return yield* taskNotFound(scope, input.taskId);
+        }
+        const ownerTasks = yield* loadTasks(ownerThreadId, [input.taskId]);
+        const task = ownerTasks.find(
+          (candidate) => candidate.id === input.taskId && candidate.origin === "app_owned",
+        );
+        if (task === undefined) {
+          return yield* taskNotFound(scope, input.taskId);
+        }
+        if (task.childThreadId === null) {
+          return yield* failure(
+            "invalid_request",
+            "Remote delegated tasks running on linked environments cannot be reparented.",
+          );
+        }
+        if (input.childThreadId !== undefined && input.childThreadId !== task.childThreadId) {
+          return yield* failure(
+            "invalid_request",
+            `Task ${input.taskId} belongs to child thread ${task.childThreadId}, not ${input.childThreadId}.`,
+          );
+        }
+        resolvedChildThreadId = task.childThreadId;
+        resolvedPreviousParentThreadId = ownerThreadId;
+      } else {
+        resolvedChildThreadId = input.childThreadId!;
+      }
+
+      const childShell = yield* getShellOrNull(resolvedChildThreadId);
+      if (childShell === null || childShell.deletedAt !== null) {
+        return yield* threadNotFound(
+          threadManagement,
+          scope,
+          resolvedChildThreadId,
+          `Subagent thread ${resolvedChildThreadId} was not found.`,
+        );
+      }
+      if (
+        childShell.lineage.relationshipToParent !== "subagent" ||
+        childShell.lineage.parentThreadId === null ||
+        childShell.forkedFrom?.type !== "node"
+      ) {
+        return yield* failure(
+          "invalid_request",
+          `Thread ${resolvedChildThreadId} is not a local delegated subagent and cannot be reparented.`,
+        );
+      }
+      const previousParentThreadId =
+        resolvedPreviousParentThreadId ?? childShell.lineage.parentThreadId;
+
+      // If this is an idempotent retry where the subagent already moved via the same clientRequestId,
+      // replay the accepted receipt before checking current ownership.
+      if (
+        input.clientRequestId !== undefined &&
+        (yield* threadManagement.hasReceipt(commandId).pipe(Effect.orElseSucceed(() => false)))
+      ) {
+        const existingReplay = yield* threadManagement
+          .reparentDelegatedTask({
+            commandId,
+            childThreadId: resolvedChildThreadId,
+            targetParentThreadId: input.targetParentThreadId,
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(Effect.option);
+        if (Option.isSome(existingReplay) && existingReplay.value.replayed === true) {
+          return yield* formatResult(existingReplay.value);
+        }
+      }
+
+      const callerOwnsSubagent =
+        previousParentThreadId === scope.thread.threadId ||
+        (yield* isStrictAncestor(scope.thread.threadId, resolvedChildThreadId));
+      if (!callerOwnsSubagent) {
+        return yield* failure(
+          "capability_denied",
+          `Subagent ${resolvedChildThreadId} is owned by thread ${previousParentThreadId}, not ${scope.thread.threadId}. Only its owning parent or an ancestor thread can reparent it.`,
+        );
+      }
+
+      const targetParentShell = yield* getShellOrNull(input.targetParentThreadId);
+      if (targetParentShell === null || targetParentShell.deletedAt !== null) {
+        return yield* threadNotFound(
+          threadManagement,
+          scope,
+          input.targetParentThreadId,
+          `Target parent thread ${input.targetParentThreadId} was not found.`,
+        );
+      }
+      const previousParentShell = yield* getShellOrNull(previousParentThreadId);
+      if (previousParentShell === null || previousParentShell.deletedAt !== null) {
+        return yield* failure(
+          "thread_not_found",
+          `Current parent thread ${previousParentThreadId} was not found.`,
+        );
+      }
+
+      yield* assertTargetWithinLimits(callerLimits, previousParentShell);
+      yield* assertSameLink(callerLinkContext, previousParentShell);
+      yield* assertTargetWithinLimits(callerLimits, targetParentShell);
+      yield* assertSameLink(callerLinkContext, targetParentShell);
+      yield* assertTargetWithinLimits(callerLimits, childShell);
+      yield* assertSameLink(callerLinkContext, childShell);
+
+      yield* resolveRuntimeMode(targetParentShell.runtimeMode, childShell.runtimeMode).pipe(
+        Effect.andThen(
+          resolveInteractionMode(targetParentShell.interactionMode, childShell.interactionMode),
+        ),
+        Effect.mapError((error) =>
+          failure(
+            error.code,
+            `Target parent thread ${targetParentShell.id} runs in ${targetParentShell.runtimeMode}/${targetParentShell.interactionMode}, narrower than subagent ${childShell.id} (${childShell.runtimeMode}/${childShell.interactionMode}).`,
+          ),
+        ),
+      );
+
+      const moved = yield* threadManagement
+        .reparentDelegatedTask({
+          commandId,
+          childThreadId: resolvedChildThreadId,
+          targetParentThreadId: input.targetParentThreadId,
+          expectedPreviousParentThreadId: previousParentThreadId,
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(
+          Effect.mapError((error) => {
+            if (error._tag === "OrchestratorCommandRejectedError") {
+              return failure(
+                "invalid_request",
+                typeof error.cause === "string" ? error.cause : error.message,
+              );
+            }
+            if (error._tag === "OrchestratorCommandPreviouslyRejectedError") {
+              return failure("invalid_request", error.detail);
+            }
+            return failure(
+              "orchestration_error",
+              `Unable to reparent subagent ${resolvedChildThreadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+            );
+          }),
+        );
+
+      return yield* formatResult(moved);
     }),
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
       function* (callerScope, input) {

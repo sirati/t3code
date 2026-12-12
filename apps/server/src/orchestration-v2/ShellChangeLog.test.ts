@@ -176,4 +176,34 @@ describe("planShellResume", () => {
       expect(yield* overBudget(1_004, 1_010)).toBe("snapshot");
     }),
   );
+
+  it.effect(
+    "forces a snapshot across subagent.reparented while allowing resumes at or after it",
+    () =>
+      Effect.gen(function* () {
+        const log = makeShellChangeLog();
+        log.record([
+          created(1, "parent", false),
+          created(2, "child", true),
+          threadEvent(3, "parent", "subagent.reparented"),
+          threadEvent(4, "parent", "run.updated"),
+        ]);
+        expect(log.changesAfter(1)).toBeUndefined();
+        expect(log.changesAfter(2)).toBeUndefined();
+        expect(log.changesAfter(3)?.throughSequence).toBe(4);
+        expect(
+          (yield* planShellResume(
+            {
+              prunedThroughSequence: Effect.succeed(0),
+              getReplayStats: () =>
+                Effect.succeed({ eventCount: 2, rawPayloadBytes: 64, hasSnapshotResetEvent: true }),
+              shellChangesAfter: (afterSequence) =>
+                Effect.sync(() => log.changesAfter(afterSequence)),
+            },
+            2,
+            4,
+          )).kind,
+        ).toBe("snapshot");
+      }),
+  );
 });

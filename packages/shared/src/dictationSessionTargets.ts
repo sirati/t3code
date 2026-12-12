@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off -- Renderer and Electron event handlers share native timers that are cleared when each session releases its target.
+// oxlint-disable effecttsgo/global-timers -- Renderer and Electron event handlers share native timers that are cleared when each session releases its target.
 const DICTATION_SESSION_MAX_AGE_MS = 30 * 60 * 1000;
 export const DICTATION_SESSION_TIMEOUT_ERROR =
   "Dictation did not finish within 30 minutes. Its original input has been released. This is an unexpected session cleanup failure.";

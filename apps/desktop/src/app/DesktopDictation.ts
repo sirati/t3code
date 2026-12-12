@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- The Node-API SDK runs only in the Electron main process.
 import { Client } from "@dictation-api/client";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";

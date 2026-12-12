@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - The captured dev shells are files that agent shells source.
+// oxlint-disable effecttsgo/node-builtin-import -- The captured dev shells are files that agent shells source.
 /**
  * Captures each project's dev shell once per flake root (via `direnv` or `nix develop --profile`),
  * relocating root paths per worktree when agent shells source it. Checks run asynchronously on

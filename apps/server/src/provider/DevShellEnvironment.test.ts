@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - The test drives real bash, git, and fake nix/direnv binaries.
+// oxlint-disable effecttsgo/node-builtin-import -- The test drives real bash, git, and fake nix/direnv binaries.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";

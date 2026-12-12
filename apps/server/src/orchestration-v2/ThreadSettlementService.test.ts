@@ -614,6 +614,16 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
               ),
           ),
         ),
+      hasOtherLiveThreadUsingWorktree: (threadId, worktreePath) =>
+        options.projections?.hasOtherLiveThreadUsingWorktree(threadId, worktreePath) ??
+        Effect.succeed(
+          options.currentThreads?.some(
+            (thread) =>
+              thread.id !== threadId &&
+              thread.worktreePath === worktreePath &&
+              thread.deletedAt === null,
+          ) ?? false,
+        ),
       getThread: (threadId) => {
         if (options.projections) return options.projections.getThread(threadId);
         const thread = options.currentThreads?.find((candidate) => candidate.id === threadId);

@@ -16,11 +16,44 @@ const stopTrackingKeyboardLayout = trackKeyboardLayout();
 import.meta.hot?.dispose(stopTrackingKeyboardLayout);
 
 const router = startAppServices();
+// Broker dictation exists only in the desktop app, so browsers never load its modules.
+const dictationAvailable = window.desktopBridge?.dictation !== undefined;
+const DictationIndicators = dictationAvailable
+  ? React.lazy(() =>
+      import("./components/DictationIndicators").then((module) => ({
+        default: module.DictationIndicators,
+      })),
+    )
+  : null;
+if (dictationAvailable) {
+  let disposed = false;
+  let stopDictationTargets: (() => void) | undefined;
+  import.meta.hot?.dispose(() => {
+    disposed = true;
+    stopDictationTargets?.();
+  });
+  void import("./lib/dictationTargets").then(({ startDictationTargets }) => {
+    const stop = startDictationTargets();
+    if (disposed) {
+      stop();
+      return;
+    }
+    stopDictationTargets = stop;
+  });
+}
 
 const cloudConfig = resolveCloudPublicConfig();
 const { clerkPublishableKey } = cloudConfig;
 
-const app = <AppRoot router={router} />;
+const app = (
+  <AppRoot router={router}>
+    {DictationIndicators ? (
+      <React.Suspense fallback={null}>
+        <DictationIndicators />
+      </React.Suspense>
+    ) : null}
+  </AppRoot>
+);
 
 // Split by runtime to keep Clerk out of local startup and clerk-js out of browser builds.
 const managedAuthShellModule = hasCloudPublicConfig(cloudConfig)

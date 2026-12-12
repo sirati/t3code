@@ -15991,7 +15991,16 @@
   "e05df18a60c4310e": "Política compartilhada",
   "1a242d5421628927": "Controla se o trabalho em segundo plano pode rodar depois que um intervalo inscrito dispara.",
   "77fdf9a4e5c0285d": "Atualiza o status dos branches remotos em segundo plano.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "segundo", "other": "segundos" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "segundo",
+        "other": "segundos"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervalo de saúde dos provedores",
   "bae66b38e31db722": "Atualiza a disponibilidade, as versões e o estado de autenticação dos provedores. As atualizações do catálogo de modelos seguem as verificações de atualização dos provedores.",
   "4105164e21ea3baf": "Monitor de energia do host",
@@ -23444,5 +23453,20 @@
   "f706aecb14cff5d5": ["Entrada: ", ["tokens"], ", ", ["cached"], " em cache"],
   "4dfea773d58f15a8": ["Entrada: ", ["tokens"]],
   "a9de1f058a7e1f55": ["Saída: ", ["tokens"]],
-  "eaf3beb8101eccd9": "Nenhuma opção selecionada"
+  "eaf3beb8101eccd9": "Nenhuma opção selecionada",
+  "55f81785ee2fcdfc": "Moving dictation here",
+  "107cabd9097d011f": "Inserting…",
+  "62e599f32cd2b35b": "Recording",
+  "81f5c0d8437b628d": "Recording. This provider does not supply voice levels.",
+  "4f97978e6d33e576": "text field",
+  "e530f384a0d19632": "Cancel dictation",
+  "64669b9a3e55de45": [["status"], ": ", ["field"]],
+  "80247643b737d0ce": ["Move dictation here: ", ["field"], " (", ["provider"], ")"],
+  "70c5b954c0103523": ["Move dictation here: ", ["field"]],
+  "01d4f8a1078871df": "Move ongoing dictation here",
+  "a801f8fb9fb11bda": "Dictation timed out",
+  "ada607e0e83e0900": "Could not move dictation",
+  "b66b0ccd35d5c585": "The session may already be finishing. Try again while dictation is active.",
+  "d5e0a9f118570b74": "Could not cancel dictation",
+  "a8b5b77883c23807": "The session may already be finishing."
 }

@@ -93,6 +93,52 @@ NodeHttp.createServer((request, response) => {
         })),
       });
     }
+    // T3 reads Antigravity only from what the hub's relay recorded, never through api-call.
+    // "refused" has no record yet; "malformed" has a record without a usable bucket.
+    if (request.url.endsWith("/v8/management/antigravity/quota")) {
+      const bucket = (bucket_id, window, [used, minutes]) => ({
+        bucket_id,
+        display_name: "",
+        window,
+        remaining_fraction: used === null ? null : 1 - used / 100,
+        remaining_amount: null,
+        reset_time: iso(n0, minutes) ?? null,
+        disabled: false,
+      });
+      return json(response, {
+        credentials: Object.entries(accounts)
+          .filter(([, account]) => account.provider === "antigravity")
+          .map(([id, account]) => {
+            const [session, weekly] = account.windows;
+            const seen = account.state !== "refused";
+            return {
+              auth_index: id,
+              auth_name: id,
+              email: account.email ?? "",
+              models: { queried_at: null, items: [] },
+              summary: {
+                queried_at: seen ? new Date(n0 - 5 * MINUTE).toISOString() : null,
+                groups: seen
+                  ? [
+                      {
+                        display_name: "Gemini Models",
+                        description: "",
+                        buckets:
+                          account.state === "malformed"
+                            ? [bucket("gemini-weekly", "weekly", [null, null])]
+                            : [
+                                bucket("gemini-5h", "5h", session),
+                                bucket("gemini-weekly", "weekly", weekly),
+                              ],
+                      },
+                    ]
+                  : [],
+              },
+              credits: { queried_at: null, tier: null, available_credits: null },
+            };
+          }),
+      });
+    }
     if (request.url.endsWith("/v0/management/api-call")) {
       const call = JSON.parse(raw);
       const account = accounts[call.auth_index];

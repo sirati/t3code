@@ -1,3 +1,4 @@
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -157,7 +158,7 @@ const makeWsReparentLayer = (cwd: string) => {
   } satisfies ProviderInstance;
 
   const layerPlatform = Layer.merge(
-    Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+    Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer),
     Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
       resolveLink: () => Effect.die("unused title link"),
     }),
@@ -675,6 +676,8 @@ describe("subagent reparent vanilla client stream compatibility", () => {
             "ShellChangeLog must refuse incremental changes across subagent.reparented",
           );
         }).pipe(Effect.provide(makeWsReparentLayer(cwd)));
-      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      }).pipe(
+        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
+      ),
   );
 });

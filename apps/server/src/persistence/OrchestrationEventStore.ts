@@ -652,7 +652,7 @@ const makeEventStore = Effect.gen(function* () {
         eventCount: rows[0]?.eventCount ?? 0,
         rawPayloadBytes: rows[0]?.rawPayloadBytes ?? 0,
         hasCreateEvent: (rows[0]?.hasCreateEvent ?? 0) !== 0,
-        hasSnapshotResetEvent: (rows[0]?.hasSnapshotResetEvent ?? 0) !== 0,
+        ...(rows[0]?.hasSnapshotResetEvent ? { hasSnapshotResetEvent: true } : {}),
       })),
     );
 
@@ -679,7 +679,7 @@ const makeEventStore = Effect.gen(function* () {
       Effect.map((rows) => ({
         eventCount: rows[0]?.eventCount ?? 0,
         rawPayloadBytes: rows[0]?.rawPayloadBytes ?? 0,
-        hasSnapshotResetEvent: (rows[0]?.hasSnapshotResetEvent ?? 0) !== 0,
+        ...(rows[0]?.hasSnapshotResetEvent ? { hasSnapshotResetEvent: true } : {}),
       })),
     );
 

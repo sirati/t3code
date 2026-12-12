@@ -15,6 +15,7 @@ import {
   NodeId,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+  OrchestratorMcpThreadSendResult,
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2LimitRecovery,
@@ -74,11 +75,13 @@ import {
   encodeThreadHistoryCursor,
   THREAD_HISTORY_DETACH_MIN_ROWS,
 } from "./threadHistoryPaging.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
 class TranscriptTestApi extends HttpApi.make("environment").add(
   EnvironmentHttpApi.groups.orchestration,
 ) {}
+const decodeReceipt = Schema.decodeUnknownEffect(OrchestratorMcpThreadSendResult);
 const decodeTranscript = Schema.decodeUnknownEffect(
   Schema.toCodecJson(OrchestrationV2ThreadTranscript),
 );
@@ -152,15 +155,22 @@ const rolledBackRun = Schema.decodeSync(OrchestrationV2Run)({
   contextHandoffId: null,
 });
 
-// Serves the orchestration HTTP routes over real stores; `allowed` gates the read scope.
+// Exercise the HTTP routes against real stores with a selectable session grant.
 const serveOrchestrationHttp = (
-  allowed: () => boolean,
+  allowed: () => boolean | "notify",
   getThreadSnapshot?: ThreadManagementService.ThreadManagementServiceShape["getThreadSnapshot"],
 ) =>
   Effect.gen(function* () {
     const runtime = ProviderReplayHarness.layerWithRegistry(
       { name: "thread-transcript" },
-      ProviderAdapterRegistry.layerFromAdapters([]),
+      ProviderAdapterRegistry.layerSingle({
+        instanceId: thread.providerInstanceId,
+        driver: ProviderDriverKind.make("codex"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: () =>
+          Effect.die("Notification acceptance does not start a provider in this fixture"),
+      }),
       { runEffectWorker: false },
     );
     const services = yield* Layer.build(
@@ -203,7 +213,13 @@ const serveOrchestrationHttp = (
                 sessionId: AuthSessionId.make("test-session"),
                 subject: "test",
                 method: "bearer-access-token",
-                scopes: new Set<AuthEnvironmentScope>(allowed() ? ["orchestration:read"] : []),
+                scopes: new Set<AuthEnvironmentScope>(
+                  allowed() === "notify"
+                    ? ["threads:notify"]
+                    : allowed()
+                      ? ["orchestration:read"]
+                      : [],
+                ),
               }),
             ),
           ),
@@ -222,12 +238,58 @@ const serveOrchestrationHttp = (
       Layer.provide(Layer.mock(ProjectEnrichmentService)({})),
       Layer.provide(HttpPlatform.layer),
       Layer.provide(Etag.layerWeak),
-      Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerDigest)),
+      Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
     const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
     yield* Effect.addFinalizer(() => Effect.promise(dispose));
     return { services, eventSink, handler };
   });
+
+it.effect("accepts a warning once, keeps read access separate and never runs slash commands", () =>
+  Effect.gen(function* () {
+    let grant: boolean | "notify" = true;
+    const { handler, services } = yield* serveOrchestrationHttp(() => grant);
+    const post = (message: string, id = thread.id, clientRequestId = "build-1") =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${id}/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ message, clientRequestId }),
+          }),
+        ),
+      );
+    expect((yield* post("warning")).status).toBe(403);
+    grant = "notify";
+    const transcript = yield* Effect.promise(() =>
+      handler(
+        new Request(`http://localhost/api/orchestration/threads/${thread.id}/transcript`, {
+          headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+        }),
+      ),
+    );
+    expect(transcript.status).toBe(403);
+    expect((yield* post("warning", ThreadId.make("unknown"))).status).toBe(404);
+    expect((yield* post("  ")).status).toBe(400);
+    const first = yield* post("/logout");
+    expect(first.status).toBe(200);
+    const receipt = yield* decodeReceipt(yield* Effect.promise(() => first.json()));
+    expect(receipt).toMatchObject({ threadId: thread.id, delivery: "started" });
+    const retry = yield* post("/logout");
+    expect(yield* Effect.promise(() => retry.json())).toMatchObject({
+      messageId: receipt.messageId,
+    });
+    expect((yield* post("different warning")).status).toBe(400);
+    const queued = yield* post("build failed", thread.id, "build-2");
+    expect(yield* Effect.promise(() => queued.json())).toMatchObject({ delivery: "queued" });
+    const service = Context.get(services, ThreadManagementService.ThreadManagementService);
+    const records = yield* service.getThreadRecords(thread.id, ["messages"]);
+    expect(records.messages.map((m) => m.text)).toEqual([
+      "[External notification] /logout",
+      "[External notification] build failed",
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
 
 it.effect("exports full history with size, scope, and missing-thread checks", () =>
   Effect.gen(function* () {

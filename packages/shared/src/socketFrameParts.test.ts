@@ -10,6 +10,7 @@ import {
   SOCKET_FRAME_PART_BYTES,
   splitLargeSocketFrames,
   splitSocketFrame,
+  splitSocketFrameV2,
 } from "./socketFrameParts.ts";
 
 const makeChunkSocket = (chunks: ReadonlyArray<Arr.NonEmptyReadonlyArray<string | Uint8Array>>) => {
@@ -123,4 +124,32 @@ describe("socketFrameParts", () => {
     expect(parseSocketAckWindow("4")).toBe(4);
     expect(parseSocketAckWindow("99")).toBe(MAX_SOCKET_ACK_WINDOW);
   });
+
+  it.effect(
+    "reassembles v2 split frames while letting interleaved unprefixed JSON frames pass through immediately",
+    () =>
+      Effect.gen(function* () {
+        const large = `{"_tag":"Chunk","payload":"${"é€😀x".repeat(12 * 1024)}"}`;
+        const v2Parts = splitSocketFrameV2(large, 16 * 1024);
+        expect(v2Parts.length).toBeGreaterThan(2);
+        const probeReply = '{"_tag":"Exit","requestId":"probe-1"}';
+        const dispatchReply = '{"_tag":"Exit","requestId":"cmd-1"}';
+        const wireStream = [
+          v2Parts[0]!,
+          probeReply,
+          ...v2Parts.slice(1, -1),
+          dispatchReply,
+          v2Parts[v2Parts.length - 1]!,
+        ] as const;
+
+        const { socket } = makeChunkSocket([wireStream]);
+        const reader = yield* joinSocketFrameParts(socket).reader;
+        const frames = yield* reader.pull;
+
+        expect(frames[0]).toBe('{"_tag":"Pong"}');
+        expect(frames[1]).toBe(probeReply);
+        expect(frames[frames.length - 2]).toBe(dispatchReply);
+        expect(frames[frames.length - 1]).toBe(large);
+      }).pipe(Effect.scoped),
+  );
 });

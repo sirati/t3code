@@ -1166,13 +1166,27 @@ function holdSnapshot(state: ShellChainState, snapshot: OrchestrationV2ShellSnap
   );
 }
 
+export interface GuardShellChainsOptions<E3 = never, R3 = never> {
+  /** Resolves a missing ancestor on a resumed stream so live or archived chains avoid a full reload. */
+  readonly resolveResumedAncestor?: (
+    ancestorId: ThreadId,
+  ) => Effect.Effect<
+    "absent" | "reload" | { readonly held: true; readonly next: string | null },
+    E3,
+    R3
+  >;
+}
+
 /**
  * Clients commit a cursor per delta, so a live child goes out only after its walk's rows, else a
  * snapshot (which holds every live chain) replaces it. Runs after the live buffer, which can move a
  * parent after its child. A resumed stream knows only rows it sent, and trusts the root.
  */
 export const guardShellChains =
-  <E2, R2>(loadSnapshot: Effect.Effect<OrchestrationV2ShellSnapshot, E2, R2>) =>
+  <E2, R2, E3 = never, R3 = never>(
+    loadSnapshot: Effect.Effect<OrchestrationV2ShellSnapshot, E2, R2>,
+    options?: GuardShellChainsOptions<E3, R3>,
+  ) =>
   <E, R>(stream: Stream.Stream<OrchestrationV2ShellStreamItem, E, R>) =>
     stream.pipe(
       Stream.mapAccumArrayEffect(
@@ -1184,6 +1198,7 @@ export const guardShellChains =
         }),
         (state, items) =>
           Effect.gen(function* () {
+            const resolveResumedAncestor = options?.resolveResumedAncestor;
             const sent: Array<OrchestrationV2ShellStreamItem> = [];
             for (const item of items) {
               if (item.kind === "snapshot") {
@@ -1200,9 +1215,30 @@ export const guardShellChains =
                 if (item.location !== "active") {
                   state.held.delete(thread.id);
                 } else {
-                  const missing = needsChain(thread)
+                  let missing = needsChain(thread)
                     ? firstMissingAncestor(thread, state.held)
                     : undefined;
+                  const resolvedAncestors = new Set<string>();
+                  while (
+                    missing !== undefined &&
+                    !state.complete &&
+                    !state.absent.has(missing) &&
+                    missing !== thread.lineage.rootThreadId &&
+                    resolveResumedAncestor !== undefined &&
+                    !resolvedAncestors.has(missing)
+                  ) {
+                    resolvedAncestors.add(missing);
+                    const resolved = yield* resolveResumedAncestor(missing as ThreadId);
+                    if (resolved === "absent") {
+                      const nextAbsent = new Set(state.absent);
+                      nextAbsent.add(missing);
+                      state.absent = nextAbsent;
+                      break;
+                    }
+                    if (resolved === "reload") break;
+                    state.held.set(missing, resolved.next ?? null);
+                    missing = firstMissingAncestor(thread, state.held);
+                  }
                   if (
                     missing !== undefined &&
                     !state.absent.has(missing) &&

@@ -338,6 +338,63 @@ describe("guardShellChains", () => {
       expect(sent).toEqual([]);
     }),
   );
+
+  it.effect(
+    "skips full snapshot reload on resumed streams when missing intermediate ancestors are already live or archived",
+    () =>
+      Effect.gen(function* () {
+        let loads = 0;
+        const liveUpper = thread("upper", "root", true);
+        const liveMiddle = thread("middle", "upper", true);
+        const byId = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [root.id, root],
+          [liveUpper.id, liveUpper],
+          [liveMiddle.id, liveMiddle],
+        ]);
+        const sent = yield* Stream.make(updated(child, 50)).pipe(
+          guardShellChains(
+            Effect.sync(() => {
+              loads++;
+              return snapshotOf(120, [root, liveUpper, liveMiddle, child]).snapshot;
+            }),
+            {
+              resolveResumedAncestor: (threadId) => {
+                const ancestor = byId.get(threadId);
+                if (!ancestor) return Effect.succeed("absent" as const);
+                return Effect.succeed({
+                  held: true as const,
+                  next: ancestor.lineage.parentThreadId,
+                });
+              },
+            },
+          ),
+          Stream.runCollect,
+        );
+        expect(loads).toBe(0);
+        expect(
+          Array.from(sent, (item) =>
+            item.kind === "thread.updated" ? `${item.thread.id}@${item.sequence}` : item.kind,
+          ),
+        ).toEqual(["child@50"]);
+
+        // An idle intermediate ancestor not known to the client still triggers a snapshot reload.
+        let idleLoads = 0;
+        const idleSent = yield* Stream.make(updated(child, 51)).pipe(
+          guardShellChains(
+            Effect.sync(() => {
+              idleLoads++;
+              return snapshotOf(121, [root, upper, middle, child]).snapshot;
+            }),
+            {
+              resolveResumedAncestor: () => Effect.succeed("reload" as const),
+            },
+          ),
+          Stream.runCollect,
+        );
+        expect(idleLoads).toBe(1);
+        expect(Array.from(idleSent, (item) => item.kind)).toEqual(["snapshot"]);
+      }),
+  );
 });
 
 describe("omitOlderSettledShells", () => {

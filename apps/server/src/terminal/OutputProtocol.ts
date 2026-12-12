@@ -8,21 +8,46 @@ import { SOCKET_BYTE_WINDOWED_STREAMS } from "@t3tools/shared/socketFrameParts";
 import type * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Latch from "effect/Latch";
 import * as Stream from "effect/Stream";
-import type { RpcServer } from "effect/rpc";
+import type { RpcMessage, RpcServer } from "effect/rpc";
 
 const MAX_PENDING_CHUNKS = 8;
 const MAX_PENDING_BYTES = 64 * 1024;
+// Cap total ackable stream traffic in flight per client across all open streams so concurrent
+// subscribeThread/subscribeShell bursts cannot saturate TCP Send-Q and starve unary RPCs.
+const MAX_CLIENT_PENDING_CHUNKS = 16;
+const MAX_CLIENT_PENDING_BYTES = 768 * 1024;
+// Remote clients start at 512 KiB (high enough to saturate high-BDP 300ms fiber links) and only
+// tighten to 128 KiB when excess delay above baseline RTT proves real congestion or packet loss.
+const REMOTE_INITIAL_CLIENT_PENDING_BYTES = 512 * 1024;
+const REMOTE_CONGESTED_CLIENT_PENDING_BYTES = 128 * 1024;
+// Small unary replies (server.probe, dispatchCommand, thread.visit) always bypass stream pressure;
+// bulk unary payloads (> 32 KiB, such as review.getDiffPreview or getArchivedShellSnapshot) share
+// the client wire budget so they cannot trap interactive replies behind megabytes of queued frames.
+const LARGE_UNARY_EXIT_THRESHOLD_BYTES = 32 * 1024;
+const LARGE_CHUNK_LATENCY_SAMPLE_BYTES = 16 * 1024;
+// Cap baseline propagation RTT used in excess-delay math so an initial stall cannot hide congestion.
+const MAX_BASELINE_RTT_MS = 600;
+const CONGESTION_EXCESS_DELAY_MS = 1_200;
+const CONGESTION_ABSOLUTE_ACK_MS = 2_000;
+const CONGESTION_INFLIGHT_MIN_STALL_MS = 2_000;
+const RECOVERY_EXCESS_DELAY_MS = 400;
+const RECOVERY_ABSOLUTE_ACK_MS = 1_500;
+const WIDEN_EXCESS_DELAY_MS = 250;
+const WIDEN_ABSOLUTE_ACK_MS = 1_000;
+const MAX_ESTIMATE_STEPS = 32_768;
 // Charge an envelope so tiny events cannot bypass the byte budget.
 const EVENT_OVERHEAD = 128;
-const isFull = (sizes: number[]) =>
-  sizes.length >= MAX_PENDING_CHUNKS ||
-  sizes.reduce((total, size) => total + size, 0) >= MAX_PENDING_BYTES;
+const isFull = (window: Window) =>
+  window.sizes.length >= MAX_PENDING_CHUNKS ||
+  (window.bytes && window.sizes.reduce((total, size) => total + size, 0) >= MAX_PENDING_BYTES);
 // Terminal output is small chunks, so its window also caps bytes (and stays 1-for-1 on Ack).
-// The other streams window by count only: sizing a multi-MB thread snapshot would serialize it twice.
+// The other streams window by count per stream and share the client-wide byte budget below.
 // One ACK round trip per chunk stalls sync on high-latency links.
 const COUNT_WINDOWED_STREAMS: ReadonlySet<string> = new Set([
   WS_METHODS.subscribeServerConfig,
@@ -31,6 +56,43 @@ const COUNT_WINDOWED_STREAMS: ReadonlySet<string> = new Set([
 ]);
 
 const byteLengthOf = (value: unknown) => (typeof value === "string" ? Buffer.byteLength(value) : 0);
+
+// Fast bounded wire-size estimate that stops as soon as the client cap is reached, avoiding
+// full JSON serialization of multi-MB snapshots while still bounding concurrent stream bursts.
+function estimateChunkBytes(values: ReadonlyArray<unknown>, limit: number): number {
+  let total = EVENT_OVERHEAD;
+  let steps = 0;
+  const stack: Array<unknown> = [values];
+  while (stack.length > 0 && total < limit && steps < MAX_ESTIMATE_STEPS) {
+    steps += 1;
+    const current = stack.pop();
+    if (current === null || current === undefined) {
+      total += 4;
+    } else if (typeof current === "string") {
+      total += current.length + 2;
+    } else if (typeof current === "number" || typeof current === "boolean") {
+      total += 8;
+    } else if (Array.isArray(current)) {
+      total += 2;
+      for (let index = current.length - 1; index >= 0; index--) {
+        stack.push(current[index]);
+      }
+    } else if (typeof current === "object") {
+      if (ArrayBuffer.isView(current)) {
+        total += current.byteLength;
+      } else {
+        total += 2;
+        const record = current as Record<string, unknown>;
+        for (const key of Object.keys(record)) {
+          total += key.length + 3;
+          if (total >= limit) break;
+          stack.push(record[key]);
+        }
+      }
+    }
+  }
+  return Math.min(total, limit);
+}
 
 // Charges every variable-size field a terminal event can carry, so the byte
 // budgets below cannot be bypassed by a large payload in an uncharged field.
@@ -64,12 +126,93 @@ const chunkSize = (values: ReadonlyArray<unknown>) =>
   );
 
 interface Window {
+  readonly requestId: string;
+  readonly tag: string | undefined;
   readonly bytes: boolean;
+  readonly ackBatch: number;
   readonly sizes: number[];
+  readonly sentAtNanos: bigint[];
+  ackableCount: number;
+  ackableBytes: number;
+  waitingForClientAck: boolean;
+}
+
+interface PendingSyntheticAck {
+  readonly requestId: string;
+  readonly rawRequestId: Extract<
+    RpcMessage.FromServerEncoded,
+    { readonly _tag: "Chunk" }
+  >["requestId"];
+}
+
+interface SendWaiter {
+  readonly waiter: Deferred.Deferred<void>;
+  readonly priority: number;
+  readonly seq: number;
+}
+
+interface ClientState {
+  readonly windows: Map<string, Window>;
+  readonly requestTags: Map<string, string>;
+  ackableChunks: number;
+  ackableBytes: number;
+  budgetBytes: number;
+  slowLink: boolean;
+  fastLinkConfirmed: boolean;
+  minAckMs: number | undefined;
+  readonly sendWaiters: Array<SendWaiter>;
+  readonly ackWaiters: Array<PendingSyntheticAck>;
+}
+
+export interface ClientLinkProfile {
+  readonly isRemoteClient: boolean;
+  readonly isSlowLink: () => boolean;
+  readonly shouldUseCompactSnapshots: () => boolean;
+}
+
+export function makeClientLinkProfile(isRemoteClient: boolean): {
+  readonly profile: ClientLinkProfile;
+  readonly update: (state: {
+    readonly slowLink: boolean;
+    readonly fastLinkConfirmed: boolean;
+  }) => void;
+} {
+  let slowLink = false;
+  return {
+    profile: {
+      isRemoteClient,
+      isSlowLink: () => slowLink,
+      // Only shrink initial snapshots when real congestion/loss is observed, never for healthy high-RTT fiber.
+      shouldUseCompactSnapshots: () => isRemoteClient && slowLink,
+    },
+    update: (next) => {
+      slowLink = next.slowLink;
+    },
+  };
 }
 
 export interface OutputWindowOptions {
   readonly ackWindow?: number;
+  readonly maxClientPendingBytes?: number;
+  readonly maxClientPendingChunks?: number;
+  readonly isRemoteClient?: boolean;
+  readonly onLinkStateChange?: (state: {
+    readonly slowLink: boolean;
+    readonly fastLinkConfirmed: boolean;
+  }) => void;
+}
+
+const STREAM_PRIORITY_CONFIG = 0;
+const STREAM_PRIORITY_SHELL = 1;
+const STREAM_PRIORITY_THREAD = 2;
+const STREAM_PRIORITY_BACKGROUND = 3;
+const STREAM_PRIORITY_BULK_UNARY = 4;
+
+function streamPriorityForTag(tag: string | undefined): number {
+  if (tag === WS_METHODS.subscribeServerConfig) return STREAM_PRIORITY_CONFIG;
+  if (tag === ORCHESTRATION_V2_WS_METHODS.subscribeShell) return STREAM_PRIORITY_SHELL;
+  if (tag === ORCHESTRATION_V2_WS_METHODS.subscribeThread) return STREAM_PRIORITY_THREAD;
+  return STREAM_PRIORITY_BACKGROUND;
 }
 
 export function withOutputWindow(
@@ -81,49 +224,323 @@ export function withOutputWindow(
     1,
     Math.min(Math.floor(options?.ackWindow ?? 1), Math.floor(MAX_PENDING_CHUNKS / 2)),
   );
+  const maxClientPendingBytes = Math.max(
+    MAX_PENDING_BYTES,
+    Math.floor(options?.maxClientPendingBytes ?? MAX_CLIENT_PENDING_BYTES),
+  );
+  const maxClientPendingChunks = Math.max(
+    MAX_PENDING_CHUNKS,
+    Math.floor(options?.maxClientPendingChunks ?? MAX_CLIENT_PENDING_CHUNKS),
+  );
+  const isRemoteClient = options?.isRemoteClient === true;
+  const initialClientPendingBytes = isRemoteClient
+    ? Math.min(maxClientPendingBytes, REMOTE_INITIAL_CLIENT_PENDING_BYTES)
+    : maxClientPendingBytes;
   // RpcServer drops a disconnected client before its streams exit, so their Exit never
   // reaches send; departed clients are pruned when a window opens instead.
-  const clients = new Map<number, Map<string, Window>>();
+  const clients = new Map<number, ClientState>();
   let receive: Parameters<RpcServer.Protocol["Service"]["run"]>[0];
-  const windowFor = (clientId: number, requestId: string) => clients.get(clientId)?.get(requestId);
+  let nextWaiterSeq = 0;
+
+  const getOrCreateClient = (clientId: number): ClientState => {
+    let client = clients.get(clientId);
+    if (!client) {
+      client = {
+        windows: new Map(),
+        requestTags: new Map(),
+        ackableChunks: 0,
+        ackableBytes: 0,
+        budgetBytes: initialClientPendingBytes,
+        slowLink: false,
+        fastLinkConfirmed: !isRemoteClient,
+        minAckMs: undefined,
+        sendWaiters: [],
+        ackWaiters: [],
+      };
+      clients.set(clientId, client);
+    }
+    return client;
+  };
+
+  const notifyLinkState = (client: ClientState) => {
+    options?.onLinkStateChange?.({
+      slowLink: client.slowLink,
+      fastLinkConfirmed: client.fastLinkConfirmed,
+    });
+  };
+
+  const recordAckTiming = (client: ClientState, ackedBytes: number, elapsedMs: number) => {
+    if (!isRemoteClient) return;
+    if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+    const prevSlow = client.slowLink;
+    const prevFast = client.fastLinkConfirmed;
+    if (client.minAckMs === undefined || elapsedMs < client.minAckMs) {
+      client.minAckMs = elapsedMs;
+    }
+    const baselineRttMs = Math.min(client.minAckMs, MAX_BASELINE_RTT_MS);
+    const excessDelayMs = Math.max(0, elapsedMs - baselineRttMs);
+    if (excessDelayMs >= CONGESTION_EXCESS_DELAY_MS || elapsedMs >= CONGESTION_ABSOLUTE_ACK_MS) {
+      client.slowLink = true;
+      client.fastLinkConfirmed = false;
+      client.budgetBytes = Math.min(maxClientPendingBytes, REMOTE_CONGESTED_CLIENT_PENDING_BYTES);
+    } else if (
+      ackedBytes >= LARGE_CHUNK_LATENCY_SAMPLE_BYTES &&
+      excessDelayMs <= WIDEN_EXCESS_DELAY_MS &&
+      elapsedMs <= WIDEN_ABSOLUTE_ACK_MS
+    ) {
+      client.slowLink = false;
+      client.fastLinkConfirmed = true;
+      client.budgetBytes = maxClientPendingBytes;
+    } else if (
+      client.slowLink &&
+      excessDelayMs <= RECOVERY_EXCESS_DELAY_MS &&
+      elapsedMs <= RECOVERY_ABSOLUTE_ACK_MS
+    ) {
+      client.slowLink = false;
+      client.budgetBytes = Math.min(maxClientPendingBytes, REMOTE_INITIAL_CLIENT_PENDING_BYTES);
+    }
+    if (client.slowLink !== prevSlow || client.fastLinkConfirmed !== prevFast) {
+      notifyLinkState(client);
+    }
+  };
+
+  const checkInFlightStall = (client: ClientState, nowNanos: bigint) => {
+    if (!isRemoteClient || client.slowLink || client.ackableBytes === 0) return;
+    const baselineRttMs = Math.min(client.minAckMs ?? 0, MAX_BASELINE_RTT_MS);
+    const stallThresholdMs = Math.max(CONGESTION_INFLIGHT_MIN_STALL_MS, baselineRttMs * 4);
+    const thresholdNanos = BigInt(Math.round(stallThresholdMs)) * 1_000_000n;
+    for (const window of client.windows.values()) {
+      const oldest = window.sentAtNanos[0];
+      if (oldest !== undefined && nowNanos - oldest >= thresholdNanos) {
+        client.slowLink = true;
+        client.fastLinkConfirmed = false;
+        client.budgetBytes = Math.min(maxClientPendingBytes, REMOTE_CONGESTED_CLIENT_PENDING_BYTES);
+        notifyLinkState(client);
+        return;
+      }
+    }
+  };
+
+  const windowFor = (clientId: number, requestId: string) =>
+    clients.get(clientId)?.windows.get(requestId);
+
+  const isClientFull = (client: ClientState) =>
+    client.ackableChunks > 0 &&
+    (client.ackableChunks >= maxClientPendingChunks || client.ackableBytes >= client.budgetBytes);
+
+  const syncWindowAckable = (client: ClientState, window: Window) => {
+    const nextCount = Math.floor(window.sizes.length / window.ackBatch) * window.ackBatch;
+    let nextBytes = 0;
+    for (let index = 0; index < nextCount; index++) {
+      nextBytes += window.sizes[index]!;
+    }
+    client.ackableChunks += nextCount - window.ackableCount;
+    client.ackableBytes += nextBytes - window.ackableBytes;
+    window.ackableCount = nextCount;
+    window.ackableBytes = nextBytes;
+  };
+
+  const takeNextSendWaiter = (client: ClientState): SendWaiter | undefined => {
+    if (client.sendWaiters.length === 0) return undefined;
+    let bestIndex = 0;
+    let best = client.sendWaiters[0]!;
+    for (let index = 1; index < client.sendWaiters.length; index++) {
+      const candidate = client.sendWaiters[index]!;
+      // Lower priority number wins; among waiting subscribeThread streams, prefer the newest
+      // so a clicked thread jumps ahead of superseded sidebar hover prefetches.
+      const better =
+        candidate.priority < best.priority ||
+        (candidate.priority === best.priority &&
+          candidate.priority === STREAM_PRIORITY_THREAD &&
+          candidate.seq > best.seq);
+      if (better) {
+        best = candidate;
+        bestIndex = index;
+      }
+    }
+    client.sendWaiters.splice(bestIndex, 1);
+    return best;
+  };
+
+  const wakeSendWaiters = (client: ClientState) => {
+    if (isClientFull(client)) return;
+    const next = takeNextSendWaiter(client);
+    if (next !== undefined) {
+      Deferred.doneUnsafe(next.waiter, Exit.void);
+    }
+  };
+
+  const drainClientWaiters = (clientId: number, client: ClientState): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      if (isClientFull(client)) return Effect.void;
+      if (client.sendWaiters.length > 0) {
+        wakeSendWaiters(client);
+        return Effect.void;
+      }
+      const released: Array<PendingSyntheticAck> = [];
+      while (!isClientFull(client) && client.ackWaiters.length > 0) {
+        const next = client.ackWaiters.shift()!;
+        const window = client.windows.get(next.requestId);
+        if (!window || !window.waitingForClientAck) continue;
+        window.waitingForClientAck = false;
+        if (!isFull(window)) {
+          released.push(next);
+          break;
+        }
+      }
+      if (released.length === 0) return Effect.void;
+      return Effect.forEach(
+        released,
+        (entry) =>
+          receive(clientId, {
+            _tag: "Ack",
+            requestId: entry.rawRequestId,
+          }),
+        { discard: true },
+      );
+    });
+
+  const removeWindow = (clientId: number, requestId: string): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      const client = clients.get(clientId);
+      if (!client) return Effect.void;
+      client.requestTags.delete(requestId);
+      const window = client.windows.get(requestId);
+      if (!window) return Effect.void;
+      client.ackableChunks -= window.ackableCount;
+      client.ackableBytes -= window.ackableBytes;
+      client.windows.delete(requestId);
+      return drainClientWaiters(clientId, client);
+    });
+
+  const pruneDisconnected = Effect.fnUntraced(function* () {
+    const connected = yield* protocol.clientIds;
+    for (const [id, client] of clients) {
+      if (!connected.has(id)) {
+        clients.delete(id);
+        while (client.sendWaiters.length > 0) {
+          Deferred.doneUnsafe(client.sendWaiters.shift()!.waiter, Exit.void);
+        }
+      }
+    }
+  });
+
   const openWindow = Effect.fnUntraced(function* (
     clientId: number,
     requestId: string,
     bytes: boolean,
+    tag?: string,
   ) {
-    const connected = yield* protocol.clientIds;
-    for (const id of clients.keys()) if (!connected.has(id)) clients.delete(id);
-    let windows = clients.get(clientId);
-    if (!windows) clients.set(clientId, (windows = new Map()));
-    let window = windows.get(requestId);
+    yield* pruneDisconnected();
+    const client = getOrCreateClient(clientId);
+    const resolvedTag = tag ?? client.requestTags.get(requestId);
+    let window = client.windows.get(requestId);
     if (!window) {
-      window = { bytes, sizes: [] };
-      windows.set(requestId, window);
+      window = {
+        requestId,
+        tag: resolvedTag,
+        bytes,
+        ackBatch: bytes ? 1 : ackWindow,
+        sizes: [],
+        sentAtNanos: [],
+        ackableCount: 0,
+        ackableBytes: 0,
+        waitingForClientAck: false,
+      };
+      client.windows.set(requestId, window);
     }
     return window;
   });
+
+  const awaitClientBudget = (
+    clientId: number,
+    requestId: string,
+    priority: number,
+  ): Effect.Effect<void> =>
+    Effect.clockWith((clock) => {
+      const client = clients.get(clientId);
+      if (!client) return Effect.void;
+      checkInFlightStall(client, clock.monotonicTimeNanosUnsafe());
+      if (!isClientFull(client)) return Effect.void;
+      if (priority === STREAM_PRIORITY_CONFIG) return Effect.void;
+      const window = client.windows.get(requestId);
+      // Let a stream that has already started an ackWindow batch finish that batch so the client
+      // receives enough chunks to emit its batched Ack (avoiding deadlock when ackWindow > 1).
+      if (
+        window !== undefined &&
+        window.sizes.length > 0 &&
+        window.sizes.length < window.ackBatch
+      ) {
+        return Effect.void;
+      }
+      const entry: SendWaiter = {
+        waiter: Deferred.makeUnsafe<void>(),
+        priority,
+        seq: ++nextWaiterSeq,
+      };
+      client.sendWaiters.push(entry);
+      return Deferred.await(entry.waiter).pipe(
+        Effect.onInterrupt(() =>
+          Effect.sync(() => {
+            const index = client.sendWaiters.indexOf(entry);
+            if (index >= 0) client.sendWaiters.splice(index, 1);
+          }),
+        ),
+        Effect.andThen(awaitClientBudget(clientId, requestId, priority)),
+      );
+    });
+
   return {
     ...protocol,
     run: (write) => {
       receive = write;
       return protocol.run((clientId, message) =>
-        Effect.suspend(() => {
+        Effect.clockWith((clock) => {
           if (message._tag === "Request") {
+            const requestId = String(message.id);
+            const client = getOrCreateClient(clientId);
+            client.requestTags.set(requestId, message.tag);
             const bytes = SOCKET_BYTE_WINDOWED_STREAMS.has(message.tag);
             if (bytes || COUNT_WINDOWED_STREAMS.has(message.tag)) {
-              return openWindow(clientId, String(message.id), bytes).pipe(
+              return openWindow(clientId, requestId, bytes, message.tag).pipe(
                 Effect.andThen(write(clientId, message)),
               );
             }
           } else if (message._tag === "Interrupt") {
-            clients.get(clientId)?.delete(String(message.requestId));
+            return removeWindow(clientId, String(message.requestId)).pipe(
+              Effect.andThen(write(clientId, message)),
+            );
           } else if (message._tag === "Ack") {
-            const window = windowFor(clientId, String(message.requestId));
-            if (window) {
-              const wasFull = isFull(window.sizes);
+            const requestId = String(message.requestId);
+            const client = clients.get(clientId);
+            const window = client?.windows.get(requestId);
+            if (client && window) {
+              const wasFull = isFull(window) || window.waitingForClientAck;
+              const nowNanos = clock.monotonicTimeNanosUnsafe();
               // Byte-windowed streams stay 1-for-1 on Ack so large chunks cannot over-credit the 64 KiB cap.
-              window.sizes.splice(0, window.bytes ? 1 : ackWindow);
-              if (!wasFull || isFull(window.sizes)) return Effect.void;
+              const removedSizes = window.sizes.splice(0, window.ackBatch);
+              const removedSent = window.sentAtNanos.splice(0, window.ackBatch);
+              const oldestSent = removedSent[0];
+              if (oldestSent !== undefined) {
+                const ackedBytes = removedSizes.reduce((total, size) => total + size, 0);
+                const elapsedMs = Number(nowNanos - oldestSent) / 1_000_000;
+                recordAckTiming(client, ackedBytes, elapsedMs);
+              }
+              syncWindowAckable(client, window);
+              const stillStreamFull = isFull(window);
+              if (wasFull && !stillStreamFull) {
+                if (!isClientFull(client)) {
+                  window.waitingForClientAck = false;
+                  return write(clientId, message).pipe(
+                    Effect.andThen(drainClientWaiters(clientId, client)),
+                  );
+                }
+                if (!window.waitingForClientAck) {
+                  window.waitingForClientAck = true;
+                  client.ackWaiters.push({ requestId, rawRequestId: message.requestId });
+                }
+              }
+              return drainClientWaiters(clientId, client);
             }
           }
           return write(clientId, message);
@@ -131,37 +548,75 @@ export function withOutputWindow(
       );
     },
     send: (clientId, response, transferables) =>
-      Effect.suspend(() => {
-        const send = protocol.send(clientId, response, transferables);
+      Effect.clockWith((clock) => {
+        const sendNow = () => protocol.send(clientId, response, transferables);
         if (response._tag === "Exit") {
-          clients.get(clientId)?.delete(String(response.requestId));
-        } else if (response._tag === "Chunk") {
           const requestId = String(response.requestId);
-          const pushAndAck = (window: Window) => {
-            window.sizes.push(window.bytes ? chunkSize(response.values) : 0);
-            if (!isFull(window.sizes)) {
-              return send.pipe(
-                Effect.andThen(() =>
-                  receive(clientId, {
-                    _tag: "Ack",
-                    requestId: response.requestId,
-                  }),
-                ),
-              );
-            }
-            return send;
-          };
+          const hadWindow = windowFor(clientId, requestId) !== undefined;
+          const isBulkUnaryExit =
+            !hadWindow &&
+            estimateChunkBytes([response.exit], LARGE_UNARY_EXIT_THRESHOLD_BYTES + 1) >
+              LARGE_UNARY_EXIT_THRESHOLD_BYTES;
+          if (isBulkUnaryExit) {
+            return awaitClientBudget(clientId, requestId, STREAM_PRIORITY_BULK_UNARY).pipe(
+              Effect.andThen(removeWindow(clientId, requestId)),
+              Effect.andThen(sendNow()),
+            );
+          }
+          // Small unary replies (server.probe, dispatchCommand) and stream exits always bypass stream backpressure.
+          return removeWindow(clientId, requestId).pipe(Effect.andThen(sendNow()));
+        }
+        if (response._tag === "Chunk") {
+          const requestId = String(response.requestId);
+          const sendChunkWithWindow = (window: Window) =>
+            awaitClientBudget(clientId, requestId, streamPriorityForTag(window.tag)).pipe(
+              Effect.andThen(
+                Effect.clockWith((sendClock) => {
+                  const client = getOrCreateClient(clientId);
+                  const size = window.bytes
+                    ? chunkSize(response.values)
+                    : estimateChunkBytes(response.values, maxClientPendingBytes);
+                  window.sizes.push(size);
+                  window.sentAtNanos.push(sendClock.monotonicTimeNanosUnsafe());
+                  syncWindowAckable(client, window);
+                  const needsBatchCompletion = window.sizes.length < window.ackBatch;
+                  const canAutoAck =
+                    !isFull(window) && (needsBatchCompletion || !isClientFull(client));
+                  const shouldQueueAck =
+                    !isFull(window) && !needsBatchCompletion && isClientFull(client);
+                  if (shouldQueueAck && !window.waitingForClientAck) {
+                    window.waitingForClientAck = true;
+                    client.ackWaiters.push({ requestId, rawRequestId: response.requestId });
+                  }
+                  const afterSend = canAutoAck
+                    ? receive(clientId, {
+                        _tag: "Ack",
+                        requestId: response.requestId,
+                      }).pipe(Effect.andThen(drainClientWaiters(clientId, client)))
+                    : drainClientWaiters(clientId, client);
+                  return sendNow().pipe(Effect.andThen(afterSend));
+                }),
+              ),
+            );
           const window = windowFor(clientId, requestId);
           if (window) {
-            return pushAndAck(window);
+            return sendChunkWithWindow(window);
           }
           // When windowed Acks are negotiated, lazily count-window every stream so clients
           // can batch Acks uniformly without stalling on unwindowed 1-chunk streams.
           if (ackWindow > 1) {
-            return openWindow(clientId, requestId, false).pipe(Effect.flatMap(pushAndAck));
+            return openWindow(clientId, requestId, false).pipe(Effect.flatMap(sendChunkWithWindow));
           }
+          // Unwindowed streams (e.g. VCS subscriptions with ackWindow=1) still respect the
+          // client-wide wire cap so they cannot pile up behind concurrent thread streams.
+          const tag = clients.get(clientId)?.requestTags.get(requestId);
+          return awaitClientBudget(clientId, requestId, streamPriorityForTag(tag)).pipe(
+            Effect.andThen(sendNow()),
+          );
         }
-        return send;
+        // Keep clock referenced cleanly when other tags pass through.
+        void clock;
+        return sendNow();
       }),
   };
 }

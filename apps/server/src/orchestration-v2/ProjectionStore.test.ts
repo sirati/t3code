@@ -5578,7 +5578,11 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           .all(...(params as ReadonlyArray<NodeSqlite.SQLInputValue>))
           .map((row) => String(row.detail));
         assert.isTrue(
-          plan.some((detail) => detail.includes("turn_items_thread_ordinal_idx")),
+          plan.some(
+            (detail) =>
+              /turn_items_(thread_ordinal|timeline_index)_idx/.test(detail) &&
+              detail.includes("ordinal>?"),
+          ),
           plan.join("\n"),
         );
         const candidateSteps = () => {

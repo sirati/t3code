@@ -1298,7 +1298,7 @@ describe("CodexAdapterV2 session initialize", () => {
         Effect.scoped,
         Effect.provide(
           Layer.mergeAll(
-            IdAllocator.layer,
+            IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
             McpProviderSessions.layer,
             NodeServices.layer,
             NodeCrypto.layer,
@@ -1433,7 +1433,7 @@ describe("CodexAdapterV2 session initialize", () => {
         Effect.scoped,
         Effect.provide(
           Layer.mergeAll(
-            IdAllocator.layer,
+            IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
             McpProviderSessions.layer,
             NodeServices.layer,
             NodeCrypto.layer,
@@ -13531,3 +13531,4 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     );
   });
 });
+

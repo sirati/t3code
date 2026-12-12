@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off - Kept sessions are native processes found through unix sockets and record files.
-// @effect-diagnostics globalTimers:off -- A detach waits on a native child's exit and clears its deadline on every path.
+// oxlint-disable effecttsgo/node-builtin-import -- Kept sessions are native processes found through unix sockets and record files.
+// oxlint-disable effecttsgo/global-timers -- A detach waits on a native child's exit and clears its deadline on every path.
 /**
  * Opt-in: Claude and Codex run under `t3-session-keeper`, which owns the CLI and only copies its
  * stdio. At shutdown a busy session detaches instead of stopping; its keeper holds the output until

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Keeper-backed providers are native children with piped stdio.
+// oxlint-disable effecttsgo/node-builtin-import -- Keeper-backed providers are native children with piped stdio.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeStream from "node:stream";
 

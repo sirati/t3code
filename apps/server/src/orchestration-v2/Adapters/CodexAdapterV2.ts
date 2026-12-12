@@ -2280,6 +2280,7 @@ export const layerAppServerClientFactory: Layer.Layer<
               },
         ).pipe(Effect.provideService(AgentScope, agentScope));
         let command: ChildProcess.Command;
+        let directUnit: string | undefined;
         let keeperUnit: string | undefined = reattach?.unit ?? undefined;
         if (keeperPath === undefined || keeperSocket === undefined) {
           const launched = yield* appServerCommand;
@@ -2287,6 +2288,7 @@ export const layerAppServerClientFactory: Layer.Layer<
           if (launched.unit !== undefined) {
             yield* Scope.addFinalizer(scope, agentScope.stop(launched.unit));
           }
+          directUnit = launched.unit;
           command = launched.command;
         } else if (reattach !== undefined) {
           command = ChildProcess.make(keeperPath, ["attach", keeperSocket], { env: environment });
@@ -2310,7 +2312,7 @@ export const layerAppServerClientFactory: Layer.Layer<
               }),
           ),
         );
-        if (unit !== undefined) yield* agentScope.hold(unit, handle.pid);
+        if (directUnit !== undefined) yield* agentScope.hold(directUnit, spawned.pid);
         // Its shells carry each thread's T3CODE_THREAD_ID, so port discovery reads listeners' threads.
         yield* Effect.acquireRelease(Effect.sync(portDiscovery.trackAgent), (release) =>
           Effect.sync(release),
@@ -11177,3 +11179,4 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     ),
   });
 });
+

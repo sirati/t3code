@@ -12,6 +12,7 @@ function makeHarness(
   responder: (request: Request) => Promise<Response> | Response,
   input = new NodeStream.PassThrough(),
 ) {
+  const firstWrite = Promise.withResolvers<void>();
   const written: Array<string> = [];
   const requests: Array<{ readonly headers: Headers; readonly body: string }> = [];
   const bridge = runAcpMcpStdioBridge({
@@ -21,6 +22,7 @@ function makeHarness(
     output: {
       write: (chunk: string) => {
         written.push(chunk);
+        firstWrite.resolve();
       },
     },
     fetchImplementation: async (_url, init) => {
@@ -29,7 +31,7 @@ function makeHarness(
       return responder(request);
     },
   });
-  return { input, written, requests, bridge };
+  return { input, written, requests, bridge, firstWrite: firstWrite.promise };
 }
 
 describe("AcpMcpStdioBridge", () => {
@@ -374,7 +376,7 @@ describe("AcpMcpStdioBridge", () => {
         let activeSessionId = "session-old";
         let initializeCount = 0;
         let initializedCount = 0;
-        const { input, written, requests, bridge } = makeHarness((request) => {
+        const { input, written, requests, bridge, firstWrite } = makeHarness((request) => {
           const body = JSON.parse(String(requests.at(-1)?.body ?? "{}")) as {
             readonly id?: unknown;
             readonly method?: string;
@@ -422,16 +424,7 @@ describe("AcpMcpStdioBridge", () => {
           })}\n`,
         );
         // Wait for the initial initialize response before simulating a server restart.
-        yield* Effect.promise(
-          () =>
-            new Promise<void>((resolve) => {
-              const check = () => {
-                if (written.length >= 1) resolve();
-                else setTimeout(check, 5);
-              };
-              check();
-            }),
-        );
+        yield* Effect.promise(() => firstWrite);
 
         // Simulate a server restart invalidating "session-old".
         activeSessionId = "server-restarted";

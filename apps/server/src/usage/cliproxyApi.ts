@@ -36,6 +36,7 @@ import { AntigravityHubQuota, antigravityHubLimits } from "./antigravityHubLimit
 export interface CliproxyHub {
   readonly url: UsageLimitSourceConfig["url"];
   readonly managementKey: string;
+  readonly freshAntigravity?: boolean;
 }
 
 const AuthFile = Schema.Struct({
@@ -484,6 +485,14 @@ export const makeCliproxyApi = Effect.gen(function* () {
   // Google may flag accounts whose internal APIs other clients call, so Antigravity never goes
   // through api-call: the hub keeps the quota the official client fetched through its relay.
   const antigravityQuota = Effect.fn("CliproxyApi.antigravityQuota")(function* (hub: CliproxyHub) {
+    if (hub.freshAntigravity) {
+      // Older hubs only serve cached readings. A failed CLI must not erase the last good sample.
+      yield* hubRequest(hub, "v8/management/antigravity/quota/refresh", {}).pipe(
+        Effect.catch(() =>
+          Effect.logDebug("Antigravity refresh unavailable. Reading cached quota."),
+        ),
+      );
+    }
     const response = yield* hubRequest(hub, "v8/management/antigravity/quota").pipe(
       Effect.asSome,
       Effect.catchIf(isNotFound, () => Effect.succeedNone),

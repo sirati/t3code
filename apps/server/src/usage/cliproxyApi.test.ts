@@ -61,6 +61,7 @@ function fixture(
     cooldownStatus?: number;
     models?: (name: string) => Response;
     antigravityQuota?: () => Response;
+    refreshQuota?: () => Response;
   } = {},
 ) {
   const requests: Array<{ path: string; body?: RequestBody }> = [];
@@ -68,6 +69,14 @@ function fixture(
     Effect.sync(() => {
       expect(request.headers.authorization).toBe("Bearer management-secret");
       const path = new URL(request.url).pathname;
+      if (path === "/v8/management/antigravity/quota/refresh") {
+        expect(request.method).toBe("POST");
+        requests.push({ path });
+        return HttpClientResponse.fromWeb(
+          request,
+          options.refreshQuota?.() ?? Response.json({}, { status: 404 }),
+        );
+      }
       const body =
         request.body._tag === "Uint8Array"
           ? decodeRequest(new TextDecoder().decode(request.body.body))
@@ -345,6 +354,30 @@ describe("CLIProxyAPI built-in management API", () => {
         },
       ],
     });
+
+  it.effect.each([200, 404, 503])(
+    "requests one manual AGY refresh before reading both accounts, status %s",
+    (status) =>
+      Effect.gen(function* () {
+        const test = fixture({
+          accounts: [
+            antigravityAccount,
+            { ...antigravityAccount, id: "other.json", auth_index: "other" },
+          ],
+          antigravityQuota: relayed({}),
+          refreshQuota: () => Response.json({}, { status }),
+        });
+        const api = yield* test.api;
+        yield* api.readAccounts(config);
+        const quotaPaths = () =>
+          test.requests.map(({ path }) => path).filter((path) => path.includes("/antigravity/"));
+        const path = "/v8/management/antigravity/quota";
+        expect(quotaPaths()).toEqual([path]);
+        const result = yield* api.readAccounts({ ...config, freshAntigravity: true });
+        expect(result.accounts).toHaveLength(2);
+        expect(quotaPaths()).toEqual([path, path + "/refresh", path]);
+      }),
+  );
 
   it.effect(
     "reads Antigravity limits the hub relayed, as of the client's request, without api-call",

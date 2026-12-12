@@ -366,4 +366,101 @@ describe("AcpMcpStdioBridge", () => {
       expect(error.rpcError).toEqual(rpcError);
     }),
   );
+
+  it.effect(
+    "re-initializes transparently on HTTP 404 after a server restart without leaking synthetic handshakes",
+    () =>
+      Effect.gen(function* () {
+        let activeSessionId = "session-old";
+        let initializeCount = 0;
+        let initializedCount = 0;
+        const { input, written, requests, bridge } = makeHarness((request) => {
+          const body = JSON.parse(String(requests.at(-1)?.body ?? "{}")) as {
+            readonly id?: unknown;
+            readonly method?: string;
+            readonly params?: { readonly name?: string };
+          };
+          if (body.method === "initialize") {
+            initializeCount += 1;
+            const assignedSession = initializeCount === 1 ? "session-old" : "session-new";
+            activeSessionId = assignedSession;
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: body.id,
+                result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: {} },
+              },
+              { headers: { "mcp-session-id": assignedSession } },
+            );
+          }
+          if (request.headers.get("mcp-session-id") !== activeSessionId) {
+            return new Response("Unknown or expired MCP-Session-Id", { status: 404 });
+          }
+          if (body.method === "notifications/initialized") {
+            initializedCount += 1;
+            return new Response(null, { status: 202 });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { called: body.params?.name, session: activeSessionId },
+          });
+        });
+
+        const fiber = yield* Effect.forkChild(bridge);
+
+        input.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "test", version: "1.0" },
+            },
+          })}\n`,
+        );
+        // Wait for the initial initialize response before simulating a server restart.
+        yield* Effect.promise(
+          () =>
+            new Promise<void>((resolve) => {
+              const check = () => {
+                if (written.length >= 1) resolve();
+                else setTimeout(check, 5);
+              };
+              check();
+            }),
+        );
+
+        // Simulate a server restart invalidating "session-old".
+        activeSessionId = "server-restarted";
+
+        input.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "first" } })}\n`,
+        );
+        input.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "second" } })}\n`,
+        );
+        input.end();
+        yield* Fiber.join(fiber);
+
+        const replies = written.map(
+          (line) => JSON.parse(line) as { id?: unknown; result?: unknown },
+        );
+        expect(replies.map((reply) => reply.id).sort()).toEqual([1, 2, 3]);
+        expect(replies).toContainEqual({
+          jsonrpc: "2.0",
+          id: 2,
+          result: { called: "first", session: "session-new" },
+        });
+        expect(replies).toContainEqual({
+          jsonrpc: "2.0",
+          id: 3,
+          result: { called: "second", session: "session-new" },
+        });
+        expect(initializeCount).toBe(2);
+        expect(initializedCount).toBe(1);
+      }),
+  );
 });

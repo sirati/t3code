@@ -1,10 +1,11 @@
-import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
@@ -13,6 +14,29 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import { routineSpan } from "@t3tools/shared/observability";
+
+export const PersistedMcpCredential = Schema.Struct({
+  tokenHash: Schema.String,
+  environmentId: EnvironmentId,
+  requestNamespace: Schema.String,
+  threadId: ThreadId,
+  providerSessionId: Schema.String,
+  providerInstanceId: ProviderInstanceId,
+  subagent: Schema.Boolean,
+  capabilities: Schema.Array(
+    Schema.Literals([
+      "preview",
+      "orchestration",
+      "worktree",
+      "device",
+      "pull-requests",
+      "issues",
+      "background-wait",
+    ]),
+  ),
+  issuedAt: Schema.Number,
+});
+export type PersistedMcpCredential = typeof PersistedMcpCredential.Type;
 
 export interface McpCredentialRequest {
   readonly threadId: ThreadId;
@@ -34,8 +58,19 @@ export interface McpSessionRegistryShape {
   ) => Effect.Effect<McpInvocationContext.McpThreadInvocationScope | undefined>;
   readonly touch: (threadId: ThreadId) => Effect.Effect<void>;
   readonly revokeProviderSession: (providerSessionId: string) => Effect.Effect<void>;
-  readonly revokeThread: (threadId: ThreadId) => Effect.Effect<void>;
+  readonly revokeThread: (
+    threadId: ThreadId,
+    options?: { readonly preserveKept?: boolean },
+  ) => Effect.Effect<void>;
   readonly revokeAll: Effect.Effect<void>;
+  /** Exports SHA-256 token hashes and scopes for kept sessions surviving a restart. */
+  readonly exportThreadCredentials?: (
+    threadIds: ReadonlySet<ThreadId>,
+  ) => Effect.Effect<ReadonlyArray<PersistedMcpCredential>>;
+  /** Restores credentials exported by the previous server for still-running kept sessions. */
+  readonly restoreCredentials?: (
+    credentials: ReadonlyArray<PersistedMcpCredential>,
+  ) => Effect.Effect<void>;
 }
 
 export class McpSessionRegistry extends Context.Service<
@@ -54,6 +89,8 @@ interface CredentialRecord {
   readonly lastAlive: AliveMark;
   /** Set when a request finds the token idle; only `touch` clears it, whatever the clocks do. */
   readonly expired: boolean;
+  /** Restored from a previous server for a kept subprocess still holding the original bearer token. */
+  readonly keptAcrossRestart?: boolean;
 }
 
 interface RegistryState {
@@ -205,6 +242,66 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
       records: new Map(Array.from(records).filter(([, record]) => !predicate(record))),
     }));
 
+  const exportThreadCredentials = Effect.fn("McpSessionRegistry.exportThreadCredentials")(
+    function* (threadIds: ReadonlySet<ThreadId>) {
+      if (threadIds.size === 0) return [] as ReadonlyArray<PersistedMcpCredential>;
+      const { records } = yield* SynchronizedRef.get(state);
+      const exported: Array<PersistedMcpCredential> = [];
+      for (const record of records.values()) {
+        if (record.expired) continue;
+        if (!threadIds.has(record.scope.thread.threadId)) continue;
+        exported.push({
+          tokenHash: record.tokenHash,
+          environmentId: record.scope.environmentId,
+          requestNamespace: record.scope.requestNamespace,
+          threadId: record.scope.thread.threadId,
+          providerSessionId: record.scope.thread.providerSessionId,
+          providerInstanceId: record.scope.thread.providerInstanceId,
+          subagent: record.scope.thread.subagent === true,
+          capabilities: [...record.scope.capabilities],
+          issuedAt: record.scope.issuedAt,
+        });
+      }
+      return exported;
+    },
+  );
+
+  const restoreCredentials = Effect.fn("McpSessionRegistry.restoreCredentials")(function* (
+    credentials: ReadonlyArray<PersistedMcpCredential>,
+  ) {
+    if (credentials.length === 0) return;
+    const alive = yield* currentAliveMark;
+    yield* SynchronizedRef.update(state, ({ records }) => {
+      const next = new Map(records);
+      for (const entry of credentials) {
+        if (entry.environmentId !== environmentId) continue;
+        if (next.has(entry.tokenHash)) continue;
+        const scope: McpInvocationContext.McpThreadInvocationScope = {
+          environmentId,
+          requestNamespace: entry.requestNamespace,
+          thread: {
+            threadId: entry.threadId,
+            providerSessionId: entry.providerSessionId,
+            providerInstanceId: entry.providerInstanceId,
+            subagent: entry.subagent,
+            keptAcrossRestart: true,
+          },
+          client: undefined,
+          capabilities: new Set<McpInvocationContext.McpCapability>(entry.capabilities),
+          issuedAt: entry.issuedAt,
+        };
+        next.set(entry.tokenHash, {
+          tokenHash: entry.tokenHash,
+          scope,
+          lastAlive: alive,
+          expired: false,
+          keptAcrossRestart: true,
+        });
+      }
+      return { records: next };
+    });
+  });
+
   return McpSessionRegistry.of({
     issue,
     resolve,
@@ -214,10 +311,17 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         yield* revokeWhere((record) => record.scope.thread.providerSessionId === providerSessionId);
       },
     ),
-    revokeThread: Effect.fn("McpSessionRegistry.revokeThread")(function* (threadId) {
-      yield* revokeWhere((record) => record.scope.thread.threadId === threadId);
+    revokeThread: Effect.fn("McpSessionRegistry.revokeThread")(function* (threadId, options) {
+      const preserveKept = options?.preserveKept === true;
+      yield* revokeWhere(
+        (record) =>
+          record.scope.thread.threadId === threadId &&
+          !(preserveKept && record.keptAcrossRestart === true),
+      );
     }),
     revokeAll: SynchronizedRef.set(state, { records: new Map() }),
+    exportThreadCredentials,
+    restoreCredentials,
   });
 });
 
@@ -243,6 +347,13 @@ export const layer = Layer.effect(McpSessionRegistry, make);
 
 export const touchActiveMcpThread = (threadId: ThreadId): Effect.Effect<void> =>
   activeMcpSessionRegistry ? activeMcpSessionRegistry.touch(threadId) : Effect.void;
+
+export const exportActiveThreadCredentials = (
+  threadIds: ReadonlySet<ThreadId>,
+): Effect.Effect<ReadonlyArray<PersistedMcpCredential>> =>
+  activeMcpSessionRegistry?.exportThreadCredentials
+    ? activeMcpSessionRegistry.exportThreadCredentials(threadIds)
+    : Effect.succeed([]);
 
 export const __testing = {
   make: makeWithOptions,

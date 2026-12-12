@@ -260,8 +260,14 @@ export const make = Effect.gen(function* () {
       })
       .pipe(
         Effect.map((output) => output.stdout.trim()),
-        // Only an error names it, so a gh that cannot say leaves the credential usable.
-        Effect.orElseSucceed(() => ""),
+        // An absent executable cannot answer a second lookup for the token either.
+        Effect.catch((error) =>
+          error._tag === "VcsProcessSpawnError" &&
+          error.cause instanceof PlatformError.PlatformError &&
+          error.cause.reason._tag === "NotFound"
+            ? Effect.fail(new GitHubCliMissingError({ host }))
+            : Effect.succeed(""),
+        ),
       );
 
   const unnamed = (host: string) =>

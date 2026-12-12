@@ -11777,11 +11777,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             threadId === undefined
               ? sql` AND t.archived_at IS NULL`
               : sql` AND t.thread_id = ${threadId}`
-          }${
-            threadId === undefined && excludeSubagents
-              ? sql` AND ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'`
-              : sql``
-          }${
+          }${threadId === undefined && excludeSubagents ? sql` AND ${nonSubagentThread}` : sql``}${
             unsettledOnly
               ? sql` AND ${indexedField("$.settledAt")} IS NULL
                 AND ${indexedField("$.settledOverride")} IS NOT 'settled'`
@@ -12244,46 +12240,33 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const listOlderSettledThreads: ProjectionStoreV2Shape["listOlderSettledThreads"] = Effect.fn(
       "ProjectionStore.listOlderSettledThreads",
     )(function* ({ before, projectIds, limit }) {
-      // GROUP BY favors the project index. Use it for project lookups, but filter global reads
-      // in the active index before checking delegatedFrom in the payload.
-      const index =
-        projectIds === undefined
-          ? sql`INDEXED BY orchestration_v2_projection_threads_active_shell_idx`
-          : sql``;
-      const field = (path: string) => {
-        const raw = sql.literal(`json_extract(t.payload_json, '${path}')`);
-        if (projectIds !== undefined) return raw;
-        // An indexed root id proves json_valid. Otherwise let json_extract handle legacy
-        // payloads and raise the same error for malformed JSON.
-        return sql`CASE WHEN ${indexedField("$.lineage.rootThreadId")} IS NULL
-          THEN ${raw} ELSE ${indexedField(path)} END`;
-      };
       // ISO strings in one format, so string order is time order.
       const older = sql`
         SELECT t.thread_id, t.project_id,
-          ${field("$.settledAt")} AS settled_at,
-          json_type(t.payload_json, '$.delegatedFrom') AS delegated_from_type
-        FROM orchestration_v2_projection_threads t ${index}
+          ${indexedField("$.settledAt")} AS settled_at
+        FROM orchestration_v2_projection_threads t
         WHERE t.deleted_at IS NULL
           AND t.archived_at IS NULL
-          AND ${field("$.lineage.relationshipToParent")} IS NOT 'subagent'
-          AND ${field("$.lineage.sideChat")} IS NOT 1
-          AND ${field("$.settledOverride")} = 'settled'
-          ${projectIds === undefined ? sql`` : sql`AND t.project_id IN ${sql.in(projectIds)}`}
+          AND ${nonSubagentThread}
+          AND ${indexedField("$.lineage.sideChat")} IS NOT 1
+          AND ${indexedField("$.delegatedFrom", "json_type")} IS NOT 'object'
+          AND ${indexedField("$.settledOverride")} = 'settled'
+          AND ${indexedField("$.settledAt")} IS NOT NULL${
+            projectIds === undefined ? sql`` : sql` AND t.project_id IN ${sql.in(projectIds)}`
+          }
       `;
       const belowCursor =
         before.threadId === undefined
           ? sql`older.settled_at < ${before.settledAt}`
           : sql`(older.settled_at < ${before.settledAt}
               OR (older.settled_at = ${before.settledAt} AND older.thread_id > ${before.threadId}))`;
-      const listed = sql`${belowCursor} AND older.delegated_from_type IS NOT 'object'`;
       const pageRows =
         limit === 0
           ? []
           : yield* sql<{ readonly thread_id: string }>`
               WITH older AS (${older})
               SELECT older.thread_id FROM older
-              WHERE ${listed}
+              WHERE ${belowCursor}
               ORDER BY older.settled_at DESC, older.thread_id ASC
               LIMIT ${limit}
             `;
@@ -12293,7 +12276,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           : yield* sql<{ readonly project_id: string; readonly count: number }>`
               WITH older AS (${older})
               SELECT older.project_id, COUNT(*) AS count FROM older
-              WHERE ${listed}
+              WHERE ${belowCursor}
               GROUP BY older.project_id
             `;
       return {

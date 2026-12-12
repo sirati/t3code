@@ -3075,6 +3075,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             },
             "mcp_servers.switched": { url: "https://example.com/mcp", http_headers: {} },
             "mcp_servers.remote.enabled": false,
+            "shell_environment_policy.set.HISTFILE": "",
             "mcp_servers.t3-code": {
               url: "http://127.0.0.1:43123/mcp",
               tool_timeout_sec: 3_900,

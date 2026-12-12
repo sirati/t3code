@@ -494,6 +494,7 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
   readonly readPromptBackgroundActivity?: AcpAdapterV2Flavor["readPromptBackgroundActivity"];
   /** Ends replies with `usage_update` and verifies a silent prompt this long after one. */
   readonly unsettledReplyVerifyGrace?: Duration.Input;
+  readonly keptTurn?: AcpAdapterV2Flavor["keptTurn"];
   readonly wrapPrompt?: (
     prompt: AcpSessionRuntime.AcpSessionRuntime["Service"]["prompt"],
   ) => AcpSessionRuntime.AcpSessionRuntime["Service"]["prompt"];
@@ -523,6 +524,7 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
             replyEndsWithUsageUpdate: true,
             unsettledReplyVerifyGrace: input.unsettledReplyVerifyGrace,
           }),
+      ...(input.keptTurn === undefined ? {} : { keptTurn: input.keptTurn }),
       ...(input.followAgentWorkState === true ? { followAgentWorkState: true } : {}),
       makeRuntime: makeMockRuntime({
         childProcessSpawner,
@@ -566,11 +568,21 @@ const makePromptInactivityHarness = Effect.fnUntraced(function* (input: {
     ? opened
     : opened.pipe(Effect.provideService(Scope.Scope, input.sessionScope));
   const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
-  const startTurn = (ordinal: number) =>
+  const startTurn = (ordinal: number, options?: { readonly continuation?: boolean }) =>
     DateTime.now.pipe(
       Effect.flatMap((now) =>
         runtime.startTurn(
-          makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal }),
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal,
+            ...(options?.continuation === true
+              ? { messageCreatedBy: "agent" as const, messageCreationSource: "provider" as const }
+              : {}),
+          }),
         ),
       ),
     );
@@ -5839,6 +5851,121 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "does not fail an active turn or its tools when the session keeper detaches with exit code 75",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makePromptInactivityHarness({
+          environment: () => ({ T3_ACP_EMIT_TOOL_CALLS: "1" }),
+          runtimeMode: "approval-required",
+        });
+        const observed: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const sawPendingRequest = yield* Deferred.make<void>();
+        const collector = yield* harness.runtime.events.pipe(
+          Stream.runForEach((event) =>
+            Effect.gen(function* () {
+              observed.push(event);
+              if (
+                event.type === "runtime_request.updated" &&
+                event.runtimeRequest.status === "pending"
+              ) {
+                yield* Deferred.succeed(sawPendingRequest, undefined);
+              }
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        yield* harness.startTurn(1);
+        yield* Deferred.await(sawPendingRequest);
+
+        yield* harness.natives[0]!.notify("_test/exit", { code: 75 });
+        yield* TestClock.adjust("500 millis");
+        yield* Fiber.interrupt(collector);
+
+        assert.isFalse(observed.some((event) => event.type === "turn.terminal"));
+        assert.isFalse(
+          observed.some(
+            (event) => event.type === "turn_item.updated" && event.turnItem.status === "failed",
+          ),
+        );
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "holds the inactivity timeout on a kept reattached prompt while its pass-through stays alive",
+    () =>
+      Effect.gen(function* () {
+        const promptResult = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        let aliveChecks = 0;
+        let keptTaken = false;
+        const harness = yield* makePromptInactivityHarness({
+          environment: () => ({}),
+          keptTurn: () =>
+            Effect.sync(() => {
+              if (keptTaken) return undefined;
+              keptTaken = true;
+              return {
+                promptInFlight: true,
+                release: Effect.void,
+                isAlive: Effect.sync(() => {
+                  aliveChecks += 1;
+                  return true;
+                }),
+              };
+            }),
+          wrapPrompt: () => (_payload, promptOptions) =>
+            (promptOptions?.dispatched === undefined
+              ? Effect.void
+              : Deferred.succeed(promptOptions.dispatched, undefined)
+            ).pipe(Effect.andThen(Deferred.await(promptResult))),
+        });
+
+        yield* harness.startTurn(1, { continuation: true });
+        yield* TestClock.adjust("35 minutes");
+        assert.isTrue(yield* harness.nextTurnRejected(2));
+        assert.isAtLeast(aliveChecks, 2);
+
+        yield* Deferred.succeed(promptResult, { stopReason: "end_turn" });
+        const [completed] = yield* harness.terminals(1);
+        assert.equal(completed?.status, "completed");
+        assert.lengthOf(harness.natives, 1);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("retires a silent kept reattached prompt once its pass-through stops answering", () =>
+    Effect.gen(function* () {
+      let passThroughAlive = true;
+      let keptTaken = false;
+      const harness = yield* makePromptInactivityHarness({
+        environment: (runtimeOrdinal) =>
+          runtimeOrdinal === 1 ? { T3_ACP_HANG_PROMPT_FOREVER: "1" } : {},
+        keptTurn: () =>
+          Effect.sync(() => {
+            if (keptTaken) return undefined;
+            keptTaken = true;
+            return {
+              promptInFlight: true,
+              release: Effect.void,
+              isAlive: Effect.sync(() => passThroughAlive),
+            };
+          }),
+      });
+
+      yield* harness.startTurn(1, { continuation: true });
+      yield* TestClock.adjust("20 minutes");
+      assert.isTrue(yield* harness.nextTurnRejected(2));
+
+      passThroughAlive = false;
+      yield* TestClock.adjust("15 minutes");
+      yield* harness.startTurn(2);
+      const [silent, next] = yield* harness.terminals(2);
+      assert.equal(silent?.status, "failed");
+      assert.include(silent?.failure?.message, "15 minutes");
+      assert.equal(next?.status, "completed");
+      assert.lengthOf(harness.natives, 2);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect.each(
     [false, true].flatMap((followAgentWorkState) => [
       { ending: "agent process exits mid-prompt", followAgentWorkState },
@@ -10932,6 +11059,273 @@ describe("AcpAdapterV2", () => {
           Stream.runDrain,
         );
         assert.notInclude(prompts.at(-1) ?? "", "external_mcp_app_item-1");
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "continues an in-flight assistant markdown link and open tool call seamlessly across a kept handover",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        const promptGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        const promptAdopted = yield* Deferred.make<void>();
+        const released = yield* Deferred.make<void>();
+        const instanceId = ProviderInstanceId.make("acp-test-kept-handover-stream");
+        const threadId = ThreadId.make("thread-acp-kept-handover-stream");
+        const providerSessionId = ProviderSessionId.make("session-acp-kept-handover-stream");
+        const preRestartStartedAt = "2026-12-06T22:00:00.000Z";
+        let resolvedSessionId = "";
+
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            keptTurn: () =>
+              Effect.succeed({
+                promptInFlight: true,
+                release: Deferred.succeed(released, undefined).pipe(Effect.asVoid),
+                isAlive: Effect.succeed(true),
+                acpTurn: {
+                  nativeTurnId: `${resolvedSessionId}:turn:106`,
+                  nextAssistantSegment: 6,
+                  nextReasoningSegment: 1,
+                  nextUserSegment: 0,
+                  assistant: {
+                    nativeItemId: `${resolvedSessionId}:turn:106:assistant:5`,
+                    startedAt: preRestartStartedAt,
+                    sourceMessageId: null,
+                    text: "Waiting reactively:\n\n- [PR 1A: Land MoE](t3-thread",
+                  },
+                  itemOrdinals: [
+                    [`${resolvedSessionId}:turn:106:assistant:5`, 42],
+                    [`${resolvedSessionId}:tool:tool-kept-1`, 43],
+                  ],
+                  openTools: [
+                    {
+                      toolCallId: "tool-kept-1",
+                      kind: "execute",
+                      title: "Running MoE test suite",
+                      status: "inProgress",
+                      command: "pytest moe",
+                      data: { command: "pytest moe" },
+                      startedAt: preRestartStartedAt,
+                    },
+                  ],
+                },
+              }),
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    sessionUpdateHandler = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                prompt: (_payload, promptOptions) =>
+                  (promptOptions?.dispatched === undefined
+                    ? Effect.void
+                    : Deferred.succeed(promptOptions.dispatched, undefined)
+                  ).pipe(
+                    Effect.andThen(Deferred.succeed(promptAdopted, undefined)),
+                    Effect.andThen(Deferred.await(promptGate)),
+                  ),
+              }),
+            }),
+          },
+        });
+
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        resolvedSessionId = providerThread.nativeThreadRef!.nativeId!;
+
+        const eventsFiber = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+
+        yield* runtime.startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 106,
+            messageText: "Original user prompt",
+          }),
+          keptHandover: true,
+        });
+        yield* Deferred.await(released);
+        yield* Deferred.await(promptAdopted);
+
+        // Post-restart chunks finish the split markdown link and complete the pre-restart tool call.
+        yield* sessionUpdateHandler!({
+          sessionId: resolvedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "144-4cd48a7a8e4d/thread:delegated-task)",
+            },
+          },
+        });
+        yield* sessionUpdateHandler!({
+          sessionId: resolvedSessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tool-kept-1",
+            status: "completed",
+            rawOutput: { output: "288/288 passed" },
+          },
+        });
+        yield* Deferred.succeed(promptGate, { stopReason: "end_turn" });
+        const events = Array.from(yield* Fiber.join(eventsFiber));
+
+        const scopedItemId = acpScopedNativeId(
+          instanceId,
+          `${resolvedSessionId}:turn:106:assistant:5`,
+        );
+        const scopedTurnId = acpScopedNativeId(instanceId, `${resolvedSessionId}:turn:106`);
+        const expectedMessageId = idAllocator.derive.messageFromProviderItem({
+          driver: ACP_TEST_DRIVER,
+          nativeItemId: scopedItemId,
+        });
+        const expectedTurnItemId = idAllocator.derive.turnItemFromProviderItem({
+          driver: ACP_TEST_DRIVER,
+          nativeItemId: scopedItemId,
+        });
+        const expectedProviderTurnId = idAllocator.derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: scopedTurnId,
+        });
+
+        const assistantMessages = events.flatMap((event) =>
+          event.type === "message.updated" && event.message.role === "assistant"
+            ? [event.message]
+            : [],
+        );
+        assert.isNotEmpty(assistantMessages);
+        assert.equal(assistantMessages.at(-1)?.id, expectedMessageId);
+        assert.equal(
+          assistantMessages.at(-1)?.text,
+          "Waiting reactively:\n\n- [PR 1A: Land MoE](t3-thread144-4cd48a7a8e4d/thread:delegated-task)",
+        );
+
+        const assistantItems = events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.isNotEmpty(assistantItems);
+        assert.equal(assistantItems.at(-1)?.id, expectedTurnItemId);
+        assert.equal(assistantItems.at(-1)?.providerTurnId, expectedProviderTurnId);
+        assert.equal(assistantItems.at(-1)?.ordinal, 42);
+
+        const completedToolItems = events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "command_execution" &&
+          event.turnItem.status === "completed"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.isNotEmpty(completedToolItems);
+        assert.equal(completedToolItems.at(-1)?.title, "Running MoE test suite");
+        assert.equal(completedToolItems.at(-1)?.ordinal, 43);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live(
+    "reports between-turns background work in sessionActivity and restores it on idle resumeThread",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        let capturedActivity: Effect.Effect<unknown> | undefined;
+        let releasedSessionId: ProviderSessionId | undefined;
+        const instanceId = ProviderInstanceId.make("acp-test-idle-bg-activity");
+        const threadId = ThreadId.make("thread-acp-idle-bg-activity");
+        const providerSessionId = ProviderSessionId.make("session-acp-idle-bg-activity");
+
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          continuationRequests: { offer: () => Effect.void },
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            followAgentWorkState: true,
+            releaseIdleKeptSession: (sid) => {
+              releasedSessionId = sid;
+              return { acpRunningBackgroundTaskIds: ["bg-restored-1"] };
+            },
+            makeRuntime: (runtimeInput) => {
+              capturedActivity = runtimeInput.session?.activity;
+              return makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+              })(runtimeInput);
+            },
+          },
+        });
+
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        yield* runtime.resumeThread({
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(releasedSessionId, providerSessionId);
+        assert.isDefined(capturedActivity);
+        const activity = (yield* capturedActivity!) as {
+          readonly busy: boolean;
+          readonly continueRun?: boolean;
+          readonly acpRunningBackgroundTaskIds?: ReadonlyArray<string>;
+        };
+        assert.equal(activity.busy, true);
+        assert.equal(activity.continueRun, false);
+        assert.deepEqual(activity.acpRunningBackgroundTaskIds, ["bg-restored-1"]);
       }).pipe(Effect.provide(layerTest)),
   );
 });

@@ -598,8 +598,12 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           yield* writeMetadata(LEGACY_RECEIPTS_THROUGH, legacy.legacyReceiptsThrough, now);
         }
 
-        const freelistRows = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-        const pageSizeRows = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
+        const freelistRows = yield* sql<{
+          readonly freelist_count: number;
+        }>`PRAGMA freelist_count`.pipe(NodeSqliteClient.readOnly);
+        const pageSizeRows = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`.pipe(
+          NodeSqliteClient.readOnly,
+        );
         const reclaimableBytes =
           (freelistRows[0]?.freelist_count ?? 0) * (pageSizeRows[0]?.page_size ?? 0);
 

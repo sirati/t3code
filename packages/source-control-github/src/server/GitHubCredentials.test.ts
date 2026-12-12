@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "@effect/vitest"
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient } from "effect/http";
@@ -13,6 +14,7 @@ import {
   SecretProviderId,
   SecretProviderKind,
   VcsProcessTimeoutError,
+  VcsProcessSpawnError,
 } from "@t3tools/contracts";
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
@@ -295,4 +297,64 @@ describe("GitHubCredentials", () => {
       expect(calls).toEqual([]);
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect(
+    "caches a missing gh CLI longer than 10 seconds while still honoring saved tokens",
+    () => {
+      let spawns = 0;
+      const layer = GitHubCredentials.layer.pipe(
+        Layer.provideMerge(
+          TestSourceControlHost.layer({
+            settings: DEFAULT_SERVER_SETTINGS,
+            process: {
+              run: ({ operation, command, cwd }) => {
+                spawns += 1;
+                return Effect.fail(
+                  new VcsProcessSpawnError({
+                    operation,
+                    command,
+                    cwd,
+                    cause: PlatformError.systemError({
+                      _tag: "NotFound",
+                      module: "ChildProcess",
+                      method: "spawn",
+                      pathOrDescriptor: command,
+                    }),
+                  }),
+                );
+              },
+            },
+          }),
+        ),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(FileSystem.layerNoop({})),
+        Layer.provide(
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make((request) => Effect.die(`Unexpected request to ${request.url}`)),
+          ),
+        ),
+      );
+      return Effect.gen(function* () {
+        const credentials = yield* GitHubCredentials.GitHubCredentials;
+        const settings = yield* TestSourceControlHost.TestSourceControlHostSettings;
+        expect((yield* Effect.flip(credentials.get("github.com")))._tag).toBe(
+          "GitHubCliMissingError",
+        );
+        expect(spawns).toBe(1);
+
+        yield* TestClock.adjust("1 minute");
+        expect((yield* Effect.flip(credentials.get("github.com")))._tag).toBe(
+          "GitHubCliMissingError",
+        );
+        expect(spawns).toBe(1);
+
+        yield* settings.update({
+          sourceControlHosts: { github: { tokens: { "github.com": "saved-token" } } },
+        });
+        expect(Redacted.value((yield* credentials.get("github.com")).token)).toBe("saved-token");
+        expect(spawns).toBe(1);
+      }).pipe(Effect.provide(layer));
+    },
+  );
 });

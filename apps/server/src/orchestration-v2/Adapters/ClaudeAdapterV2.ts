@@ -2018,7 +2018,9 @@ export const layerQueryRunner: Layer.Layer<
       };
       // With a keeper, the CLI runs under it and can outlive this server; a kept one is reattached.
       const keeperPath = input.untracked ? undefined : sessionKeeper?.keeperPath;
-      const reattach = input.untracked ? undefined : sessionKeeper?.takeReattach(input.providerSessionId);
+      const reattach = input.untracked
+        ? undefined
+        : sessionKeeper?.takeReattach(input.providerSessionId);
       const keeperSocket = reattach?.socket ?? sessionKeeper?.socketFor(input.providerSessionId);
       // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
       const binaryPath = queryOptions.pathToClaudeCodeExecutable;
@@ -18246,3 +18248,4 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       ),
     ),
 );
+

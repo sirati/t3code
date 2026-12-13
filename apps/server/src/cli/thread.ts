@@ -1,5 +1,6 @@
 import {
   AuthThreadNotifyScope,
+  AuthThreadTitleReadScope,
   ThreadNotification,
   ModelSelection,
   NonNegativeInt,
@@ -1244,6 +1245,62 @@ const threadNotifyCommand = Command.make("notify", {
   ),
 );
 
+const threadTitleCommand = Command.make("title", {
+  ...projectLocationFlags,
+  thread: threadArgument,
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription(
+    "Print a thread's title by ID, including its parent thread when it is a subagent.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const threadId = yield* decodeThreadId(flags.thread);
+      const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+        quietLogs: flags.json,
+      });
+      const running = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
+      if (Option.isNone(running))
+        return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
+      const origin = running.value.origin;
+      const result = yield* RunningServer.serverClient(origin, [AuthThreadTitleReadScope]).pipe(
+        Effect.flatMap((client) =>
+          client.orchestration.threadTitle({ headers: {}, params: { threadId } }),
+        ),
+        Effect.timeout("30 seconds"),
+        Effect.scoped,
+        Effect.provide(
+          Layer.merge(
+            FetchHttpClient.layer,
+            EnvironmentAuth.layerRuntime.pipe(
+              Layer.provide(ServerConfig.layer(config)),
+              Layer.provide(
+                Layer.succeed(References.MinimumLogLevel, flags.json ? "Error" : config.logLevel),
+              ),
+            ),
+          ),
+        ),
+        Effect.mapError(
+          (cause) =>
+            new ThreadUsageError({
+              detail: cause instanceof Error ? cause.message : "Could not read the thread title.",
+              cause,
+            }),
+        ),
+      );
+      if (flags.json) return yield* printJson(result);
+      yield* Console.log(result.title);
+      if (result.parent !== null) {
+        const location =
+          result.parent.environmentId === undefined ? "" : ` @ ${result.parent.environmentId}`;
+        yield* Console.log(
+          `parent: ${result.parent.title ?? "(unavailable)"} (${result.parent.threadId}${location})`,
+        );
+      }
+    }).pipe(reportThreadErrors),
+  ),
+);
+
 const threadSendCommand = Command.make("send", {
   ...projectLocationFlags,
   thread: threadArgument,
@@ -1425,6 +1482,7 @@ export const threadCommand = Command.make("thread").pipe(
   Command.withSubcommands([
     threadIdCommand,
     threadNotifyCommand,
+    threadTitleCommand,
     threadListCommand,
     threadStartCommand,
     threadSendCommand,

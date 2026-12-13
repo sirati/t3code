@@ -63,6 +63,7 @@ import {
 import {
   DpopFailureReason,
   AuthSessionId,
+  EnvironmentId,
   ForwardCompatibleOptional,
   ThreadId,
   TrimmedNonEmptyString,
@@ -192,6 +193,7 @@ export const EnvironmentInternalErrorReason = Schema.Literals([
   "project_snapshot_failed",
   "project_mutation_failed",
   "orchestration_notification_failed",
+  "orchestration_thread_title_failed",
   "orchestration_snapshot_failed",
   "orchestration_thread_snapshot_failed",
   "orchestration_thread_bounded_snapshot_failed",
@@ -834,6 +836,21 @@ export const ThreadNotification = Schema.Struct({
 });
 export type ThreadNotification = typeof ThreadNotification.Type;
 
+export const ThreadTitleParent = Schema.Struct({
+  threadId: ThreadId,
+  title: Schema.NullOr(Schema.String),
+  environmentId: Schema.optionalKey(EnvironmentId),
+});
+export type ThreadTitleParent = typeof ThreadTitleParent.Type;
+
+export const ThreadTitleInfo = Schema.Struct({
+  threadId: ThreadId,
+  title: Schema.String,
+  isSubagent: Schema.Boolean,
+  parent: Schema.NullOr(ThreadTitleParent),
+});
+export type ThreadTitleInfo = typeof ThreadTitleInfo.Type;
+
 class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
   .add(
     HttpApiEndpoint.post("notifyThread", "/api/orchestration/threads/:threadId/messages", {
@@ -842,6 +859,14 @@ class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
       payload: ThreadNotification,
       success: OrchestratorMcpThreadSendResult,
       error: EnvironmentOrchestrationThreadHistoryErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("threadTitle", "/api/orchestration/threads/:threadId/title", {
+      headers: OptionalBearerHeaders,
+      params: EnvironmentOrchestrationThreadSnapshotParams,
+      success: ThreadTitleInfo,
+      error: EnvironmentOrchestrationThreadSnapshotErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

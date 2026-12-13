@@ -9,6 +9,7 @@ import {
   AgentFeedbackMode,
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
   MAX_WORKFLOW_SKIPPED_RUNS_KEPT,
+  type ProviderInstanceId,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
 
@@ -34,6 +35,7 @@ import {
 } from "./useScopedSettings";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { firstManagedDenial, usePrimaryManagedPolicy } from "~/state/managedPolicy";
+import { useEnvironmentProviders } from "~/state/environments";
 import { threadPopoutsSupported } from "~/threadPopoutStore";
 
 /** Features still settling in. */
@@ -49,6 +51,7 @@ export function LabsSettingsPanel() {
         {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
         <WorkflowsRow />
         <WorkflowSkippedRunsRow />
+        <TriageModelRow />
         <BackgroundCompactionRow />
         <McpGatewayRow />
         <SimlockHostsRow />
@@ -485,6 +488,106 @@ function AgentFeedbackRow() {
             {AGENT_FEEDBACK_MODES.map((mode) => (
               <SelectItem key={mode} hideIndicator value={mode}>
                 {m(AGENT_FEEDBACK_MODE_LABELS[mode])}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      }
+    />
+  );
+}
+
+const AUTO_TRIAGE_VALUE = "__auto__";
+
+function TriageModelRow() {
+  const searchableSetting = useSearchableSetting();
+  const { scope, connectedEnvironments } = useSettingsScope();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const providersByEnvironment = useEnvironmentProviders();
+  const gt = useGT();
+  const mixed = useScopedSettingsMixed(["triageModelSelection"]);
+
+  if (scope.kind === "project" || scope.kind === "checkout" || connectedEnvironments.length === 0) {
+    return null;
+  }
+
+  const options: Array<{
+    readonly value: string;
+    readonly instanceId: ProviderInstanceId;
+    readonly model: string;
+    readonly label: string;
+  }> = [];
+  const seen = new Set<string>();
+  for (const env of connectedEnvironments) {
+    const providers = providersByEnvironment.get(env.environmentId) ?? [];
+    for (const provider of providers) {
+      for (const model of provider.models) {
+        const key = `${provider.instanceId}::${model.slug}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        options.push({
+          value: key,
+          instanceId: provider.instanceId,
+          model: model.slug,
+          label: `${provider.displayName ?? provider.driver} / ${model.name || model.slug}`,
+        });
+      }
+    }
+  }
+
+  const currentSelection = settings.triageModelSelection;
+  const currentValue = mixed
+    ? null
+    : currentSelection
+      ? `${currentSelection.instanceId}::${currentSelection.model}`
+      : AUTO_TRIAGE_VALUE;
+
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("triage-model")}
+      settingKeys={["triageModelSelection"]}
+      description={gt`Lightweight model used by Agent City Postbox helpers and the Main vs Open Research router. Includes hidden fast models like gemini-4-hydrogen.`}
+      control={
+        <Select
+          value={currentValue}
+          onValueChange={(nextValue) => {
+            if (nextValue === null || nextValue === AUTO_TRIAGE_VALUE) {
+              updateSettings({ triageModelSelection: null });
+              return;
+            }
+            const found = options.find((opt) => opt.value === nextValue);
+            if (found) {
+              updateSettings({
+                triageModelSelection: {
+                  instanceId: found.instanceId,
+                  model: found.model,
+                },
+              });
+            }
+          }}
+        >
+          <SelectTrigger
+            size="sm"
+            className="w-full sm:w-56"
+            aria-label={gt`Postbox and router triage model`}
+          >
+            <SelectValue>
+              {(value: string | null) => {
+                if (value === null) return gt`Mixed`;
+                if (value === AUTO_TRIAGE_VALUE) return gt`Automatic (lightweight)`;
+                return options.find((opt) => opt.value === value)?.label ?? value;
+              }}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            <SelectItem hideIndicator value={AUTO_TRIAGE_VALUE}>
+              {gt`Automatic (lightweight)`}
+            </SelectItem>
+            {options.map((opt) => (
+              <SelectItem key={opt.value} hideIndicator value={opt.value}>
+                {opt.label}
               </SelectItem>
             ))}
           </SelectPopup>

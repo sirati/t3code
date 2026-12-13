@@ -118,5 +118,64 @@ export class WorkflowAgents extends Context.Service<
       },
       options?: { readonly once?: boolean },
     ) => Effect.Effect<"stopped" | "ended", WorkflowAgentError>;
+    readonly fork?: (input: {
+      readonly sourceThreadId: string;
+      readonly title?: string | undefined;
+      readonly role?: string | undefined;
+      readonly sourceRole?: string | undefined;
+      readonly prelude?: string | undefined;
+      readonly message?: string | undefined;
+      readonly compact?: boolean | undefined;
+      readonly compactInstructions?: string | undefined;
+      readonly askSourceToListPreserved?: boolean | undefined;
+      readonly sideChat?: boolean | undefined;
+      readonly model?: AgentModel | undefined;
+    }) => Effect.Effect<
+      {
+        readonly threadId: string;
+        readonly compacted: boolean;
+        readonly turnId?: string | undefined;
+      },
+      WorkflowAgentError
+    >;
+    readonly compact?: (input: {
+      readonly threadId: string;
+      readonly instructions?: string | undefined;
+    }) => Effect.Effect<
+      { readonly threadId: string; readonly compacted: boolean; readonly strategy: string },
+      WorkflowAgentError
+    >;
+    readonly forkLoop?: (input: {
+      readonly baseThreadId: string;
+      readonly taskPrompt: string;
+      readonly reflectionPrompt?: string | undefined;
+      readonly title?: string | undefined;
+      readonly model?: AgentModel | undefined;
+    }) => Effect.Effect<
+      {
+        readonly baseThreadId: string;
+        readonly forkThreadId: string;
+        readonly taskReply: string;
+        readonly hasNewInfo: boolean;
+        readonly appendedNote: string | null;
+      },
+      WorkflowAgentError
+    >;
+    readonly postbox?: (input: {
+      readonly toThreadId: string;
+      readonly fromThreadId?: string | undefined;
+      readonly postboxId?: string | undefined;
+      readonly subject?: string | undefined;
+      readonly body: string;
+      readonly bypassTriage?: boolean | undefined;
+    }) => Effect.Effect<
+      {
+        readonly messageId: string;
+        readonly delivered: boolean;
+        readonly triageAction: string | null;
+        readonly triageSummary: string | null;
+      },
+      WorkflowAgentError
+    >;
   }
 >()("t3/workflows/WorkflowAgents") {}

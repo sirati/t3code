@@ -103,6 +103,7 @@ export function withCreationProvenance(
         delegatedFrom: _delegatedFrom,
         initialMessage: _initialMessage,
         workflowRun: _workflowRun,
+        subagentParent: _subagentParent,
         ...rest
       } = command;
       return { ...rest, ...provenance };

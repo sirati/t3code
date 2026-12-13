@@ -89,3 +89,35 @@ with urllib.request.urlopen(request, timeout=30) as response:
 Use the server's base URL for `T3_URL`. The default `auto` mode starts an idle thread, steers a running turn when possible, or queues the warning. A pending question or approval stays unanswered. Use `queue` for a new turn or `steer` to require an active target. The CLI accepts the same modes through `--mode`.
 
 Messages carry an `[External notification]` prefix. A successful response includes `threadId`, `messageId`, `runId`, `status`, and `delivery`. Acceptance does not guarantee that the agent has read the warning. For retries, reuse the same optional `clientRequestId` and message within a thread. Use a different ID for each distinct event. Messages are limited to 32,768 characters and request IDs to 256.
+
+### Look up a thread title by ID
+
+Use the `threads:read-title` scope to resolve a thread's title without granting transcript access. If the thread is a subagent, the response also identifies its parent thread and parent title.
+
+On the server host:
+
+```sh
+t3 thread title "$thread_id" --json
+```
+
+For an external service, issue a bearer token with `--scope threads:read-title` (or repeat `--scope` to combine it with `threads:notify`):
+
+```sh
+t3 auth session issue --scope threads:read-title --label build-checks --ttl 30d --token-only
+```
+
+Then query `GET /api/orchestration/threads/{threadId}/title` with `Authorization: Bearer <token>`:
+
+```json
+{
+  "threadId": "subagent-1",
+  "title": "Run parser tests",
+  "isSubagent": true,
+  "parent": {
+    "threadId": "parent-1",
+    "title": "Fix parser regression"
+  }
+}
+```
+
+For top-level or forked threads, `isSubagent` is `false` and `parent` is `null`. For cross-environment delegated subagents, `parent` also includes `environmentId`.

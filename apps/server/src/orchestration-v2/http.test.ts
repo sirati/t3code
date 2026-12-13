@@ -36,6 +36,7 @@ import {
   ProviderThreadId,
   RunId,
   ThreadId,
+  ThreadTitleInfo,
   TurnItemId,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
@@ -82,6 +83,7 @@ class TranscriptTestApi extends HttpApi.make("environment").add(
   EnvironmentHttpApi.groups.orchestration,
 ) {}
 const decodeReceipt = Schema.decodeUnknownEffect(OrchestratorMcpThreadSendResult);
+const decodeThreadTitle = Schema.decodeUnknownEffect(ThreadTitleInfo);
 const decodeTranscript = Schema.decodeUnknownEffect(
   Schema.toCodecJson(OrchestrationV2ThreadTranscript),
 );
@@ -157,7 +159,7 @@ const rolledBackRun = Schema.decodeSync(OrchestrationV2Run)({
 
 // Exercise the HTTP routes against real stores with a selectable session grant.
 const serveOrchestrationHttp = (
-  allowed: () => boolean | "notify",
+  allowed: () => boolean | "notify" | "read-title",
   getThreadSnapshot?: ThreadManagementService.ThreadManagementServiceShape["getThreadSnapshot"],
 ) =>
   Effect.gen(function* () {
@@ -216,9 +218,11 @@ const serveOrchestrationHttp = (
                 scopes: new Set<AuthEnvironmentScope>(
                   allowed() === "notify"
                     ? ["threads:notify"]
-                    : allowed()
-                      ? ["orchestration:read"]
-                      : [],
+                    : allowed() === "read-title"
+                      ? ["threads:read-title"]
+                      : allowed()
+                        ? ["orchestration:read"]
+                        : [],
                 ),
               }),
             ),
@@ -289,6 +293,197 @@ it.effect("accepts a warning once, keeps read access separate and never runs sla
       "[External notification] build failed",
     ]);
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "returns thread titles and subagent parent info only for threads:read-title without transcript access",
+  () =>
+    Effect.gen(function* () {
+      let grant: boolean | "notify" | "read-title" = true;
+      const { handler, eventSink } = yield* serveOrchestrationHttp(() => grant);
+      const localSubagentId = ThreadId.make("subagent-local");
+      const orphanSubagentId = ThreadId.make("subagent-orphan");
+      const deletedParentId = ThreadId.make("deleted-parent");
+      const remoteSubagentId = ThreadId.make("subagent-remote");
+      const forkedThreadId = ThreadId.make("forked-thread");
+      const remoteEnvId = EnvironmentId.make("remote-host");
+      const remoteParentId = ThreadId.make("remote-parent");
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("create-local-subagent"),
+            type: "thread.created" as const,
+            threadId: localSubagentId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: localSubagentId,
+              title: "Local worker",
+              lineage: {
+                rootThreadId: thread.id,
+                parentThreadId: thread.id,
+                relationshipToParent: "subagent" as const,
+              },
+            },
+          },
+          {
+            id: EventId.make("create-deleted-parent"),
+            type: "thread.created" as const,
+            threadId: deletedParentId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: deletedParentId,
+              title: "Gone parent",
+              lineage: {
+                rootThreadId: deletedParentId,
+                parentThreadId: null,
+                relationshipToParent: null,
+              },
+              deletedAt: now,
+            },
+          },
+          {
+            id: EventId.make("create-orphan-subagent"),
+            type: "thread.created" as const,
+            threadId: orphanSubagentId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: orphanSubagentId,
+              title: "Orphan worker",
+              lineage: {
+                rootThreadId: deletedParentId,
+                parentThreadId: deletedParentId,
+                relationshipToParent: "subagent" as const,
+              },
+            },
+          },
+          {
+            id: EventId.make("create-remote-subagent"),
+            type: "thread.created" as const,
+            threadId: remoteSubagentId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: remoteSubagentId,
+              title: "Remote worker",
+              lineage: {
+                rootThreadId: remoteSubagentId,
+                parentThreadId: null,
+                relationshipToParent: null,
+              },
+              delegatedFrom: {
+                environmentId: remoteEnvId,
+                threadId: remoteParentId,
+                title: "Coordinator on laptop",
+              },
+            },
+          },
+          {
+            id: EventId.make("create-forked-thread"),
+            type: "thread.created" as const,
+            threadId: forkedThreadId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              id: forkedThreadId,
+              title: "Forked branch",
+              lineage: {
+                rootThreadId: thread.id,
+                parentThreadId: thread.id,
+                relationshipToParent: "fork" as const,
+              },
+            },
+          },
+        ],
+      });
+
+      const getTitle = (id: ThreadId) =>
+        Effect.promise(() =>
+          handler(new Request(`http://localhost/api/orchestration/threads/${id}/title`)),
+        );
+
+      // orchestration:read, threads:notify, and empty grants are all refused on /title.
+      expect((yield* getTitle(thread.id)).status).toBe(403);
+      grant = "notify";
+      expect((yield* getTitle(thread.id)).status).toBe(403);
+      grant = false;
+      expect((yield* getTitle(thread.id)).status).toBe(403);
+
+      // threads:read-title allows /title, while keeping /transcript and /messages forbidden.
+      grant = "read-title";
+      const transcript = yield* Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${thread.id}/transcript`, {
+            headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+          }),
+        ),
+      );
+      expect(transcript.status).toBe(403);
+      const notify = yield* Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${thread.id}/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ message: "warning" }),
+          }),
+        ),
+      );
+      expect(notify.status).toBe(403);
+
+      expect((yield* getTitle(ThreadId.make("unknown"))).status).toBe(404);
+      expect((yield* getTitle(deletedParentId)).status).toBe(404);
+
+      const rootResponse = yield* getTitle(thread.id);
+      expect(rootResponse.status).toBe(200);
+      expect(yield* decodeThreadTitle(yield* Effect.promise(() => rootResponse.json()))).toEqual({
+        threadId: thread.id,
+        title: thread.title,
+        isSubagent: false,
+        parent: null,
+      });
+
+      const forkResponse = yield* getTitle(forkedThreadId);
+      expect(forkResponse.status).toBe(200);
+      expect(yield* decodeThreadTitle(yield* Effect.promise(() => forkResponse.json()))).toEqual({
+        threadId: forkedThreadId,
+        title: "Forked branch",
+        isSubagent: false,
+        parent: null,
+      });
+
+      const localResponse = yield* getTitle(localSubagentId);
+      expect(localResponse.status).toBe(200);
+      expect(yield* decodeThreadTitle(yield* Effect.promise(() => localResponse.json()))).toEqual({
+        threadId: localSubagentId,
+        title: "Local worker",
+        isSubagent: true,
+        parent: { threadId: thread.id, title: thread.title },
+      });
+
+      const orphanResponse = yield* getTitle(orphanSubagentId);
+      expect(orphanResponse.status).toBe(200);
+      expect(yield* decodeThreadTitle(yield* Effect.promise(() => orphanResponse.json()))).toEqual({
+        threadId: orphanSubagentId,
+        title: "Orphan worker",
+        isSubagent: true,
+        parent: { threadId: deletedParentId, title: null },
+      });
+
+      const remoteResponse = yield* getTitle(remoteSubagentId);
+      expect(remoteResponse.status).toBe(200);
+      expect(yield* decodeThreadTitle(yield* Effect.promise(() => remoteResponse.json()))).toEqual({
+        threadId: remoteSubagentId,
+        title: "Remote worker",
+        isSubagent: true,
+        parent: {
+          threadId: remoteParentId,
+          title: "Coordinator on laptop",
+          environmentId: remoteEnvId,
+        },
+      });
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect("exports full history with size, scope, and missing-thread checks", () =>

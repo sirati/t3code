@@ -1,9 +1,12 @@
 import {
   AuthOrchestrationReadScope,
   AuthThreadNotifyScope,
+  AuthThreadTitleReadScope,
   EnvironmentHttpApi,
   OrchestrationV2ThreadBoundedSnapshot,
+  isDelegatedAppThread,
   type OrchestrationProjectShell,
+  type ThreadTitleParent,
 } from "@t3tools/contracts";
 import { dedupeHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -257,6 +260,49 @@ export const layer = HttpApiBuilder.group(
           if (result.kind === "unavailable")
             return yield* failEnvironmentInvalidRequest("thread_not_sendable");
           return result.receipt;
+        }),
+      )
+      .handle(
+        "threadTitle",
+        Effect.fn("environment.orchestration.threadTitle")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthThreadTitleReadScope);
+          const target = yield* threadManagement
+            .getThreadShell(args.params.threadId)
+            .pipe(
+              Effect.catch((error) =>
+                failEnvironmentInternal("orchestration_thread_title_failed", error),
+              ),
+            );
+          if (!target) return yield* failEnvironmentNotFound("thread_not_found");
+          const isSubagent = isDelegatedAppThread(target);
+          let parent: ThreadTitleParent | null = null;
+          if (target.lineage.relationshipToParent === "subagent" && target.lineage.parentThreadId) {
+            const parentThreadId = target.lineage.parentThreadId;
+            const titles = yield* threadManagement
+              .getThreadTitles([parentThreadId])
+              .pipe(
+                Effect.catch((error) =>
+                  failEnvironmentInternal("orchestration_thread_title_failed", error),
+                ),
+              );
+            parent = {
+              threadId: parentThreadId,
+              title: titles[parentThreadId] ?? null,
+            };
+          } else if (target.delegatedFrom != null) {
+            parent = {
+              threadId: target.delegatedFrom.threadId,
+              title: target.delegatedFrom.title,
+              environmentId: target.delegatedFrom.environmentId,
+            };
+          }
+          return {
+            threadId: target.id,
+            title: target.title,
+            isSubagent,
+            parent,
+          };
         }),
       )
       .handle(

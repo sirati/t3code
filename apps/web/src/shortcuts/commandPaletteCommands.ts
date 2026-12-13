@@ -14,7 +14,7 @@ import { getThemeSnapshot, setAppearanceMode } from "../hooks/useTheme";
 import { m } from "../i18n/messages";
 import { isRightPanelOpen, selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { type CommandHandler, type CommandScopeOptions, registerCommands } from "./dispatcher";
-import { installDoubleSpaceShortcut } from "./doubleSpaceShortcut";
+import { installDoubleShiftShortcut } from "./doubleShiftShortcut";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { resolveThreadRouteTarget } from "../threadRoutes";
 
@@ -144,10 +144,10 @@ export function installCommandPaletteCommands(
     },
   );
 
-  const disposeDoubleSpace = installDoubleSpaceShortcut();
+  const disposeDoubleShift = installDoubleShiftShortcut();
 
   return () => {
-    disposeDoubleSpace();
+    disposeDoubleShift();
     disposeEscape();
     disposeCommands();
   };

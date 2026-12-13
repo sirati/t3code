@@ -22,7 +22,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../test/render";
 import { useCommandPaletteStore } from "../commandPaletteStore";
 import { environmentCatalog } from "../connection/catalog";
-import { installDoubleSpaceShortcut } from "../shortcuts/doubleSpaceShortcut";
+import { installDoubleShiftShortcut } from "../shortcuts/doubleShiftShortcut";
 import {
   primaryServerKeybindingsAtom,
   primaryServerProvidersAtom,
@@ -169,12 +169,21 @@ function createTestRegistry() {
   return registry;
 }
 
-describe("ThreadQuickSearch double-Space workflow", () => {
-  it("opens on double-Space, filters live with title-first order, navigates with arrows and Enter, and closes on Escape", async () => {
+async function doubleTapShift(advance: (ms: number) => void) {
+  await userEvent.keyboard("{Shift}");
+  advance(90);
+  await userEvent.keyboard("{Shift}");
+}
+
+describe("ThreadQuickSearch double-Shift workflow", () => {
+  it("toggles on double-Shift, filters live with title-first order, navigates with arrows and Enter, and closes on Shift-Shift or Escape", async () => {
     useCommandPaletteStore.setState(useCommandPaletteStore.getInitialState(), true);
     const registry = createTestRegistry();
     let clock = 1000;
-    const dispose = installDoubleSpaceShortcut({ now: () => clock });
+    const advance = (ms: number) => {
+      clock += ms;
+    };
+    const dispose = installDoubleShiftShortcut({ now: () => clock });
     using _cleanup = {
       [Symbol.dispose]() {
         dispose();
@@ -193,9 +202,7 @@ describe("ThreadQuickSearch double-Space workflow", () => {
     );
 
     (screen.getByTestId("workspace").element() as HTMLElement).focus();
-    await userEvent.keyboard(" ");
-    clock += 120;
-    await userEvent.keyboard(" ");
+    await doubleTapShift(advance);
 
     const dialog = page.getByTestId("thread-quick-search");
     await expect.element(dialog).toBeVisible();
@@ -204,8 +211,8 @@ describe("ThreadQuickSearch double-Space workflow", () => {
     await expect.element(searchInput).toHaveFocus();
     await expect.element(searchInput).toHaveValue("");
 
-    // Typing updates results live with direct title matches ahead of branch-only matches.
-    await userEvent.keyboard("gpu watchman");
+    // Typing uppercase characters with Shift updates results live without closing the overlay.
+    await userEvent.keyboard("GPU watchman");
     await expect.element(page.getByText("Refactor auth scopes")).not.toBeInTheDocument();
     await expect.element(page.getByText("Fix GPU watchman")).toBeVisible();
     await expect.element(page.getByText("General maintenance")).toBeVisible();
@@ -221,12 +228,21 @@ describe("ThreadQuickSearch double-Space workflow", () => {
     await expect.element(dialog).not.toBeInTheDocument();
     expect(screen.router?.state.location.pathname).toBe("/local/thread-gpu-branch");
 
-    // Re-open with double-Space and confirm Escape closes directly without switching to Command Palette.
-    clock += 500;
+    // Re-open with double-Shift and confirm pressing Shift-Shift again closes it.
+    advance(500);
     (screen.getByTestId("workspace").element() as HTMLElement).focus();
-    await userEvent.keyboard(" ");
-    clock += 100;
-    await userEvent.keyboard(" ");
+    await doubleTapShift(advance);
+    await expect.element(dialog).toBeVisible();
+
+    advance(500);
+    await doubleTapShift(advance);
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(useCommandPaletteStore.getState().open).toBe(false);
+
+    // Re-open with double-Shift and confirm Escape also closes directly.
+    advance(500);
+    (screen.getByTestId("workspace").element() as HTMLElement).focus();
+    await doubleTapShift(advance);
     await expect.element(dialog).toBeVisible();
 
     await userEvent.keyboard("{Escape}");
@@ -234,11 +250,14 @@ describe("ThreadQuickSearch double-Space workflow", () => {
     expect(useCommandPaletteStore.getState().open).toBe(false);
   });
 
-  it("opens from the chat composer while stripping the stray space, and ignores non-composer inputs and terminals", async () => {
+  it("opens from the chat composer without changing text, and ignores double-Space, terminals, and keybinding capture", async () => {
     useCommandPaletteStore.setState(useCommandPaletteStore.getInitialState(), true);
     const registry = createTestRegistry();
     let clock = 2000;
-    const dispose = installDoubleSpaceShortcut({ now: () => clock });
+    const advance = (ms: number) => {
+      clock += ms;
+    };
+    const dispose = installDoubleShiftShortcut({ now: () => clock });
     using _cleanup = {
       [Symbol.dispose]() {
         dispose();
@@ -254,39 +273,17 @@ describe("ThreadQuickSearch double-Space workflow", () => {
               hello
             </div>
           </div>
-          <input aria-label="Sidebar search" defaultValue="abc" />
           <div data-terminal-owner="drawer">
             <textarea aria-label="Terminal input" defaultValue="" />
           </div>
+          <button type="button" data-keybinding-capture="" aria-label="Shortcut recorder">
+            Press shortcut
+          </button>
         </CommandPalette>
       </RegistryContext>,
     );
 
-    // Non-composer input must not trigger quick thread search.
-    const sidebarInput = screen
-      .getByRole("textbox", { name: "Sidebar search" })
-      .element() as HTMLInputElement;
-    sidebarInput.focus();
-    sidebarInput.setSelectionRange(3, 3);
-    await userEvent.keyboard(" ");
-    clock += 80;
-    await userEvent.keyboard(" ");
-    expect(useCommandPaletteStore.getState().open).toBe(false);
-    expect(sidebarInput.value).toBe("abc  ");
-
-    // Terminal input must not trigger quick thread search.
-    clock += 500;
-    const terminalInput = screen
-      .getByRole("textbox", { name: "Terminal input" })
-      .element() as HTMLTextAreaElement;
-    terminalInput.focus();
-    await userEvent.keyboard(" ");
-    clock += 80;
-    await userEvent.keyboard(" ");
-    expect(useCommandPaletteStore.getState().open).toBe(false);
-
-    // Chat composer triggers quick thread search and removes the single stray space from tap 1.
-    clock += 500;
+    // Double-Space must no longer trigger quick thread search.
     const composer = screen.getByTestId("composer-editor").element() as HTMLElement;
     composer.focus();
     const range = document.createRange();
@@ -295,12 +292,39 @@ describe("ThreadQuickSearch double-Space workflow", () => {
     const selection = window.getSelection()!;
     selection.removeAllRanges();
     selection.addRange(range);
-
     await userEvent.keyboard(" ");
-    clock += 90;
+    advance(80);
     await userEvent.keyboard(" ");
+    expect(useCommandPaletteStore.getState().open).toBe(false);
+    expect(composer.textContent?.replaceAll("\u00a0", " ")).toBe("hello  ");
 
+    // Terminal input must not trigger quick thread search.
+    advance(500);
+    const terminalInput = screen
+      .getByRole("textbox", { name: "Terminal input" })
+      .element() as HTMLTextAreaElement;
+    terminalInput.focus();
+    await doubleTapShift(advance);
+    expect(useCommandPaletteStore.getState().open).toBe(false);
+
+    // Shortcut capture controls must not trigger quick thread search.
+    advance(500);
+    const recorder = screen
+      .getByRole("button", { name: "Shortcut recorder" })
+      .element() as HTMLButtonElement;
+    recorder.focus();
+    await doubleTapShift(advance);
+    expect(useCommandPaletteStore.getState().open).toBe(false);
+
+    // Chat composer triggers quick thread search cleanly via double-Shift and closes on Shift-Shift.
+    advance(500);
+    composer.focus();
+    await doubleTapShift(advance);
     await expect.element(page.getByTestId("thread-quick-search")).toBeVisible();
-    expect(composer.textContent).toBe("hello");
+    expect(composer.textContent?.replaceAll("\u00a0", " ")).toBe("hello  ");
+
+    advance(500);
+    await doubleTapShift(advance);
+    await expect.element(page.getByTestId("thread-quick-search")).not.toBeInTheDocument();
   });
 });

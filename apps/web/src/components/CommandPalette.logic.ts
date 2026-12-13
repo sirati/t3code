@@ -117,7 +117,6 @@ export interface CommandPaletteUiState {
 export type CommandPaletteUiAction =
   | { readonly _tag: "SetOpen"; readonly open: boolean }
   | { readonly _tag: "ToggleMode"; readonly mode: SearchOverlayMode }
-  | { readonly _tag: "OpenThreadSearch" }
   | {
       readonly _tag: "OpenSearch";
       readonly query: string;
@@ -159,13 +158,6 @@ export function reduceCommandPaletteUiState(
       return state.open && state.mode === action.mode
         ? { open: false, mode: state.mode, openIntent: null, session }
         : { open: true, mode: action.mode, openIntent: null, session: session + 1 };
-    case "OpenThreadSearch":
-      return {
-        open: true,
-        mode: "threads",
-        openIntent: null,
-        session: session + 1,
-      };
     case "OpenChildSearch":
       return {
         open: true,

@@ -82,6 +82,34 @@ describe("Antigravity system prompt append", () => {
         : undefined,
     );
   });
+
+  it("opts t3-code into _meta.antigravity.eagerMcpServers on agy 1.5.29+ only", () => {
+    const older = {
+      protocolVersion: 1,
+      agentInfo: { name: "Antigravity ACP Server", version: "1.5.28" },
+      agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+    };
+    expect(antigravitySessionMeta(older, undefined, ["t3-code"])).toBeUndefined();
+    expect(antigravitySessionMeta(older, "<pr/>", ["t3-code"])).toEqual({
+      antigravity: { systemPrompt: { append: "<pr/>" } },
+    });
+
+    const v1529 = {
+      protocolVersion: 1,
+      agentInfo: { name: "Antigravity ACP Server", version: "1.5.29" },
+      agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+    };
+    expect(antigravitySessionMeta(v1529, undefined, ["t3-code"])).toEqual({
+      antigravity: { eagerMcpServers: ["t3-code"] },
+    });
+    expect(antigravitySessionMeta(v1529, "<pr/>", ["t3-code"])).toEqual({
+      antigravity: {
+        systemPrompt: { append: "<pr/>" },
+        eagerMcpServers: ["t3-code"],
+      },
+    });
+    expect(antigravitySessionMeta(v1529, undefined, [])).toBeUndefined();
+  });
 });
 
 describe("Antigravity Auto", () => {

@@ -1,26 +1,38 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Spawns and manages the native Rust QUIC bridge client subprocesses.
-// oxlint-disable effecttsgo/global-timers -- Handshake readiness waits on a bounded timeout and clears it on every path.
-import * as NodeChildProcess from "node:child_process";
+// oxlint-disable effecttsgo/node-builtin-import -- Loads the in-process Rust Node-API (.node) QUIC flaky-link client module.
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
-import type {
-  DesktopQuicTunnelEnsureInput,
-  DesktopQuicTunnelEnsureResult,
-  DesktopQuicTunnelStatus,
-  QuicRedundancyMode,
+import {
+  DesktopQuicTunnelEnsureInputSchema,
+  DesktopQuicTunnelEnsureResultSchema,
+  DesktopQuicTunnelStatusSchema,
+  type DesktopQuicTunnelEnsureInput,
+  type DesktopQuicTunnelEnsureResult,
+  type DesktopQuicTunnelStatus,
+  type QuicRedundancyMode,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 
 import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 
-const QUIC_BRIDGE_PATH_ENV = "T3CODE_QUIC_BRIDGE_PATH";
-const HANDSHAKE_TIMEOUT_MS = 3_500;
+const QUIC_ADDON_PATH_ENV = "T3CODE_QUIC_ADDON_PATH";
 const FAILED_PROBE_COOLDOWN_MS = 15_000;
+
+const encodeEnsureInputJson = Schema.encodeEffect(
+  Schema.fromJsonString(DesktopQuicTunnelEnsureInputSchema),
+);
+const decodeEnsureResultJson = Schema.decodeEffect(
+  Schema.fromJsonString(DesktopQuicTunnelEnsureResultSchema),
+);
+const decodeTunnelStatusesJson = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Array(DesktopQuicTunnelStatusSchema)),
+);
 
 export class DesktopQuicTunnel extends Context.Service<
   DesktopQuicTunnel,
@@ -35,333 +47,175 @@ export class DesktopQuicTunnel extends Context.Service<
   }
 >()("@t3tools/desktop/quic/DesktopQuicTunnel") {}
 
-interface ClientReadyMessage {
-  readonly type: "clientReady";
-  readonly listenAddr: string;
-  readonly port: number;
-  readonly remoteAddr: string;
-  readonly rttMs: number;
-  readonly redundancyFactor: number;
+interface NativeQuicTunnelManager {
+  ensureTunnel(requestJson: string): Promise<string>;
+  getTunnelStatuses(): Promise<string>;
+  migrateTunnels(): void;
+  setRedundancyMode(mode: string): void;
+  closeAllTunnels(): void;
 }
 
-interface MetricsMessage {
-  readonly type: "metrics";
-  readonly connected: boolean;
-  readonly rttMs: number;
-  readonly rawLossRate: number;
-  readonly quicLossRate: number;
-  readonly redundancyFactor: number;
-  readonly packetsSent: number;
-  readonly duplicatesSent: number;
-  readonly duplicatesDroppedRx: number;
-  readonly reconnects: number;
-  readonly migrations: number;
+interface NativeQuicAddon {
+  QuicTunnelManager: new () => NativeQuicTunnelManager;
 }
 
-interface ActiveTunnel {
-  readonly key: string;
-  readonly child: NodeChildProcess.ChildProcess;
-  readonly result: DesktopQuicTunnelEnsureResult;
-  status: DesktopQuicTunnelStatus;
+function addonFileCandidates(
+  platform: NodeJS.Platform,
+  arch: NodeJS.Architecture,
+): readonly string[] {
+  const archTag = arch === "arm64" ? "arm64" : "x64";
+  if (platform === "darwin") {
+    return [`t3-quic-node.darwin-${archTag}.node`, "libt3_quic_node.dylib"];
+  }
+  if (platform === "win32") {
+    return [`t3-quic-node.win32-${archTag}-msvc.node`, "t3_quic_node.dll"];
+  }
+  return [`t3-quic-node.linux-${archTag}-gnu.node`, "libt3_quic_node.so"];
 }
 
-function binaryName(platform: NodeJS.Platform): string {
-  return platform === "win32" ? "t3-quic-bridge.exe" : "t3-quic-bridge";
-}
-
-function isExecutableFile(candidate: string, platform: NodeJS.Platform): boolean {
+function isReadableFile(candidate: string): boolean {
   try {
-    const stat = NodeFS.statSync(candidate);
-    if (!stat.isFile()) return false;
-    if (platform === "win32") return true;
-    NodeFS.accessSync(candidate, NodeFS.constants.X_OK);
-    return true;
+    return NodeFS.statSync(candidate).isFile();
   } catch {
     return false;
   }
 }
 
-function resolveDesktopQuicBridgePath(
+function resolveDesktopQuicAddonPath(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
+  arch: NodeJS.Architecture,
 ): string | undefined {
-  const fromEnv = env[QUIC_BRIDGE_PATH_ENV]?.trim();
-  if (fromEnv && isExecutableFile(fromEnv, platform)) {
+  const fromEnv = env[QUIC_ADDON_PATH_ENV]?.trim();
+  if (fromEnv && isReadableFile(fromEnv)) {
     return fromEnv;
   }
-  const exe = binaryName(platform);
-  const candidates = [
-    NodePath.resolve(import.meta.dirname, "../../../../native/quic-bridge/target/release", exe),
-    NodePath.resolve(import.meta.dirname, "../../../../native/quic-bridge/target/debug", exe),
-    NodePath.resolve(import.meta.dirname, "../../../native/quic-bridge/target/release", exe),
-    NodePath.resolve(import.meta.dirname, "../../../native/quic-bridge/target/debug", exe),
+  const names = addonFileCandidates(platform, arch);
+  const dirs = [
+    NodePath.resolve(import.meta.dirname, "../../../../native/quic-bridge/target/release"),
+    NodePath.resolve(import.meta.dirname, "../../../../native/quic-bridge/target/debug"),
+    NodePath.resolve(import.meta.dirname, "../../../native/quic-bridge/target/release"),
+    NodePath.resolve(import.meta.dirname, "../../../native/quic-bridge/target/debug"),
   ];
-  for (const candidate of candidates) {
-    if (isExecutableFile(candidate, platform)) return candidate;
-  }
-  const pathEnv = env.PATH ?? "";
-  for (const entry of pathEnv.split(NodePath.delimiter)) {
-    if (!entry) continue;
-    const candidate = NodePath.join(entry, exe);
-    if (isExecutableFile(candidate, platform)) return candidate;
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = NodePath.join(dir, name);
+      if (isReadableFile(candidate)) return candidate;
+    }
   }
   return undefined;
 }
 
-function formatRemoteTarget(host: string, port: number): string {
-  return host.includes(":") && !host.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`;
+function loadNativeManager(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  arch: NodeJS.Architecture,
+): NativeQuicTunnelManager | undefined {
+  const addonPath = resolveDesktopQuicAddonPath(env, platform, arch);
+  if (!addonPath) return undefined;
+  try {
+    const req = NodeModule.createRequire(import.meta.url);
+    const mod = req(addonPath) as Partial<NativeQuicAddon>;
+    if (typeof mod.QuicTunnelManager !== "function") return undefined;
+    return new mod.QuicTunnelManager();
+  } catch {
+    return undefined;
+  }
 }
 
 function tunnelKey(input: DesktopQuicTunnelEnsureInput): string {
   return `${input.remoteHost.toLowerCase()}:${input.quicPort}:${input.fingerprintSha256.toLowerCase()}`;
 }
 
-function sendControlCommand(child: NodeChildProcess.ChildProcess, payload: unknown): void {
-  try {
-    if (child.stdin && !child.stdin.destroyed && child.exitCode === null) {
-      child.stdin.write(`${JSON.stringify(payload)}\n`);
-    }
-  } catch {
-    // Ignore broken pipes on shutting-down tunnels.
-  }
-}
-
-function stopChild(child: NodeChildProcess.ChildProcess): void {
-  try {
-    child.stdin?.end();
-  } catch {
-    // Ignore already closed stdin.
-  }
-  if (child.exitCode === null && !child.killed) {
-    child.kill("SIGTERM");
-  }
-}
-
 const make = Effect.gen(function* () {
   const env = yield* HostProcess.Environment;
   const platform = yield* HostProcess.Platform;
-  const clock = yield* Clock.Clock;
+  const arch = yield* HostProcess.Architecture;
   const powerMonitor = yield* ElectronPowerMonitor.ElectronPowerMonitor;
 
-  const activeTunnels = new Map<string, ActiveTunnel>();
-  const pendingTunnels = new Map<string, Promise<DesktopQuicTunnelEnsureResult | null>>();
+  let manager: NativeQuicTunnelManager | undefined;
+  let loadAttempted = false;
+  const ensureNativeManager = (): NativeQuicTunnelManager | undefined => {
+    if (!loadAttempted) {
+      loadAttempted = true;
+      manager = loadNativeManager(env, platform, arch);
+    }
+    return manager;
+  };
+
   const failedCooldownUntil = new Map<string, number>();
   let currentMode: QuicRedundancyMode = "auto";
 
   const closeAll = () => {
-    for (const tunnel of activeTunnels.values()) {
-      stopChild(tunnel.child);
-    }
-    activeTunnels.clear();
+    manager?.closeAllTunnels();
   };
 
   yield* Effect.addFinalizer(() => Effect.sync(closeAll));
 
-  const migrateAll = () => {
-    for (const tunnel of activeTunnels.values()) {
-      sendControlCommand(tunnel.child, { type: "migrate" });
-    }
-  };
-
   yield* powerMonitor.onSimpleEvent("resume", () => {
     failedCooldownUntil.clear();
-    migrateAll();
+    manager?.migrateTunnels();
   });
-
-  const spawnTunnel = (
-    input: DesktopQuicTunnelEnsureInput,
-    key: string,
-  ): Promise<DesktopQuicTunnelEnsureResult | null> => {
-    const binaryPath = resolveDesktopQuicBridgePath(env, platform);
-    if (!binaryPath) {
-      return Promise.resolve(null);
-    }
-
-    const mode = input.redundancyMode ?? currentMode;
-    const args = [
-      "client",
-      "--remote",
-      formatRemoteTarget(input.remoteHost, input.quicPort),
-      "--fingerprint",
-      input.fingerprintSha256,
-      "--listen",
-      "127.0.0.1:0",
-      "--connect-timeout-ms",
-      String(HANDSHAKE_TIMEOUT_MS - 500),
-      "--redundancy",
-      mode,
-      ...(input.alpn ? ["--alpn", input.alpn] : []),
-    ];
-
-    return new Promise((resolve) => {
-      let settled = false;
-      let stdoutBuffer = "";
-      let active: ActiveTunnel | undefined;
-
-      const child = NodeChildProcess.spawn(binaryPath, args, {
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      });
-
-      const finish = (value: DesktopQuicTunnelEnsureResult | null) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (value === null) {
-          failedCooldownUntil.set(key, clock.currentTimeMillisUnsafe() + FAILED_PROBE_COOLDOWN_MS);
-          stopChild(child);
-        }
-        resolve(value);
-      };
-
-      const timer = setTimeout(() => finish(null), HANDSHAKE_TIMEOUT_MS);
-
-      const handleLine = (line: string) => {
-        if (!line) return;
-        let parsed: Partial<ClientReadyMessage | MetricsMessage>;
-        try {
-          parsed = JSON.parse(line) as Partial<ClientReadyMessage | MetricsMessage>;
-        } catch {
-          return;
-        }
-        if (
-          parsed.type === "clientReady" &&
-          typeof parsed.port === "number" &&
-          typeof parsed.remoteAddr === "string"
-        ) {
-          const localHttpBaseUrl = `http://127.0.0.1:${parsed.port}`;
-          const localWsBaseUrl = `ws://127.0.0.1:${parsed.port}`;
-          const result: DesktopQuicTunnelEnsureResult = {
-            localHttpBaseUrl,
-            localWsBaseUrl,
-            remoteAddr: parsed.remoteAddr,
-            rttMs: typeof parsed.rttMs === "number" ? parsed.rttMs : 0,
-            redundancyFactor:
-              typeof parsed.redundancyFactor === "number" ? parsed.redundancyFactor : 1,
-          };
-          const status: DesktopQuicTunnelStatus = {
-            key,
-            remoteHost: input.remoteHost,
-            quicPort: input.quicPort,
-            localHttpBaseUrl,
-            remoteAddr: result.remoteAddr,
-            connected: true,
-            rttMs: result.rttMs,
-            rawLossRate: 0,
-            quicLossRate: 0,
-            redundancyFactor: result.redundancyFactor,
-            packetsSent: 0,
-            duplicatesSent: 0,
-            duplicatesDroppedRx: 0,
-            reconnects: 0,
-            migrations: 0,
-          };
-          active = { key, child, result, status };
-          activeTunnels.set(key, active);
-          failedCooldownUntil.delete(key);
-          finish(result);
-          return;
-        }
-        if (parsed.type === "metrics" && active !== undefined) {
-          active.status = {
-            ...active.status,
-            connected: Boolean(parsed.connected),
-            rttMs: typeof parsed.rttMs === "number" ? parsed.rttMs : active.status.rttMs,
-            rawLossRate:
-              typeof parsed.rawLossRate === "number"
-                ? parsed.rawLossRate
-                : active.status.rawLossRate,
-            quicLossRate:
-              typeof parsed.quicLossRate === "number"
-                ? parsed.quicLossRate
-                : active.status.quicLossRate,
-            redundancyFactor:
-              typeof parsed.redundancyFactor === "number"
-                ? parsed.redundancyFactor
-                : active.status.redundancyFactor,
-            packetsSent:
-              typeof parsed.packetsSent === "number"
-                ? parsed.packetsSent
-                : active.status.packetsSent,
-            duplicatesSent:
-              typeof parsed.duplicatesSent === "number"
-                ? parsed.duplicatesSent
-                : active.status.duplicatesSent,
-            duplicatesDroppedRx:
-              typeof parsed.duplicatesDroppedRx === "number"
-                ? parsed.duplicatesDroppedRx
-                : active.status.duplicatesDroppedRx,
-            reconnects:
-              typeof parsed.reconnects === "number" ? parsed.reconnects : active.status.reconnects,
-            migrations:
-              typeof parsed.migrations === "number" ? parsed.migrations : active.status.migrations,
-          };
-        }
-      };
-
-      child.stdout?.setEncoding("utf8");
-      child.stdout?.on("data", (chunk: string) => {
-        stdoutBuffer += chunk;
-        let idx = stdoutBuffer.indexOf("\n");
-        while (idx !== -1) {
-          handleLine(stdoutBuffer.slice(0, idx).trim());
-          stdoutBuffer = stdoutBuffer.slice(idx + 1);
-          idx = stdoutBuffer.indexOf("\n");
-        }
-      });
-
-      child.on("error", () => {
-        if (activeTunnels.get(key)?.child === child) {
-          activeTunnels.delete(key);
-        }
-        finish(null);
-      });
-
-      child.on("exit", () => {
-        if (activeTunnels.get(key)?.child === child) {
-          activeTunnels.delete(key);
-        }
-        finish(null);
-      });
-    });
-  };
 
   return DesktopQuicTunnel.of({
     ensureTunnel: Effect.fn("DesktopQuicTunnel.ensureTunnel")(function* (input) {
-      const key = tunnelKey(input);
-      const existing = activeTunnels.get(key);
-      if (existing !== undefined && existing.child.exitCode === null) {
-        return existing.result;
+      const nativeManager = ensureNativeManager();
+      if (!nativeManager) {
+        return null;
       }
+      const key = tunnelKey(input);
       const nowMs = yield* Clock.currentTimeMillis;
       const cooldownUntil = failedCooldownUntil.get(key);
       if (cooldownUntil !== undefined && nowMs < cooldownUntil) {
         return null;
       }
-      const inflight = pendingTunnels.get(key);
-      if (inflight !== undefined) {
-        return yield* Effect.promise(() => inflight);
+
+      const payload = yield* encodeEnsureInputJson({
+        ...input,
+        redundancyMode: input.redundancyMode ?? currentMode,
+      }).pipe(Effect.orElseSucceed(() => null));
+      if (payload === null) {
+        return null;
       }
-      const promise = spawnTunnel(input, key).finally(() => {
-        if (pendingTunnels.get(key) === promise) {
-          pendingTunnels.delete(key);
-        }
-      });
-      pendingTunnels.set(key, promise);
-      return yield* Effect.promise(() => promise);
+
+      const raw = yield* Effect.tryPromise({
+        try: () => nativeManager.ensureTunnel(payload),
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+
+      if (raw === null) {
+        const failedAt = yield* Clock.currentTimeMillis;
+        failedCooldownUntil.set(key, failedAt + FAILED_PROBE_COOLDOWN_MS);
+        return null;
+      }
+      failedCooldownUntil.delete(key);
+      return yield* decodeEnsureResultJson(raw).pipe(Effect.orElseSucceed(() => null));
     }),
-    getTunnelStatuses: Effect.sync(() =>
-      Array.from(activeTunnels.values()).map((entry) => entry.status),
-    ),
+    getTunnelStatuses: Effect.gen(function* () {
+      const nativeManager = ensureNativeManager();
+      if (!nativeManager) {
+        return [] as readonly DesktopQuicTunnelStatus[];
+      }
+      const raw = yield* Effect.tryPromise({
+        try: () => nativeManager.getTunnelStatuses(),
+        catch: () => "[]",
+      }).pipe(Effect.orElseSucceed(() => "[]"));
+      return yield* decodeTunnelStatusesJson(raw).pipe(
+        Effect.orElseSucceed(() => [] as readonly DesktopQuicTunnelStatus[]),
+      );
+    }),
     migrateTunnels: Effect.sync(() => {
       failedCooldownUntil.clear();
-      migrateAll();
+      manager?.migrateTunnels();
     }),
     setRedundancyMode: Effect.fn("DesktopQuicTunnel.setRedundancyMode")(function* (mode) {
       yield* Effect.sync(() => {
         currentMode = mode;
-        for (const tunnel of activeTunnels.values()) {
-          sendControlCommand(tunnel.child, { type: "setRedundancy", mode });
+        const nativeManager = ensureNativeManager();
+        try {
+          nativeManager?.setRedundancyMode(mode);
+        } catch {
+          // Ignore invalid mode errors.
         }
       });
     }),

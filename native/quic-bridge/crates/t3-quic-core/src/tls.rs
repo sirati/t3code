@@ -1,4 +1,4 @@
-//! Persistent Ed25519 self-signed TLS identity for T3 QUIC servers and
+//! Runtime-generated Ed25519 self-signed TLS identity for T3 QUIC servers and
 //! SHA-256 fingerprint-pinned TLS 1.3 verifier for T3 QUIC clients.
 
 use std::fs;
@@ -77,7 +77,9 @@ pub fn load_or_create_server_identity(cert_dir: &Path) -> io::Result<ServerTlsId
 
     let mut params = CertificateParams::new(vec!["t3-quic.local".to_string()])
         .map_err(|e| io::Error::other(format!("certificate params error: {e}")))?;
-    params.distinguished_name.push(rcgen::DnType::CommonName, "T3 Code QUIC Bridge");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "T3 Code QUIC Bridge");
     let key_pair = KeyPair::generate_for(&PKCS_ED25519)
         .map_err(|e| io::Error::other(format!("ed25519 keygen error: {e}")))?;
     let cert = params
@@ -112,7 +114,6 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Constant-time 32-byte digest comparison.
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
@@ -121,8 +122,6 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-/// Verifies a QUIC server exclusively by its pinned SHA-256 leaf certificate digest
-/// plus full TLS 1.3/1.2 cryptographic handshake signature verification via `ring`.
 #[derive(Debug)]
 pub struct PinnedFingerprintVerifier {
     expected_sha256: [u8; 32],

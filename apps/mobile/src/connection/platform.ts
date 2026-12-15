@@ -1,4 +1,8 @@
+import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
+import type { QuicTransportCapability } from "@t3tools/contracts";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { ClientCapabilities, PlatformConnectionSource } from "@t3tools/client-runtime/platform";
+import { FetchHttpClient } from "effect/http";
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
@@ -23,6 +27,11 @@ import * as Runtime from "../lib/runtime";
 import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
 import { mobileApplicationActiveWakeup } from "./app-state-wakeups";
+import {
+  ensureMobileQuicTunnel,
+  isMobileQuicAvailable,
+  migrateMobileQuicTunnels,
+} from "../native/quicTunnel";
 import * as EnvironmentOwnedDataCleanup from "./environment-owned-data-cleanup";
 import { createMobileNetworkState } from "./network-state";
 import * as ConnectionStorage from "./storage";
@@ -62,7 +71,7 @@ const layerWakeups = Wakeups.layer({
       managedRelayAccountChanges(appAtomRegistry).pipe(
         Stream.map(() => "credentials-changed" as const),
       ),
-      networkPathChanges,
+      networkPathChanges.pipe(Stream.tap(() => Effect.sync(migrateMobileQuicTunnels))),
     ],
     { concurrency: "unbounded" },
   ),
@@ -163,6 +172,80 @@ const layerCapabilities = Layer.effectContext(
             () => Effect.void,
           ),
         }),
+      ),
+      Context.add(
+        ClientCapabilities.QuicTunnelGateway,
+        (() => {
+          const savedPins = new Map<string, QuicTransportCapability>();
+          return {
+            resolve: Effect.fn("mobile.connectionPlatform.quic.resolve")(function* (input: {
+              readonly httpBaseUrl: string;
+              readonly wsBaseUrl: string;
+            }) {
+              if (!isMobileQuicAvailable()) {
+                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+              }
+              const parsed = URL.parse(input.httpBaseUrl);
+              const remoteHost = parsed?.hostname ?? "";
+              if (!remoteHost || isLocalLoopbackHost(remoteHost)) {
+                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+              }
+              const dial = (cap: QuicTransportCapability) =>
+                Effect.tryPromise({
+                  try: () =>
+                    ensureMobileQuicTunnel({
+                      remoteHost,
+                      quicPort: cap.port,
+                      fingerprintSha256: cap.fingerprintSha256,
+                      alpn: cap.alpn,
+                      redundancyMode: "auto",
+                    }),
+                  catch: () => null,
+                }).pipe(Effect.orElseSucceed(() => null));
+
+              const saved = savedPins.get(input.httpBaseUrl);
+              if (saved !== undefined) {
+                const direct = yield* dial(saved);
+                if (direct !== null) {
+                  return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
+                    httpBaseUrl: direct.localHttpBaseUrl,
+                    wsBaseUrl: direct.localWsBaseUrl,
+                  });
+                }
+              }
+
+              const descriptor = yield* fetchRemoteEnvironmentDescriptor({
+                httpBaseUrl: input.httpBaseUrl,
+                timeoutMs: 2_500,
+              }).pipe(Effect.provide(FetchHttpClient.layer), Effect.option);
+              if (Option.isNone(descriptor)) {
+                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+              }
+              const advertised = descriptor.value.capabilities.quicTransport;
+              if (advertised === undefined) {
+                savedPins.delete(input.httpBaseUrl);
+                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+              }
+              savedPins.set(input.httpBaseUrl, advertised);
+              if (
+                saved !== undefined &&
+                saved.port === advertised.port &&
+                saved.fingerprintSha256 === advertised.fingerprintSha256 &&
+                saved.alpn === advertised.alpn
+              ) {
+                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+              }
+              const ensured = yield* dial(advertised);
+              if (ensured === null) {
+                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+              }
+              return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
+                httpBaseUrl: ensured.localHttpBaseUrl,
+                wsBaseUrl: ensured.localWsBaseUrl,
+              });
+            }),
+          };
+        })(),
       ),
     );
   }),

@@ -1,13 +1,7 @@
 //! Lock-free, zero-unsafe adaptive redundancy UDP socket implementing [`quinn::AsyncUdpSocket`].
 //!
-//! Adapted from OxSSH's `oxssh-flaky` for T3 Code's QUIC bridge:
-//! - Hot path (`try_send` & `poll_recv`): zero locks, zero `unsafe`, stack-buffered 5-byte
-//!   `RedundancyHeader`, O(1) linearizable atomic sliding-ring deduplication window per peer.
-//! - Control / telemetry path: non-blocking `mpsc::try_send` feeds inbound redundancy headers
-//!   and Quinn path-loss deltas into a single-owner background Tokio actor that runs
-//!   `AdaptiveRedundancyController` and publishes live [`FlakyMetrics`] via `watch`.
-//! - Vanilla QUIC interop: bit 6 (RFC 9000 QUIC fixed bit) is always `0` in `RedundancyHeader`,
-//!   so server `per_peer_auto` mode demuxes redundancy-wrapped and vanilla QUIC clients on one port.
+//! Preserves outbound `tx_seq` and observed loss state across QUIC connection migrations
+//! so NAT port-preserving handovers never trigger false dedup drops on the server.
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -46,8 +40,9 @@ pub struct RedundancyConfig {
     pub enabled: bool,
     pub per_peer_auto: bool,
     pub initial_factor: u8,
-    /// When `Some(f)`, locks redundancy factor to `f` (`1..=3`) instead of adapting automatically.
     pub forced_factor: Option<u8>,
+    pub initial_tx_seq: u32,
+    pub initial_observed_loss_ppm: u32,
     pub rtt_size_threshold: usize,
     pub duplicate_long_headers: bool,
     pub telemetry_channel_capacity: usize,
@@ -68,6 +63,8 @@ impl RedundancyConfig {
             per_peer_auto: false,
             initial_factor,
             forced_factor,
+            initial_tx_seq: 0,
+            initial_observed_loss_ppm: 0,
             rtt_size_threshold: DEFAULT_RTT_SIZE_THRESHOLD,
             duplicate_long_headers: true,
             telemetry_channel_capacity: DEFAULT_TELEMETRY_CAPACITY,
@@ -88,6 +85,8 @@ impl RedundancyConfig {
             per_peer_auto: true,
             initial_factor,
             forced_factor,
+            initial_tx_seq: 0,
+            initial_observed_loss_ppm: 0,
             rtt_size_threshold: DEFAULT_RTT_SIZE_THRESHOLD,
             duplicate_long_headers: true,
             telemetry_channel_capacity: DEFAULT_TELEMETRY_CAPACITY,
@@ -110,7 +109,6 @@ pub(crate) fn canonical_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-/// 100% safe, lock-free, linearizable O(1) sliding-ring deduplication window for `u32` sequence numbers.
 pub struct AtomicDedupWindow<const N: usize> {
     highest: AtomicU64,
     slots: Box<[AtomicU64; N]>,
@@ -368,7 +366,6 @@ impl AtomicPeerTable {
 #[derive(Debug)]
 struct SocketSharedState {
     redundancy_factor: AtomicU8,
-    /// `0` = automatic adaptation; `1..=3` = fixed forced factor.
     forced_factor: AtomicU8,
     observed_loss_ppm: AtomicU32,
     tx_seq: AtomicU32,
@@ -672,8 +669,8 @@ impl AdaptiveRedundancySocket {
         let shared = Arc::new(SocketSharedState {
             redundancy_factor: AtomicU8::new(initial_factor),
             forced_factor: AtomicU8::new(forced_factor),
-            observed_loss_ppm: AtomicU32::new(0),
-            tx_seq: AtomicU32::new(0),
+            observed_loss_ppm: AtomicU32::new(config.initial_observed_loss_ppm),
+            tx_seq: AtomicU32::new(config.initial_tx_seq),
             peers: AtomicPeerTable::new(config.peer_table_capacity),
             packets_sent: AtomicU64::new(0),
             duplicates_sent: AtomicU64::new(0),
@@ -715,13 +712,21 @@ impl AdaptiveRedundancySocket {
         self.io.local_addr()
     }
 
+    /// Snapshot configuration including monotonic `tx_seq` and observed loss so a migrated
+    /// socket seamlessly continues the same sequence stream.
     pub fn config(&self) -> RedundancyConfig {
         let mut cfg = self.config;
         cfg.enabled = self.enabled.load(Ordering::Relaxed);
         cfg.initial_factor = self.redundancy_factor();
         let forced = self.shared.forced_factor.load(Ordering::Relaxed);
         cfg.forced_factor = if forced > 0 { Some(forced) } else { None };
+        cfg.initial_tx_seq = self.shared.tx_seq.load(Ordering::Relaxed).wrapping_add(1);
+        cfg.initial_observed_loss_ppm = self.shared.observed_loss_ppm.load(Ordering::Relaxed);
         cfg
+    }
+
+    pub fn tx_seq(&self) -> u32 {
+        self.shared.tx_seq.load(Ordering::Relaxed)
     }
 
     pub fn redundancy_factor(&self) -> u8 {

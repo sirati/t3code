@@ -29,6 +29,7 @@ import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { planAutoSettleSettingsSync, type AutoSettleSettings } from "./autoSettleSettingsSync";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
+import { AgentCityLabsSection } from "../agent-city/AgentCityLabsSection";
 import {
   managedSettingReason,
   resolveMobileSettingsTargets,
@@ -88,6 +89,7 @@ export function SettingsLabsRouteScreen() {
           setting="backgroundCompactionEnabled"
           description={m(backgroundCompactionDescription)}
         />
+        <AgentCityLabsSection />
         <AgentFeedbackSection />
       </ScrollView>
     </SettingsScreen>

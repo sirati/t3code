@@ -1,0 +1,362 @@
+package expo.modules.t3quictunnel
+
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
+
+class T3AndroidSelfUpdateModule : Module() {
+  companion object {
+    private const val ALLOWED_HOSTS_RESOURCE = "t3_self_update_allowed_hosts"
+    private const val UPDATES_SUBDIR = "t3-updates"
+    private const val DOWNLOAD_FILE_NAME = "update.apk"
+    private const val PARTIAL_FILE_NAME = "update.apk.part"
+    private const val CONNECT_TIMEOUT_MS = 15_000
+    private const val READ_TIMEOUT_MS = 120_000
+    private val ALLOWED_APK_PATHS = setOf("/api/mobile/android/apk", "/android.apk")
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+  }
+
+  private fun readAllowedHosts(context: Context): List<String> {
+    val resId = context.resources.getIdentifier(ALLOWED_HOSTS_RESOURCE, "string", context.packageName)
+    if (resId == 0) return emptyList()
+    val raw = try {
+      context.resources.getString(resId)
+    } catch (_: Exception) {
+      ""
+    }
+    return raw
+      .split(',', ' ', '\n', '\t')
+      .map { it.trim().lowercase(Locale.ROOT).trimEnd('.') }
+      .filter { it.isNotEmpty() && !it.contains('*') && !it.contains('/') }
+      .distinct()
+  }
+
+  @Suppress("DEPRECATION")
+  private fun installedPackageInfo(context: Context): PackageInfo? {
+    return try {
+      val pm = context.packageManager
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        pm.getPackageInfo(
+          context.packageName,
+          PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+        )
+      } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+      } else {
+        pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+      }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun archivePackageInfo(context: Context, apkPath: String): PackageInfo? {
+    val pm = context.packageManager
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      pm.getPackageArchiveInfo(
+        apkPath,
+        PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+      )
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNING_CERTIFICATES)
+    } else {
+      pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun extractVersionCode(info: PackageInfo): Long {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      info.longVersionCode
+    } else {
+      info.versionCode.toLong()
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun signingCertDigests(info: PackageInfo): Set<String> {
+    val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val signingInfo = info.signingInfo ?: return emptySet()
+      if (signingInfo.hasMultipleSigners()) {
+        signingInfo.apkContentsSigners
+      } else {
+        signingInfo.signingCertificateHistory
+      }
+    } else {
+      info.signatures
+    } ?: return emptySet()
+
+    val result = mutableSetOf<String>()
+    for (sig in signatures) {
+      val digest = MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+      result.add(digest.joinToString("") { "%02x".format(it) })
+    }
+    return result
+  }
+
+  private fun canRequestInstalls(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      context.packageManager.canRequestPackageInstalls()
+    } else {
+      true
+    }
+  }
+
+  private fun openInstallPermissionSettingsInternal(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+    val intent = Intent(
+      Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+      Uri.parse("package:${context.packageName}"),
+    ).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(intent)
+    return true
+  }
+
+  private fun verifyDownloadUrl(
+    originHost: String,
+    downloadUrl: String,
+    viaQuic: Boolean,
+    allowedHosts: List<String>,
+  ): URI {
+    val normalizedOrigin = originHost.trim().lowercase(Locale.ROOT).trimEnd('.')
+    if (normalizedOrigin.isEmpty() || !allowedHosts.contains(normalizedOrigin)) {
+      throw IllegalArgumentException("Host '$originHost' is not in the compile-time self-update allowlist.")
+    }
+    val uri = URI(downloadUrl)
+    val path = uri.path ?: ""
+    if (!ALLOWED_APK_PATHS.contains(path)) {
+      throw IllegalArgumentException("Unexpected APK download path: $path")
+    }
+    if (viaQuic) {
+      if (uri.scheme != "http" || uri.host != "127.0.0.1" || uri.port <= 0) {
+        throw IllegalArgumentException("QUIC update download must use the local 127.0.0.1 tunnel endpoint.")
+      }
+      val tunnelRemoteHost = T3QuicTunnelModule.remoteHostForLocalPort(uri.port)
+      if (tunnelRemoteHost == null || !tunnelRemoteHost.equals(normalizedOrigin, ignoreCase = true)) {
+        throw IllegalArgumentException(
+          "Local tunnel port ${uri.port} is not bound to whitelisted host '$normalizedOrigin'.",
+        )
+      }
+    } else {
+      val uriHost = (uri.host ?: "").trim().lowercase(Locale.ROOT).trimEnd('.')
+      if (uri.scheme != "https" || uriHost != normalizedOrigin) {
+        throw IllegalArgumentException("Direct APK download must use HTTPS on whitelisted host '$normalizedOrigin'.")
+      }
+    }
+    return uri
+  }
+
+  private fun downloadAndInstallInternal(context: Context, requestJson: String): String {
+    val allowedHosts = readAllowedHosts(context)
+    if (allowedHosts.isEmpty()) {
+      throw IllegalStateException("Self-update is disabled in this build.")
+    }
+    val req = JSONObject(requestJson)
+    val originHost = req.optString("originHost", "")
+    val downloadUrl = req.optString("downloadUrl", "")
+    val expectedSha256 = req.optString("expectedSha256", "").trim().lowercase(Locale.ROOT)
+    val expectedVersionCode = req.optLong("expectedVersionCode", 0L)
+    val viaQuic = req.optBoolean("viaQuic", false)
+    val authHeader = req.optString("authHeader", "").trim()
+
+    if (!SHA256_HEX_REGEX.matches(expectedSha256)) {
+      throw IllegalArgumentException("Invalid expected SHA-256 digest.")
+    }
+    val verifiedUri = verifyDownloadUrl(originHost, downloadUrl, viaQuic, allowedHosts)
+    val transport = if (viaQuic) "quic" else "https"
+
+    val updatesDir = File(context.cacheDir, UPDATES_SUBDIR).apply { mkdirs() }
+    val partFile = File(updatesDir, PARTIAL_FILE_NAME)
+    val finalFile = File(updatesDir, DOWNLOAD_FILE_NAME)
+    if (partFile.exists()) partFile.delete()
+
+    val connection = (URL(verifiedUri.toString()).openConnection() as HttpURLConnection).apply {
+      requestMethod = "GET"
+      instanceFollowRedirects = false
+      connectTimeout = CONNECT_TIMEOUT_MS
+      readTimeout = READ_TIMEOUT_MS
+      setRequestProperty("Accept", "application/vnd.android.package-archive")
+      if (authHeader.isNotEmpty()) {
+        setRequestProperty("Authorization", authHeader)
+      }
+    }
+
+    val actualSha256: String
+    val totalBytes: Long
+    var downloadedBytes = 0L
+
+    try {
+      val status = connection.responseCode
+      if (status != HttpURLConnection.HTTP_OK) {
+        throw IllegalStateException("APK download failed with HTTP $status.")
+      }
+      totalBytes = connection.contentLengthLong
+      val digest = MessageDigest.getInstance("SHA-256")
+      var lastEmitMs = 0L
+
+      BufferedInputStream(connection.inputStream, 65_536).use { input ->
+        FileOutputStream(partFile).use { output ->
+          val buffer = ByteArray(65_536)
+          while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            output.write(buffer, 0, read)
+            digest.update(buffer, 0, read)
+            downloadedBytes += read
+            val now = System.currentTimeMillis()
+            if (now - lastEmitMs >= 150L || (totalBytes > 0 && downloadedBytes >= totalBytes)) {
+              lastEmitMs = now
+              sendEvent(
+                "onSelfUpdateProgress",
+                mapOf(
+                  "bytesDownloaded" to downloadedBytes,
+                  "totalBytes" to totalBytes,
+                  "transport" to transport,
+                ),
+              )
+            }
+          }
+          output.fd.sync()
+        }
+      }
+      actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
+    } catch (error: Throwable) {
+      partFile.delete()
+      throw error
+    } finally {
+      connection.disconnect()
+    }
+
+    if (actualSha256 != expectedSha256) {
+      partFile.delete()
+      throw IllegalStateException(
+        "APK SHA-256 mismatch (expected ${expectedSha256.take(12)}, got ${actualSha256.take(12)}).",
+      )
+    }
+
+    val installedInfo = installedPackageInfo(context)
+      ?: throw IllegalStateException("Could not read installed app package metadata.")
+    val archiveInfo = archivePackageInfo(context, partFile.absolutePath)
+      ?: run {
+        partFile.delete()
+        throw IllegalStateException("Downloaded file is not a valid Android APK.")
+      }
+
+    if (archiveInfo.packageName != context.packageName) {
+      partFile.delete()
+      throw IllegalStateException(
+        "APK package name mismatch: expected ${context.packageName}, got ${archiveInfo.packageName}.",
+      )
+    }
+    val archiveVersionCode = extractVersionCode(archiveInfo)
+    if (expectedVersionCode > 0 && archiveVersionCode < expectedVersionCode) {
+      partFile.delete()
+      throw IllegalStateException(
+        "APK versionCode $archiveVersionCode is older than expected $expectedVersionCode.",
+      )
+    }
+
+    val installedCerts = signingCertDigests(installedInfo)
+    val archiveCerts = signingCertDigests(archiveInfo)
+    if (installedCerts.isEmpty() || archiveCerts.isEmpty() || installedCerts.intersect(archiveCerts).isEmpty()) {
+      partFile.delete()
+      throw IllegalStateException("Downloaded APK signing certificate does not match the installed app.")
+    }
+
+    if (finalFile.exists()) finalFile.delete()
+    if (!partFile.renameTo(finalFile)) {
+      partFile.copyTo(finalFile, overwrite = true)
+      partFile.delete()
+    }
+
+    if (!canRequestInstalls(context)) {
+      return JSONObject()
+        .put("status", "needs_permission")
+        .put("transport", transport)
+        .put("bytesDownloaded", downloadedBytes)
+        .put("sha256", actualSha256)
+        .put("versionCode", archiveVersionCode)
+        .toString()
+    }
+
+    val apkUri = FileProvider.getUriForFile(
+      context,
+      "${context.packageName}.t3selfupdate.fileprovider",
+      finalFile,
+    )
+    val installIntent = Intent(Intent.ACTION_VIEW).apply {
+      setDataAndType(apkUri, "application/vnd.android.package-archive")
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(installIntent)
+
+    return JSONObject()
+      .put("status", "installer_launched")
+      .put("transport", transport)
+      .put("bytesDownloaded", downloadedBytes)
+      .put("sha256", actualSha256)
+      .put("versionCode", archiveVersionCode)
+      .toString()
+  }
+
+  override fun definition() = ModuleDefinition {
+    Name("T3AndroidSelfUpdate")
+
+    Events("onSelfUpdateProgress")
+
+    Function("getSelfUpdateConfig") {
+      val context = appContext.reactContext
+      if (context == null) {
+        return@Function JSONObject().put("enabled", false).toString()
+      }
+      val allowedHosts = readAllowedHosts(context)
+      val info = installedPackageInfo(context)
+      val hostsJson = JSONArray()
+      for (host in allowedHosts) hostsJson.put(host)
+      JSONObject()
+        .put("enabled", allowedHosts.isNotEmpty())
+        .put("allowedHosts", hostsJson)
+        .put("packageName", context.packageName)
+        .put("installedVersionCode", if (info != null) extractVersionCode(info) else 0L)
+        .put("installedVersionName", info?.versionName ?: "")
+        .put("canRequestPackageInstalls", canRequestInstalls(context))
+        .toString()
+    }
+
+    Function("getQuicLocalBaseUrl") { host: String ->
+      T3QuicTunnelModule.localBaseUrlForRemoteHost(host)
+    }
+
+    Function("openInstallPermissionSettings") {
+      val context = appContext.reactContext ?: return@Function false
+      openInstallPermissionSettingsInternal(context)
+    }
+
+    AsyncFunction("downloadAndInstallApk") { requestJson: String ->
+      val context = appContext.reactContext
+        ?: throw IllegalStateException("React context unavailable.")
+      downloadAndInstallInternal(context, requestJson)
+    }
+  }
+}

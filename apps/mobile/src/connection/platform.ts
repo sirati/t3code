@@ -177,6 +177,21 @@ const layerCapabilities = Layer.effectContext(
         ClientCapabilities.QuicTunnelGateway,
         (() => {
           const savedPins = new Map<string, QuicTransportCapability>();
+          let hydrated = false;
+          const hydratePins = Effect.gen(function* () {
+            if (hydrated) return;
+            hydrated = true;
+            const loaded = yield* storage.loadQuicCertificatePins.pipe(
+              Effect.orElseSucceed(() => ({}) as Readonly<Record<string, QuicTransportCapability>>),
+            );
+            for (const [key, value] of Object.entries(loaded)) {
+              savedPins.set(key, value);
+            }
+          });
+          const persistPins = () =>
+            storage
+              .saveQuicCertificatePins(Object.fromEntries(savedPins.entries()))
+              .pipe(Effect.ignore);
           return {
             resolve: Effect.fn("mobile.connectionPlatform.quic.resolve")(function* (input: {
               readonly httpBaseUrl: string;
@@ -190,6 +205,7 @@ const layerCapabilities = Layer.effectContext(
               if (!remoteHost || isLocalLoopbackHost(remoteHost)) {
                 return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
               }
+              yield* hydratePins;
               const dial = (cap: QuicTransportCapability) =>
                 Effect.tryPromise({
                   try: () =>
@@ -223,10 +239,13 @@ const layerCapabilities = Layer.effectContext(
               }
               const advertised = descriptor.value.capabilities.quicTransport;
               if (advertised === undefined) {
-                savedPins.delete(input.httpBaseUrl);
+                if (savedPins.delete(input.httpBaseUrl)) {
+                  yield* persistPins();
+                }
                 return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
               }
               savedPins.set(input.httpBaseUrl, advertised);
+              yield* persistPins();
               if (
                 saved !== undefined &&
                 saved.port === advertised.port &&

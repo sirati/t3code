@@ -7,6 +7,10 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import org.json.JSONObject
+import java.net.URI
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 class T3QuicTunnelModule : Module() {
@@ -14,6 +18,8 @@ class T3QuicTunnelModule : Module() {
 
   companion object {
     private val nativeLoaded = AtomicBoolean(false)
+    private val localPortToRemoteHost = ConcurrentHashMap<Int, String>()
+    private val remoteHostToLocalUrl = ConcurrentHashMap<String, String>()
 
     init {
       try {
@@ -29,6 +35,31 @@ class T3QuicTunnelModule : Module() {
     @JvmStatic external fun nativeMigrateTunnels()
     @JvmStatic external fun nativeSetRedundancyMode(mode: String): Boolean
     @JvmStatic external fun nativeCloseAllTunnels()
+
+    @JvmStatic
+    fun remoteHostForLocalPort(port: Int): String? = localPortToRemoteHost[port]
+
+    @JvmStatic
+    fun localBaseUrlForRemoteHost(host: String): String? =
+      remoteHostToLocalUrl[host.trim().lowercase(Locale.ROOT)]
+
+    private fun recordTunnelMapping(requestJson: String, responseJson: String) {
+      try {
+        val req = JSONObject(requestJson)
+        val res = JSONObject(responseJson)
+        val remoteHost = req.optString("remoteHost", "").trim().lowercase(Locale.ROOT)
+        val localHttpBaseUrl = res.optString("localHttpBaseUrl", "").trim()
+        if (remoteHost.isEmpty() || localHttpBaseUrl.isEmpty()) return
+        val uri = URI(localHttpBaseUrl)
+        val port = uri.port
+        if (uri.host == "127.0.0.1" && port > 0) {
+          localPortToRemoteHost[port] = remoteHost
+          remoteHostToLocalUrl[remoteHost] = localHttpBaseUrl.trimEnd('/')
+        }
+      } catch (_: Exception) {
+        // Ignore malformed mapping payloads; verification simply fails closed.
+      }
+    }
   }
 
   private fun registerHandoverMonitor() {
@@ -80,6 +111,8 @@ class T3QuicTunnelModule : Module() {
 
     OnDestroy {
       unregisterHandoverMonitor()
+      localPortToRemoteHost.clear()
+      remoteHostToLocalUrl.clear()
       if (nativeLoaded.get()) {
         nativeCloseAllTunnels()
       }
@@ -90,7 +123,15 @@ class T3QuicTunnelModule : Module() {
     }
 
     AsyncFunction("ensureTunnel") { requestJson: String ->
-      if (!nativeLoaded.get()) null else nativeEnsureTunnel(requestJson)
+      if (!nativeLoaded.get()) {
+        null
+      } else {
+        val result = nativeEnsureTunnel(requestJson)
+        if (result != null) {
+          recordTunnelMapping(requestJson, result)
+        }
+        result
+      }
     }
 
     AsyncFunction("getTunnelStatuses") {
@@ -108,6 +149,8 @@ class T3QuicTunnelModule : Module() {
     }
 
     Function("closeAllTunnels") {
+      localPortToRemoteHost.clear()
+      remoteHostToLocalUrl.clear()
       if (nativeLoaded.get()) {
         nativeCloseAllTunnels()
       }

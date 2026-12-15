@@ -1,11 +1,4 @@
 //! QUIC transport, endpoint, client, and server configuration tuned for flaky networks.
-//!
-//! Techniques adapted from OxSSH's `oxssh-flaky`:
-//! - BBR congestion control (avoids Cubic collapse on random Wi-Fi/cellular packet loss).
-//! - Tight loss recovery (`packet_threshold(3)`, `time_threshold(1.125)`, aggressive ACK frequency).
-//! - Fixed QUIC bit preserved (`grease_quic_bit(false)`) for zero-cost outer redundancy demuxing.
-//! - Conservative MTU discovery (`1200..=1440`) leaving headroom for the 5-byte redundancy header.
-//! - 0-RTT early data + active QUIC connection migration.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,8 +15,8 @@ use rustls::crypto::CryptoProvider;
 use crate::tls::{PinnedFingerprintVerifier, ServerTlsIdentity};
 
 pub const DEFAULT_ALPN: &str = "t3-quic/1";
-pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
-pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(4);
+pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_INITIAL_RTT: Duration = Duration::from_millis(100);
 pub const DEFAULT_INITIAL_MTU: u16 = 1200;
 pub const DEFAULT_UPPER_MTU: u16 = 1440;
@@ -39,7 +32,6 @@ pub fn build_flaky_transport_config() -> TransportConfig {
 
     cfg.congestion_controller_factory(Arc::new(BbrConfig::default()));
 
-    // Tight loss recovery for rapid detection on lossy Wi-Fi / hotspot links.
     cfg.packet_threshold(3);
     cfg.time_threshold(1.125);
     cfg.initial_rtt(DEFAULT_INITIAL_RTT);
@@ -61,7 +53,6 @@ pub fn build_flaky_transport_config() -> TransportConfig {
         cfg.max_idle_timeout(Some(idle));
     }
 
-    // Generous stream concurrency for multiplexed HTTP API + WebSocket + asset fetches.
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(512));
     cfg.max_concurrent_uni_streams(VarInt::from_u32(64));
 

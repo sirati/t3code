@@ -1,7 +1,8 @@
-//! QUIC path-loss telemetry feeder and proactive connection-migration helpers.
+//! QUIC path-loss telemetry feeder, OS-level route handover probe, and
+//! `tx_seq`-preserving connection-migration helpers.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,8 +12,20 @@ use crate::socket::{AdaptiveRedundancySocket, RedundancyConfig};
 
 pub const DEFAULT_LOSS_FEEDER_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Query the OS routing table for the current local egress IP toward `remote` without sending
+/// any packets on the wire. Works portably across Linux, macOS, Android, iOS, and Windows.
+pub fn probe_route_local_ip(remote: SocketAddr) -> Option<IpAddr> {
+    let bind_addr = match remote {
+        SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+    };
+    let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+    sock.connect(remote).ok()?;
+    sock.local_addr().ok().map(|a| a.ip())
+}
+
 /// Sample `conn.stats().path` every 250 ms and feed QUIC loss deltas and SRTT
-/// into `socket`'s lock-free Telemetry Actor so redundancy adapts even on asymmetric paths.
+/// into `socket`'s lock-free Telemetry Actor.
 pub fn spawn_quinn_loss_feeder(
     conn: quinn::Connection,
     socket: Arc<AdaptiveRedundancySocket>,
@@ -68,7 +81,8 @@ pub fn bind_migration_udp_socket(new_local_addr: SocketAddr) -> io::Result<std::
     Ok(sock.into())
 }
 
-/// Migrate a [`quinn::Endpoint`] onto a fresh UDP socket while preserving redundancy state.
+/// Migrate a [`quinn::Endpoint`] onto a fresh UDP socket while preserving redundancy factor,
+/// observed loss rate, and monotonic `tx_seq`.
 pub fn migrate_adaptive_endpoint(
     endpoint: &quinn::Endpoint,
     new_local_addr: SocketAddr,

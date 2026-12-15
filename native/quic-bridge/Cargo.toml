@@ -1,11 +1,18 @@
-[package]
-name = "t3-quic-bridge"
+[workspace]
+resolver = "3"
+members = [
+  "crates/t3-quic-core",
+  "crates/t3-quic-server",
+  "crates/t3-quic-node",
+  "crates/t3-quic-mobile",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-publish = false
 
-[dependencies]
+[workspace.dependencies]
 quinn = { version = "0.11.12", default-features = false, features = [
   "runtime-tokio",
   "rustls-ring",
@@ -26,6 +33,10 @@ tokio = { version = "1.50.0", features = [
   "sync",
   "time",
 ] }
+napi = { version = "3", default-features = false, features = ["napi8", "async", "serde-json"] }
+napi-derive = "3"
+napi-build = "2"
+jni = "0.21"
 
 [profile.release]
 codegen-units = 1

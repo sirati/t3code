@@ -1,35 +1,19 @@
 //! Adaptive flaky-link UDP redundancy framing, O(1) sliding deduplication window,
 //! and raw wire packet-loss estimator (adapted from OxSSH's `oxssh-proto` / `oxssh-flaky`).
-//!
-//! Wire format (5-byte outer header):
-//! - Byte 0: `MAGIC_PREFIX | flags`
-//!   - Bits 7..5 = `001` (`0x20`). Bit 6 (RFC 9000 QUIC fixed bit) is ALWAYS `0`,
-//!     so wrapped packets never collide with valid QUIC v1/v2 packets (bit 6 = `1`).
-//!   - Bit 0 (`0x01`): `FLAG_RTT_SENSITIVE`
-//!   - Bits 2..1 (`0x06`): `copy_idx` in `0..=2`
-//!   - Bits 4..3 (`0x18`): `total_copies` in `1..=3`
-//! - Bytes 1..5: `seq: u32` (big-endian monotonic per-sender sequence number)
-//! - Bytes 5..: inner QUIC datagram payload
 
 use serde::{Deserialize, Serialize};
 
 pub const MAX_REDUNDANCY_FACTOR: u8 = 3;
 pub const REDUNDANCY_HEADER_LEN: usize = 5;
 const MAGIC_MASK: u8 = 0xE0;
-const MAGIC_VALUE: u8 = 0x20; // binary 001x_xxxx -> bit 6 (QUIC fixed bit) is 0
+const MAGIC_VALUE: u8 = 0x20; // binary 001x_xxxx -> bit 6 (RFC 9000 QUIC fixed bit) is 0
 pub const FLAG_RTT_SENSITIVE: u8 = 0x01;
 
-/// Minimum packet size (bytes) for size-scaled loss threshold interpolation.
 pub const LOSS_SCALE_MIN_BYTES: usize = 128;
-/// Maximum packet size (bytes) for size-scaled loss threshold interpolation.
 pub const LOSS_SCALE_MAX_BYTES: usize = 1200;
-/// Loss threshold (ppm) to start 2x duplication for tiny `<= 128B` packets (1.5%).
 pub const TINY_PKT_2X_LOSS_PPM: u32 = 15_000;
-/// Loss threshold (ppm) to start 2x duplication for full-MTU `>= 1200B` bulk packets (10.0%).
 pub const BULK_PKT_2X_LOSS_PPM: u32 = 100_000;
-/// Loss threshold (ppm) to start 3x duplication for tiny `<= 128B` packets (8.0%).
 pub const TINY_PKT_3X_LOSS_PPM: u32 = 80_000;
-/// Loss threshold (ppm) to start 3x duplication for full-MTU `>= 1200B` bulk packets (22.0%).
 pub const BULK_PKT_3X_LOSS_PPM: u32 = 220_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +42,7 @@ impl RedundancyMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlakyMetrics {
     pub raw_loss_rate: f64,
@@ -83,15 +67,17 @@ impl RedundancyHeader {
         let total = self.total_copies.clamp(1, MAX_REDUNDANCY_FACTOR);
         let copy = self.copy_idx.min(total - 1);
         let byte0 = MAGIC_VALUE
-            | (if self.rtt_sensitive { FLAG_RTT_SENSITIVE } else { 0 })
+            | (if self.rtt_sensitive {
+                FLAG_RTT_SENSITIVE
+            } else {
+                0
+            })
             | ((copy & 0x03) << 1)
             | ((total & 0x03) << 3);
         let seq_be = self.seq.to_be_bytes();
         [byte0, seq_be[0], seq_be[1], seq_be[2], seq_be[3]]
     }
 
-    /// Returns `Some((header, payload))` if `datagram` carries a redundancy envelope.
-    /// Returns `None` for vanilla QUIC packets (which have bit 6 = 1).
     pub fn decode(datagram: &[u8]) -> Option<(Self, &[u8])> {
         if datagram.len() <= REDUNDANCY_HEADER_LEN {
             return None;
@@ -119,7 +105,6 @@ impl RedundancyHeader {
     }
 }
 
-/// Compute size-dependent packet-loss thresholds `(threshold_2x_ppm, threshold_3x_ppm)`.
 #[inline]
 pub fn size_scaled_loss_thresholds_ppm(packet_len: usize) -> (u32, u32) {
     let clamped = packet_len.clamp(LOSS_SCALE_MIN_BYTES, LOSS_SCALE_MAX_BYTES);
@@ -132,7 +117,6 @@ pub fn size_scaled_loss_thresholds_ppm(packet_len: usize) -> (u32, u32) {
     (t2 as u32, t3 as u32)
 }
 
-/// Determine `(copies, rtt_sensitive)` for an outbound datagram.
 #[inline]
 pub fn redundancy_copies_for_packet(
     payload: &[u8],
@@ -166,7 +150,6 @@ pub fn redundancy_copies_for_packet(
     }
 }
 
-/// Estimates wire-level packet loss and recommends redundancy factor in `{1, 2, 3}` with hysteresis.
 #[derive(Debug, Clone)]
 pub struct AdaptiveRedundancyController {
     window_copies_received: u64,
@@ -227,8 +210,11 @@ impl AdaptiveRedundancyController {
 
     pub fn update_loss_sample(&mut self, sample_loss_rate: f64) {
         let clamped = sample_loss_rate.clamp(0.0, 1.0);
-        // Asymmetric EWMA: react fast on loss spikes, decay smoothly on recovery.
-        let alpha = if clamped > self.ema_loss_rate { 0.45 } else { 0.15 };
+        let alpha = if clamped > self.ema_loss_rate {
+            0.45
+        } else {
+            0.15
+        };
         self.ema_loss_rate = alpha * clamped + (1.0 - alpha) * self.ema_loss_rate;
 
         self.current_factor = match self.current_factor {
@@ -324,7 +310,6 @@ mod tests {
         let (bulk_2x, bulk_3x) = size_scaled_loss_thresholds_ppm(1200);
         assert_eq!((small_2x, small_3x), (15_000, 80_000));
         assert_eq!((bulk_2x, bulk_3x), (100_000, 220_000));
-        // At 4% loss: small packets duplicate 2x, large bulk stays 1x.
         assert_eq!(
             redundancy_copies_for_packet(&[0x40; 80], 2, 40_000, 512, true),
             (2, true)
@@ -333,7 +318,6 @@ mod tests {
             redundancy_copies_for_packet(&[0x40; 1100], 2, 40_000, 512, true),
             (1, false)
         );
-        // Long header packet always duplicates at base factor even when >= 1200 bytes.
         assert_eq!(
             redundancy_copies_for_packet(&[0xc0; 1200], 3, 40_000, 512, true),
             (3, true)

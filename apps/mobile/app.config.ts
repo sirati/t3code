@@ -18,6 +18,15 @@ const runtimeVersionPolicy =
 
 const personalTeamBundleIdentifier = repoEnv.T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID?.trim();
 const IOS_BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
+const androidVersionCodeRaw = process.env.T3CODE_ANDROID_VERSION_CODE?.trim();
+const androidVersionCode =
+  androidVersionCodeRaw && /^\d+$/.test(androidVersionCodeRaw)
+    ? Number.parseInt(androidVersionCodeRaw, 10)
+    : undefined;
+const androidSelfUpdateAllowedHosts = (process.env.T3CODE_ANDROID_SELF_UPDATE_ALLOWED_HOSTS ?? "")
+  .split(/[,\s]+/)
+  .map((entry: string) => entry.trim().toLowerCase().replace(/\.+$/, ""))
+  .filter((entry: string) => entry.length > 0);
 
 // Compiled into the native project. Without a relay, Observe's native side could dispatch to
 // Expo's own ingest before observe.ts turns it off; `.invalid` never resolves (RFC 6761).
@@ -238,7 +247,9 @@ const config: ExpoConfig = {
   slug: "t3-code",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.5.0",
+  version:
+    repoEnv.T3CODE_MOBILE_VERSION ??
+    (androidVersionCode !== undefined ? `2.5.0.${androidVersionCode}` : "2.5.0"),
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
@@ -301,6 +312,7 @@ const config: ExpoConfig = {
   android: {
     icon: variant.assets.appIcon,
     package: variant.androidPackage,
+    ...(androidVersionCode !== undefined ? { versionCode: androidVersionCode } : {}),
     ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
       ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
       : {}),
@@ -475,11 +487,20 @@ const config: ExpoConfig = {
     "./plugins/withAndroidWindowDisplayMetrics.cjs",
     "./plugins/withAndroidTabletOrientation.cjs",
     "./plugins/withAndroidFreshLaunchIntent.cjs",
+    ...(androidSelfUpdateAllowedHosts.length > 0
+      ? [
+          [
+            "./plugins/withAndroidSelfUpdate.cjs",
+            { allowedHosts: androidSelfUpdateAllowedHosts.join(",") },
+          ] as [string, { readonly allowedHosts: string }],
+        ]
+      : []),
     ...(isIosPersonalTeamBuild ? ["./plugins/withoutIosPersonalTeamCapabilities.cjs"] : []),
   ],
   extra: {
     appVariant: APP_VARIANT,
     iosPersonalTeamBuild: isIosPersonalTeamBuild,
+    ...(androidSelfUpdateAllowedHosts.length > 0 ? { androidSelfUpdateAllowedHosts } : {}),
     relay: {
       url: repoEnv.T3CODE_RELAY_URL ?? null,
     },

@@ -718,4 +718,11 @@ contextBridge.exposeInMainWorld("desktopBridge", {
         ipcRenderer.removeListener(IpcChannels.PREVIEW_FIND_RESULT_CHANNEL, wrappedListener);
     },
   },
+  quic: {
+    ensureTunnel: (input) => ipcRenderer.invoke(IpcChannels.QUIC_ENSURE_TUNNEL_CHANNEL, input),
+    getTunnelStatuses: () => ipcRenderer.invoke(IpcChannels.QUIC_GET_TUNNEL_STATUSES_CHANNEL),
+    migrateTunnels: () => ipcRenderer.invoke(IpcChannels.QUIC_MIGRATE_TUNNELS_CHANNEL),
+    setRedundancyMode: (mode) =>
+      ipcRenderer.invoke(IpcChannels.QUIC_SET_REDUNDANCY_MODE_CHANNEL, mode),
+  },
 } satisfies DesktopBridge);

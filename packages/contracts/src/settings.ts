@@ -81,6 +81,9 @@ import {
   McpServers,
 } from "./agentTools.ts";
 
+export const QuicRedundancyMode = Schema.Literals(["auto", "1", "2", "3", "off"]);
+export type QuicRedundancyMode = typeof QuicRedundancyMode.Type;
+
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
 const DEFAULT_TIMESTAMP_FORMAT: TimestampFormat = "locale";
@@ -651,6 +654,11 @@ export const ClientSettingsSchema = Schema.Struct({
   // Opt-in TeX typesetting in rendered Markdown. Off keeps math parsing and
   // KaTeX out of the render path entirely.
   mathRenderingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  // Flaky-link QUIC transport with adaptive 1x-3x packet duplication for remote environments.
+  quicTransportEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  quicTransportRedundancy: QuicRedundancyMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("auto" as const)),
+  ),
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 
@@ -2573,5 +2581,7 @@ export const ClientSettingsPatch = Schema.Struct({
   snapShotAnimations: Schema.optionalKey(Schema.Boolean),
   wordWrap: Schema.optionalKey(Schema.Boolean),
   mathRenderingEnabled: Schema.optionalKey(Schema.Boolean),
+  quicTransportEnabled: Schema.optionalKey(Schema.Boolean),
+  quicTransportRedundancy: Schema.optionalKey(QuicRedundancyMode),
 });
 export type ClientSettingsPatch = typeof ClientSettingsPatch.Type;

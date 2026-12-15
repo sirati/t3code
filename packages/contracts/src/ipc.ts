@@ -13,7 +13,12 @@ import type {
 import { AuthAccessTokenResult, AuthSessionState } from "./auth.ts";
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
-import { type ClientSettings, type QuitConfirmationMode, SnapShotShortcut } from "./settings.ts";
+import {
+  type ClientSettings,
+  QuicRedundancyMode,
+  type QuitConfirmationMode,
+  SnapShotShortcut,
+} from "./settings.ts";
 import type { EditorId } from "./editor.ts";
 import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
 
@@ -1322,7 +1327,53 @@ export interface DesktopBridge {
     prepare: (locale: string) => Promise<DesktopAppleSpeechResult>;
     transcribe: (input: { locale: string; pcm: Uint8Array }) => Promise<DesktopAppleSpeechResult>;
   };
+  /** Native Rust QUIC flaky-link tunnel bridge (BBR + adaptive 1x-3x packet duplication). */
+  quic?: {
+    ensureTunnel: (
+      input: DesktopQuicTunnelEnsureInput,
+    ) => Promise<DesktopQuicTunnelEnsureResult | null>;
+    getTunnelStatuses: () => Promise<readonly DesktopQuicTunnelStatus[]>;
+    migrateTunnels: () => Promise<void>;
+    setRedundancyMode: (mode: QuicRedundancyMode) => Promise<void>;
+  };
 }
+
+export const DesktopQuicTunnelEnsureInputSchema = Schema.Struct({
+  remoteHost: TrimmedNonEmptyString,
+  quicPort: PortSchema,
+  fingerprintSha256: TrimmedNonEmptyString,
+  alpn: Schema.optionalKey(TrimmedNonEmptyString),
+  redundancyMode: Schema.optionalKey(QuicRedundancyMode),
+});
+export type DesktopQuicTunnelEnsureInput = typeof DesktopQuicTunnelEnsureInputSchema.Type;
+
+export const DesktopQuicTunnelEnsureResultSchema = Schema.Struct({
+  localHttpBaseUrl: TrimmedNonEmptyString,
+  localWsBaseUrl: TrimmedNonEmptyString,
+  remoteAddr: TrimmedNonEmptyString,
+  rttMs: Schema.Number,
+  redundancyFactor: Schema.Int,
+});
+export type DesktopQuicTunnelEnsureResult = typeof DesktopQuicTunnelEnsureResultSchema.Type;
+
+export const DesktopQuicTunnelStatusSchema = Schema.Struct({
+  key: TrimmedNonEmptyString,
+  remoteHost: TrimmedNonEmptyString,
+  quicPort: PortSchema,
+  localHttpBaseUrl: TrimmedNonEmptyString,
+  remoteAddr: TrimmedNonEmptyString,
+  connected: Schema.Boolean,
+  rttMs: Schema.Number,
+  rawLossRate: Schema.Number,
+  quicLossRate: Schema.Number,
+  redundancyFactor: Schema.Int,
+  packetsSent: Schema.Number,
+  duplicatesSent: Schema.Number,
+  duplicatesDroppedRx: Schema.Number,
+  reconnects: Schema.Number,
+  migrations: Schema.Number,
+});
+export type DesktopQuicTunnelStatus = typeof DesktopQuicTunnelStatusSchema.Type;
 
 /** Renderer callback invoked by Electron with a fresh user gesture before display-media capture. */
 export const DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER = "__t3DesktopPreviewRecordingCapture";

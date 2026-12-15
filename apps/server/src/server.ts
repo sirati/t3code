@@ -144,6 +144,7 @@ import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as SessionKeeper from "./provider/SessionKeeper.ts";
+import * as QuicBridgeServer from "./quic/QuicBridgeServer.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
 import * as ServerSettings from "./serverSettings.ts";
@@ -622,9 +623,12 @@ const layerProjectFaviconResolver = ProjectFaviconResolver.layer.pipe(
   Layer.provide(T3ProjectFileLoader.layer),
 );
 
+const layerQuicBridgeServer = QuicBridgeServer.layer;
+
 const layerServerEnvironment = ServerEnvironment.layer.pipe(
   Layer.provide(ServerSecretStore.layer),
   Layer.provide(layerServerSettings),
+  Layer.provide(layerQuicBridgeServer),
 );
 
 const layerAuth = EnvironmentAuth.layer.pipe(

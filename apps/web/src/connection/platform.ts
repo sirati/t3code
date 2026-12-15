@@ -33,7 +33,9 @@ import {
   type DesktopSshEnvironmentTarget,
   type EnvironmentId,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
+  type QuicTransportCapability,
 } from "@t3tools/contracts";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -82,7 +84,10 @@ const layerConnectivity = Connectivity.layer({
   changes: Stream.callback((queue) =>
     Effect.acquireRelease(
       Effect.sync(() => {
-        const online = () => Queue.offerUnsafe(queue, "online");
+        const online = () => {
+          void window.desktopBridge?.quic?.migrateTunnels().catch(() => {});
+          Queue.offerUnsafe(queue, "online");
+        };
         const offline = () => Queue.offerUnsafe(queue, "offline");
         window.addEventListener("online", online);
         window.addEventListener("offline", offline);
@@ -115,6 +120,7 @@ const networkPathChanges = Stream.callback<"network-changed">((queue) =>
         const type = connection.type;
         if (type === undefined || type === previous) return;
         previous = type;
+        void window.desktopBridge?.quic?.migrateTunnels().catch(() => {});
         Queue.offerUnsafe(queue, "network-changed");
       };
       connection.addEventListener("change", listener);
@@ -495,12 +501,78 @@ const layerCapabilities = Layer.effectContext(
       }),
     });
 
+    const rememberedQuicCapabilities = new Map<string, QuicTransportCapability>();
+    const quicGateway = {
+      resolve: Effect.fn("web.connectionPlatform.quic.resolve")(function* (input: {
+        readonly httpBaseUrl: string;
+        readonly wsBaseUrl: string;
+      }) {
+        const bridge = window.desktopBridge;
+        if (bridge?.quic === undefined) {
+          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+        }
+        const savedSettings = yield* Effect.tryPromise({
+          try: () => bridge.getClientSettings(),
+          catch: () => null,
+        }).pipe(Effect.orElseSucceed(() => null));
+        if (savedSettings?.quicTransportEnabled === false) {
+          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+        }
+        const parsedUrl = URL.parse(input.httpBaseUrl);
+        const remoteHost = parsedUrl?.hostname ?? "";
+        if (!remoteHost || isLocalLoopbackHost(remoteHost)) {
+          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+        }
+
+        const cachedCapability = rememberedQuicCapabilities.get(input.httpBaseUrl);
+        let capability = cachedCapability;
+        const freshDescriptor = yield* fetchRemoteEnvironmentDescriptor({
+          httpBaseUrl: input.httpBaseUrl,
+          timeoutMs: 2_500,
+        }).pipe(Effect.provide(FetchHttpClient.layer), Effect.option);
+        if (Option.isSome(freshDescriptor)) {
+          const advertised = freshDescriptor.value.capabilities.quicTransport;
+          if (advertised !== undefined) {
+            capability = advertised;
+            rememberedQuicCapabilities.set(input.httpBaseUrl, advertised);
+          } else {
+            rememberedQuicCapabilities.delete(input.httpBaseUrl);
+            return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+          }
+        }
+        if (capability === undefined) {
+          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+        }
+
+        const ensured = yield* Effect.tryPromise({
+          try: () =>
+            bridge.quic!.ensureTunnel({
+              remoteHost,
+              quicPort: capability.port,
+              fingerprintSha256: capability.fingerprintSha256,
+              alpn: capability.alpn,
+              redundancyMode: savedSettings?.quicTransportRedundancy ?? "auto",
+            }),
+          catch: () => null,
+        }).pipe(Effect.orElseSucceed(() => null));
+
+        if (ensured === null) {
+          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+        }
+        return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
+          httpBaseUrl: ensured.localHttpBaseUrl,
+          wsBaseUrl: ensured.localWsBaseUrl,
+        });
+      }),
+    };
+
     return Context.make(ClientCapabilities.CloudSession, cloudSession).pipe(
       Context.add(ClientCapabilities.AnalyticsDevice, analyticsDevice),
       Context.add(ClientCapabilities.PrimaryEnvironmentAuth, primaryAuth),
       Context.add(ClientCapabilities.RelayDeviceIdentity, identity),
       Context.add(ClientCapabilities.ClientPresentation, presentation),
       Context.add(ClientCapabilities.SshEnvironmentGateway, ssh),
+      Context.add(ClientCapabilities.QuicTunnelGateway, quicGateway),
     );
   }),
 );

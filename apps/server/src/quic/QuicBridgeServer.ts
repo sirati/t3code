@@ -40,6 +40,8 @@ interface ServerReadyMessage {
   readonly fingerprintSha256: string;
   readonly alpn: string;
   readonly adaptiveRedundancy: boolean;
+  readonly bulkSidecar?: boolean;
+  readonly bulkPipelineDepth?: number;
   readonly reattached?: boolean;
 }
 
@@ -299,6 +301,10 @@ const make = Effect.gen(function* () {
       fingerprintSha256: ready.fingerprintSha256,
       alpn: ready.alpn,
       adaptiveRedundancy: ready.adaptiveRedundancy,
+      ...(typeof ready.bulkSidecar === "boolean" ? { bulkSidecar: ready.bulkSidecar } : {}),
+      ...(typeof ready.bulkPipelineDepth === "number" && Number.isInteger(ready.bulkPipelineDepth)
+        ? { bulkPipelineDepth: ready.bulkPipelineDepth }
+        : {}),
     });
     child.on("exit", () => {
       runFork(Ref.set(advertisedRef, undefined));

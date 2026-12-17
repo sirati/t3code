@@ -41,7 +41,7 @@ import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import type { AttachmentUploadState, ReadyAttachmentUpload } from "./attachmentUploadState";
 import { m } from "../i18n/messages";
 
-const MAX_UPLOADS_PER_ENVIRONMENT = 3;
+const MAX_UPLOADS_PER_ENVIRONMENT = 6;
 const UPLOAD_STALL_TIMEOUT_MS = 5 * 60_000;
 
 interface AttachmentUploadStore {

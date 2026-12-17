@@ -1,11 +1,16 @@
-//! In-process QUIC flaky-link client tunnel manager shared across Desktop (Node-API)
-//! and Mobile (Android JNI / iOS C-FFI).
+//! In-process QUIC flaky-link + parallel bulk client tunnel manager shared across Desktop
+//! (Node-API) and Mobile (Android JNI / iOS C-FFI).
 //!
-//! Features:
+//! Powered by `quinn-flaky`, `quinn-bulk`, and `oxbulk-core`:
 //! - Single shared Tokio runtime, zero child processes.
 //! - Direct QUIC dialing with pinned SHA-256 fingerprint and TLS 1.3 0-RTT resumption.
-//! - Automatic OS-level route handover detection (Wi-Fi <-> 5G / hotspot / Tailscale transitions)
-//!   and QUIC path-stall watchdog that proactively migrates or 0-RTT reconnects.
+//! - Automatic dual-plane session: `t3-quic/2` interactive connection (`quinn-flaky`
+//!   adaptive 1x-3x redundancy + BBR) paired with a `t3-quic-bulk/1` sidecar (`quinn-bulk`
+//!   8-lane pipelined DATAGRAM + GF(2^8) MDS FEC + Zstd frames) on the SAME UDP port and
+//!   endpoint, with automatic DCID duplication bypass and legacy `t3-quic/1` fallback.
+//! - Automatic OS-level route handover detection and path-stall watchdog that proactively
+//!   migrates BOTH interactive and bulk connections simultaneously via
+//!   `quinn_flaky::migrate_adaptive_endpoint`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -13,20 +18,43 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use quinn_flaky::{
+    AdaptiveRedundancySocket, FlakyMetrics, migrate_adaptive_endpoint, spawn_quinn_loss_feeder,
+};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, lookup_host};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::monitor::{migrate_adaptive_endpoint, probe_route_local_ip, spawn_quinn_loss_feeder};
-use crate::redundancy::{FlakyMetrics, RedundancyMode};
-use crate::server::bridge_quic_and_tcp;
-use crate::socket::{AdaptiveRedundancySocket, RedundancyConfig};
+use crate::bulk::{
+    BulkMetricsAtomic, BulkMetricsSnapshot, BulkPlane, DEFAULT_BULK_PIPELINE_DEPTH,
+    client_bind_bulk_sidecar,
+};
+use crate::bulk_dcid::BulkDcidRegistration;
+use crate::http_proxy::{STREAM_KIND_CONTROL, bridge_quic_and_tcp, handle_client_tcp_v2};
+use crate::redundancy::{RedundancyMode, apply_redundancy_mode, client_redundancy_config};
 use crate::tls::decode_fingerprint_hex;
-use crate::transport::{DEFAULT_ALPN, build_client_config, build_endpoint_config};
+use crate::transport::{
+    DEFAULT_ALPN, LEGACY_ALPN, build_bulk_client_config, build_endpoint_config,
+    build_interactive_client_config,
+};
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 3_500;
+const BULK_SIDECAR_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDOVER_POLL_INTERVAL: Duration = Duration::from_millis(750);
 const STALL_CONSECUTIVE_LOSS_TICKS: u32 = 3;
+
+/// Probe the OS routing table for the local IP currently selected to reach `remote`.
+/// Uses a non-transmitting connected UDP socket (no packets sent on the wire).
+pub fn probe_route_local_ip(remote: SocketAddr) -> Option<IpAddr> {
+    let bind_addr = match remote {
+        SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+    };
+    let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+    sock.connect(remote).ok()?;
+    Some(sock.local_addr().ok()?.ip())
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +75,8 @@ pub struct TunnelEnsureResult {
     pub remote_addr: String,
     pub rtt_ms: f64,
     pub redundancy_factor: u8,
+    pub bulk_sidecar: bool,
+    pub bulk_pipeline_depth: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,10 +97,23 @@ pub struct TunnelStatusSnapshot {
     pub duplicates_dropped_rx: u64,
     pub reconnects: u64,
     pub migrations: u64,
+    #[serde(flatten)]
+    pub bulk: BulkMetricsSnapshot,
+}
+
+struct SessionHandle {
+    conn: quinn::Connection,
+    is_v2: bool,
+    bulk: Option<Arc<BulkPlane>>,
 }
 
 enum TunnelActorMsg {
-    GetConnection(oneshot::Sender<Result<quinn::Connection, String>>),
+    GetSession(oneshot::Sender<Result<SessionHandle, String>>),
+    BulkSidecarReady {
+        generation: u64,
+        plane: Arc<BulkPlane>,
+        _dcid_reg: Arc<BulkDcidRegistration>,
+    },
     Migrate,
     SetRedundancy(RedundancyMode),
     Shutdown,
@@ -195,7 +238,19 @@ fn unspecified_for(remote: SocketAddr) -> SocketAddr {
     }
 }
 
-async fn dial_quic_connection(
+fn is_v2_connection(conn: &quinn::Connection) -> bool {
+    let proto = conn
+        .handshake_data()
+        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|h| h.protocol);
+    match proto.as_deref() {
+        Some(p) if p == LEGACY_ALPN.as_bytes() => false,
+        Some(_) => true,
+        None => false,
+    }
+}
+
+async fn dial_interactive_connection(
     endpoint: &quinn::Endpoint,
     remote_addr: SocketAddr,
     timeout: Duration,
@@ -215,6 +270,69 @@ async fn dial_quic_connection(
             })?
             .map_err(|e| format!("QUIC handshake to {remote_addr} failed: {e}")),
     }
+}
+
+/// Establish the `t3-quic-bulk/1` sidecar on the same `quinn::Endpoint` and bind it to
+/// the interactive `t3-quic/2` connection via `STREAM_KIND_CONTROL`.
+async fn establish_bulk_sidecar(
+    endpoint: quinn::Endpoint,
+    interactive_conn: quinn::Connection,
+    socket: Arc<AdaptiveRedundancySocket>,
+    remote_addr: SocketAddr,
+    expected_fp: [u8; 32],
+    bulk_metrics: Arc<BulkMetricsAtomic>,
+) -> Result<(Arc<BulkPlane>, Arc<BulkDcidRegistration>), String> {
+    let mut session_id = [0u8; 16];
+    rand::rng().fill_bytes(&mut session_id);
+    let requested_depth = DEFAULT_BULK_PIPELINE_DEPTH as u8;
+
+    // 1. Register session_id on the interactive connection's control stream.
+    let (mut ctrl_tx, mut ctrl_rx) =
+        tokio::time::timeout(BULK_SIDECAR_CONNECT_TIMEOUT, interactive_conn.open_bi())
+            .await
+            .map_err(|_| "timed out opening interactive control stream".to_string())?
+            .map_err(|e| format!("failed opening interactive control stream: {e}"))?;
+    let mut reg_msg = [0u8; 18];
+    reg_msg[0] = STREAM_KIND_CONTROL;
+    reg_msg[1..17].copy_from_slice(&session_id);
+    reg_msg[17] = requested_depth;
+    ctrl_tx
+        .write_all(&reg_msg)
+        .await
+        .map_err(|e| format!("failed writing control bind msg: {e}"))?;
+    ctrl_tx
+        .finish()
+        .map_err(|e| format!("failed finishing control bind msg: {e}"))?;
+
+    let mut ack = [0u8; 1];
+    tokio::time::timeout(BULK_SIDECAR_CONNECT_TIMEOUT, ctrl_rx.read_exact(&mut ack))
+        .await
+        .map_err(|_| "timed out awaiting control bind ack".to_string())?
+        .map_err(|e| format!("failed reading control bind ack: {e}"))?;
+    let server_max_depth = usize::from(ack[0]).clamp(1, DEFAULT_BULK_PIPELINE_DEPTH);
+
+    // 2. Dial `t3-quic-bulk/1` on the exact same QUIC endpoint and UDP port.
+    let rtt_hint = interactive_conn.rtt().max(Duration::from_millis(10));
+    let (bulk_cfg, cc_bridge, dcid_reg) = build_bulk_client_config(expected_fp, rtt_hint, &socket)?;
+    let connecting = endpoint
+        .connect_with(bulk_cfg, remote_addr, "t3-quic.local")
+        .map_err(|e| format!("bulk sidecar connect setup error: {e}"))?;
+    let bulk_conn = tokio::time::timeout(BULK_SIDECAR_CONNECT_TIMEOUT, connecting)
+        .await
+        .map_err(|_| "bulk sidecar handshake timed out".to_string())?
+        .map_err(|e| format!("bulk sidecar handshake failed: {e}"))?;
+
+    // 3. Pair bulk connection with the interactive session before starting Pipeline.
+    let negotiated_depth =
+        client_bind_bulk_sidecar(&bulk_conn, session_id, server_max_depth as u8).await?;
+    let plane = Arc::new(BulkPlane::new_client(
+        bulk_conn,
+        Some(cc_bridge),
+        rtt_hint,
+        negotiated_depth,
+        bulk_metrics,
+    ));
+    Ok((plane, dcid_reg))
 }
 
 async fn spawn_tunnel(
@@ -237,10 +355,11 @@ async fn spawn_tunnel(
     let remote_target = format_remote_target(&req.remote_host, req.quic_port);
     let remote_addr = resolve_remote_addr(&remote_target).await?;
 
-    let client_cfg = build_client_config(expected_fp, &alpn)?;
+    let client_cfg = build_interactive_client_config(expected_fp, &alpn)?;
     let bind_udp = unspecified_for(remote_addr);
-    let initial_socket = AdaptiveRedundancySocket::bind(bind_udp, RedundancyConfig::client(mode))
-        .map_err(|e| format!("failed to bind client UDP socket: {e}"))?;
+    let initial_socket =
+        AdaptiveRedundancySocket::bind(bind_udp, client_redundancy_config(mode))
+            .map_err(|e| format!("failed to bind client UDP socket: {e}"))?;
 
     let runtime =
         quinn::default_runtime().ok_or_else(|| "no async runtime available".to_string())?;
@@ -253,9 +372,34 @@ async fn spawn_tunnel(
     .map_err(|e| format!("failed to create QUIC client endpoint: {e}"))?;
     endpoint.set_default_client_config(client_cfg);
 
-    let initial_conn = dial_quic_connection(&endpoint, remote_addr, connect_timeout).await?;
+    let initial_conn = dial_interactive_connection(&endpoint, remote_addr, connect_timeout).await?;
+    let initial_is_v2 = is_v2_connection(&initial_conn);
     let initial_rtt_ms = initial_conn.rtt().as_secs_f64() * 1000.0;
     let initial_factor = initial_socket.redundancy_factor();
+    let bulk_metrics = Arc::new(BulkMetricsAtomic::default());
+
+    // Attempt fast parallel bulk sidecar setup immediately if v2 was negotiated (short 1.5s budget
+    // so ensure_tunnel returns quickly even if bulk finishes asynchronously in the background).
+    let (initial_bulk, initial_dcid_reg) = if initial_is_v2 {
+        match tokio::time::timeout(
+            Duration::from_millis(1_500),
+            establish_bulk_sidecar(
+                endpoint.clone(),
+                initial_conn.clone(),
+                Arc::clone(&initial_socket),
+                remote_addr,
+                expected_fp,
+                Arc::clone(&bulk_metrics),
+            ),
+        )
+        .await
+        {
+            Ok(Ok((plane, reg))) => (Some(plane), Some(reg)),
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
+    };
 
     let tcp_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -267,12 +411,20 @@ async fn spawn_tunnel(
     let local_http_base_url = format!("http://127.0.0.1:{}", bound_tcp.port());
     let local_ws_base_url = format!("ws://127.0.0.1:{}", bound_tcp.port());
 
+    let bulk_ready_now = initial_bulk.as_ref().is_some_and(|b| b.is_alive());
+    let bulk_depth_now = initial_bulk
+        .as_ref()
+        .map(|b| b.pipeline_depth() as u32)
+        .unwrap_or(0);
+
     let result = TunnelEnsureResult {
         local_http_base_url: local_http_base_url.clone(),
         local_ws_base_url,
         remote_addr: remote_addr.to_string(),
         rtt_ms: initial_rtt_ms,
         redundancy_factor: initial_factor,
+        bulk_sidecar: bulk_ready_now,
+        bulk_pipeline_depth: bulk_depth_now,
     };
 
     let initial_status = TunnelStatusSnapshot {
@@ -291,12 +443,14 @@ async fn spawn_tunnel(
         duplicates_dropped_rx: 0,
         reconnects: 0,
         migrations: 0,
+        bulk: bulk_metrics.snapshot(bulk_ready_now, bulk_depth_now as usize),
     };
 
     let (status_tx, status_rx) = watch::channel(initial_status);
     let (actor_tx, mut actor_rx) = mpsc::channel::<TunnelActorMsg>(256);
 
-    // Local TCP accept loop dispatching streams onto the multiplexed QUIC connection.
+    // Local loopback TCP accept loop dispatching HTTP/1.1 requests onto v2 interactive+bulk
+    // or legacy raw TCP streams.
     let accept_actor_tx = actor_tx.clone();
     tokio::spawn(async move {
         loop {
@@ -306,25 +460,34 @@ async fn spawn_tunnel(
             let tx = accept_actor_tx.clone();
             tokio::spawn(async move {
                 let (reply_tx, reply_rx) = oneshot::channel();
-                if tx.send(TunnelActorMsg::GetConnection(reply_tx)).await.is_err() {
+                if tx.send(TunnelActorMsg::GetSession(reply_tx)).await.is_err() {
                     return;
                 }
-                let Ok(Ok(conn)) = reply_rx.await else {
+                let Ok(Ok(session)) = reply_rx.await else {
                     return;
                 };
-                if let Ok((send, recv)) = conn.open_bi().await {
+                if session.is_v2 {
+                    handle_client_tcp_v2(session.conn, session.bulk, tcp).await;
+                } else if let Ok((send, recv)) = session.conn.open_bi().await {
                     bridge_quic_and_tcp(send, recv, tcp).await;
                 }
             });
         }
     });
 
-    // Single-owner per-tunnel actor handling 0-RTT reconnect, OS route handover detection,
-    // path-stall watchdog, tx_seq-preserving migration, and live status publishing.
+    // Single-owner per-tunnel actor managing interactive + bulk lifecycle, handover migration,
+    // stall watchdog, and live status publishing.
+    let actor_tx_bg = actor_tx.clone();
     tokio::spawn(async move {
         let mut current_socket = initial_socket;
         let mut current_conn = initial_conn;
+        let mut current_is_v2 = initial_is_v2;
+        let mut current_bulk = initial_bulk;
+        let mut _current_dcid_reg = initial_dcid_reg;
         let mut current_remote = remote_addr;
+        let mut session_gen: u64 = 1;
+        let mut bulk_dial_inflight = false;
+
         let mut last_route_ip: Option<IpAddr> = probe_route_local_ip(current_remote);
         let mut feeder_handle =
             spawn_quinn_loss_feeder(current_conn.clone(), Arc::clone(&current_socket));
@@ -340,6 +503,47 @@ async fn spawn_tunnel(
         let mut handover_ticker = tokio::time::interval(HANDOVER_POLL_INTERVAL);
         handover_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        let spawn_bulk_redial = |ep: &quinn::Endpoint,
+                                 conn: &quinn::Connection,
+                                 sock: &Arc<AdaptiveRedundancySocket>,
+                                 remote: SocketAddr,
+                                 generation: u64,
+                                 tx: &mpsc::Sender<TunnelActorMsg>,
+                                 metrics: &Arc<BulkMetricsAtomic>| {
+            let ep = ep.clone();
+            let conn = conn.clone();
+            let sock = Arc::clone(sock);
+            let tx = tx.clone();
+            let metrics = Arc::clone(metrics);
+            tokio::spawn(async move {
+                if let Ok((plane, reg)) =
+                    establish_bulk_sidecar(ep, conn, sock, remote, expected_fp, metrics).await
+                {
+                    let _ = tx
+                        .send(TunnelActorMsg::BulkSidecarReady {
+                            generation,
+                            plane,
+                            _dcid_reg: reg,
+                        })
+                        .await;
+                }
+            });
+        };
+
+        // If initial v2 bulk sidecar didn't finish in the 1.5s bootstrap budget, retry in background.
+        if current_is_v2 && current_bulk.is_none() {
+            bulk_dial_inflight = true;
+            spawn_bulk_redial(
+                &endpoint,
+                &current_conn,
+                &current_socket,
+                current_remote,
+                session_gen,
+                &actor_tx_bg,
+                &bulk_metrics,
+            );
+        }
+
         let do_migrate = |ep: &quinn::Endpoint,
                           remote: SocketAddr,
                           sock: &mut Arc<AdaptiveRedundancySocket>,
@@ -347,6 +551,8 @@ async fn spawn_tunnel(
                           feeder: &mut tokio::task::JoinHandle<()>,
                           mig_counter: &AtomicU64| {
             let bind_addr = unspecified_for(remote);
+            // migrate_adaptive_endpoint preserves bulk_dcid_table() and migrates BOTH the
+            // interactive and bulk sidecar connections on the shared Endpoint!
             if let Ok(new_sock) = migrate_adaptive_endpoint(ep, bind_addr, sock) {
                 feeder.abort();
                 *sock = new_sock;
@@ -381,8 +587,9 @@ async fn spawn_tunnel(
                     }
 
                     let path_stalled = stall_ticks >= STALL_CONSECUTIVE_LOSS_TICKS;
+                    let connected = current_conn.close_reason().is_none();
 
-                    if current_conn.close_reason().is_none() && (route_changed || path_stalled) {
+                    if connected && (route_changed || path_stalled) {
                         stall_ticks = 0;
                         do_migrate(
                             &endpoint,
@@ -394,13 +601,36 @@ async fn spawn_tunnel(
                         );
                     }
 
-                    // 3. Publish fresh metrics snapshot.
-                    let connected = current_conn.close_reason().is_none();
+                    // 3. Heal bulk sidecar in background if it dropped while interactive is live.
+                    let bulk_alive = current_bulk.as_ref().is_some_and(|b| b.is_alive());
+                    if !bulk_alive && current_bulk.is_some() {
+                        current_bulk = None;
+                        _current_dcid_reg = None;
+                        bulk_dial_inflight = false;
+                    }
+                    if connected && current_is_v2 && current_bulk.is_none() && !bulk_dial_inflight {
+                        bulk_dial_inflight = true;
+                        spawn_bulk_redial(
+                            &endpoint,
+                            &current_conn,
+                            &current_socket,
+                            current_remote,
+                            session_gen,
+                            &actor_tx_bg,
+                            &bulk_metrics,
+                        );
+                    }
+
+                    // 4. Publish fresh combined flaky + bulk metrics snapshot.
                     let m: FlakyMetrics = current_socket.metrics();
                     let rtt_ms = if m.srtt_ms > 0.0 {
                         m.srtt_ms
                     } else {
                         current_conn.rtt().as_secs_f64() * 1000.0
+                    };
+                    let bulk_snap = match current_bulk.as_ref() {
+                        Some(plane) => plane.metrics(),
+                        None => bulk_metrics.snapshot(false, 0),
                     };
                     let _ = status_tx.send(TunnelStatusSnapshot {
                         key: key.clone(),
@@ -418,6 +648,7 @@ async fn spawn_tunnel(
                         duplicates_dropped_rx: m.duplicates_dropped_rx,
                         reconnects: reconnects.load(Ordering::Relaxed),
                         migrations: migrations.load(Ordering::Relaxed),
+                        bulk: bulk_snap,
                     });
                 }
                 maybe_msg = actor_rx.recv() => {
@@ -425,14 +656,18 @@ async fn spawn_tunnel(
                         break;
                     };
                     match msg {
-                        TunnelActorMsg::GetConnection(reply) => {
+                        TunnelActorMsg::GetSession(reply) => {
                             if current_conn.close_reason().is_none() {
-                                let _ = reply.send(Ok(current_conn.clone()));
+                                let bulk = current_bulk.as_ref().filter(|b| b.is_alive()).cloned();
+                                let _ = reply.send(Ok(SessionHandle {
+                                    conn: current_conn.clone(),
+                                    is_v2: current_is_v2,
+                                    bulk,
+                                }));
                             } else {
                                 if let Ok(resolved) = resolve_remote_addr(&remote_target).await {
                                     current_remote = resolved;
                                 }
-                                // Rebind fresh UDP socket on reconnect to avoid stale NAT/interface state.
                                 do_migrate(
                                     &endpoint,
                                     current_remote,
@@ -441,25 +676,59 @@ async fn spawn_tunnel(
                                     &mut feeder_handle,
                                     &migrations,
                                 );
-                                match dial_quic_connection(&endpoint, current_remote, connect_timeout).await {
+                                match dial_interactive_connection(&endpoint, current_remote, connect_timeout).await {
                                     Ok(new_conn) => {
                                         feeder_handle.abort();
                                         current_conn = new_conn;
+                                        current_is_v2 = is_v2_connection(&current_conn);
+                                        current_bulk = None;
+                                        _current_dcid_reg = None;
+                                        session_gen = session_gen.wrapping_add(1);
+                                        bulk_dial_inflight = false;
                                         feeder_handle = spawn_quinn_loss_feeder(
                                             current_conn.clone(),
                                             Arc::clone(&current_socket),
                                         );
+                                        if current_is_v2 {
+                                            bulk_dial_inflight = true;
+                                            spawn_bulk_redial(
+                                                &endpoint,
+                                                &current_conn,
+                                                &current_socket,
+                                                current_remote,
+                                                session_gen,
+                                                &actor_tx_bg,
+                                                &bulk_metrics,
+                                            );
+                                        }
                                         let st = current_conn.stats();
                                         prev_rx_datagrams = st.udp_rx.datagrams;
                                         prev_lost_packets = st.path.lost_packets;
                                         stall_ticks = 0;
                                         reconnects.fetch_add(1, Ordering::Relaxed);
-                                        let _ = reply.send(Ok(current_conn.clone()));
+                                        let _ = reply.send(Ok(SessionHandle {
+                                            conn: current_conn.clone(),
+                                            is_v2: current_is_v2,
+                                            bulk: None,
+                                        }));
                                     }
                                     Err(err) => {
                                         let _ = reply.send(Err(err));
                                     }
                                 }
+                            }
+                        }
+                        TunnelActorMsg::BulkSidecarReady {
+                            generation,
+                            plane,
+                            _dcid_reg,
+                        } => {
+                            bulk_dial_inflight = false;
+                            if generation == session_gen && current_conn.close_reason().is_none() {
+                                current_bulk = Some(plane);
+                                _current_dcid_reg = Some(_dcid_reg);
+                            } else {
+                                plane.connection().close(0u32.into(), b"stale sidecar");
                             }
                         }
                         TunnelActorMsg::Migrate => {
@@ -475,7 +744,7 @@ async fn spawn_tunnel(
                             );
                         }
                         TunnelActorMsg::SetRedundancy(new_mode) => {
-                            current_socket.set_mode(new_mode);
+                            apply_redundancy_mode(&current_socket, new_mode);
                         }
                         TunnelActorMsg::Shutdown => {
                             break;
@@ -486,6 +755,9 @@ async fn spawn_tunnel(
         }
 
         feeder_handle.abort();
+        if let Some(plane) = current_bulk {
+            plane.connection().close(0u32.into(), b"shutdown");
+        }
         endpoint.close(0u32.into(), b"shutdown");
     });
 
@@ -557,20 +829,24 @@ async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
 mod tests {
     use super::*;
     use crate::server::start_quic_server;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use quinn_flaky::{LossSimConfig, LossyUdpBridge};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    #[tokio::test]
-    async fn in_process_manager_pinning_handover_and_upstream_swap() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "t3-quic-core-test-{}-{}",
+    fn temp_cert_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "t3-quic-core-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
+        ))
+    }
 
-        // Upstream 1 responds with "v1:" prefix, Upstream 2 simulates an updated T3 server with "v2:" prefix.
+    #[tokio::test]
+    async fn in_process_manager_pinning_handover_and_upstream_swap() {
+        let temp_dir = temp_cert_dir("handover");
+
         let upstream1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr1 = upstream1.local_addr().unwrap();
         let t1 = tokio::spawn(async move {
@@ -631,7 +907,7 @@ mod tests {
             .is_err()
         );
 
-        // 2. Pinned fingerprint connects in-process and forwards TCP -> QUIC -> Upstream 1.
+        // 2. Pinned fingerprint connects in-process with v2 + bulk sidecar.
         let res = mgr
             .ensure_tunnel(TunnelEnsureRequest {
                 remote_host: "127.0.0.1".into(),
@@ -643,6 +919,8 @@ mod tests {
             })
             .await
             .expect("ensure tunnel");
+        assert!(res.bulk_sidecar, "expected bulk sidecar ready on v2");
+        assert_eq!(res.bulk_pipeline_depth, DEFAULT_BULK_PIPELINE_DEPTH as u32);
 
         let local_port: u16 = res
             .local_http_base_url
@@ -652,6 +930,7 @@ mod tests {
             .parse()
             .unwrap();
 
+        // Non-HTTP raw passthrough works cleanly.
         let mut c1 = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
             .await
             .unwrap();
@@ -660,8 +939,7 @@ mod tests {
         let n = c1.read(&mut resp).await.unwrap();
         assert_eq!(&resp[..n], b"v1:hello");
 
-        // 3. Trigger client handover migration (preserves tx_seq!) AND hot-swap server upstream
-        //    to simulate a T3 server update handover without dropping the QUIC tunnel.
+        // 3. Migrate client endpoint (interactive + bulk simultaneously) & hot-swap upstream.
         mgr.migrate_all();
         server.set_upstream(addr2);
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -677,6 +955,487 @@ mod tests {
         server.shutdown();
         t1.abort();
         t2.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_http_bulk_downloads_chunked_and_uploads_under_10_percent_loss() {
+        let temp_dir = temp_cert_dir("bulk-lossy");
+
+        // Local mock T3 HTTP/1.1 server handling:
+        // - GET /download/<id> -> 320 KiB fixed-length response (promoted to quinn-bulk)
+        // - GET /chunked/<id>  -> 280 KiB chunked JSON response (promoted to quinn-bulk!)
+        // - POST /upload/<id>  -> verifies 256 KiB upload body (received via quinn-bulk) and replies BLAKE3 hex
+        // - GET /ping          -> small 4-byte response (stays on interactive plane)
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    loop {
+                        let mut req_line = String::new();
+                        match reader.read_line(&mut req_line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = h.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("/");
+
+                        if method == "POST" && path.starts_with("/upload/") {
+                            let mut body = vec![0u8; content_len];
+                            if reader.read_exact(&mut body).await.is_err() {
+                                break;
+                            }
+                            let digest = blake3::hash(&body).to_hex().to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                                digest.len(),
+                                digest
+                            );
+                            if w.write_all(resp.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        } else if method == "GET" && path.starts_with("/download/") {
+                            let seed: u8 = path
+                                .rsplit('/')
+                                .next()
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(1);
+                            let payload: Vec<u8> = (0..(320 * 1024))
+                                .map(|i| ((i * 13 + usize::from(seed) * 7) & 0xff) as u8)
+                                .collect();
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                                payload.len()
+                            );
+                            if w.write_all(head.as_bytes()).await.is_err()
+                                || w.write_all(&payload).await.is_err()
+                            {
+                                break;
+                            }
+                        } else if method == "GET" && path.starts_with("/chunked/") {
+                            let seed: u8 = path
+                                .rsplit('/')
+                                .next()
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(2);
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            if w.write_all(head.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            // Send 14 chunks of 20 KiB each = 280 KiB total.
+                            for c in 0..14usize {
+                                let chunk: Vec<u8> = (0..(20 * 1024))
+                                    .map(|i| b'a' + (((i + c + usize::from(seed)) % 26) as u8))
+                                    .collect();
+                                let line = format!("{:x}\r\n", chunk.len());
+                                if w.write_all(line.as_bytes()).await.is_err()
+                                    || w.write_all(&chunk).await.is_err()
+                                    || w.write_all(b"\r\n").await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            if w.write_all(b"0\r\n\r\n").await.is_err() {
+                                break;
+                            }
+                        } else {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+                            if w.write_all(resp.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Auto,
+        )
+        .expect("start server");
+
+        // Route all client<->server UDP traffic through a 10% symmetric packet-loss bridge!
+        let bridge = LossyUdpBridge::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, server.ready.port)),
+            LossSimConfig::with_jitter(0.10, 5, 3, 202612),
+        )
+        .await
+        .expect("start lossy UDP bridge");
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let res = mgr
+            .ensure_tunnel(TunnelEnsureRequest {
+                remote_host: "127.0.0.1".into(),
+                quic_port: bridge.client_facing_addr().port(),
+                fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+                alpn: None,
+                redundancy_mode: Some(RedundancyMode::Auto),
+                connect_timeout_ms: Some(5_000),
+            })
+            .await
+            .expect("ensure tunnel under 10% loss");
+        assert!(
+            res.bulk_sidecar,
+            "bulk sidecar must come up cleanly under 10% loss"
+        );
+
+        let local_port: u16 = res
+            .local_http_base_url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // Fire 6 parallel bulk operations simultaneously (2 fixed downloads, 2 chunked downloads,
+        // 2 uploads) PLUS concurrent interactive pings!
+        let mut tasks = tokio::task::JoinSet::new();
+
+        for seed in 1u8..=2 {
+            tasks.spawn(async move {
+                let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+                    .await
+                    .unwrap();
+                let req = format!(
+                    "GET /download/{seed} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                );
+                tcp.write_all(req.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                tcp.read_to_end(&mut raw).await.unwrap();
+                let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let body = &raw[split..];
+                let expected: Vec<u8> = (0..(320 * 1024))
+                    .map(|i| ((i * 13 + usize::from(seed) * 7) & 0xff) as u8)
+                    .collect();
+                assert_eq!(body.len(), expected.len());
+                assert_eq!(body, expected.as_slice());
+            });
+        }
+
+        for seed in 3u8..=4 {
+            tasks.spawn(async move {
+                let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+                    .await
+                    .unwrap();
+                let req = format!(
+                    "GET /chunked/{seed} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                );
+                tcp.write_all(req.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                tcp.read_to_end(&mut raw).await.unwrap();
+                let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let headers = std::str::from_utf8(&raw[..split]).unwrap();
+                // Chunked response must have been promoted to exact Content-Length!
+                assert!(
+                    headers.contains("Content-Length: 286720"),
+                    "expected promoted Content-Length header, got:\n{headers}"
+                );
+                let body = &raw[split..];
+                let mut expected = Vec::with_capacity(280 * 1024);
+                for c in 0..14usize {
+                    for i in 0..(20 * 1024) {
+                        expected.push(b'a' + (((i + c + usize::from(seed)) % 26) as u8));
+                    }
+                }
+                assert_eq!(body, expected.as_slice());
+            });
+        }
+
+        for seed in 5u8..=6 {
+            tasks.spawn(async move {
+                let payload: Vec<u8> = (0..(256 * 1024))
+                    .map(|i| ((i * 29 + usize::from(seed) * 11) & 0xff) as u8)
+                    .collect();
+                let expected_hex = blake3::hash(&payload).to_hex().to_string();
+                let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+                    .await
+                    .unwrap();
+                let req = format!(
+                    "POST /upload/{seed} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                tcp.write_all(req.as_bytes()).await.unwrap();
+                tcp.write_all(&payload).await.unwrap();
+                let mut raw = Vec::new();
+                tcp.read_to_end(&mut raw).await.unwrap();
+                let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                assert_eq!(std::str::from_utf8(&raw[split..]).unwrap(), expected_hex);
+            });
+        }
+
+        // Interactive ping running alongside the 6 parallel bulk transfers.
+        tasks.spawn(async move {
+            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+                .await
+                .unwrap();
+            tcp.write_all(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut raw = Vec::new();
+            tcp.read_to_end(&mut raw).await.unwrap();
+            assert!(raw.ends_with(b"pong"));
+        });
+
+        while let Some(joined) = tasks.join_next().await {
+            joined.expect("parallel transfer task panicked");
+        }
+
+        // Allow one status tick so metrics publish.
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        let statuses = mgr.get_statuses().await;
+        assert_eq!(statuses.len(), 1);
+        let snap = &statuses[0];
+        assert!(snap.bulk.bulk_ready);
+        assert!(
+            snap.bulk.bulk_transfers_received >= 4,
+            "expected >= 4 bulk downloads (2 fixed + 2 chunked), got {}",
+            snap.bulk.bulk_transfers_received
+        );
+        assert!(
+            snap.bulk.bulk_transfers_sent >= 2,
+            "expected >= 2 bulk uploads, got {}",
+            snap.bulk.bulk_transfers_sent
+        );
+        assert!(snap.bulk.bulk_bytes_received >= 2 * 320 * 1024 + 2 * 280 * 1024);
+        assert!(snap.bulk.bulk_bytes_sent >= 2 * 256 * 1024);
+
+        mgr.close_all();
+        server.shutdown();
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_v1_client_interoperates_with_v2_server() {
+        let temp_dir = temp_cert_dir("legacy-v1");
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Auto,
+        )
+        .expect("start v2 server");
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let res = mgr
+            .ensure_tunnel(TunnelEnsureRequest {
+                remote_host: "127.0.0.1".into(),
+                quic_port: server.ready.port,
+                fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+                alpn: Some(LEGACY_ALPN.to_string()),
+                redundancy_mode: Some(RedundancyMode::Auto),
+                connect_timeout_ms: Some(2_000),
+            })
+            .await
+            .expect("legacy v1 client connects to v2 server");
+        assert!(!res.bulk_sidecar);
+
+        let local_port: u16 = res
+            .local_http_base_url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .unwrap();
+        c.write_all(b"legacy-v1-ok").await.unwrap();
+        let mut resp = [0u8; 64];
+        let n = c.read(&mut resp).await.unwrap();
+        assert_eq!(&resp[..n], b"legacy-v1-ok");
+
+        mgr.close_all();
+        server.shutdown();
+        echo_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn http_keep_alive_handles_mixed_small_and_bulk_requests_on_one_socket() {
+        let temp_dir = temp_cert_dir("keepalive");
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = h.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        if line.starts_with("GET /small ") {
+                            let _ = w
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nsmall")
+                                .await;
+                        } else if line.starts_with("GET /big ") {
+                            let body = vec![0xABu8; 160 * 1024];
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = w.write_all(head.as_bytes()).await;
+                            let _ = w.write_all(&body).await;
+                        } else if line.starts_with("POST /big ") {
+                            let mut body = vec![0u8; content_len];
+                            if reader.read_exact(&mut body).await.is_err() {
+                                break;
+                            }
+                            let reply = format!("{}", body.len());
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                reply.len(),
+                                reply
+                            );
+                            let _ = w.write_all(resp.as_bytes()).await;
+                        } else {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Auto,
+        )
+        .expect("start server");
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let res = mgr
+            .ensure_tunnel(TunnelEnsureRequest {
+                remote_host: "127.0.0.1".into(),
+                quic_port: server.ready.port,
+                fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+                alpn: None,
+                redundancy_mode: Some(RedundancyMode::Auto),
+                connect_timeout_ms: Some(2_000),
+            })
+            .await
+            .expect("ensure tunnel");
+        assert!(res.bulk_sidecar);
+
+        let local_port: u16 = res
+            .local_http_base_url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .unwrap();
+        let (r, mut w) = tcp.into_split();
+        let mut reader = BufReader::new(r);
+
+        async fn read_fixed_resp(
+            reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+        ) -> Vec<u8> {
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).await.unwrap();
+                if h == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).await.unwrap();
+            body
+        }
+
+        // Request 1: small GET
+        w.write_all(b"GET /small HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_fixed_resp(&mut reader).await, b"small");
+
+        // Request 2: large bulk GET on the SAME keep-alive TCP socket
+        w.write_all(b"GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let big = read_fixed_resp(&mut reader).await;
+        assert_eq!(big.len(), 160 * 1024);
+        assert!(big.iter().all(|&b| b == 0xAB));
+
+        // Request 3: large bulk POST on the SAME keep-alive TCP socket
+        let up = vec![0xCDu8; 140 * 1024];
+        let req = format!(
+            "POST /big HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            up.len()
+        );
+        w.write_all(req.as_bytes()).await.unwrap();
+        w.write_all(&up).await.unwrap();
+        assert_eq!(read_fixed_resp(&mut reader).await, b"143360");
+
+        // Request 4: small GET with Connection: close
+        w.write_all(b"GET /small HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_fixed_resp(&mut reader).await, b"small");
+
+        mgr.close_all();
+        server.shutdown();
+        srv_task.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

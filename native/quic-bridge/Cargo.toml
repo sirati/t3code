@@ -8,22 +8,40 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+blake3 = "1.8"
+oxbulk-core = { version = "0.1.0", features = ["zstd"] }
+quinn-bulk = { version = "0.1.0", features = ["zstd"] }
+quinn-flaky = { version = "0.1.0", features = ["runtime", "serde"] }
+bytes = "1.10"
 quinn = { version = "0.11.12", default-features = false, features = [
   "runtime-tokio",
-  "rustls-ring",
+  "rustls-aws-lc-rs",
+  "bloom",
 ] }
-rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "ring"] }
-rustls = { version = "0.23.37", default-features = false, features = ["ring", "std", "tls12"] }
+quinn-proto = { version = "0.11.19", default-features = false, features = [
+  "rustls-aws-lc-rs",
+  "bloom",
+] }
+rand = "0.9"
+rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "aws_lc_rs"] }
+rustls = { version = "0.23.37", default-features = false, features = [
+  "aws_lc_rs",
+  "prefer-post-quantum",
+  "std",
+  "tls12",
+] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sha2 = "0.10.9"
-socket2 = { version = "0.5.10", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
+tempfile = "3.27"
 tokio = { version = "1.50.0", features = [
+  "fs",
   "io-std",
   "io-util",
   "macros",

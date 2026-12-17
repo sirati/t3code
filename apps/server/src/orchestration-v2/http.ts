@@ -12,6 +12,7 @@ import { dedupeHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedB
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -28,6 +29,7 @@ import {
   requireEnvironmentScope,
 } from "../auth/http.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as CheckpointDiffQuery from "../checkpointing/CheckpointDiffQuery.ts";
 import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
 import { matchesIfNoneMatch } from "../httpConditional.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -81,6 +83,9 @@ export const layer = HttpApiBuilder.group(
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+    const checkpointDiffQueryOption = yield* Effect.serviceOption(
+      CheckpointDiffQuery.CheckpointDiffQuery,
+    );
     const digest = yield* Digest.Digest;
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
@@ -478,6 +483,56 @@ export const layer = HttpApiBuilder.group(
                     cause,
                   );
                 }),
+              ),
+            );
+        }),
+      )
+      .handle(
+        "threadDiff",
+        Effect.fn("environment.orchestration.threadDiff")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          if (Option.isNone(checkpointDiffQueryOption)) {
+            return yield* failEnvironmentNotFound("thread_not_found");
+          }
+          const toTurnCount = Number(args.query.toTurnCount);
+          if (!Number.isInteger(toTurnCount) || toTurnCount < 0) {
+            return yield* failEnvironmentInvalidRequest("invalid_command");
+          }
+          const ignoreWhitespace = args.query.ignoreWhitespace === "1";
+          if (args.query.fromTurnCount !== undefined) {
+            const fromTurnCount = Number(args.query.fromTurnCount);
+            if (
+              !Number.isInteger(fromTurnCount) ||
+              fromTurnCount < 0 ||
+              fromTurnCount > toTurnCount
+            ) {
+              return yield* failEnvironmentInvalidRequest("invalid_command");
+            }
+            return yield* checkpointDiffQueryOption.value
+              .getTurnDiff({
+                threadId: args.params.threadId,
+                fromTurnCount,
+                toTurnCount,
+                ...(ignoreWhitespace ? { ignoreWhitespace: true } : {}),
+              })
+              .pipe(
+                traceLocalHandlerWork,
+                Effect.catch((cause) =>
+                  failEnvironmentInternal("orchestration_thread_snapshot_failed", cause),
+                ),
+              );
+          }
+          return yield* checkpointDiffQueryOption.value
+            .getFullThreadDiff({
+              threadId: args.params.threadId,
+              toTurnCount,
+              ...(ignoreWhitespace ? { ignoreWhitespace: true } : {}),
+            })
+            .pipe(
+              traceLocalHandlerWork,
+              Effect.catch((cause) =>
+                failEnvironmentInternal("orchestration_thread_snapshot_failed", cause),
               ),
             );
         }),

@@ -29,7 +29,7 @@ import { createEnvironmentQueryAtomFamily } from "./runtime.ts";
 
 const ASSET_URL_REFRESH_INTERVAL_MS = 30 * 60_000;
 const ASSET_URL_IDLE_TTL_MS = 60 * 60_000;
-export const ASSET_URL_MAX_IN_FLIGHT = 6;
+export const ASSET_URL_MAX_IN_FLIGHT = 8;
 
 // Family keys are built here from typed values. Re-decoding them against the wire schema would
 // throw in render on a resource the server is the one to reject, such as an over-long path.

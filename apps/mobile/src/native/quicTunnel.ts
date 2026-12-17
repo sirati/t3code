@@ -14,6 +14,8 @@ export interface MobileQuicTunnelEnsureResult {
   readonly remoteAddr: string;
   readonly rttMs: number;
   readonly redundancyFactor: number;
+  readonly bulkSidecar?: boolean;
+  readonly bulkPipelineDepth?: number;
 }
 
 interface NativeT3QuicTunnelModule {

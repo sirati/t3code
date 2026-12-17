@@ -269,7 +269,7 @@ function createRegistry() {
   const uploads = createAttachmentUploadRegistry<UploadRequest>({
     key: (request) => uploadKey(request.environmentId, request.attachment.id),
     environmentId: (request) => request.environmentId,
-    concurrencyPerEnvironment: 3,
+    concurrencyPerEnvironment: 6,
     upload: uploadAttachment,
     onChange: (statuses) => appAtomRegistry.set(uploadStatusesAtom, statuses),
   });

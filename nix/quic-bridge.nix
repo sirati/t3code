@@ -1,6 +1,8 @@
 {
   lib,
   rustPlatform,
+  cmake,
+  perl,
   src,
 }:
 rustPlatform.buildRustPackage {
@@ -9,6 +11,11 @@ rustPlatform.buildRustPackage {
   inherit src;
   sourceRoot = "${src.name}/native/quic-bridge";
   cargoLock.lockFile = ../native/quic-bridge/Cargo.lock;
+  nativeBuildInputs = [
+    cmake
+    perl
+  ];
+  dontUseCmakeConfigure = true;
   cargoBuildFlags = [
     "-p"
     "t3-quic-server"

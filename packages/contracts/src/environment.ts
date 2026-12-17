@@ -101,6 +101,10 @@ export const QuicTransportCapability = Schema.Struct({
   fingerprintSha256: TrimmedNonEmptyString,
   alpn: TrimmedNonEmptyString,
   adaptiveRedundancy: Schema.Boolean,
+  bulkSidecar: Schema.optionalKey(Schema.Boolean),
+  bulkPipelineDepth: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 16 })),
+  ),
 });
 export type QuicTransportCapability = typeof QuicTransportCapability.Type;
 

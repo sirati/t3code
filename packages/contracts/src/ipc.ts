@@ -1353,6 +1353,8 @@ export const DesktopQuicTunnelEnsureResultSchema = Schema.Struct({
   remoteAddr: TrimmedNonEmptyString,
   rttMs: Schema.Number,
   redundancyFactor: Schema.Int,
+  bulkSidecar: Schema.optionalKey(Schema.Boolean),
+  bulkPipelineDepth: Schema.optionalKey(Schema.Int),
 });
 export type DesktopQuicTunnelEnsureResult = typeof DesktopQuicTunnelEnsureResultSchema.Type;
 
@@ -1372,6 +1374,16 @@ export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   duplicatesDroppedRx: Schema.Number,
   reconnects: Schema.Number,
   migrations: Schema.Number,
+  bulkReady: Schema.optionalKey(Schema.Boolean),
+  bulkPipelineDepth: Schema.optionalKey(Schema.Int),
+  bulkTransfersSent: Schema.optionalKey(Schema.Number),
+  bulkTransfersReceived: Schema.optionalKey(Schema.Number),
+  bulkBytesSent: Schema.optionalKey(Schema.Number),
+  bulkBytesReceived: Schema.optionalKey(Schema.Number),
+  bulkMdsParitiesSent: Schema.optionalKey(Schema.Number),
+  bulkRetransmits: Schema.optionalKey(Schema.Number),
+  bulkActiveTransfers: Schema.optionalKey(Schema.Number),
+  bulkGoodputMbps: Schema.optionalKey(Schema.Number),
 });
 export type DesktopQuicTunnelStatus = typeof DesktopQuicTunnelStatusSchema.Type;
 

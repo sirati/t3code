@@ -26,6 +26,10 @@ enum ServerEvent {
         alpn: String,
         #[serde(rename = "adaptiveRedundancy")]
         adaptive_redundancy: bool,
+        #[serde(rename = "bulkSidecar", default)]
+        bulk_sidecar: bool,
+        #[serde(rename = "bulkPipelineDepth", default)]
+        bulk_pipeline_depth: u32,
         reattached: bool,
     },
 }
@@ -84,6 +88,8 @@ fn ready_event(ready: &QuicServerReady, reattached: bool) -> ServerEvent {
         fingerprint_sha256: ready.fingerprint_sha256.clone(),
         alpn: ready.alpn.clone(),
         adaptive_redundancy: ready.adaptive_redundancy,
+        bulk_sidecar: ready.bulk_sidecar,
+        bulk_pipeline_depth: ready.bulk_pipeline_depth,
         reattached,
     }
 }

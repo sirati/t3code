@@ -16,6 +16,8 @@ import type {
 import {
   AuthOrchestrationOperateScope,
   PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES,
+  classifyBulkCompressionForMime,
+  semanticBulkHeaders,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -249,10 +251,18 @@ async function uploadFileBytes(
     armStallCheck();
     let result: Awaited<ReturnType<typeof file.upload>>;
     try {
+      const wireMimeType = composerAttachmentWireMimeType(attachment);
       result = await file.upload(url, {
         httpMethod: "POST",
         uploadType: UploadType.BINARY_CONTENT,
-        headers: { "Content-Type": composerAttachmentWireMimeType(attachment) },
+        headers: {
+          "Content-Type": wireMimeType,
+          ...semanticBulkHeaders({
+            transportClass: "bulk-file",
+            priority: "1",
+            compression: classifyBulkCompressionForMime(wireMimeType),
+          }),
+        },
         signal,
         // Native events carry Int64 counts, which expo-modules-jsi delivers as BigInt despite the `number` type.
         onProgress: ({ bytesSent, totalBytes }) => {

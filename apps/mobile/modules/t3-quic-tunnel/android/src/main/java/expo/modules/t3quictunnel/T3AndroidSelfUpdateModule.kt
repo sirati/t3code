@@ -14,6 +14,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
@@ -183,68 +184,125 @@ class T3AndroidSelfUpdateModule : Module() {
       throw IllegalArgumentException("Invalid expected SHA-256 digest.")
     }
     val verifiedUri = verifyDownloadUrl(originHost, downloadUrl, viaQuic, allowedHosts)
-    val transport = if (viaQuic) "quic" else "https"
+    var transport = if (viaQuic) "quic" else "https"
 
     val updatesDir = File(context.cacheDir, UPDATES_SUBDIR).apply { mkdirs() }
     val partFile = File(updatesDir, PARTIAL_FILE_NAME)
     val finalFile = File(updatesDir, DOWNLOAD_FILE_NAME)
     if (partFile.exists()) partFile.delete()
 
-    val connection = (URL(verifiedUri.toString()).openConnection() as HttpURLConnection).apply {
-      requestMethod = "GET"
-      instanceFollowRedirects = false
-      connectTimeout = CONNECT_TIMEOUT_MS
-      readTimeout = READ_TIMEOUT_MS
-      setRequestProperty("Accept", "application/vnd.android.package-archive")
-      if (authHeader.isNotEmpty()) {
-        setRequestProperty("Authorization", authHeader)
-      }
-    }
-
-    val actualSha256: String
-    val totalBytes: Long
+    var actualSha256: String? = null
     var downloadedBytes = 0L
 
-    try {
-      val status = connection.responseCode
-      if (status != HttpURLConnection.HTTP_OK) {
-        throw IllegalStateException("APK download failed with HTTP $status.")
+    // When downloading over QUIC, prefer direct-to-disk `quinn_bulk::FileBulkReceiver`
+    // (zero loopback HTTP copy, BLAKE3-verified, native Rust direct file write at priority 2).
+    if (viaQuic && T3QuicTunnelModule.isNativeLoaded()) {
+      val pathWithQuery = buildString {
+        append(verifiedUri.rawPath ?: "/api/mobile/android/apk")
+        if (!verifiedUri.rawQuery.isNullOrEmpty()) {
+          append('?').append(verifiedUri.rawQuery)
+        }
       }
-      totalBytes = connection.contentLengthLong
-      val digest = MessageDigest.getInstance("SHA-256")
-      var lastEmitMs = 0L
-
-      BufferedInputStream(connection.inputStream, 65_536).use { input ->
-        FileOutputStream(partFile).use { output ->
+      val directHeaders = mutableMapOf(
+        "Accept" to "application/vnd.android.package-archive",
+        "X-T3-Transport-Class" to "bulk-file",
+        "X-T3-Bulk-Priority" to "2",
+        "X-T3-Bulk-Compression" to "raw",
+      )
+      if (authHeader.isNotEmpty()) {
+        directHeaders["Authorization"] = authHeader
+      }
+      val normalizedOrigin = originHost.trim().lowercase(Locale.ROOT).trimEnd('.')
+      val directResult = T3QuicTunnelModule.downloadFileDirectToPath(
+        remoteHost = normalizedOrigin,
+        path = pathWithQuery,
+        destPath = partFile.absolutePath,
+        headers = directHeaders,
+        priority = 2,
+      )
+      if (directResult != null && directResult.optInt("status", 0) == HttpURLConnection.HTTP_OK && partFile.exists()) {
+        downloadedBytes = directResult.optLong("bytesWritten", partFile.length())
+        transport = "quic-direct-file"
+        val digest = MessageDigest.getInstance("SHA-256")
+        BufferedInputStream(FileInputStream(partFile), 65_536).use { input ->
           val buffer = ByteArray(65_536)
           while (true) {
             val read = input.read(buffer)
             if (read <= 0) break
-            output.write(buffer, 0, read)
             digest.update(buffer, 0, read)
-            downloadedBytes += read
-            val now = System.currentTimeMillis()
-            if (now - lastEmitMs >= 150L || (totalBytes > 0 && downloadedBytes >= totalBytes)) {
-              lastEmitMs = now
-              sendEvent(
-                "onSelfUpdateProgress",
-                mapOf(
-                  "bytesDownloaded" to downloadedBytes,
-                  "totalBytes" to totalBytes,
-                  "transport" to transport,
-                ),
-              )
-            }
           }
-          output.fd.sync()
+        }
+        actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
+        sendEvent(
+          "onSelfUpdateProgress",
+          mapOf(
+            "bytesDownloaded" to downloadedBytes,
+            "totalBytes" to downloadedBytes,
+            "transport" to transport,
+          ),
+        )
+      } else if (partFile.exists()) {
+        partFile.delete()
+      }
+    }
+
+    if (actualSha256 == null) {
+      val connection = (URL(verifiedUri.toString()).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        instanceFollowRedirects = false
+        connectTimeout = CONNECT_TIMEOUT_MS
+        readTimeout = READ_TIMEOUT_MS
+        setRequestProperty("Accept", "application/vnd.android.package-archive")
+        setRequestProperty("X-T3-Transport-Class", "bulk-file")
+        setRequestProperty("X-T3-Bulk-Priority", "2")
+        setRequestProperty("X-T3-Bulk-Compression", "raw")
+        if (authHeader.isNotEmpty()) {
+          setRequestProperty("Authorization", authHeader)
         }
       }
-      actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
-    } catch (error: Throwable) {
-      partFile.delete()
-      throw error
-    } finally {
-      connection.disconnect()
+
+      val totalBytes: Long
+      try {
+        val status = connection.responseCode
+        if (status != HttpURLConnection.HTTP_OK) {
+          throw IllegalStateException("APK download failed with HTTP $status.")
+        }
+        totalBytes = connection.contentLengthLong
+        val digest = MessageDigest.getInstance("SHA-256")
+        var lastEmitMs = 0L
+
+        BufferedInputStream(connection.inputStream, 65_536).use { input ->
+          FileOutputStream(partFile).use { output ->
+            val buffer = ByteArray(65_536)
+            while (true) {
+              val read = input.read(buffer)
+              if (read <= 0) break
+              output.write(buffer, 0, read)
+              digest.update(buffer, 0, read)
+              downloadedBytes += read
+              val now = System.currentTimeMillis()
+              if (now - lastEmitMs >= 150L || (totalBytes > 0 && downloadedBytes >= totalBytes)) {
+                lastEmitMs = now
+                sendEvent(
+                  "onSelfUpdateProgress",
+                  mapOf(
+                    "bytesDownloaded" to downloadedBytes,
+                    "totalBytes" to totalBytes,
+                    "transport" to transport,
+                  ),
+                )
+              }
+            }
+            output.fd.sync()
+          }
+        }
+        actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
+      } catch (error: Throwable) {
+        partFile.delete()
+        throw error
+      } finally {
+        connection.disconnect()
+      }
     }
 
     if (actualSha256 != expectedSha256) {

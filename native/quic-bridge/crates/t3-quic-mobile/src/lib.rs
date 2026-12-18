@@ -8,7 +8,10 @@
 use std::ffi::{CStr, CString, c_char};
 use std::sync::OnceLock;
 
-use t3_quic_core::client::{QuicClientManager, TunnelEnsureRequest};
+use t3_quic_core::client::{
+    DirectFileDownloadRequest, DirectFileUploadRequest, QuicClientManager, TunnelBulkBatchRequest,
+    TunnelEnsureRequest,
+};
 use t3_quic_core::redundancy::RedundancyMode;
 
 struct GlobalMobileState {
@@ -46,6 +49,30 @@ fn get_statuses_json_inner() -> String {
     };
     let statuses = st.runtime.block_on(st.manager.get_statuses());
     serde_json::to_string(&statuses).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn download_file_json_inner(request_json: &str) -> Result<String, String> {
+    let st = state()?;
+    let req: DirectFileDownloadRequest = serde_json::from_str(request_json)
+        .map_err(|e| format!("invalid direct download request: {e}"))?;
+    let res = st.runtime.block_on(st.manager.download_file_to_path(req))?;
+    serde_json::to_string(&res).map_err(|e| format!("serialize error: {e}"))
+}
+
+fn upload_file_json_inner(request_json: &str) -> Result<String, String> {
+    let st = state()?;
+    let req: DirectFileUploadRequest = serde_json::from_str(request_json)
+        .map_err(|e| format!("invalid direct upload request: {e}"))?;
+    let res = st.runtime.block_on(st.manager.upload_file_from_path(req))?;
+    serde_json::to_string(&res).map_err(|e| format!("serialize error: {e}"))
+}
+
+fn fetch_bulk_batch_json_inner(request_json: &str) -> Result<String, String> {
+    let st = state()?;
+    let req: TunnelBulkBatchRequest = serde_json::from_str(request_json)
+        .map_err(|e| format!("invalid bulk batch request: {e}"))?;
+    let res = st.runtime.block_on(st.manager.fetch_bulk_batch(req))?;
+    serde_json::to_string(&res).map_err(|e| format!("serialize error: {e}"))
 }
 
 // ============================================================================
@@ -105,6 +132,57 @@ pub extern "C" fn t3_quic_set_redundancy_mode(mode: *const c_char) -> bool {
 pub extern "C" fn t3_quic_close_all() {
     if let Ok(st) = state() {
         st.manager.close_all();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn t3_quic_download_file_json(request_json: *const c_char) -> *mut c_char {
+    if request_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let raw = unsafe { CStr::from_ptr(request_json) };
+    let Ok(text) = raw.to_str() else {
+        return std::ptr::null_mut();
+    };
+    match download_file_json_inner(text) {
+        Ok(json) => CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn t3_quic_upload_file_json(request_json: *const c_char) -> *mut c_char {
+    if request_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let raw = unsafe { CStr::from_ptr(request_json) };
+    let Ok(text) = raw.to_str() else {
+        return std::ptr::null_mut();
+    };
+    match upload_file_json_inner(text) {
+        Ok(json) => CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn t3_quic_fetch_bulk_batch_json(request_json: *const c_char) -> *mut c_char {
+    if request_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let raw = unsafe { CStr::from_ptr(request_json) };
+    let Ok(text) = raw.to_str() else {
+        return std::ptr::null_mut();
+    };
+    match fetch_bulk_batch_json_inner(text) {
+        Ok(json) => CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => std::ptr::null_mut(),
     }
 }
 
@@ -187,6 +265,69 @@ pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeS
         1
     } else {
         0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeDownloadFileToPath<
+    'local,
+>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    request_json: jni::objects::JString<'local>,
+) -> jni::sys::jstring {
+    let Ok(raw) = env.get_string(&request_json) else {
+        return std::ptr::null_mut();
+    };
+    let text: String = raw.into();
+    match download_file_json_inner(&text) {
+        Ok(json) => env
+            .new_string(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeUploadFileFromPath<
+    'local,
+>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    request_json: jni::objects::JString<'local>,
+) -> jni::sys::jstring {
+    let Ok(raw) = env.get_string(&request_json) else {
+        return std::ptr::null_mut();
+    };
+    let text: String = raw.into();
+    match upload_file_json_inner(&text) {
+        Ok(json) => env
+            .new_string(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeFetchBulkBatch<
+    'local,
+>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    request_json: jni::objects::JString<'local>,
+) -> jni::sys::jstring {
+    let Ok(raw) = env.get_string(&request_json) else {
+        return std::ptr::null_mut();
+    };
+    let text: String = raw.into();
+    match fetch_bulk_batch_json_inner(&text) {
+        Ok(json) => env
+            .new_string(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => std::ptr::null_mut(),
     }
 }
 

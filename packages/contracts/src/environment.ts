@@ -278,6 +278,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   wsAckWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
   /** Advertised flaky-link QUIC UDP bridge endpoint with pinned TLS certificate fingerprint. */
   quicTransport: Schema.optionalKey(QuicTransportCapability),
+  /** Serves dedicated `/api/terminals/ws` and `/api/terminals/:threadId/:terminalId/history` streams isolated from `/ws`. */
+  dedicatedTerminalStream: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

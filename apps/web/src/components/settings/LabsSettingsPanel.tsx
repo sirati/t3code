@@ -23,6 +23,7 @@ import { NumberField, NumberFieldGroup, NumberFieldInput } from "../ui/number-fi
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { commitNumberFieldOnEnter } from "./commitNumberFieldOnEnter";
+import { QuicConnectionTelemetry } from "./QuicConnectionTelemetry";
 import { ScopedSwitch } from "./ScopedSwitch";
 import {
   SettingResetButton,
@@ -641,7 +642,7 @@ function QuicTransportRow() {
     <SettingsRow
       {...searchableSetting("quic-flaky-transport")}
       devicePreference
-      description={gt`Route remote environments over a native Rust QUIC tunnel with BBR congestion control, 0-RTT reconnect, proactive path migration, and adaptive 1x-3x packet duplication for flaky Wi-Fi and hotspots.`}
+      description={gt`Route remote environments over a native Rust QUIC tunnel with semantic traffic classes: prioritized interactive streams, dedicated terminal sockets, unreliable QUIC datagram preview video with XOR FEC, and parallel quinn-bulk transfers.`}
       control={
         <Switch
           checked={settings.quicTransportEnabled}
@@ -700,31 +701,7 @@ function QuicTransportRow() {
               </Button>
             </div>
           </div>
-          {tunnels.length > 0 ? (
-            <div className="space-y-1.5 text-xs text-muted-foreground">
-              {tunnels.map((tunnel) => (
-                <div
-                  key={tunnel.key}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/50 bg-muted/30 px-2.5 py-1.5 font-mono text-2xs"
-                >
-                  <span>
-                    {gt`${{ host: tunnel.remoteHost }}:${{ port: tunnel.quicPort }} (${{
-                      state: tunnel.connected ? "QUIC" : "reconnecting",
-                    }})`}
-                  </span>
-                  <span>
-                    {gt`${{ factor: tunnel.redundancyFactor }}x | RTT ${{
-                      rtt: tunnel.rttMs.toFixed(1),
-                    }} ms | loss ${{
-                      loss: (Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100).toFixed(1),
-                    }}% | dup ${{ sent: tunnel.duplicatesSent }}/${{
-                      dropped: tunnel.duplicatesDroppedRx,
-                    }} | mig ${{ migrations: tunnel.migrations }}`}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : null}
+          <QuicConnectionTelemetry tunnels={tunnels} />
         </div>
       ) : null}
     </SettingsRow>

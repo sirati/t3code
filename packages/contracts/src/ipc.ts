@@ -1358,6 +1358,28 @@ export const DesktopQuicTunnelEnsureResultSchema = Schema.Struct({
 });
 export type DesktopQuicTunnelEnsureResult = typeof DesktopQuicTunnelEnsureResultSchema.Type;
 
+export const DesktopQuicTelemetrySampleSchema = Schema.Struct({
+  tsMs: Schema.Number,
+  connected: Schema.Boolean,
+  rttMs: Schema.Number,
+  lossPct: Schema.Number,
+  redundancyFactor: Schema.Number,
+  bulkGoodputMbps: Schema.Number,
+  bulkBytesPerSec: Schema.Number,
+  videoFps: Schema.Number,
+  videoDropPct: Schema.Number,
+  deltaControl: Schema.Number,
+  deltaTerminal: Schema.Number,
+  deltaRealtimeAudio: Schema.Number,
+  deltaRealtimeMedia: Schema.Number,
+  deltaPreviewTunnel: Schema.Number,
+  deltaBulkTransfers: Schema.Number,
+  deltaVideoDelivered: Schema.Number,
+  deltaVideoDropped: Schema.Number,
+  deltaVideoFecRecovered: Schema.Number,
+});
+export type DesktopQuicTelemetrySample = typeof DesktopQuicTelemetrySampleSchema.Type;
+
 export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   key: TrimmedNonEmptyString,
   remoteHost: TrimmedNonEmptyString,
@@ -1392,6 +1414,14 @@ export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   streamsRealtimeAudio: Schema.optionalKey(Schema.Number),
   streamsRealtimeMedia: Schema.optionalKey(Schema.Number),
   streamsPreviewTunnel: Schema.optionalKey(Schema.Number),
+  videoFramesSent: Schema.optionalKey(Schema.Number),
+  videoFramesDelivered: Schema.optionalKey(Schema.Number),
+  videoFramesDropped: Schema.optionalKey(Schema.Number),
+  videoFecRecovered: Schema.optionalKey(Schema.Number),
+  videoBytesSent: Schema.optionalKey(Schema.Number),
+  videoBytesReceived: Schema.optionalKey(Schema.Number),
+  history5m: Schema.optionalKey(Schema.Array(DesktopQuicTelemetrySampleSchema)),
+  history1h: Schema.optionalKey(Schema.Array(DesktopQuicTelemetrySampleSchema)),
 });
 export type DesktopQuicTunnelStatus = typeof DesktopQuicTunnelStatusSchema.Type;
 

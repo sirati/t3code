@@ -37,8 +37,12 @@ use crate::http_proxy::{
     STREAM_KIND_CONTROL, bridge_quic_and_tcp, client_download_file_to_path,
     client_execute_bulk_batch, client_upload_file_from_path, handle_client_tcp_v2,
 };
+use crate::preview_video::{
+    PreviewVideoMetricsAtomic, PreviewVideoMetricsSnapshot, PreviewVideoRouter,
+};
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, client_redundancy_config};
 use crate::semantic::{BulkPriority, SemanticMetricsAtomic, SemanticMetricsSnapshot};
+use crate::telemetry::{TelemetryRawCounters, TelemetrySample, TunnelTelemetryHistory};
 use crate::tls::decode_fingerprint_hex;
 use crate::transport::{
     DEFAULT_ALPN, LEGACY_ALPN, build_bulk_client_config, build_endpoint_config,
@@ -151,12 +155,17 @@ pub struct TunnelStatusSnapshot {
     pub bulk: BulkMetricsSnapshot,
     #[serde(flatten)]
     pub semantic: SemanticMetricsSnapshot,
+    #[serde(flatten)]
+    pub video: PreviewVideoMetricsSnapshot,
+    pub history_5m: Vec<TelemetrySample>,
+    pub history_1h: Vec<TelemetrySample>,
 }
 
 struct SessionHandle {
     conn: quinn::Connection,
     is_v2: bool,
     bulk: Option<Arc<BulkPlane>>,
+    video_router: Option<Arc<PreviewVideoRouter>>,
 }
 
 enum TunnelActorMsg {
@@ -520,6 +529,13 @@ async fn spawn_tunnel(
     let initial_factor = initial_socket.redundancy_factor();
     let bulk_metrics = Arc::new(BulkMetricsAtomic::default());
     let semantic_metrics = Arc::new(SemanticMetricsAtomic::default());
+    let video_metrics = Arc::new(PreviewVideoMetricsAtomic::default());
+    let telemetry = Arc::new(TunnelTelemetryHistory::new());
+    let initial_video_router = if initial_is_v2 && initial_conn.max_datagram_size().is_some() {
+        Some(PreviewVideoRouter::spawn(initial_conn.clone()))
+    } else {
+        None
+    };
 
     // Attempt fast parallel bulk sidecar setup immediately if v2 was negotiated (short 1.5s budget
     // so ensure_tunnel returns quickly even if bulk finishes asynchronously in the background).
@@ -570,6 +586,29 @@ async fn spawn_tunnel(
         bulk_pipeline_depth: bulk_depth_now,
     };
 
+    let initial_bulk_snap = bulk_metrics.snapshot(bulk_ready_now, bulk_depth_now as usize);
+    let initial_sem_snap = semantic_metrics.snapshot();
+    let initial_video_snap = video_metrics.snapshot();
+    telemetry.record(TelemetryRawCounters {
+        connected: true,
+        rtt_ms: initial_rtt_ms,
+        loss_pct: 0.0,
+        redundancy_factor: u32::from(initial_factor),
+        bulk_goodput_mbps: initial_bulk_snap.bulk_goodput_mbps,
+        bulk_bytes_total: initial_bulk_snap.bulk_bytes_sent + initial_bulk_snap.bulk_bytes_received,
+        bulk_transfers_total: initial_bulk_snap.bulk_transfers_sent
+            + initial_bulk_snap.bulk_transfers_received,
+        streams_control: initial_sem_snap.streams_control,
+        streams_terminal: initial_sem_snap.streams_terminal,
+        streams_realtime_audio: initial_sem_snap.streams_realtime_audio,
+        streams_realtime_media: initial_sem_snap.streams_realtime_media,
+        streams_preview_tunnel: initial_sem_snap.streams_preview_tunnel,
+        video_frames_delivered: initial_video_snap.video_frames_delivered,
+        video_frames_dropped: initial_video_snap.video_frames_dropped,
+        video_fec_recovered: initial_video_snap.video_fec_recovered,
+    });
+    let (init_h5m, init_h1h) = telemetry.snapshot();
+
     let initial_status = TunnelStatusSnapshot {
         key: key.clone(),
         remote_host: req.remote_host.clone(),
@@ -586,8 +625,11 @@ async fn spawn_tunnel(
         duplicates_dropped_rx: 0,
         reconnects: 0,
         migrations: 0,
-        bulk: bulk_metrics.snapshot(bulk_ready_now, bulk_depth_now as usize),
-        semantic: semantic_metrics.snapshot(),
+        bulk: initial_bulk_snap,
+        semantic: initial_sem_snap,
+        video: initial_video_snap,
+        history_5m: init_h5m,
+        history_1h: init_h1h,
     };
 
     let (status_tx, status_rx) = watch::channel(initial_status);
@@ -597,6 +639,7 @@ async fn spawn_tunnel(
     // or legacy raw TCP streams.
     let accept_actor_tx = actor_tx.clone();
     let accept_semantic_metrics = Arc::clone(&semantic_metrics);
+    let accept_video_metrics = Arc::clone(&video_metrics);
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _peer)) = tcp_listener.accept().await else {
@@ -604,6 +647,7 @@ async fn spawn_tunnel(
             };
             let tx = accept_actor_tx.clone();
             let sem = Arc::clone(&accept_semantic_metrics);
+            let vid = Arc::clone(&accept_video_metrics);
             tokio::spawn(async move {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if tx.send(TunnelActorMsg::GetSession(reply_tx)).await.is_err() {
@@ -613,7 +657,15 @@ async fn spawn_tunnel(
                     return;
                 };
                 if session.is_v2 {
-                    handle_client_tcp_v2(session.conn, session.bulk, sem, tcp).await;
+                    handle_client_tcp_v2(
+                        session.conn,
+                        session.bulk,
+                        sem,
+                        session.video_router,
+                        vid,
+                        tcp,
+                    )
+                    .await;
                 } else if let Ok((send, recv)) = session.conn.open_bi().await {
                     bridge_quic_and_tcp(send, recv, tcp).await;
                 }
@@ -625,11 +677,14 @@ async fn spawn_tunnel(
     // Single-owner per-tunnel actor managing interactive + bulk lifecycle, handover migration,
     // stall watchdog, and live status publishing.
     let actor_tx_bg = actor_tx.clone();
+    let actor_video_metrics = Arc::clone(&video_metrics);
+    let actor_telemetry = Arc::clone(&telemetry);
     tokio::spawn(async move {
         let mut current_socket = initial_socket;
         let mut current_conn = initial_conn;
         let mut current_is_v2 = initial_is_v2;
         let mut current_bulk = initial_bulk;
+        let mut current_video_router = initial_video_router;
         let mut _current_dcid_reg = initial_dcid_reg;
         let mut current_remote = remote_addr;
         let mut session_gen: u64 = 1;
@@ -649,6 +704,8 @@ async fn spawn_tunnel(
 
         let mut handover_ticker = tokio::time::interval(HANDOVER_POLL_INTERVAL);
         handover_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut telemetry_ticker = tokio::time::interval(Duration::from_secs(2));
+        telemetry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let spawn_bulk_redial = |ep: &quinn::Endpoint,
                                  conn: &quinn::Connection,
@@ -779,6 +836,9 @@ async fn spawn_tunnel(
                         Some(plane) => plane.metrics(),
                         None => bulk_metrics.snapshot(false, 0),
                     };
+                    let sem_snap = semantic_metrics.snapshot();
+                    let video_snap = actor_video_metrics.snapshot();
+                    let (history_5m, history_1h) = actor_telemetry.snapshot();
                     let _ = status_tx.send(TunnelStatusSnapshot {
                         key: key.clone(),
                         remote_host: req.remote_host.clone(),
@@ -796,7 +856,42 @@ async fn spawn_tunnel(
                         reconnects: reconnects.load(Ordering::Relaxed),
                         migrations: migrations.load(Ordering::Relaxed),
                         bulk: bulk_snap,
-                        semantic: semantic_metrics.snapshot(),
+                        semantic: sem_snap,
+                        video: video_snap,
+                        history_5m,
+                        history_1h,
+                    });
+                }
+                _ = telemetry_ticker.tick() => {
+                    let connected = current_conn.close_reason().is_none();
+                    let m: FlakyMetrics = current_socket.metrics();
+                    let rtt_ms = if m.srtt_ms > 0.0 {
+                        m.srtt_ms
+                    } else {
+                        current_conn.rtt().as_secs_f64() * 1000.0
+                    };
+                    let bulk_snap = match current_bulk.as_ref() {
+                        Some(plane) => plane.metrics(),
+                        None => bulk_metrics.snapshot(false, 0),
+                    };
+                    let sem_snap = semantic_metrics.snapshot();
+                    let video_snap = actor_video_metrics.snapshot();
+                    actor_telemetry.record(TelemetryRawCounters {
+                        connected,
+                        rtt_ms,
+                        loss_pct: m.raw_loss_rate.max(m.quic_loss_rate) * 100.0,
+                        redundancy_factor: u32::from(m.redundancy_factor),
+                        bulk_goodput_mbps: bulk_snap.bulk_goodput_mbps,
+                        bulk_bytes_total: bulk_snap.bulk_bytes_sent + bulk_snap.bulk_bytes_received,
+                        bulk_transfers_total: bulk_snap.bulk_transfers_sent + bulk_snap.bulk_transfers_received,
+                        streams_control: sem_snap.streams_control,
+                        streams_terminal: sem_snap.streams_terminal,
+                        streams_realtime_audio: sem_snap.streams_realtime_audio,
+                        streams_realtime_media: sem_snap.streams_realtime_media,
+                        streams_preview_tunnel: sem_snap.streams_preview_tunnel,
+                        video_frames_delivered: video_snap.video_frames_delivered,
+                        video_frames_dropped: video_snap.video_frames_dropped,
+                        video_fec_recovered: video_snap.video_fec_recovered,
                     });
                 }
                 maybe_msg = actor_rx.recv() => {
@@ -811,6 +906,7 @@ async fn spawn_tunnel(
                                     conn: current_conn.clone(),
                                     is_v2: current_is_v2,
                                     bulk,
+                                    video_router: current_video_router.clone(),
                                 }));
                             } else {
                                 if let Ok(resolved) = resolve_remote_addr(&remote_target).await {
@@ -830,6 +926,13 @@ async fn spawn_tunnel(
                                         current_conn = new_conn;
                                         current_is_v2 = is_v2_connection(&current_conn);
                                         current_bulk = None;
+                                        current_video_router = if current_is_v2
+                                            && current_conn.max_datagram_size().is_some()
+                                        {
+                                            Some(PreviewVideoRouter::spawn(current_conn.clone()))
+                                        } else {
+                                            None
+                                        };
                                         _current_dcid_reg = None;
                                         session_gen = session_gen.wrapping_add(1);
                                         bulk_dial_inflight = false;
@@ -858,6 +961,7 @@ async fn spawn_tunnel(
                                             conn: current_conn.clone(),
                                             is_v2: current_is_v2,
                                             bulk: None,
+                                            video_router: current_video_router.clone(),
                                         }));
                                     }
                                     Err(err) => {
@@ -1818,6 +1922,204 @@ mod tests {
         let statuses = mgr.get_statuses().await;
         assert!(statuses[0].bulk.bulk_batch_transfers >= 1);
         assert!(statuses[0].bulk.direct_file_transfers >= 2);
+
+        mgr.close_all();
+        server.shutdown();
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn preview_video_streams_jpegs_over_unreliable_quic_datagrams_under_loss() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "t3-quic-preview-video-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // Fake T3 `/api/preview-stream/ws` server sending control JSON + 8 live JPEG frames,
+        // awaiting an exact `{"type":"ack"}` per frame just like ServerBrowserStream.ts!
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let total_acks = Arc::new(AtomicU64::new(0));
+        let total_acks_srv = Arc::clone(&total_acks);
+
+        let srv_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                head.extend_from_slice(&tmp[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            // Send initial control JSON frame.
+            crate::preview_video::write_ws_frame(
+                &mut sock,
+                0x1,
+                br#"{"type":"frameCapSupported"}"#,
+                false,
+            )
+            .await
+            .unwrap();
+
+            // Send 8 synthetic JPEG frames (12 KiB each) and wait for each ack.
+            let mut pending_frag = None;
+            for idx in 1u8..=8 {
+                let mut jpeg = vec![idx; 12_000];
+                jpeg[0] = 0xFF;
+                jpeg[1] = 0xD8;
+                jpeg[2] = idx;
+                crate::preview_video::write_ws_frame(&mut sock, 0x2, &jpeg, false)
+                    .await
+                    .unwrap();
+                let ack = crate::preview_video::read_ws_message(&mut sock, &mut pending_frag)
+                    .await
+                    .expect("expected ack from client or synthetic drop ack");
+                assert_eq!(ack.opcode, 0x1);
+                assert_eq!(ack.payload, br#"{"type":"ack"}"#);
+                total_acks_srv.fetch_add(1, Ordering::Relaxed);
+            }
+
+            // Send final control frame after all video frames.
+            crate::preview_video::write_ws_frame(
+                &mut sock,
+                0x1,
+                br#"{"type":"viewport","width":1280,"height":800}"#,
+                false,
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Auto,
+        )
+        .expect("start server");
+
+        let bridge = LossyUdpBridge::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, server.ready.port)),
+            LossSimConfig::with_jitter(0.08, 4, 2, 202619),
+        )
+        .await
+        .expect("start lossy bridge");
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let ensured = mgr
+            .ensure_tunnel(TunnelEnsureRequest {
+                remote_host: "127.0.0.1".into(),
+                quic_port: bridge.client_facing_addr().port(),
+                fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+                alpn: Some(DEFAULT_ALPN.into()),
+                redundancy_mode: Some(RedundancyMode::Auto),
+                connect_timeout_ms: Some(5_000),
+            })
+            .await
+            .expect("ensure tunnel");
+
+        let local_port: u16 = ensured
+            .local_http_base_url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut client_tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .unwrap();
+        client_tcp
+            .write_all(
+                b"GET /api/preview-stream/ws?threadId=t1&tabId=tab1 HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        // Read 101 Switching Protocols.
+        let mut resp = Vec::new();
+        let mut tmp = [0u8; 512];
+        loop {
+            let n = client_tcp.read(&mut tmp).await.unwrap();
+            resp.extend_from_slice(&tmp[..n]);
+            if resp.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.contains("101 Switching Protocols"), "got: {resp_str}");
+
+        // Consume frames until the final viewport control message arrives.
+        let mut pending_frag = None;
+        let mut saw_frame_cap = false;
+        let mut saw_viewport = false;
+        let mut delivered_jpegs = 0usize;
+
+        while !saw_viewport {
+            let msg = tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::preview_video::read_ws_message(&mut client_tcp, &mut pending_frag),
+            )
+            .await
+            .expect("preview video message timeout")
+            .expect("preview video message read");
+            match msg.opcode {
+                0x1 => {
+                    let text = String::from_utf8_lossy(&msg.payload);
+                    if text.contains("frameCapSupported") {
+                        saw_frame_cap = true;
+                    } else if text.contains("viewport") {
+                        saw_viewport = true;
+                    }
+                }
+                0x2 => {
+                    assert_eq!(msg.payload.len(), 12_000);
+                    assert_eq!(msg.payload[0], 0xFF);
+                    assert_eq!(msg.payload[1], 0xD8);
+                    delivered_jpegs += 1;
+                    // Browser sends ack back for every delivered JPEG.
+                    crate::preview_video::write_ws_frame(
+                        &mut client_tcp,
+                        0x1,
+                        br#"{"type":"ack"}"#,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_frame_cap);
+        assert!(saw_viewport);
+        assert!(
+            delivered_jpegs >= 5,
+            "expected most JPEGs to arrive via datagram + XOR FEC under 8% loss, got {delivered_jpegs}"
+        );
+        assert_eq!(
+            total_acks.load(Ordering::Relaxed),
+            8,
+            "server must receive an exact ack for all 8 frames (real + synthetic drop acks)"
+        );
+
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        let statuses = mgr.get_statuses().await;
+        assert!(statuses[0].video.video_frames_delivered >= delivered_jpegs as u64);
+        assert!(!statuses[0].history_5m.is_empty());
+        assert!(!statuses[0].history_1h.is_empty());
 
         mgr.close_all();
         server.shutdown();

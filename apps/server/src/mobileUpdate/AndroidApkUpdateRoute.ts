@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Streaming SHA-256 hashing of large APK files uses node:crypto directly.
 import * as NodeCrypto from "node:crypto";
 
+import { semanticBulkHeaders } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -237,6 +238,11 @@ const handleApkDownload = Effect.fn("AndroidApkUpdate.handleApkDownload")(functi
     ETag: info.etag,
     "X-Content-Sha256": info.sha256,
     "X-Content-Type-Options": "nosniff",
+    ...semanticBulkHeaders({
+      transportClass: "bulk-file",
+      priority: "2",
+      compression: "raw",
+    }),
   };
   if (matchesIfNoneMatch(request.headers["if-none-match"], info.etag)) {
     return HttpServerResponse.empty({ status: 304, headers: baseHeaders });

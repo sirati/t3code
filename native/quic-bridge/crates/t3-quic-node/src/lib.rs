@@ -4,7 +4,10 @@
 use std::sync::{Arc, OnceLock};
 
 use napi_derive::napi;
-use t3_quic_core::client::{QuicClientManager, TunnelEnsureRequest};
+use t3_quic_core::client::{
+    DirectFileDownloadRequest, DirectFileUploadRequest, QuicClientManager, TunnelBulkBatchRequest,
+    TunnelEnsureRequest,
+};
 use t3_quic_core::redundancy::RedundancyMode;
 
 static SHARED_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -80,5 +83,50 @@ impl QuicTunnelManager {
     #[napi]
     pub fn close_all_tunnels(&self) {
         self.manager.close_all();
+    }
+
+    #[napi]
+    pub async fn download_file_to_path(&self, request_json: String) -> napi::Result<String> {
+        let req: DirectFileDownloadRequest = serde_json::from_str(&request_json)
+            .map_err(|e| napi::Error::from_reason(format!("invalid direct download request: {e}")))?;
+        let manager = Arc::clone(&self.manager);
+        let rt = runtime()?;
+        let res = rt
+            .spawn(async move { manager.download_file_to_path(req).await })
+            .await
+            .map_err(|e| napi::Error::from_reason(format!("QUIC download task error: {e}")))?
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&res)
+            .map_err(|e| napi::Error::from_reason(format!("serialize error: {e}")))
+    }
+
+    #[napi]
+    pub async fn upload_file_from_path(&self, request_json: String) -> napi::Result<String> {
+        let req: DirectFileUploadRequest = serde_json::from_str(&request_json)
+            .map_err(|e| napi::Error::from_reason(format!("invalid direct upload request: {e}")))?;
+        let manager = Arc::clone(&self.manager);
+        let rt = runtime()?;
+        let res = rt
+            .spawn(async move { manager.upload_file_from_path(req).await })
+            .await
+            .map_err(|e| napi::Error::from_reason(format!("QUIC upload task error: {e}")))?
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&res)
+            .map_err(|e| napi::Error::from_reason(format!("serialize error: {e}")))
+    }
+
+    #[napi]
+    pub async fn fetch_bulk_batch(&self, request_json: String) -> napi::Result<String> {
+        let req: TunnelBulkBatchRequest = serde_json::from_str(&request_json)
+            .map_err(|e| napi::Error::from_reason(format!("invalid bulk batch request: {e}")))?;
+        let manager = Arc::clone(&self.manager);
+        let rt = runtime()?;
+        let res = rt
+            .spawn(async move { manager.fetch_bulk_batch(req).await })
+            .await
+            .map_err(|e| napi::Error::from_reason(format!("QUIC batch task error: {e}")))?
+            .map_err(napi::Error::from_reason)?;
+        serde_json::to_string(&res)
+            .map_err(|e| napi::Error::from_reason(format!("serialize error: {e}")))
     }
 }

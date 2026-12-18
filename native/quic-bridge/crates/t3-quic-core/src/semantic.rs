@@ -1,0 +1,286 @@
+//! Semantic traffic classification, QUIC stream priorities, and per-class telemetry for T3 Code.
+//!
+//! Maps T3's application-level workloads (orchestration control, terminal PTY I/O, live voice
+//! audio, headless browser preview video, preview TCP tunnels, structured snapshots/diffs, and
+//! discrete file transfers) onto `quinn-flaky` and `quinn-bulk` with explicit priorities.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+pub const HEADER_TRANSPORT_CLASS: &str = "x-t3-transport-class";
+pub const HEADER_BULK_PRIORITY: &str = "x-t3-bulk-priority";
+pub const HEADER_BULK_COMPRESSION: &str = "x-t3-bulk-compression";
+pub const HEADER_QUIC_BULK_ACTIVE: &str = "x-t3-quic-bulk";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransportClass {
+    #[default]
+    Control,
+    Terminal,
+    RealtimeAudio,
+    RealtimeMedia,
+    PreviewTunnel,
+    BulkSnapshot,
+    BulkFile,
+}
+
+impl TransportClass {
+    pub fn to_wire_byte(self) -> u8 {
+        match self {
+            Self::Control => 0,
+            Self::Terminal => 1,
+            Self::RealtimeAudio => 2,
+            Self::RealtimeMedia => 3,
+            Self::PreviewTunnel => 4,
+            Self::BulkSnapshot => 5,
+            Self::BulkFile => 6,
+        }
+    }
+
+    pub fn from_wire_byte(b: u8) -> Self {
+        match b {
+            1 => Self::Terminal,
+            2 => Self::RealtimeAudio,
+            3 => Self::RealtimeMedia,
+            4 => Self::PreviewTunnel,
+            5 => Self::BulkSnapshot,
+            6 => Self::BulkFile,
+            _ => Self::Control,
+        }
+    }
+
+    pub fn from_header_value(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "control" => Some(Self::Control),
+            "terminal" => Some(Self::Terminal),
+            "realtime-audio" => Some(Self::RealtimeAudio),
+            "realtime-media" => Some(Self::RealtimeMedia),
+            "preview-tunnel" => Some(Self::PreviewTunnel),
+            "bulk-snapshot" => Some(Self::BulkSnapshot),
+            "bulk-file" => Some(Self::BulkFile),
+            _ => None,
+        }
+    }
+
+    /// Fallback semantic classification by T3 HTTP/WS route path when explicit header is absent.
+    pub fn classify_path(path: &str) -> Self {
+        let clean = path.split('?').next().unwrap_or(path);
+        if clean == "/api/terminals/ws" {
+            return Self::Terminal;
+        }
+        if clean.starts_with("/api/terminals/") && clean.ends_with("/history") {
+            return Self::BulkSnapshot;
+        }
+        if clean == "/api/voice/stream"
+            || (clean.starts_with("/api/voice/synthesis/") && clean.ends_with("/stream"))
+        {
+            return Self::RealtimeAudio;
+        }
+        if clean == "/api/preview-stream/ws" {
+            return Self::RealtimeMedia;
+        }
+        if clean == "/api/preview-stream/download" || clean == "/api/preview-stream/upload" {
+            return Self::BulkFile;
+        }
+        if clean == "/api/preview/tunnel" {
+            return Self::PreviewTunnel;
+        }
+        if clean.starts_with("/api/assets/")
+            || clean.starts_with("/api/attachments/upload/")
+            || clean == "/api/mobile/android/apk"
+            || clean == "/android.apk"
+        {
+            return Self::BulkFile;
+        }
+        if clean == "/api/orchestration/shell"
+            || clean == "/api/pull-requests/diff"
+            || (clean.starts_with("/api/orchestration/threads/")
+                && (clean.ends_with("/bounded")
+                    || clean.ends_with("/history")
+                    || clean.ends_with("/diff")
+                    || clean.ends_with("/transcript")))
+        {
+            return Self::BulkSnapshot;
+        }
+        Self::Control
+    }
+
+    /// Quinn stream send priority (`higher = scheduled first` in RFC 9218 / Quinn).
+    pub fn quic_stream_priority(self) -> i32 {
+        match self {
+            Self::Control => 100,
+            Self::Terminal => 85,
+            Self::RealtimeAudio => 80,
+            Self::RealtimeMedia => 30,
+            Self::PreviewTunnel => 25,
+            Self::BulkSnapshot => 10,
+            Self::BulkFile => 0,
+        }
+    }
+
+    pub fn is_bulk(self) -> bool {
+        matches!(self, Self::BulkSnapshot | Self::BulkFile)
+    }
+
+    /// Default bulk priority when `X-T3-Bulk-Priority` is omitted.
+    pub fn default_bulk_priority(self) -> BulkPriority {
+        match self {
+            Self::BulkSnapshot => BulkPriority::CRITICAL,
+            Self::BulkFile => BulkPriority::INTERACTIVE,
+            _ => BulkPriority::INTERACTIVE,
+        }
+    }
+}
+
+/// Semantic bulk transfer priority (`0` = critical paint, `1` = interactive, `2` = background).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BulkPriority(pub u8);
+
+impl BulkPriority {
+    pub const CRITICAL: Self = Self(0);
+    pub const INTERACTIVE: Self = Self(1);
+    pub const BACKGROUND: Self = Self(2);
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "0" | "critical" => Some(Self::CRITICAL),
+            "1" | "interactive" => Some(Self::INTERACTIVE),
+            "2" | "background" => Some(Self::BACKGROUND),
+            _ => None,
+        }
+    }
+
+    pub fn as_u32(self) -> u32 {
+        u32::from(self.0.min(2))
+    }
+
+    pub fn is_express(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl Default for BulkPriority {
+    fn default() -> Self {
+        Self::INTERACTIVE
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BulkCompressionHint {
+    #[default]
+    Auto,
+    Zstd,
+    Raw,
+}
+
+impl BulkCompressionHint {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "zstd" => Some(Self::Zstd),
+            "raw" => Some(Self::Raw),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticMetricsSnapshot {
+    pub streams_control: u64,
+    pub streams_terminal: u64,
+    pub streams_realtime_audio: u64,
+    pub streams_realtime_media: u64,
+    pub streams_preview_tunnel: u64,
+}
+
+#[derive(Default)]
+pub struct SemanticMetricsAtomic {
+    streams_control: AtomicU64,
+    streams_terminal: AtomicU64,
+    streams_realtime_audio: AtomicU64,
+    streams_realtime_media: AtomicU64,
+    streams_preview_tunnel: AtomicU64,
+}
+
+impl SemanticMetricsAtomic {
+    pub fn record_stream(&self, class: TransportClass) {
+        match class {
+            TransportClass::Control => {
+                self.streams_control.fetch_add(1, Ordering::Relaxed);
+            }
+            TransportClass::Terminal => {
+                self.streams_terminal.fetch_add(1, Ordering::Relaxed);
+            }
+            TransportClass::RealtimeAudio => {
+                self.streams_realtime_audio.fetch_add(1, Ordering::Relaxed);
+            }
+            TransportClass::RealtimeMedia => {
+                self.streams_realtime_media.fetch_add(1, Ordering::Relaxed);
+            }
+            TransportClass::PreviewTunnel => {
+                self.streams_preview_tunnel.fetch_add(1, Ordering::Relaxed);
+            }
+            TransportClass::BulkSnapshot | TransportClass::BulkFile => {}
+        }
+    }
+
+    pub fn snapshot(&self) -> SemanticMetricsSnapshot {
+        SemanticMetricsSnapshot {
+            streams_control: self.streams_control.load(Ordering::Relaxed),
+            streams_terminal: self.streams_terminal.load(Ordering::Relaxed),
+            streams_realtime_audio: self.streams_realtime_audio.load(Ordering::Relaxed),
+            streams_realtime_media: self.streams_realtime_media.load(Ordering::Relaxed),
+            streams_preview_tunnel: self.streams_preview_tunnel.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_t3_routes_semantically() {
+        assert_eq!(TransportClass::classify_path("/ws"), TransportClass::Control);
+        assert_eq!(
+            TransportClass::classify_path("/api/terminals/ws?threadId=1"),
+            TransportClass::Terminal
+        );
+        assert_eq!(
+            TransportClass::classify_path("/api/terminals/t1/term-1/history"),
+            TransportClass::BulkSnapshot
+        );
+        assert_eq!(
+            TransportClass::classify_path("/api/voice/stream"),
+            TransportClass::RealtimeAudio
+        );
+        assert_eq!(
+            TransportClass::classify_path("/api/preview-stream/ws?tabId=1"),
+            TransportClass::RealtimeMedia
+        );
+        assert_eq!(
+            TransportClass::classify_path("/api/preview/tunnel?port=3000"),
+            TransportClass::PreviewTunnel
+        );
+        assert_eq!(
+            TransportClass::classify_path("/api/assets/abc"),
+            TransportClass::BulkFile
+        );
+        assert_eq!(
+            TransportClass::classify_path("/api/orchestration/threads/t1/diff?toTurnCount=3"),
+            TransportClass::BulkSnapshot
+        );
+        assert!(
+            TransportClass::Control.quic_stream_priority()
+                > TransportClass::Terminal.quic_stream_priority()
+        );
+        assert!(
+            TransportClass::Terminal.quic_stream_priority()
+                > TransportClass::RealtimeMedia.quic_stream_priority()
+        );
+    }
+}

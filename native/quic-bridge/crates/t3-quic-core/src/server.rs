@@ -18,10 +18,12 @@ use crate::bulk::{
     server_send_bulk_bind_ack,
 };
 use crate::http_proxy::{
-    STREAM_KIND_CONTROL, STREAM_KIND_HTTP_BULK, STREAM_KIND_RAW_TCP, bridge_quic_and_tcp,
-    handle_server_http_bulk_stream,
+    STREAM_KIND_BULK_BATCH, STREAM_KIND_CONTROL, STREAM_KIND_DIRECT_FILE, STREAM_KIND_HTTP_BULK,
+    STREAM_KIND_RAW_TCP, bridge_quic_and_tcp, handle_server_bulk_batch_stream,
+    handle_server_direct_file_stream, handle_server_http_bulk_stream,
 };
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, server_redundancy_config};
+use crate::semantic::TransportClass;
 use crate::tls::load_or_create_server_identity;
 use crate::transport::{
     LEGACY_ALPN, build_bulk_server_config, build_endpoint_config, build_interactive_server_config,
@@ -343,6 +345,12 @@ pub fn start_quic_server(
                                     }
                                 }
                                 STREAM_KIND_RAW_TCP => {
+                                    let mut class_buf = [0u8; 1];
+                                    if recv.read_exact(&mut class_buf).await.is_err() {
+                                        continue;
+                                    }
+                                    let class = TransportClass::from_wire_byte(class_buf[0]);
+                                    let _ = send.set_priority(class.quic_stream_priority());
                                     let upstream = *upstream_watch.borrow();
                                     tokio::spawn(async move {
                                         if let Ok(tcp) = TcpStream::connect(upstream).await {
@@ -356,6 +364,24 @@ pub fn start_quic_server(
                                     tokio::spawn(async move {
                                         handle_server_http_bulk_stream(send, recv, upstream, bulk)
                                             .await;
+                                    });
+                                }
+                                STREAM_KIND_BULK_BATCH => {
+                                    let upstream = *upstream_watch.borrow();
+                                    let bulk = bulk_rx.borrow().clone();
+                                    tokio::spawn(async move {
+                                        handle_server_bulk_batch_stream(send, recv, upstream, bulk)
+                                            .await;
+                                    });
+                                }
+                                STREAM_KIND_DIRECT_FILE => {
+                                    let upstream = *upstream_watch.borrow();
+                                    let bulk = bulk_rx.borrow().clone();
+                                    tokio::spawn(async move {
+                                        handle_server_direct_file_stream(
+                                            send, recv, upstream, bulk,
+                                        )
+                                        .await;
                                     });
                                 }
                                 _ => {

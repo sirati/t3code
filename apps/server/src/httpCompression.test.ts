@@ -15,6 +15,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServer, HttpServerResponse } from "effect/http";
 
+import { T3_QUIC_BULK_ACTIVE_HEADER, semanticBulkHeaders } from "@t3tools/contracts";
 import { eventStreamResponse } from "./eventStreamResponse.ts";
 import * as ServerHttp from "./http.ts";
 
@@ -302,6 +303,84 @@ describe("HTTP compression and SSE stream delivery", () => {
           yield* Queue.end(chunks);
           const rest = yield* Stream.runCollect(Stream.fromQueue(receivedLines));
           expect(rest).toEqual([]);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "skips redundant HTTP compression on semantic bulk responses when X-T3-Quic-Bulk: 1 is present",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const largePayload = JSON.stringify({
+            entries: Array.from({ length: 60 }, (_, index) => ({
+              id: `entry-${index}`,
+              text: "Highly compressible thread snapshot payload for oxbulk-core Zstd framing.",
+            })),
+          });
+          expect(Buffer.byteLength(largePayload)).toBeGreaterThan(4096);
+
+          const layerRoutes = Layer.mergeAll(
+            HttpRouter.add(
+              "GET",
+              "/api/orchestration/threads/t1/snapshot",
+              HttpServerResponse.text(largePayload, {
+                contentType: "application/json",
+                headers: semanticBulkHeaders({
+                  transportClass: "bulk-snapshot",
+                  priority: "0",
+                  compression: "zstd",
+                }),
+              }),
+            ),
+            HttpRouter.add(
+              "GET",
+              "/control-large",
+              HttpServerResponse.text(largePayload, {
+                contentType: "application/json",
+              }),
+            ),
+            ServerHttp.layerHttpCompression,
+          ).pipe(Layer.provideMerge(NodeHttpPlatform.layer));
+
+          const services = yield* Layer.build(
+            HttpRouter.serve(layerRoutes, { disableListenLog: true, disableLogger: true }).pipe(
+              Layer.provideMerge(NodeHttpServer.layerTest),
+            ),
+          );
+          const address = Context.get(services, HttpServer.HttpServer).address;
+          if (address._tag === "UnixPathAddress") return yield* Effect.die("expected TCP address");
+          const baseUrl = `http://127.0.0.1:${address.port}`;
+
+          // Regular HTTPS/TCP client still gets standard zstd compression.
+          const regularRes = yield* rawGet(`${baseUrl}/api/orchestration/threads/t1/snapshot`, {
+            "accept-encoding": "zstd, br, gzip",
+          });
+          expect(regularRes.status).toBe(200);
+          expect(regularRes.headers["content-encoding"]).toBe("zstd");
+          expect(decompressSyncFor("zstd", regularRes.body).toString("utf8")).toBe(largePayload);
+
+          // Local QUIC bridge with active bulk sidecar skips Node.js HTTP compression so oxbulk-core
+          // compresses once in native Rust with exact Content-Length.
+          const quicBulkRes = yield* rawGet(`${baseUrl}/api/orchestration/threads/t1/snapshot`, {
+            "accept-encoding": "zstd, br, gzip",
+            [T3_QUIC_BULK_ACTIVE_HEADER]: "1",
+          });
+          expect(quicBulkRes.status).toBe(200);
+          expect(quicBulkRes.headers["content-encoding"]).toBeUndefined();
+          expect(quicBulkRes.headers["x-t3-transport-class"]).toBe("bulk-snapshot");
+          expect(quicBulkRes.headers["x-t3-bulk-priority"]).toBe("0");
+          expect(quicBulkRes.headers["x-t3-bulk-compression"]).toBe("zstd");
+          expect(quicBulkRes.body.toString("utf8")).toBe(largePayload);
+
+          // Non-bulk responses still compress normally even when X-T3-Quic-Bulk: 1 is set.
+          const controlRes = yield* rawGet(`${baseUrl}/control-large`, {
+            "accept-encoding": "zstd, br, gzip",
+            [T3_QUIC_BULK_ACTIVE_HEADER]: "1",
+          });
+          expect(controlRes.status).toBe(200);
+          expect(controlRes.headers["content-encoding"]).toBe("zstd");
+          expect(decompressSyncFor("zstd", controlRes.body).toString("utf8")).toBe(largePayload);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

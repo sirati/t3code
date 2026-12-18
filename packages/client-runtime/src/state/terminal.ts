@@ -21,6 +21,7 @@ import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 import {
   type AtomCommand,
   createAtomCommandScheduler,
+  createEnvironmentCommand,
   createEnvironmentRpcCommand,
   createEnvironmentSubscriptionAtomFamily,
   isAtomCommandInterrupted,
@@ -28,7 +29,16 @@ import {
 } from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import type * as EnvironmentSupervisor from "../connection/supervisor.ts";
-import { subscribe, subscribeDynamicWithInput, type EnvironmentRpcInput } from "../rpc/client.ts";
+import {
+  request,
+  subscribe,
+  subscribeDynamicWithInput,
+  type EnvironmentRpcInput,
+} from "../rpc/client.ts";
+import {
+  getActiveDedicatedTerminalSocket,
+  subscribeDedicatedTerminalWithFallback,
+} from "./terminalSocket.ts";
 import {
   applyTerminalAttachStreamEvent,
   applyTerminalMetadataStreamEvent,
@@ -200,7 +210,13 @@ export function createTerminalEnvironmentAtoms<R, E>(
             ...incrementalCursor(latest),
             supportsSnapshotSequenceState: true,
           }),
-          (makeInput) => subscribeDynamicWithInput(WS_METHODS.terminalObserve, makeInput),
+          (makeInput) =>
+            subscribeDedicatedTerminalWithFallback({
+              mode: "observe",
+              sessionKey: cacheKey,
+              makeInput,
+              fallback: () => subscribeDynamicWithInput(WS_METHODS.terminalObserve, makeInput),
+            }),
         );
       },
     }),
@@ -241,7 +257,13 @@ export function createTerminalEnvironmentAtoms<R, E>(
             maxHistoryBytes: DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
             supportsSnapshotSequenceState: true,
           }),
-          (makeInput) => subscribeDynamicWithInput(WS_METHODS.terminalAttach, makeInput),
+          (makeInput) =>
+            subscribeDedicatedTerminalWithFallback({
+              mode: "attach",
+              sessionKey: cacheKey,
+              makeInput,
+              fallback: () => subscribeDynamicWithInput(WS_METHODS.terminalAttach, makeInput),
+            }),
           {
             attachSignature: launchSignature,
             onReply: () => {
@@ -260,15 +282,41 @@ export function createTerminalEnvironmentAtoms<R, E>(
       scheduler: lifecycleScheduler,
       concurrency: lifecycleConcurrency,
     }),
-    write: createEnvironmentRpcCommand(runtime, {
+    write: createEnvironmentCommand(runtime, {
       label: "environment-data:terminal:write",
-      tag: WS_METHODS.terminalWrite,
+      execute: Effect.fn("terminal.write")(function* (
+        input: TerminalWriteInput,
+        _registry,
+        environmentId,
+      ) {
+        const dedicated = getActiveDedicatedTerminalSocket(
+          terminalSessionKey({ environmentId, input }),
+        );
+        if (dedicated !== undefined) {
+          const viaDedicated = yield* dedicated.write(input).pipe(Effect.result);
+          if (viaDedicated._tag === "Success") return;
+        }
+        return yield* request(WS_METHODS.terminalWrite, input);
+      }),
     }),
-    resize: createEnvironmentRpcCommand(runtime, {
+    resize: createEnvironmentCommand(runtime, {
       label: "environment-data:terminal:resize",
-      tag: WS_METHODS.terminalResize,
       scheduler: resizeScheduler,
       concurrency: { mode: "latest", key: terminalSessionKey },
+      execute: Effect.fn("terminal.resize")(function* (
+        input: TerminalResizeInput,
+        _registry,
+        environmentId,
+      ) {
+        const dedicated = getActiveDedicatedTerminalSocket(
+          terminalSessionKey({ environmentId, input }),
+        );
+        if (dedicated !== undefined) {
+          const viaDedicated = yield* dedicated.resize(input).pipe(Effect.result);
+          if (viaDedicated._tag === "Success") return;
+        }
+        return yield* request(WS_METHODS.terminalResize, input);
+      }),
     }),
     clear: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:terminal:clear",

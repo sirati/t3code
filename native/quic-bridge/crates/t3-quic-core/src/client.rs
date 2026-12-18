@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,8 +32,13 @@ use crate::bulk::{
     client_bind_bulk_sidecar,
 };
 use crate::bulk_dcid::BulkDcidRegistration;
-use crate::http_proxy::{STREAM_KIND_CONTROL, bridge_quic_and_tcp, handle_client_tcp_v2};
+use crate::http_proxy::{
+    BulkBatchRequest, BulkBatchResult, DirectFileDownloadResult, DirectFileUploadResult,
+    STREAM_KIND_CONTROL, bridge_quic_and_tcp, client_download_file_to_path,
+    client_execute_bulk_batch, client_upload_file_from_path, handle_client_tcp_v2,
+};
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, client_redundancy_config};
+use crate::semantic::{BulkPriority, SemanticMetricsAtomic, SemanticMetricsSnapshot};
 use crate::tls::decode_fingerprint_hex;
 use crate::transport::{
     DEFAULT_ALPN, LEGACY_ALPN, build_bulk_client_config, build_endpoint_config,
@@ -79,6 +85,50 @@ pub struct TunnelEnsureResult {
     pub bulk_pipeline_depth: u32,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectFileDownloadRequest {
+    pub tunnel_key: Option<String>,
+    pub remote_host: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    pub dest_path: String,
+    #[serde(default = "default_file_priority")]
+    pub priority: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectFileUploadRequest {
+    pub tunnel_key: Option<String>,
+    pub remote_host: Option<String>,
+    #[serde(default = "default_upload_method")]
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    pub src_path: String,
+    #[serde(default = "default_file_priority")]
+    pub priority: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelBulkBatchRequest {
+    pub tunnel_key: Option<String>,
+    pub remote_host: Option<String>,
+    pub items: Vec<crate::http_proxy::BulkBatchItemRequest>,
+}
+
+fn default_file_priority() -> u8 {
+    1
+}
+
+fn default_upload_method() -> String {
+    "POST".to_string()
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelStatusSnapshot {
@@ -99,6 +149,8 @@ pub struct TunnelStatusSnapshot {
     pub migrations: u64,
     #[serde(flatten)]
     pub bulk: BulkMetricsSnapshot,
+    #[serde(flatten)]
+    pub semantic: SemanticMetricsSnapshot,
 }
 
 struct SessionHandle {
@@ -120,6 +172,7 @@ enum TunnelActorMsg {
 }
 
 struct ManagedTunnel {
+    remote_host: String,
     result: TunnelEnsureResult,
     actor_tx: mpsc::Sender<TunnelActorMsg>,
     status_rx: watch::Receiver<TunnelStatusSnapshot>,
@@ -129,6 +182,11 @@ enum ManagerMsg {
     Ensure {
         req: TunnelEnsureRequest,
         reply: oneshot::Sender<Result<TunnelEnsureResult, String>>,
+    },
+    GetSession {
+        tunnel_key: Option<String>,
+        remote_host: Option<String>,
+        reply: oneshot::Sender<Result<SessionHandle, String>>,
     },
     GetStatuses {
         reply: oneshot::Sender<Vec<TunnelStatusSnapshot>>,
@@ -192,6 +250,90 @@ impl QuicClientManager {
 
     pub fn close_all(&self) {
         let _ = self.tx.try_send(ManagerMsg::CloseAll);
+    }
+
+    async fn resolve_session(
+        &self,
+        tunnel_key: Option<String>,
+        remote_host: Option<String>,
+    ) -> Result<SessionHandle, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ManagerMsg::GetSession {
+                tunnel_key,
+                remote_host,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "QUIC manager closed".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "QUIC manager dropped reply".to_string())?
+    }
+
+    /// Download a remote T3 HTTP resource directly to a local file via `quinn_bulk::FileBulkReceiver`
+    /// with zero intermediate HTTP loopback copies and whole-file BLAKE3 verification.
+    pub async fn download_file_to_path(
+        &self,
+        req: DirectFileDownloadRequest,
+    ) -> Result<DirectFileDownloadResult, String> {
+        let session = self.resolve_session(req.tunnel_key, req.remote_host).await?;
+        let bulk = session
+            .bulk
+            .as_deref()
+            .ok_or_else(|| "QUIC bulk sidecar is not ready for direct file download".to_string())?;
+        let dest = PathBuf::from(&req.dest_path);
+        client_download_file_to_path(
+            &session.conn,
+            bulk,
+            req.path,
+            req.headers,
+            &dest,
+            BulkPriority(req.priority.min(2)),
+        )
+        .await
+    }
+
+    /// Upload a local file directly from disk via `quinn_bulk::FileBulkSender` to a remote T3 HTTP route.
+    pub async fn upload_file_from_path(
+        &self,
+        req: DirectFileUploadRequest,
+    ) -> Result<DirectFileUploadResult, String> {
+        let session = self.resolve_session(req.tunnel_key, req.remote_host).await?;
+        let bulk = session
+            .bulk
+            .as_deref()
+            .ok_or_else(|| "QUIC bulk sidecar is not ready for direct file upload".to_string())?;
+        let src = PathBuf::from(&req.src_path);
+        client_upload_file_from_path(
+            &session.conn,
+            bulk,
+            req.method,
+            req.path,
+            req.headers,
+            &src,
+            BulkPriority(req.priority.min(2)),
+        )
+        .await
+    }
+
+    /// Fetch multiple T3 HTTP resources in ONE coordinated `quinn_bulk::BatchBulkSender` DAG transfer
+    /// with explicit per-object priorities and dependency edges.
+    pub async fn fetch_bulk_batch(
+        &self,
+        req: TunnelBulkBatchRequest,
+    ) -> Result<BulkBatchResult, String> {
+        let session = self.resolve_session(req.tunnel_key, req.remote_host).await?;
+        let bulk = session
+            .bulk
+            .as_deref()
+            .ok_or_else(|| "QUIC bulk sidecar is not ready for DAG batch fetch".to_string())?;
+        client_execute_bulk_batch(
+            &session.conn,
+            bulk,
+            BulkBatchRequest { items: req.items },
+        )
+        .await
     }
 }
 
@@ -377,6 +519,7 @@ async fn spawn_tunnel(
     let initial_rtt_ms = initial_conn.rtt().as_secs_f64() * 1000.0;
     let initial_factor = initial_socket.redundancy_factor();
     let bulk_metrics = Arc::new(BulkMetricsAtomic::default());
+    let semantic_metrics = Arc::new(SemanticMetricsAtomic::default());
 
     // Attempt fast parallel bulk sidecar setup immediately if v2 was negotiated (short 1.5s budget
     // so ensure_tunnel returns quickly even if bulk finishes asynchronously in the background).
@@ -444,6 +587,7 @@ async fn spawn_tunnel(
         reconnects: 0,
         migrations: 0,
         bulk: bulk_metrics.snapshot(bulk_ready_now, bulk_depth_now as usize),
+        semantic: semantic_metrics.snapshot(),
     };
 
     let (status_tx, status_rx) = watch::channel(initial_status);
@@ -452,12 +596,14 @@ async fn spawn_tunnel(
     // Local loopback TCP accept loop dispatching HTTP/1.1 requests onto v2 interactive+bulk
     // or legacy raw TCP streams.
     let accept_actor_tx = actor_tx.clone();
+    let accept_semantic_metrics = Arc::clone(&semantic_metrics);
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _peer)) = tcp_listener.accept().await else {
                 break;
             };
             let tx = accept_actor_tx.clone();
+            let sem = Arc::clone(&accept_semantic_metrics);
             tokio::spawn(async move {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if tx.send(TunnelActorMsg::GetSession(reply_tx)).await.is_err() {
@@ -467,7 +613,7 @@ async fn spawn_tunnel(
                     return;
                 };
                 if session.is_v2 {
-                    handle_client_tcp_v2(session.conn, session.bulk, tcp).await;
+                    handle_client_tcp_v2(session.conn, session.bulk, sem, tcp).await;
                 } else if let Ok((send, recv)) = session.conn.open_bi().await {
                     bridge_quic_and_tcp(send, recv, tcp).await;
                 }
@@ -475,6 +621,7 @@ async fn spawn_tunnel(
         }
     });
 
+    let remote_host_norm = req.remote_host.trim().to_ascii_lowercase();
     // Single-owner per-tunnel actor managing interactive + bulk lifecycle, handover migration,
     // stall watchdog, and live status publishing.
     let actor_tx_bg = actor_tx.clone();
@@ -649,6 +796,7 @@ async fn spawn_tunnel(
                         reconnects: reconnects.load(Ordering::Relaxed),
                         migrations: migrations.load(Ordering::Relaxed),
                         bulk: bulk_snap,
+                        semantic: semantic_metrics.snapshot(),
                     });
                 }
                 maybe_msg = actor_rx.recv() => {
@@ -762,6 +910,7 @@ async fn spawn_tunnel(
     });
 
     Ok(ManagedTunnel {
+        remote_host: remote_host_norm,
         result,
         actor_tx,
         status_rx,
@@ -793,6 +942,38 @@ async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
                         let _ = reply.send(Err(err));
                     }
                 }
+            }
+            ManagerMsg::GetSession {
+                tunnel_key,
+                remote_host,
+                reply,
+            } => {
+                let target = if let Some(ref k) = tunnel_key {
+                    tunnels.get(k)
+                } else if let Some(ref h) = remote_host {
+                    let norm = h.trim().to_ascii_lowercase();
+                    tunnels.values().find(|t| t.remote_host == norm)
+                } else if tunnels.len() == 1 {
+                    tunnels.values().next()
+                } else {
+                    None
+                };
+                let Some(managed) = target else {
+                    let _ = reply.send(Err("no matching active QUIC tunnel".to_string()));
+                    continue;
+                };
+                let tx = managed.actor_tx.clone();
+                tokio::spawn(async move {
+                    let (s_tx, s_rx) = oneshot::channel();
+                    if tx.send(TunnelActorMsg::GetSession(s_tx)).await.is_err() {
+                        let _ = reply.send(Err("QUIC tunnel actor closed".to_string()));
+                        return;
+                    }
+                    let res = s_rx
+                        .await
+                        .unwrap_or_else(|_| Err("QUIC tunnel dropped session reply".to_string()));
+                    let _ = reply.send(res);
+                });
             }
             ManagerMsg::GetStatuses { reply } => {
                 let snapshots = tunnels
@@ -1432,6 +1613,211 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_fixed_resp(&mut reader).await, b"small");
+
+        mgr.close_all();
+        server.shutdown();
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn semantic_dag_batch_and_direct_disk_file_transfer_under_10_percent_loss() {
+        let temp_dir = temp_cert_dir("semantic-dag-file");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let saw_quic_bulk_header = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_quic_bulk_header);
+
+        let srv_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = upstream.accept().await {
+                let flag = Arc::clone(&saw_flag);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                            if k.trim().eq_ignore_ascii_case("x-t3-quic-bulk") && v.trim() == "1" {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    let path = line.split_whitespace().nth(1).unwrap_or("/");
+                    if line.starts_with("POST /api/attachments/upload/") {
+                        let mut body = vec![0u8; content_len];
+                        if reader.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let hash = blake3::hash(&body).to_hex().to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                            hash.len(),
+                            hash
+                        );
+                        let _ = w.write_all(resp.as_bytes()).await;
+                    } else if path == "/api/orchestration/threads/t1/bounded" {
+                        let body = format!("{{\"thread\":\"t1\",\"pad\":\"{}\"}}", "x".repeat(40_000));
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-T3-Transport-Class: bulk-snapshot\r\nX-T3-Bulk-Priority: 0\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = w.write_all(resp.as_bytes()).await;
+                    } else if path == "/api/orchestration/threads/t1/diff" {
+                        let body = format!("{{\"diff\":\"{}\"}}", "+line\n".repeat(8_000));
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-T3-Transport-Class: bulk-snapshot\r\nX-T3-Bulk-Priority: 1\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = w.write_all(resp.as_bytes()).await;
+                    } else if path == "/api/mobile/android/apk" {
+                        let apk: Vec<u8> = (0..(400 * 1024))
+                            .map(|i| ((i * 37 + 9) & 0xff) as u8)
+                            .collect();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.android.package-archive\r\nX-T3-Transport-Class: bulk-file\r\nX-T3-Bulk-Priority: 2\r\nContent-Length: {}\r\n\r\n",
+                            apk.len()
+                        );
+                        let _ = w.write_all(head.as_bytes()).await;
+                        let _ = w.write_all(&apk).await;
+                    }
+                });
+            }
+        });
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Auto,
+        )
+        .expect("start server");
+
+        let bridge = LossyUdpBridge::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, server.ready.port)),
+            LossSimConfig::with_jitter(0.10, 4, 2, 202618),
+        )
+        .await
+        .expect("start lossy bridge");
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let ensured = mgr
+            .ensure_tunnel(TunnelEnsureRequest {
+                remote_host: "127.0.0.1".into(),
+                quic_port: bridge.client_facing_addr().port(),
+                fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+                alpn: None,
+                redundancy_mode: Some(RedundancyMode::Auto),
+                connect_timeout_ms: Some(5_000),
+            })
+            .await
+            .expect("ensure tunnel");
+        assert!(ensured.bulk_sidecar);
+
+        // 1. Coordinated multi-object DAG batch fetch (active thread snapshot P0 + diff P1 depending on P0).
+        let batch = mgr
+            .fetch_bulk_batch(TunnelBulkBatchRequest {
+                tunnel_key: None,
+                remote_host: Some("127.0.0.1".into()),
+                items: vec![
+                    crate::http_proxy::BulkBatchItemRequest {
+                        object_id: 1,
+                        method: "GET".into(),
+                        path: "/api/orchestration/threads/t1/bounded".into(),
+                        headers: HashMap::new(),
+                        priority: 0,
+                        deps: vec![],
+                    },
+                    crate::http_proxy::BulkBatchItemRequest {
+                        object_id: 2,
+                        method: "GET".into(),
+                        path: "/api/orchestration/threads/t1/diff".into(),
+                        headers: HashMap::new(),
+                        priority: 1,
+                        deps: vec![1],
+                    },
+                ],
+            })
+            .await
+            .expect("DAG batch fetch under 10% loss");
+        assert_eq!(batch.items.len(), 2);
+        let item1 = batch.items.iter().find(|i| i.object_id == 1).unwrap();
+        let item2 = batch.items.iter().find(|i| i.object_id == 2).unwrap();
+        assert_eq!(item1.status, 200);
+        assert_eq!(item2.status, 200);
+        assert!(item1.body_utf8.as_deref().unwrap().contains("\"thread\":\"t1\""));
+        assert!(item2.body_utf8.as_deref().unwrap().contains("+line"));
+        assert!(
+            saw_quic_bulk_header.load(Ordering::Relaxed),
+            "expected X-T3-Quic-Bulk: 1 header on loopback upstream"
+        );
+
+        // 2. Direct-to-disk FileBulkReceiver download (simulating Android APK self-update).
+        let dest_apk = temp_dir.join("downloaded.apk");
+        let dl = mgr
+            .download_file_to_path(DirectFileDownloadRequest {
+                tunnel_key: None,
+                remote_host: Some("127.0.0.1".into()),
+                path: "/api/mobile/android/apk".into(),
+                headers: HashMap::new(),
+                dest_path: dest_apk.display().to_string(),
+                priority: 2,
+            })
+            .await
+            .expect("direct file download under 10% loss");
+        assert_eq!(dl.status, 200);
+        assert_eq!(dl.bytes_written, 400 * 1024);
+        let downloaded_bytes = std::fs::read(&dest_apk).unwrap();
+        let expected_apk: Vec<u8> = (0..(400 * 1024))
+            .map(|i| ((i * 37 + 9) & 0xff) as u8)
+            .collect();
+        assert_eq!(downloaded_bytes, expected_apk);
+        assert_eq!(dl.blake3_hex, blake3::hash(&expected_apk).to_hex().to_string());
+
+        // 3. Direct-from-disk FileBulkSender upload (simulating direct attachment file upload).
+        let src_upload = temp_dir.join("attachment.bin");
+        let upload_bytes: Vec<u8> = (0..(300 * 1024))
+            .map(|i| ((i * 19 + 5) & 0xff) as u8)
+            .collect();
+        std::fs::write(&src_upload, &upload_bytes).unwrap();
+        let up = mgr
+            .upload_file_from_path(DirectFileUploadRequest {
+                tunnel_key: None,
+                remote_host: Some("127.0.0.1".into()),
+                method: "POST".into(),
+                path: "/api/attachments/upload/tok1".into(),
+                headers: HashMap::new(),
+                src_path: src_upload.display().to_string(),
+                priority: 1,
+            })
+            .await
+            .expect("direct file upload under 10% loss");
+        assert_eq!(up.status, 200);
+        assert_eq!(up.bytes_sent, 300 * 1024);
+        assert_eq!(
+            up.body_utf8.as_deref(),
+            Some(blake3::hash(&upload_bytes).to_hex().as_str())
+        );
+
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        let statuses = mgr.get_statuses().await;
+        assert!(statuses[0].bulk.bulk_batch_transfers >= 1);
+        assert!(statuses[0].bulk.direct_file_transfers >= 2);
 
         mgr.close_all();
         server.shutdown();

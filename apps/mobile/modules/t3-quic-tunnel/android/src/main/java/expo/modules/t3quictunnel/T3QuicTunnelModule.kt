@@ -35,6 +35,40 @@ class T3QuicTunnelModule : Module() {
     @JvmStatic external fun nativeMigrateTunnels()
     @JvmStatic external fun nativeSetRedundancyMode(mode: String): Boolean
     @JvmStatic external fun nativeCloseAllTunnels()
+    @JvmStatic external fun nativeDownloadFileToPath(requestJson: String): String?
+    @JvmStatic external fun nativeUploadFileFromPath(requestJson: String): String?
+    @JvmStatic external fun nativeFetchBulkBatch(requestJson: String): String?
+
+    @JvmStatic
+    fun isNativeLoaded(): Boolean = nativeLoaded.get()
+
+    @JvmStatic
+    fun downloadFileDirectToPath(
+      remoteHost: String,
+      path: String,
+      destPath: String,
+      headers: Map<String, String> = emptyMap(),
+      priority: Int = 2,
+    ): JSONObject? {
+      if (!nativeLoaded.get()) return null
+      val headersJson = JSONObject()
+      for ((k, v) in headers) {
+        headersJson.put(k, v)
+      }
+      val requestJson = JSONObject()
+        .put("remoteHost", remoteHost)
+        .put("path", path)
+        .put("destPath", destPath)
+        .put("headers", headersJson)
+        .put("priority", priority)
+        .toString()
+      val raw = nativeDownloadFileToPath(requestJson) ?: return null
+      return try {
+        JSONObject(raw)
+      } catch (_: Exception) {
+        null
+      }
+    }
 
     @JvmStatic
     fun remoteHostForLocalPort(port: Int): String? = localPortToRemoteHost[port]
@@ -154,6 +188,18 @@ class T3QuicTunnelModule : Module() {
       if (nativeLoaded.get()) {
         nativeCloseAllTunnels()
       }
+    }
+
+    AsyncFunction("downloadFileToPath") { requestJson: String ->
+      if (!nativeLoaded.get()) null else nativeDownloadFileToPath(requestJson)
+    }
+
+    AsyncFunction("uploadFileFromPath") { requestJson: String ->
+      if (!nativeLoaded.get()) null else nativeUploadFileFromPath(requestJson)
+    }
+
+    AsyncFunction("fetchBulkBatch") { requestJson: String ->
+      if (!nativeLoaded.get()) null else nativeFetchBulkBatch(requestJson)
     }
   }
 }

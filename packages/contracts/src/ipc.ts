@@ -1384,6 +1384,14 @@ export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   bulkRetransmits: Schema.optionalKey(Schema.Number),
   bulkActiveTransfers: Schema.optionalKey(Schema.Number),
   bulkGoodputMbps: Schema.optionalKey(Schema.Number),
+  bulkPriority0Transfers: Schema.optionalKey(Schema.Number),
+  bulkBatchTransfers: Schema.optionalKey(Schema.Number),
+  directFileTransfers: Schema.optionalKey(Schema.Number),
+  streamsControl: Schema.optionalKey(Schema.Number),
+  streamsTerminal: Schema.optionalKey(Schema.Number),
+  streamsRealtimeAudio: Schema.optionalKey(Schema.Number),
+  streamsRealtimeMedia: Schema.optionalKey(Schema.Number),
+  streamsPreviewTunnel: Schema.optionalKey(Schema.Number),
 });
 export type DesktopQuicTunnelStatus = typeof DesktopQuicTunnelStatusSchema.Type;
 

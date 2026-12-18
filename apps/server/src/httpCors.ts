@@ -1,4 +1,9 @@
-import { ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts";
+import {
+  ORCHESTRATION_PROTOCOL_HEADER,
+  T3_BULK_COMPRESSION_HEADER,
+  T3_BULK_PRIORITY_HEADER,
+  T3_TRANSPORT_CLASS_HEADER,
+} from "@t3tools/contracts";
 
 export const browserApiCorsAllowedMethods = ["GET", "POST", "OPTIONS"] as const;
 export const browserApiCorsAllowedHeaders = [
@@ -11,8 +16,16 @@ export const browserApiCorsAllowedHeaders = [
   "if-none-match",
   "if-modified-since",
   ORCHESTRATION_PROTOCOL_HEADER,
+  T3_TRANSPORT_CLASS_HEADER,
+  T3_BULK_PRIORITY_HEADER,
+  T3_BULK_COMPRESSION_HEADER,
 ] as const;
-export const browserApiCorsExposedHeaders = ["etag"] as const;
+export const browserApiCorsExposedHeaders = [
+  "etag",
+  T3_TRANSPORT_CLASS_HEADER,
+  T3_BULK_PRIORITY_HEADER,
+  T3_BULK_COMPRESSION_HEADER,
+] as const;
 
 export const DESKTOP_RENDERER_ORIGINS = ["t3code://app", "t3code-dev://app"] as const;
 

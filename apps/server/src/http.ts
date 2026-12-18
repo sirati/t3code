@@ -5,6 +5,10 @@ import {
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  T3_QUIC_BULK_ACTIVE_HEADER,
+  T3_TRANSPORT_CLASS_HEADER,
+  classifyBulkCompressionForMime,
+  semanticBulkHeaders,
 } from "@t3tools/contracts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import {
@@ -138,14 +142,20 @@ export function assetResponseHeaders(
 ): Record<string, string> {
   const base = { "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff" };
   if (options?.download) {
+    const contentType =
+      options.mimeType !== undefined && isSafeDownloadMimeType(options.mimeType)
+        ? options.mimeType
+        : "application/octet-stream";
     return {
       ...base,
       "Content-Disposition": downloadContentDisposition(options.fileName),
       "Content-Security-Policy": "default-src 'none'; sandbox",
-      "Content-Type":
-        options.mimeType !== undefined && isSafeDownloadMimeType(options.mimeType)
-          ? options.mimeType
-          : "application/octet-stream",
+      "Content-Type": contentType,
+      ...semanticBulkHeaders({
+        transportClass: "bulk-file",
+        priority: "1",
+        compression: classifyBulkCompressionForMime(contentType),
+      }),
     };
   }
   const mimeType = inlineAssetMimeType(filePath, options?.mimeType);
@@ -154,6 +164,11 @@ export function assetResponseHeaders(
       ...base,
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy": HTML_CONTENT_SECURITY_POLICY,
+      ...semanticBulkHeaders({
+        transportClass: "bulk-file",
+        priority: "1",
+        compression: "zstd",
+      }),
     };
   }
   return {
@@ -163,6 +178,11 @@ export function assetResponseHeaders(
     ...(XML_DOCUMENT_MIME_TYPE_PATTERN.test(mimeType)
       ? { "Content-Security-Policy": SVG_CONTENT_SECURITY_POLICY }
       : {}),
+    ...semanticBulkHeaders({
+      transportClass: "bulk-file",
+      priority: "1",
+      compression: classifyBulkCompressionForMime(mimeType),
+    }),
   };
 }
 
@@ -462,12 +482,47 @@ export const layerApiBodyLimit = HttpRouter.middleware(
   Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(API_MAX_BODY_BYTES)),
 ).layer;
 
+const standardHttpCompression = HttpMiddleware.compression({
+  algorithms: ["zstd", "br", "gzip", "deflate"],
+  levels: { zstd: 5, br: 5, gzip: 6 },
+  minSize: 512,
+});
+
+function isImplicitBulkHttpPath(rawUrl: string): boolean {
+  const path = rawUrl.split("?", 1)[0] ?? "";
+  return (
+    path.startsWith("/api/assets/") ||
+    path.startsWith("/api/orchestration/") ||
+    path.startsWith("/api/pull-requests/diff") ||
+    path.startsWith("/api/preview-stream/download") ||
+    path.startsWith("/api/mobile/android/apk") ||
+    path === "/android.apk" ||
+    (path.startsWith("/api/terminals/") && path.endsWith("/history"))
+  );
+}
+
+/**
+ * Global HTTP response compression; skips semantic bulk responses when the local
+ * QUIC bridge sets `X-T3-Quic-Bulk: 1` so `oxbulk-core` compresses once in Rust.
+ */
 export const layerHttpCompression = HttpRouter.middleware(
-  HttpMiddleware.compression({
-    algorithms: ["zstd", "br", "gzip", "deflate"],
-    levels: { zstd: 5, br: 5, gzip: 6 },
-    minSize: 512,
-  }),
+  (httpEffect) =>
+    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
+      if (request.headers[T3_QUIC_BULK_ACTIVE_HEADER] !== "1") {
+        return standardHttpCompression(httpEffect);
+      }
+      return Effect.flatMap(httpEffect, (response) => {
+        const transportClass = response.headers[T3_TRANSPORT_CLASS_HEADER];
+        if (
+          transportClass === "bulk-snapshot" ||
+          transportClass === "bulk-file" ||
+          isImplicitBulkHttpPath(request.url)
+        ) {
+          return Effect.succeed(response);
+        }
+        return standardHttpCompression(Effect.succeed(response));
+      });
+    }),
   { global: true },
 );
 

@@ -1,32 +1,50 @@
-//! Transparent HTTP/1.1 bulk-accelerated proxy over `t3-quic/2` + `quinn-bulk`.
+//! Semantic HTTP/1.1, multi-object DAG batch, and direct-to-disk file transfer protocol
+//! over `t3-quic/2` (`quinn-flaky`) + `t3-quic-bulk/1` (`quinn-bulk` + `oxbulk-core`).
 //!
-//! - WebSockets (`Upgrade:`), SSE (`text/event-stream`), `Expect: 100-continue`, and
-//!   non-HTTP protocols use `STREAM_KIND_RAW_TCP` (`0x00`) with zero buffering overhead.
-//! - Regular HTTP/1.1 requests use `STREAM_KIND_HTTP_BULK` (`0x02`):
-//!   - Large uploads (`Content-Length >= 64 KiB`) automatically promote onto `quinn-bulk`'s
-//!     pipelined DATAGRAM + GF(2^8) MDS FEC + Zstd sidecar (up to 8 parallel transfers).
-//!   - Large downloads (both `Content-Length >= 64 KiB` and chunked responses exceeding
-//!     `64 KiB`, such as thread snapshots, shell snapshots, PR diffs, assets, and APKs)
-//!     automatically promote onto `quinn-bulk` in parallel without stalling `/ws`.
-//!   - If the bulk sidecar is unavailable or all send lanes are temporarily saturated,
-//!     transfers seamlessly fall back to streaming inline on the interactive QUIC stream.
+//! Stream kinds on `t3-quic/2`:
+//! - `STREAM_KIND_RAW_TCP (0x00)`: Followed by 1-byte `TransportClass` wire ID. Both client
+//!   and server set exact Quinn stream priority (`Control=100`, `Terminal=85`,
+//!   `RealtimeAudio=80`, `RealtimeMedia=30`, `PreviewTunnel=25`). Used for `/ws`,
+//!   `/api/terminals/ws`, `/api/voice/stream`, `/api/preview-stream/ws`, `/api/preview/tunnel`.
+//! - `STREAM_KIND_CONTROL (0x01)`: Bulk sidecar session binding.
+//! - `STREAM_KIND_HTTP_BULK (0x02)`: Semantic HTTP/1.1 keep-alive plane reading explicit
+//!   `X-T3-Transport-Class` and `X-T3-Bulk-Priority` headers, injecting `X-T3-Quic-Bulk: 1`
+//!   so T3 server skips redundant JS compression, and routing `bulk-snapshot`/`bulk-file`
+//!   transfers immediately onto priority lanes of `quinn-bulk`.
+//! - `STREAM_KIND_BULK_BATCH (0x03)`: Coordinated multi-object `BatchBulkSender` DAG transfer
+//!   (e.g. active thread snapshot + visible images + diff in one paced `oxbulk-core` batch).
+//! - `STREAM_KIND_DIRECT_FILE (0x04)`: Direct-to-disk `FileBulkReceiver` download and
+//!   direct-from-disk `FileBulkSender` upload (zero intermediate loopback HTTP copies).
 
+use std::collections::HashMap;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tempfile::SpooledTempFile;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::bulk::{
-    BULK_SPOOL_RAM_THRESHOLD, BulkPlane, DEFAULT_BULK_THRESHOLD_BYTES, MAX_BULK_OBJECT_BYTES,
+    BULK_SPOOL_RAM_THRESHOLD, BulkPlane, DEFAULT_BULK_THRESHOLD_BYTES,
+    EXPLICIT_SEMANTIC_BULK_THRESHOLD_BYTES, MAX_BULK_OBJECT_BYTES, SpooledBulkSource,
+};
+use crate::semantic::{
+    BulkCompressionHint, BulkPriority, HEADER_BULK_COMPRESSION, HEADER_BULK_PRIORITY,
+    HEADER_QUIC_BULK_ACTIVE, HEADER_TRANSPORT_CLASS, SemanticMetricsAtomic, TransportClass,
 };
 
 pub const STREAM_KIND_RAW_TCP: u8 = 0x00;
 pub const STREAM_KIND_CONTROL: u8 = 0x01;
 pub const STREAM_KIND_HTTP_BULK: u8 = 0x02;
+pub const STREAM_KIND_BULK_BATCH: u8 = 0x03;
+pub const STREAM_KIND_DIRECT_FILE: u8 = 0x04;
+
+const DIRECT_FILE_MODE_DOWNLOAD: u8 = 0x01;
+const DIRECT_FILE_MODE_UPLOAD: u8 = 0x02;
 
 const FRAME_END: u8 = 0x00;
 const FRAME_INLINE_FIXED: u8 = 0x01;
@@ -36,8 +54,10 @@ const FRAME_INLINE_CLOSE_DELIMITED: u8 = 0x04;
 const FRAME_ERROR_CLOSE: u8 = 0x05;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_JSON_META_BYTES: usize = 512 * 1024;
 const CHUNK_PROMOTE_READ_TIMEOUT: Duration = Duration::from_millis(40);
 const IO_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_BATCH_ITEMS: usize = 64;
 
 pub async fn bridge_quic_and_tcp(
     mut send: quinn::SendStream,
@@ -63,6 +83,7 @@ pub async fn bridge_quic_and_tcp(
 struct ParsedHttpHead {
     raw: Vec<u8>,
     method: Option<String>,
+    path: Option<String>,
     status_code: Option<u16>,
     content_length: Option<u64>,
     is_chunked: bool,
@@ -71,6 +92,27 @@ struct ParsedHttpHead {
     expect_continue: bool,
     connection_close: bool,
     no_bulk: bool,
+    transport_class: Option<TransportClass>,
+    bulk_priority: Option<BulkPriority>,
+    #[allow(dead_code)]
+    bulk_compression: BulkCompressionHint,
+}
+
+impl ParsedHttpHead {
+    fn effective_request_class(&self) -> TransportClass {
+        if let Some(explicit) = self.transport_class {
+            return explicit;
+        }
+        if let Some(path) = self.path.as_deref() {
+            return TransportClass::classify_path(path);
+        }
+        TransportClass::Control
+    }
+
+    fn effective_bulk_priority(&self, fallback_class: TransportClass) -> BulkPriority {
+        self.bulk_priority
+            .unwrap_or_else(|| self.transport_class.unwrap_or(fallback_class).default_bulk_priority())
+    }
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -97,15 +139,15 @@ fn parse_http_head(raw: Vec<u8>, is_request: bool) -> Option<ParsedHttpHead> {
     let mut lines = text.split("\r\n");
     let first_line = lines.next()?;
 
-    let (method, status_code, is_http10) = if is_request {
+    let (method, path, status_code, is_http10) = if is_request {
         let mut parts = first_line.split_whitespace();
         let method = parts.next()?.to_ascii_uppercase();
-        let _path = parts.next()?;
+        let path = parts.next()?.to_string();
         let version = parts.next()?;
         if !version.starts_with("HTTP/1.") {
             return None;
         }
-        (Some(method), None, version == "HTTP/1.0")
+        (Some(method), Some(path), None, version == "HTTP/1.0")
     } else {
         let mut parts = first_line.split_whitespace();
         let version = parts.next()?;
@@ -113,7 +155,7 @@ fn parse_http_head(raw: Vec<u8>, is_request: bool) -> Option<ParsedHttpHead> {
             return None;
         }
         let code: u16 = parts.next()?.parse().ok()?;
-        (None, Some(code), version == "HTTP/1.0")
+        (None, None, Some(code), version == "HTTP/1.0")
     };
 
     let mut content_length = None;
@@ -124,6 +166,9 @@ fn parse_http_head(raw: Vec<u8>, is_request: bool) -> Option<ParsedHttpHead> {
     let mut connection_close = is_http10;
     let mut has_keep_alive = false;
     let mut no_bulk = false;
+    let mut transport_class = None;
+    let mut bulk_priority = None;
+    let mut bulk_compression = BulkCompressionHint::Auto;
 
     for line in lines {
         if line.is_empty() {
@@ -178,6 +223,17 @@ fn parse_http_head(raw: Vec<u8>, is_request: bool) -> Option<ParsedHttpHead> {
                     no_bulk = true;
                 }
             }
+            HEADER_TRANSPORT_CLASS => {
+                transport_class = TransportClass::from_header_value(val_trimmed);
+            }
+            HEADER_BULK_PRIORITY => {
+                bulk_priority = BulkPriority::parse(val_trimmed);
+            }
+            HEADER_BULK_COMPRESSION => {
+                if let Some(hint) = BulkCompressionHint::parse(val_trimmed) {
+                    bulk_compression = hint;
+                }
+            }
             _ => {}
         }
     }
@@ -189,6 +245,7 @@ fn parse_http_head(raw: Vec<u8>, is_request: bool) -> Option<ParsedHttpHead> {
     Some(ParsedHttpHead {
         raw,
         method,
+        path,
         status_code,
         content_length,
         is_chunked,
@@ -197,11 +254,33 @@ fn parse_http_head(raw: Vec<u8>, is_request: bool) -> Option<ParsedHttpHead> {
         expect_continue,
         connection_close,
         no_bulk,
+        transport_class,
+        bulk_priority,
+        bulk_compression,
     })
 }
 
-/// Read an HTTP/1.1 header block (`...\r\n\r\n`) from a buffered async reader.
-/// Returns `Ok(None)` on clean EOF before any bytes are read.
+/// Inject `X-T3-Quic-Bulk: 1` onto a loopback request sent to T3's Node.js server when our
+/// bulk sidecar is live, so T3 skips redundant Node.js gzip/zstd/br compression and lets
+/// `oxbulk-core` compress directly in native Rust with seekable Zstd frames + exact Content-Length.
+fn inject_quic_bulk_request_header(raw_head: &[u8]) -> Vec<u8> {
+    let Some(end) = raw_head.len().checked_sub(4) else {
+        return raw_head.to_vec();
+    };
+    if &raw_head[end..] != b"\r\n\r\n" {
+        return raw_head.to_vec();
+    }
+    if let Ok(text) = std::str::from_utf8(raw_head)
+        && text.to_ascii_lowercase().contains(HEADER_QUIC_BULK_ACTIVE)
+    {
+        return raw_head.to_vec();
+    }
+    let mut out = Vec::with_capacity(raw_head.len() + 24);
+    out.extend_from_slice(&raw_head[..end]);
+    out.extend_from_slice(b"\r\nX-T3-Quic-Bulk: 1\r\n\r\n");
+    out
+}
+
 async fn read_http_head<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> io::Result<Option<Vec<u8>>> {
@@ -240,8 +319,6 @@ async fn read_http_head<R: AsyncRead + Unpin>(
     }
 }
 
-/// Rewrite response headers when promoting a chunked response into a fixed-length response:
-/// strips `Transfer-Encoding` and any existing `Content-Length`, and inserts exact `Content-Length`.
 fn rewrite_chunked_headers_to_fixed(raw_head: &[u8], content_length: u64) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(raw_head) else {
         return raw_head.to_vec();
@@ -297,15 +374,12 @@ fn parse_chunk_size_line(line: &[u8]) -> io::Result<usize> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid hex chunk size"))
 }
 
-/// Read one decoded HTTP/1.1 chunk payload (returns `Ok(None)` after consuming the `0\r\n`
-/// terminal chunk and any optional trailer lines).
 async fn read_next_http_chunk<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> io::Result<Option<Vec<u8>>> {
     let size_line = read_line_crlf(reader).await?;
     let size = parse_chunk_size_line(&size_line)?;
     if size == 0 {
-        // Consume optional trailers up to terminating empty line.
         loop {
             let trailer = read_line_crlf(reader).await?;
             if trailer == b"\r\n" || trailer == b"\n" {
@@ -322,7 +396,6 @@ async fn read_next_http_chunk<R: AsyncRead + Unpin>(
     }
     let mut data = vec![0u8; size];
     reader.read_exact(&mut data).await?;
-    // Trailing CRLF after chunk payload.
     let mut crlf = [0u8; 2];
     reader.read_exact(&mut crlf).await?;
     Ok(Some(data))
@@ -487,23 +560,47 @@ async fn read_header_bytes(recv: &mut quinn::RecvStream) -> io::Result<Vec<u8>> 
     Ok(buf)
 }
 
-/// Handle an incoming local loopback TCP connection on the **client** side.
-///
-/// Inspects the first request head:
-/// - WebSocket upgrades, SSE, `Expect: 100-continue`, or non-HTTP traffic pass directly
-///   through `STREAM_KIND_RAW_TCP` on the interactive QUIC connection.
-/// - Standard HTTP/1.1 requests run over `STREAM_KIND_HTTP_BULK` with automatic parallel
-///   `quinn-bulk` offload for large uploads and downloads.
+async fn write_json_frame<T: Serialize>(send: &mut quinn::SendStream, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    if bytes.len() > MAX_JSON_META_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "JSON metadata frame exceeds limit",
+        ));
+    }
+    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+    send.write_all(&bytes).await?;
+    Ok(())
+}
+
+async fn read_json_frame<T: for<'de> Deserialize<'de>>(
+    recv: &mut quinn::RecvStream,
+) -> io::Result<T> {
+    let len = read_u32(recv).await? as usize;
+    if len == 0 || len > MAX_JSON_META_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid JSON metadata frame size",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+    serde_json::from_slice(&buf).map_err(io::Error::other)
+}
+
+/// Handle an incoming local loopback TCP connection on the **client** side with semantic routing.
 pub async fn handle_client_tcp_v2(
     conn: quinn::Connection,
     bulk_plane: Option<Arc<BulkPlane>>,
+    semantic_metrics: Arc<SemanticMetricsAtomic>,
     tcp: TcpStream,
 ) {
     let _ = tcp.set_nodelay(true);
     let (tcp_r, mut tcp_w) = tcp.into_split();
     let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, tcp_r);
 
-    // Peek the first few bytes to distinguish HTTP/1.1 from non-HTTP protocols without consuming.
     let first_chunk = match reader.fill_buf().await {
         Ok(b) if !b.is_empty() => b.to_vec(),
         _ => return,
@@ -511,7 +608,14 @@ pub async fn handle_client_tcp_v2(
 
     if !is_http_request_prefix(&first_chunk) {
         if let Ok((mut send, recv)) = conn.open_bi().await {
-            if send.write_all(&[STREAM_KIND_RAW_TCP]).await.is_err() {
+            let class = TransportClass::Control;
+            semantic_metrics.record_stream(class);
+            let _ = send.set_priority(class.quic_stream_priority());
+            if send
+                .write_all(&[STREAM_KIND_RAW_TCP, class.to_wire_byte()])
+                .await
+                .is_err()
+            {
                 return;
             }
             bridge_buffered_and_quic(reader, tcp_w, send, recv).await;
@@ -525,9 +629,15 @@ pub async fn handle_client_tcp_v2(
     };
 
     let Some(first_parsed) = parse_http_head(first_raw.clone(), true) else {
-        // Fallback to raw TCP passthrough.
         if let Ok((mut send, recv)) = conn.open_bi().await {
-            if send.write_all(&[STREAM_KIND_RAW_TCP]).await.is_err() {
+            let class = TransportClass::Control;
+            semantic_metrics.record_stream(class);
+            let _ = send.set_priority(class.quic_stream_priority());
+            if send
+                .write_all(&[STREAM_KIND_RAW_TCP, class.to_wire_byte()])
+                .await
+                .is_err()
+            {
                 return;
             }
             if send.write_all(&first_raw).await.is_err() {
@@ -538,9 +648,27 @@ pub async fn handle_client_tcp_v2(
         return;
     };
 
-    if first_parsed.is_upgrade || first_parsed.is_sse || first_parsed.expect_continue {
+    let first_class = first_parsed.effective_request_class();
+    let is_passthrough = first_parsed.is_upgrade
+        || first_parsed.is_sse
+        || first_parsed.expect_continue
+        || matches!(
+            first_class,
+            TransportClass::Terminal
+                | TransportClass::RealtimeAudio
+                | TransportClass::RealtimeMedia
+                | TransportClass::PreviewTunnel
+        );
+
+    if is_passthrough {
         if let Ok((mut send, recv)) = conn.open_bi().await {
-            if send.write_all(&[STREAM_KIND_RAW_TCP]).await.is_err() {
+            semantic_metrics.record_stream(first_class);
+            let _ = send.set_priority(first_class.quic_stream_priority());
+            if send
+                .write_all(&[STREAM_KIND_RAW_TCP, first_class.to_wire_byte()])
+                .await
+                .is_err()
+            {
                 return;
             }
             if send.write_all(&first_parsed.raw).await.is_err() {
@@ -554,13 +682,17 @@ pub async fn handle_client_tcp_v2(
     let Ok((mut send, mut recv)) = conn.open_bi().await else {
         return;
     };
+    let _ = send.set_priority(first_class.quic_stream_priority());
     if send.write_all(&[STREAM_KIND_HTTP_BULK]).await.is_err() {
         return;
     }
 
     let mut current_req = Some(first_parsed);
     while let Some(req) = current_req.take() {
-        // 1. Send request head + body (promoting large fixed uploads to quinn-bulk).
+        let req_class = req.effective_request_class();
+        semantic_metrics.record_stream(req_class);
+        let _ = send.set_priority(req_class.quic_stream_priority());
+
         let req_ok = send_client_http_request(&req, &mut reader, &mut send, bulk_plane.as_deref())
             .await
             .is_ok();
@@ -568,7 +700,6 @@ pub async fn handle_client_tcp_v2(
             break;
         }
 
-        // 2. Receive response head + body (receiving bulk downloads over quinn-bulk).
         let keep_alive =
             match receive_client_http_response(&mut recv, &mut tcp_w, bulk_plane.as_deref()).await {
                 Ok(ka) => ka && !req.connection_close,
@@ -579,7 +710,6 @@ pub async fn handle_client_tcp_v2(
             break;
         }
 
-        // 3. Read next keep-alive request from the same loopback TCP socket.
         let next_raw = match read_http_head(&mut reader).await {
             Ok(Some(h)) => h,
             _ => break,
@@ -587,12 +717,28 @@ pub async fn handle_client_tcp_v2(
         let Some(next_parsed) = parse_http_head(next_raw, true) else {
             break;
         };
-        if next_parsed.is_upgrade || next_parsed.is_sse || next_parsed.expect_continue {
-            // Gracefully close the HTTP bulk stream and open a dedicated raw stream for the upgrade.
+        let next_class = next_parsed.effective_request_class();
+        if next_parsed.is_upgrade
+            || next_parsed.is_sse
+            || next_parsed.expect_continue
+            || matches!(
+                next_class,
+                TransportClass::Terminal
+                    | TransportClass::RealtimeAudio
+                    | TransportClass::RealtimeMedia
+                    | TransportClass::PreviewTunnel
+            )
+        {
             let _ = send.write_all(&[FRAME_END]).await;
             let _ = send.finish();
             if let Ok((mut raw_send, raw_recv)) = conn.open_bi().await {
-                if raw_send.write_all(&[STREAM_KIND_RAW_TCP]).await.is_err() {
+                semantic_metrics.record_stream(next_class);
+                let _ = raw_send.set_priority(next_class.quic_stream_priority());
+                if raw_send
+                    .write_all(&[STREAM_KIND_RAW_TCP, next_class.to_wire_byte()])
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 if raw_send.write_all(&next_parsed.raw).await.is_err() {
@@ -659,11 +805,21 @@ async fn send_client_http_request<R: AsyncRead + Unpin>(
     }
 
     let body_len = req.content_length.unwrap_or(0);
+    let req_class = req.effective_request_class();
+    let threshold = if req.transport_class.is_some_and(TransportClass::is_bulk)
+        || req_class.is_bulk()
+    {
+        EXPLICIT_SEMANTIC_BULK_THRESHOLD_BYTES
+    } else {
+        DEFAULT_BULK_THRESHOLD_BYTES
+    };
+    let priority = req.effective_bulk_priority(req_class);
+
     if !req.no_bulk
-        && body_len >= DEFAULT_BULK_THRESHOLD_BYTES
+        && body_len >= threshold
         && body_len <= MAX_BULK_OBJECT_BYTES
         && let Some(bulk) = bulk_plane
-        && let Some((transfer_id, _permit)) = bulk.try_reserve_send()
+        && let Some((transfer_id, _permit)) = bulk.try_reserve_send(priority)
     {
         let spooled = write_exact_from_async_to_spool(reader, body_len).await?;
         send.write_all(&[FRAME_BULK_BODY]).await?;
@@ -671,7 +827,7 @@ async fn send_client_http_request<R: AsyncRead + Unpin>(
         send.write_all(&req.raw).await?;
         send.write_all(&transfer_id.to_be_bytes()).await?;
         send.write_all(&body_len.to_be_bytes()).await?;
-        bulk.send_spooled(transfer_id, spooled, body_len)
+        bulk.send_spooled(transfer_id, spooled, body_len, priority)
             .await
             .map_err(io::Error::other)?;
         return Ok(());
@@ -753,7 +909,9 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
 }
 
 /// Handle a `STREAM_KIND_HTTP_BULK` bi-stream on the **server** side, forwarding requests
-/// to local upstream `127.0.0.1:<port>` and promoting large responses onto `quinn-bulk`.
+/// to local upstream `127.0.0.1:<port>` (injecting `X-T3-Quic-Bulk: 1` when bulk sidecar is
+/// active so T3 skips redundant JS compression) and promoting semantic bulk responses onto
+/// priority lanes of `quinn-bulk`.
 pub async fn handle_server_http_bulk_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
@@ -768,6 +926,7 @@ pub async fn handle_server_http_bulk_stream(
     let _ = upstream.set_nodelay(true);
     let (up_r, mut up_w) = upstream.into_split();
     let mut up_reader = BufReader::with_capacity(IO_CHUNK_BYTES, up_r);
+    let bulk_active = bulk_plane.as_ref().is_some_and(|b| b.is_alive());
 
     loop {
         let mode = match read_u8(&mut recv).await {
@@ -775,7 +934,6 @@ pub async fn handle_server_http_bulk_stream(
             Ok(m) => m,
         };
 
-        // 1. Receive request from client (inline or via quinn-bulk) and write to local upstream.
         let req_head = match mode {
             FRAME_INLINE_FIXED => {
                 let Ok(headers) = read_header_bytes(&mut recv).await else {
@@ -784,7 +942,12 @@ pub async fn handle_server_http_bulk_stream(
                 let Ok(body_len) = read_u64(&mut recv).await else {
                     break;
                 };
-                if up_w.write_all(&headers).await.is_err() {
+                let out_headers = if bulk_active {
+                    inject_quic_bulk_request_header(&headers)
+                } else {
+                    headers.clone()
+                };
+                if up_w.write_all(&out_headers).await.is_err() {
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
                     break;
                 }
@@ -798,7 +961,12 @@ pub async fn handle_server_http_bulk_stream(
                 let Ok(headers) = read_header_bytes(&mut recv).await else {
                     break;
                 };
-                if up_w.write_all(&headers).await.is_err() {
+                let out_headers = if bulk_active {
+                    inject_quic_bulk_request_header(&headers)
+                } else {
+                    headers.clone()
+                };
+                if up_w.write_all(&out_headers).await.is_err() {
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
                     break;
                 }
@@ -835,7 +1003,12 @@ pub async fn handle_server_http_bulk_stream(
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
                     break;
                 }
-                if up_w.write_all(&headers).await.is_err()
+                let out_headers = if bulk_active {
+                    inject_quic_bulk_request_header(&headers)
+                } else {
+                    headers.clone()
+                };
+                if up_w.write_all(&out_headers).await.is_err()
                     || write_spool_to_async(&mut file, &mut up_w).await.is_err()
                 {
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
@@ -852,16 +1025,21 @@ pub async fn handle_server_http_bulk_stream(
         }
 
         let req_method = req_head.as_ref().and_then(|r| r.method.as_deref());
+        let req_class = req_head
+            .as_ref()
+            .map(ParsedHttpHead::effective_request_class)
+            .unwrap_or(TransportClass::Control);
         let req_close = req_head
             .as_ref()
             .map(|r| r.connection_close)
             .unwrap_or(true);
+        let _ = send.set_priority(req_class.quic_stream_priority());
 
-        // 2. Read upstream HTTP response and forward (promoting large fixed/chunked responses to quinn-bulk).
         let keep_alive = match forward_server_http_response(
             &mut up_reader,
             &mut send,
             req_method,
+            req_class,
             bulk_plane.as_deref(),
         )
         .await
@@ -885,9 +1063,9 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
     up_reader: &mut BufReader<R>,
     send: &mut quinn::SendStream,
     req_method: Option<&str>,
+    req_class: TransportClass,
     bulk_plane: Option<&BulkPlane>,
 ) -> io::Result<bool> {
-    // Skip any 1xx interim responses (rare on local Node upstream, except 100/103).
     let resp = loop {
         let Some(raw) = read_http_head(up_reader).await? else {
             return Err(io::Error::new(
@@ -914,13 +1092,22 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
         return Ok(!resp.connection_close);
     }
 
+    let explicit_bulk = resp.transport_class.is_some_and(TransportClass::is_bulk);
+    let semantic_bulk = explicit_bulk || req_class.is_bulk();
+    let priority = resp.effective_bulk_priority(req_class);
+    let threshold = if semantic_bulk {
+        EXPLICIT_SEMANTIC_BULK_THRESHOLD_BYTES
+    } else {
+        DEFAULT_BULK_THRESHOLD_BYTES
+    };
+
     if let Some(body_len) = resp.content_length {
         if !resp.is_sse
             && !resp.no_bulk
-            && body_len >= DEFAULT_BULK_THRESHOLD_BYTES
+            && body_len >= threshold
             && body_len <= MAX_BULK_OBJECT_BYTES
             && let Some(bulk) = bulk_plane
-            && let Some((transfer_id, _permit)) = bulk.try_reserve_send()
+            && let Some((transfer_id, _permit)) = bulk.try_reserve_send(priority)
         {
             let spooled = write_exact_from_async_to_spool(up_reader, body_len).await?;
             send.write_all(&[FRAME_BULK_BODY]).await?;
@@ -928,7 +1115,7 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
             send.write_all(&resp.raw).await?;
             send.write_all(&transfer_id.to_be_bytes()).await?;
             send.write_all(&body_len.to_be_bytes()).await?;
-            bulk.send_spooled(transfer_id, spooled, body_len)
+            bulk.send_spooled(transfer_id, spooled, body_len, priority)
                 .await
                 .map_err(io::Error::other)?;
             return Ok(!resp.connection_close);
@@ -945,19 +1132,19 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
     }
 
     if resp.is_chunked {
-        // Attempt bulk promotion for non-SSE chunked responses (such as zstd-compressed thread
-        // snapshots, shell snapshots, and PR diffs!).
         if !resp.is_sse
             && !resp.no_bulk
             && let Some(bulk) = bulk_plane
-            && let Some((transfer_id, _permit)) = bulk.try_reserve_send()
+            && let Some((transfer_id, _permit)) = bulk.try_reserve_send(priority)
         {
-            let mut probe = Vec::with_capacity(DEFAULT_BULK_THRESHOLD_BYTES as usize + 8192);
+            // When T3 explicitly declares bulk-snapshot or bulk-file on a chunked response,
+            // drain immediately without the 40ms heuristic probe delay.
+            let mut probe = Vec::with_capacity(threshold as usize + 8192);
             let mut reached_eof = false;
             let mut timed_out = false;
 
-            while (probe.len() as u64) < DEFAULT_BULK_THRESHOLD_BYTES {
-                let next_chunk = if probe.is_empty() {
+            while (probe.len() as u64) < threshold {
+                let next_chunk = if probe.is_empty() || explicit_bulk {
                     read_next_http_chunk(up_reader).await
                 } else {
                     match tokio::time::timeout(
@@ -983,7 +1170,6 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
             }
 
             if reached_eof {
-                // Entire chunked response fit under 64 KiB: rewrite to fixed Content-Length inline!
                 let fixed_headers =
                     rewrite_chunked_headers_to_fixed(&resp.raw, probe.len() as u64);
                 let fixed_hlen = u32::try_from(fixed_headers.len()).map_err(|_| {
@@ -1000,8 +1186,6 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
             }
 
             if !timed_out {
-                // Crossed 64 KiB quickly: drain remaining chunks from local loopback upstream into
-                // a SpooledTempFile and blast it over quinn-bulk!
                 let mut spooled = tempfile::spooled_tempfile(BULK_SPOOL_RAM_THRESHOLD);
                 spooled.write_all(&probe)?;
                 let mut total_len = probe.len() as u64;
@@ -1025,13 +1209,12 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
                 send.write_all(&fixed_headers).await?;
                 send.write_all(&transfer_id.to_be_bytes()).await?;
                 send.write_all(&total_len.to_be_bytes()).await?;
-                bulk.send_spooled(transfer_id, spooled, total_len)
+                bulk.send_spooled(transfer_id, spooled, total_len, priority)
                     .await
                     .map_err(io::Error::other)?;
                 return Ok(!resp.connection_close);
             }
 
-            // Slow streaming chunked response: drop permit and stream inline immediately!
             drop(_permit);
             send.write_all(&[FRAME_INLINE_CHUNKED]).await?;
             send.write_all(&header_len.to_be_bytes()).await?;
@@ -1045,7 +1228,6 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
             return Ok(!resp.connection_close);
         }
 
-        // Standard inline chunked streaming (SSE or bulk busy/unavailable).
         send.write_all(&[FRAME_INLINE_CHUNKED]).await?;
         send.write_all(&header_len.to_be_bytes()).await?;
         send.write_all(&resp.raw).await?;
@@ -1057,12 +1239,851 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
         return Ok(!resp.connection_close);
     }
 
-    // Close-delimited HTTP/1.0 response.
     send.write_all(&[FRAME_INLINE_CLOSE_DELIMITED]).await?;
     send.write_all(&header_len.to_be_bytes()).await?;
     send.write_all(&resp.raw).await?;
     tokio::io::copy(up_reader, send).await?;
     Ok(false)
+}
+
+// ============================================================================
+// STREAM_KIND_BULK_BATCH (0x03): Coordinated Multi-Object DAG Batch Transfers
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkBatchItemRequest {
+    pub object_id: u32,
+    #[serde(default = "default_get")]
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub priority: u8,
+    #[serde(default)]
+    pub deps: Vec<u32>,
+}
+
+fn default_get() -> String {
+    "GET".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkBatchRequest {
+    pub items: Vec<BulkBatchItemRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkBatchItemMeta {
+    object_id: u32,
+    status: u16,
+    content_type: Option<String>,
+    body_len: u64,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkBatchResponseMeta {
+    transfer_id: Option<u32>,
+    items: Vec<BulkBatchItemMeta>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkBatchItemResult {
+    pub object_id: u32,
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body_len: u64,
+    pub body_utf8: Option<String>,
+    pub body_base64: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkBatchResult {
+    pub items: Vec<BulkBatchItemResult>,
+    pub total_bytes: u64,
+    pub goodput_mbps: f64,
+}
+
+/// Fetch a single local upstream HTTP resource into a [`SpooledTempFile`] (used by DAG batch
+/// and direct-file server handlers).
+async fn fetch_local_upstream_to_spool(
+    upstream_addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    inject_quic_bulk: bool,
+) -> Result<(u16, Option<String>, SpooledTempFile, u64), String> {
+    let mut tcp = TcpStream::connect(upstream_addr)
+        .await
+        .map_err(|e| format!("upstream connect failed: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    let mut req_head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+    );
+    if inject_quic_bulk {
+        req_head.push_str("X-T3-Quic-Bulk: 1\r\n");
+    }
+    for (k, v) in headers {
+        let lower = k.trim().to_ascii_lowercase();
+        if lower == "host" || lower == "connection" || lower == "content-length" {
+            continue;
+        }
+        if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
+            req_head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    req_head.push_str("\r\n");
+    tcp.write_all(req_head.as_bytes())
+        .await
+        .map_err(|e| format!("upstream write failed: {e}"))?;
+    tcp.flush()
+        .await
+        .map_err(|e| format!("upstream flush failed: {e}"))?;
+
+    let (r, _w) = tcp.into_split();
+    let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, r);
+    let raw_head = read_http_head(&mut reader)
+        .await
+        .map_err(|e| format!("upstream head read failed: {e}"))?
+        .ok_or_else(|| "upstream closed before response".to_string())?;
+    let parsed = parse_http_head(raw_head.clone(), false)
+        .ok_or_else(|| "invalid upstream HTTP response".to_string())?;
+    let status = parsed.status_code.unwrap_or(502);
+
+    let content_type = std::str::from_utf8(&raw_head).ok().and_then(|txt| {
+        txt.split("\r\n").skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-type") {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        })
+    });
+
+    if response_has_no_body(Some(method), Some(status)) {
+        let file = tempfile::spooled_tempfile(BULK_SPOOL_RAM_THRESHOLD);
+        return Ok((status, content_type, file, 0));
+    }
+
+    if let Some(len) = parsed.content_length {
+        if len > MAX_BULK_OBJECT_BYTES {
+            return Err("upstream response exceeds bulk object limit".to_string());
+        }
+        let file = write_exact_from_async_to_spool(&mut reader, len)
+            .await
+            .map_err(|e| format!("upstream body spool failed: {e}"))?;
+        return Ok((status, content_type, file, len));
+    }
+
+    let mut file = tempfile::spooled_tempfile(BULK_SPOOL_RAM_THRESHOLD);
+    let mut total_len = 0u64;
+    if parsed.is_chunked {
+        while let Some(chunk) = read_next_http_chunk(&mut reader)
+            .await
+            .map_err(|e| format!("upstream chunk read failed: {e}"))?
+        {
+            total_len = total_len.saturating_add(chunk.len() as u64);
+            if total_len > MAX_BULK_OBJECT_BYTES {
+                return Err("upstream chunked response exceeds bulk object limit".to_string());
+            }
+            file.write_all(&chunk)
+                .map_err(|e| format!("spool write failed: {e}"))?;
+        }
+    } else {
+        let mut buf = vec![0u8; IO_CHUNK_BYTES];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("upstream read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total_len = total_len.saturating_add(n as u64);
+            if total_len > MAX_BULK_OBJECT_BYTES {
+                return Err("upstream close-delimited response exceeds bulk limit".to_string());
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("spool write failed: {e}"))?;
+        }
+    }
+    file.flush().map_err(|e| format!("spool flush failed: {e}"))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("spool rewind failed: {e}"))?;
+    Ok((status, content_type, file, total_len))
+}
+
+/// Server handler for `STREAM_KIND_BULK_BATCH (0x03)`: fetches all requested T3 resources
+/// concurrently on loopback and sends them together in ONE `quinn_bulk::BatchBulkSender` DAG.
+pub async fn handle_server_bulk_batch_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    upstream_addr: SocketAddr,
+    bulk_plane: Option<Arc<BulkPlane>>,
+) {
+    let Ok(req) = read_json_frame::<BulkBatchRequest>(&mut recv).await else {
+        let _ = send.finish();
+        return;
+    };
+    if req.items.is_empty() || req.items.len() > MAX_BATCH_ITEMS {
+        let _ = write_json_frame(
+            &mut send,
+            &BulkBatchResponseMeta {
+                transfer_id: None,
+                items: Vec::new(),
+            },
+        )
+        .await;
+        let _ = send.finish();
+        return;
+    }
+
+    let Some(bulk) = bulk_plane.filter(|b| b.is_alive()) else {
+        let _ = write_json_frame(
+            &mut send,
+            &BulkBatchResponseMeta {
+                transfer_id: None,
+                items: req
+                    .items
+                    .iter()
+                    .map(|i| BulkBatchItemMeta {
+                        object_id: i.object_id,
+                        status: 503,
+                        content_type: None,
+                        body_len: 0,
+                        error: Some("bulk sidecar unavailable".into()),
+                    })
+                    .collect(),
+            },
+        )
+        .await;
+        let _ = send.finish();
+        return;
+    };
+
+    // Fetch all batch items concurrently from local loopback upstream.
+    let mut fetches = tokio::task::JoinSet::new();
+    for item in req.items {
+        fetches.spawn(async move {
+            let res = fetch_local_upstream_to_spool(
+                upstream_addr,
+                &item.method,
+                &item.path,
+                &item.headers,
+                true,
+            )
+            .await;
+            (item, res)
+        });
+    }
+
+    let mut metas = Vec::new();
+    let mut sources = Vec::new();
+    let mut highest_priority = BulkPriority::BACKGROUND;
+    while let Some(joined) = fetches.join_next().await {
+        let Ok((item, res)) = joined else { continue };
+        let prio = BulkPriority(item.priority.min(2));
+        if prio < highest_priority {
+            highest_priority = prio;
+        }
+        match res {
+            Ok((status, content_type, file, len)) => {
+                metas.push(BulkBatchItemMeta {
+                    object_id: item.object_id,
+                    status,
+                    content_type,
+                    body_len: len,
+                    error: None,
+                });
+                sources.push(
+                    SpooledBulkSource::new(item.object_id, file, len)
+                        .with_priority(prio)
+                        .with_deps(item.deps),
+                );
+            }
+            Err(err) => {
+                metas.push(BulkBatchItemMeta {
+                    object_id: item.object_id,
+                    status: 502,
+                    content_type: None,
+                    body_len: 0,
+                    error: Some(err),
+                });
+            }
+        }
+    }
+
+    if sources.is_empty() {
+        let _ = write_json_frame(
+            &mut send,
+            &BulkBatchResponseMeta {
+                transfer_id: None,
+                items: metas,
+            },
+        )
+        .await;
+        let _ = send.finish();
+        return;
+    }
+
+    let Ok((transfer_id, _permit)) = bulk.acquire_send(highest_priority).await else {
+        let _ = send.finish();
+        return;
+    };
+    let _ = write_json_frame(
+        &mut send,
+        &BulkBatchResponseMeta {
+            transfer_id: Some(transfer_id),
+            items: metas,
+        },
+    )
+    .await;
+    let _ = send.finish();
+    let _ = bulk.send_batch_spooled(transfer_id, sources).await;
+}
+
+/// Client execution for `STREAM_KIND_BULK_BATCH (0x03)`: fetches N T3 HTTP resources in ONE
+/// coordinated `quinn-bulk` DAG batch with per-object priority & dependency ordering.
+pub async fn client_execute_bulk_batch(
+    conn: &quinn::Connection,
+    bulk: &BulkPlane,
+    req: BulkBatchRequest,
+) -> Result<BulkBatchResult, String> {
+    if req.items.is_empty() || req.items.len() > MAX_BATCH_ITEMS {
+        return Err(format!(
+            "batch must contain 1..={MAX_BATCH_ITEMS} items"
+        ));
+    }
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| format!("open batch stream failed: {e}"))?;
+    let _ = send.set_priority(TransportClass::BulkSnapshot.quic_stream_priority());
+    send.write_all(&[STREAM_KIND_BULK_BATCH])
+        .await
+        .map_err(|e| format!("write batch stream kind failed: {e}"))?;
+    write_json_frame(&mut send, &req)
+        .await
+        .map_err(|e| format!("write batch request failed: {e}"))?;
+    send.finish()
+        .map_err(|e| format!("finish batch request failed: {e}"))?;
+
+    let meta = read_json_frame::<BulkBatchResponseMeta>(&mut recv)
+        .await
+        .map_err(|e| format!("read batch response meta failed: {e}"))?;
+
+    let Some(transfer_id) = meta.transfer_id else {
+        return Ok(BulkBatchResult {
+            items: meta
+                .items
+                .into_iter()
+                .map(|m| BulkBatchItemResult {
+                    object_id: m.object_id,
+                    status: m.status,
+                    content_type: m.content_type,
+                    body_len: 0,
+                    body_utf8: None,
+                    body_base64: None,
+                    error: m.error,
+                })
+                .collect(),
+            total_bytes: 0,
+            goodput_mbps: 0.0,
+        });
+    };
+
+    let expected_ids: Vec<u32> = meta
+        .items
+        .iter()
+        .filter(|m| m.error.is_none())
+        .map(|m| m.object_id)
+        .collect();
+    let (mut files, stats) = bulk
+        .receive_batch_spooled(transfer_id, &expected_ids, MAX_BULK_OBJECT_BYTES)
+        .await?;
+
+    let mut out_items = Vec::with_capacity(meta.items.len());
+    for m in meta.items {
+        if let Some((mut file, len)) = files.remove(&m.object_id) {
+            let mut bytes = Vec::with_capacity(len as usize);
+            file.read_to_end(&mut bytes)
+                .map_err(|e| format!("read batch object {} failed: {e}", m.object_id))?;
+            let is_text = m
+                .content_type
+                .as_deref()
+                .is_some_and(|ct| ct.contains("json") || ct.starts_with("text/"));
+            let (body_utf8, body_base64) = if is_text {
+                match String::from_utf8(bytes) {
+                    Ok(s) => (Some(s), None),
+                    Err(e) => (None, Some(encode_base64(e.as_bytes()))),
+                }
+            } else {
+                (None, Some(encode_base64(&bytes)))
+            };
+            out_items.push(BulkBatchItemResult {
+                object_id: m.object_id,
+                status: m.status,
+                content_type: m.content_type,
+                body_len: len,
+                body_utf8,
+                body_base64,
+                error: None,
+            });
+        } else {
+            out_items.push(BulkBatchItemResult {
+                object_id: m.object_id,
+                status: m.status,
+                content_type: m.content_type,
+                body_len: 0,
+                body_utf8: None,
+                body_base64: None,
+                error: m.error,
+            });
+        }
+    }
+
+    Ok(BulkBatchResult {
+        items: out_items,
+        total_bytes: stats.bytes_transferred,
+        goodput_mbps: stats.goodput_bps / 1_000_000.0,
+    })
+}
+
+// ============================================================================
+// STREAM_KIND_DIRECT_FILE (0x04): Direct-to-Disk FileBulkSender / FileBulkReceiver
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectFileDownloadWireReq {
+    path: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default = "default_bg_prio")]
+    priority: u8,
+}
+
+fn default_bg_prio() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectFileDownloadWireResp {
+    status: u16,
+    content_type: Option<String>,
+    body_len: u64,
+    transfer_id: Option<u32>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectFileUploadWireReq {
+    #[serde(default = "default_post")]
+    method: String,
+    path: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    content_length: u64,
+    transfer_id: u32,
+}
+
+fn default_post() -> String {
+    "POST".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectFileUploadWireResp {
+    status: u16,
+    body_utf8: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectFileDownloadResult {
+    pub status: u16,
+    pub bytes_written: u64,
+    pub blake3_hex: String,
+    pub goodput_mbps: f64,
+    pub dest_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectFileUploadResult {
+    pub status: u16,
+    pub bytes_sent: u64,
+    pub goodput_mbps: f64,
+    pub body_utf8: Option<String>,
+}
+
+/// Server handler for `STREAM_KIND_DIRECT_FILE (0x04)`: serves direct-to-disk downloads and
+/// direct-from-disk uploads over `quinn-bulk`.
+pub async fn handle_server_direct_file_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    upstream_addr: SocketAddr,
+    bulk_plane: Option<Arc<BulkPlane>>,
+) {
+    let Ok(mode) = read_u8(&mut recv).await else {
+        let _ = send.finish();
+        return;
+    };
+    let Some(bulk) = bulk_plane.filter(|b| b.is_alive()) else {
+        let _ = send.finish();
+        return;
+    };
+
+    match mode {
+        DIRECT_FILE_MODE_DOWNLOAD => {
+            let Ok(req) = read_json_frame::<DirectFileDownloadWireReq>(&mut recv).await else {
+                let _ = send.finish();
+                return;
+            };
+            let priority = BulkPriority(req.priority.min(2));
+            match fetch_local_upstream_to_spool(
+                upstream_addr,
+                "GET",
+                &req.path,
+                &req.headers,
+                true,
+            )
+            .await
+            {
+                Ok((status, content_type, file, len)) if (200..300).contains(&status) => {
+                    let Ok((transfer_id, _permit)) = bulk.acquire_send(priority).await else {
+                        let _ = send.finish();
+                        return;
+                    };
+                    let _ = write_json_frame(
+                        &mut send,
+                        &DirectFileDownloadWireResp {
+                            status,
+                            content_type,
+                            body_len: len,
+                            transfer_id: Some(transfer_id),
+                            error: None,
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = bulk.send_spooled(transfer_id, file, len, priority).await;
+                }
+                Ok((status, content_type, _, _)) => {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &DirectFileDownloadWireResp {
+                            status,
+                            content_type,
+                            body_len: 0,
+                            transfer_id: None,
+                            error: Some(format!("upstream returned HTTP {status}")),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                }
+                Err(err) => {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &DirectFileDownloadWireResp {
+                            status: 502,
+                            content_type: None,
+                            body_len: 0,
+                            transfer_id: None,
+                            error: Some(err),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                }
+            }
+        }
+        DIRECT_FILE_MODE_UPLOAD => {
+            let Ok(req) = read_json_frame::<DirectFileUploadWireReq>(&mut recv).await else {
+                let _ = send.finish();
+                return;
+            };
+            let received = bulk
+                .receive_spooled(req.transfer_id, req.content_length)
+                .await;
+            let (mut file, got_len) = match received {
+                Ok((f, len, _)) if len == req.content_length => (f, len),
+                Ok((_, len, _)) => {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &DirectFileUploadWireResp {
+                            status: 400,
+                            body_utf8: None,
+                            error: Some(format!(
+                                "upload length mismatch: expected {}, got {len}",
+                                req.content_length
+                            )),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+                Err(err) => {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &DirectFileUploadWireResp {
+                            status: 502,
+                            body_utf8: None,
+                            error: Some(err),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+            };
+
+            let resp = forward_spooled_upload_to_upstream(
+                upstream_addr,
+                &req.method,
+                &req.path,
+                &req.headers,
+                &mut file,
+                got_len,
+            )
+            .await;
+            let wire = match resp {
+                Ok((status, body_utf8)) => DirectFileUploadWireResp {
+                    status,
+                    body_utf8,
+                    error: None,
+                },
+                Err(err) => DirectFileUploadWireResp {
+                    status: 502,
+                    body_utf8: None,
+                    error: Some(err),
+                },
+            };
+            let _ = write_json_frame(&mut send, &wire).await;
+            let _ = send.finish();
+        }
+        _ => {
+            let _ = send.finish();
+        }
+    }
+}
+
+async fn forward_spooled_upload_to_upstream(
+    upstream_addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    file: &mut SpooledTempFile,
+    content_length: u64,
+) -> Result<(u16, Option<String>), String> {
+    let mut tcp = TcpStream::connect(upstream_addr)
+        .await
+        .map_err(|e| format!("upstream connect failed: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {content_length}\r\nX-T3-Quic-Bulk: 1\r\n"
+    );
+    for (k, v) in headers {
+        let lower = k.trim().to_ascii_lowercase();
+        if lower == "host" || lower == "connection" || lower == "content-length" {
+            continue;
+        }
+        if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    head.push_str("\r\n");
+    tcp.write_all(head.as_bytes())
+        .await
+        .map_err(|e| format!("upstream write head failed: {e}"))?;
+    write_spool_to_async(file, &mut tcp)
+        .await
+        .map_err(|e| format!("upstream write body failed: {e}"))?;
+    tcp.flush()
+        .await
+        .map_err(|e| format!("upstream flush failed: {e}"))?;
+
+    let (r, _w) = tcp.into_split();
+    let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, r);
+    let raw_head = read_http_head(&mut reader)
+        .await
+        .map_err(|e| format!("upstream resp head read failed: {e}"))?
+        .ok_or_else(|| "upstream closed before upload response".to_string())?;
+    let parsed = parse_http_head(raw_head, false)
+        .ok_or_else(|| "invalid upstream upload response".to_string())?;
+    let status = parsed.status_code.unwrap_or(502);
+    if response_has_no_body(Some(method), Some(status)) {
+        return Ok((status, None));
+    }
+    let mut body = Vec::new();
+    if let Some(len) = parsed.content_length {
+        let bounded = (len as usize).min(256 * 1024);
+        body.resize(bounded, 0);
+        if bounded > 0 {
+            let _ = reader.read_exact(&mut body).await;
+        }
+    } else {
+        let mut take = reader.take(256 * 1024);
+        let _ = take.read_to_end(&mut body).await;
+    }
+    let body_utf8 = if body.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&body).into_owned())
+    };
+    Ok((status, body_utf8))
+}
+
+/// Client direct-to-disk download over `quinn_bulk::FileBulkReceiver` (e.g. 108 MB Android APK
+/// or large asset directly to a local file with zero intermediate HTTP copies).
+pub async fn client_download_file_to_path(
+    conn: &quinn::Connection,
+    bulk: &BulkPlane,
+    path: String,
+    headers: HashMap<String, String>,
+    dest_path: &Path,
+    priority: BulkPriority,
+) -> Result<DirectFileDownloadResult, String> {
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| format!("open direct file stream failed: {e}"))?;
+    let _ = send.set_priority(TransportClass::BulkFile.quic_stream_priority());
+    send.write_all(&[STREAM_KIND_DIRECT_FILE, DIRECT_FILE_MODE_DOWNLOAD])
+        .await
+        .map_err(|e| format!("write direct file header failed: {e}"))?;
+    write_json_frame(
+        &mut send,
+        &DirectFileDownloadWireReq {
+            path,
+            headers,
+            priority: priority.0,
+        },
+    )
+    .await
+    .map_err(|e| format!("write direct file req failed: {e}"))?;
+    send.finish()
+        .map_err(|e| format!("finish direct file req failed: {e}"))?;
+
+    let meta = read_json_frame::<DirectFileDownloadWireResp>(&mut recv)
+        .await
+        .map_err(|e| format!("read direct file meta failed: {e}"))?;
+    let Some(transfer_id) = meta.transfer_id else {
+        return Err(meta
+            .error
+            .unwrap_or_else(|| format!("download failed with HTTP {}", meta.status)));
+    };
+
+    let (stats, blake3_hash) = bulk.receive_file_path(transfer_id, dest_path).await?;
+    Ok(DirectFileDownloadResult {
+        status: meta.status,
+        bytes_written: stats.bytes_transferred,
+        blake3_hex: hex_32(&blake3_hash),
+        goodput_mbps: stats.goodput_bps / 1_000_000.0,
+        dest_path: dest_path.display().to_string(),
+    })
+}
+
+/// Client direct-from-disk upload over `quinn_bulk::FileBulkSender` (zero intermediate HTTP copy).
+pub async fn client_upload_file_from_path(
+    conn: &quinn::Connection,
+    bulk: &BulkPlane,
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    src_path: &Path,
+    priority: BulkPriority,
+) -> Result<DirectFileUploadResult, String> {
+    let content_length = std::fs::metadata(src_path)
+        .map_err(|e| format!("stat source file {} failed: {e}", src_path.display()))?
+        .len();
+    let (transfer_id, _permit) = bulk.acquire_send(priority).await?;
+
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| format!("open direct upload stream failed: {e}"))?;
+    let _ = send.set_priority(TransportClass::BulkFile.quic_stream_priority());
+    send.write_all(&[STREAM_KIND_DIRECT_FILE, DIRECT_FILE_MODE_UPLOAD])
+        .await
+        .map_err(|e| format!("write direct upload header failed: {e}"))?;
+    write_json_frame(
+        &mut send,
+        &DirectFileUploadWireReq {
+            method,
+            path,
+            headers,
+            content_length,
+            transfer_id,
+        },
+    )
+    .await
+    .map_err(|e| format!("write direct upload req failed: {e}"))?;
+    send.finish()
+        .map_err(|e| format!("finish direct upload req failed: {e}"))?;
+
+    let stats = bulk.send_file_path(transfer_id, src_path, priority).await?;
+    let resp = read_json_frame::<DirectFileUploadWireResp>(&mut recv)
+        .await
+        .map_err(|e| format!("read direct upload response failed: {e}"))?;
+    if let Some(err) = resp.error {
+        return Err(err);
+    }
+    Ok(DirectFileUploadResult {
+        status: resp.status,
+        bytes_sent: stats.bytes_transferred,
+        goodput_mbps: stats.goodput_bps / 1_000_000.0,
+        body_utf8: resp.body_utf8,
+    })
+}
+
+fn hex_32(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1081,11 +2102,25 @@ mod tests {
     }
 
     #[test]
+    fn parses_semantic_headers_and_injects_quic_bulk_flag() {
+        let req = b"GET /api/orchestration/shell HTTP/1.1\r\nHost: 127.0.0.1\r\nX-T3-Transport-Class: bulk-snapshot\r\nX-T3-Bulk-Priority: 0\r\n\r\n";
+        let parsed = parse_http_head(req.to_vec(), true).unwrap();
+        assert_eq!(parsed.effective_request_class(), TransportClass::BulkSnapshot);
+        assert_eq!(
+            parsed.effective_bulk_priority(TransportClass::BulkSnapshot),
+            BulkPriority::CRITICAL
+        );
+
+        let injected = String::from_utf8(inject_quic_bulk_request_header(req)).unwrap();
+        assert!(injected.contains("X-T3-Quic-Bulk: 1\r\n\r\n"));
+    }
+
+    #[test]
     fn parses_upgrade_and_sse_flags() {
-        let ws = b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let ws = b"GET /api/terminals/ws?threadId=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
         let parsed = parse_http_head(ws.to_vec(), true).unwrap();
         assert!(parsed.is_upgrade);
-        assert_eq!(parsed.method.as_deref(), Some("GET"));
+        assert_eq!(parsed.effective_request_class(), TransportClass::Terminal);
 
         let sse = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n";
         let parsed_sse = parse_http_head(sse.to_vec(), false).unwrap();

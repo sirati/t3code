@@ -1,20 +1,27 @@
-import type { DesktopQuicTelemetrySample, DesktopQuicTunnelStatus } from "@t3tools/contracts";
+import type {
+  DesktopQuicTelemetrySample,
+  DesktopQuicTunnelStatus,
+  QuicTransportClass,
+} from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { useState } from "react";
 
+import { Switch } from "../ui/switch";
+
 type TelemetryChartMode = "health" | "throughput" | "activity";
 
-type TypeHealthTone = "healthy" | "guarded" | "degraded" | "offline";
+type TypeHealthTone = "healthy" | "guarded" | "degraded" | "offline" | "bypassed";
 
 type GtFn = ReturnType<typeof useGT>;
 
 interface TrafficClassRow {
-  readonly id: string;
+  readonly id: QuicTransportClass;
   readonly name: string;
   readonly delivery: string;
   readonly healthLabel: string;
   readonly healthTone: TypeHealthTone;
   readonly detail: string;
+  readonly enabled: boolean;
 }
 
 function formatBytes(bytes: number): string {
@@ -40,6 +47,8 @@ function toneClasses(tone: TypeHealthTone): string {
       return "border-warning/45 bg-warning-surface text-warning-foreground";
     case "offline":
       return "border-error/35 bg-error-surface text-error-foreground";
+    case "bypassed":
+      return "border-border bg-muted/40 text-muted-foreground";
   }
 }
 
@@ -65,29 +74,31 @@ function computeOverallHealth(
 }
 
 function buildTrafficClassRows(
-  tunnel: DesktopQuicTunnelStatus,
+  tunnel: DesktopQuicTunnelStatus | null,
+  disabledSet: ReadonlySet<QuicTransportClass>,
   gt: GtFn,
 ): readonly TrafficClassRow[] {
-  const connected = tunnel.connected;
-  const lossPct = Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100;
-  const rttMs = tunnel.rttMs;
-  const dup = tunnel.redundancyFactor;
-  const bulkReady = tunnel.bulkReady === true;
-  const bulkDepth = tunnel.bulkPipelineDepth ?? 0;
-  const bulkSent = tunnel.bulkTransfersSent ?? 0;
-  const bulkRecv = tunnel.bulkTransfersReceived ?? 0;
-  const bulkBytes = (tunnel.bulkBytesSent ?? 0) + (tunnel.bulkBytesReceived ?? 0);
-  const bulkP0 = tunnel.bulkPriority0Transfers ?? 0;
-  const bulkBatches = tunnel.bulkBatchTransfers ?? 0;
-  const directFiles = tunnel.directFileTransfers ?? 0;
-  const mdsParities = tunnel.bulkMdsParitiesSent ?? 0;
-  const videoDelivered = tunnel.videoFramesDelivered ?? 0;
-  const videoDropped = tunnel.videoFramesDropped ?? 0;
-  const videoFec = tunnel.videoFecRecovered ?? 0;
+  const connected = tunnel?.connected ?? false;
+  const lossPct = tunnel ? Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100 : 0;
+  const rttMs = tunnel?.rttMs ?? 0;
+  const dup = tunnel?.redundancyFactor ?? 1;
+  const bulkReady = tunnel?.bulkReady === true;
+  const bulkDepth = tunnel?.bulkPipelineDepth ?? 0;
+  const bulkSent = tunnel?.bulkTransfersSent ?? 0;
+  const bulkRecv = tunnel?.bulkTransfersReceived ?? 0;
+  const bulkBytes = (tunnel?.bulkBytesSent ?? 0) + (tunnel?.bulkBytesReceived ?? 0);
+  const bulkP0 = tunnel?.bulkPriority0Transfers ?? 0;
+  const bulkBatches = tunnel?.bulkBatchTransfers ?? 0;
+  const directFiles = tunnel?.directFileTransfers ?? 0;
+  const mdsParities = tunnel?.bulkMdsParitiesSent ?? 0;
+  const videoDelivered = tunnel?.videoFramesDelivered ?? 0;
+  const videoDropped = tunnel?.videoFramesDropped ?? 0;
+  const videoFec = tunnel?.videoFecRecovered ?? 0;
   const videoTotal = videoDelivered + videoDropped;
   const videoDropPct = videoTotal > 0 ? (videoDropped / videoTotal) * 100 : 0;
 
   const interactiveHealth = (): { label: string; tone: TypeHealthTone } => {
+    if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return { label: gt`Offline`, tone: "offline" };
     if (lossPct >= 15 || rttMs >= 280) return { label: gt`Degraded`, tone: "degraded" };
     if (dup > 1 || lossPct >= 2) return { label: gt`Dup ${{ factor: dup }}x`, tone: "guarded" };
@@ -95,6 +106,7 @@ function buildTrafficClassRows(
   };
 
   const videoHealth = (): { label: string; tone: TypeHealthTone } => {
+    if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return { label: gt`Offline`, tone: "offline" };
     if (videoTotal > 0 && videoDropPct >= 15) return { label: gt`Dropping`, tone: "degraded" };
     if (videoFec > 0 || (videoTotal > 0 && videoDropPct >= 3)) {
@@ -104,6 +116,7 @@ function buildTrafficClassRows(
   };
 
   const bulkHealth = (): { label: string; tone: TypeHealthTone } => {
+    if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return { label: gt`Offline`, tone: "offline" };
     if (!bulkReady) return { label: gt`Stream Fallback`, tone: "guarded" };
     if (lossPct >= 20) return { label: gt`Heavy FEC`, tone: "degraded" };
@@ -115,14 +128,30 @@ function buildTrafficClassRows(
   const vidH = videoHealth();
   const blkH = bulkHealth();
 
-  return [
+  const applyDisabled = (row: Omit<TrafficClassRow, "enabled">): TrafficClassRow => {
+    const enabled = !disabledSet.has(row.id);
+    if (enabled) {
+      return { ...row, enabled: true };
+    }
+    return {
+      ...row,
+      enabled: false,
+      delivery: gt`QUIC off · direct HTTPS/TCP`,
+      healthLabel: gt`Bypassed`,
+      healthTone: "bypassed",
+    };
+  };
+
+  const rawRows: ReadonlyArray<Omit<TrafficClassRow, "enabled">> = [
     {
       id: "control",
       name: gt`Control`,
       delivery: gt`t3-quic/2 stream P100 · adaptive ${{ factor: dup }}x dup`,
       healthLabel: ctrlH.label,
       healthTone: ctrlH.tone,
-      detail: gt`${{ count: tunnel.streamsControl ?? 0 }} streams · ${{ rtt: rttMs.toFixed(0) }} ms RTT`,
+      detail: tunnel
+        ? gt`${{ count: tunnel.streamsControl ?? 0 }} streams · ${{ rtt: rttMs.toFixed(0) }} ms RTT`
+        : gt`RPC & orchestration`,
     },
     {
       id: "terminal",
@@ -130,7 +159,9 @@ function buildTrafficClassRows(
       delivery: gt`Dedicated /api/terminals/ws P85 · isolated from /ws`,
       healthLabel: ctrlH.label,
       healthTone: ctrlH.tone,
-      detail: gt`${{ count: tunnel.streamsTerminal ?? 0 }} sessions · zero /ws HoL`,
+      detail: tunnel
+        ? gt`${{ count: tunnel.streamsTerminal ?? 0 }} sessions · zero /ws HoL`
+        : gt`Interactive PTY sockets`,
     },
     {
       id: "realtime-audio",
@@ -138,18 +169,21 @@ function buildTrafficClassRows(
       delivery: gt`QUIC stream P80 · adaptive ${{ factor: dup }}x dup`,
       healthLabel: ctrlH.label,
       healthTone: ctrlH.tone,
-      detail: gt`${{ count: tunnel.streamsRealtimeAudio ?? 0 }} streams`,
+      detail: tunnel
+        ? gt`${{ count: tunnel.streamsRealtimeAudio ?? 0 }} streams`
+        : gt`Live voice streams`,
     },
     {
-      id: "realtime-video",
+      id: "realtime-media",
       name: gt`Realtime Video`,
       delivery: gt`Unreliable QUIC DATAGRAMs · 25% XOR FEC · stale-frame drop`,
       healthLabel: vidH.label,
       healthTone: vidH.tone,
-      detail:
-        videoTotal > 0
+      detail: tunnel
+        ? videoTotal > 0
           ? gt`${{ delivered: videoDelivered }} ok · ${{ fec: videoFec }} FEC · ${{ dropped: videoDropped }} drop (${{ pct: videoDropPct.toFixed(1) }}%)`
-          : gt`${{ count: tunnel.streamsRealtimeMedia ?? 0 }} streams · 0-RTT FEC ready`,
+          : gt`${{ count: tunnel.streamsRealtimeMedia ?? 0 }} streams · 0-RTT FEC ready`
+        : gt`Live preview video frames`,
     },
     {
       id: "preview-tunnel",
@@ -157,29 +191,39 @@ function buildTrafficClassRows(
       delivery: gt`QUIC stream P25 · ordered local dev TCP`,
       healthLabel: ctrlH.label,
       healthTone: ctrlH.tone,
-      detail: gt`${{ count: tunnel.streamsPreviewTunnel ?? 0 }} tunnels`,
+      detail: tunnel
+        ? gt`${{ count: tunnel.streamsPreviewTunnel ?? 0 }} tunnels`
+        : gt`Forwarded dev ports`,
     },
     {
       id: "bulk-snapshot",
       name: gt`Bulk Snapshot`,
-      delivery: bulkReady
-        ? gt`t3-quic-bulk/1 P0 express · Zstd · GF(2^8) MDS FEC`
-        : gt`HTTP stream fallback (bulk sidecar reconnecting)`,
+      delivery:
+        !tunnel || bulkReady
+          ? gt`t3-quic-bulk/1 P0 express · Zstd · GF(2^8) MDS FEC`
+          : gt`HTTP stream fallback (bulk sidecar reconnecting)`,
       healthLabel: blkH.label,
       healthTone: blkH.tone,
-      detail: gt`${{ p0: bulkP0 }} P0 express · ${{ batches: bulkBatches }} DAG batches · ${{ mbps: (tunnel.bulkGoodputMbps ?? 0).toFixed(1) }} Mbps`,
+      detail: tunnel
+        ? gt`${{ p0: bulkP0 }} P0 express · ${{ batches: bulkBatches }} DAG batches · ${{ mbps: (tunnel.bulkGoodputMbps ?? 0).toFixed(1) }} Mbps`
+        : gt`Diffs, scrollback & git state`,
     },
     {
       id: "bulk-file",
       name: gt`Bulk File`,
-      delivery: bulkReady
-        ? gt`t3-quic-bulk/1 P1/P2 · direct-to-disk · MIME Zstd/raw`
-        : gt`HTTP stream fallback (bulk sidecar reconnecting)`,
+      delivery:
+        !tunnel || bulkReady
+          ? gt`t3-quic-bulk/1 P1/P2 · direct-to-disk · MIME Zstd/raw`
+          : gt`HTTP stream fallback (bulk sidecar reconnecting)`,
       healthLabel: blkH.label,
       healthTone: blkH.tone,
-      detail: gt`${{ total: bulkSent + bulkRecv }} objects (${{ direct: directFiles }} direct) · ${{ size: formatBytes(bulkBytes) }}`,
+      detail: tunnel
+        ? gt`${{ total: bulkSent + bulkRecv }} objects (${{ direct: directFiles }} direct) · ${{ size: formatBytes(bulkBytes) }}`
+        : gt`Attachments, files & updates`,
     },
   ];
+
+  return rawRows.map(applyDisabled);
 }
 
 function buildPolyline(
@@ -610,15 +654,82 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
   );
 }
 
+function TrafficClassTable({
+  rows,
+  onToggleClass,
+}: {
+  readonly rows: readonly TrafficClassRow[];
+  readonly onToggleClass: (transportClass: QuicTransportClass, enabled: boolean) => void;
+}) {
+  const gt = useGT();
+  return (
+    <div className="overflow-x-auto rounded-md border border-border/50 bg-background/50">
+      <table className="w-full border-collapse text-left text-2xs">
+        <thead>
+          <tr className="border-b border-border/50 text-muted-foreground">
+            <th className="px-2.5 py-1.5 font-medium">{gt`Traffic type`}</th>
+            <th className="px-2.5 py-1.5 font-medium">{gt`QUIC`}</th>
+            <th className="px-2.5 py-1.5 font-medium">{gt`Transport`}</th>
+            <th className="px-2.5 py-1.5 font-medium">{gt`Health`}</th>
+            <th className="px-2.5 py-1.5 text-right font-medium">{gt`Live detail`}</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-border/40">
+          {rows.map((row) => (
+            <tr key={row.id} className={row.enabled ? undefined : "opacity-75"}>
+              <td className="whitespace-nowrap px-2.5 py-1.5 font-medium text-foreground">
+                {row.name}
+              </td>
+              <td className="whitespace-nowrap px-2.5 py-1.5">
+                <Switch
+                  checked={row.enabled}
+                  onCheckedChange={(checked) => onToggleClass(row.id, Boolean(checked))}
+                  aria-label={gt`Use QUIC for ${{ category: row.name }}`}
+                />
+              </td>
+              <td className="px-2.5 py-1.5 font-mono text-muted-foreground">{row.delivery}</td>
+              <td className="whitespace-nowrap px-2.5 py-1.5">
+                <span
+                  className={`inline-flex rounded-full border px-1.5 py-0.5 font-medium ${toneClasses(row.healthTone)}`}
+                >
+                  {row.healthLabel}
+                </span>
+              </td>
+              <td className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono text-muted-foreground">
+                {row.detail}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function QuicConnectionTelemetry({
   tunnels,
+  disabledClasses,
+  onToggleClass,
 }: {
   readonly tunnels: readonly DesktopQuicTunnelStatus[];
+  readonly disabledClasses: ReadonlyArray<QuicTransportClass>;
+  readonly onToggleClass: (transportClass: QuicTransportClass, enabled: boolean) => void;
 }) {
   const gt = useGT();
   const [chartMode, setChartMode] = useState<TelemetryChartMode>("health");
+  const disabledSet = new Set<QuicTransportClass>(disabledClasses);
 
-  if (tunnels.length === 0) return null;
+  if (tunnels.length === 0) {
+    const idleRows = buildTrafficClassRows(null, disabledSet, gt);
+    return (
+      <div className="space-y-2 text-xs">
+        <div className="text-2xs font-medium text-muted-foreground">
+          {gt`Per-category QUIC routing (no active remote QUIC tunnel yet)`}
+        </div>
+        <TrafficClassTable rows={idleRows} onToggleClass={onToggleClass} />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-3 text-xs">
@@ -653,7 +764,7 @@ export function QuicConnectionTelemetry({
       {tunnels.map((tunnel) => {
         const overall = computeOverallHealth(tunnel, gt);
         const lossPct = Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100;
-        const rows = buildTrafficClassRows(tunnel, gt);
+        const rows = buildTrafficClassRows(tunnel, disabledSet, gt);
         const samples1h = tunnel.history1h ?? [];
         const samples5m = tunnel.history5m ?? [];
 
@@ -706,40 +817,7 @@ export function QuicConnectionTelemetry({
               />
             </div>
 
-            <div className="overflow-x-auto rounded-md border border-border/50 bg-background/50">
-              <table className="w-full border-collapse text-left text-2xs">
-                <thead>
-                  <tr className="border-b border-border/50 text-muted-foreground">
-                    <th className="px-2.5 py-1.5 font-medium">{gt`Traffic type`}</th>
-                    <th className="px-2.5 py-1.5 font-medium">{gt`Transport`}</th>
-                    <th className="px-2.5 py-1.5 font-medium">{gt`Health`}</th>
-                    <th className="px-2.5 py-1.5 text-right font-medium">{gt`Live detail`}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/40">
-                  {rows.map((row) => (
-                    <tr key={row.id}>
-                      <td className="whitespace-nowrap px-2.5 py-1.5 font-medium text-foreground">
-                        {row.name}
-                      </td>
-                      <td className="px-2.5 py-1.5 font-mono text-muted-foreground">
-                        {row.delivery}
-                      </td>
-                      <td className="whitespace-nowrap px-2.5 py-1.5">
-                        <span
-                          className={`inline-flex rounded-full border px-1.5 py-0.5 font-medium ${toneClasses(row.healthTone)}`}
-                        >
-                          {row.healthLabel}
-                        </span>
-                      </td>
-                      <td className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono text-muted-foreground">
-                        {row.detail}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <TrafficClassTable rows={rows} onToggleClass={onToggleClass} />
           </div>
         );
       })}

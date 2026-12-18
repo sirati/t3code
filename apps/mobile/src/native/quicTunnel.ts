@@ -6,6 +6,7 @@ export interface MobileQuicTunnelEnsureInput {
   readonly fingerprintSha256: string;
   readonly alpn?: string;
   readonly redundancyMode?: "auto" | "1" | "2" | "3" | "off";
+  readonly disabledClasses?: ReadonlyArray<string>;
 }
 
 export interface MobileQuicTunnelEnsureResult {
@@ -89,6 +90,7 @@ interface NativeT3QuicTunnelModule {
   getTunnelStatuses(): Promise<string>;
   migrateTunnels(): void;
   setRedundancyMode(mode: string): boolean;
+  setDisabledClasses?(classesJson: string): boolean;
   closeAllTunnels(): void;
   downloadFileToPath?(requestJson: string): Promise<string | null>;
   uploadFileFromPath?(requestJson: string): Promise<string | null>;
@@ -119,6 +121,14 @@ export function migrateMobileQuicTunnels(): void {
     nativeModule?.migrateTunnels();
   } catch {
     // Ignore native handover errors.
+  }
+}
+
+export function setMobileQuicDisabledClasses(classes: ReadonlyArray<string>): void {
+  try {
+    nativeModule?.setDisabledClasses?.(JSON.stringify(classes));
+  } catch {
+    // Ignore native disabled-classes errors.
   }
 }
 

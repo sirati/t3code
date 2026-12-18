@@ -561,6 +561,7 @@ const layerCapabilities = Layer.effectContext(
         }
 
         const redundancyMode = savedSettings?.quicTransportRedundancy ?? "auto";
+        const disabledClasses = savedSettings?.quicTransportDisabledClasses ?? [];
         const dialWithCapability = (cap: QuicTransportCapability) =>
           Effect.tryPromise({
             try: () =>
@@ -570,6 +571,8 @@ const layerCapabilities = Layer.effectContext(
                 fingerprintSha256: cap.fingerprintSha256,
                 alpn: cap.alpn,
                 redundancyMode,
+                originHttpBaseUrl: input.httpBaseUrl,
+                disabledClasses,
               }),
             catch: () => null,
           }).pipe(Effect.orElseSucceed(() => null));

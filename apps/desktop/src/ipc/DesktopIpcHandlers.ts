@@ -26,6 +26,7 @@ import {
   ensureQuicTunnel,
   getQuicTunnelStatuses,
   migrateQuicTunnels,
+  setQuicDisabledClasses,
   setQuicRedundancyMode,
 } from "./methods/quicTunnel.ts";
 import {
@@ -167,6 +168,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(getQuicTunnelStatuses);
   yield* ipc.handle(migrateQuicTunnels);
   yield* ipc.handle(setQuicRedundancyMode);
+  yield* ipc.handle(setQuicDisabledClasses);
 
   yield* ipc.handle(getServerExposureState);
   yield* ipc.handle(setServerExposureMode);

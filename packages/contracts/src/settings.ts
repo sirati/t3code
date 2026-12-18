@@ -1,4 +1,5 @@
 import { ReadAloudPreference, ReadAloudSettings } from "./readAloud.ts";
+import { QuicTransportClass } from "./quicTransport.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
   AuthOrchestrationOperateScope,
@@ -658,6 +659,9 @@ export const ClientSettingsSchema = Schema.Struct({
   quicTransportEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   quicTransportRedundancy: QuicRedundancyMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("auto" as const)),
+  ),
+  quicTransportDisabledClasses: Schema.Array(QuicTransportClass).pipe(
+    Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<QuicTransportClass>)),
   ),
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
@@ -2583,5 +2587,6 @@ export const ClientSettingsPatch = Schema.Struct({
   mathRenderingEnabled: Schema.optionalKey(Schema.Boolean),
   quicTransportEnabled: Schema.optionalKey(Schema.Boolean),
   quicTransportRedundancy: Schema.optionalKey(QuicRedundancyMode),
+  quicTransportDisabledClasses: Schema.optionalKey(Schema.Array(QuicTransportClass)),
 });
 export type ClientSettingsPatch = typeof ClientSettingsPatch.Type;

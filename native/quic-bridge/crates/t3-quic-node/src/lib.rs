@@ -81,6 +81,14 @@ impl QuicTunnelManager {
     }
 
     #[napi]
+    pub fn set_disabled_classes(&self, classes_json: String) -> napi::Result<()> {
+        let classes: Vec<String> = serde_json::from_str(&classes_json)
+            .map_err(|e| napi::Error::from_reason(format!("invalid disabled classes JSON: {e}")))?;
+        self.manager.set_disabled_classes(classes);
+        Ok(())
+    }
+
+    #[napi]
     pub fn close_all_tunnels(&self) {
         self.manager.close_all();
     }

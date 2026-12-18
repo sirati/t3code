@@ -3,6 +3,7 @@ import {
   DesktopQuicTunnelEnsureResultSchema,
   DesktopQuicTunnelStatusSchema,
   QuicRedundancyMode,
+  QuicTransportClass,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -44,5 +45,14 @@ export const setQuicRedundancyMode = DesktopIpc.makeIpcMethod({
   result: Schema.Void,
   handler: Effect.fn("desktop.ipc.quic.setRedundancyMode")(function* (mode) {
     yield* (yield* DesktopQuicTunnel.DesktopQuicTunnel).setRedundancyMode(mode);
+  }),
+});
+
+export const setQuicDisabledClasses = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.QUIC_SET_DISABLED_CLASSES_CHANNEL,
+  payload: Schema.Array(QuicTransportClass),
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.quic.setDisabledClasses")(function* (classes) {
+    yield* (yield* DesktopQuicTunnel.DesktopQuicTunnel).setDisabledClasses(classes);
   }),
 });

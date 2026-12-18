@@ -4,7 +4,7 @@
 //! audio, headless browser preview video, preview TCP tunnels, structured snapshots/diffs, and
 //! discrete file transfers) onto `quinn-flaky` and `quinn-bulk` with explicit priorities.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +74,7 @@ impl TransportClass {
             return Self::BulkSnapshot;
         }
         if clean == "/api/voice/stream"
+            || clean == "/ws/voice"
             || (clean.starts_with("/api/voice/synthesis/") && clean.ends_with("/stream"))
         {
             return Self::RealtimeAudio;
@@ -124,6 +125,28 @@ impl TransportClass {
         matches!(self, Self::BulkSnapshot | Self::BulkFile)
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Terminal => "terminal",
+            Self::RealtimeAudio => "realtime-audio",
+            Self::RealtimeMedia => "realtime-media",
+            Self::PreviewTunnel => "preview-tunnel",
+            Self::BulkSnapshot => "bulk-snapshot",
+            Self::BulkFile => "bulk-file",
+        }
+    }
+
+    pub const ALL: [Self; 7] = [
+        Self::Control,
+        Self::Terminal,
+        Self::RealtimeAudio,
+        Self::RealtimeMedia,
+        Self::PreviewTunnel,
+        Self::BulkSnapshot,
+        Self::BulkFile,
+    ];
+
     /// Default bulk priority when `X-T3-Bulk-Priority` is omitted.
     pub fn default_bulk_priority(self) -> BulkPriority {
         match self {
@@ -131,6 +154,41 @@ impl TransportClass {
             Self::BulkFile => BulkPriority::INTERACTIVE,
             _ => BulkPriority::INTERACTIVE,
         }
+    }
+}
+
+/// Lock-free bitmask of semantic traffic classes whose QUIC transport has been turned off by the
+/// user. When a class is disabled, `t3-quic-core` bypasses QUIC and forwards that class directly
+/// over the configured HTTPS/TCP fallback (or disables its QUIC bulk/datagram path if no fallback
+/// is configured).
+#[derive(Default)]
+pub struct DisabledClassesAtomic {
+    mask: AtomicU8,
+}
+
+impl DisabledClassesAtomic {
+    pub fn is_disabled(&self, class: TransportClass) -> bool {
+        let bit = 1u8 << class.to_wire_byte();
+        (self.mask.load(Ordering::Relaxed) & bit) != 0
+    }
+
+    pub fn set_from_names<S: AsRef<str>>(&self, names: &[S]) {
+        let mut bits = 0u8;
+        for name in names {
+            if let Some(class) = TransportClass::from_header_value(name.as_ref()) {
+                bits |= 1u8 << class.to_wire_byte();
+            }
+        }
+        self.mask.store(bits, Ordering::Relaxed);
+    }
+
+    pub fn as_names(&self) -> Vec<String> {
+        let bits = self.mask.load(Ordering::Relaxed);
+        TransportClass::ALL
+            .iter()
+            .filter(|c| (bits & (1u8 << c.to_wire_byte())) != 0)
+            .map(|c| c.as_str().to_string())
+            .collect()
     }
 }
 

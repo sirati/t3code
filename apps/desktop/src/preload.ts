@@ -724,5 +724,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     migrateTunnels: () => ipcRenderer.invoke(IpcChannels.QUIC_MIGRATE_TUNNELS_CHANNEL),
     setRedundancyMode: (mode) =>
       ipcRenderer.invoke(IpcChannels.QUIC_SET_REDUNDANCY_MODE_CHANNEL, mode),
+    setDisabledClasses: (classes) =>
+      ipcRenderer.invoke(IpcChannels.QUIC_SET_DISABLED_CLASSES_CHANNEL, classes),
   },
 } satisfies DesktopBridge);

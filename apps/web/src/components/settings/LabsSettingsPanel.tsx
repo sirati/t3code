@@ -12,6 +12,7 @@ import {
   MAX_WORKFLOW_SKIPPED_RUNS_KEPT,
   type ProviderInstanceId,
   type QuicRedundancyMode,
+  type QuicTransportClass,
 } from "@t3tools/contracts";
 import { useEffect, useState } from "react";
 import { T, useGT, useMessages } from "gt-react";
@@ -701,7 +702,20 @@ function QuicTransportRow() {
               </Button>
             </div>
           </div>
-          <QuicConnectionTelemetry tunnels={tunnels} />
+          <QuicConnectionTelemetry
+            tunnels={tunnels}
+            disabledClasses={settings.quicTransportDisabledClasses}
+            onToggleClass={(transportClass: QuicTransportClass, enabled: boolean) => {
+              const current = settings.quicTransportDisabledClasses;
+              const next = enabled
+                ? current.filter((cls) => cls !== transportClass)
+                : current.includes(transportClass)
+                  ? current
+                  : [...current, transportClass];
+              updateSettings({ quicTransportDisabledClasses: next });
+              void quicBridge?.setDisabledClasses?.(next).catch(() => {});
+            }}
+          />
         </div>
       ) : null}
     </SettingsRow>

@@ -41,7 +41,9 @@ use crate::preview_video::{
     PreviewVideoMetricsAtomic, PreviewVideoMetricsSnapshot, PreviewVideoRouter,
 };
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, client_redundancy_config};
-use crate::semantic::{BulkPriority, SemanticMetricsAtomic, SemanticMetricsSnapshot};
+use crate::semantic::{
+    BulkPriority, DisabledClassesAtomic, SemanticMetricsAtomic, SemanticMetricsSnapshot,
+};
 use crate::telemetry::{TelemetryRawCounters, TelemetrySample, TunnelTelemetryHistory};
 use crate::tls::decode_fingerprint_hex;
 use crate::transport::{
@@ -75,6 +77,10 @@ pub struct TunnelEnsureRequest {
     pub alpn: Option<String>,
     pub redundancy_mode: Option<RedundancyMode>,
     pub connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub direct_fallback_addr: Option<String>,
+    #[serde(default)]
+    pub disabled_classes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -157,6 +163,7 @@ pub struct TunnelStatusSnapshot {
     pub semantic: SemanticMetricsSnapshot,
     #[serde(flatten)]
     pub video: PreviewVideoMetricsSnapshot,
+    pub disabled_classes: Vec<String>,
     pub history_5m: Vec<TelemetrySample>,
     pub history_1h: Vec<TelemetrySample>,
 }
@@ -202,6 +209,7 @@ enum ManagerMsg {
     },
     MigrateAll,
     SetRedundancyMode(RedundancyMode),
+    SetDisabledClasses(Vec<String>),
     CloseAll,
 }
 
@@ -255,6 +263,10 @@ impl QuicClientManager {
 
     pub fn set_redundancy_mode(&self, mode: RedundancyMode) {
         let _ = self.tx.try_send(ManagerMsg::SetRedundancyMode(mode));
+    }
+
+    pub fn set_disabled_classes(&self, classes: Vec<String>) {
+        let _ = self.tx.try_send(ManagerMsg::SetDisabledClasses(classes));
     }
 
     pub fn close_all(&self) {
@@ -490,7 +502,12 @@ async fn spawn_tunnel(
     req: TunnelEnsureRequest,
     key: String,
     default_mode: RedundancyMode,
+    disabled_classes: Arc<DisabledClassesAtomic>,
 ) -> Result<ManagedTunnel, String> {
+    let direct_fallback_addr = req
+        .direct_fallback_addr
+        .as_deref()
+        .and_then(|raw| raw.parse::<SocketAddr>().ok());
     let expected_fp = decode_fingerprint_hex(&req.fingerprint_sha256)?;
     let alpn = req
         .alpn
@@ -628,6 +645,7 @@ async fn spawn_tunnel(
         bulk: initial_bulk_snap,
         semantic: initial_sem_snap,
         video: initial_video_snap,
+        disabled_classes: disabled_classes.as_names(),
         history_5m: init_h5m,
         history_1h: init_h1h,
     };
@@ -640,6 +658,7 @@ async fn spawn_tunnel(
     let accept_actor_tx = actor_tx.clone();
     let accept_semantic_metrics = Arc::clone(&semantic_metrics);
     let accept_video_metrics = Arc::clone(&video_metrics);
+    let accept_disabled_classes = Arc::clone(&disabled_classes);
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _peer)) = tcp_listener.accept().await else {
@@ -648,6 +667,7 @@ async fn spawn_tunnel(
             let tx = accept_actor_tx.clone();
             let sem = Arc::clone(&accept_semantic_metrics);
             let vid = Arc::clone(&accept_video_metrics);
+            let dis = Arc::clone(&accept_disabled_classes);
             tokio::spawn(async move {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if tx.send(TunnelActorMsg::GetSession(reply_tx)).await.is_err() {
@@ -663,6 +683,8 @@ async fn spawn_tunnel(
                         sem,
                         session.video_router,
                         vid,
+                        dis,
+                        direct_fallback_addr,
                         tcp,
                     )
                     .await;
@@ -858,6 +880,7 @@ async fn spawn_tunnel(
                         bulk: bulk_snap,
                         semantic: sem_snap,
                         video: video_snap,
+                        disabled_classes: disabled_classes.as_names(),
                         history_5m,
                         history_1h,
                     });
@@ -1024,10 +1047,14 @@ async fn spawn_tunnel(
 async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
     let mut tunnels: HashMap<String, ManagedTunnel> = HashMap::new();
     let mut default_mode = RedundancyMode::Auto;
+    let disabled_classes = Arc::new(DisabledClassesAtomic::default());
 
     while let Some(msg) = rx.recv().await {
         match msg {
             ManagerMsg::Ensure { req, reply } => {
+                if !req.disabled_classes.is_empty() {
+                    disabled_classes.set_from_names(&req.disabled_classes);
+                }
                 let key = tunnel_key(&req);
                 if let Some(existing) = tunnels.get(&key) {
                     if !existing.actor_tx.is_closed() {
@@ -1036,7 +1063,9 @@ async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
                     }
                     tunnels.remove(&key);
                 }
-                match spawn_tunnel(req, key.clone(), default_mode).await {
+                match spawn_tunnel(req, key.clone(), default_mode, Arc::clone(&disabled_classes))
+                    .await
+                {
                     Ok(managed) => {
                         let res = managed.result.clone();
                         tunnels.insert(key, managed);
@@ -1096,6 +1125,9 @@ async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
                 for t in tunnels.values() {
                     let _ = t.actor_tx.try_send(TunnelActorMsg::SetRedundancy(mode));
                 }
+            }
+            ManagerMsg::SetDisabledClasses(classes) => {
+                disabled_classes.set_from_names(&classes);
             }
             ManagerMsg::CloseAll => {
                 for (_, t) in tunnels.drain() {
@@ -1187,6 +1219,8 @@ mod tests {
                 alpn: None,
                 redundancy_mode: Some(RedundancyMode::Fixed2),
                 connect_timeout_ms: Some(1_500),
+                direct_fallback_addr: None,
+                disabled_classes: Vec::new(),
             })
             .await
             .is_err()
@@ -1201,6 +1235,8 @@ mod tests {
                 alpn: None,
                 redundancy_mode: Some(RedundancyMode::Fixed2),
                 connect_timeout_ms: Some(2_000),
+                direct_fallback_addr: None,
+                disabled_classes: Vec::new(),
             })
             .await
             .expect("ensure tunnel");
@@ -1376,6 +1412,8 @@ mod tests {
                 alpn: None,
                 redundancy_mode: Some(RedundancyMode::Auto),
                 connect_timeout_ms: Some(5_000),
+                direct_fallback_addr: None,
+                disabled_classes: Vec::new(),
             })
             .await
             .expect("ensure tunnel under 10% loss");
@@ -1546,6 +1584,8 @@ mod tests {
                 alpn: Some(LEGACY_ALPN.to_string()),
                 redundancy_mode: Some(RedundancyMode::Auto),
                 connect_timeout_ms: Some(2_000),
+                direct_fallback_addr: None,
+                disabled_classes: Vec::new(),
             })
             .await
             .expect("legacy v1 client connects to v2 server");
@@ -1649,6 +1689,8 @@ mod tests {
                 alpn: None,
                 redundancy_mode: Some(RedundancyMode::Auto),
                 connect_timeout_ms: Some(2_000),
+                direct_fallback_addr: None,
+                disabled_classes: Vec::new(),
             })
             .await
             .expect("ensure tunnel");
@@ -1828,6 +1870,8 @@ mod tests {
                 alpn: None,
                 redundancy_mode: Some(RedundancyMode::Auto),
                 connect_timeout_ms: Some(5_000),
+                direct_fallback_addr: None,
+                disabled_classes: Vec::new(),
             })
             .await
             .expect("ensure tunnel");
@@ -2027,6 +2071,8 @@ mod tests {
                 alpn: Some(DEFAULT_ALPN.into()),
                 redundancy_mode: Some(RedundancyMode::Auto),
                 connect_timeout_ms: Some(5_000),
+                direct_fallback_addr: None,
+                disabled_classes: Vec::new(),
             })
             .await
             .expect("ensure tunnel");
@@ -2048,13 +2094,14 @@ mod tests {
             .await
             .unwrap();
 
-        // Read 101 Switching Protocols.
+        // Read 101 Switching Protocols without consuming subsequent WebSocket bytes.
         let mut resp = Vec::new();
-        let mut tmp = [0u8; 512];
+        let mut byte = [0u8; 1];
         loop {
-            let n = client_tcp.read(&mut tmp).await.unwrap();
-            resp.extend_from_slice(&tmp[..n]);
-            if resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client_tcp.read(&mut byte).await.unwrap();
+            assert!(n > 0, "EOF before 101 response end");
+            resp.push(byte[0]);
+            if resp.ends_with(b"\r\n\r\n") {
                 break;
             }
         }
@@ -2124,6 +2171,120 @@ mod tests {
         mgr.close_all();
         server.shutdown();
         srv_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn per_class_quic_disable_routes_only_disabled_class_to_direct_tcp_fallback() {
+        let temp_dir = temp_cert_dir("per-class-disable");
+        let quic_hits = Arc::new(AtomicU64::new(0));
+        let fallback_hits = Arc::new(AtomicU64::new(0));
+
+        // Server 1: behind QUIC bridge.
+        let quic_upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let quic_upstream_addr = quic_upstream.local_addr().unwrap();
+        let quic_hits_srv = Arc::clone(&quic_hits);
+        let q_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = quic_upstream.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&quic_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nQUIC")
+                        .await;
+                });
+            }
+        });
+
+        // Server 2: direct TCP/HTTPS fallback (bypassing QUIC completely).
+        let direct_fallback = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_fallback_addr = direct_fallback.local_addr().unwrap();
+        let fallback_hits_srv = Arc::clone(&fallback_hits);
+        let f_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = direct_fallback.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&fallback_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nDIRECT")
+                        .await;
+                });
+            }
+        });
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            quic_upstream_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Off,
+        )
+        .expect("start server");
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let ensured = mgr
+            .ensure_tunnel(TunnelEnsureRequest {
+                remote_host: "127.0.0.1".into(),
+                quic_port: server.ready.port,
+                fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+                alpn: Some(DEFAULT_ALPN.into()),
+                redundancy_mode: Some(RedundancyMode::Off),
+                connect_timeout_ms: Some(3_000),
+                direct_fallback_addr: Some(direct_fallback_addr.to_string()),
+                disabled_classes: vec!["bulk-file".into()],
+            })
+            .await
+            .expect("ensure tunnel");
+
+        let local_port: u16 = ensured
+            .local_http_base_url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        async fn fetch_body(port: u16, path: &str) -> String {
+            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            tcp.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            tcp.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            text.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+        }
+
+        // `bulk-file` is disabled -> goes to direct TCP fallback!
+        assert_eq!(fetch_body(local_port, "/api/assets/photo.png").await, "DIRECT");
+        // `bulk-snapshot` is still enabled -> goes over QUIC!
+        assert_eq!(fetch_body(local_port, "/api/orchestration/shell").await, "QUIC");
+
+        // Live toggle: re-enable `bulk-file` and disable `bulk-snapshot` without reconnecting!
+        mgr.set_disabled_classes(vec!["bulk-snapshot".into()]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(fetch_body(local_port, "/api/assets/photo.png").await, "QUIC");
+        assert_eq!(fetch_body(local_port, "/api/orchestration/shell").await, "DIRECT");
+
+        assert_eq!(quic_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(fallback_hits.load(Ordering::Relaxed), 2);
+
+        mgr.close_all();
+        server.shutdown();
+        q_task.abort();
+        f_task.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

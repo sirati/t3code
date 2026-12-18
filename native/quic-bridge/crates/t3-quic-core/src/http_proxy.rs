@@ -36,8 +36,9 @@ use crate::preview_video::{
     PreviewVideoMetricsAtomic, PreviewVideoRouter, client_handle_preview_video_ws,
 };
 use crate::semantic::{
-    BulkCompressionHint, BulkPriority, HEADER_BULK_COMPRESSION, HEADER_BULK_PRIORITY,
-    HEADER_QUIC_BULK_ACTIVE, HEADER_TRANSPORT_CLASS, SemanticMetricsAtomic, TransportClass,
+    BulkCompressionHint, BulkPriority, DisabledClassesAtomic, HEADER_BULK_COMPRESSION,
+    HEADER_BULK_PRIORITY, HEADER_QUIC_BULK_ACTIVE, HEADER_TRANSPORT_CLASS, SemanticMetricsAtomic,
+    TransportClass,
 };
 
 pub const STREAM_KIND_RAW_TCP: u8 = 0x00;
@@ -594,13 +595,49 @@ async fn read_json_frame<T: for<'de> Deserialize<'de>>(
     serde_json::from_slice(&buf).map_err(io::Error::other)
 }
 
+async fn bridge_buffered_and_direct_tcp(
+    fallback_addr: SocketAddr,
+    first_raw: &[u8],
+    mut reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    mut tcp_w: tokio::net::tcp::OwnedWriteHalf,
+) {
+    let Ok(mut upstream) = TcpStream::connect(fallback_addr).await else {
+        return;
+    };
+    let _ = upstream.set_nodelay(true);
+    if upstream.write_all(first_raw).await.is_err() {
+        return;
+    }
+    let buffered = reader.buffer().to_vec();
+    if !buffered.is_empty() {
+        reader.consume(buffered.len());
+        if upstream.write_all(&buffered).await.is_err() {
+            return;
+        }
+    }
+    let mut tcp_r = reader.into_inner();
+    let (mut up_r, mut up_w) = upstream.into_split();
+    let c2s = async {
+        let _ = tokio::io::copy(&mut tcp_r, &mut up_w).await;
+        let _ = up_w.shutdown().await;
+    };
+    let s2c = async {
+        let _ = tokio::io::copy(&mut up_r, &mut tcp_w).await;
+        let _ = tcp_w.shutdown().await;
+    };
+    let _ = tokio::join!(c2s, s2c);
+}
+
 /// Handle an incoming local loopback TCP connection on the **client** side with semantic routing.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_client_tcp_v2(
     conn: quinn::Connection,
     bulk_plane: Option<Arc<BulkPlane>>,
     semantic_metrics: Arc<SemanticMetricsAtomic>,
     video_router: Option<Arc<PreviewVideoRouter>>,
     video_metrics: Arc<PreviewVideoMetricsAtomic>,
+    disabled_classes: Arc<DisabledClassesAtomic>,
+    direct_fallback_addr: Option<SocketAddr>,
     tcp: TcpStream,
 ) {
     let _ = tcp.set_nodelay(true);
@@ -655,6 +692,13 @@ pub async fn handle_client_tcp_v2(
     };
 
     let first_class = first_parsed.effective_request_class();
+    let first_disabled = disabled_classes.is_disabled(first_class);
+    if first_disabled
+        && let Some(fallback_addr) = direct_fallback_addr
+    {
+        bridge_buffered_and_direct_tcp(fallback_addr, &first_parsed.raw, reader, tcp_w).await;
+        return;
+    }
     let is_passthrough = first_parsed.is_upgrade
         || first_parsed.is_sse
         || first_parsed.expect_continue
@@ -667,7 +711,8 @@ pub async fn handle_client_tcp_v2(
         );
 
     if is_passthrough {
-        if first_parsed.is_upgrade
+        if !first_disabled
+            && first_parsed.is_upgrade
             && first_class == TransportClass::RealtimeMedia
             && conn.max_datagram_size().is_some()
             && let Some(router) = video_router
@@ -713,10 +758,23 @@ pub async fn handle_client_tcp_v2(
     let mut current_req = Some(first_parsed);
     while let Some(req) = current_req.take() {
         let req_class = req.effective_request_class();
+        let req_disabled = disabled_classes.is_disabled(req_class);
+        if req_disabled
+            && let Some(fallback_addr) = direct_fallback_addr
+        {
+            let _ = send.finish();
+            bridge_buffered_and_direct_tcp(fallback_addr, &req.raw, reader, tcp_w).await;
+            return;
+        }
         semantic_metrics.record_stream(req_class);
         let _ = send.set_priority(req_class.quic_stream_priority());
+        let effective_bulk = if req_disabled {
+            None
+        } else {
+            bulk_plane.as_deref()
+        };
 
-        let req_ok = send_client_http_request(&req, &mut reader, &mut send, bulk_plane.as_deref())
+        let req_ok = send_client_http_request(&req, &mut reader, &mut send, effective_bulk)
             .await
             .is_ok();
         if !req_ok {
@@ -724,7 +782,7 @@ pub async fn handle_client_tcp_v2(
         }
 
         let keep_alive =
-            match receive_client_http_response(&mut recv, &mut tcp_w, bulk_plane.as_deref()).await {
+            match receive_client_http_response(&mut recv, &mut tcp_w, effective_bulk).await {
                 Ok(ka) => ka && !req.connection_close,
                 Err(_) => false,
             };

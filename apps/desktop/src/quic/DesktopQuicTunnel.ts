@@ -1,16 +1,18 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Loads the in-process Rust Node-API (.node) QUIC flaky-link client module.
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
+import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
+import * as NodeTls from "node:tls";
 
 import {
-  DesktopQuicTunnelEnsureInputSchema,
   DesktopQuicTunnelEnsureResultSchema,
   DesktopQuicTunnelStatusSchema,
   type DesktopQuicTunnelEnsureInput,
   type DesktopQuicTunnelEnsureResult,
   type DesktopQuicTunnelStatus,
   type QuicRedundancyMode,
+  type QuicTransportClass,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
@@ -24,9 +26,6 @@ import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 const QUIC_ADDON_PATH_ENV = "T3CODE_QUIC_ADDON_PATH";
 const FAILED_PROBE_COOLDOWN_MS = 15_000;
 
-const encodeEnsureInputJson = Schema.encodeEffect(
-  Schema.fromJsonString(DesktopQuicTunnelEnsureInputSchema),
-);
 const decodeEnsureResultJson = Schema.decodeEffect(
   Schema.fromJsonString(DesktopQuicTunnelEnsureResultSchema),
 );
@@ -35,6 +34,120 @@ const decodeTunnelStatusesJson = Schema.decodeEffect(
 );
 const encodeUnknownJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeUnknownJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+const HEADER_DELIMITER = Buffer.from("\r\n\r\n");
+const MAX_FORWARDER_HEAD_BYTES = 64 * 1024;
+
+interface DirectOriginForwarder {
+  readonly addr: string;
+  readonly close: () => void;
+}
+
+function rewriteForwardedHttpHead(headText: string, hostHeader: string): string {
+  const hasUpgrade = /^upgrade:/im.test(headText);
+  let rewritten = /^host:[^\r\n]*/im.test(headText)
+    ? headText.replace(/^host:[^\r\n]*/im, `Host: ${hostHeader}`)
+    : `${headText}\r\nHost: ${hostHeader}`;
+  if (!hasUpgrade) {
+    rewritten = /^connection:[^\r\n]*/im.test(rewritten)
+      ? rewritten.replace(/^connection:[^\r\n]*/im, "Connection: close")
+      : `${rewritten}\r\nConnection: close`;
+  }
+  return rewritten;
+}
+
+function startDirectOriginForwarder(
+  originHttpBaseUrl: string,
+): Promise<DirectOriginForwarder | null> {
+  const parsed = URL.parse(originHttpBaseUrl);
+  if (!parsed || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
+    return Promise.resolve(null);
+  }
+  const isHttps = parsed.protocol === "https:";
+  const host = parsed.hostname;
+  const port = parsed.port ? Number(parsed.port) : isHttps ? 443 : 80;
+  const hostHeader = parsed.host;
+  if (!host || !Number.isInteger(port) || port <= 0) {
+    return Promise.resolve(null);
+  }
+
+  return new Promise((resolve) => {
+    const server = NodeNet.createServer((clientSock) => {
+      clientSock.setNoDelay(true);
+      let buffered: Buffer = Buffer.alloc(0);
+      let bridged = false;
+
+      const onData = (chunk: Buffer) => {
+        if (bridged) return;
+        buffered = buffered.length === 0 ? chunk : Buffer.concat([buffered, chunk]);
+        const headEnd = buffered.indexOf(HEADER_DELIMITER);
+        if (headEnd === -1) {
+          if (buffered.length > MAX_FORWARDER_HEAD_BYTES) {
+            clientSock.destroy();
+          }
+          return;
+        }
+        bridged = true;
+        clientSock.off("data", onData);
+        clientSock.pause();
+
+        const headText = buffered.subarray(0, headEnd).toString("latin1");
+        const rest = buffered.subarray(headEnd + HEADER_DELIMITER.length);
+        const rewrittenHead = Buffer.from(
+          `${rewriteForwardedHttpHead(headText, hostHeader)}\r\n\r\n`,
+          "latin1",
+        );
+
+        const upstream: NodeNet.Socket = isHttps
+          ? NodeTls.connect({ host, port, servername: host })
+          : NodeNet.connect({ host, port });
+        upstream.setNoDelay(true);
+
+        const closeBoth = () => {
+          if (!clientSock.destroyed) clientSock.destroy();
+          if (!upstream.destroyed) upstream.destroy();
+        };
+        upstream.on("error", closeBoth);
+        clientSock.on("error", closeBoth);
+        upstream.on("close", () => {
+          if (!clientSock.destroyed) clientSock.end();
+        });
+        clientSock.on("close", () => {
+          if (!upstream.destroyed) upstream.end();
+        });
+
+        upstream.write(rewrittenHead);
+        if (rest.length > 0) {
+          upstream.write(rest);
+        }
+        clientSock.resume();
+        clientSock.pipe(upstream);
+        upstream.pipe(clientSock);
+      };
+
+      clientSock.on("data", onData);
+      clientSock.on("error", () => {
+        if (!clientSock.destroyed) clientSock.destroy();
+      });
+    });
+
+    server.once("error", () => resolve(null));
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close();
+        resolve(null);
+        return;
+      }
+      resolve({
+        addr: `127.0.0.1:${address.port}`,
+        close: () => {
+          server.close();
+        },
+      });
+    });
+  });
+}
 
 export interface DesktopQuicDirectFileDownloadInput {
   readonly tunnelKey?: string;
@@ -110,6 +223,9 @@ export class DesktopQuicTunnel extends Context.Service<
     readonly getTunnelStatuses: Effect.Effect<readonly DesktopQuicTunnelStatus[]>;
     readonly migrateTunnels: Effect.Effect<void>;
     readonly setRedundancyMode: (mode: QuicRedundancyMode) => Effect.Effect<void>;
+    readonly setDisabledClasses: (
+      classes: ReadonlyArray<QuicTransportClass>,
+    ) => Effect.Effect<void>;
     readonly closeAllTunnels: Effect.Effect<void>;
     readonly downloadFileToPath: (
       input: DesktopQuicDirectFileDownloadInput,
@@ -128,6 +244,7 @@ interface NativeQuicTunnelManager {
   getTunnelStatuses(): Promise<string>;
   migrateTunnels(): void;
   setRedundancyMode(mode: string): void;
+  setDisabledClasses?(classesJson: string): void;
   closeAllTunnels(): void;
   downloadFileToPath?(requestJson: string): Promise<string>;
   uploadFileFromPath?(requestJson: string): Promise<string>;
@@ -223,10 +340,32 @@ const make = Effect.gen(function* () {
   };
 
   const failedCooldownUntil = new Map<string, number>();
+  const directForwarders = new Map<string, DirectOriginForwarder>();
   let currentMode: QuicRedundancyMode = "auto";
+  let currentDisabledClasses: ReadonlyArray<QuicTransportClass> = [];
+
+  const ensureDirectForwarder = Effect.fn("DesktopQuicTunnel.ensureDirectForwarder")(function* (
+    originHttpBaseUrl: string | undefined,
+  ) {
+    const trimmed = originHttpBaseUrl?.trim();
+    if (!trimmed) return undefined;
+    const existing = directForwarders.get(trimmed);
+    if (existing) return existing.addr;
+    const created = yield* Effect.tryPromise({
+      try: () => startDirectOriginForwarder(trimmed),
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (!created) return undefined;
+    directForwarders.set(trimmed, created);
+    return created.addr;
+  });
 
   const closeAll = () => {
     manager?.closeAllTunnels();
+    for (const forwarder of directForwarders.values()) {
+      forwarder.close();
+    }
+    directForwarders.clear();
   };
 
   yield* Effect.addFinalizer(() => Effect.sync(closeAll));
@@ -249,9 +388,20 @@ const make = Effect.gen(function* () {
         return null;
       }
 
-      const payload = yield* encodeEnsureInputJson({
-        ...input,
+      const directFallbackAddr = yield* ensureDirectForwarder(input.originHttpBaseUrl);
+      const effectiveDisabledClasses = input.disabledClasses ?? currentDisabledClasses;
+      if (input.disabledClasses !== undefined) {
+        currentDisabledClasses = input.disabledClasses;
+      }
+
+      const payload = yield* encodeUnknownJson({
+        remoteHost: input.remoteHost,
+        quicPort: input.quicPort,
+        fingerprintSha256: input.fingerprintSha256,
+        ...(input.alpn !== undefined ? { alpn: input.alpn } : {}),
         redundancyMode: input.redundancyMode ?? currentMode,
+        ...(directFallbackAddr !== undefined ? { directFallbackAddr } : {}),
+        disabledClasses: effectiveDisabledClasses,
       }).pipe(Effect.orElseSucceed(() => null));
       if (payload === null) {
         return null;
@@ -295,6 +445,20 @@ const make = Effect.gen(function* () {
           nativeManager?.setRedundancyMode(mode);
         } catch {
           // Ignore invalid mode errors.
+        }
+      });
+    }),
+    setDisabledClasses: Effect.fn("DesktopQuicTunnel.setDisabledClasses")(function* (classes) {
+      currentDisabledClasses = [...classes];
+      const payload = yield* encodeUnknownJson(currentDisabledClasses).pipe(
+        Effect.orElseSucceed(() => "[]"),
+      );
+      yield* Effect.sync(() => {
+        const nativeManager = ensureNativeManager();
+        try {
+          nativeManager?.setDisabledClasses?.(payload);
+        } catch {
+          // Ignore invalid class list errors.
         }
       });
     }),

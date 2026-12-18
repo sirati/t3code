@@ -13,6 +13,7 @@ import type {
 import { AuthAccessTokenResult, AuthSessionState } from "./auth.ts";
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+import { QuicTransportClass } from "./quicTransport.ts";
 import {
   type ClientSettings,
   QuicRedundancyMode,
@@ -1335,6 +1336,7 @@ export interface DesktopBridge {
     getTunnelStatuses: () => Promise<readonly DesktopQuicTunnelStatus[]>;
     migrateTunnels: () => Promise<void>;
     setRedundancyMode: (mode: QuicRedundancyMode) => Promise<void>;
+    setDisabledClasses?: (classes: ReadonlyArray<QuicTransportClass>) => Promise<void>;
   };
 }
 
@@ -1344,6 +1346,8 @@ export const DesktopQuicTunnelEnsureInputSchema = Schema.Struct({
   fingerprintSha256: TrimmedNonEmptyString,
   alpn: Schema.optionalKey(TrimmedNonEmptyString),
   redundancyMode: Schema.optionalKey(QuicRedundancyMode),
+  originHttpBaseUrl: Schema.optionalKey(TrimmedNonEmptyString),
+  disabledClasses: Schema.optionalKey(Schema.Array(QuicTransportClass)),
 });
 export type DesktopQuicTunnelEnsureInput = typeof DesktopQuicTunnelEnsureInputSchema.Type;
 
@@ -1420,6 +1424,7 @@ export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   videoFecRecovered: Schema.optionalKey(Schema.Number),
   videoBytesSent: Schema.optionalKey(Schema.Number),
   videoBytesReceived: Schema.optionalKey(Schema.Number),
+  disabledClasses: Schema.optionalKey(Schema.Array(QuicTransportClass)),
   history5m: Schema.optionalKey(Schema.Array(DesktopQuicTelemetrySampleSchema)),
   history1h: Schema.optionalKey(Schema.Array(DesktopQuicTelemetrySampleSchema)),
 });

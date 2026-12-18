@@ -34,6 +34,7 @@ class T3QuicTunnelModule : Module() {
     @JvmStatic external fun nativeGetTunnelStatuses(): String
     @JvmStatic external fun nativeMigrateTunnels()
     @JvmStatic external fun nativeSetRedundancyMode(mode: String): Boolean
+    @JvmStatic external fun nativeSetDisabledClasses(classesJson: String): Boolean
     @JvmStatic external fun nativeCloseAllTunnels()
     @JvmStatic external fun nativeDownloadFileToPath(requestJson: String): String?
     @JvmStatic external fun nativeUploadFileFromPath(requestJson: String): String?
@@ -180,6 +181,10 @@ class T3QuicTunnelModule : Module() {
 
     Function("setRedundancyMode") { mode: String ->
       if (nativeLoaded.get()) nativeSetRedundancyMode(mode) else false
+    }
+
+    Function("setDisabledClasses") { classesJson: String ->
+      if (nativeLoaded.get()) nativeSetDisabledClasses(classesJson) else false
     }
 
     Function("closeAllTunnels") {

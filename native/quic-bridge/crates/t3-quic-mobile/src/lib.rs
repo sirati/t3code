@@ -187,6 +187,26 @@ pub extern "C" fn t3_quic_fetch_bulk_batch_json(request_json: *const c_char) -> 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn t3_quic_set_disabled_classes_json(classes_json: *const c_char) -> bool {
+    if classes_json.is_null() {
+        return false;
+    }
+    let raw = unsafe { CStr::from_ptr(classes_json) };
+    let Ok(text) = raw.to_str() else {
+        return false;
+    };
+    let Ok(classes) = serde_json::from_str::<Vec<String>>(text) else {
+        return false;
+    };
+    if let Ok(st) = state() {
+        st.manager.set_disabled_classes(classes);
+        true
+    } else {
+        false
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn t3_quic_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
@@ -231,6 +251,29 @@ pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeG
     env.new_string(json)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeSetDisabledClasses<
+    'local,
+>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    classes_json: jni::objects::JString<'local>,
+) -> jni::sys::jboolean {
+    let Ok(raw) = env.get_string(&classes_json) else {
+        return 0;
+    };
+    let text: String = raw.into();
+    let Ok(classes) = serde_json::from_str::<Vec<String>>(&text) else {
+        return 0;
+    };
+    if let Ok(st) = state() {
+        st.manager.set_disabled_classes(classes);
+        1
+    } else {
+        0
+    }
 }
 
 #[unsafe(no_mangle)]

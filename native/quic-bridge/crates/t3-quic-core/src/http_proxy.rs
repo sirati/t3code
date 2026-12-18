@@ -32,6 +32,9 @@ use crate::bulk::{
     BULK_SPOOL_RAM_THRESHOLD, BulkPlane, DEFAULT_BULK_THRESHOLD_BYTES,
     EXPLICIT_SEMANTIC_BULK_THRESHOLD_BYTES, MAX_BULK_OBJECT_BYTES, SpooledBulkSource,
 };
+use crate::preview_video::{
+    PreviewVideoMetricsAtomic, PreviewVideoRouter, client_handle_preview_video_ws,
+};
 use crate::semantic::{
     BulkCompressionHint, BulkPriority, HEADER_BULK_COMPRESSION, HEADER_BULK_PRIORITY,
     HEADER_QUIC_BULK_ACTIVE, HEADER_TRANSPORT_CLASS, SemanticMetricsAtomic, TransportClass,
@@ -42,6 +45,7 @@ pub const STREAM_KIND_CONTROL: u8 = 0x01;
 pub const STREAM_KIND_HTTP_BULK: u8 = 0x02;
 pub const STREAM_KIND_BULK_BATCH: u8 = 0x03;
 pub const STREAM_KIND_DIRECT_FILE: u8 = 0x04;
+pub const STREAM_KIND_PREVIEW_VIDEO: u8 = 0x05;
 
 const DIRECT_FILE_MODE_DOWNLOAD: u8 = 0x01;
 const DIRECT_FILE_MODE_UPLOAD: u8 = 0x02;
@@ -595,6 +599,8 @@ pub async fn handle_client_tcp_v2(
     conn: quinn::Connection,
     bulk_plane: Option<Arc<BulkPlane>>,
     semantic_metrics: Arc<SemanticMetricsAtomic>,
+    video_router: Option<Arc<PreviewVideoRouter>>,
+    video_metrics: Arc<PreviewVideoMetricsAtomic>,
     tcp: TcpStream,
 ) {
     let _ = tcp.set_nodelay(true);
@@ -661,6 +667,23 @@ pub async fn handle_client_tcp_v2(
         );
 
     if is_passthrough {
+        if first_parsed.is_upgrade
+            && first_class == TransportClass::RealtimeMedia
+            && conn.max_datagram_size().is_some()
+            && let Some(router) = video_router
+        {
+            semantic_metrics.record_stream(first_class);
+            let _ = client_handle_preview_video_ws(
+                conn,
+                router,
+                reader,
+                tcp_w,
+                &first_parsed.raw,
+                video_metrics,
+            )
+            .await;
+            return;
+        }
         if let Ok((mut send, recv)) = conn.open_bi().await {
             semantic_metrics.record_stream(first_class);
             let _ = send.set_priority(first_class.quic_stream_priority());

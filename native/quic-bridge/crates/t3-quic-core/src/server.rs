@@ -19,9 +19,11 @@ use crate::bulk::{
 };
 use crate::http_proxy::{
     STREAM_KIND_BULK_BATCH, STREAM_KIND_CONTROL, STREAM_KIND_DIRECT_FILE, STREAM_KIND_HTTP_BULK,
-    STREAM_KIND_RAW_TCP, bridge_quic_and_tcp, handle_server_bulk_batch_stream,
-    handle_server_direct_file_stream, handle_server_http_bulk_stream,
+    STREAM_KIND_PREVIEW_VIDEO, STREAM_KIND_RAW_TCP, bridge_quic_and_tcp,
+    handle_server_bulk_batch_stream, handle_server_direct_file_stream,
+    handle_server_http_bulk_stream,
 };
+use crate::preview_video::{PreviewVideoMetricsAtomic, handle_server_preview_video_stream};
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, server_redundancy_config};
 use crate::semantic::TransportClass;
 use crate::tls::load_or_create_server_identity;
@@ -319,8 +321,10 @@ pub fn start_quic_server(
                         }
 
                         // v2 interactive session: supports STREAM_KIND_CONTROL, STREAM_KIND_RAW_TCP,
-                        // and STREAM_KIND_HTTP_BULK paired with an optional quinn-bulk sidecar.
+                        // STREAM_KIND_HTTP_BULK, STREAM_KIND_BULK_BATCH, STREAM_KIND_DIRECT_FILE,
+                        // and STREAM_KIND_PREVIEW_VIDEO (unreliable QUIC DATAGRAM live video).
                         let (bulk_tx, bulk_rx) = watch::channel::<Option<Arc<BulkPlane>>>(None);
+                        let video_metrics = Arc::new(PreviewVideoMetricsAtomic::default());
                         let mut registered_session_id: Option<[u8; 16]> = None;
 
                         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
@@ -380,6 +384,17 @@ pub fn start_quic_server(
                                     tokio::spawn(async move {
                                         handle_server_direct_file_stream(
                                             send, recv, upstream, bulk,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                STREAM_KIND_PREVIEW_VIDEO => {
+                                    let upstream = *upstream_watch.borrow();
+                                    let video_conn = conn.clone();
+                                    let vm = Arc::clone(&video_metrics);
+                                    tokio::spawn(async move {
+                                        handle_server_preview_video_stream(
+                                            video_conn, send, recv, upstream, vm,
                                         )
                                         .await;
                                     });

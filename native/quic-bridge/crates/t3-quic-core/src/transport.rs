@@ -103,8 +103,11 @@ pub fn build_interactive_client_config(
         alpns.push(LEGACY_ALPN.as_bytes().to_vec());
     }
     let tls = build_pinned_client_tls(expected_fingerprint, alpns)?;
-    let transport = Arc::new(flaky_transport_config(true, 120, 10));
-    flaky_build_client_config(tls, transport)
+    let mut transport = flaky_transport_config(true, 120, 10);
+    // Enable RFC 9221 unreliable QUIC DATAGRAMs on `t3-quic/2` for live browser preview video.
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(4 * 1024 * 1024);
+    flaky_build_client_config(tls, Arc::new(transport))
         .map_err(|e| format!("interactive QUIC client config error: {e}"))
 }
 
@@ -118,8 +121,11 @@ pub fn build_interactive_server_config(
         alpns.push(LEGACY_ALPN.as_bytes().to_vec());
     }
     let tls = build_server_tls(identity, alpns)?;
-    let transport = Arc::new(flaky_transport_config(true, 120, 10));
-    flaky_build_server_config(tls, transport)
+    let mut transport = flaky_transport_config(true, 120, 10);
+    // Enable RFC 9221 unreliable QUIC DATAGRAMs on `t3-quic/2` for live browser preview video.
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(4 * 1024 * 1024);
+    flaky_build_server_config(tls, Arc::new(transport))
         .map_err(|e| format!("interactive QUIC server config error: {e}"))
 }
 

@@ -4,7 +4,7 @@ import type {
   QuicTransportClass,
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Switch } from "../ui/switch";
 
@@ -59,7 +59,11 @@ function computeOverallHealth(
   readonly label: string;
   readonly tone: TypeHealthTone;
 } {
-  if (!tunnel.connected) return { label: gt`Reconnecting`, tone: "offline" };
+  if (!tunnel.connected) {
+    return tunnel.directFallbackAvailable === true
+      ? { label: gt`QUIC down · HTTPS fallback`, tone: "degraded" }
+      : { label: gt`Reconnecting`, tone: "offline" };
+  }
   const lossPct = Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100;
   if (lossPct >= 15 || tunnel.rttMs >= 300) {
     return { label: gt`Lossy`, tone: "degraded" };
@@ -79,6 +83,12 @@ function buildTrafficClassRows(
   gt: GtFn,
 ): readonly TrafficClassRow[] {
   const connected = tunnel?.connected ?? false;
+  // While QUIC is down the tunnel splices loopback traffic onto the direct HTTPS origin path.
+  const onDirectFallback = tunnel !== null && !connected && tunnel.directFallbackAvailable === true;
+  const disconnectedHealth = (): { label: string; tone: TypeHealthTone } =>
+    onDirectFallback
+      ? { label: gt`HTTPS fallback`, tone: "degraded" }
+      : { label: gt`Offline`, tone: "offline" };
   const lossPct = tunnel ? Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100 : 0;
   const rttMs = tunnel?.rttMs ?? 0;
   const dup = tunnel?.redundancyFactor ?? 1;
@@ -99,7 +109,7 @@ function buildTrafficClassRows(
 
   const interactiveHealth = (): { label: string; tone: TypeHealthTone } => {
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
-    if (!connected) return { label: gt`Offline`, tone: "offline" };
+    if (!connected) return disconnectedHealth();
     if (lossPct >= 15 || rttMs >= 280) return { label: gt`Degraded`, tone: "degraded" };
     if (dup > 1 || lossPct >= 2) return { label: gt`Dup ${{ factor: dup }}x`, tone: "guarded" };
     return { label: gt`Healthy`, tone: "healthy" };
@@ -107,7 +117,7 @@ function buildTrafficClassRows(
 
   const videoHealth = (): { label: string; tone: TypeHealthTone } => {
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
-    if (!connected) return { label: gt`Offline`, tone: "offline" };
+    if (!connected) return disconnectedHealth();
     if (videoTotal > 0 && videoDropPct >= 15) return { label: gt`Dropping`, tone: "degraded" };
     if (videoFec > 0 || (videoTotal > 0 && videoDropPct >= 3)) {
       return { label: gt`FEC Active`, tone: "guarded" };
@@ -117,7 +127,7 @@ function buildTrafficClassRows(
 
   const bulkHealth = (): { label: string; tone: TypeHealthTone } => {
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
-    if (!connected) return { label: gt`Offline`, tone: "offline" };
+    if (!connected) return disconnectedHealth();
     if (!bulkReady) return { label: gt`Stream Fallback`, tone: "guarded" };
     if (lossPct >= 20) return { label: gt`Heavy FEC`, tone: "degraded" };
     if (mdsParities > 0 || lossPct >= 3) return { label: gt`MDS FEC Active`, tone: "guarded" };
@@ -131,7 +141,9 @@ function buildTrafficClassRows(
   const applyDisabled = (row: Omit<TrafficClassRow, "enabled">): TrafficClassRow => {
     const enabled = !disabledSet.has(row.id);
     if (enabled) {
-      return { ...row, enabled: true };
+      return onDirectFallback
+        ? { ...row, enabled: true, delivery: gt`QUIC reconnecting · direct HTTPS/TCP meanwhile` }
+        : { ...row, enabled: true };
     }
     return {
       ...row,
@@ -277,9 +289,53 @@ interface TelemetryGraphProps {
   readonly mode: TelemetryChartMode;
 }
 
+// Pointer must rest on a graph this long before the crosshair and readout appear,
+// so sweeping the cursor across the Labs panel does not flash readouts.
+const GRAPH_HOVER_DELAY_MS = 500;
+
 function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGraphProps) {
   const gt = useGT();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingHoverIdxRef = useRef<number | null>(null);
+  const hoverArmedRef = useRef(false);
+
+  const clearHoverTimer = () => {
+    if (hoverTimerRef.current !== null) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the pending hover-delay timer on unmount
+  useEffect(
+    () => () => {
+      if (hoverTimerRef.current !== null) clearTimeout(hoverTimerRef.current);
+    },
+    [],
+  );
+
+  const handleHoverMove = (idx: number) => {
+    pendingHoverIdxRef.current = idx;
+    if (hoverArmedRef.current) {
+      setHoverIdx(idx);
+      return;
+    }
+    // Restart the dwell timer on every move until the pointer has rested for the full delay.
+    clearHoverTimer();
+    hoverTimerRef.current = setTimeout(() => {
+      hoverTimerRef.current = null;
+      hoverArmedRef.current = true;
+      setHoverIdx(pendingHoverIdxRef.current);
+    }, GRAPH_HOVER_DELAY_MS);
+  };
+
+  const handleHoverLeave = () => {
+    clearHoverTimer();
+    hoverArmedRef.current = false;
+    pendingHoverIdxRef.current = null;
+    setHoverIdx(null);
+  };
   const width = 460;
   const height = 112;
   const padLeft = 34;
@@ -370,14 +426,14 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
       <svg
         viewBox={`0 0 ${width} ${height}`}
         className="h-28 w-full select-none overflow-visible"
-        onMouseLeave={() => setHoverIdx(null)}
+        onMouseLeave={handleHoverLeave}
         onMouseMove={(event) => {
           if (samples.length === 0) return;
           const rect = event.currentTarget.getBoundingClientRect();
           const relX = ((event.clientX - rect.left) / Math.max(1, rect.width)) * width;
           const plotW = width - padLeft - padRight;
           const ratio = Math.max(0, Math.min(1, (relX - padLeft) / Math.max(1, plotW)));
-          setHoverIdx(Math.round(ratio * (samples.length - 1)));
+          handleHoverMove(Math.round(ratio * (samples.length - 1)));
         }}
       >
         {[0, 0.5, 1].map((frac) => {
@@ -799,6 +855,17 @@ export function QuicConnectionTelemetry({
                 }}`}
               </div>
             </div>
+
+            {!tunnel.connected ? (
+              <div className="rounded-md border border-warning/30 bg-warning/5 px-2.5 py-1.5 font-mono text-2xs text-muted-foreground">
+                {tunnel.directFallbackAvailable === true
+                  ? gt`QUIC session down; ${{ count: tunnel.directFallbackConnections ?? 0 }} connections served over direct HTTPS while it retries.`
+                  : gt`QUIC session down and no direct HTTPS fallback is configured; retrying.`}
+                {tunnel.lastReconnectError
+                  ? gt` Last dial error: ${{ error: tunnel.lastReconnectError }}`
+                  : null}
+              </div>
+            ) : null}
 
             <div className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
               <TelemetryGraph

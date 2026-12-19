@@ -181,6 +181,10 @@ function stopChildProcess(proc: NodeChildProcess.ChildProcess): void {
   }
 }
 
+// `t3code.service` can start before `tailscaled` has assigned the tailnet address (seen on boot).
+// Keep polling instead of serving TCP-only for the whole server lifetime.
+const TAILSCALE_BIND_POLL_INTERVAL = "2 seconds";
+
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const env = yield* HostProcess.Environment;
@@ -188,33 +192,29 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const advertisedRef = yield* Ref.make<QuicTransportCapability | undefined>(undefined);
+  const service = QuicBridgeServer.of({
+    getAdvertisedTransport: Ref.get(advertisedRef),
+  });
+
+  if (env[QUIC_DISABLED_ENV] === "1") {
+    return service;
+  }
 
   const explicitHost = env[QUIC_HOST_ENV]?.trim();
   const explicitPort = env[QUIC_PORT_ENV]?.trim();
 
   // Never bind 0.0.0.0 when running behind --tailscale-serve; bind strictly to the Tailscale IP.
-  const listenHost =
-    explicitHost ||
-    (isRemoteReachableHost(config.host) && config.host
-      ? config.host
-      : config.tailscaleServeEnabled
-        ? resolveTailscaleBindHost()
-        : undefined);
-
-  const shouldStart = env[QUIC_DISABLED_ENV] !== "1" && listenHost !== undefined;
-
-  if (!shouldStart) {
-    return QuicBridgeServer.of({
-      getAdvertisedTransport: Ref.get(advertisedRef),
-    });
+  const staticListenHost =
+    explicitHost || (isRemoteReachableHost(config.host) && config.host ? config.host : undefined);
+  const waitsForTailscale = staticListenHost === undefined && config.tailscaleServeEnabled;
+  if (staticListenHost === undefined && !waitsForTailscale) {
+    return service;
   }
 
   const binaryPath = resolveQuicBridgeBinaryPath(env, platform);
   if (!binaryPath) {
     yield* Effect.logDebug("QUIC bridge binary not found; serving HTTP/WS over TCP only.");
-    return QuicBridgeServer.of({
-      getAdvertisedTransport: Ref.get(advertisedRef),
-    });
+    return service;
   }
 
   const quicPort = parseQuicPort(explicitPort, config.port);
@@ -224,78 +224,88 @@ const make = Effect.gen(function* () {
   const redundancyMode = env[QUIC_REDUNDANCY_ENV]?.trim() || "auto";
   const keepAliveAcrossRestarts = env[KEEP_SESSIONS_ENV] === "1";
 
-  const childArgs = [
-    "server",
-    "--listen",
-    formatListenAddr(listenHost, quicPort),
-    "--upstream",
-    formatListenAddr(upstreamHost, config.port),
-    "--cert-dir",
-    certDir,
-    ...(platform === "win32" ? [] : ["--control-socket", controlSocket]),
-    "--redundancy",
-    redundancyMode,
-  ];
+  const startBridge = Effect.fn("QuicBridgeServer.startBridge")(function* (listenHost: string) {
+    const childArgs = [
+      "server",
+      "--listen",
+      formatListenAddr(listenHost, quicPort),
+      "--upstream",
+      formatListenAddr(upstreamHost, config.port),
+      "--cert-dir",
+      certDir,
+      ...(platform === "win32" ? [] : ["--control-socket", controlSocket]),
+      "--redundancy",
+      redundancyMode,
+    ];
 
-  const child = yield* Effect.acquireRelease(
-    Effect.sync(() =>
-      NodeChildProcess.spawn(binaryPath, childArgs, {
-        stdio: ["pipe", "pipe", "pipe"],
-        detached: platform !== "win32",
-        windowsHide: true,
-      }),
-    ),
-    (proc) =>
-      Effect.gen(function* () {
-        const updating = yield* pendingUpdateHandoffExists.pipe(Effect.orElseSucceed(() => false));
-        if (platform !== "win32" && (updating || keepAliveAcrossRestarts)) {
-          // Handover mode: keep UDP socket & active QUIC connections alive for the successor T3 server.
-          yield* Effect.sync(() => detachForHandover(proc));
-          return;
+    const child = yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        NodeChildProcess.spawn(binaryPath, childArgs, {
+          stdio: ["pipe", "pipe", "pipe"],
+          detached: platform !== "win32",
+          windowsHide: true,
+        }),
+      ),
+      (proc) =>
+        Effect.gen(function* () {
+          const updating = yield* pendingUpdateHandoffExists.pipe(
+            Effect.orElseSucceed(() => false),
+          );
+          if (platform !== "win32" && (updating || keepAliveAcrossRestarts)) {
+            // Handover mode: keep UDP socket & active QUIC connections alive for the successor T3 server.
+            yield* Effect.sync(() => detachForHandover(proc));
+            return;
+          }
+          yield* Effect.sync(() => stopChildProcess(proc));
+        }),
+    );
+
+    const readyOption = yield* Effect.callback<ServerReadyMessage | undefined>((resume) => {
+      let settled = false;
+      let stdoutBuffer = "";
+      const finish = (value: ServerReadyMessage | undefined) => {
+        if (settled) return;
+        settled = true;
+        resume(Effect.succeed(value));
+      };
+
+      const onData = (chunk: string) => {
+        stdoutBuffer += chunk;
+        let newlineIdx = stdoutBuffer.indexOf("\n");
+        while (newlineIdx !== -1) {
+          const line = stdoutBuffer.slice(0, newlineIdx).trim();
+          stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
+          const parsed = parseServerReadyLine(line);
+          if (parsed !== undefined) {
+            finish(parsed);
+            return;
+          }
+          newlineIdx = stdoutBuffer.indexOf("\n");
         }
-        yield* Effect.sync(() => stopChildProcess(proc));
-      }),
-  );
+      };
+      const onStop = () => finish(undefined);
 
-  const readyOption = yield* Effect.callback<ServerReadyMessage | undefined>((resume) => {
-    let settled = false;
-    let stdoutBuffer = "";
-    const finish = (value: ServerReadyMessage | undefined) => {
-      if (settled) return;
-      settled = true;
-      resume(Effect.succeed(value));
-    };
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", onData);
+      child.on("error", onStop);
+      child.on("exit", onStop);
 
-    const onData = (chunk: string) => {
-      stdoutBuffer += chunk;
-      let newlineIdx = stdoutBuffer.indexOf("\n");
-      while (newlineIdx !== -1) {
-        const line = stdoutBuffer.slice(0, newlineIdx).trim();
-        stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
-        const parsed = parseServerReadyLine(line);
-        if (parsed !== undefined) {
-          finish(parsed);
-          return;
-        }
-        newlineIdx = stdoutBuffer.indexOf("\n");
-      }
-    };
-    const onStop = () => finish(undefined);
+      return Effect.sync(() => {
+        child.stdout?.off("data", onData);
+        child.off("error", onStop);
+        child.off("exit", onStop);
+      });
+    }).pipe(Effect.timeoutOption("5 seconds"));
 
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", onData);
-    child.on("error", onStop);
-    child.on("exit", onStop);
+    const ready = Option.getOrUndefined(readyOption);
+    if (ready === undefined) {
+      yield* Effect.logWarning(
+        "QUIC flaky-link bridge did not become ready; falling back to TCP only.",
+      );
+      yield* Effect.sync(() => stopChildProcess(child));
+      return;
+    }
 
-    return Effect.sync(() => {
-      child.stdout?.off("data", onData);
-      child.off("error", onStop);
-      child.off("exit", onStop);
-    });
-  }).pipe(Effect.timeoutOption("5 seconds"));
-
-  const ready = Option.getOrUndefined(readyOption);
-  if (ready !== undefined) {
     yield* Ref.set(advertisedRef, {
       port: ready.port,
       fingerprintSha256: ready.fingerprintSha256,
@@ -320,16 +330,31 @@ const make = Effect.gen(function* () {
         adaptiveRedundancy: ready.adaptiveRedundancy,
       },
     );
-  } else {
-    yield* Effect.logWarning(
-      "QUIC flaky-link bridge did not become ready; falling back to TCP only.",
-    );
-    yield* Effect.sync(() => stopChildProcess(child));
+  });
+
+  if (staticListenHost !== undefined) {
+    yield* startBridge(staticListenHost);
+    return service;
   }
 
-  return QuicBridgeServer.of({
-    getAdvertisedTransport: Ref.get(advertisedRef),
+  const bootTailscaleHost = resolveTailscaleBindHost();
+  if (bootTailscaleHost !== undefined) {
+    yield* startBridge(bootTailscaleHost);
+    return service;
+  }
+
+  yield* Effect.logInfo(
+    "Tailscale address not assigned yet; QUIC bridge starts once the tailnet interface is up.",
+  );
+  const waitForTailscaleHost: Effect.Effect<string> = Effect.suspend(() => {
+    const host = resolveTailscaleBindHost();
+    return host !== undefined
+      ? Effect.succeed(host)
+      : Effect.sleep(TAILSCALE_BIND_POLL_INTERVAL).pipe(Effect.andThen(waitForTailscaleHost));
   });
+  yield* waitForTailscaleHost.pipe(Effect.flatMap(startBridge), Effect.forkScoped);
+
+  return service;
 });
 
 export const layer = Layer.effect(QuicBridgeServer, make);

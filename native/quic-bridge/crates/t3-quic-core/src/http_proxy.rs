@@ -115,8 +115,11 @@ impl ParsedHttpHead {
     }
 
     fn effective_bulk_priority(&self, fallback_class: TransportClass) -> BulkPriority {
-        self.bulk_priority
-            .unwrap_or_else(|| self.transport_class.unwrap_or(fallback_class).default_bulk_priority())
+        self.bulk_priority.unwrap_or_else(|| {
+            self.transport_class
+                .unwrap_or(fallback_class)
+                .default_bulk_priority()
+        })
     }
 }
 
@@ -595,6 +598,16 @@ async fn read_json_frame<T: for<'de> Deserialize<'de>>(
     serde_json::from_slice(&buf).map_err(io::Error::other)
 }
 
+/// Splice a fresh loopback TCP connection onto the direct HTTPS/TCP origin forwarder untouched.
+/// Used when the QUIC session is down so the app keeps working over plain HTTPS while the
+/// tunnel reconnects in the background.
+pub async fn bridge_tcp_to_direct(fallback_addr: SocketAddr, tcp: TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let (tcp_r, tcp_w) = tcp.into_split();
+    let reader = BufReader::with_capacity(IO_CHUNK_BYTES, tcp_r);
+    bridge_buffered_and_direct_tcp(fallback_addr, &[], reader, tcp_w).await;
+}
+
 async fn bridge_buffered_and_direct_tcp(
     fallback_addr: SocketAddr,
     first_raw: &[u8],
@@ -662,6 +675,9 @@ pub async fn handle_client_tcp_v2(
                 return;
             }
             bridge_buffered_and_quic(reader, tcp_w, send, recv).await;
+        } else if let Some(fallback_addr) = direct_fallback_addr {
+            semantic_metrics.record_direct_fallback();
+            bridge_buffered_and_direct_tcp(fallback_addr, &[], reader, tcp_w).await;
         }
         return;
     }
@@ -687,15 +703,16 @@ pub async fn handle_client_tcp_v2(
                 return;
             }
             bridge_buffered_and_quic(reader, tcp_w, send, recv).await;
+        } else if let Some(fallback_addr) = direct_fallback_addr {
+            semantic_metrics.record_direct_fallback();
+            bridge_buffered_and_direct_tcp(fallback_addr, &first_raw, reader, tcp_w).await;
         }
         return;
     };
 
     let first_class = first_parsed.effective_request_class();
     let first_disabled = disabled_classes.is_disabled(first_class);
-    if first_disabled
-        && let Some(fallback_addr) = direct_fallback_addr
-    {
+    if first_disabled && let Some(fallback_addr) = direct_fallback_addr {
         bridge_buffered_and_direct_tcp(fallback_addr, &first_parsed.raw, reader, tcp_w).await;
         return;
     }
@@ -743,11 +760,18 @@ pub async fn handle_client_tcp_v2(
                 return;
             }
             bridge_buffered_and_quic(reader, tcp_w, send, recv).await;
+        } else if let Some(fallback_addr) = direct_fallback_addr {
+            semantic_metrics.record_direct_fallback();
+            bridge_buffered_and_direct_tcp(fallback_addr, &first_parsed.raw, reader, tcp_w).await;
         }
         return;
     }
 
     let Ok((mut send, mut recv)) = conn.open_bi().await else {
+        if let Some(fallback_addr) = direct_fallback_addr {
+            semantic_metrics.record_direct_fallback();
+            bridge_buffered_and_direct_tcp(fallback_addr, &first_parsed.raw, reader, tcp_w).await;
+        }
         return;
     };
     let _ = send.set_priority(first_class.quic_stream_priority());
@@ -759,9 +783,7 @@ pub async fn handle_client_tcp_v2(
     while let Some(req) = current_req.take() {
         let req_class = req.effective_request_class();
         let req_disabled = disabled_classes.is_disabled(req_class);
-        if req_disabled
-            && let Some(fallback_addr) = direct_fallback_addr
-        {
+        if req_disabled && let Some(fallback_addr) = direct_fallback_addr {
             let _ = send.finish();
             bridge_buffered_and_direct_tcp(fallback_addr, &req.raw, reader, tcp_w).await;
             return;
@@ -887,13 +909,12 @@ async fn send_client_http_request<R: AsyncRead + Unpin>(
 
     let body_len = req.content_length.unwrap_or(0);
     let req_class = req.effective_request_class();
-    let threshold = if req.transport_class.is_some_and(TransportClass::is_bulk)
-        || req_class.is_bulk()
-    {
-        EXPLICIT_SEMANTIC_BULK_THRESHOLD_BYTES
-    } else {
-        DEFAULT_BULK_THRESHOLD_BYTES
-    };
+    let threshold =
+        if req.transport_class.is_some_and(TransportClass::is_bulk) || req_class.is_bulk() {
+            EXPLICIT_SEMANTIC_BULK_THRESHOLD_BYTES
+        } else {
+            DEFAULT_BULK_THRESHOLD_BYTES
+        };
     let priority = req.effective_bulk_priority(req_class);
 
     if !req.no_bulk
@@ -1032,7 +1053,11 @@ pub async fn handle_server_http_bulk_stream(
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
                     break;
                 }
-                if body_len > 0 && copy_exact_bytes(&mut recv, &mut up_w, body_len).await.is_err() {
+                if body_len > 0
+                    && copy_exact_bytes(&mut recv, &mut up_w, body_len)
+                        .await
+                        .is_err()
+                {
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
                     break;
                 }
@@ -1251,8 +1276,7 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
             }
 
             if reached_eof {
-                let fixed_headers =
-                    rewrite_chunked_headers_to_fixed(&resp.raw, probe.len() as u64);
+                let fixed_headers = rewrite_chunked_headers_to_fixed(&resp.raw, probe.len() as u64);
                 let fixed_hlen = u32::try_from(fixed_headers.len()).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "rewritten header too large")
                 })?;
@@ -1407,9 +1431,8 @@ async fn fetch_local_upstream_to_spool(
         .map_err(|e| format!("upstream connect failed: {e}"))?;
     let _ = tcp.set_nodelay(true);
 
-    let mut req_head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
-    );
+    let mut req_head =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
     if inject_quic_bulk {
         req_head.push_str("X-T3-Quic-Bulk: 1\r\n");
     }
@@ -1498,7 +1521,8 @@ async fn fetch_local_upstream_to_spool(
                 .map_err(|e| format!("spool write failed: {e}"))?;
         }
     }
-    file.flush().map_err(|e| format!("spool flush failed: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("spool flush failed: {e}"))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("spool rewind failed: {e}"))?;
     Ok((status, content_type, file, total_len))
@@ -1641,9 +1665,7 @@ pub async fn client_execute_bulk_batch(
     req: BulkBatchRequest,
 ) -> Result<BulkBatchResult, String> {
     if req.items.is_empty() || req.items.len() > MAX_BATCH_ITEMS {
-        return Err(format!(
-            "batch must contain 1..={MAX_BATCH_ITEMS} items"
-        ));
+        return Err(format!("batch must contain 1..={MAX_BATCH_ITEMS} items"));
     }
     let (mut send, mut recv) = conn
         .open_bi()
@@ -1835,14 +1857,8 @@ pub async fn handle_server_direct_file_stream(
                 return;
             };
             let priority = BulkPriority(req.priority.min(2));
-            match fetch_local_upstream_to_spool(
-                upstream_addr,
-                "GET",
-                &req.path,
-                &req.headers,
-                true,
-            )
-            .await
+            match fetch_local_upstream_to_spool(upstream_addr, "GET", &req.path, &req.headers, true)
+                .await
             {
                 Ok((status, content_type, file, len)) if (200..300).contains(&status) => {
                     let Ok((transfer_id, _permit)) = bulk.acquire_send(priority).await else {
@@ -2186,7 +2202,10 @@ mod tests {
     fn parses_semantic_headers_and_injects_quic_bulk_flag() {
         let req = b"GET /api/orchestration/shell HTTP/1.1\r\nHost: 127.0.0.1\r\nX-T3-Transport-Class: bulk-snapshot\r\nX-T3-Bulk-Priority: 0\r\n\r\n";
         let parsed = parse_http_head(req.to_vec(), true).unwrap();
-        assert_eq!(parsed.effective_request_class(), TransportClass::BulkSnapshot);
+        assert_eq!(
+            parsed.effective_request_class(),
+            TransportClass::BulkSnapshot
+        );
         assert_eq!(
             parsed.effective_bulk_priority(TransportClass::BulkSnapshot),
             BulkPriority::CRITICAL

@@ -253,6 +253,9 @@ pub struct SemanticMetricsSnapshot {
     pub streams_realtime_audio: u64,
     pub streams_realtime_media: u64,
     pub streams_preview_tunnel: u64,
+    /// Loopback connections served over the direct HTTPS/TCP origin path because the QUIC
+    /// session was down (not counting connections bypassed by a disabled class).
+    pub direct_fallback_connections: u64,
 }
 
 #[derive(Default)]
@@ -262,9 +265,15 @@ pub struct SemanticMetricsAtomic {
     streams_realtime_audio: AtomicU64,
     streams_realtime_media: AtomicU64,
     streams_preview_tunnel: AtomicU64,
+    direct_fallback_connections: AtomicU64,
 }
 
 impl SemanticMetricsAtomic {
+    pub fn record_direct_fallback(&self) {
+        self.direct_fallback_connections
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn record_stream(&self, class: TransportClass) {
         match class {
             TransportClass::Control => {
@@ -293,6 +302,7 @@ impl SemanticMetricsAtomic {
             streams_realtime_audio: self.streams_realtime_audio.load(Ordering::Relaxed),
             streams_realtime_media: self.streams_realtime_media.load(Ordering::Relaxed),
             streams_preview_tunnel: self.streams_preview_tunnel.load(Ordering::Relaxed),
+            direct_fallback_connections: self.direct_fallback_connections.load(Ordering::Relaxed),
         }
     }
 }
@@ -303,7 +313,10 @@ mod tests {
 
     #[test]
     fn classifies_t3_routes_semantically() {
-        assert_eq!(TransportClass::classify_path("/ws"), TransportClass::Control);
+        assert_eq!(
+            TransportClass::classify_path("/ws"),
+            TransportClass::Control
+        );
         assert_eq!(
             TransportClass::classify_path("/api/terminals/ws?threadId=1"),
             TransportClass::Terminal

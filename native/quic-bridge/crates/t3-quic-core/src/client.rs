@@ -34,7 +34,7 @@ use crate::bulk::{
 use crate::bulk_dcid::BulkDcidRegistration;
 use crate::http_proxy::{
     BulkBatchRequest, BulkBatchResult, DirectFileDownloadResult, DirectFileUploadResult,
-    STREAM_KIND_CONTROL, bridge_quic_and_tcp, client_download_file_to_path,
+    STREAM_KIND_CONTROL, bridge_quic_and_tcp, bridge_tcp_to_direct, client_download_file_to_path,
     client_execute_bulk_batch, client_upload_file_from_path, handle_client_tcp_v2,
 };
 use crate::preview_video::{
@@ -55,6 +55,20 @@ const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 3_500;
 const BULK_SIDECAR_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDOVER_POLL_INTERVAL: Duration = Duration::from_millis(750);
 const STALL_CONSECUTIVE_LOSS_TICKS: u32 = 3;
+/// First retry delay after a failed QUIC re-dial; doubles per failure up to the max. While
+/// backing off, loopback connections go straight to the direct HTTPS fallback instead of
+/// waiting for a dial that is likely to time out again.
+const RECONNECT_BACKOFF_MIN: Duration = Duration::from_secs(1);
+const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const DEFAULT_PATH_SILENCE_FALLBACK_MS: u64 = 25_000;
+
+fn next_reconnect_backoff(current: Duration) -> Duration {
+    if current.is_zero() {
+        RECONNECT_BACKOFF_MIN
+    } else {
+        (current * 2).min(RECONNECT_BACKOFF_MAX)
+    }
+}
 
 /// Probe the OS routing table for the local IP currently selected to reach `remote`.
 /// Uses a non-transmitting connected UDP socket (no packets sent on the wire).
@@ -81,6 +95,11 @@ pub struct TunnelEnsureRequest {
     pub direct_fallback_addr: Option<String>,
     #[serde(default)]
     pub disabled_classes: Vec<String>,
+    /// Treat the session as dead after this long without any inbound QUIC datagram (keep-alives
+    /// arrive every 10 s on a healthy idle path). A server that vanished without sending
+    /// CONNECTION_CLOSE (reboot) would otherwise hold requests until the 120 s idle timeout.
+    #[serde(default)]
+    pub path_silence_fallback_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -164,6 +183,12 @@ pub struct TunnelStatusSnapshot {
     #[serde(flatten)]
     pub video: PreviewVideoMetricsSnapshot,
     pub disabled_classes: Vec<String>,
+    /// A direct HTTPS/TCP origin forwarder is configured, so traffic keeps flowing while the
+    /// QUIC session is down.
+    pub direct_fallback_available: bool,
+    /// Error from the most recent failed QUIC re-dial, cleared on reconnect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reconnect_error: Option<String>,
     pub history_5m: Vec<TelemetrySample>,
     pub history_1h: Vec<TelemetrySample>,
 }
@@ -298,7 +323,9 @@ impl QuicClientManager {
         &self,
         req: DirectFileDownloadRequest,
     ) -> Result<DirectFileDownloadResult, String> {
-        let session = self.resolve_session(req.tunnel_key, req.remote_host).await?;
+        let session = self
+            .resolve_session(req.tunnel_key, req.remote_host)
+            .await?;
         let bulk = session
             .bulk
             .as_deref()
@@ -320,7 +347,9 @@ impl QuicClientManager {
         &self,
         req: DirectFileUploadRequest,
     ) -> Result<DirectFileUploadResult, String> {
-        let session = self.resolve_session(req.tunnel_key, req.remote_host).await?;
+        let session = self
+            .resolve_session(req.tunnel_key, req.remote_host)
+            .await?;
         let bulk = session
             .bulk
             .as_deref()
@@ -344,17 +373,14 @@ impl QuicClientManager {
         &self,
         req: TunnelBulkBatchRequest,
     ) -> Result<BulkBatchResult, String> {
-        let session = self.resolve_session(req.tunnel_key, req.remote_host).await?;
+        let session = self
+            .resolve_session(req.tunnel_key, req.remote_host)
+            .await?;
         let bulk = session
             .bulk
             .as_deref()
             .ok_or_else(|| "QUIC bulk sidecar is not ready for DAG batch fetch".to_string())?;
-        client_execute_bulk_batch(
-            &session.conn,
-            bulk,
-            BulkBatchRequest { items: req.items },
-        )
-        .await
+        client_execute_bulk_batch(&session.conn, bulk, BulkBatchRequest { items: req.items }).await
     }
 }
 
@@ -422,7 +448,24 @@ async fn dial_interactive_connection(
         .connect(remote_addr, "t3-quic.local")
         .map_err(|e| format!("QUIC connect setup error: {e}"))?;
     match connecting.into_0rtt() {
-        Ok((conn, _zero_rtt_accepted)) => Ok(conn),
+        // 0-RTT hands back a connection before the server has answered at all. Wait for the
+        // handshake anyway: after a reboot the cached ticket would otherwise "connect" to a dead
+        // host instantly and every request would hang until the idle timeout.
+        Ok((conn, zero_rtt_accepted)) => match tokio::time::timeout(timeout, zero_rtt_accepted)
+            .await
+        {
+            Ok(_) => match conn.close_reason() {
+                None => Ok(conn),
+                Some(reason) => Err(format!("QUIC handshake to {remote_addr} failed: {reason}")),
+            },
+            Err(_) => {
+                conn.close(0u32.into(), b"handshake timeout");
+                Err(format!(
+                    "QUIC handshake to {remote_addr} timed out after {}ms",
+                    timeout.as_millis()
+                ))
+            }
+        },
         Err(connecting) => tokio::time::timeout(timeout, connecting)
             .await
             .map_err(|_| {
@@ -525,9 +568,8 @@ async fn spawn_tunnel(
 
     let client_cfg = build_interactive_client_config(expected_fp, &alpn)?;
     let bind_udp = unspecified_for(remote_addr);
-    let initial_socket =
-        AdaptiveRedundancySocket::bind(bind_udp, client_redundancy_config(mode))
-            .map_err(|e| format!("failed to bind client UDP socket: {e}"))?;
+    let initial_socket = AdaptiveRedundancySocket::bind(bind_udp, client_redundancy_config(mode))
+        .map_err(|e| format!("failed to bind client UDP socket: {e}"))?;
 
     let runtime =
         quinn::default_runtime().ok_or_else(|| "no async runtime available".to_string())?;
@@ -646,6 +688,8 @@ async fn spawn_tunnel(
         semantic: initial_sem_snap,
         video: initial_video_snap,
         disabled_classes: disabled_classes.as_names(),
+        direct_fallback_available: direct_fallback_addr.is_some(),
+        last_reconnect_error: None,
         history_5m: init_h5m,
         history_1h: init_h1h,
     };
@@ -673,8 +717,17 @@ async fn spawn_tunnel(
                 if tx.send(TunnelActorMsg::GetSession(reply_tx)).await.is_err() {
                     return;
                 }
-                let Ok(Ok(session)) = reply_rx.await else {
-                    return;
+                let session = match reply_rx.await {
+                    Ok(Ok(session)) => session,
+                    _ => {
+                        // QUIC is down (server restarted without a bridge, UDP blocked, or
+                        // reconnect backing off). Keep the app online over direct HTTPS.
+                        if let Some(fallback_addr) = direct_fallback_addr {
+                            sem.record_direct_fallback();
+                            bridge_tcp_to_direct(fallback_addr, tcp).await;
+                        }
+                        return;
+                    }
                 };
                 if session.is_v2 {
                     handle_client_tcp_v2(
@@ -690,6 +743,9 @@ async fn spawn_tunnel(
                     .await;
                 } else if let Ok((send, recv)) = session.conn.open_bi().await {
                     bridge_quic_and_tcp(send, recv, tcp).await;
+                } else if let Some(fallback_addr) = direct_fallback_addr {
+                    sem.record_direct_fallback();
+                    bridge_tcp_to_direct(fallback_addr, tcp).await;
                 }
             });
         }
@@ -718,6 +774,15 @@ async fn spawn_tunnel(
 
         let reconnects = AtomicU64::new(0);
         let migrations = AtomicU64::new(0);
+        let mut reconnect_backoff = Duration::ZERO;
+        let mut next_reconnect_at: Option<tokio::time::Instant> = None;
+        let mut last_reconnect_error: Option<String> = None;
+        let path_silence_limit = Duration::from_millis(
+            req.path_silence_fallback_ms
+                .unwrap_or(DEFAULT_PATH_SILENCE_FALLBACK_MS)
+                .max(1_000),
+        );
+        let mut last_rx_at = tokio::time::Instant::now();
 
         let initial_stats = current_conn.stats();
         let mut prev_rx_datagrams = initial_stats.udp_rx.datagrams;
@@ -808,14 +873,30 @@ async fn spawn_tunnel(
 
                     if rx_progressed {
                         stall_ticks = 0;
+                        last_rx_at = tokio::time::Instant::now();
                     } else if lost_increased {
                         stall_ticks = stall_ticks.saturating_add(1);
                     }
 
                     let path_stalled = stall_ticks >= STALL_CONSECUTIVE_LOSS_TICKS;
-                    let connected = current_conn.close_reason().is_none();
+                    let alive = current_conn.close_reason().is_none();
+                    let connected = alive && last_rx_at.elapsed() < path_silence_limit;
 
-                    if connected && (route_changed || path_stalled) {
+                    // Heal a dead session on our own once the backoff expires, so traffic moves
+                    // back from the direct HTTPS fallback to QUIC without waiting for a request.
+                    if !connected
+                        && next_reconnect_at.is_none_or(|at| tokio::time::Instant::now() >= at)
+                    {
+                        let tx = actor_tx_bg.clone();
+                        tokio::spawn(async move {
+                            let (probe_tx, probe_rx) = oneshot::channel();
+                            if tx.send(TunnelActorMsg::GetSession(probe_tx)).await.is_ok() {
+                                let _ = probe_rx.await;
+                            }
+                        });
+                    }
+
+                    if alive && (route_changed || path_stalled) {
                         stall_ticks = 0;
                         do_migrate(
                             &endpoint,
@@ -834,7 +915,7 @@ async fn spawn_tunnel(
                         _current_dcid_reg = None;
                         bulk_dial_inflight = false;
                     }
-                    if connected && current_is_v2 && current_bulk.is_none() && !bulk_dial_inflight {
+                    if alive && current_is_v2 && current_bulk.is_none() && !bulk_dial_inflight {
                         bulk_dial_inflight = true;
                         spawn_bulk_redial(
                             &endpoint,
@@ -881,12 +962,15 @@ async fn spawn_tunnel(
                         semantic: sem_snap,
                         video: video_snap,
                         disabled_classes: disabled_classes.as_names(),
+                        direct_fallback_available: direct_fallback_addr.is_some(),
+                        last_reconnect_error: last_reconnect_error.clone(),
                         history_5m,
                         history_1h,
                     });
                 }
                 _ = telemetry_ticker.tick() => {
-                    let connected = current_conn.close_reason().is_none();
+                    let connected = current_conn.close_reason().is_none()
+                        && last_rx_at.elapsed() < path_silence_limit;
                     let m: FlakyMetrics = current_socket.metrics();
                     let rtt_ms = if m.srtt_ms > 0.0 {
                         m.srtt_ms
@@ -923,7 +1007,13 @@ async fn spawn_tunnel(
                     };
                     match msg {
                         TunnelActorMsg::GetSession(reply) => {
-                            if current_conn.close_reason().is_none() {
+                            let alive = current_conn.close_reason().is_none();
+                            let silent = alive && last_rx_at.elapsed() >= path_silence_limit;
+                            let backing_off = next_reconnect_at
+                                .is_some_and(|at| tokio::time::Instant::now() < at);
+                            // Without a direct fallback, a silent session is still the best
+                            // bet while backing off: it may recover before the idle timeout.
+                            if alive && (!silent || (backing_off && direct_fallback_addr.is_none())) {
                                 let bulk = current_bulk.as_ref().filter(|b| b.is_alive()).cloned();
                                 let _ = reply.send(Ok(SessionHandle {
                                     conn: current_conn.clone(),
@@ -931,6 +1021,10 @@ async fn spawn_tunnel(
                                     bulk,
                                     video_router: current_video_router.clone(),
                                 }));
+                            } else if backing_off {
+                                let _ = reply.send(Err(last_reconnect_error
+                                    .clone()
+                                    .unwrap_or_else(|| "QUIC reconnect backing off".to_string())));
                             } else {
                                 if let Ok(resolved) = resolve_remote_addr(&remote_target).await {
                                     current_remote = resolved;
@@ -980,6 +1074,10 @@ async fn spawn_tunnel(
                                         prev_lost_packets = st.path.lost_packets;
                                         stall_ticks = 0;
                                         reconnects.fetch_add(1, Ordering::Relaxed);
+                                        reconnect_backoff = Duration::ZERO;
+                                        next_reconnect_at = None;
+                                        last_reconnect_error = None;
+                                        last_rx_at = tokio::time::Instant::now();
                                         let _ = reply.send(Ok(SessionHandle {
                                             conn: current_conn.clone(),
                                             is_v2: current_is_v2,
@@ -988,7 +1086,24 @@ async fn spawn_tunnel(
                                         }));
                                     }
                                     Err(err) => {
-                                        let _ = reply.send(Err(err));
+                                        reconnect_backoff = next_reconnect_backoff(reconnect_backoff);
+                                        next_reconnect_at =
+                                            Some(tokio::time::Instant::now() + reconnect_backoff);
+                                        last_reconnect_error = Some(err.clone());
+                                        if silent && direct_fallback_addr.is_none() {
+                                            let bulk = current_bulk
+                                                .as_ref()
+                                                .filter(|b| b.is_alive())
+                                                .cloned();
+                                            let _ = reply.send(Ok(SessionHandle {
+                                                conn: current_conn.clone(),
+                                                is_v2: current_is_v2,
+                                                bulk,
+                                                video_router: current_video_router.clone(),
+                                            }));
+                                        } else {
+                                            let _ = reply.send(Err(err));
+                                        }
                                     }
                                 }
                             }
@@ -1058,13 +1173,35 @@ async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
                 let key = tunnel_key(&req);
                 if let Some(existing) = tunnels.get(&key) {
                     if !existing.actor_tx.is_closed() {
-                        let _ = reply.send(Ok(existing.result.clone()));
+                        // Only hand back a tunnel whose QUIC session is live (or re-dials now).
+                        // A dead tunnel must fail here so the caller re-checks the server over
+                        // HTTPS: it may have stopped advertising QUIC or rotated its pin.
+                        let tx = existing.actor_tx.clone();
+                        let result = existing.result.clone();
+                        tokio::spawn(async move {
+                            let (s_tx, s_rx) = oneshot::channel();
+                            if tx.send(TunnelActorMsg::GetSession(s_tx)).await.is_err() {
+                                let _ = reply.send(Err("QUIC tunnel actor closed".to_string()));
+                                return;
+                            }
+                            let outcome = match s_rx.await {
+                                Ok(Ok(_session)) => Ok(result),
+                                Ok(Err(err)) => Err(err),
+                                Err(_) => Err("QUIC tunnel dropped session reply".to_string()),
+                            };
+                            let _ = reply.send(outcome);
+                        });
                         continue;
                     }
                     tunnels.remove(&key);
                 }
-                match spawn_tunnel(req, key.clone(), default_mode, Arc::clone(&disabled_classes))
-                    .await
+                match spawn_tunnel(
+                    req,
+                    key.clone(),
+                    default_mode,
+                    Arc::clone(&disabled_classes),
+                )
+                .await
                 {
                     Ok(managed) => {
                         let res = managed.result.clone();
@@ -1221,6 +1358,7 @@ mod tests {
                 connect_timeout_ms: Some(1_500),
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
+                path_silence_fallback_ms: None,
             })
             .await
             .is_err()
@@ -1237,6 +1375,7 @@ mod tests {
                 connect_timeout_ms: Some(2_000),
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
+                path_silence_fallback_ms: None,
             })
             .await
             .expect("ensure tunnel");
@@ -1414,6 +1553,7 @@ mod tests {
                 connect_timeout_ms: Some(5_000),
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
+                path_silence_fallback_ms: None,
             })
             .await
             .expect("ensure tunnel under 10% loss");
@@ -1586,6 +1726,7 @@ mod tests {
                 connect_timeout_ms: Some(2_000),
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
+                path_silence_fallback_ms: None,
             })
             .await
             .expect("legacy v1 client connects to v2 server");
@@ -1691,6 +1832,7 @@ mod tests {
                 connect_timeout_ms: Some(2_000),
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
+                path_silence_fallback_ms: None,
             })
             .await
             .expect("ensure tunnel");
@@ -1815,7 +1957,8 @@ mod tests {
                         );
                         let _ = w.write_all(resp.as_bytes()).await;
                     } else if path == "/api/orchestration/threads/t1/bounded" {
-                        let body = format!("{{\"thread\":\"t1\",\"pad\":\"{}\"}}", "x".repeat(40_000));
+                        let body =
+                            format!("{{\"thread\":\"t1\",\"pad\":\"{}\"}}", "x".repeat(40_000));
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-T3-Transport-Class: bulk-snapshot\r\nX-T3-Bulk-Priority: 0\r\nContent-Length: {}\r\n\r\n{}",
                             body.len(),
@@ -1872,6 +2015,7 @@ mod tests {
                 connect_timeout_ms: Some(5_000),
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
+                path_silence_fallback_ms: None,
             })
             .await
             .expect("ensure tunnel");
@@ -1908,7 +2052,13 @@ mod tests {
         let item2 = batch.items.iter().find(|i| i.object_id == 2).unwrap();
         assert_eq!(item1.status, 200);
         assert_eq!(item2.status, 200);
-        assert!(item1.body_utf8.as_deref().unwrap().contains("\"thread\":\"t1\""));
+        assert!(
+            item1
+                .body_utf8
+                .as_deref()
+                .unwrap()
+                .contains("\"thread\":\"t1\"")
+        );
         assert!(item2.body_utf8.as_deref().unwrap().contains("+line"));
         assert!(
             saw_quic_bulk_header.load(Ordering::Relaxed),
@@ -1935,7 +2085,10 @@ mod tests {
             .map(|i| ((i * 37 + 9) & 0xff) as u8)
             .collect();
         assert_eq!(downloaded_bytes, expected_apk);
-        assert_eq!(dl.blake3_hex, blake3::hash(&expected_apk).to_hex().to_string());
+        assert_eq!(
+            dl.blake3_hex,
+            blake3::hash(&expected_apk).to_hex().to_string()
+        );
 
         // 3. Direct-from-disk FileBulkSender upload (simulating direct attachment file upload).
         let src_upload = temp_dir.join("attachment.bin");
@@ -1975,10 +2128,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn preview_video_streams_jpegs_over_unreliable_quic_datagrams_under_loss() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "t3-quic-preview-video-test-{}",
-            std::process::id()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("t3-quic-preview-video-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
 
@@ -2073,6 +2224,7 @@ mod tests {
                 connect_timeout_ms: Some(5_000),
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
+                path_silence_fallback_ms: None,
             })
             .await
             .expect("ensure tunnel");
@@ -2106,7 +2258,10 @@ mod tests {
             }
         }
         let resp_str = String::from_utf8_lossy(&resp);
-        assert!(resp_str.contains("101 Switching Protocols"), "got: {resp_str}");
+        assert!(
+            resp_str.contains("101 Switching Protocols"),
+            "got: {resp_str}"
+        );
 
         // Consume frames until the final viewport control message arrives.
         let mut pending_frag = None;
@@ -2242,6 +2397,7 @@ mod tests {
                 connect_timeout_ms: Some(3_000),
                 direct_fallback_addr: Some(direct_fallback_addr.to_string()),
                 disabled_classes: vec!["bulk-file".into()],
+                path_silence_fallback_ms: None,
             })
             .await
             .expect("ensure tunnel");
@@ -2258,7 +2414,8 @@ mod tests {
             let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
                 .unwrap();
-            let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
             tcp.write_all(req.as_bytes()).await.unwrap();
             let mut resp = Vec::new();
             tcp.read_to_end(&mut resp).await.unwrap();
@@ -2267,19 +2424,157 @@ mod tests {
         }
 
         // `bulk-file` is disabled -> goes to direct TCP fallback!
-        assert_eq!(fetch_body(local_port, "/api/assets/photo.png").await, "DIRECT");
+        assert_eq!(
+            fetch_body(local_port, "/api/assets/photo.png").await,
+            "DIRECT"
+        );
         // `bulk-snapshot` is still enabled -> goes over QUIC!
-        assert_eq!(fetch_body(local_port, "/api/orchestration/shell").await, "QUIC");
+        assert_eq!(
+            fetch_body(local_port, "/api/orchestration/shell").await,
+            "QUIC"
+        );
 
         // Live toggle: re-enable `bulk-file` and disable `bulk-snapshot` without reconnecting!
         mgr.set_disabled_classes(vec!["bulk-snapshot".into()]);
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        assert_eq!(fetch_body(local_port, "/api/assets/photo.png").await, "QUIC");
-        assert_eq!(fetch_body(local_port, "/api/orchestration/shell").await, "DIRECT");
+        assert_eq!(
+            fetch_body(local_port, "/api/assets/photo.png").await,
+            "QUIC"
+        );
+        assert_eq!(
+            fetch_body(local_port, "/api/orchestration/shell").await,
+            "DIRECT"
+        );
 
         assert_eq!(quic_hits.load(Ordering::Relaxed), 2);
         assert_eq!(fallback_hits.load(Ordering::Relaxed), 2);
+
+        mgr.close_all();
+        server.shutdown();
+        q_task.abort();
+        f_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dead_quic_session_serves_loopback_over_direct_fallback_and_fails_ensure() {
+        let temp_dir = temp_cert_dir("dead-session-fallback");
+
+        async fn serve_fixed(listener: TcpListener, body: &'static str) {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        }
+
+        let quic_upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let quic_upstream_addr = quic_upstream.local_addr().unwrap();
+        let q_task = tokio::spawn(serve_fixed(quic_upstream, "QUIC"));
+        let direct_fallback = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_fallback_addr = direct_fallback.local_addr().unwrap();
+        let f_task = tokio::spawn(serve_fixed(direct_fallback, "DIRECT"));
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            quic_upstream_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Off,
+        )
+        .expect("start server");
+        // Route UDP through a bridge we can black-hole, the way a rebooting host disappears
+        // without sending CONNECTION_CLOSE.
+        let bridge = LossyUdpBridge::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, server.ready.port)),
+            LossSimConfig::symmetric(0.0, 202620),
+        )
+        .await
+        .expect("start UDP bridge");
+
+        let request = TunnelEnsureRequest {
+            remote_host: "127.0.0.1".into(),
+            quic_port: bridge.client_facing_addr().port(),
+            fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+            alpn: Some(DEFAULT_ALPN.into()),
+            redundancy_mode: Some(RedundancyMode::Off),
+            connect_timeout_ms: Some(800),
+            direct_fallback_addr: Some(direct_fallback_addr.to_string()),
+            disabled_classes: Vec::new(),
+            path_silence_fallback_ms: Some(1_500),
+        };
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let ensured = mgr
+            .ensure_tunnel(request.clone())
+            .await
+            .expect("ensure tunnel");
+        let local_port: u16 = ensured
+            .local_http_base_url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        async fn fetch_body(port: u16, path: &str) -> String {
+            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            tcp.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), tcp.read_to_end(&mut resp))
+                .await
+                .expect("loopback response timeout")
+                .unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            text.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+        }
+
+        assert_eq!(
+            fetch_body(local_port, "/api/orchestration/shell").await,
+            "QUIC"
+        );
+
+        // The server host vanishes silently. Wait past the path-silence limit.
+        bridge.set_loss_rates(1.0, 1.0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+
+        // First request pays one failed re-dial, then falls back to direct HTTPS.
+        assert_eq!(
+            fetch_body(local_port, "/api/orchestration/shell").await,
+            "DIRECT"
+        );
+        // During backoff, requests go straight to the fallback without waiting for a dial.
+        let started = std::time::Instant::now();
+        assert_eq!(fetch_body(local_port, "/ws").await, "DIRECT");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "backoff must skip the re-dial, took {:?}",
+            started.elapsed()
+        );
+
+        // Re-ensuring a dead tunnel must fail so the caller re-checks the server over HTTPS.
+        assert!(mgr.ensure_tunnel(request).await.is_err());
+
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        let statuses = mgr.get_statuses().await;
+        assert_eq!(statuses.len(), 1);
+        assert!(!statuses[0].connected);
+        assert!(statuses[0].direct_fallback_available);
+        assert!(statuses[0].semantic.direct_fallback_connections >= 2);
+        assert!(statuses[0].last_reconnect_error.is_some());
 
         mgr.close_all();
         server.shutdown();

@@ -1418,6 +1418,12 @@ export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   streamsRealtimeAudio: Schema.optionalKey(Schema.Number),
   streamsRealtimeMedia: Schema.optionalKey(Schema.Number),
   streamsPreviewTunnel: Schema.optionalKey(Schema.Number),
+  /** Loopback connections served over the direct HTTPS origin path while QUIC was down. */
+  directFallbackConnections: Schema.optionalKey(Schema.Number),
+  /** A direct HTTPS/TCP origin forwarder keeps traffic flowing while the QUIC session is down. */
+  directFallbackAvailable: Schema.optionalKey(Schema.Boolean),
+  /** Error from the most recent failed QUIC re-dial, cleared on reconnect. */
+  lastReconnectError: Schema.optionalKey(Schema.String),
   videoFramesSent: Schema.optionalKey(Schema.Number),
   videoFramesDelivered: Schema.optionalKey(Schema.Number),
   videoFramesDropped: Schema.optionalKey(Schema.Number),

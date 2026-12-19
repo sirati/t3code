@@ -1359,6 +1359,7 @@ export const DesktopQuicTunnelEnsureResultSchema = Schema.Struct({
   redundancyFactor: Schema.Int,
   bulkSidecar: Schema.optionalKey(Schema.Boolean),
   bulkPipelineDepth: Schema.optionalKey(Schema.Int),
+  negotiatedAlpn: Schema.optionalKey(Schema.String),
 });
 export type DesktopQuicTunnelEnsureResult = typeof DesktopQuicTunnelEnsureResultSchema.Type;
 
@@ -1381,6 +1382,15 @@ export const DesktopQuicTelemetrySampleSchema = Schema.Struct({
   deltaVideoDelivered: Schema.Number,
   deltaVideoDropped: Schema.Number,
   deltaVideoFecRecovered: Schema.Number,
+  /** Application bytes/s sent to the server over QUIC (all traffic types). */
+  upBytesPerSec: Schema.optionalKey(Schema.Number),
+  /** Application bytes/s received from the server over QUIC (all traffic types). */
+  downBytesPerSec: Schema.optionalKey(Schema.Number),
+  /**
+   * Application bytes/s per traffic type, ordered like the QUIC wire class id: control,
+   * terminal, realtime-audio, realtime-media, preview-tunnel, bulk-snapshot, bulk-file.
+   */
+  classBytesPerSec: Schema.optionalKey(Schema.Array(Schema.Number)),
 });
 export type DesktopQuicTelemetrySample = typeof DesktopQuicTelemetrySampleSchema.Type;
 
@@ -1400,6 +1410,8 @@ export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   duplicatesDroppedRx: Schema.Number,
   reconnects: Schema.Number,
   migrations: Schema.Number,
+  /** ALPN of the live session; `t3-quic/1` has no bulk sidecar, datagrams or per-type routing. */
+  negotiatedAlpn: Schema.optionalKey(Schema.String),
   bulkReady: Schema.optionalKey(Schema.Boolean),
   bulkPipelineDepth: Schema.optionalKey(Schema.Int),
   bulkTransfersSent: Schema.optionalKey(Schema.Number),
@@ -1420,6 +1432,16 @@ export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   streamsPreviewTunnel: Schema.optionalKey(Schema.Number),
   /** Loopback connections served over the direct HTTPS origin path while QUIC was down. */
   directFallbackConnections: Schema.optionalKey(Schema.Number),
+  /** Application bytes carried over QUIC since the tunnel started. */
+  bytesUp: Schema.optionalKey(Schema.Number),
+  bytesDown: Schema.optionalKey(Schema.Number),
+  bytesControl: Schema.optionalKey(Schema.Number),
+  bytesTerminal: Schema.optionalKey(Schema.Number),
+  bytesRealtimeAudio: Schema.optionalKey(Schema.Number),
+  bytesRealtimeMedia: Schema.optionalKey(Schema.Number),
+  bytesPreviewTunnel: Schema.optionalKey(Schema.Number),
+  bytesBulkSnapshot: Schema.optionalKey(Schema.Number),
+  bytesBulkFile: Schema.optionalKey(Schema.Number),
   /** A direct HTTPS/TCP origin forwarder keeps traffic flowing while the QUIC session is down. */
   directFallbackAvailable: Schema.optionalKey(Schema.Boolean),
   /** Error from the most recent failed QUIC re-dial, cleared on reconnect. */

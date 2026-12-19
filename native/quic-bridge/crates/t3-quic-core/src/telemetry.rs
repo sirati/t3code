@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::semantic::TRANSPORT_CLASS_COUNT;
+
 /// 150 points at 2-second cadence = 5 minutes.
 pub const TELEMETRY_5M_CAPACITY: usize = 150;
 /// 120 points at 30-second rollup = 1 hour.
@@ -38,6 +40,13 @@ pub struct TelemetrySample {
     pub delta_video_delivered: u64,
     pub delta_video_dropped: u64,
     pub delta_video_fec_recovered: u64,
+    /// Application bytes per second sent towards the server over QUIC.
+    pub up_bytes_per_sec: u64,
+    /// Application bytes per second received from the server over QUIC.
+    pub down_bytes_per_sec: u64,
+    /// Application bytes per second (both directions) per traffic class, indexed by
+    /// `TransportClass::to_wire_byte()`.
+    pub class_bytes_per_sec: [u64; TRANSPORT_CLASS_COUNT],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,6 +66,9 @@ pub struct TelemetryRawCounters {
     pub video_frames_delivered: u64,
     pub video_frames_dropped: u64,
     pub video_fec_recovered: u64,
+    pub bytes_up_total: u64,
+    pub bytes_down_total: u64,
+    pub class_bytes_total: [u64; TRANSPORT_CLASS_COUNT],
 }
 
 #[derive(Default)]
@@ -79,6 +91,9 @@ struct RollupAccumulator {
     delta_video_delivered: u64,
     delta_video_dropped: u64,
     delta_video_fec_recovered: u64,
+    up_bytes_per_sec_sum: u64,
+    down_bytes_per_sec_sum: u64,
+    class_bytes_per_sec_sum: [u64; TRANSPORT_CLASS_COUNT],
 }
 
 impl RollupAccumulator {
@@ -117,10 +132,22 @@ impl RollupAccumulator {
         self.delta_video_fec_recovered = self
             .delta_video_fec_recovered
             .saturating_add(s.delta_video_fec_recovered);
+        self.up_bytes_per_sec_sum = self.up_bytes_per_sec_sum.saturating_add(s.up_bytes_per_sec);
+        self.down_bytes_per_sec_sum = self
+            .down_bytes_per_sec_sum
+            .saturating_add(s.down_bytes_per_sec);
+        for (acc, v) in self
+            .class_bytes_per_sec_sum
+            .iter_mut()
+            .zip(s.class_bytes_per_sec)
+        {
+            *acc = acc.saturating_add(v);
+        }
     }
 
     fn finish(&mut self) -> TelemetrySample {
         let n = self.count.max(1) as f64;
+        let count = self.count.max(1) as u64;
         let total_video = self.delta_video_delivered + self.delta_video_dropped;
         let video_drop_pct = if total_video > 0 {
             (self.delta_video_dropped as f64 / total_video as f64) * 100.0
@@ -146,6 +173,9 @@ impl RollupAccumulator {
             delta_video_delivered: self.delta_video_delivered,
             delta_video_dropped: self.delta_video_dropped,
             delta_video_fec_recovered: self.delta_video_fec_recovered,
+            up_bytes_per_sec: self.up_bytes_per_sec_sum / count,
+            down_bytes_per_sec: self.down_bytes_per_sec_sum / count,
+            class_bytes_per_sec: self.class_bytes_per_sec_sum.map(|v| v / count),
         };
         *self = Self::default();
         sample
@@ -234,6 +264,18 @@ impl TunnelTelemetryHistory {
             None => (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
         };
 
+        let per_sec = |delta: u64| (delta as f64 / elapsed_secs).round() as u64;
+        let (up_bytes_per_sec, down_bytes_per_sec, class_bytes_per_sec) = match guard.prev.as_ref() {
+            Some(prev) => (
+                per_sec(raw.bytes_up_total.saturating_sub(prev.bytes_up_total)),
+                per_sec(raw.bytes_down_total.saturating_sub(prev.bytes_down_total)),
+                std::array::from_fn(|i| {
+                    per_sec(raw.class_bytes_total[i].saturating_sub(prev.class_bytes_total[i]))
+                }),
+            ),
+            None => (0, 0, [0; TRANSPORT_CLASS_COUNT]),
+        };
+
         let total_video = delta_video_delivered + delta_video_dropped;
         let video_drop_pct = if total_video > 0 {
             (delta_video_dropped as f64 / total_video as f64) * 100.0
@@ -268,6 +310,9 @@ impl TunnelTelemetryHistory {
             delta_video_delivered,
             delta_video_dropped,
             delta_video_fec_recovered,
+            up_bytes_per_sec,
+            down_bytes_per_sec,
+            class_bytes_per_sec,
         };
 
         if guard.samples_5m.len() >= TELEMETRY_5M_CAPACITY {
@@ -314,6 +359,9 @@ impl TunnelTelemetryHistory {
                 delta_video_delivered: guard.rollup.delta_video_delivered,
                 delta_video_dropped: guard.rollup.delta_video_dropped,
                 delta_video_fec_recovered: guard.rollup.delta_video_fec_recovered,
+                up_bytes_per_sec_sum: guard.rollup.up_bytes_per_sec_sum,
+                down_bytes_per_sec_sum: guard.rollup.down_bytes_per_sec_sum,
+                class_bytes_per_sec_sum: guard.rollup.class_bytes_per_sec_sum,
             };
             samples_1h.push(partial.finish());
         }
@@ -347,6 +395,9 @@ mod tests {
                     video_frames_delivered: i * 10,
                     video_frames_dropped: i,
                     video_fec_recovered: i * 2,
+                    bytes_up_total: i * 1_000,
+                    bytes_down_total: i * 4_000,
+                    class_bytes_total: [i * 5_000, 0, 0, 0, 0, 0, 0],
                 },
             );
         }
@@ -356,5 +407,10 @@ mod tests {
         assert_eq!(s1h.len(), 3);
         assert!(s5m.last().unwrap().video_fps > 0.0);
         assert!(s1h[0].redundancy_factor == 2);
+        // 1 000 B up / 4 000 B down per 2 s sample.
+        assert_eq!(s5m.last().unwrap().up_bytes_per_sec, 500);
+        assert_eq!(s5m.last().unwrap().down_bytes_per_sec, 2_000);
+        assert_eq!(s5m.last().unwrap().class_bytes_per_sec[0], 2_500);
+        assert_eq!(s1h[1].down_bytes_per_sec, 2_000);
     }
 }

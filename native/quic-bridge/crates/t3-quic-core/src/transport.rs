@@ -93,14 +93,19 @@ fn build_server_tls(
     Ok(tls)
 }
 
-/// Interactive QUIC client config (offers primary `alpn` first, then `t3-quic/1` fallback).
+/// Interactive QUIC client config. Always offers `t3-quic/2` first, then the requested
+/// `primary_alpn` (if different), then `t3-quic/1`. The server picks by its own preference, so a
+/// stale client-side pin naming `t3-quic/1` (from a server that only advertised v1 back then)
+/// still lands on v2 once the server supports it.
 pub fn build_interactive_client_config(
     expected_fingerprint: [u8; 32],
     primary_alpn: &str,
 ) -> Result<ClientConfig, String> {
-    let mut alpns = vec![primary_alpn.as_bytes().to_vec()];
-    if primary_alpn != LEGACY_ALPN {
-        alpns.push(LEGACY_ALPN.as_bytes().to_vec());
+    let mut alpns = vec![DEFAULT_ALPN.as_bytes().to_vec()];
+    for alpn in [primary_alpn, LEGACY_ALPN] {
+        if !alpns.iter().any(|a| a == alpn.as_bytes()) {
+            alpns.push(alpn.as_bytes().to_vec());
+        }
     }
     let tls = build_pinned_client_tls(expected_fingerprint, alpns)?;
     let mut transport = flaky_transport_config(true, 120, 10);

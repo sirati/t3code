@@ -13,6 +13,9 @@ pub const HEADER_BULK_PRIORITY: &str = "x-t3-bulk-priority";
 pub const HEADER_BULK_COMPRESSION: &str = "x-t3-bulk-compression";
 pub const HEADER_QUIC_BULK_ACTIVE: &str = "x-t3-quic-bulk";
 
+/// Number of [`TransportClass`] variants; per-class arrays are indexed by `to_wire_byte()`.
+pub const TRANSPORT_CLASS_COUNT: usize = 7;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TransportClass {
@@ -256,6 +259,33 @@ pub struct SemanticMetricsSnapshot {
     /// Loopback connections served over the direct HTTPS/TCP origin path because the QUIC
     /// session was down (not counting connections bypassed by a disabled class).
     pub direct_fallback_connections: u64,
+    /// Application bytes sent towards the server over QUIC by the loopback proxy.
+    pub bytes_up: u64,
+    /// Application bytes received from the server over QUIC by the loopback proxy.
+    pub bytes_down: u64,
+    /// Application bytes (both directions) carried over QUIC, per traffic class.
+    pub bytes_control: u64,
+    pub bytes_terminal: u64,
+    pub bytes_realtime_audio: u64,
+    pub bytes_realtime_media: u64,
+    pub bytes_preview_tunnel: u64,
+    pub bytes_bulk_snapshot: u64,
+    pub bytes_bulk_file: u64,
+}
+
+impl SemanticMetricsSnapshot {
+    /// Per-class byte totals indexed by `TransportClass::to_wire_byte()`.
+    pub fn class_bytes(&self) -> [u64; TRANSPORT_CLASS_COUNT] {
+        [
+            self.bytes_control,
+            self.bytes_terminal,
+            self.bytes_realtime_audio,
+            self.bytes_realtime_media,
+            self.bytes_preview_tunnel,
+            self.bytes_bulk_snapshot,
+            self.bytes_bulk_file,
+        ]
+    }
 }
 
 #[derive(Default)]
@@ -266,6 +296,9 @@ pub struct SemanticMetricsAtomic {
     streams_realtime_media: AtomicU64,
     streams_preview_tunnel: AtomicU64,
     direct_fallback_connections: AtomicU64,
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
+    class_bytes: [AtomicU64; TRANSPORT_CLASS_COUNT],
 }
 
 impl SemanticMetricsAtomic {
@@ -295,8 +328,35 @@ impl SemanticMetricsAtomic {
         }
     }
 
+    /// Account application bytes carried over QUIC for `class` (`up` = towards the server).
+    pub fn record_bytes(&self, class: TransportClass, up: u64, down: u64) {
+        let total = up + down;
+        if total == 0 {
+            return;
+        }
+        self.class_bytes[usize::from(class.to_wire_byte())].fetch_add(total, Ordering::Relaxed);
+        if up > 0 {
+            self.bytes_up.fetch_add(up, Ordering::Relaxed);
+        }
+        if down > 0 {
+            self.bytes_down.fetch_add(down, Ordering::Relaxed);
+        }
+    }
+
     pub fn snapshot(&self) -> SemanticMetricsSnapshot {
+        let class = |c: TransportClass| {
+            self.class_bytes[usize::from(c.to_wire_byte())].load(Ordering::Relaxed)
+        };
         SemanticMetricsSnapshot {
+            bytes_up: self.bytes_up.load(Ordering::Relaxed),
+            bytes_down: self.bytes_down.load(Ordering::Relaxed),
+            bytes_control: class(TransportClass::Control),
+            bytes_terminal: class(TransportClass::Terminal),
+            bytes_realtime_audio: class(TransportClass::RealtimeAudio),
+            bytes_realtime_media: class(TransportClass::RealtimeMedia),
+            bytes_preview_tunnel: class(TransportClass::PreviewTunnel),
+            bytes_bulk_snapshot: class(TransportClass::BulkSnapshot),
+            bytes_bulk_file: class(TransportClass::BulkFile),
             streams_control: self.streams_control.load(Ordering::Relaxed),
             streams_terminal: self.streams_terminal.load(Ordering::Relaxed),
             streams_realtime_audio: self.streams_realtime_audio.load(Ordering::Relaxed),

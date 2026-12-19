@@ -20,12 +20,17 @@ use std::collections::HashMap;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tempfile::SpooledTempFile;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::net::TcpStream;
 
 use crate::bulk::{
@@ -82,6 +87,131 @@ pub async fn bridge_quic_and_tcp(
         res
     };
     let _ = tokio::join!(up, down);
+}
+
+/// Meter class value: bytes are held until the class of the connection is known.
+const METER_CLASS_PENDING: u8 = 0xFE;
+/// Meter class value: bytes are not carried over QUIC (direct HTTPS fallback) and not counted.
+const METER_CLASS_OFF: u8 = 0xFF;
+
+/// Attributes application bytes crossing one loopback connection to the traffic class that is
+/// currently using it. Bytes read before the first request head is classified are held and
+/// credited to the first class set; bytes after `stop()` (direct fallback) are dropped.
+#[derive(Clone)]
+pub struct ByteMeter {
+    metrics: Arc<SemanticMetricsAtomic>,
+    class: Arc<AtomicU8>,
+    pending_up: Arc<AtomicU64>,
+}
+
+impl ByteMeter {
+    pub fn new(metrics: Arc<SemanticMetricsAtomic>) -> Self {
+        Self {
+            metrics,
+            class: Arc::new(AtomicU8::new(METER_CLASS_PENDING)),
+            pending_up: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn set_class(&self, class: TransportClass) {
+        let prev = self.class.swap(class.to_wire_byte(), Ordering::Relaxed);
+        if prev == METER_CLASS_PENDING {
+            let held = self.pending_up.swap(0, Ordering::Relaxed);
+            self.metrics.record_bytes(class, held, 0);
+        }
+    }
+
+    pub fn stop(&self) {
+        self.class.store(METER_CLASS_OFF, Ordering::Relaxed);
+        self.pending_up.store(0, Ordering::Relaxed);
+    }
+
+    fn record(&self, up: u64, down: u64) {
+        match self.class.load(Ordering::Relaxed) {
+            METER_CLASS_OFF => {}
+            METER_CLASS_PENDING => {
+                self.pending_up.fetch_add(up, Ordering::Relaxed);
+            }
+            wire => self
+                .metrics
+                .record_bytes(TransportClass::from_wire_byte(wire), up, down),
+        }
+    }
+}
+
+/// Loopback socket half that reports bytes to a [`ByteMeter`]: reads count as upload (app to
+/// server), writes as download.
+pub struct Metered<T> {
+    inner: T,
+    meter: ByteMeter,
+}
+
+impl<T> Metered<T> {
+    pub fn new(inner: T, meter: ByteMeter) -> Self {
+        Self { inner, meter }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let n = buf.filled().len() - before;
+            if n > 0 {
+                self.meter.record(n as u64, 0);
+            }
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res
+            && *n > 0
+        {
+            self.meter.record(0, *n as u64);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+type MeteredRead = Metered<tokio::net::tcp::OwnedReadHalf>;
+type MeteredWrite = Metered<tokio::net::tcp::OwnedWriteHalf>;
+
+/// Client-side raw splice of a loopback connection onto a `t3-quic/1` (legacy) stream, with
+/// the bytes accounted to `class`.
+pub async fn bridge_quic_and_tcp_metered(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    tcp: TcpStream,
+    metrics: Arc<SemanticMetricsAtomic>,
+    class: TransportClass,
+) {
+    let _ = tcp.set_nodelay(true);
+    let meter = ByteMeter::new(metrics);
+    meter.set_class(class);
+    let (tcp_r, tcp_w) = tcp.into_split();
+    let reader = BufReader::with_capacity(IO_CHUNK_BYTES, Metered::new(tcp_r, meter.clone()));
+    bridge_buffered_and_quic(reader, Metered::new(tcp_w, meter), send, recv).await;
 }
 
 #[derive(Debug, Clone)]
@@ -608,12 +738,15 @@ pub async fn bridge_tcp_to_direct(fallback_addr: SocketAddr, tcp: TcpStream) {
     bridge_buffered_and_direct_tcp(fallback_addr, &[], reader, tcp_w).await;
 }
 
-async fn bridge_buffered_and_direct_tcp(
+async fn bridge_buffered_and_direct_tcp<R, W>(
     fallback_addr: SocketAddr,
     first_raw: &[u8],
-    mut reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
-    mut tcp_w: tokio::net::tcp::OwnedWriteHalf,
-) {
+    mut reader: BufReader<R>,
+    mut tcp_w: W,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let Ok(mut upstream) = TcpStream::connect(fallback_addr).await else {
         return;
     };
@@ -641,6 +774,19 @@ async fn bridge_buffered_and_direct_tcp(
     let _ = tokio::join!(c2s, s2c);
 }
 
+/// Hand a metered loopback connection to the direct HTTPS fallback; its bytes are not QUIC
+/// traffic and are not counted.
+async fn bridge_metered_to_direct(
+    fallback_addr: SocketAddr,
+    first_raw: &[u8],
+    reader: BufReader<MeteredRead>,
+    tcp_w: MeteredWrite,
+    meter: &ByteMeter,
+) {
+    meter.stop();
+    bridge_buffered_and_direct_tcp(fallback_addr, first_raw, reader, tcp_w).await;
+}
+
 /// Handle an incoming local loopback TCP connection on the **client** side with semantic routing.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_client_tcp_v2(
@@ -654,8 +800,10 @@ pub async fn handle_client_tcp_v2(
     tcp: TcpStream,
 ) {
     let _ = tcp.set_nodelay(true);
-    let (tcp_r, mut tcp_w) = tcp.into_split();
-    let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, tcp_r);
+    let meter = ByteMeter::new(Arc::clone(&semantic_metrics));
+    let (tcp_r, tcp_w) = tcp.into_split();
+    let mut tcp_w = Metered::new(tcp_w, meter.clone());
+    let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, Metered::new(tcp_r, meter.clone()));
 
     let first_chunk = match reader.fill_buf().await {
         Ok(b) if !b.is_empty() => b.to_vec(),
@@ -666,6 +814,7 @@ pub async fn handle_client_tcp_v2(
         if let Ok((mut send, recv)) = conn.open_bi().await {
             let class = TransportClass::Control;
             semantic_metrics.record_stream(class);
+            meter.set_class(class);
             let _ = send.set_priority(class.quic_stream_priority());
             if send
                 .write_all(&[STREAM_KIND_RAW_TCP, class.to_wire_byte()])
@@ -677,7 +826,7 @@ pub async fn handle_client_tcp_v2(
             bridge_buffered_and_quic(reader, tcp_w, send, recv).await;
         } else if let Some(fallback_addr) = direct_fallback_addr {
             semantic_metrics.record_direct_fallback();
-            bridge_buffered_and_direct_tcp(fallback_addr, &[], reader, tcp_w).await;
+            bridge_metered_to_direct(fallback_addr, &[], reader, tcp_w, &meter).await;
         }
         return;
     }
@@ -691,6 +840,7 @@ pub async fn handle_client_tcp_v2(
         if let Ok((mut send, recv)) = conn.open_bi().await {
             let class = TransportClass::Control;
             semantic_metrics.record_stream(class);
+            meter.set_class(class);
             let _ = send.set_priority(class.quic_stream_priority());
             if send
                 .write_all(&[STREAM_KIND_RAW_TCP, class.to_wire_byte()])
@@ -705,7 +855,7 @@ pub async fn handle_client_tcp_v2(
             bridge_buffered_and_quic(reader, tcp_w, send, recv).await;
         } else if let Some(fallback_addr) = direct_fallback_addr {
             semantic_metrics.record_direct_fallback();
-            bridge_buffered_and_direct_tcp(fallback_addr, &first_raw, reader, tcp_w).await;
+            bridge_metered_to_direct(fallback_addr, &first_raw, reader, tcp_w, &meter).await;
         }
         return;
     };
@@ -713,7 +863,7 @@ pub async fn handle_client_tcp_v2(
     let first_class = first_parsed.effective_request_class();
     let first_disabled = disabled_classes.is_disabled(first_class);
     if first_disabled && let Some(fallback_addr) = direct_fallback_addr {
-        bridge_buffered_and_direct_tcp(fallback_addr, &first_parsed.raw, reader, tcp_w).await;
+        bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter).await;
         return;
     }
     let is_passthrough = first_parsed.is_upgrade
@@ -735,6 +885,7 @@ pub async fn handle_client_tcp_v2(
             && let Some(router) = video_router
         {
             semantic_metrics.record_stream(first_class);
+            meter.set_class(first_class);
             let _ = client_handle_preview_video_ws(
                 conn,
                 router,
@@ -748,6 +899,7 @@ pub async fn handle_client_tcp_v2(
         }
         if let Ok((mut send, recv)) = conn.open_bi().await {
             semantic_metrics.record_stream(first_class);
+            meter.set_class(first_class);
             let _ = send.set_priority(first_class.quic_stream_priority());
             if send
                 .write_all(&[STREAM_KIND_RAW_TCP, first_class.to_wire_byte()])
@@ -762,7 +914,8 @@ pub async fn handle_client_tcp_v2(
             bridge_buffered_and_quic(reader, tcp_w, send, recv).await;
         } else if let Some(fallback_addr) = direct_fallback_addr {
             semantic_metrics.record_direct_fallback();
-            bridge_buffered_and_direct_tcp(fallback_addr, &first_parsed.raw, reader, tcp_w).await;
+            bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter)
+                .await;
         }
         return;
     }
@@ -770,7 +923,8 @@ pub async fn handle_client_tcp_v2(
     let Ok((mut send, mut recv)) = conn.open_bi().await else {
         if let Some(fallback_addr) = direct_fallback_addr {
             semantic_metrics.record_direct_fallback();
-            bridge_buffered_and_direct_tcp(fallback_addr, &first_parsed.raw, reader, tcp_w).await;
+            bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter)
+                .await;
         }
         return;
     };
@@ -785,10 +939,11 @@ pub async fn handle_client_tcp_v2(
         let req_disabled = disabled_classes.is_disabled(req_class);
         if req_disabled && let Some(fallback_addr) = direct_fallback_addr {
             let _ = send.finish();
-            bridge_buffered_and_direct_tcp(fallback_addr, &req.raw, reader, tcp_w).await;
+            bridge_metered_to_direct(fallback_addr, &req.raw, reader, tcp_w, &meter).await;
             return;
         }
         semantic_metrics.record_stream(req_class);
+        meter.set_class(req_class);
         let _ = send.set_priority(req_class.quic_stream_priority());
         let effective_bulk = if req_disabled {
             None
@@ -836,6 +991,7 @@ pub async fn handle_client_tcp_v2(
             let _ = send.finish();
             if let Ok((mut raw_send, raw_recv)) = conn.open_bi().await {
                 semantic_metrics.record_stream(next_class);
+                meter.set_class(next_class);
                 let _ = raw_send.set_priority(next_class.quic_stream_priority());
                 if raw_send
                     .write_all(&[STREAM_KIND_RAW_TCP, next_class.to_wire_byte()])
@@ -859,12 +1015,15 @@ pub async fn handle_client_tcp_v2(
     let _ = tcp_w.shutdown().await;
 }
 
-async fn bridge_buffered_and_quic(
-    mut reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
-    mut tcp_w: tokio::net::tcp::OwnedWriteHalf,
+async fn bridge_buffered_and_quic<R, W>(
+    mut reader: BufReader<R>,
+    mut tcp_w: W,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-) {
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let buffered = reader.buffer().to_vec();
     if !buffered.is_empty() {
         if send.write_all(&buffered).await.is_err() {

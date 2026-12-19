@@ -538,6 +538,28 @@ const layerCapabilities = Layer.effectContext(
     };
 
     const rememberedQuicCapabilities = readPersistedQuicPins();
+    const sameQuicPin = (a: QuicTransportCapability, b: QuicTransportCapability) =>
+      a.port === b.port && a.fingerprintSha256 === b.fingerprintSha256 && a.alpn === b.alpn;
+    // Re-read the server's advertised QUIC capability over HTTPS and update the stored pin.
+    // A changed pin takes effect on the next resolve; the live tunnel keeps running.
+    const refreshQuicPin = (httpBaseUrl: string, current: QuicTransportCapability) =>
+      fetchRemoteEnvironmentDescriptor({ httpBaseUrl, timeoutMs: 5_000 }).pipe(
+        Effect.provide(FetchHttpClient.layer),
+        Effect.map((descriptor) => {
+          const advertised = descriptor.capabilities.quicTransport;
+          if (advertised === undefined) {
+            if (rememberedQuicCapabilities.delete(httpBaseUrl)) {
+              writePersistedQuicPins(rememberedQuicCapabilities);
+            }
+            return;
+          }
+          if (!sameQuicPin(current, advertised)) {
+            rememberedQuicCapabilities.set(httpBaseUrl, advertised);
+            writePersistedQuicPins(rememberedQuicCapabilities);
+          }
+        }),
+        Effect.ignore,
+      );
     const quicGateway = {
       resolve: Effect.fn("web.connectionPlatform.quic.resolve")(function* (input: {
         readonly httpBaseUrl: string;
@@ -583,6 +605,10 @@ const layerCapabilities = Layer.effectContext(
         if (savedPin !== undefined) {
           const direct = yield* dialWithCapability(savedPin);
           if (direct !== null) {
+            // Refresh the pin over HTTPS in the background: a pin saved while the server only
+            // spoke t3-quic/1 (or before a port/cert change) would otherwise stick forever,
+            // because a successful dial never re-reads the descriptor.
+            yield* refreshQuicPin(input.httpBaseUrl, savedPin).pipe(Effect.forkDetach);
             return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
               httpBaseUrl: direct.localHttpBaseUrl,
               wsBaseUrl: direct.localWsBaseUrl,
@@ -610,12 +636,7 @@ const layerCapabilities = Layer.effectContext(
         rememberedQuicCapabilities.set(input.httpBaseUrl, advertised);
         writePersistedQuicPins(rememberedQuicCapabilities);
 
-        if (
-          savedPin !== undefined &&
-          savedPin.port === advertised.port &&
-          savedPin.fingerprintSha256 === advertised.fingerprintSha256 &&
-          savedPin.alpn === advertised.alpn
-        ) {
+        if (savedPin !== undefined && sameQuicPin(savedPin, advertised)) {
           // Same pin already failed above (e.g. UDP blocked); stay on HTTPS.
           return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
         }

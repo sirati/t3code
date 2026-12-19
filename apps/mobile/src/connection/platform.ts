@@ -223,6 +223,31 @@ const layerCapabilities = Layer.effectContext(
               if (saved !== undefined) {
                 const direct = yield* dial(saved);
                 if (direct !== null) {
+                  // Refresh the stored pin over HTTPS in the background so a pin saved while
+                  // the server only spoke t3-quic/1 (or before a port/cert change) gets updated.
+                  yield* fetchRemoteEnvironmentDescriptor({
+                    httpBaseUrl: input.httpBaseUrl,
+                    timeoutMs: 5_000,
+                  }).pipe(
+                    Effect.provide(FetchHttpClient.layer),
+                    Effect.flatMap((fresh) => {
+                      const advertised = fresh.capabilities.quicTransport;
+                      if (advertised === undefined) {
+                        return savedPins.delete(input.httpBaseUrl) ? persistPins() : Effect.void;
+                      }
+                      if (
+                        advertised.port === saved.port &&
+                        advertised.fingerprintSha256 === saved.fingerprintSha256 &&
+                        advertised.alpn === saved.alpn
+                      ) {
+                        return Effect.void;
+                      }
+                      savedPins.set(input.httpBaseUrl, advertised);
+                      return persistPins();
+                    }),
+                    Effect.ignore,
+                    Effect.forkDetach,
+                  );
                   return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
                     httpBaseUrl: direct.localHttpBaseUrl,
                     wsBaseUrl: direct.localWsBaseUrl,

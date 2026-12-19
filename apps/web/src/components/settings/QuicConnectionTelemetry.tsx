@@ -7,6 +7,34 @@ import { T, useGT } from "gt-react";
 import { useEffect, useRef, useState } from "react";
 
 import { Switch } from "../ui/switch";
+import {
+  buildAreaPolygon,
+  buildPolyline,
+  classRate,
+  FAST_SAMPLE_INTERVAL_MS,
+  FAST_WINDOW_MS,
+  formatTickOffset,
+  GRAPH_HEIGHT,
+  GRAPH_HOVER_FAST_DELAY_MS,
+  GRAPH_HOVER_REST_DELAY_MS,
+  GRAPH_VELOCITY_WINDOW_MS,
+  GRAPH_WIDTH,
+  GraphHoverGroup,
+  nearestSampleIndex,
+  PAD_BOTTOM,
+  PAD_LEFT,
+  PAD_RIGHT,
+  PAD_TOP,
+  PLOT_H,
+  PLOT_W,
+  type PointerSample,
+  predictStaysInside,
+  SLOW_BUCKET_SPAN_MS,
+  SLOW_WINDOW_MS,
+  timeDomain,
+  timeTickOffsets,
+  xForTime,
+} from "./quicTelemetryGraph";
 
 type TelemetryChartMode = "health" | "throughput" | "activity";
 
@@ -24,11 +52,36 @@ interface TrafficClassRow {
   readonly enabled: boolean;
 }
 
+const LEGACY_ALPN = "t3-quic/1";
+
+// Wire class order of `classBytesPerSec` (see DesktopQuicTelemetrySample).
+const CLASS_IDX_CONTROL = 0;
+const CLASS_IDX_TERMINAL = 1;
+const CLASS_IDX_REALTIME_AUDIO = 2;
+const CLASS_IDX_REALTIME_MEDIA = 3;
+const CLASS_IDX_PREVIEW_TUNNEL = 4;
+const CLASS_IDX_BULK_SNAPSHOT = 5;
+const CLASS_IDX_BULK_FILE = 6;
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function formatRate(bytesPerSec: number): string {
+  return `${formatBytes(Math.round(bytesPerSec))}/s`;
+}
+
+/** Compact byte-rate label for the narrow y axis ("850B", "12K", "3.4M"). */
+function formatRateAxis(bytesPerSec: number): string {
+  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)}B`;
+  if (bytesPerSec < 1024 * 1024) {
+    const k = bytesPerSec / 1024;
+    return `${k < 10 ? k.toFixed(1) : k.toFixed(0)}K`;
+  }
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)}M`;
 }
 
 function formatClock(tsMs: number): string {
@@ -52,6 +105,13 @@ function toneClasses(tone: TypeHealthTone): string {
   }
 }
 
+function isLegacySession(tunnel: DesktopQuicTunnelStatus | null): boolean {
+  return tunnel?.negotiatedAlpn === LEGACY_ALPN;
+}
+
+// Health is judged on loss and on how much redundancy the link currently needs. RTT is not a
+// health signal: it is set by distance (Germany to Taiwan is ~320 ms on a perfect path), so a
+// long but stable path is healthy.
 function computeOverallHealth(
   tunnel: DesktopQuicTunnelStatus,
   gt: GtFn,
@@ -65,10 +125,10 @@ function computeOverallHealth(
       : { label: gt`Reconnecting`, tone: "offline" };
   }
   const lossPct = Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100;
-  if (lossPct >= 15 || tunnel.rttMs >= 300) {
+  if (lossPct >= 15) {
     return { label: gt`Lossy`, tone: "degraded" };
   }
-  if (lossPct >= 2 || tunnel.redundancyFactor > 1 || tunnel.rttMs >= 140) {
+  if (lossPct >= 2 || tunnel.redundancyFactor > 1) {
     return {
       label: gt`Protected ${{ factor: tunnel.redundancyFactor }}x`,
       tone: "guarded",
@@ -85,6 +145,9 @@ function buildTrafficClassRows(
   const connected = tunnel?.connected ?? false;
   // While QUIC is down the tunnel splices loopback traffic onto the direct HTTPS origin path.
   const onDirectFallback = tunnel !== null && !connected && tunnel.directFallbackAvailable === true;
+  // A t3-quic/1 server (older bridge build) has no per-type routing, datagrams or bulk sidecar:
+  // every loopback connection is spliced raw onto one QUIC stream and counted as control.
+  const legacy = connected && isLegacySession(tunnel);
   const disconnectedHealth = (): { label: string; tone: TypeHealthTone } =>
     onDirectFallback
       ? { label: gt`HTTPS fallback`, tone: "degraded" }
@@ -106,18 +169,25 @@ function buildTrafficClassRows(
   const videoFec = tunnel?.videoFecRecovered ?? 0;
   const videoTotal = videoDelivered + videoDropped;
   const videoDropPct = videoTotal > 0 ? (videoDropped / videoTotal) * 100 : 0;
+  const bytes = (value: number | undefined) => formatBytes(value ?? 0);
 
   const interactiveHealth = (): { label: string; tone: TypeHealthTone } => {
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return disconnectedHealth();
-    if (lossPct >= 15 || rttMs >= 280) return { label: gt`Degraded`, tone: "degraded" };
+    if (lossPct >= 15) return { label: gt`Lossy`, tone: "degraded" };
     if (dup > 1 || lossPct >= 2) return { label: gt`Dup ${{ factor: dup }}x`, tone: "guarded" };
     return { label: gt`Healthy`, tone: "healthy" };
+  };
+
+  const legacyRoutedHealth = (): { label: string; tone: TypeHealthTone } => {
+    const base = interactiveHealth();
+    return base.tone === "healthy" ? { label: gt`Raw stream`, tone: "guarded" } : base;
   };
 
   const videoHealth = (): { label: string; tone: TypeHealthTone } => {
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return disconnectedHealth();
+    if (legacy) return { label: gt`No datagrams`, tone: "guarded" };
     if (videoTotal > 0 && videoDropPct >= 15) return { label: gt`Dropping`, tone: "degraded" };
     if (videoFec > 0 || (videoTotal > 0 && videoDropPct >= 3)) {
       return { label: gt`FEC Active`, tone: "guarded" };
@@ -128,15 +198,21 @@ function buildTrafficClassRows(
   const bulkHealth = (): { label: string; tone: TypeHealthTone } => {
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return disconnectedHealth();
-    if (!bulkReady) return { label: gt`Stream Fallback`, tone: "guarded" };
+    if (legacy) return { label: gt`No sidecar`, tone: "guarded" };
+    if (!bulkReady) return { label: gt`Sidecar reconnecting`, tone: "guarded" };
     if (lossPct >= 20) return { label: gt`Heavy FEC`, tone: "degraded" };
     if (mdsParities > 0 || lossPct >= 3) return { label: gt`MDS FEC Active`, tone: "guarded" };
     return { label: gt`${{ lanes: bulkDepth }} Lanes Ready`, tone: "healthy" };
   };
 
   const ctrlH = interactiveHealth();
+  const routedH = legacy ? legacyRoutedHealth() : ctrlH;
   const vidH = videoHealth();
   const blkH = bulkHealth();
+  const legacyDelivery = gt`t3-quic/1 raw stream · server has no per-type routing`;
+  const bulkFallbackDelivery = legacy
+    ? legacyDelivery
+    : gt`HTTP over QUIC stream (bulk sidecar reconnecting)`;
 
   const applyDisabled = (row: Omit<TrafficClassRow, "enabled">): TrafficClassRow => {
     const enabled = !disabledSet.has(row.id);
@@ -158,79 +234,83 @@ function buildTrafficClassRows(
     {
       id: "control",
       name: gt`Control`,
-      delivery: gt`t3-quic/2 stream P100 · adaptive ${{ factor: dup }}x dup`,
+      delivery: legacy
+        ? gt`t3-quic/1 raw stream · adaptive ${{ factor: dup }}x dup`
+        : gt`t3-quic/2 stream P100 · adaptive ${{ factor: dup }}x dup`,
       healthLabel: ctrlH.label,
       healthTone: ctrlH.tone,
       detail: tunnel
-        ? gt`${{ count: tunnel.streamsControl ?? 0 }} streams · ${{ rtt: rttMs.toFixed(0) }} ms RTT`
+        ? gt`${{ count: tunnel.streamsControl ?? 0 }} streams · ${{ size: bytes(tunnel.bytesControl) }} · ${{ rtt: rttMs.toFixed(0) }} ms RTT`
         : gt`RPC & orchestration`,
     },
     {
       id: "terminal",
       name: gt`Terminal`,
-      delivery: gt`Dedicated /api/terminals/ws P85 · isolated from /ws`,
-      healthLabel: ctrlH.label,
-      healthTone: ctrlH.tone,
+      delivery: legacy ? legacyDelivery : gt`Dedicated /api/terminals/ws P85 · isolated from /ws`,
+      healthLabel: routedH.label,
+      healthTone: routedH.tone,
       detail: tunnel
-        ? gt`${{ count: tunnel.streamsTerminal ?? 0 }} sessions · zero /ws HoL`
+        ? gt`${{ count: tunnel.streamsTerminal ?? 0 }} sessions · ${{ size: bytes(tunnel.bytesTerminal) }}`
         : gt`Interactive PTY sockets`,
     },
     {
       id: "realtime-audio",
       name: gt`Realtime Audio`,
-      delivery: gt`QUIC stream P80 · adaptive ${{ factor: dup }}x dup`,
-      healthLabel: ctrlH.label,
-      healthTone: ctrlH.tone,
+      delivery: legacy ? legacyDelivery : gt`QUIC stream P80 · adaptive ${{ factor: dup }}x dup`,
+      healthLabel: routedH.label,
+      healthTone: routedH.tone,
       detail: tunnel
-        ? gt`${{ count: tunnel.streamsRealtimeAudio ?? 0 }} streams`
+        ? gt`${{ count: tunnel.streamsRealtimeAudio ?? 0 }} streams · ${{ size: bytes(tunnel.bytesRealtimeAudio) }}`
         : gt`Live voice streams`,
     },
     {
       id: "realtime-media",
       name: gt`Realtime Video`,
-      delivery: gt`Unreliable QUIC DATAGRAMs · 25% XOR FEC · stale-frame drop`,
+      delivery: legacy
+        ? legacyDelivery
+        : gt`Unreliable QUIC DATAGRAMs · 25% XOR FEC · stale-frame drop`,
       healthLabel: vidH.label,
       healthTone: vidH.tone,
       detail: tunnel
         ? videoTotal > 0
           ? gt`${{ delivered: videoDelivered }} ok · ${{ fec: videoFec }} FEC · ${{ dropped: videoDropped }} drop (${{ pct: videoDropPct.toFixed(1) }}%)`
-          : gt`${{ count: tunnel.streamsRealtimeMedia ?? 0 }} streams · 0-RTT FEC ready`
+          : gt`${{ count: tunnel.streamsRealtimeMedia ?? 0 }} streams · ${{ size: bytes(tunnel.bytesRealtimeMedia) }}`
         : gt`Live preview video frames`,
     },
     {
       id: "preview-tunnel",
       name: gt`Preview Tunnel`,
-      delivery: gt`QUIC stream P25 · ordered local dev TCP`,
-      healthLabel: ctrlH.label,
-      healthTone: ctrlH.tone,
+      delivery: legacy ? legacyDelivery : gt`QUIC stream P25 · ordered local dev TCP`,
+      healthLabel: routedH.label,
+      healthTone: routedH.tone,
       detail: tunnel
-        ? gt`${{ count: tunnel.streamsPreviewTunnel ?? 0 }} tunnels`
+        ? gt`${{ count: tunnel.streamsPreviewTunnel ?? 0 }} tunnels · ${{ size: bytes(tunnel.bytesPreviewTunnel) }}`
         : gt`Forwarded dev ports`,
     },
     {
       id: "bulk-snapshot",
       name: gt`Bulk Snapshot`,
       delivery:
-        !tunnel || bulkReady
+        !tunnel || (bulkReady && !legacy)
           ? gt`t3-quic-bulk/1 P0 express · Zstd · GF(2^8) MDS FEC`
-          : gt`HTTP stream fallback (bulk sidecar reconnecting)`,
+          : bulkFallbackDelivery,
       healthLabel: blkH.label,
       healthTone: blkH.tone,
       detail: tunnel
-        ? gt`${{ p0: bulkP0 }} P0 express · ${{ batches: bulkBatches }} DAG batches · ${{ mbps: (tunnel.bulkGoodputMbps ?? 0).toFixed(1) }} Mbps`
+        ? gt`${{ p0: bulkP0 }} P0 express · ${{ batches: bulkBatches }} DAG batches · ${{ size: bytes(tunnel.bytesBulkSnapshot) }}`
         : gt`Diffs, scrollback & git state`,
     },
     {
       id: "bulk-file",
       name: gt`Bulk File`,
       delivery:
-        !tunnel || bulkReady
+        !tunnel || (bulkReady && !legacy)
           ? gt`t3-quic-bulk/1 P1/P2 · direct-to-disk · MIME Zstd/raw`
-          : gt`HTTP stream fallback (bulk sidecar reconnecting)`,
+          : bulkFallbackDelivery,
       healthLabel: blkH.label,
       healthTone: blkH.tone,
       detail: tunnel
-        ? gt`${{ total: bulkSent + bulkRecv }} objects (${{ direct: directFiles }} direct) · ${{ size: formatBytes(bulkBytes) }}`
+        ? gt`${{ total: bulkSent + bulkRecv }} objects (${{ direct: directFiles }} direct) · ${{ size: formatBytes(tunnel.bytesBulkFile ?? bulkBytes) }}`
         : gt`Attachments, files & updates`,
     },
   ];
@@ -238,137 +318,158 @@ function buildTrafficClassRows(
   return rawRows.map(applyDisabled);
 }
 
-function buildPolyline(
-  values: readonly number[],
-  maxVal: number,
-  width: number,
-  height: number,
-  padLeft: number,
-  padRight: number,
-  padTop: number,
-  padBottom: number,
-): string {
-  if (values.length === 0) return "";
-  const plotW = Math.max(1, width - padLeft - padRight);
-  const plotH = Math.max(1, height - padTop - padBottom);
-  const denom = Math.max(1, values.length - 1);
-  const scaleMax = Math.max(maxVal, 1e-6);
-  return values
-    .map((v, i) => {
-      const x = values.length === 1 ? padLeft + plotW : padLeft + (i / denom) * plotW;
-      const clamped = Math.max(0, Math.min(v, scaleMax));
-      const y = padTop + plotH - (clamped / scaleMax) * plotH;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
-}
-
-function buildAreaPolygon(
-  values: readonly number[],
-  maxVal: number,
-  width: number,
-  height: number,
-  padLeft: number,
-  padRight: number,
-  padTop: number,
-  padBottom: number,
-): string {
-  if (values.length < 2) return "";
-  const line = buildPolyline(values, maxVal, width, height, padLeft, padRight, padTop, padBottom);
-  const baseY = (height - padBottom).toFixed(1);
-  const rightX = (width - padRight).toFixed(1);
-  const leftX = padLeft.toFixed(1);
-  return `${leftX},${baseY} ${line} ${rightX},${baseY}`;
-}
-
 interface TelemetryGraphProps {
   readonly title: string;
   readonly spanLabel: string;
-  readonly xTicks: readonly string[];
   readonly samples: readonly DesktopQuicTelemetrySample[];
+  readonly windowMs: number;
   readonly mode: TelemetryChartMode;
+  readonly hoverGroup: GraphHoverGroup;
 }
 
-// Pointer must rest on a graph this long before the crosshair and readout appear,
-// so sweeping the cursor across the Labs panel does not flash readouts.
-const GRAPH_HOVER_DELAY_MS = 500;
-
-function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGraphProps) {
+function TelemetryGraph({
+  title,
+  spanLabel,
+  samples,
+  windowMs,
+  mode,
+  hoverGroup,
+}: TelemetryGraphProps) {
   const gt = useGT();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [owner] = useState(() => Symbol("telemetry-graph"));
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoverTimerKindRef = useRef<"fast" | "rest" | null>(null);
+  const fastSinceRef = useRef<number | null>(null);
   const pendingHoverIdxRef = useRef<number | null>(null);
   const hoverArmedRef = useRef(false);
+  const trailRef = useRef<PointerSample[]>([]);
 
   const clearHoverTimer = () => {
     if (hoverTimerRef.current !== null) {
       clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = null;
     }
+    hoverTimerKindRef.current = null;
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the pending hover-delay timer on unmount
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels pending hover timers and this graph's lingering readout on unmount
   useEffect(
     () => () => {
       if (hoverTimerRef.current !== null) clearTimeout(hoverTimerRef.current);
+      hoverGroup.release(owner);
     },
-    [],
+    [hoverGroup, owner],
   );
 
-  const handleHoverMove = (idx: number) => {
+  const arm = () => {
+    clearHoverTimer();
+    fastSinceRef.current = null;
+    hoverArmedRef.current = true;
+    setHoverIdx(pendingHoverIdxRef.current);
+  };
+
+  const scheduleArm = (kind: "fast" | "rest", delayMs: number) => {
+    clearHoverTimer();
+    hoverTimerKindRef.current = kind;
+    hoverTimerRef.current = setTimeout(
+      () => {
+        hoverTimerRef.current = null;
+        hoverTimerKindRef.current = null;
+        arm();
+      },
+      Math.max(0, delayMs),
+    );
+  };
+
+  const handleHoverMove = (
+    idx: number,
+    clientX: number,
+    clientY: number,
+    now: number,
+    rect: DOMRect,
+  ) => {
     pendingHoverIdxRef.current = idx;
     if (hoverArmedRef.current) {
       setHoverIdx(idx);
       return;
     }
-    // Restart the dwell timer on every move until the pointer has rested for the full delay.
-    clearHoverTimer();
-    hoverTimerRef.current = setTimeout(() => {
-      hoverTimerRef.current = null;
-      hoverArmedRef.current = true;
-      setHoverIdx(pendingHoverIdxRef.current);
-    }, GRAPH_HOVER_DELAY_MS);
+    // A sibling graph in this row is still showing its readout: take it over without a dwell.
+    if (hoverGroup.takeOver(owner)) {
+      arm();
+      return;
+    }
+    const trail = trailRef.current;
+    trail.push({ x: clientX, y: clientY, t: now });
+    while (trail.length > 1 && now - (trail[0]?.t ?? now) > GRAPH_VELOCITY_WINDOW_MS) trail.shift();
+
+    if (predictStaysInside(trail, rect)) {
+      // Pointer is slow or heading inward: show after a short dwell counted from when that
+      // became true. Keep an already scheduled fast timer instead of restarting it per move.
+      if (fastSinceRef.current === null) fastSinceRef.current = now;
+      if (hoverTimerKindRef.current !== "fast") {
+        scheduleArm("fast", fastSinceRef.current + GRAPH_HOVER_FAST_DELAY_MS - now);
+      }
+      return;
+    }
+    // Pointer is sweeping out of the graph: only show once it comes to rest.
+    fastSinceRef.current = null;
+    scheduleArm("rest", GRAPH_HOVER_REST_DELAY_MS);
   };
 
   const handleHoverLeave = () => {
     clearHoverTimer();
-    hoverArmedRef.current = false;
+    fastSinceRef.current = null;
+    trailRef.current = [];
     pendingHoverIdxRef.current = null;
+    if (hoverArmedRef.current) {
+      hoverArmedRef.current = false;
+      hoverGroup.startLinger(owner, () => setHoverIdx(null));
+      return;
+    }
     setHoverIdx(null);
   };
-  const width = 460;
-  const height = 112;
-  const padLeft = 34;
-  const padRight = 10;
-  const padTop = 10;
-  const padBottom = 18;
 
-  const rttValues = samples.map((s) => s.rttMs);
-  const lossValues = samples.map((s) => s.lossPct);
-  const dupValues = samples.map((s) => s.redundancyFactor);
-  const goodputValues = samples.map((s) => s.bulkGoodputMbps);
-  const fpsValues = samples.map((s) => s.videoFps);
-  const interactiveActivity = samples.map(
-    (s) => s.deltaControl + s.deltaTerminal + s.deltaRealtimeAudio,
+  const domain = timeDomain(samples, windowMs);
+  const visible = domain === null ? [] : samples.filter((s) => s.tsMs >= domain.startMs);
+
+  const rttValues = visible.map((s) => s.rttMs);
+  const lossValues = visible.map((s) => s.lossPct);
+  const dupValues = visible.map((s) => s.redundancyFactor);
+  const downValues = visible.map((s) => s.downBytesPerSec ?? 0);
+  const upValues = visible.map((s) => s.upBytesPerSec ?? 0);
+  const interactiveRates = visible.map(
+    (s) =>
+      classRate(s, CLASS_IDX_CONTROL) +
+      classRate(s, CLASS_IDX_TERMINAL) +
+      classRate(s, CLASS_IDX_REALTIME_AUDIO),
   );
-  const bulkActivity = samples.map((s) => s.deltaBulkTransfers);
-  const videoActivity = samples.map((s) => s.deltaVideoDelivered + s.deltaVideoDropped);
+  const previewRates = visible.map((s) => classRate(s, CLASS_IDX_PREVIEW_TUNNEL));
+  const bulkRates = visible.map(
+    (s) => classRate(s, CLASS_IDX_BULK_SNAPSHOT) + classRate(s, CLASS_IDX_BULK_FILE),
+  );
+  const videoRates = visible.map((s) => classRate(s, CLASS_IDX_REALTIME_MEDIA));
 
   const maxRtt = Math.max(50, ...rttValues) * 1.15;
   const maxLoss = Math.max(10, ...lossValues) * 1.15;
-  const maxGoodput = Math.max(5, ...goodputValues) * 1.15;
-  const maxFps = Math.max(15, ...fpsValues) * 1.15;
-  const maxActivity = Math.max(4, ...interactiveActivity, ...bulkActivity, ...videoActivity) * 1.15;
+  const maxThroughput = Math.max(1024, ...downValues, ...upValues) * 1.15;
+  const maxActivity =
+    Math.max(512, ...interactiveRates, ...previewRates, ...bulkRates, ...videoRates) * 1.15;
 
   const primaryLabel =
     mode === "health"
       ? `${maxRtt.toFixed(0)}ms`
-      : mode === "throughput"
-        ? `${maxGoodput.toFixed(0)}M`
-        : `${Math.ceil(maxActivity)}`;
+      : formatRateAxis(mode === "throughput" ? maxThroughput : maxActivity);
 
   const hovered =
-    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < samples.length ? samples[hoverIdx] : undefined;
+    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < visible.length ? visible[hoverIdx] : undefined;
+  const spanMs = domain === null ? 0 : domain.endMs - domain.startMs;
+  const tickOffsets = timeTickOffsets(spanMs);
+
+  const line = (values: readonly number[], maxVal: number) =>
+    domain === null ? "" : buildPolyline(visible, values, maxVal, domain);
+  const area = (values: readonly number[], maxVal: number) =>
+    domain === null ? "" : buildAreaPolygon(visible, values, maxVal, domain);
 
   return (
     <div className="rounded-md border border-border/50 bg-background/60 p-2.5">
@@ -397,11 +498,11 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
             <>
               <span className="inline-flex items-center gap-1">
                 <span className="inline-block size-2 rounded-full bg-success" />
-                <T>Bulk Mbps</T>
+                <T>Down B/s</T>
               </span>
               <span className="inline-flex items-center gap-1">
-                <span className="inline-block size-2 rounded-full bg-guest" />
-                <T>Video FPS</T>
+                <span className="inline-block size-2 rounded-full bg-info" />
+                <T>Up B/s</T>
               </span>
             </>
           ) : (
@@ -411,12 +512,16 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
                 <T>Interactive</T>
               </span>
               <span className="inline-flex items-center gap-1">
+                <span className="inline-block size-2 rounded-full bg-warning" />
+                <T>Preview</T>
+              </span>
+              <span className="inline-flex items-center gap-1">
                 <span className="inline-block size-2 rounded-full bg-success" />
                 <T>Bulk</T>
               </span>
               <span className="inline-flex items-center gap-1">
                 <span className="inline-block size-2 rounded-full bg-guest" />
-                <T>Video frames</T>
+                <T>Video</T>
               </span>
             </>
           )}
@@ -424,25 +529,31 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
       </div>
 
       <svg
-        viewBox={`0 0 ${width} ${height}`}
+        viewBox={`0 0 ${GRAPH_WIDTH} ${GRAPH_HEIGHT}`}
         className="h-28 w-full select-none overflow-visible"
         onMouseLeave={handleHoverLeave}
         onMouseMove={(event) => {
-          if (samples.length === 0) return;
+          if (domain === null || visible.length === 0) return;
           const rect = event.currentTarget.getBoundingClientRect();
-          const relX = ((event.clientX - rect.left) / Math.max(1, rect.width)) * width;
-          const plotW = width - padLeft - padRight;
-          const ratio = Math.max(0, Math.min(1, (relX - padLeft) / Math.max(1, plotW)));
-          handleHoverMove(Math.round(ratio * (samples.length - 1)));
+          const relX = ((event.clientX - rect.left) / Math.max(1, rect.width)) * GRAPH_WIDTH;
+          const ratio = Math.max(0, Math.min(1, (relX - PAD_LEFT) / Math.max(1, PLOT_W)));
+          const tsMs = domain.startMs + ratio * (domain.endMs - domain.startMs);
+          handleHoverMove(
+            nearestSampleIndex(visible, domain, tsMs),
+            event.clientX,
+            event.clientY,
+            event.timeStamp,
+            rect,
+          );
         }}
       >
         {[0, 0.5, 1].map((frac) => {
-          const y = padTop + (1 - frac) * (height - padTop - padBottom);
+          const y = PAD_TOP + (1 - frac) * PLOT_H;
           return (
             <line
               key={frac}
-              x1={padLeft}
-              x2={width - padRight}
+              x1={PAD_LEFT}
+              x2={GRAPH_WIDTH - PAD_RIGHT}
               y1={y}
               y2={y}
               stroke="currentColor"
@@ -453,8 +564,8 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
         })}
 
         <text
-          x={padLeft - 4}
-          y={padTop + 4}
+          x={PAD_LEFT - 4}
+          y={PAD_TOP + 4}
           textAnchor="end"
           fontSize="8.5"
           fill="currentColor"
@@ -463,8 +574,8 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
           {primaryLabel}
         </text>
         <text
-          x={padLeft - 4}
-          y={height - padBottom + 3}
+          x={PAD_LEFT - 4}
+          y={GRAPH_HEIGHT - PAD_BOTTOM + 3}
           textAnchor="end"
           fontSize="8.5"
           fill="currentColor"
@@ -473,10 +584,10 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
           0
         </text>
 
-        {samples.length === 0 ? (
+        {domain === null ? (
           <text
-            x={width / 2}
-            y={height / 2}
+            x={GRAPH_WIDTH / 2}
+            y={GRAPH_HEIGHT / 2}
             textAnchor="middle"
             fontSize="10"
             fill="currentColor"
@@ -488,16 +599,7 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
           <>
             <polygon
               className="text-info"
-              points={buildAreaPolygon(
-                rttValues,
-                maxRtt,
-                width,
-                height,
-                padLeft,
-                padRight,
-                padTop,
-                padBottom,
-              )}
+              points={area(rttValues, maxRtt)}
               fill="currentColor"
               fillOpacity={0.14}
             />
@@ -506,32 +608,14 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
               fill="none"
               stroke="currentColor"
               strokeWidth="1.6"
-              points={buildPolyline(
-                rttValues,
-                maxRtt,
-                width,
-                height,
-                padLeft,
-                padRight,
-                padTop,
-                padBottom,
-              )}
+              points={line(rttValues, maxRtt)}
             />
             <polyline
               className="text-error"
               fill="none"
               stroke="currentColor"
               strokeWidth="1.5"
-              points={buildPolyline(
-                lossValues,
-                maxLoss,
-                width,
-                height,
-                padLeft,
-                padRight,
-                padTop,
-                padBottom,
-              )}
+              points={line(lossValues, maxLoss)}
             />
             <polyline
               className="text-warning"
@@ -539,32 +623,14 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
               stroke="currentColor"
               strokeWidth="1.2"
               strokeDasharray="3 2"
-              points={buildPolyline(
-                dupValues,
-                3.2,
-                width,
-                height,
-                padLeft,
-                padRight,
-                padTop,
-                padBottom,
-              )}
+              points={line(dupValues, 3.2)}
             />
           </>
         ) : mode === "throughput" ? (
           <>
             <polygon
               className="text-success"
-              points={buildAreaPolygon(
-                goodputValues,
-                maxGoodput,
-                width,
-                height,
-                padLeft,
-                padRight,
-                padTop,
-                padBottom,
-              )}
+              points={area(downValues, maxThroughput)}
               fill="currentColor"
               fillOpacity={0.15}
             />
@@ -573,32 +639,14 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
               fill="none"
               stroke="currentColor"
               strokeWidth="1.6"
-              points={buildPolyline(
-                goodputValues,
-                maxGoodput,
-                width,
-                height,
-                padLeft,
-                padRight,
-                padTop,
-                padBottom,
-              )}
+              points={line(downValues, maxThroughput)}
             />
             <polyline
-              className="text-guest"
+              className="text-info"
               fill="none"
               stroke="currentColor"
               strokeWidth="1.5"
-              points={buildPolyline(
-                fpsValues,
-                maxFps,
-                width,
-                height,
-                padLeft,
-                padRight,
-                padTop,
-                padBottom,
-              )}
+              points={line(upValues, maxThroughput)}
             />
           </>
         ) : (
@@ -608,101 +656,104 @@ function TelemetryGraph({ title, spanLabel, xTicks, samples, mode }: TelemetryGr
               fill="none"
               stroke="currentColor"
               strokeWidth="1.5"
-              points={buildPolyline(
-                interactiveActivity,
-                maxActivity,
-                width,
-                height,
-                padLeft,
-                padRight,
-                padTop,
-                padBottom,
-              )}
+              points={line(interactiveRates, maxActivity)}
+            />
+            <polyline
+              className="text-warning"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              points={line(previewRates, maxActivity)}
             />
             <polyline
               className="text-success"
               fill="none"
               stroke="currentColor"
               strokeWidth="1.5"
-              points={buildPolyline(
-                bulkActivity,
-                maxActivity,
-                width,
-                height,
-                padLeft,
-                padRight,
-                padTop,
-                padBottom,
-              )}
+              points={line(bulkRates, maxActivity)}
             />
             <polyline
               className="text-guest"
               fill="none"
               stroke="currentColor"
               strokeWidth="1.5"
-              points={buildPolyline(
-                videoActivity,
-                maxActivity,
-                width,
-                height,
-                padLeft,
-                padRight,
-                padTop,
-                padBottom,
-              )}
+              points={line(videoRates, maxActivity)}
             />
           </>
         )}
 
-        {hoverIdx !== null && samples.length > 0 ? (
+        {hovered !== undefined && domain !== null ? (
           <line
-            x1={
-              samples.length === 1
-                ? width - padRight
-                : padLeft +
-                  (hoverIdx / Math.max(1, samples.length - 1)) * (width - padLeft - padRight)
-            }
-            x2={
-              samples.length === 1
-                ? width - padRight
-                : padLeft +
-                  (hoverIdx / Math.max(1, samples.length - 1)) * (width - padLeft - padRight)
-            }
-            y1={padTop}
-            y2={height - padBottom}
+            x1={xForTime(domain, hovered.tsMs)}
+            x2={xForTime(domain, hovered.tsMs)}
+            y1={PAD_TOP}
+            y2={GRAPH_HEIGHT - PAD_BOTTOM}
             stroke="currentColor"
             strokeOpacity={0.35}
             strokeWidth="1"
           />
         ) : null}
 
-        {xTicks.map((tick, idx) => {
-          const x = padLeft + (idx / Math.max(1, xTicks.length - 1)) * (width - padLeft - padRight);
-          return (
-            <text
-              key={tick}
-              x={x}
-              y={height - 3}
-              textAnchor={idx === 0 ? "start" : idx === xTicks.length - 1 ? "end" : "middle"}
-              fontSize="8.5"
-              fill="currentColor"
-              opacity={0.55}
-            >
-              {tick}
-            </text>
-          );
-        })}
+        {domain !== null
+          ? tickOffsets.map((offsetMs) => {
+              const x = xForTime(domain, domain.endMs - offsetMs);
+              const anchor = offsetMs === 0 ? "end" : x - PAD_LEFT < 14 ? "start" : "middle";
+              return (
+                <g key={offsetMs}>
+                  {offsetMs === 0 ? null : (
+                    <line
+                      x1={x}
+                      x2={x}
+                      y1={PAD_TOP}
+                      y2={GRAPH_HEIGHT - PAD_BOTTOM}
+                      stroke="currentColor"
+                      strokeOpacity={0.07}
+                    />
+                  )}
+                  <text
+                    x={x}
+                    y={GRAPH_HEIGHT - 3}
+                    textAnchor={anchor}
+                    fontSize="8.5"
+                    fill="currentColor"
+                    opacity={0.55}
+                  >
+                    {offsetMs === 0 ? gt`now` : formatTickOffset(offsetMs)}
+                  </text>
+                </g>
+              );
+            })
+          : null}
       </svg>
 
       {hovered ? (
         <div className="mt-1 flex flex-wrap items-center justify-between gap-2 border-t border-border/40 pt-1 font-mono text-2xs text-muted-foreground">
           <span>{formatClock(hovered.tsMs)}</span>
           <span>
-            {gt`RTT ${{ rtt: hovered.rttMs.toFixed(1) }}ms · loss ${{
-              loss: hovered.lossPct.toFixed(1),
-            }}% · ${{ factor: hovered.redundancyFactor }}x · bulk ${{
-              mbps: hovered.bulkGoodputMbps.toFixed(1),
-            }} Mbps · video ${{ fps: hovered.videoFps.toFixed(1) }} fps`}
+            {mode === "health"
+              ? gt`RTT ${{ rtt: hovered.rttMs.toFixed(1) }}ms · loss ${{
+                  loss: hovered.lossPct.toFixed(1),
+                }}% · ${{ factor: hovered.redundancyFactor }}x dup`
+              : mode === "throughput"
+                ? gt`down ${{ down: formatRate(hovered.downBytesPerSec ?? 0) }} · up ${{
+                    up: formatRate(hovered.upBytesPerSec ?? 0),
+                  }} · video ${{ fps: hovered.videoFps.toFixed(1) }} fps`
+                : gt`interactive ${{
+                    interactive: formatRate(
+                      classRate(hovered, CLASS_IDX_CONTROL) +
+                        classRate(hovered, CLASS_IDX_TERMINAL) +
+                        classRate(hovered, CLASS_IDX_REALTIME_AUDIO),
+                    ),
+                  }} · preview ${{
+                    preview: formatRate(classRate(hovered, CLASS_IDX_PREVIEW_TUNNEL)),
+                  }} · bulk ${{
+                    bulk: formatRate(
+                      classRate(hovered, CLASS_IDX_BULK_SNAPSHOT) +
+                        classRate(hovered, CLASS_IDX_BULK_FILE),
+                    ),
+                  }} · video ${{
+                    video: formatRate(classRate(hovered, CLASS_IDX_REALTIME_MEDIA)),
+                  }}`}
           </span>
         </div>
       ) : null}
@@ -762,6 +813,111 @@ function TrafficClassTable({
   );
 }
 
+interface TunnelTelemetryCardProps {
+  readonly tunnel: DesktopQuicTunnelStatus;
+  readonly chartMode: TelemetryChartMode;
+  readonly disabledSet: ReadonlySet<QuicTransportClass>;
+  readonly onToggleClass: (transportClass: QuicTransportClass, enabled: boolean) => void;
+}
+
+function TunnelTelemetryCard({
+  tunnel,
+  chartMode,
+  disabledSet,
+  onToggleClass,
+}: TunnelTelemetryCardProps) {
+  const gt = useGT();
+  const [hoverGroup] = useState(() => new GraphHoverGroup());
+  const overall = computeOverallHealth(tunnel, gt);
+  const lossPct = Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100;
+  const rows = buildTrafficClassRows(tunnel, disabledSet, gt);
+  const samples1h = tunnel.history1h ?? [];
+  const samples5m = tunnel.history5m ?? [];
+  const legacy = tunnel.connected && isLegacySession(tunnel);
+  const alpnLabel = tunnel.negotiatedAlpn ?? "t3-quic/2";
+
+  // Until the tunnel has more history than the fast graph can hold, the 1 h graph would only
+  // repeat the same span at a coarser resolution, so only the fast graph is shown.
+  const newestMs = Math.max(samples5m.at(-1)?.tsMs ?? 0, samples1h.at(-1)?.tsMs ?? 0);
+  const oldestMs = Math.min(
+    samples5m[0]?.tsMs ?? Number.POSITIVE_INFINITY,
+    (samples1h[0]?.tsMs ?? Number.POSITIVE_INFINITY) - SLOW_BUCKET_SPAN_MS,
+  );
+  const historySpanMs = Number.isFinite(oldestMs) ? newestMs - oldestMs : 0;
+  const showSlowGraph = historySpanMs >= FAST_WINDOW_MS - FAST_SAMPLE_INTERVAL_MS;
+
+  return (
+    <div className="space-y-2.5 rounded-lg border border-border/60 bg-muted/20 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 font-mono text-2xs">
+          <span className="font-medium text-foreground">
+            {`${tunnel.remoteHost}:${tunnel.quicPort}`}
+          </span>
+          <span
+            className={`rounded-full border px-2 py-0.5 font-sans text-2xs font-medium ${toneClasses(overall.tone)}`}
+          >
+            {overall.label}
+          </span>
+          <span className="text-muted-foreground">
+            {tunnel.bulkReady && !legacy
+              ? gt`${{ alpn: alpnLabel }} + bulk (${{ lanes: tunnel.bulkPipelineDepth ?? 0 }} lanes)`
+              : alpnLabel}
+          </span>
+        </div>
+        <div className="font-mono text-2xs text-muted-foreground">
+          {gt`${{ factor: tunnel.redundancyFactor }}x | RTT ${{
+            rtt: tunnel.rttMs.toFixed(1),
+          }} ms | loss ${{ loss: lossPct.toFixed(1) }}% | dup ${{
+            sent: tunnel.duplicatesSent,
+          }}/${{ dropped: tunnel.duplicatesDroppedRx }} | mig ${{
+            migrations: tunnel.migrations,
+          }} | ↓${{ down: formatBytes(tunnel.bytesDown ?? 0) }} ↑${{
+            up: formatBytes(tunnel.bytesUp ?? 0),
+          }}`}
+        </div>
+      </div>
+
+      {!tunnel.connected ? (
+        <div className="rounded-md border border-warning/30 bg-warning/5 px-2.5 py-1.5 font-mono text-2xs text-muted-foreground">
+          {tunnel.directFallbackAvailable === true
+            ? gt`QUIC session down; ${{ count: tunnel.directFallbackConnections ?? 0 }} connections served over direct HTTPS while it retries.`
+            : gt`QUIC session down and no direct HTTPS fallback is configured; retrying.`}
+          {tunnel.lastReconnectError
+            ? gt` Last dial error: ${{ error: tunnel.lastReconnectError }}`
+            : null}
+        </div>
+      ) : legacy ? (
+        <div className="rounded-md border border-warning/30 bg-warning/5 px-2.5 py-1.5 font-mono text-2xs text-muted-foreground">
+          {gt`The server only speaks t3-quic/1 (older bridge build): all traffic shares raw QUIC streams without per-type routing, datagram video or the bulk sidecar. Update the server to get t3-quic/2.`}
+        </div>
+      ) : null}
+
+      <div className={`grid grid-cols-1 gap-2.5 ${showSlowGraph ? "xl:grid-cols-2" : ""}`}>
+        {showSlowGraph ? (
+          <TelemetryGraph
+            title={gt`Last 1 hour`}
+            spanLabel={gt`30s buckets (${{ count: samples1h.length }})`}
+            samples={samples1h}
+            windowMs={SLOW_WINDOW_MS}
+            mode={chartMode}
+            hoverGroup={hoverGroup}
+          />
+        ) : null}
+        <TelemetryGraph
+          title={gt`Last 5 minutes`}
+          spanLabel={gt`2s live (${{ count: samples5m.length }})`}
+          samples={samples5m}
+          windowMs={FAST_WINDOW_MS}
+          mode={chartMode}
+          hoverGroup={hoverGroup}
+        />
+      </div>
+
+      <TrafficClassTable rows={rows} onToggleClass={onToggleClass} />
+    </div>
+  );
+}
+
 export function QuicConnectionTelemetry({
   tunnels,
   disabledClasses,
@@ -817,77 +973,15 @@ export function QuicConnectionTelemetry({
         </div>
       </div>
 
-      {tunnels.map((tunnel) => {
-        const overall = computeOverallHealth(tunnel, gt);
-        const lossPct = Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100;
-        const rows = buildTrafficClassRows(tunnel, disabledSet, gt);
-        const samples1h = tunnel.history1h ?? [];
-        const samples5m = tunnel.history5m ?? [];
-
-        return (
-          <div
-            key={tunnel.key}
-            className="space-y-2.5 rounded-lg border border-border/60 bg-muted/20 p-3"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2 font-mono text-2xs">
-                <span className="font-medium text-foreground">
-                  {`${tunnel.remoteHost}:${tunnel.quicPort}`}
-                </span>
-                <span
-                  className={`rounded-full border px-2 py-0.5 font-sans text-2xs font-medium ${toneClasses(overall.tone)}`}
-                >
-                  {overall.label}
-                </span>
-                <span className="text-muted-foreground">
-                  {tunnel.bulkReady
-                    ? gt`t3-quic/2 + bulk (${{ lanes: tunnel.bulkPipelineDepth ?? 0 }} lanes)`
-                    : gt`t3-quic/2`}
-                </span>
-              </div>
-              <div className="font-mono text-2xs text-muted-foreground">
-                {gt`${{ factor: tunnel.redundancyFactor }}x | RTT ${{
-                  rtt: tunnel.rttMs.toFixed(1),
-                }} ms | loss ${{ loss: lossPct.toFixed(1) }}% | dup ${{
-                  sent: tunnel.duplicatesSent,
-                }}/${{ dropped: tunnel.duplicatesDroppedRx }} | mig ${{
-                  migrations: tunnel.migrations,
-                }}`}
-              </div>
-            </div>
-
-            {!tunnel.connected ? (
-              <div className="rounded-md border border-warning/30 bg-warning/5 px-2.5 py-1.5 font-mono text-2xs text-muted-foreground">
-                {tunnel.directFallbackAvailable === true
-                  ? gt`QUIC session down; ${{ count: tunnel.directFallbackConnections ?? 0 }} connections served over direct HTTPS while it retries.`
-                  : gt`QUIC session down and no direct HTTPS fallback is configured; retrying.`}
-                {tunnel.lastReconnectError
-                  ? gt` Last dial error: ${{ error: tunnel.lastReconnectError }}`
-                  : null}
-              </div>
-            ) : null}
-
-            <div className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
-              <TelemetryGraph
-                title={gt`Last 1 hour`}
-                spanLabel={gt`30s buckets (${{ count: samples1h.length }})`}
-                xTicks={[gt`-60m`, gt`-45m`, gt`-30m`, gt`-15m`, gt`now`]}
-                samples={samples1h}
-                mode={chartMode}
-              />
-              <TelemetryGraph
-                title={gt`Last 5 minutes`}
-                spanLabel={gt`2s live (${{ count: samples5m.length }})`}
-                xTicks={[gt`-5m`, gt`-4m`, gt`-3m`, gt`-2m`, gt`-1m`, gt`now`]}
-                samples={samples5m}
-                mode={chartMode}
-              />
-            </div>
-
-            <TrafficClassTable rows={rows} onToggleClass={onToggleClass} />
-          </div>
-        );
-      })}
+      {tunnels.map((tunnel) => (
+        <TunnelTelemetryCard
+          key={tunnel.key}
+          tunnel={tunnel}
+          chartMode={chartMode}
+          disabledSet={disabledSet}
+          onToggleClass={onToggleClass}
+        />
+      ))}
     </div>
   );
 }

@@ -34,7 +34,8 @@ use crate::bulk::{
 use crate::bulk_dcid::BulkDcidRegistration;
 use crate::http_proxy::{
     BulkBatchRequest, BulkBatchResult, DirectFileDownloadResult, DirectFileUploadResult,
-    STREAM_KIND_CONTROL, bridge_quic_and_tcp, bridge_tcp_to_direct, client_download_file_to_path,
+    STREAM_KIND_CONTROL, bridge_quic_and_tcp_metered, bridge_tcp_to_direct,
+    client_download_file_to_path,
     client_execute_bulk_batch, client_upload_file_from_path, handle_client_tcp_v2,
 };
 use crate::preview_video::{
@@ -43,6 +44,7 @@ use crate::preview_video::{
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, client_redundancy_config};
 use crate::semantic::{
     BulkPriority, DisabledClassesAtomic, SemanticMetricsAtomic, SemanticMetricsSnapshot,
+    TransportClass,
 };
 use crate::telemetry::{TelemetryRawCounters, TelemetrySample, TunnelTelemetryHistory};
 use crate::tls::decode_fingerprint_hex;
@@ -112,6 +114,8 @@ pub struct TunnelEnsureResult {
     pub redundancy_factor: u8,
     pub bulk_sidecar: bool,
     pub bulk_pipeline_depth: u32,
+    /// ALPN the server picked for the interactive session (`t3-quic/2` or legacy `t3-quic/1`).
+    pub negotiated_alpn: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,6 +180,9 @@ pub struct TunnelStatusSnapshot {
     pub duplicates_dropped_rx: u64,
     pub reconnects: u64,
     pub migrations: u64,
+    /// ALPN of the live interactive session; `t3-quic/1` has no bulk sidecar, no datagrams and
+    /// no per-request routing.
+    pub negotiated_alpn: String,
     #[serde(flatten)]
     pub bulk: BulkMetricsSnapshot,
     #[serde(flatten)]
@@ -427,6 +434,14 @@ fn unspecified_for(remote: SocketAddr) -> SocketAddr {
     }
 }
 
+fn negotiated_alpn(conn: &quinn::Connection) -> String {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|h| h.protocol)
+        .and_then(|p| String::from_utf8(p).ok())
+        .unwrap_or_default()
+}
+
 fn is_v2_connection(conn: &quinn::Connection) -> bool {
     let proto = conn
         .handshake_data()
@@ -643,6 +658,7 @@ async fn spawn_tunnel(
         redundancy_factor: initial_factor,
         bulk_sidecar: bulk_ready_now,
         bulk_pipeline_depth: bulk_depth_now,
+        negotiated_alpn: negotiated_alpn(&initial_conn),
     };
 
     let initial_bulk_snap = bulk_metrics.snapshot(bulk_ready_now, bulk_depth_now as usize);
@@ -662,6 +678,9 @@ async fn spawn_tunnel(
         streams_realtime_audio: initial_sem_snap.streams_realtime_audio,
         streams_realtime_media: initial_sem_snap.streams_realtime_media,
         streams_preview_tunnel: initial_sem_snap.streams_preview_tunnel,
+        bytes_up_total: initial_sem_snap.bytes_up,
+        bytes_down_total: initial_sem_snap.bytes_down,
+        class_bytes_total: initial_sem_snap.class_bytes(),
         video_frames_delivered: initial_video_snap.video_frames_delivered,
         video_frames_dropped: initial_video_snap.video_frames_dropped,
         video_fec_recovered: initial_video_snap.video_fec_recovered,
@@ -684,6 +703,7 @@ async fn spawn_tunnel(
         duplicates_dropped_rx: 0,
         reconnects: 0,
         migrations: 0,
+        negotiated_alpn: negotiated_alpn(&initial_conn),
         bulk: initial_bulk_snap,
         semantic: initial_sem_snap,
         video: initial_video_snap,
@@ -742,7 +762,9 @@ async fn spawn_tunnel(
                     )
                     .await;
                 } else if let Ok((send, recv)) = session.conn.open_bi().await {
-                    bridge_quic_and_tcp(send, recv, tcp).await;
+                    sem.record_stream(TransportClass::Control);
+                    bridge_quic_and_tcp_metered(send, recv, tcp, sem, TransportClass::Control)
+                        .await;
                 } else if let Some(fallback_addr) = direct_fallback_addr {
                     sem.record_direct_fallback();
                     bridge_tcp_to_direct(fallback_addr, tcp).await;
@@ -958,6 +980,7 @@ async fn spawn_tunnel(
                         duplicates_dropped_rx: m.duplicates_dropped_rx,
                         reconnects: reconnects.load(Ordering::Relaxed),
                         migrations: migrations.load(Ordering::Relaxed),
+                        negotiated_alpn: negotiated_alpn(&current_conn),
                         bulk: bulk_snap,
                         semantic: sem_snap,
                         video: video_snap,
@@ -996,6 +1019,9 @@ async fn spawn_tunnel(
                         streams_realtime_audio: sem_snap.streams_realtime_audio,
                         streams_realtime_media: sem_snap.streams_realtime_media,
                         streams_preview_tunnel: sem_snap.streams_preview_tunnel,
+                        bytes_up_total: sem_snap.bytes_up,
+                        bytes_down_total: sem_snap.bytes_down,
+                        class_bytes_total: sem_snap.class_bytes(),
                         video_frames_delivered: video_snap.video_frames_delivered,
                         video_frames_dropped: video_snap.video_frames_dropped,
                         video_fec_recovered: video_snap.video_fec_recovered,
@@ -1688,9 +1714,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
-    #[tokio::test]
-    async fn legacy_v1_client_interoperates_with_v2_server() {
-        let temp_dir = temp_cert_dir("legacy-v1");
+    async fn spawn_echo_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         let echo_task = tokio::spawn(async move {
@@ -1705,6 +1729,88 @@ mod tests {
                 });
             }
         });
+        (upstream_addr, echo_task)
+    }
+
+    async fn echo_roundtrip(local_http_base_url: &str, payload: &[u8]) -> Vec<u8> {
+        let local_port: u16 = local_http_base_url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .unwrap();
+        c.write_all(payload).await.unwrap();
+        let mut resp = [0u8; 256];
+        let n = c.read(&mut resp).await.unwrap();
+        resp[..n].to_vec()
+    }
+
+    fn legacy_pin_request(port: u16, fingerprint: &str) -> TunnelEnsureRequest {
+        TunnelEnsureRequest {
+            remote_host: "127.0.0.1".into(),
+            quic_port: port,
+            fingerprint_sha256: fingerprint.to_string(),
+            alpn: Some(LEGACY_ALPN.to_string()),
+            redundancy_mode: Some(RedundancyMode::Auto),
+            connect_timeout_ms: Some(2_000),
+            direct_fallback_addr: None,
+            disabled_classes: Vec::new(),
+            path_silence_fallback_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_v1_only_server_still_works_and_counts_bytes() {
+        let temp_dir = temp_cert_dir("legacy-v1");
+        let (upstream_addr, echo_task) = spawn_echo_upstream().await;
+
+        // A server that only speaks t3-quic/1 (older bridge builds).
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream_addr,
+            &temp_dir,
+            LEGACY_ALPN.to_string(),
+            RedundancyMode::Auto,
+        )
+        .expect("start v1-only server");
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let res = mgr
+            .ensure_tunnel(legacy_pin_request(
+                server.ready.port,
+                &server.ready.fingerprint_sha256,
+            ))
+            .await
+            .expect("client connects to v1-only server");
+        assert!(!res.bulk_sidecar);
+        assert_eq!(res.negotiated_alpn, LEGACY_ALPN);
+        assert_eq!(
+            echo_roundtrip(&res.local_http_base_url, b"legacy-v1-ok").await,
+            b"legacy-v1-ok"
+        );
+
+        // Raw v1 splices are accounted as control traffic in both directions.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let snap = mgr.get_statuses().await.pop().expect("tunnel status");
+        assert_eq!(snap.negotiated_alpn, LEGACY_ALPN);
+        assert_eq!(snap.semantic.streams_control, 1);
+        assert_eq!(snap.semantic.bytes_up, 12);
+        assert_eq!(snap.semantic.bytes_down, 12);
+        assert_eq!(snap.semantic.bytes_control, 24);
+
+        mgr.close_all();
+        server.shutdown();
+        echo_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn stale_legacy_pin_negotiates_v2_with_v2_server() {
+        let temp_dir = temp_cert_dir("legacy-pin-v2");
+        let (upstream_addr, echo_task) = spawn_echo_upstream().await;
 
         let server = start_quic_server(
             "127.0.0.1:0".parse().unwrap(),
@@ -1715,37 +1821,22 @@ mod tests {
         )
         .expect("start v2 server");
 
+        // The desktop app stored `alpn: "t3-quic/1"` while the server only spoke v1. Now that
+        // the server speaks v2, the session must come up as v2 with the bulk sidecar.
         let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
         let res = mgr
-            .ensure_tunnel(TunnelEnsureRequest {
-                remote_host: "127.0.0.1".into(),
-                quic_port: server.ready.port,
-                fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
-                alpn: Some(LEGACY_ALPN.to_string()),
-                redundancy_mode: Some(RedundancyMode::Auto),
-                connect_timeout_ms: Some(2_000),
-                direct_fallback_addr: None,
-                disabled_classes: Vec::new(),
-                path_silence_fallback_ms: None,
-            })
+            .ensure_tunnel(legacy_pin_request(
+                server.ready.port,
+                &server.ready.fingerprint_sha256,
+            ))
             .await
-            .expect("legacy v1 client connects to v2 server");
-        assert!(!res.bulk_sidecar);
-
-        let local_port: u16 = res
-            .local_http_base_url
-            .rsplit(':')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
-            .await
-            .unwrap();
-        c.write_all(b"legacy-v1-ok").await.unwrap();
-        let mut resp = [0u8; 64];
-        let n = c.read(&mut resp).await.unwrap();
-        assert_eq!(&resp[..n], b"legacy-v1-ok");
+            .expect("stale v1 pin connects to v2 server");
+        assert_eq!(res.negotiated_alpn, DEFAULT_ALPN);
+        assert!(res.bulk_sidecar, "v2 session should bring up the bulk sidecar");
+        assert_eq!(
+            echo_roundtrip(&res.local_http_base_url, b"raw-over-v2").await,
+            b"raw-over-v2"
+        );
 
         mgr.close_all();
         server.shutdown();
@@ -1901,6 +1992,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_fixed_resp(&mut reader).await, b"small");
+
+        // Every request/response byte of the keep-alive socket is control traffic and counted:
+        // the 160 KiB download and the 140 KiB upload, in the right directions. Status snapshots
+        // are republished on the 750 ms handover tick.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let snap = mgr.get_statuses().await.pop().expect("tunnel status");
+        assert!(
+            snap.semantic.bytes_down >= 160 * 1024,
+            "download bytes not counted: {}",
+            snap.semantic.bytes_down
+        );
+        assert!(
+            snap.semantic.bytes_up >= 140 * 1024,
+            "upload bytes not counted: {}",
+            snap.semantic.bytes_up
+        );
+        assert_eq!(
+            snap.semantic.bytes_control,
+            snap.semantic.bytes_up + snap.semantic.bytes_down
+        );
 
         mgr.close_all();
         server.shutdown();

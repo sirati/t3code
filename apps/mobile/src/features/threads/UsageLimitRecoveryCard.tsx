@@ -40,15 +40,17 @@ export function UsageLimitRecoveryCard({
   const [error, setError] = useState<string | null>(null);
   const runId = thread.latestRun?.runId;
   const recovery = thread.limitRecovery;
+  const proxyRecoveryId = thread.runtime?.proxyRecoveryId;
   const nowMs = useNowAfter(thread.snoozedUntil ? Date.parse(thread.snoozedUntil) : null);
   const resetAt = threadLimitNoticeResetAt(thread, nowMs);
   const canSchedule =
     thread.settledOverride !== "settled" &&
-    resetAt !== null &&
-    Date.parse(resetAt) >
-      Date.parse(
-        thread.latestRun?.completedAt ?? thread.latestRun?.requestedAt ?? thread.updatedAt,
-      );
+    (Boolean(proxyRecoveryId) ||
+      (resetAt !== null &&
+        Date.parse(resetAt) >
+          Date.parse(
+            thread.latestRun?.completedAt ?? thread.latestRun?.requestedAt ?? thread.updatedAt,
+          )));
   const resetPassed = useDeadlinePassed(resetAt === null ? null : Date.parse(resetAt));
   const scheduled =
     recovery?.runId === runId && recovery?.resetAt === resetAt && recovery?.autoResume;
@@ -104,8 +106,8 @@ export function UsageLimitRecoveryCard({
       snoozedUntil: thread.snoozedUntil,
     }) && !resetPassed;
   async function toggle(action: "resume" | "snooze") {
-    if (!resetAt || !runId || !canSchedule) return;
-    if (action === "snooze" && !snoozed && Date.parse(resetAt) <= Date.now()) {
+    if (!runId || !canSchedule || (!resetAt && action === "snooze")) return;
+    if (action === "snooze" && resetAt !== null && !snoozed && Date.parse(resetAt) <= Date.now()) {
       setError(gt`The reset time has passed. Retry the thread manually.`);
       return;
     }
@@ -118,6 +120,7 @@ export function UsageLimitRecoveryCard({
         limitRecovery: {
           runId,
           resetAt,
+          ...(proxyRecoveryId ? { proxyRecoveryId } : {}),
           ...(action === "resume" ? { autoResume: !scheduled } : { snooze: !snoozed }),
         },
       },
@@ -194,7 +197,9 @@ export function UsageLimitRecoveryCard({
                     : resetPassed
                       ? gt`Usage limit reached. Reset ${{ date: resetDate }}.`
                       : gt`Usage limit reached. Resets ${{ date: resetDate }}.`
-                  : gt`Usage limit reached. The provider did not report a reset time. Retry manually when your limit is available.`}
+                  : proxyRecoveryId
+                    ? gt`Waiting for provider availability.`
+                    : gt`Usage limit reached. The provider did not report a reset time. Retry manually when your limit is available.`}
         </Text>
         {workspaceLimit && isRetry && resumes && resetText !== null ? (
           <Text className="text-sm text-foreground-muted">{resetText}</Text>
@@ -218,14 +223,16 @@ export function UsageLimitRecoveryCard({
                       ? gt`Cancel auto-resume`
                       : resetPassed
                         ? gt`Resume now`
-                        : gt`Resume at reset`
+                        : proxyRecoveryId
+                          ? gt`Resume when available`
+                          : gt`Resume at reset`
                   }
                   disabled={pending}
                   onPress={() => void toggle("resume")}
                 />
                 <RecoveryAction
                   label={snoozed ? gt`Wake now` : gt`Snooze until reset`}
-                  disabled={pending || (!snoozed && resetPassed)}
+                  disabled={pending || resetAt === null || (!snoozed && resetPassed)}
                   onPress={() => void toggle("snooze")}
                 />
               </>

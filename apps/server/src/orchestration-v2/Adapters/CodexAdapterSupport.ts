@@ -12,12 +12,14 @@ import type * as McpProviderSessions from "@t3tools/provider-core/server/McpProv
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import type * as CodexClient from "effect-codex-app-server/client";
 import * as Context from "effect/Context";
 import type * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import type * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as Scope from "effect/Scope";
@@ -25,6 +27,7 @@ import type * as Scope from "effect/Scope";
 import type * as ServerSettings from "../../serverSettings.ts";
 import type { ServerConfig } from "../../config.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import { DevShellEnvironment } from "../../provider/DevShellEnvironment.ts";
 
 export const CODEX_DRIVER_KIND = ProviderDriverKind.make("codex");
 export const CODEX_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(CODEX_DRIVER_KIND);
@@ -179,6 +182,8 @@ export const layerAppServerClientFactory: Layer.Layer<
     const eventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
     const agentScope = yield* AgentScope;
     const portDiscovery = yield* PortScanner.PortDiscovery;
+    const hostEnvironment = yield* HostProcess.Environment;
+    const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
 
     return CodexAppServerClientFactory.of({
       // `openCodexAppServerClient` owns the `CodexAdapter.open` span.
@@ -192,12 +197,16 @@ export const layerAppServerClientFactory: Layer.Layer<
               cause,
             }),
         });
-        return yield* openCodexAppServerClient(input).pipe(
+        const opened = openCodexAppServerClient(input).pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(ProviderEventLoggers.ProviderEventLoggers, eventLoggers),
           Effect.provideService(AgentScope, agentScope),
           Effect.provideService(PortScanner.PortDiscovery, portDiscovery),
+          Effect.provideService(HostProcess.Environment, hostEnvironment),
         );
+        return yield* devShells === undefined
+          ? opened
+          : opened.pipe(Effect.provideService(DevShellEnvironment, devShells));
       }),
     });
   }),

@@ -128,6 +128,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
@@ -145,6 +146,10 @@ import {
 } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as WindowsProcessEnvironment from "../../process/windowsProcessEnvironment.ts";
+import {
+  DevShellEnvironment,
+  mergeDevShellEnvironment,
+} from "../../provider/DevShellEnvironment.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -2307,10 +2312,16 @@ export const openCodexAppServerClient: (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { native: nativeEventLogger } = yield* ProviderEventLoggers.ProviderEventLoggers;
   const agentScope = yield* AgentScope;
+  const hostEnvironment = yield* HostProcess.Environment;
   const portDiscovery = yield* PortScanner.PortDiscovery;
+  const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
   const scope = yield* Scope.Scope;
   const environment = {
-    ...codexAppServerEnvironment(input.environment),
+    ...mergeDevShellEnvironment(
+      codexAppServerEnvironment(input.environment),
+      devShells?.environment,
+      hostEnvironment,
+    ),
     ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
   };
   const binaryPath = input.settings.binaryPath || "codex";
@@ -2358,9 +2369,42 @@ export const openCodexAppServerClient: (
           logger: protocolLogger,
         };
   const context = yield* Layer.build(CodexClient.layerChildProcess(handle, clientOptions));
-  const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
+  const baseClient = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
     Effect.provide(context),
   );
+  const client =
+    devShells === undefined
+      ? baseClient
+      : (() => {
+          // One app-server serves threads in many directories; each thread or turn directory
+          // registers its route for the project's shared dev shell, which agent shells pick by cwd.
+          const prepareCwd = (method: string, payload: unknown) =>
+            (method === "thread/start" ||
+              method === "thread/resume" ||
+              method === "thread/fork" ||
+              method === "turn/start") &&
+            Predicate.hasProperty(payload, "cwd") &&
+            typeof payload.cwd === "string"
+              ? devShells.prepare(payload.cwd)
+              : undefined;
+          const request: typeof baseClient.request = (method, payload) => {
+            const prepare = prepareCwd(method, payload);
+            return prepare === undefined
+              ? baseClient.request(method, payload)
+              : prepare.pipe(Effect.andThen(baseClient.request(method, payload)));
+          };
+          const rawRequest: typeof baseClient.raw.request = (method, payload) => {
+            const prepare = prepareCwd(method, payload);
+            return prepare === undefined
+              ? baseClient.raw.request(method, payload)
+              : prepare.pipe(Effect.andThen(baseClient.raw.request(method, payload)));
+          };
+          return CodexClient.CodexAppServerClient.of({
+            ...baseClient,
+            request,
+            raw: { ...baseClient.raw, request: rawRequest },
+          });
+        })();
   const jobPids = agentScope.windowsJobPids;
   if (unit === undefined || jobPids === undefined) return client;
   return {

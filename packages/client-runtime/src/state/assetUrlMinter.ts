@@ -7,7 +7,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { request } from "../rpc/client.ts";
 
-export const ASSET_URL_MAX_IN_FLIGHT = 6;
+export const ASSET_URL_MAX_IN_FLIGHT = 8;
 
 const requestAssetUrl = (input: AssetCreateUrlInput) => request(WS_METHODS.assetsCreateUrl, input);
 

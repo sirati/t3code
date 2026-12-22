@@ -1,0 +1,19 @@
+[package]
+name = "t3-quic-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi.workspace = true
+napi-derive.workspace = true
+serde_json.workspace = true
+t3-quic-core = { path = "../t3-quic-core" }
+tokio.workspace = true
+
+[build-dependencies]
+napi-build.workspace = true

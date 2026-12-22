@@ -89,6 +89,8 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly wsBaseUrl: string;
       readonly bearerToken: string;
       readonly connectionMethod: ClientConnectionMethod;
+      /** True when `httpBaseUrl` is a local loopback tunnel (e.g. QUIC) reaching a remote host. */
+      readonly tunneled?: boolean;
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDpop: (input: {
       readonly expectedEnvironmentId: EnvironmentId;
@@ -97,7 +99,12 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
        * for the URL it signs, so a token from the relay also works on the
        * environment's LAN or tailnet address.
        */
-      readonly directEndpoint?: { readonly httpBaseUrl: string; readonly wsBaseUrl: string };
+      readonly directEndpoint?: {
+        readonly httpBaseUrl: string;
+        readonly wsBaseUrl: string;
+        /** True when `httpBaseUrl` is a local loopback tunnel (e.g. QUIC) reaching a remote host. */
+        readonly tunneled?: boolean;
+      };
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     /** A saved address paired with this device's DPoP key, which renews with the host itself. */
     readonly authorizeDirectDpop: (input: {
@@ -105,6 +112,8 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly connectionId: string;
       readonly httpBaseUrl: string;
       readonly wsBaseUrl: string;
+      /** True when `httpBaseUrl` is a local loopback tunnel (e.g. QUIC) reaching a remote host. */
+      readonly tunneled?: boolean;
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDirectDpopHttp: (
       connection: DirectDpopConnection,
@@ -185,6 +194,19 @@ function approvalPendingError(
   });
 }
 
+export function directEndpointDescriptorTimeoutMs(input: {
+  readonly httpBaseUrl: string;
+  readonly connectionMethod: ClientConnectionMethod;
+  readonly tunneled?: boolean;
+}): number | undefined {
+  // An SSH forward or QUIC tunnel listens on loopback but reaches a remote host.
+  return input.tunneled !== true &&
+    input.connectionMethod === "direct" &&
+    isNearbyAddress(input.httpBaseUrl)
+    ? NEARBY_DESCRIPTOR_TIMEOUT_MS
+    : undefined;
+}
+
 const fetchDescriptor = Effect.fn("clientRuntime.connection.remote.fetchDescriptor")(function* (
   httpBaseUrl: string,
   connectionMethod: ClientConnectionMethod,
@@ -243,6 +265,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       readonly expectedEnvironmentId: EnvironmentId;
       readonly httpBaseUrl: string;
       readonly connectionMethod: ClientConnectionMethod;
+      readonly tunneled?: boolean;
     }) {
       const checked = checkedDescriptors.get(input.httpBaseUrl);
       checkedDescriptors.delete(input.httpBaseUrl);
@@ -256,10 +279,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           : yield* fetchDescriptor(
               input.httpBaseUrl,
               input.connectionMethod,
-              // An SSH forward listens on loopback but reaches a remote host.
-              input.connectionMethod === "direct" && isNearbyAddress(input.httpBaseUrl)
-                ? NEARBY_DESCRIPTOR_TIMEOUT_MS
-                : undefined,
+              directEndpointDescriptorTimeoutMs(input),
             ).pipe(Effect.provideService(HttpClient.HttpClient, httpClient));
       if (descriptor.environmentId !== input.expectedEnvironmentId) {
         return yield* environmentMismatchError({
@@ -685,6 +705,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         expectedEnvironmentId: input.expectedEnvironmentId,
         httpBaseUrl: input.httpBaseUrl,
         connectionMethod: "direct",
+        ...(input.tunneled === undefined ? {} : { tunneled: input.tunneled }),
       });
       const connection = { connectionId: input.connectionId, httpBaseUrl: input.httpBaseUrl };
       const openSocket = (credential: DpopConnectionCredential) =>
@@ -759,6 +780,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
             expectedEnvironmentId: input.expectedEnvironmentId,
             httpBaseUrl: endpoint.httpBaseUrl,
             connectionMethod: "direct",
+            ...(endpoint.tunneled === undefined ? {} : { tunneled: endpoint.tunneled }),
           });
     const authorized = (
       token: TokenStore.RemoteDpopAccessToken,

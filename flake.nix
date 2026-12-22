@@ -61,6 +61,8 @@
           t3code-pnpm = tools.pnpm;
           t3code-electron = prev.callPackage ./nix/electron.nix { };
           t3code-resource-monitor = final.callPackage ./nix/resource-monitor.nix { inherit src; };
+          t3code-quic-bridge = final.callPackage ./nix/quic-bridge.nix { inherit src; };
+          t3code-quic-node = final.callPackage ./nix/quic-node.nix { inherit src; };
           t3code = final.callPackage ./nix/package.nix { inherit src; };
         };
 
@@ -73,6 +75,8 @@
           default = pkgs.t3code;
           t3code = pkgs.t3code;
           resource-monitor = pkgs.t3code-resource-monitor;
+          quic-bridge = pkgs.t3code-quic-bridge;
+          quic-node = pkgs.t3code-quic-node;
         }
       );
 
@@ -110,7 +114,12 @@
           pkgs = pkgsFor system;
         in
         {
-          inherit (self.packages.${system}) t3code resource-monitor;
+          inherit (self.packages.${system})
+            t3code
+            resource-monitor
+            quic-bridge
+            quic-node
+            ;
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           modules = import ./nix/module-check.nix { inherit self nixpkgs pkgs; };

@@ -64,6 +64,7 @@ import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachme
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { isCodexAudio } from "../../provider/CodexAudio.ts";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
+import * as SessionKeeper from "../../provider/SessionKeeper.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import { CODEX_DEFAULT_INSTANCE_ID, CODEX_DRIVER_KIND } from "./CodexAdapterSupport.ts";
@@ -675,17 +676,20 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
   const serverConfig = options.attachmentsDir
     ? { ...baseServerConfig, attachmentsDir: options.attachmentsDir }
     : baseServerConfig;
+  let capturedActivity: Effect.Effect<SessionKeeper.SessionActivity | undefined> = Effect.undefined;
   const adapter = yield* CodexAdapter.makeCodexAdapter({
     instanceId: CODEX_DEFAULT_INSTANCE_ID,
     settings: DEFAULT_CODEX_SETTINGS,
     environment: {},
     clientFactory: {
-      open: () =>
-        Effect.succeed(
+      open: (openInput) => {
+        capturedActivity = openInput.activity ?? Effect.undefined;
+        return Effect.succeed(
           options.windowsShellThreads === undefined
             ? fake.client
             : { ...fake.client, windowsShellThreads: options.windowsShellThreads },
-        ),
+        );
+      },
     },
     ...(options.compatibility === undefined ? {} : { compatibility: options.compatibility }),
     ...(options.onUsageLimits === undefined ? {} : { onUsageLimits: options.onUsageLimits }),
@@ -739,6 +743,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     continuationSignal,
     commandStopWatchers,
     hasPendingBackgroundWork,
+    activity: () => capturedActivity,
     nativeThreadId: () =>
       thread?.currentProviderThread().nativeThreadRef?.nativeId ?? "fake-codex-thread-1",
   };
@@ -779,6 +784,279 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         "the session manager must receive process death so it can retire the shared process",
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  const makeTestSessionKeeper = (
+    overrides: Partial<SessionKeeper.SessionKeeperShape>,
+  ): Layer.Layer<SessionKeeper.SessionKeeper> =>
+    Layer.succeed(SessionKeeper.SessionKeeper, {
+      keeperPath: undefined,
+      socketFor: () => "unused",
+      register: () => () => {},
+      takeReattach: () => undefined,
+      detachBusy: Effect.succeed(new Set<ThreadId>()),
+      keptThreadIds: () => new Set<ThreadId>(),
+      resumeKept: Effect.void,
+      holdReattached: () => Promise.resolve(),
+      whenReattached: () => undefined,
+      reattachedTurns: () => undefined,
+      isSessionAlive: () => Effect.succeed(true),
+      ...overrides,
+    });
+
+  it.effect.each(["provider", "restart", "legacy", "handover"] as const)(
+    "adopts both shared-process turns without submitting empty input: %s",
+    (source) =>
+      Effect.gen(function* () {
+        const held = new Map<
+          ProviderThreadId,
+          { nativeTurnIds: string[]; release: Effect.Effect<void> }
+        >();
+        const released: string[] = [];
+        const keeper = makeTestSessionKeeper({
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = held.get(id);
+            held.delete(id);
+            return value;
+          },
+        });
+        yield* Effect.gen(function* () {
+          let threadStartIndex = 0;
+          const nativeIds = ["kept-first", "kept-second"];
+          const { harness, controller, activity } = yield* openCodexHarness({
+            scenario: `kept-shared-roots-${source}`,
+            ensureThread: false,
+            client: {
+              onRequest: (method, params, _ctrl, fallback) => {
+                if (method === "thread/start") {
+                  const id = nativeIds[threadStartIndex++]!;
+                  return Effect.succeed({
+                    thread: {
+                      id,
+                      preview: "",
+                      ephemeral: false,
+                      modelProvider: "openai",
+                      createdAt: 1,
+                      updatedAt: 1,
+                      status: { type: "idle" },
+                      path: null,
+                      cwd: "/repo",
+                      cliVersion: "0.104.0",
+                      source: "appServer",
+                      agentNickname: null,
+                      agentRole: null,
+                      gitInfo: null,
+                      name: null,
+                      turns: [],
+                    },
+                  });
+                }
+                if (method === "thread/read") {
+                  const threadId = (params as { readonly threadId: string }).threadId;
+                  const suffix = threadId.replace(/^kept-/, "");
+                  return Effect.succeed({
+                    thread: {
+                      id: threadId,
+                      preview: "",
+                      ephemeral: false,
+                      modelProvider: "openai",
+                      createdAt: 1,
+                      updatedAt: 1,
+                      status: { type: "active", activeFlags: [] },
+                      path: null,
+                      cwd: "/repo",
+                      cliVersion: "0.104.0",
+                      source: "appServer",
+                      agentNickname: null,
+                      agentRole: null,
+                      gitInfo: null,
+                      name: null,
+                      turns: [
+                        { id: `turn-${suffix}`, items: [], status: "inProgress", error: null },
+                      ],
+                    },
+                  });
+                }
+                return fallback();
+              },
+            },
+          });
+          const expected: Array<SessionKeeper.KeptConsumer> = [];
+          for (const name of ["first", "second"]) {
+            const threadId = ThreadId.make(`app-${name}`);
+            const thread = yield* harness.ensureThread({
+              threadId,
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            });
+            const providerThread = thread.currentProviderThread();
+            const turnInput = {
+              appThread: thread.appThread,
+              threadId,
+              runId: RunId.make(`run-${name}`),
+              runOrdinal: 1,
+              nativeThreadHasTurns: false,
+              providerTurnOrdinal: 1,
+              attemptId: RunAttemptId.make(`adopt-${name}`),
+              rootNodeId: NodeId.make(`node-${name}`),
+              providerThread,
+              message: {
+                messageId: MessageId.make(`msg-${name}`),
+                text: "",
+                attachments: [],
+                createdBy: "user" as const,
+                creationSource: "web" as const,
+              },
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            } satisfies ProviderAdapter.ProviderAdapterTurnInput;
+            held.set(providerThread.id, {
+              nativeTurnIds: source === "legacy" ? [] : [`turn-${name}`],
+              release: Effect.sync(() => {
+                released.push(name);
+              }),
+            });
+            yield* harness.session.startTurn({
+              ...turnInput,
+              ...(source === "restart"
+                ? { restartContinuationOfRunId: RunId.make(`old-${name}`) }
+                : source === "handover"
+                  ? { keptHandover: true as const }
+                  : {
+                      message: {
+                        ...turnInput.message,
+                        createdBy: "agent" as const,
+                        creationSource: "provider" as const,
+                      },
+                    }),
+            });
+            expected.push({
+              threadId,
+              providerThreadId: providerThread.id,
+              nativeTurnIds: [`turn-${name}`],
+              runId: turnInput.runId,
+              attemptId: turnInput.attemptId,
+              providerTurnId: ProviderTurnId.make(
+                `provider-turn:provider:codex:native-turn:turn-${name}`,
+              ),
+              providerTurnOrdinal: turnInput.providerTurnOrdinal,
+              codexTurn: {
+                nativeTurnId: `turn-${name}`,
+                agentMessages: [],
+                reasoningParts: [],
+                planItems: [],
+                itemPositions: [],
+              },
+            });
+          }
+          assert.deepEqual((yield* activity())?.consumers, expected);
+          assert.deepEqual(released, ["first", "second"]);
+          assert.isFalse(controller.requests().some((req) => req.method === "turn/start"));
+        }).pipe(Effect.provide(keeper));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "continues a streamed agent message and preserves item position across a kept handover",
+    () =>
+      Effect.gen(function* () {
+        const preRestartStartedAt = "2026-12-06T22:00:00.000Z";
+        const nativeTurnId = "turn-kept-stream";
+        const nativeItemId = "item-kept-msg";
+        const held = new Map<
+          ProviderThreadId,
+          {
+            nativeTurnIds: string[];
+            release: Effect.Effect<void>;
+            consumer: SessionKeeper.KeptConsumer;
+          }
+        >();
+        const releaseGate = yield* Deferred.make<void>();
+        const keeper = makeTestSessionKeeper({
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = held.get(id);
+            held.delete(id);
+            return value;
+          },
+        });
+        yield* Effect.gen(function* () {
+          const { harness, thread, controller, nativeThreadId } = yield* openCodexHarness({
+            scenario: "kept-handover-stream",
+          });
+          const providerThread = thread.currentProviderThread();
+          const threadId = harness.defaultThreadId;
+          const turnInput = {
+            appThread: thread.appThread,
+            threadId,
+            runId: RunId.make("run-kept-stream"),
+            runOrdinal: 1,
+            nativeThreadHasTurns: true,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-kept-stream"),
+            rootNodeId: NodeId.make("node-kept-stream"),
+            providerThread,
+            message: {
+              messageId: MessageId.make("msg-kept-stream"),
+              text: "Original user message",
+              attachments: [],
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+            },
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          } satisfies ProviderAdapter.ProviderAdapterTurnInput;
+          held.set(providerThread.id, {
+            nativeTurnIds: [nativeTurnId],
+            release: Deferred.succeed(releaseGate, undefined).pipe(Effect.asVoid),
+            consumer: {
+              threadId,
+              providerThreadId: providerThread.id,
+              nativeTurnIds: [nativeTurnId],
+              codexTurn: {
+                nativeTurnId,
+                agentMessages: [{ itemId: nativeItemId, text: "- [PR 1A](t3-thread" }],
+                reasoningParts: [],
+                planItems: [],
+                itemPositions: [[nativeItemId, { ordinal: 7, startedAt: preRestartStartedAt }]],
+              },
+            },
+          });
+
+          yield* harness.session.startTurn({
+            ...turnInput,
+            keptHandover: true,
+          });
+          yield* Deferred.await(releaseGate);
+          yield* controller.emitNotification("item/agentMessage/delta", {
+            threadId: nativeThreadId(),
+            turnId: nativeTurnId,
+            itemId: nativeItemId,
+            delta: "144-4cd48a7a8e4d)",
+          });
+          yield* controller.completeTurn({
+            threadId: nativeThreadId(),
+            turnId: nativeTurnId,
+            status: "completed",
+          });
+          yield* harness.awaitEvent((event) => event.type === "turn.terminal");
+
+          const messages = assistantMessages(harness);
+          assert.isNotEmpty(messages);
+          assert.equal(messages.at(-1)?.message.text, "- [PR 1A](t3-thread144-4cd48a7a8e4d)");
+          const assistantTurnItems = harness
+            .eventsOf("turn_item.updated")
+            .filter((event) => event.turnItem.type === "assistant_message")
+            .map((event) => event.turnItem);
+          assert.isNotEmpty(assistantTurnItems);
+          assert.equal(assistantTurnItems.at(-1)?.ordinal, 7);
+          assert.equal(
+            DateTime.formatIso(assistantTurnItems.at(-1)!.startedAt!),
+            preRestartStartedAt,
+          );
+        }).pipe(Effect.provide(keeper));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("sends one initialize when two threads start on a fresh session at once", () =>

@@ -225,6 +225,50 @@ describe("Pi MCP tool results", () => {
     assert.deepEqual(output.content, [{ type: "text", text: '{"count":2}' }]);
     assert.deepEqual(output.structuredContent, result);
   });
+
+  it("re-initializes transparently when a negotiated MCP session returns HTTP 404", async () => {
+    let activeSessionId = "session-old";
+    let initializeCount = 0;
+    const bridge = await loadMcpBridge({
+      onFetch: ({ headers, request }) => {
+        if (request.method === "initialize") {
+          initializeCount += 1;
+          assert.isUndefined(headers["mcp-session-id"]);
+          activeSessionId = initializeCount === 1 ? "session-old" : "session-new";
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {} }), {
+            headers: { "content-type": "application/json", "mcp-session-id": activeSessionId },
+          });
+        }
+        if (headers["mcp-session-id"] !== activeSessionId) {
+          return new Response("Unknown or expired MCP-Session-Id", { status: 404 });
+        }
+        if (request.method === "tools/call") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: request.id,
+              result: { content: [{ type: "text", text: `ok:${activeSessionId}` }] },
+            }),
+            { headers: { "content-type": "application/json" } },
+          );
+        }
+        return undefined;
+      },
+    });
+
+    // Simulate a server restart dropping "session-old".
+    activeSessionId = "server-restarted";
+    const tool = bridge.tools.find(
+      (candidate) => candidate.name === "mcp__t3-code__preview_snapshot",
+    )!;
+    const [first, second] = await Promise.all([
+      tool.execute("call-1", {}),
+      tool.execute("call-2", {}),
+    ]);
+    assert.equal(first.content[0]?.text, "ok:session-new");
+    assert.equal(second.content[0]?.text, "ok:session-new");
+    assert.equal(initializeCount, 2);
+  });
 });
 
 describe("Pi MCP tool exposure", () => {

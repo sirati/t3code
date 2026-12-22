@@ -3,11 +3,17 @@ import { remapComposerContextAttachments } from "@t3tools/shared/composerContext
 import { appendUserInputAttachmentPaths } from "../provider/userInputAttachments.ts";
 import {
   AuthProvidersManageScope,
+  CommandId,
+  MessageId,
+  isProviderNativeSubagentThread,
+  type ThreadId,
+  type ThreadNotification,
   type ChatAttachment,
-  type CommandId,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import { extractedTextPath } from "../attachmentPaths.ts";
@@ -353,6 +359,53 @@ export const makeAttachmentSender = Effect.gen(function* () {
       }),
     );
   });
+});
+
+export const notifyThread = Effect.fn("ThreadMessageIntake.notifyThread")(function* (
+  threadId: ThreadId,
+  input: ThreadNotification,
+) {
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  const target = yield* threads.getThreadShell(threadId);
+  if (!target) return { kind: "missing" } as const;
+  if (target.archivedAt !== null || isProviderNativeSubagentThread(target))
+    return { kind: "unavailable" } as const;
+  const requestId = input.clientRequestId ?? (yield* (yield* SecureRandom.SecureRandom).uuidV4());
+  const digest = yield* Digest.Digest;
+  const key = yield* digest.digestHex(
+    Digest.sha256,
+    new TextEncoder().encode(`${threadId.length}:${threadId}:${requestId}`),
+  );
+  const messageId = MessageId.make(`notification:${key}`);
+  const text = `[External notification] ${input.message}`;
+  const result = yield* threads.sendToThread({
+    threadId,
+    projectId: target.projectId,
+    commandId: CommandId.make(`notification:${key}`),
+    messageId,
+    text,
+    attachments: [],
+    mode:
+      (input.mode ?? "auto") === "auto" && target.pendingRuntimeRequest != null
+        ? "queue"
+        : (input.mode ?? "auto"),
+    createdBy: "agent",
+    // Use agent-message semantics for delegated follow-ups and live question guards.
+    creationSource: "mcp",
+  });
+  if (result.message.text !== text) return { kind: "conflict" } as const;
+  return {
+    kind: "sent",
+    receipt: {
+      threadId,
+      messageId,
+      runId: result.run.id,
+      status: result.run.status,
+      delivery: result.delivery,
+      ...(result.read === undefined ? {} : { read: result.read }),
+      ...(result.run.delegatedTaskId === undefined ? {} : { taskId: result.run.delegatedTaskId }),
+    },
+  } as const;
 });
 
 export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(function* (

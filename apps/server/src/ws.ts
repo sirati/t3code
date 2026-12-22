@@ -142,6 +142,7 @@ import {
   ThreadId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
+  AgentCityError,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
@@ -173,6 +174,8 @@ import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
+import * as AgentCityService from "./agentCity/AgentCityService.ts";
+import * as ThreadCompactService from "./agentCity/ThreadCompactService.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -3393,6 +3396,36 @@ const layerWsRpc = (
         const homeWidgets = yield* HomeWidgets.HomeWidgetService;
         const workflows = yield* Workflows.Workflows;
         const workflowDefinitions = yield* WorkflowRuntime.WorkflowDefinitions;
+        const agentCityServiceOpt = yield* Effect.serviceOption(AgentCityService.AgentCityService);
+        const threadCompactServiceOpt = yield* Effect.serviceOption(
+          ThreadCompactService.ThreadCompactService,
+        );
+        const agentCityService = Option.getOrUndefined(agentCityServiceOpt);
+        const threadCompactService = Option.getOrUndefined(threadCompactServiceOpt);
+        const requireAgentCity = (): Effect.Effect<
+          AgentCityService.AgentCityServiceShape,
+          AgentCityError
+        > =>
+          agentCityService !== undefined
+            ? Effect.succeed(agentCityService)
+            : Effect.fail(
+                new AgentCityError({
+                  code: "internal",
+                  message: "Agent City service is not available on this server.",
+                }),
+              );
+        const requireThreadCompact = (): Effect.Effect<
+          ThreadCompactService.ThreadCompactServiceShape,
+          AgentCityError
+        > =>
+          threadCompactService !== undefined
+            ? Effect.succeed(threadCompactService)
+            : Effect.fail(
+                new AgentCityError({
+                  code: "internal",
+                  message: "Thread compaction service is not available on this server.",
+                }),
+              );
         // The service's messages are built from its own attributes, so they are safe to send.
         const toWorkflowRequestError = (error: Workflows.WorkflowError) =>
           new WorkflowRequestError({ message: error.message });
@@ -3977,6 +4010,40 @@ const layerWsRpc = (
           [WS_METHODS.workflowsSaveDefinition]: (input) =>
             workflowDefinitions.save(input.name, input.source),
           [WS_METHODS.workflowsDeleteDefinition]: (input) => workflowDefinitions.remove(input.name),
+          [WS_METHODS.agentCityList]: (input) =>
+            requireAgentCity().pipe(
+              Effect.flatMap((service) => service.listCities(input.projectId)),
+              Effect.map((cities) => ({ cities })),
+            ),
+          [WS_METHODS.agentCityGet]: (input) =>
+            requireAgentCity().pipe(
+              Effect.flatMap((service) => service.getCity(input)),
+              Effect.map((city) => ({ city })),
+            ),
+          [WS_METHODS.agentCityCreate]: (input) =>
+            requireAgentCity().pipe(Effect.flatMap((service) => service.createCity(input))),
+          [WS_METHODS.agentCityRouteMessage]: (input) =>
+            requireAgentCity().pipe(Effect.flatMap((service) => service.routeUserMessage(input))),
+          [WS_METHODS.agentCityCompactThread]: (input) =>
+            requireThreadCompact().pipe(Effect.flatMap((service) => service.compactThread(input))),
+          [WS_METHODS.agentCityForkHandoff]: (input) =>
+            requireThreadCompact().pipe(
+              Effect.flatMap((service) => service.forkWithHandoff(input)),
+            ),
+          [WS_METHODS.agentCityMailboxSend]: (input) =>
+            requireAgentCity().pipe(Effect.flatMap((service) => service.sendThroughPostbox(input))),
+          [WS_METHODS.agentCityMailboxRead]: (input) =>
+            requireAgentCity().pipe(
+              Effect.flatMap((service) => service.readMailboxMessage(input.messageId)),
+              Effect.map((message) => ({ message })),
+            ),
+          [WS_METHODS.agentCityMailboxList]: (input) =>
+            requireAgentCity().pipe(
+              Effect.flatMap((service) => service.listMailboxMessages(input)),
+              Effect.map((messages) => ({ messages })),
+            ),
+          [WS_METHODS.agentCityForkLoopRun]: (input) =>
+            requireThreadCompact().pipe(Effect.flatMap((service) => service.runForkLoop(input))),
           [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
             scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
           [WS_METHODS.scheduledTasksUpsert]: (input) => scheduledTasks.upsert(input),

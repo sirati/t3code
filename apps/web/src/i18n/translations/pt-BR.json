@@ -6756,6 +6756,9 @@
   "6e63446be265174c": "Abrir issues",
   "c239ef746faef305": "Usar o T3 Code em outro app (MCP)",
   "c4a57796810f295b": "Abrir workflows",
+  "89ce347cba969bfe": "Launch Agent City",
+  "0cebfdc163c7b120": "Compact thread on demand",
+  "1a36b79ab378008f": "Fork and compact thread",
   "cb786d50180baabf": "Abrir uso",
   "43bf8f748f083289": "Focar a próxima área do workspace",
   "b67bb846c01caafa": "Focar a área anterior do workspace",
@@ -8461,7 +8464,11 @@
           [
             "term",
             "select",
-            { "cr": "solicitação de alteração", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "solicitação de alteração",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8470,7 +8477,11 @@
           [
             "term",
             "select",
-            { "cr": "solicitações de alteração", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "solicitações de alteração",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -9308,6 +9319,97 @@
   "516ba3b741c07f77": "Entrada de inicialização do terminal inválida",
   "49413c094f376c9d": "Este ambiente não conseguiu informar o uso.",
   "78a3c5c5e2ef4710": "Esta conexão não pode alterar threads nem projetos.",
+  "07666d7c51844529": "Main",
+  "c88e416e195a76ea": "Research",
+  "80125e1c784cef3b": "Plan PM",
+  "02a71092f364ea98": "Planner",
+  "cc0cbd55cf61be71": "Impl PM",
+  "88ee050e7e709103": "Implementer",
+  "d45dbf3f47299f8e": "Keep-on-Track",
+  "9688a1c251c738d7": "Postbox",
+  "7d4593286ecf3e9f": "Router",
+  "67254b2517c53f7a": "Agent City workers",
+  "f72cec1f7e18e8f7": "Route",
+  "972334b269bdd611": "Compact",
+  "5a71ced2636d3d15": "Fork & compact",
+  "364f3b4d497c9717": "Open Research",
+  "2a519c8b71fbf7db": "Postbox helper",
+  "35e12960e0e466ce": "Could not create Agent City",
+  "8cd0ba354bcac6b9": "Agent City created",
+  "ab57d61205a5686d": "Create a coordinated multi-agent workspace with Main, Open Research, Planning, Implementation, Keep-on-Track, and a lightweight Postbox triage helper.",
+  "24d18b9255dd3a99": "Workspace name",
+  "b70061934dc2071e": "e.g. Core refactor",
+  "f03a94e2b223f732": "Worker roles",
+  "98c053db955c622d": "Initial brief for Main (optional)",
+  "829d81231aff237c": "Describe the high-level goal or context for the Main agent",
+  "b06ae9c59ae3b5f1": "Launching...",
+  "93b6d3ca91615ccf": "Launch city",
+  "f3d1c250a8ce85a3": "Could not compact thread",
+  "fcd86cbbee1cdc94": "Compaction started",
+  "e101cd35ba37b0b7": "Preservation instructions (optional)",
+  "6454cf87cdf56258": "Focus on exact file paths, constraints, open decisions, and test commands",
+  "c82a362adb57f292": "Compacting...",
+  "353f06a88a38cba6": "Compact now",
+  "b0b9c47fe2a32731": "Could not fork thread",
+  "cea30298dabd978f": "Forked and compacted",
+  "124c5fe19c23389d": "Fork and hand off thread",
+  "318435c314e16048": "Fork the current thread with shared context, an explicit role transition prelude, and optional immediate compaction.",
+  "ca22fb6f57fd12ed": "Target role",
+  "b45553cc92a559df": "Source role",
+  "579d953f198bd21f": "Compact immediately after fork",
+  "5649be42f41cc206": "Trim planning noise while keeping orientation details for the new role.",
+  "32dd0d362b624e24": "Ask source model what to preserve first",
+  "69f0cec55dfc3471": "Generates a preservation checklist from the source thread before compacting.",
+  "7d83d55938cceaef": "Compaction focus instructions (optional)",
+  "11589e74aeedbb0e": "Preserve exact files, environment orientation, constraints, and test commands",
+  "313893e8235e4844": "Custom handoff prelude (optional)",
+  "c8837c70a7785fb4": "Defaults to: You just got forked. You are now the implementation agent for the planning agent...",
+  "32b60503e811c35c": "Handoff message (optional)",
+  "1e6d04a247e98a39": "Specific task or plan instructions to start immediately",
+  "98ce5ca35b23880c": "Forking...",
+  "51302663460ee377": "Fork and compact",
+  "c6e9ad8bc6eb72a4": "Fork thread",
+  "c238194107e11203": "Could not send postbox message",
+  "c29919109213d663": "Postbox message delivered",
+  "ee0792bf0e6892a9": "Postbox filtered message",
+  "5b57ba6829d94fb0": "Agent City Postbox",
+  "709532afffc69ff9": "Messages routed through the lightweight Postbox helper. Recipients see short briefs with a UUID reference and can fetch full messages on demand.",
+  "d48e16b54e582c01": "Send through Postbox",
+  "b118c212dc25f416": "Recipient worker",
+  "cb74717a21662ce8": "Subject (optional)",
+  "6c5bdf24ee0ef0b5": "Message body to triage and forward",
+  "10382b74c3a98e4e": "Triaging...",
+  "dcf3c368f5cbe65f": "Send via Postbox",
+  "215f4c461b641c73": "No postbox messages yet.",
+  "e9295133fa37e235": "pending",
+  "371db896212995e8": "No subject",
+  "99edf3e32ce768f4": "Hide original",
+  "1121efeb505dc03b": "View original",
+  "2b453b1e18397e08": "Could not route message",
+  "50b9f3f213229921": "Routed to Open Research",
+  "e19a4da1873e6fb8": "Routed to Main",
+  "8d7d01132789aa27": "Smart route message",
+  "93086206f0cfecac": "Classify whether a message belongs in Main (concrete work and orchestration) or Open Research (open-ended exploration) before sending.",
+  "26cf599190a85430": "Write a prompt to route between Main and Open Research",
+  "2e06b6df5dab4c8e": "Classify only",
+  "465f28f651870ae9": "Routing...",
+  "8e5f54ef7a4f8bd4": "Route and send",
+  "4eb3ad1b2b1c6edc": [
+    "Compact ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " now. Optionally tell the model what details must be preserved."
+  ],
+  "90fac1355cac3163": [
+    "Recent messages (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
   "6299380f954608f7": "Não foi possível acessar este ambiente. Tente novamente.",
   "697606d455431465": "Este link de login está incompleto",
   "f3232d0fa98c4014": "Feche esta página e inicie o login novamente pelo seu agente.",
@@ -13712,7 +13814,17 @@
   "ec4bf0bce12d6b9c": "Vinculando...",
   "3e42814d5a07cf27": "Vincular",
   "2fa87a620c5db1e0": "Vincular pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " quer mesclar em ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " quer mesclar em ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Não foi possível salvar o acesso dos mantenedores",
   "0132728080519974": [
     "Falha ao copiar o link ",
@@ -15381,7 +15493,14 @@
   "90084d8fffa782d8": "Vinculado por você",
   "d7ed527e069220cf": "Criado a partir desta thread",
   "8f6d43742110dd63": "Vinculado pelo agente",
-  "a3d03da7c8b9912e": ["vinculado", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "vinculado",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Encontrado na pilha",
   "edd5611a96a67013": "Dispensado",
   "3d6039f3e56f6448": "Aguardando o estado do host",
@@ -15414,10 +15533,24 @@
   "5f029a6440de2840": "Itens vinculados indisponíveis",
   "f4c3f09d10b451b3": "O ambiente da thread não está disponível.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " vinculado"], "other": [["count"], " vinculados"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " vinculado"],
+        "other": [["count"], " vinculados"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " aberto"], "other": [["count"], " abertos"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " aberto"],
+        "other": [["count"], " abertos"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Acompanhando: o agente é ativado quando as verificações terminam, alguém comenta ou o branch entra em conflito",
   "15a560968264b0ed": "Abrir",
@@ -16110,7 +16243,16 @@
   "e05df18a60c4310e": "Política compartilhada",
   "1a242d5421628927": "Controla se o trabalho em segundo plano pode rodar depois que um intervalo inscrito dispara.",
   "77fdf9a4e5c0285d": "Atualiza o status dos branches remotos em segundo plano.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "segundo", "other": "segundos" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "segundo",
+        "other": "segundos"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervalo de saúde dos provedores",
   "bae66b38e31db722": "Atualiza a disponibilidade, as versões e o estado de autenticação dos provedores. As atualizações do catálogo de modelos seguem as verificações de atualização dos provedores.",
   "4105164e21ea3baf": "Monitor de energia do host",
@@ -17687,6 +17829,9 @@
   "a9a30551ce8c448f": "Hosts de dispositivos Simlock",
   "852caba091be79ab": "No Mac, clona novos worktrees a partir de um checkout em cache na pasta T3 home em vez de gravar cada arquivo. Usa o checkout normal do Git quando não consegue. Desativar exclui o cache.",
   "eaa192350a5a77de": "Checkout rápido de worktree",
+  "4e835bc2ebfeefb5": "Lightweight model used by Agent City Postbox helpers and the Main vs Open Research router. Includes hidden fast models like gemini-4-hydrogen.",
+  "2042d4dabdf0bd01": "Postbox and router triage model",
+  "a6cff1b03584bd92": "Automatic (lightweight)",
   "c883c4e2a030429c": "As máquinas selecionadas usam modos diferentes de feedback dos agentes.",
   "81db114dcfa23e26": "Feedback dos agentes",
   "ec7623deed751c05": [
@@ -21341,6 +21486,8 @@
   "88a0f175a2ee5030": "beta compartilhar convidado convite link colega acompanhar t3 connect túnel",
   "250a9fc4b7e8bbda": "beta workflow execuções duráveis automação etapas agendamento webhook pasta",
   "ad9c3407cab83d7a": "workflow histórico retenção excluir antigas execuções ignoradas webhook history retention skipped runs",
+  "51e8db0c46ac9dad": "Postbox & router triage model",
+  "c877fe5c0dd3401e": "agent city postbox mailbox router hydrogen lightweight triage model",
   "ab8f35e31aabf233": "beta compactar compactação contexto janela de contexto resumir pausa codex claude pi opencode",
   "d2f2aa0fd4e21fc9": "tab complete autocompletar completar prever próximo prompt mensagem claude codex texto fantasma",
   "c6fcc247fc1ddb08": "Redefinir a sugestão do próximo prompt para o padrão",
@@ -23805,8 +23952,21 @@
   "a0a40e4f3b7652dd": ["Entradas do ", ["label"]],
   "6bfbb7478e35f0f6": "dicionário",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" via ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " via ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Não foi possível inserir as instruções da habilidade. Escolha um arquivo de habilidade local completo e legível.",
   "c626556267b04869": "O ditado não foi enviado. Proteja ou remova as chaves do rascunho original e envie novamente.",
@@ -23830,11 +23990,21 @@
     " nas configurações de Controle de versão."
   ],
   "a21254b9f28477f8": ["Conta do ", ["label"], " para ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Padrão (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Padrão (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Padrão",
   "9074ac3bf0bf490a": [
     "Este login não está mais conectado, então ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " usa a conta padrão."
   ],
   "4e1b110c75783939": "Remover substituição",

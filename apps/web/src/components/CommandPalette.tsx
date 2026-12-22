@@ -66,6 +66,7 @@ import {
   ArrowLeftIcon,
   BotIcon,
   BugIcon,
+  Building2Icon,
   ChartNoAxesColumnIcon,
   CheckIcon,
   ChevronRightIcon,
@@ -74,7 +75,9 @@ import {
   FolderGit2Icon,
   FolderIcon,
   FolderPlusIcon,
+  GitForkIcon,
   MessageSquareDashedIcon,
+  Minimize2Icon,
   LinkIcon,
   MessageSquareIcon,
   PaletteIcon,
@@ -141,6 +144,7 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { useScratchProject } from "../hooks/useScratchProject";
 import { useWorkflowEnvironmentIds } from "./workflows/useWorkflowEnvironmentIds";
+import { openAgentCityDialog } from "~/state/agentCity";
 import { useStartTriage } from "../hooks/useStartTriage";
 import { pickTriageEnvironment } from "../lib/triageTarget";
 import { useNewProject } from "../hooks/useNewProject";
@@ -2122,6 +2126,69 @@ function OpenCommandPaletteDialog(props: {
         await navigate({ to: "/workflows" });
       },
     });
+  }
+
+  if (currentProjectEnvironmentId !== null && currentProjectId !== null) {
+    actionItems.push({
+      kind: "action",
+      value: "action:agent-city-create",
+      searchTerms: [
+        "agent city",
+        "gas town",
+        "city",
+        "multi-agent",
+        "postbox",
+        "research",
+        "planner",
+        "keep on track",
+      ],
+      title: gt`Launch Agent City`,
+      icon: <Building2Icon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        openAgentCityDialog({
+          kind: "create",
+          environmentId: currentProjectEnvironmentId,
+          projectId: currentProjectId,
+        });
+      },
+    });
+  }
+
+  if (paletteRouteTarget?.kind === "server" && activeThread !== null) {
+    const serverThreadRef = paletteRouteTarget.threadRef;
+    const serverThreadTitle = activeThread.title;
+    actionItems.push(
+      {
+        kind: "action",
+        value: "action:thread-compact-on-demand",
+        searchTerms: ["compact", "compaction", "summarize", "context", "instructions"],
+        title: gt`Compact thread on demand`,
+        icon: <Minimize2Icon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          openAgentCityDialog({
+            kind: "compact",
+            environmentId: serverThreadRef.environmentId,
+            threadId: serverThreadRef.threadId,
+            threadTitle: serverThreadTitle,
+          });
+        },
+      },
+      {
+        kind: "action",
+        value: "action:thread-fork-handoff",
+        searchTerms: ["fork", "compact", "handoff", "implementation", "planning"],
+        title: gt`Fork and compact thread`,
+        icon: <GitForkIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          openAgentCityDialog({
+            kind: "fork_handoff",
+            environmentId: serverThreadRef.environmentId,
+            threadId: serverThreadRef.threadId,
+            threadTitle: serverThreadTitle,
+          });
+        },
+      },
+    );
   }
 
   actionItems.push({

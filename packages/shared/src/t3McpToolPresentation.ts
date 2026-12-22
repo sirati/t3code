@@ -386,6 +386,13 @@ const T3_MCP_TOOL_DEFINITIONS = {
   ),
   t3_workflow: tool(["Use", "Using", "Used", "workflow runs"], "thread-send"),
   t3_submit_output: tool(["Submit", "Submitting", "Submitted", "the result"], "thread-send"),
+  t3_thread_compact: tool(["Compact", "Compacting", "Compacted", "a thread"], "thread-fork"),
+  t3_thread_fork_handoff: tool(
+    ["Fork with handoff", "Forking with handoff", "Forked with handoff", "a thread"],
+    "thread-fork",
+  ),
+  t3_mailbox: tool(["Use", "Using", "Used", "Agent City mailbox"], "thread-send"),
+  t3_city: tool(["Manage", "Managing", "Managed", "Agent City"], "thread-create"),
   t3_queue_list: tool(["List", "Listing", "Listed", "queued messages"], "queue-list"),
   t3_queue_read: tool(["Read", "Reading", "Read", "a queued message"], "queue-read"),
   t3_queue_edit: tool(["Edit", "Editing", "Edited", "a queued message"], "queue-edit"),

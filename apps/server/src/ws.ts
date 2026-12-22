@@ -143,6 +143,7 @@ import {
   ThreadId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
+  AgentCityError,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
@@ -175,6 +176,8 @@ import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
+import * as AgentCityService from "./agentCity/AgentCityService.ts";
+import * as ThreadCompactService from "./agentCity/ThreadCompactService.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -220,8 +223,11 @@ import {
 } from "./orchestration-v2/ThreadStream.ts";
 import {
   buildBoundedThreadProjection,
+  REMOTE_THREAD_HISTORY_PAGE_POLICY,
+  REMOTE_THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
   THREAD_HISTORY_PAGE_POLICY,
   THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+  type ThreadHistoryPagePolicy,
 } from "./orchestration-v2/threadHistoryPaging.ts";
 import {
   compactThreadStreamItemForWire,
@@ -259,8 +265,14 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
-import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
+import {
+  makeClientLinkProfile,
+  terminalOutputStream,
+  withOutputWindow,
+  type ClientLinkProfile,
+} from "./terminal/OutputProtocol.ts";
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
+import { withPrioritySocketWriter } from "./socketWriteScheduler.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
@@ -346,9 +358,10 @@ import { isNetworkPath } from "@t3tools/shared/path";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import {
   parseSocketAckWindow,
+  SERVER_ADVERTISED_SOCKET_ACK_WINDOW,
   SOCKET_ACK_WINDOW_QUERY_PARAM,
   SOCKET_FRAME_PARTS_QUERY_PARAM,
-  splitLargeSocketFrames,
+  SOCKET_FRAME_PARTS_V2_QUERY_PARAM,
 } from "@t3tools/shared/socketFrameParts";
 import { isTelemetryIdHash } from "@t3tools/shared/telemetryId";
 import {
@@ -1524,6 +1537,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       readonly acceptCompactItemBodies?: boolean;
       readonly acceptPrunedOffWindowMessages?: boolean;
       readonly acceptHistoryGap?: boolean;
+      readonly snapshotPolicy?: ThreadHistoryPagePolicy;
+      readonly snapshotRowLimit?: number;
     },
     preloadAdapter?: ProviderRegistry.ProviderRegistry["Service"]["preloadAdapter"],
   ) {
@@ -1563,10 +1578,12 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     const loadThreadSnapshotItem = Effect.fn("ws.orchestrationV2.loadThreadSnapshotItem")(
       function* () {
         const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
+        const snapshotPolicy = input.snapshotPolicy ?? THREAD_HISTORY_PAGE_POLICY;
+        const snapshotRowLimit = input.snapshotRowLimit ?? THREAD_HISTORY_SNAPSHOT_ROW_LIMIT;
         const snapshot = yield* (
           useBoundedSnapshot
             ? threadManagement.getThreadSnapshotWindow(input.threadId, {
-                rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+                rowLimit: snapshotRowLimit,
                 deferWork:
                   input.acceptDeferredWork === true
                     ? input.acceptDeferredTurns === true
@@ -1575,7 +1592,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
                     : false,
                 pruneOffWindowMessages,
                 detachPrompt: input.acceptHistoryGap === true,
-                userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+                userTurnLimit: snapshotPolicy.maxUserTurns,
               })
             : threadManagement.getThreadSnapshot(input.threadId)
         ).pipe(
@@ -1599,6 +1616,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               compactIds: input.acceptCompactIds === true,
               compactItemBodies,
               pruneOffWindowMessages,
+              policy: snapshotPolicy,
             })
           : (() => {
               const projection = projectThreadProjectionForWire(snapshot.projection, {
@@ -2566,7 +2584,11 @@ export const layerServerConfigWsRpc = (options: {
             if (input.limitsOnly === true) {
               yield* Effect.all(
                 [
-                  input.instanceId === undefined ? usageLimitSources.refresh : Effect.void,
+                  input.instanceId !== undefined
+                    ? Effect.void
+                    : input.fresh === true
+                      ? usageLimitSources.refreshFresh
+                      : usageLimitSources.refresh,
                   providerRegistry.refreshUsageLimits(input.instanceId, {
                     fresh: input.fresh === true,
                   }),
@@ -3054,6 +3076,11 @@ export const layerAuthAccessWsRpc = (currentSessionId: AuthSessionId) =>
     }),
   );
 
+class CurrentClientLinkProfile extends Context.Reference<ClientLinkProfile | undefined>(
+  "t3/ws/CurrentClientLinkProfile",
+  { defaultValue: () => undefined },
+) {}
+
 export const layerOrchestrationReadWsRpc = OrchestrationReadWsRpcGroup.toLayer(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -3205,10 +3232,21 @@ export const layerOrchestrationReadWsRpc = OrchestrationReadWsRpcGroup.toLayer(
         Stream.unwrap(subscribeOrchestrationV2Shell(input)),
       [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
         Stream.unwrap(
-          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
-            Effect.andThen(threadViewers.view(input.threadId)),
-            Effect.andThen(subscribeOrchestrationV2Thread(input, providers.preloadAdapter)),
-          ),
+          Effect.gen(function* () {
+            yield* Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId });
+            yield* threadViewers.view(input.threadId);
+            const linkProfile = yield* CurrentClientLinkProfile;
+            return yield* subscribeOrchestrationV2Thread(
+              linkProfile?.shouldUseCompactSnapshots()
+                ? {
+                    ...input,
+                    snapshotPolicy: REMOTE_THREAD_HISTORY_PAGE_POLICY,
+                    snapshotRowLimit: REMOTE_THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+                  }
+                : input,
+              providers.preloadAdapter,
+            );
+          }),
         ),
       [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
         Stream.unwrap(
@@ -3455,6 +3493,36 @@ const layerWsRpc = (
         const homeWidgets = yield* HomeWidgets.HomeWidgetService;
         const workflows = yield* Workflows.Workflows;
         const workflowDefinitions = yield* WorkflowRuntime.WorkflowDefinitions;
+        const agentCityServiceOpt = yield* Effect.serviceOption(AgentCityService.AgentCityService);
+        const threadCompactServiceOpt = yield* Effect.serviceOption(
+          ThreadCompactService.ThreadCompactService,
+        );
+        const agentCityService = Option.getOrUndefined(agentCityServiceOpt);
+        const threadCompactService = Option.getOrUndefined(threadCompactServiceOpt);
+        const requireAgentCity = (): Effect.Effect<
+          AgentCityService.AgentCityServiceShape,
+          AgentCityError
+        > =>
+          agentCityService !== undefined
+            ? Effect.succeed(agentCityService)
+            : Effect.fail(
+                new AgentCityError({
+                  code: "internal",
+                  message: "Agent City service is not available on this server.",
+                }),
+              );
+        const requireThreadCompact = (): Effect.Effect<
+          ThreadCompactService.ThreadCompactServiceShape,
+          AgentCityError
+        > =>
+          threadCompactService !== undefined
+            ? Effect.succeed(threadCompactService)
+            : Effect.fail(
+                new AgentCityError({
+                  code: "internal",
+                  message: "Thread compaction service is not available on this server.",
+                }),
+              );
         // The service's messages are built from its own attributes, so they are safe to send.
         const toWorkflowRequestError = (error: Workflows.WorkflowError) =>
           new WorkflowRequestError({ message: error.message });
@@ -4039,6 +4107,40 @@ const layerWsRpc = (
           [WS_METHODS.workflowsSaveDefinition]: (input) =>
             workflowDefinitions.save(input.name, input.source),
           [WS_METHODS.workflowsDeleteDefinition]: (input) => workflowDefinitions.remove(input.name),
+          [WS_METHODS.agentCityList]: (input) =>
+            requireAgentCity().pipe(
+              Effect.flatMap((service) => service.listCities(input.projectId)),
+              Effect.map((cities) => ({ cities })),
+            ),
+          [WS_METHODS.agentCityGet]: (input) =>
+            requireAgentCity().pipe(
+              Effect.flatMap((service) => service.getCity(input)),
+              Effect.map((city) => ({ city })),
+            ),
+          [WS_METHODS.agentCityCreate]: (input) =>
+            requireAgentCity().pipe(Effect.flatMap((service) => service.createCity(input))),
+          [WS_METHODS.agentCityRouteMessage]: (input) =>
+            requireAgentCity().pipe(Effect.flatMap((service) => service.routeUserMessage(input))),
+          [WS_METHODS.agentCityCompactThread]: (input) =>
+            requireThreadCompact().pipe(Effect.flatMap((service) => service.compactThread(input))),
+          [WS_METHODS.agentCityForkHandoff]: (input) =>
+            requireThreadCompact().pipe(
+              Effect.flatMap((service) => service.forkWithHandoff(input)),
+            ),
+          [WS_METHODS.agentCityMailboxSend]: (input) =>
+            requireAgentCity().pipe(Effect.flatMap((service) => service.sendThroughPostbox(input))),
+          [WS_METHODS.agentCityMailboxRead]: (input) =>
+            requireAgentCity().pipe(
+              Effect.flatMap((service) => service.readMailboxMessage(input.messageId)),
+              Effect.map((message) => ({ message })),
+            ),
+          [WS_METHODS.agentCityMailboxList]: (input) =>
+            requireAgentCity().pipe(
+              Effect.flatMap((service) => service.listMailboxMessages(input)),
+              Effect.map((messages) => ({ messages })),
+            ),
+          [WS_METHODS.agentCityForkLoopRun]: (input) =>
+            requireThreadCompact().pipe(Effect.flatMap((service) => service.runForkLoop(input))),
           [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
             scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
           [WS_METHODS.scheduledTasksUpsert]: (input) => scheduledTasks.upsert(input),
@@ -5129,6 +5231,7 @@ export interface WsConnectionContext {
   readonly clientAnalyticsProps: Readonly<Record<string, unknown>>;
   readonly settingsClient: ServerSettings.SettingsClient;
   readonly directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"] | undefined;
+  readonly linkProfile?: ClientLinkProfile | undefined;
   readonly middleware: Layer.Layer<RpcScopeAuthorization | RpcInstrumentation.RpcInstrumentation>;
 }
 
@@ -5178,9 +5281,12 @@ export const makeWsRoute = <E, R>(
       }
       const clientAnalyticsProps = readClientAnalyticsProps(request);
       yield* analytics.recordOwners(readClientOwners(request), "client");
-      const ackWindow = parseSocketAckWindow(
-        url.value.searchParams.get(SOCKET_ACK_WINDOW_QUERY_PARAM),
+      const ackWindow = Math.min(
+        parseSocketAckWindow(url.value.searchParams.get(SOCKET_ACK_WINDOW_QUERY_PARAM)),
+        SERVER_ADVERTISED_SOCKET_ACK_WINDOW,
       );
+      const isRemoteClient = session.subject !== "desktop-bootstrap";
+      const linkState = makeClientLinkProfile(isRemoteClient);
       const middleware = Layer.merge(
         RpcAuthorization.layer(session.scopes, (method, payload) => {
           // Anonymous product signal: the feature and its enum variant,
@@ -5212,6 +5318,7 @@ export const makeWsRoute = <E, R>(
               ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
             }
           : undefined,
+        linkProfile: linkState.profile,
         middleware,
       };
       const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
@@ -5221,13 +5328,19 @@ export const makeWsRoute = <E, R>(
             RpcServer.Protocol,
             withOutputWindow(ProxyLimitRecoveryWire.forClientUrl(url.value, protocol), {
               ackWindow,
+              isRemoteClient,
+              onLinkStateChange: linkState.update,
             }),
           ),
+          Effect.provideService(CurrentClientLinkProfile, linkState.profile),
           Effect.forkScoped,
         );
         return httpEffect;
       }).pipe(Effect.provide(RpcSerialization.layerJson));
-      const splitFrames = url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
+      const splitFrames =
+        url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM) ||
+        url.value.searchParams.has(SOCKET_FRAME_PARTS_V2_QUERY_PARAM);
+      const interleavedParts = url.value.searchParams.has(SOCKET_FRAME_PARTS_V2_QUERY_PARAM);
       const framedRpcWebSocketHttpEffect = rpcWebSocketHttpEffect.pipe(
         Effect.provideService(
           HttpServerRequest.HttpServerRequest,
@@ -5236,7 +5349,12 @@ export const makeWsRoute = <E, R>(
           Object.create(request, {
             upgrade: {
               value: Effect.map(request.upgrade, (socket) =>
-                withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
+                withSocketHeartbeat(
+                  withPrioritySocketWriter(socket, {
+                    splitFrames,
+                    interleavedParts,
+                  }),
+                ),
               ),
             },
           }),

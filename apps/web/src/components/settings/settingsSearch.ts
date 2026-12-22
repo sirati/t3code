@@ -708,6 +708,15 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("beta fast worktree checkout clone apfs copy-on-write cache macos speed")],
   },
   {
+    id: "quic-flaky-transport",
+    title: msg("QUIC flaky-link transport"),
+    to: "/settings/labs",
+    desktopOnly: true,
+    searchTerms: [
+      msg("beta quic udp bbr packet duplication redundancy flaky wifi hotspot 0-rtt migration"),
+    ],
+  },
+  {
     id: "voice-transcription-destination",
     title: msg("Transcribe with"),
     to: "/settings/voice",

@@ -13,7 +13,13 @@ import type {
 import { AuthAccessTokenResult, AuthSessionState } from "./auth.ts";
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
-import { type ClientSettings, type QuitConfirmationMode, SnapShotShortcut } from "./settings.ts";
+import { QuicTransportClass } from "./quicTransport.ts";
+import {
+  type ClientSettings,
+  QuicRedundancyMode,
+  type QuitConfirmationMode,
+  SnapShotShortcut,
+} from "./settings.ts";
 import type { EditorId } from "./editor.ts";
 import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
 
@@ -1332,7 +1338,135 @@ export interface DesktopBridge {
     prepare: (locale: string) => Promise<DesktopAppleSpeechResult>;
     transcribe: (input: { locale: string; pcm: Uint8Array }) => Promise<DesktopAppleSpeechResult>;
   };
+  /** Native Rust QUIC flaky-link tunnel bridge (BBR + adaptive 1x-3x packet duplication). */
+  quic?: {
+    ensureTunnel: (
+      input: DesktopQuicTunnelEnsureInput,
+    ) => Promise<DesktopQuicTunnelEnsureResult | null>;
+    getTunnelStatuses: () => Promise<readonly DesktopQuicTunnelStatus[]>;
+    migrateTunnels: () => Promise<void>;
+    setRedundancyMode: (mode: QuicRedundancyMode) => Promise<void>;
+    setDisabledClasses?: (classes: ReadonlyArray<QuicTransportClass>) => Promise<void>;
+  };
 }
+
+export const DesktopQuicTunnelEnsureInputSchema = Schema.Struct({
+  remoteHost: TrimmedNonEmptyString,
+  quicPort: PortSchema,
+  fingerprintSha256: TrimmedNonEmptyString,
+  alpn: Schema.optionalKey(TrimmedNonEmptyString),
+  redundancyMode: Schema.optionalKey(QuicRedundancyMode),
+  originHttpBaseUrl: Schema.optionalKey(TrimmedNonEmptyString),
+  disabledClasses: Schema.optionalKey(Schema.Array(QuicTransportClass)),
+});
+export type DesktopQuicTunnelEnsureInput = typeof DesktopQuicTunnelEnsureInputSchema.Type;
+
+export const DesktopQuicTunnelEnsureResultSchema = Schema.Struct({
+  localHttpBaseUrl: TrimmedNonEmptyString,
+  localWsBaseUrl: TrimmedNonEmptyString,
+  remoteAddr: TrimmedNonEmptyString,
+  rttMs: Schema.Number,
+  redundancyFactor: Schema.Int,
+  bulkSidecar: Schema.optionalKey(Schema.Boolean),
+  bulkPipelineDepth: Schema.optionalKey(Schema.Int),
+  negotiatedAlpn: Schema.optionalKey(Schema.String),
+});
+export type DesktopQuicTunnelEnsureResult = typeof DesktopQuicTunnelEnsureResultSchema.Type;
+
+export const DesktopQuicTelemetrySampleSchema = Schema.Struct({
+  tsMs: Schema.Number,
+  connected: Schema.Boolean,
+  rttMs: Schema.Number,
+  lossPct: Schema.Number,
+  redundancyFactor: Schema.Number,
+  bulkGoodputMbps: Schema.Number,
+  bulkBytesPerSec: Schema.Number,
+  videoFps: Schema.Number,
+  videoDropPct: Schema.Number,
+  deltaControl: Schema.Number,
+  deltaTerminal: Schema.Number,
+  deltaRealtimeAudio: Schema.Number,
+  deltaRealtimeMedia: Schema.Number,
+  deltaPreviewTunnel: Schema.Number,
+  deltaBulkTransfers: Schema.Number,
+  deltaVideoDelivered: Schema.Number,
+  deltaVideoDropped: Schema.Number,
+  deltaVideoFecRecovered: Schema.Number,
+  /** Application bytes/s sent to the server over QUIC (all traffic types). */
+  upBytesPerSec: Schema.optionalKey(Schema.Number),
+  /** Application bytes/s received from the server over QUIC (all traffic types). */
+  downBytesPerSec: Schema.optionalKey(Schema.Number),
+  /**
+   * Application bytes/s per traffic type, ordered like the QUIC wire class id: control,
+   * terminal, realtime-audio, realtime-media, preview-tunnel, bulk-snapshot, bulk-file.
+   */
+  classBytesPerSec: Schema.optionalKey(Schema.Array(Schema.Number)),
+});
+export type DesktopQuicTelemetrySample = typeof DesktopQuicTelemetrySampleSchema.Type;
+
+export const DesktopQuicTunnelStatusSchema = Schema.Struct({
+  key: TrimmedNonEmptyString,
+  remoteHost: TrimmedNonEmptyString,
+  quicPort: PortSchema,
+  localHttpBaseUrl: TrimmedNonEmptyString,
+  remoteAddr: TrimmedNonEmptyString,
+  connected: Schema.Boolean,
+  rttMs: Schema.Number,
+  rawLossRate: Schema.Number,
+  quicLossRate: Schema.Number,
+  redundancyFactor: Schema.Int,
+  packetsSent: Schema.Number,
+  duplicatesSent: Schema.Number,
+  duplicatesDroppedRx: Schema.Number,
+  reconnects: Schema.Number,
+  migrations: Schema.Number,
+  /** ALPN of the live session; `t3-quic/1` has no bulk sidecar, datagrams or per-type routing. */
+  negotiatedAlpn: Schema.optionalKey(Schema.String),
+  bulkReady: Schema.optionalKey(Schema.Boolean),
+  bulkPipelineDepth: Schema.optionalKey(Schema.Int),
+  bulkTransfersSent: Schema.optionalKey(Schema.Number),
+  bulkTransfersReceived: Schema.optionalKey(Schema.Number),
+  bulkBytesSent: Schema.optionalKey(Schema.Number),
+  bulkBytesReceived: Schema.optionalKey(Schema.Number),
+  bulkMdsParitiesSent: Schema.optionalKey(Schema.Number),
+  bulkRetransmits: Schema.optionalKey(Schema.Number),
+  bulkActiveTransfers: Schema.optionalKey(Schema.Number),
+  bulkGoodputMbps: Schema.optionalKey(Schema.Number),
+  bulkPriority0Transfers: Schema.optionalKey(Schema.Number),
+  bulkBatchTransfers: Schema.optionalKey(Schema.Number),
+  directFileTransfers: Schema.optionalKey(Schema.Number),
+  streamsControl: Schema.optionalKey(Schema.Number),
+  streamsTerminal: Schema.optionalKey(Schema.Number),
+  streamsRealtimeAudio: Schema.optionalKey(Schema.Number),
+  streamsRealtimeMedia: Schema.optionalKey(Schema.Number),
+  streamsPreviewTunnel: Schema.optionalKey(Schema.Number),
+  /** Loopback connections served over the direct HTTPS origin path while QUIC was down. */
+  directFallbackConnections: Schema.optionalKey(Schema.Number),
+  /** Application bytes carried over QUIC since the tunnel started. */
+  bytesUp: Schema.optionalKey(Schema.Number),
+  bytesDown: Schema.optionalKey(Schema.Number),
+  bytesControl: Schema.optionalKey(Schema.Number),
+  bytesTerminal: Schema.optionalKey(Schema.Number),
+  bytesRealtimeAudio: Schema.optionalKey(Schema.Number),
+  bytesRealtimeMedia: Schema.optionalKey(Schema.Number),
+  bytesPreviewTunnel: Schema.optionalKey(Schema.Number),
+  bytesBulkSnapshot: Schema.optionalKey(Schema.Number),
+  bytesBulkFile: Schema.optionalKey(Schema.Number),
+  /** A direct HTTPS/TCP origin forwarder keeps traffic flowing while the QUIC session is down. */
+  directFallbackAvailable: Schema.optionalKey(Schema.Boolean),
+  /** Error from the most recent failed QUIC re-dial, cleared on reconnect. */
+  lastReconnectError: Schema.optionalKey(Schema.String),
+  videoFramesSent: Schema.optionalKey(Schema.Number),
+  videoFramesDelivered: Schema.optionalKey(Schema.Number),
+  videoFramesDropped: Schema.optionalKey(Schema.Number),
+  videoFecRecovered: Schema.optionalKey(Schema.Number),
+  videoBytesSent: Schema.optionalKey(Schema.Number),
+  videoBytesReceived: Schema.optionalKey(Schema.Number),
+  disabledClasses: Schema.optionalKey(Schema.Array(QuicTransportClass)),
+  history5m: Schema.optionalKey(Schema.Array(DesktopQuicTelemetrySampleSchema)),
+  history1h: Schema.optionalKey(Schema.Array(DesktopQuicTelemetrySampleSchema)),
+});
+export type DesktopQuicTunnelStatus = typeof DesktopQuicTunnelStatusSchema.Type;
 
 /** Renderer callback invoked by Electron with a fresh user gesture before display-media capture. */
 export const DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER = "__t3DesktopPreviewRecordingCapture";

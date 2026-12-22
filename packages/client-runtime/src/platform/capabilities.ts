@@ -6,7 +6,7 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import type * as Option from "effect/Option";
+import * as Option from "effect/Option";
 
 import type { ConnectionAttemptError } from "../connection/model.ts";
 
@@ -104,3 +104,23 @@ export class SshEnvironmentGateway extends Context.Service<
     ) => Effect.Effect<void, ConnectionAttemptError>;
   }
 >()("@t3tools/client-runtime/platform/capabilities/SshEnvironmentGateway") {}
+
+export interface QuicTunneledEndpoint {
+  readonly httpBaseUrl: string;
+  readonly wsBaseUrl: string;
+}
+
+/**
+ * Optional native QUIC flaky-link tunnel gateway provided by Desktop.
+ * Defaults to a no-op so browser/mobile clients and tests keep using direct TCP.
+ */
+export class QuicTunnelGateway extends Context.Reference<{
+  readonly resolve: (input: {
+    readonly httpBaseUrl: string;
+    readonly wsBaseUrl: string;
+  }) => Effect.Effect<Option.Option<QuicTunneledEndpoint>>;
+}>("@t3tools/client-runtime/platform/capabilities/QuicTunnelGateway", {
+  defaultValue: () => ({
+    resolve: () => Effect.succeed(Option.none<QuicTunneledEndpoint>()),
+  }),
+}) {}

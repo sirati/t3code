@@ -96,6 +96,18 @@ export const ServerSelfUpdateCapability = Schema.Literals([
 ]);
 export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
 
+export const QuicTransportCapability = Schema.Struct({
+  port: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 })),
+  fingerprintSha256: TrimmedNonEmptyString,
+  alpn: TrimmedNonEmptyString,
+  adaptiveRedundancy: Schema.Boolean,
+  bulkSidecar: Schema.optionalKey(Schema.Boolean),
+  bulkPipelineDepth: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 16 })),
+  ),
+});
+export type QuicTransportCapability = typeof QuicTransportCapability.Type;
+
 export const ExecutionEnvironmentCapabilities = Schema.Struct({
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   connectionProbe: Schema.optionalKey(Schema.Boolean),
@@ -279,6 +291,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   issueTrackerAccounts: Schema.optionalKey(Schema.Boolean),
   /** Max count-windowed stream chunks a single WebSocket Ack releases when `?ackWindow=<n>` is set. */
   wsAckWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  /** Advertised flaky-link QUIC UDP bridge endpoint with pinned TLS certificate fingerprint. */
+  quicTransport: Schema.optionalKey(QuicTransportCapability),
+  /** Serves dedicated `/api/terminals/ws` and `/api/terminals/:threadId/:terminalId/history` streams isolated from `/ws`. */
+  dedicatedTerminalStream: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

@@ -13,6 +13,7 @@ import { toastManager } from "../components/ui/toast";
 import { getThemeSnapshot, setAppearanceMode } from "../hooks/useTheme";
 import { isRightPanelOpen, selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { type CommandHandler, type CommandScopeOptions, registerCommands } from "./dispatcher";
+import { installDoubleShiftShortcut } from "./doubleShiftShortcut";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { resolveThreadRouteTarget } from "../threadRoutes";
 
@@ -59,8 +60,10 @@ export function installCommandPaletteCommands(
       when: isCommandPaletteShortcutEvent,
       onKeyDown: (event) => {
         if (event.key !== "Escape") return false;
-        const { open, mode } = useCommandPaletteStore.getState();
-        if (!open || mode === "command") return false;
+        const { open, mode, parentSearch } = useCommandPaletteStore.getState();
+        if (!open || mode === "command" || (mode === "threads" && parentSearch === undefined)) {
+          return false;
+        }
         consume(event);
         if (event.repeat) return;
         dispatchCommandPalette({ _tag: "BackToCommand" });
@@ -141,7 +144,10 @@ export function installCommandPaletteCommands(
     },
   );
 
+  const disposeDoubleShift = installDoubleShiftShortcut();
+
   return () => {
+    disposeDoubleShift();
     disposeEscape();
     disposeCommands();
   };

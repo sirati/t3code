@@ -1980,6 +1980,37 @@ struct DirectFileUploadWireResp {
     error: Option<String>,
 }
 
+#[derive(Debug, Default)]
+pub struct DirectDownloadProgress {
+    pub bytes_downloaded: Arc<std::sync::atomic::AtomicU64>,
+    pub total_bytes: std::sync::atomic::AtomicU64,
+}
+
+impl DirectDownloadProgress {
+    pub fn snapshot(&self) -> DirectDownloadProgressSnapshot {
+        let total_bytes = self.total_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let raw_downloaded = self
+            .bytes_downloaded
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let bytes_downloaded = if total_bytes > 0 {
+            raw_downloaded.min(total_bytes)
+        } else {
+            raw_downloaded
+        };
+        DirectDownloadProgressSnapshot {
+            bytes_downloaded,
+            total_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectDownloadProgressSnapshot {
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectFileDownloadResult {
@@ -2230,6 +2261,22 @@ pub async fn client_download_file_to_path(
     dest_path: &Path,
     priority: BulkPriority,
 ) -> Result<DirectFileDownloadResult, String> {
+    client_download_file_to_path_with_progress(
+        conn, bulk, path, headers, dest_path, priority, None,
+    )
+    .await
+}
+
+/// Client direct-to-disk download over `quinn_bulk::FileBulkReceiver` with live progress tracking.
+pub async fn client_download_file_to_path_with_progress(
+    conn: &quinn::Connection,
+    bulk: &BulkPlane,
+    path: String,
+    headers: HashMap<String, String>,
+    dest_path: &Path,
+    priority: BulkPriority,
+    progress: Option<Arc<DirectDownloadProgress>>,
+) -> Result<DirectFileDownloadResult, String> {
     let (mut send, mut recv) = conn
         .open_bi()
         .await
@@ -2259,8 +2306,26 @@ pub async fn client_download_file_to_path(
             .error
             .unwrap_or_else(|| format!("download failed with HTTP {}", meta.status)));
     };
+    if let Some(p) = progress.as_ref() {
+        p.total_bytes
+            .store(meta.body_len, std::sync::atomic::Ordering::Relaxed);
+    }
 
-    let (stats, blake3_hash) = bulk.receive_file_path(transfer_id, dest_path).await?;
+    let (stats, blake3_hash) = bulk
+        .receive_file_path_with_progress(
+            transfer_id,
+            dest_path,
+            progress.as_ref().map(|p| Arc::clone(&p.bytes_downloaded)),
+        )
+        .await?;
+    if let Some(p) = progress.as_ref() {
+        p.bytes_downloaded
+            .store(stats.bytes_transferred, std::sync::atomic::Ordering::Relaxed);
+        if meta.body_len == 0 {
+            p.total_bytes
+                .store(stats.bytes_transferred, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     Ok(DirectFileDownloadResult {
         status: meta.status,
         bytes_written: stats.bytes_transferred,

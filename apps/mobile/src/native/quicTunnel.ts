@@ -139,7 +139,11 @@ export async function downloadMobileQuicFileToPath(
   try {
     const raw = await nativeModule.downloadFileToPath(JSON.stringify(input));
     if (!raw) return null;
-    return JSON.parse(raw) as MobileQuicDirectFileDownloadResult;
+    const parsed = JSON.parse(raw) as Partial<MobileQuicDirectFileDownloadResult> & {
+      readonly error?: unknown;
+    };
+    if (typeof parsed.error === "string") return null;
+    return parsed as MobileQuicDirectFileDownloadResult;
   } catch {
     return null;
   }

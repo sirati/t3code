@@ -22,20 +22,25 @@ export interface AndroidServerApkManifest {
   readonly builtAt: string;
   readonly fileName: string;
   readonly downloadPath: string;
+  readonly quinnBulk?: boolean;
 }
+
+export type AndroidSelfUpdateTransport = "quic-bulk" | "quic" | "https";
 
 export interface AndroidSelfUpdateProgressEvent {
   readonly bytesDownloaded: number;
   readonly totalBytes: number;
-  readonly transport: "quic" | "https";
+  readonly transport: AndroidSelfUpdateTransport;
+  readonly goodputMbps?: number;
 }
 
 export interface AndroidSelfUpdateInstallResult {
   readonly status: "installer_launched" | "needs_permission";
-  readonly transport: "quic" | "https";
+  readonly transport: AndroidSelfUpdateTransport;
   readonly bytesDownloaded: number;
   readonly sha256: string;
   readonly versionCode: number;
+  readonly goodputMbps?: number;
 }
 
 interface NativeT3AndroidSelfUpdateModule {
@@ -158,7 +163,7 @@ async function resolveUpdateTransportBaseUrl(originHost: string): Promise<{
 export interface CheckedAndroidUpdate {
   readonly originHost: string;
   readonly manifest: AndroidServerApkManifest;
-  readonly transport: "quic" | "https";
+  readonly transport: AndroidSelfUpdateTransport;
   readonly downloadUrl: string;
   readonly viaQuic: boolean;
   readonly isNewer: boolean;
@@ -202,7 +207,7 @@ export async function checkAndroidSelfUpdate(
   return {
     originHost: targetHost,
     manifest,
-    transport: viaQuic ? "quic" : "https",
+    transport: viaQuic ? (manifest.quinnBulk ? "quic-bulk" : "quic") : "https",
     downloadUrl: `${baseUrl}${downloadPath}`,
     viaQuic,
     isNewer: manifest.versionCode > config.installedVersionCode,
@@ -221,6 +226,7 @@ export async function downloadAndInstallAndroidSelfUpdate(
       downloadUrl: checked.downloadUrl,
       expectedSha256: checked.manifest.sha256,
       expectedVersionCode: checked.manifest.versionCode,
+      expectedSizeBytes: checked.manifest.sizeBytes,
       viaQuic: checked.viaQuic,
     }),
   );

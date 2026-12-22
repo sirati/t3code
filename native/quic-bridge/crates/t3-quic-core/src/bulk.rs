@@ -48,6 +48,19 @@ pub const MAX_BULK_OBJECT_BYTES: u64 = 1024 * 1024 * 1024;
 /// Per-transfer deadline on the bulk sidecar so a dead path never wedges a lane forever.
 pub const BULK_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Extended deadline for large direct-to-disk transfers (e.g. 116 MB Android APK over cellular).
+pub const DIRECT_FILE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(1_200);
+
+const LARGE_BULK_TIMEOUT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+
+fn transfer_timeout_for_len(total_len: u64) -> Duration {
+    if total_len > LARGE_BULK_TIMEOUT_THRESHOLD_BYTES {
+        DIRECT_FILE_TRANSFER_TIMEOUT
+    } else {
+        BULK_TRANSFER_TIMEOUT
+    }
+}
+
 const BIND_REQ_MAGIC: [u8; 4] = *b"T3B1";
 const BIND_ACK_MAGIC: [u8; 4] = *b"T3BA";
 
@@ -537,7 +550,7 @@ impl BulkPlane {
         let _active = ActiveTransferGuard::enter(&self.metrics);
         let source = SpooledBulkSource::new(transfer_id, file, total_len).with_priority(priority);
         let stats = tokio::time::timeout(
-            BULK_TRANSFER_TIMEOUT,
+            transfer_timeout_for_len(total_len),
             self.driver.send_object(transfer_id, source),
         )
         .await
@@ -647,7 +660,7 @@ impl BulkPlane {
             .map_err(|e| format!("failed to open source file {}: {e}", src_path.display()))?
             .with_priority(priority.as_u32());
         let stats = tokio::time::timeout(
-            BULK_TRANSFER_TIMEOUT,
+            DIRECT_FILE_TRANSFER_TIMEOUT,
             sender.send(&self.driver, transfer_id),
         )
         .await
@@ -664,12 +677,27 @@ impl BulkPlane {
         transfer_id: u32,
         dest_path: &Path,
     ) -> Result<(TransferStats, [u8; 32]), String> {
+        self.receive_file_path_with_progress(transfer_id, dest_path, None)
+            .await
+    }
+
+    /// Direct-to-disk download via [`FileBulkReceiver`] with live written-byte progress updates.
+    pub async fn receive_file_path_with_progress(
+        &self,
+        transfer_id: u32,
+        dest_path: &Path,
+        progress_bytes: Option<Arc<AtomicU64>>,
+    ) -> Result<(TransferStats, [u8; 32]), String> {
         let _active = ActiveTransferGuard::enter(&self.metrics);
         if let Some(parent) = dest_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let mut receiver = FileBulkReceiver::create(dest_path)
+        let inner = FileBulkReceiver::create(dest_path)
             .map_err(|e| format!("failed to create dest file {}: {e}", dest_path.display()))?;
+        let mut receiver = ProgressFileBulkReceiver {
+            inner,
+            progress_bytes,
+        };
         let fut = async {
             if self.pipeline_depth > 1 {
                 self.driver
@@ -679,16 +707,50 @@ impl BulkPlane {
                 self.driver.receive_into_sink(&mut receiver).await
             }
         };
-        let stats = tokio::time::timeout(BULK_TRANSFER_TIMEOUT, fut)
+        let stats = tokio::time::timeout(DIRECT_FILE_TRANSFER_TIMEOUT, fut)
             .await
             .map_err(|_| format!("direct file receive {transfer_id} timed out"))?
             .map_err(|e| format!("direct file receive {transfer_id} failed: {e}"))?;
         let blake3_hash = receiver
+            .inner
             .verified_blake3()
             .ok_or_else(|| "direct file receiver missing verified blake3 digest".to_string())?;
         self.metrics.record_receive(&stats);
         self.metrics.record_direct_file();
         Ok((stats, blake3_hash))
+    }
+}
+
+struct ProgressFileBulkReceiver {
+    inner: FileBulkReceiver,
+    progress_bytes: Option<Arc<AtomicU64>>,
+}
+
+impl BulkSink for ProgressFileBulkReceiver {
+    fn write_at(&mut self, object_id: u32, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write_at(object_id, offset, data)?;
+        if let Some(counter) = &self.progress_bytes {
+            counter.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn verify_blake3(&mut self, object_id: u32) -> io::Result<Option<[u8; 32]>> {
+        self.inner.verify_blake3(object_id)
+    }
+
+    fn finish_object(
+        &mut self,
+        object_id: u32,
+        verified_blake3: [u8; 32],
+        total_bytes: u64,
+    ) -> io::Result<()> {
+        self.inner
+            .finish_object(object_id, verified_blake3, total_bytes)?;
+        if let Some(counter) = &self.progress_bytes {
+            counter.store(total_bytes, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
@@ -820,5 +882,40 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(files[&10].1, 4096);
         assert_eq!(files[&20].1, 8192);
+    }
+
+    #[test]
+    fn progress_file_bulk_receiver_tracks_bytes_and_verifies_blake3() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("t3-bulk-progress-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dest = temp_dir.join("sample.apk");
+
+        let payload: Vec<u8> = (0..(128 * 1024))
+            .map(|i| ((i * 29 + 11) & 0xff) as u8)
+            .collect();
+        let expected_hash = *blake3::hash(&payload).as_bytes();
+        let counter = Arc::new(AtomicU64::new(0));
+        let inner = FileBulkReceiver::create(&dest).unwrap();
+        let mut sink = ProgressFileBulkReceiver {
+            inner,
+            progress_bytes: Some(Arc::clone(&counter)),
+        };
+
+        let half = payload.len() / 2;
+        sink.write_at(1, half as u64, &payload[half..]).unwrap();
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            (payload.len() - half) as u64
+        );
+        sink.write_at(1, 0, &payload[..half]).unwrap();
+        assert_eq!(counter.load(Ordering::Relaxed), payload.len() as u64);
+        sink.finish_object(1, expected_hash, payload.len() as u64)
+            .unwrap();
+        assert_eq!(sink.inner.verified_blake3(), Some(expected_hash));
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

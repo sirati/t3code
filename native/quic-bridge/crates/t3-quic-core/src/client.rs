@@ -33,10 +33,11 @@ use crate::bulk::{
 };
 use crate::bulk_dcid::BulkDcidRegistration;
 use crate::http_proxy::{
-    BulkBatchRequest, BulkBatchResult, DirectFileDownloadResult, DirectFileUploadResult,
-    STREAM_KIND_CONTROL, bridge_quic_and_tcp_metered, bridge_tcp_to_direct,
-    client_download_file_to_path,
-    client_execute_bulk_batch, client_upload_file_from_path, handle_client_tcp_v2,
+    BulkBatchRequest, BulkBatchResult, DirectDownloadProgress, DirectDownloadProgressSnapshot,
+    DirectFileDownloadResult, DirectFileUploadResult, STREAM_KIND_CONTROL,
+    bridge_quic_and_tcp_metered, bridge_tcp_to_direct,
+    client_download_file_to_path_with_progress, client_execute_bulk_batch,
+    client_upload_file_from_path, handle_client_tcp_v2,
 };
 use crate::preview_video::{
     PreviewVideoMetricsAtomic, PreviewVideoMetricsSnapshot, PreviewVideoRouter,
@@ -245,10 +246,29 @@ enum ManagerMsg {
     CloseAll,
 }
 
+struct ActiveDownloadGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, Arc<DirectDownloadProgress>>>>,
+    key: String,
+    entry: Arc<DirectDownloadProgress>,
+}
+
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock()
+            && guard
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.entry))
+        {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 /// Thread-safe, lock-free handle to the in-process QUIC client tunnel manager.
 #[derive(Clone)]
 pub struct QuicClientManager {
     tx: mpsc::Sender<ManagerMsg>,
+    active_downloads: Arc<std::sync::Mutex<HashMap<String, Arc<DirectDownloadProgress>>>>,
 }
 
 impl QuicClientManager {
@@ -256,7 +276,10 @@ impl QuicClientManager {
     pub fn spawn(handle: &tokio::runtime::Handle) -> Self {
         let (tx, rx) = mpsc::channel(128);
         handle.spawn(run_manager_actor(rx));
-        Self { tx }
+        Self {
+            tx,
+            active_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
     }
 
     pub async fn ensure_tunnel(
@@ -324,27 +347,67 @@ impl QuicClientManager {
             .map_err(|_| "QUIC manager dropped reply".to_string())?
     }
 
+    async fn resolve_bulk_session(
+        &self,
+        tunnel_key: Option<String>,
+        remote_host: Option<String>,
+        op_name: &str,
+    ) -> Result<(quinn::Connection, Arc<BulkPlane>), String> {
+        let deadline = tokio::time::Instant::now() + BULK_SIDECAR_CONNECT_TIMEOUT;
+        loop {
+            let session = self
+                .resolve_session(tunnel_key.clone(), remote_host.clone())
+                .await?;
+            if let Some(bulk) = session.bulk.filter(|b| b.is_alive()) {
+                return Ok((session.conn, bulk));
+            }
+            if !session.is_v2 {
+                return Err(format!(
+                    "QUIC tunnel is using legacy t3-quic/1 without bulk sidecar for {op_name}"
+                ));
+            }
+            if session.conn.close_reason().is_some() || tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "QUIC bulk sidecar is not ready for {op_name}"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Query live byte progress for an in-flight `download_file_to_path` targeting `dest_path`.
+    pub fn get_download_progress(&self, dest_path: &str) -> Option<DirectDownloadProgressSnapshot> {
+        let guard = self.active_downloads.lock().ok()?;
+        guard.get(dest_path).map(|p| p.snapshot())
+    }
+
     /// Download a remote T3 HTTP resource directly to a local file via `quinn_bulk::FileBulkReceiver`
     /// with zero intermediate HTTP loopback copies and whole-file BLAKE3 verification.
     pub async fn download_file_to_path(
         &self,
         req: DirectFileDownloadRequest,
     ) -> Result<DirectFileDownloadResult, String> {
-        let session = self
-            .resolve_session(req.tunnel_key, req.remote_host)
+        let progress = Arc::new(DirectDownloadProgress::default());
+        if let Ok(mut guard) = self.active_downloads.lock() {
+            guard.insert(req.dest_path.clone(), Arc::clone(&progress));
+        }
+        let _guard = ActiveDownloadGuard {
+            map: Arc::clone(&self.active_downloads),
+            key: req.dest_path.clone(),
+            entry: Arc::clone(&progress),
+        };
+        let (conn, bulk) = self
+            .resolve_bulk_session(req.tunnel_key, req.remote_host, "direct file download")
             .await?;
-        let bulk = session
-            .bulk
-            .as_deref()
-            .ok_or_else(|| "QUIC bulk sidecar is not ready for direct file download".to_string())?;
         let dest = PathBuf::from(&req.dest_path);
-        client_download_file_to_path(
-            &session.conn,
-            bulk,
+        client_download_file_to_path_with_progress(
+            &conn,
+            &bulk,
             req.path,
             req.headers,
             &dest,
             BulkPriority(req.priority.min(2)),
+            Some(progress),
         )
         .await
     }
@@ -354,17 +417,13 @@ impl QuicClientManager {
         &self,
         req: DirectFileUploadRequest,
     ) -> Result<DirectFileUploadResult, String> {
-        let session = self
-            .resolve_session(req.tunnel_key, req.remote_host)
+        let (conn, bulk) = self
+            .resolve_bulk_session(req.tunnel_key, req.remote_host, "direct file upload")
             .await?;
-        let bulk = session
-            .bulk
-            .as_deref()
-            .ok_or_else(|| "QUIC bulk sidecar is not ready for direct file upload".to_string())?;
         let src = PathBuf::from(&req.src_path);
         client_upload_file_from_path(
-            &session.conn,
-            bulk,
+            &conn,
+            &bulk,
             req.method,
             req.path,
             req.headers,
@@ -380,14 +439,10 @@ impl QuicClientManager {
         &self,
         req: TunnelBulkBatchRequest,
     ) -> Result<BulkBatchResult, String> {
-        let session = self
-            .resolve_session(req.tunnel_key, req.remote_host)
+        let (conn, bulk) = self
+            .resolve_bulk_session(req.tunnel_key, req.remote_host, "DAG batch fetch")
             .await?;
-        let bulk = session
-            .bulk
-            .as_deref()
-            .ok_or_else(|| "QUIC bulk sidecar is not ready for DAG batch fetch".to_string())?;
-        client_execute_bulk_batch(&session.conn, bulk, BulkBatchRequest { items: req.items }).await
+        client_execute_bulk_batch(&conn, &bulk, BulkBatchRequest { items: req.items }).await
     }
 }
 
@@ -2176,19 +2231,26 @@ mod tests {
             "expected X-T3-Quic-Bulk: 1 header on loopback upstream"
         );
 
-        // 2. Direct-to-disk FileBulkReceiver download (simulating Android APK self-update).
+        // 2. Direct-to-disk FileBulkReceiver download (simulating Android APK self-update)
+        // with active-download progress cleanup on completion.
         let dest_apk = temp_dir.join("downloaded.apk");
+        let dest_apk_str = dest_apk.display().to_string();
+        assert!(mgr.get_download_progress(&dest_apk_str).is_none());
         let dl = mgr
             .download_file_to_path(DirectFileDownloadRequest {
                 tunnel_key: None,
                 remote_host: Some("127.0.0.1".into()),
                 path: "/api/mobile/android/apk".into(),
                 headers: HashMap::new(),
-                dest_path: dest_apk.display().to_string(),
+                dest_path: dest_apk_str.clone(),
                 priority: 2,
             })
             .await
             .expect("direct file download under 10% loss");
+        assert!(
+            mgr.get_download_progress(&dest_apk_str).is_none(),
+            "active download progress entry must be removed after completion"
+        );
         assert_eq!(dl.status, 200);
         assert_eq!(dl.bytes_written, 400 * 1024);
         let downloaded_bytes = std::fs::read(&dest_apk).unwrap();

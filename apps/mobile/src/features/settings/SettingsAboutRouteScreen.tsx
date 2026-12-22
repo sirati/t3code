@@ -14,6 +14,7 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { useDeadlinePassed } from "../../lib/clock";
 import {
   type AndroidSelfUpdateProgressEvent,
+  type AndroidSelfUpdateTransport,
   type CheckedAndroidUpdate,
   checkAndroidSelfUpdate,
   downloadAndInstallAndroidSelfUpdate,
@@ -173,6 +174,18 @@ function formatMegabytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function formatSelfUpdateTransport(transport: AndroidSelfUpdateTransport): string {
+  switch (transport) {
+    case "quic-bulk":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- Protocol transport label, matching QUIC UDP and HTTPS.
+      return "QUIC Bulk";
+    case "quic":
+      return "QUIC UDP";
+    case "https":
+      return "HTTPS";
+  }
+}
+
 function AndroidSelfUpdateSection() {
   const gt = useGT();
   const config = getAndroidSelfUpdateConfig();
@@ -241,9 +254,9 @@ function AndroidSelfUpdateSection() {
   const busy = phase === "checking" || phase === "downloading";
   const downloadLabel =
     progress && progress.totalBytes > 0
-      ? `${Math.min(100, Math.round((progress.bytesDownloaded / progress.totalBytes) * 100))}% · ${formatMegabytes(progress.bytesDownloaded)} / ${formatMegabytes(progress.totalBytes)} (${progress.transport === "quic" ? "QUIC UDP" : "HTTPS"})`
+      ? `${Math.min(100, Math.round((progress.bytesDownloaded / progress.totalBytes) * 100))}% · ${formatMegabytes(progress.bytesDownloaded)} / ${formatMegabytes(progress.totalBytes)} (${formatSelfUpdateTransport(progress.transport)})`
       : progress
-        ? `${formatMegabytes(progress.bytesDownloaded)} (${progress.transport === "quic" ? "QUIC UDP" : "HTTPS"})`
+        ? `${formatMegabytes(progress.bytesDownloaded)} (${formatSelfUpdateTransport(progress.transport)})`
         : gt`Downloading update…`;
 
   return (
@@ -260,14 +273,14 @@ function AndroidSelfUpdateSection() {
 
         {phase === "available" && checked ? (
           <Text className="text-sm text-foreground">
-            {gt`Update ${{ version: checked.manifest.versionName }} ready (${{ size: formatMegabytes(checked.manifest.sizeBytes) }}, ${{ transport: checked.viaQuic ? "QUIC UDP" : "HTTPS" }})`}
+            {gt`Update ${{ version: checked.manifest.versionName }} ready (${{ size: formatMegabytes(checked.manifest.sizeBytes) }}, ${{ transport: formatSelfUpdateTransport(checked.transport) }})`}
           </Text>
         ) : null}
 
         {phase === "up_to_date" ? (
           <Text className="text-sm text-foreground-muted">
             {checked
-              ? gt`Up to date (server has ${{ version: checked.manifest.versionName }} via ${{ transport: checked.viaQuic ? "QUIC UDP" : "HTTPS" }}).`
+              ? gt`Up to date (server has ${{ version: checked.manifest.versionName }} via ${{ transport: formatSelfUpdateTransport(checked.transport) }}).`
               : gt`No newer APK published on ${{ host: pinnedHost }}.`}
           </Text>
         ) : null}

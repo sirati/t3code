@@ -59,6 +59,16 @@ fn download_file_json_inner(request_json: &str) -> Result<String, String> {
     serde_json::to_string(&res).map_err(|e| format!("serialize error: {e}"))
 }
 
+fn error_json(err: &str) -> String {
+    serde_json::json!({ "error": err }).to_string()
+}
+
+fn get_download_progress_json_inner(dest_path: &str) -> Option<String> {
+    let st = state().ok()?;
+    let snap = st.manager.get_download_progress(dest_path)?;
+    serde_json::to_string(&snap).ok()
+}
+
 fn upload_file_json_inner(request_json: &str) -> Result<String, String> {
     let st = state()?;
     let req: DirectFileUploadRequest = serde_json::from_str(request_json)
@@ -144,11 +154,29 @@ pub extern "C" fn t3_quic_download_file_json(request_json: *const c_char) -> *mu
     let Ok(text) = raw.to_str() else {
         return std::ptr::null_mut();
     };
-    match download_file_json_inner(text) {
-        Ok(json) => CString::new(json)
+    let json = match download_file_json_inner(text) {
+        Ok(json) => json,
+        Err(err) => error_json(&err),
+    };
+    CString::new(json)
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn t3_quic_get_download_progress_json(dest_path: *const c_char) -> *mut c_char {
+    if dest_path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let raw = unsafe { CStr::from_ptr(dest_path) };
+    let Ok(text) = raw.to_str() else {
+        return std::ptr::null_mut();
+    };
+    match get_download_progress_json_inner(text) {
+        Some(json) => CString::new(json)
             .map(CString::into_raw)
             .unwrap_or(std::ptr::null_mut()),
-        Err(_) => std::ptr::null_mut(),
+        None => std::ptr::null_mut(),
     }
 }
 
@@ -323,12 +351,33 @@ pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeD
         return std::ptr::null_mut();
     };
     let text: String = raw.into();
-    match download_file_json_inner(&text) {
-        Ok(json) => env
+    let json = match download_file_json_inner(&text) {
+        Ok(json) => json,
+        Err(err) => error_json(&err),
+    };
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeGetDownloadProgress<
+    'local,
+>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    dest_path: jni::objects::JString<'local>,
+) -> jni::sys::jstring {
+    let Ok(raw) = env.get_string(&dest_path) else {
+        return std::ptr::null_mut();
+    };
+    let text: String = raw.into();
+    match get_download_progress_json_inner(&text) {
+        Some(json) => env
             .new_string(json)
             .map(|s| s.into_raw())
             .unwrap_or(std::ptr::null_mut()),
-        Err(_) => std::ptr::null_mut(),
+        None => std::ptr::null_mut(),
     }
 }
 

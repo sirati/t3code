@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.FileProvider
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -21,6 +22,7 @@ import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class T3AndroidSelfUpdateModule : Module() {
   companion object {
@@ -177,6 +179,7 @@ class T3AndroidSelfUpdateModule : Module() {
     val downloadUrl = req.optString("downloadUrl", "")
     val expectedSha256 = req.optString("expectedSha256", "").trim().lowercase(Locale.ROOT)
     val expectedVersionCode = req.optLong("expectedVersionCode", 0L)
+    val expectedSizeBytes = req.optLong("expectedSizeBytes", 0L)
     val viaQuic = req.optBoolean("viaQuic", false)
     val authHeader = req.optString("authHeader", "").trim()
 
@@ -185,6 +188,7 @@ class T3AndroidSelfUpdateModule : Module() {
     }
     val verifiedUri = verifyDownloadUrl(originHost, downloadUrl, viaQuic, allowedHosts)
     var transport = if (viaQuic) "quic" else "https"
+    var goodputMbps = 0.0
 
     val updatesDir = File(context.cacheDir, UPDATES_SUBDIR).apply { mkdirs() }
     val partFile = File(updatesDir, PARTIAL_FILE_NAME)
@@ -213,16 +217,73 @@ class T3AndroidSelfUpdateModule : Module() {
         directHeaders["Authorization"] = authHeader
       }
       val normalizedOrigin = originHost.trim().lowercase(Locale.ROOT).trimEnd('.')
-      val directResult = T3QuicTunnelModule.downloadFileDirectToPath(
-        remoteHost = normalizedOrigin,
-        path = pathWithQuery,
-        destPath = partFile.absolutePath,
-        headers = directHeaders,
-        priority = 2,
+      val progressDone = AtomicBoolean(false)
+      sendEvent(
+        "onSelfUpdateProgress",
+        mapOf(
+          "bytesDownloaded" to 0L,
+          "totalBytes" to expectedSizeBytes,
+          "transport" to "quic-bulk",
+        ),
       )
-      if (directResult != null && directResult.optInt("status", 0) == HttpURLConnection.HTTP_OK && partFile.exists()) {
+      val progressPoller = Thread({
+        var lastBytes = -1L
+        var lastTotal = -1L
+        while (!progressDone.get()) {
+          try {
+            Thread.sleep(150L)
+          } catch (_: InterruptedException) {
+            break
+          }
+          if (progressDone.get()) break
+          val snap = T3QuicTunnelModule.getDownloadProgress(partFile.absolutePath) ?: continue
+          val bytes = snap.optLong("bytesDownloaded", 0L)
+          val rawTotal = snap.optLong("totalBytes", 0L)
+          val total = if (rawTotal > 0L) rawTotal else expectedSizeBytes
+          if (bytes != lastBytes || total != lastTotal) {
+            lastBytes = bytes
+            lastTotal = total
+            sendEvent(
+              "onSelfUpdateProgress",
+              mapOf(
+                "bytesDownloaded" to bytes,
+                "totalBytes" to total,
+                "transport" to "quic-bulk",
+              ),
+            )
+          }
+        }
+      }, "t3-bulk-progress").apply {
+        isDaemon = true
+        start()
+      }
+      val directResult = try {
+        T3QuicTunnelModule.downloadFileDirectToPath(
+          remoteHost = normalizedOrigin,
+          path = pathWithQuery,
+          destPath = partFile.absolutePath,
+          headers = directHeaders,
+          priority = 2,
+        )
+      } finally {
+        progressDone.set(true)
+        progressPoller.interrupt()
+        try {
+          progressPoller.join(300L)
+        } catch (_: InterruptedException) {
+          // Ignore interruption while stopping progress poller.
+        }
+      }
+      val directError = directResult?.optString("error", "")?.takeIf { it.isNotEmpty() }
+      if (
+        directResult != null &&
+        directError == null &&
+        directResult.optInt("status", 0) == HttpURLConnection.HTTP_OK &&
+        partFile.exists()
+      ) {
         downloadedBytes = directResult.optLong("bytesWritten", partFile.length())
-        transport = "quic-direct-file"
+        goodputMbps = directResult.optDouble("goodputMbps", 0.0)
+        transport = "quic-bulk"
         val digest = MessageDigest.getInstance("SHA-256")
         BufferedInputStream(FileInputStream(partFile), 65_536).use { input ->
           val buffer = ByteArray(65_536)
@@ -239,10 +300,19 @@ class T3AndroidSelfUpdateModule : Module() {
             "bytesDownloaded" to downloadedBytes,
             "totalBytes" to downloadedBytes,
             "transport" to transport,
+            "goodputMbps" to goodputMbps,
           ),
         )
-      } else if (partFile.exists()) {
-        partFile.delete()
+      } else {
+        val reason = directError
+          ?: if (directResult == null) "null native result" else "HTTP ${directResult.optInt("status", 0)}"
+        Log.w(
+          "T3AndroidSelfUpdate",
+          "quinn-bulk direct APK download failed ($reason); falling back to HTTP over $transport",
+        )
+        if (partFile.exists()) {
+          partFile.delete()
+        }
       }
     }
 
@@ -354,6 +424,7 @@ class T3AndroidSelfUpdateModule : Module() {
         .put("bytesDownloaded", downloadedBytes)
         .put("sha256", actualSha256)
         .put("versionCode", archiveVersionCode)
+        .apply { if (goodputMbps > 0.0) put("goodputMbps", goodputMbps) }
         .toString()
     }
 
@@ -375,6 +446,7 @@ class T3AndroidSelfUpdateModule : Module() {
       .put("bytesDownloaded", downloadedBytes)
       .put("sha256", actualSha256)
       .put("versionCode", archiveVersionCode)
+      .apply { if (goodputMbps > 0.0) put("goodputMbps", goodputMbps) }
       .toString()
   }
 

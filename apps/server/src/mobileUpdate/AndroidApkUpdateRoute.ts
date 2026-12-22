@@ -209,6 +209,7 @@ const handleUpdateManifest = Effect.fn("AndroidApkUpdate.handleUpdateManifest")(
     builtAt: info.builtAt,
     fileName: info.fileName,
     downloadPath: ANDROID_UPDATE_APK_PATH,
+    quinnBulk: true,
   };
   if (request.method === "HEAD") {
     return HttpServerResponse.empty({

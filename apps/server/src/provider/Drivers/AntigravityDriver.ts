@@ -636,6 +636,7 @@ export const AntigravityDriver: ProviderDriver<
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
       profileMcpLogFile?: string,
+      targetModel?: string,
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
@@ -716,6 +717,7 @@ export const AntigravityDriver: ProviderDriver<
           baseEnv: { ...baseEnv, ...AGENT_SHELL_HISTORY_ENVIRONMENT },
           auth,
           logFile,
+          targetModel,
         }),
       };
     });
@@ -784,6 +786,8 @@ export const AntigravityDriver: ProviderDriver<
         processEnvironment: threadEnvironment,
         profileMcpLogFile,
         session,
+        targetModel,
+        initialModelSelection,
         ...runtimeInput
       } = input;
       if (devShells !== undefined) {
@@ -799,6 +803,7 @@ export const AntigravityDriver: ProviderDriver<
           hostEnvironment,
         ),
         profileMcpLogFile,
+        targetModel ?? initialModelSelection?.model,
       );
       const agentScope = yield* AgentScope;
       const kept =
@@ -1346,10 +1351,11 @@ export const AntigravityDriver: ProviderDriver<
             profileDirectory,
             defaultModel,
             withProcess: authFlow.withProcess,
-            makeRuntime: (cwd) =>
+            makeRuntime: (cwd, targetModel) =>
               makeRuntime({
                 cwd,
                 mcpServers: [],
+                ...(targetModel === undefined ? {} : { targetModel }),
               }),
           }),
         ),

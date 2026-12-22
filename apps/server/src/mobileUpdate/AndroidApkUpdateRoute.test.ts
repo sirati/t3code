@@ -86,6 +86,7 @@ describe("AndroidApkUpdateRoute", () => {
           sizeBytes: apkBytes.byteLength,
           fileName: "T3-Code-2.5.0.29956200-arm64.apk",
           downloadPath: "/api/mobile/android/apk",
+          quinnBulk: true,
         });
 
         const apkRes = yield* Effect.promise(() =>

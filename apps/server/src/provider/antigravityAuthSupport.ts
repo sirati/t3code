@@ -1,7 +1,11 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's symlink has no type argument, and Windows needs a junction to link without elevation.
 import * as NodeFSP from "node:fs/promises";
 
-import type { AntigravityAuthMethod, ProviderInstanceId } from "@t3tools/contracts";
+import {
+  ANTIGRAVITY_DEFAULT_MODEL,
+  type AntigravityAuthMethod,
+  type ProviderInstanceId,
+} from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
@@ -30,6 +34,39 @@ export const ANTIGRAVITY_AUTH_STDOUT_PREFIX =
 export const ANTIGRAVITY_AUTH_BROWSER_MARKER = "__T3_ANTIGRAVITY_AUTH_URL__";
 export const ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE =
   "Sign in to Antigravity in Settings before you continue.";
+export const ANTIGRAVITY_RELAY_TARGET_MODEL_ENV = "AGY_RELAY_TARGET_MODEL";
+
+const ANTIGRAVITY_RELAY_URL_ENV_KEYS = [
+  "CLOUD_CODE_URL",
+  "AICODE_ENDPOINT_URL",
+  "BAICODE_ENDPOINT_URL",
+  "USER_INFO_OVERRIDE_URL",
+] as const;
+const ANTIGRAVITY_RELAY_MODEL_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function sanitizeAntigravityRelayTargetModel(
+  model: string | null | undefined,
+): string | undefined {
+  const trimmed = model?.trim();
+  if (!trimmed || trimmed === "default" || trimmed === ANTIGRAVITY_DEFAULT_MODEL) {
+    return undefined;
+  }
+  return ANTIGRAVITY_RELAY_MODEL_PATTERN.test(trimmed) ? trimmed : undefined;
+}
+
+export function appendAntigravityRelayTargetModelToUrl(
+  rawUrl: string,
+  targetModel: string,
+): string {
+  const safeModel = sanitizeAntigravityRelayTargetModel(targetModel);
+  if (safeModel === undefined) return rawUrl;
+  const parsed = URL.parse(rawUrl);
+  if (parsed === null) return rawUrl;
+  const match = /^(.*\/agy\/[A-Za-z0-9._-]+)(\/oauth2\/v2\/userinfo)?\/?$/.exec(parsed.pathname);
+  if (match === null) return rawUrl;
+  const [, prefix, suffix = ""] = match;
+  return `${parsed.origin}${prefix}/model/${safeModel}${suffix}${parsed.search}${parsed.hash}`;
+}
 
 const maxAuthorizationUrlLength = 16_384;
 const maxBrowserHelperLineLength =
@@ -81,6 +118,7 @@ const removedEnvironmentKeys = new Set([
   "AGY_ACP_FORCE_FILE_STORAGE",
   "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
   "AGY_CLI_DISABLE_AUTO_UPDATE",
+  "AGY_RELAY_TARGET_MODEL",
   "BROWSER",
   "PYTHONUNBUFFERED",
   "ELECTRON_RUN_AS_NODE",
@@ -209,11 +247,28 @@ function antigravityEnvironment(
   profile: AntigravityProfile,
   baseEnv: NodeJS.ProcessEnv,
   auth: AntigravityAuthConfig,
+  targetModel?: string,
 ) {
   const environment: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     // Windows treats environment keys as case-insensitive. Remove aliases too.
     if (!removedEnvironmentKeys.has(key.toUpperCase())) environment[key] = value;
+  }
+  const relayTargetModel =
+    auth.authMethod === "oauth-personal"
+      ? sanitizeAntigravityRelayTargetModel(targetModel)
+      : undefined;
+  if (relayTargetModel !== undefined) {
+    for (const [key, value] of Object.entries(environment)) {
+      if (
+        typeof value === "string" &&
+        ANTIGRAVITY_RELAY_URL_ENV_KEYS.includes(
+          key.toUpperCase() as (typeof ANTIGRAVITY_RELAY_URL_ENV_KEYS)[number],
+        )
+      ) {
+        environment[key] = appendAntigravityRelayTargetModelToUrl(value, relayTargetModel);
+      }
+    }
   }
   // Put the GCP pair in settings.json because GOOGLE_API_KEY takes precedence in the environment.
   const credential =
@@ -237,6 +292,9 @@ function antigravityEnvironment(
       ? {
           SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
           AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+          ...(relayTargetModel === undefined
+            ? {}
+            : { [ANTIGRAVITY_RELAY_TARGET_MODEL_ENV]: relayTargetModel }),
         }
       : {}),
     GEMINI_HOME: profile.geminiHome,
@@ -608,19 +666,18 @@ const syncAntigravitySandboxProjectConfig = Effect.fn("syncAntigravitySandboxPro
       .filter((rule): rule is string => rule !== undefined);
     if (requiredRules.length === 0) return;
 
-    const projectConfigPath = path.join(
-      input.profileDirectory,
-      "config",
-      "projects",
-      `${ANTIGRAVITY_DEFAULT_PROJECT_ID}.json`,
-    );
+    const configDir = path.join(input.profileDirectory, "config");
+    const projectsDir = path.join(configDir, "projects");
+    const projectConfigPath = path.join(projectsDir, `${ANTIGRAVITY_DEFAULT_PROJECT_ID}.json`);
 
     yield* Effect.gen(function* () {
-      const isSymlink = yield* fs.readLink(projectConfigPath).pipe(
-        Effect.as(true),
-        Effect.orElseSucceed(() => false),
-      );
-      if (isSymlink) return;
+      if (
+        (yield* isSymlink(fs, configDir)) ||
+        (yield* isSymlink(fs, projectsDir)) ||
+        (yield* isSymlink(fs, projectConfigPath))
+      ) {
+        return;
+      }
 
       const existingText = yield* fs
         .readFileString(projectConfigPath)
@@ -935,6 +992,7 @@ export function buildAntigravityAcpSpawnInput(input: {
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly auth?: AntigravityAuthConfig;
   readonly logFile?: string | undefined;
+  readonly targetModel?: string | undefined;
 }): AcpSessionRuntime.AcpSpawnInput {
   return {
     command: input.installation.executablePath,
@@ -952,6 +1010,7 @@ export function buildAntigravityAcpSpawnInput(input: {
       input.profile,
       input.baseEnv ?? process.env,
       input.auth ?? ANTIGRAVITY_PERSONAL_AUTH,
+      input.targetModel,
     ),
     extendEnv: false,
   };

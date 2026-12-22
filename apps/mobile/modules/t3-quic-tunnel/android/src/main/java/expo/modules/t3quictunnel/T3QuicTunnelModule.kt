@@ -37,6 +37,7 @@ class T3QuicTunnelModule : Module() {
     @JvmStatic external fun nativeSetDisabledClasses(classesJson: String): Boolean
     @JvmStatic external fun nativeCloseAllTunnels()
     @JvmStatic external fun nativeDownloadFileToPath(requestJson: String): String?
+    @JvmStatic external fun nativeGetDownloadProgress(destPath: String): String?
     @JvmStatic external fun nativeUploadFileFromPath(requestJson: String): String?
     @JvmStatic external fun nativeFetchBulkBatch(requestJson: String): String?
 
@@ -64,6 +65,17 @@ class T3QuicTunnelModule : Module() {
         .put("priority", priority)
         .toString()
       val raw = nativeDownloadFileToPath(requestJson) ?: return null
+      return try {
+        JSONObject(raw)
+      } catch (_: Exception) {
+        null
+      }
+    }
+
+    @JvmStatic
+    fun getDownloadProgress(destPath: String): JSONObject? {
+      if (!nativeLoaded.get()) return null
+      val raw = nativeGetDownloadProgress(destPath) ?: return null
       return try {
         JSONObject(raw)
       } catch (_: Exception) {

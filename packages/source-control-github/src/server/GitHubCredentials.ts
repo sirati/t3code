@@ -36,6 +36,8 @@ export const GH_PROCESS_CONCURRENCY = { key: "gh", limit: 4 } as const;
 
 const TOKEN_TTL = Duration.minutes(5);
 const MISSING_TTL = Duration.seconds(10);
+// A missing `gh` binary rarely changes second-to-second; avoid spawning it on every 10 s sweep.
+const CLI_MISSING_TTL = Duration.minutes(5);
 
 export const GitHubCredentialSource = Schema.Literals(["settings", "app", "env", "gh"]);
 export type GitHubCredentialSource = typeof GitHubCredentialSource.Type;
@@ -269,7 +271,14 @@ export const make = Effect.gen(function* () {
       })
       .pipe(
         Effect.map((output) => output.stdout.trim()),
-        Effect.orElseSucceed(() => ""),
+        // An absent executable cannot answer a second lookup for the token either.
+        Effect.catch((error) =>
+          error._tag === "VcsProcessSpawnError" &&
+          error.cause instanceof PlatformError.PlatformError &&
+          error.cause.reason._tag === "NotFound"
+            ? Effect.fail(new GitHubCliMissingError({ host }))
+            : Effect.succeed(""),
+        ),
       );
 
   // A named lookup can stall on a locked keyring. Let gh check its config first and
@@ -345,7 +354,12 @@ export const make = Effect.gen(function* () {
               Option.exists((error) => error._tag === "GitHubCliFailedError"),
             )
           ? Duration.zero
-          : MISSING_TTL,
+          : Option.exists(
+                Exit.findErrorOption(exit),
+                (error) => error._tag === "GitHubCliMissingError",
+              )
+            ? CLI_MISSING_TTL
+            : MISSING_TTL,
   });
 
   const saved = Effect.fn("GitHubCredentials.saved")(function* (rawHost: string) {

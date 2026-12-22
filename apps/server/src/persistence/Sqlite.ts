@@ -102,6 +102,8 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
         yield* migrate;
       }
       yield* sql`PRAGMA temp_store = MEMORY;`;
+      // Keep hot B-tree index pages resident on large multi-GB databases (lazily allocated up to 64 MiB).
+      yield* sql`PRAGMA cache_size = -65536;`;
       // Collecting stats scans every page, and stale small-table stats cause scans after growth; use indexes by default.
       // Connections cache stats; reload after deleting them.
       const statTables = yield* sql`SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1'`;
@@ -112,7 +114,88 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
     }).pipe(Effect.withSpan("Sqlite.setup")),
   );
 
-const layerSetup = makeLayerSetup(runMigrations());
+// Fork performance indexes live outside Migrations.ts so upstream's sequential migration IDs never
+// collide with local schema history. Each index is created idempotently after migrations finish.
+const ensurePerformanceIndexes = Effect.fn("SqlitePersistence.ensurePerformanceIndexes")(
+  function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const threadTables = yield* sql<{ readonly name: string }>`
+      SELECT name FROM sqlite_schema
+      WHERE type = 'table' AND name = 'orchestration_v2_projection_threads'
+    `;
+    if (threadTables.length === 0) return;
+
+    const existing = new Set(
+      (yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_schema
+          WHERE type = 'index' AND tbl_name = 'orchestration_v2_projection_threads'
+        `).map((row) => row.name),
+    );
+
+    // Clean up retired fork indexes superseded by upstream migrations (138-176) so existing
+    // databases do not pay write amplification maintaining duplicate expression indexes.
+    for (const retired of [
+      "orchestration_v2_projection_threads_active_shell_v2_idx",
+      "orchestration_v2_projection_threads_settlement_candidates_idx",
+      "orchestration_v2_projection_threads_active_listed_idx",
+      "orchestration_v2_projection_threads_older_settled_idx",
+      "orchestration_v2_projection_threads_active_worktree_idx",
+    ]) {
+      if (existing.has(retired)) {
+        yield* sql.unsafe(`DROP INDEX IF EXISTS ${retired}`);
+      }
+    }
+
+    if (!existing.has("orchestration_v2_projection_threads_settlement_candidates_v2_idx")) {
+      // Lets getSettlementCandidates visit only unsettled/unpinned active threads (plus reopened
+      // snoozed threads) in updated_at order instead of scanning every settled subagent thread.
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_settlement_candidates_v2_idx
+        ON orchestration_v2_projection_threads(updated_at, thread_id)
+        WHERE deleted_at IS NULL
+          AND archived_at IS NULL
+          AND (
+            CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END IS NULL
+            OR (
+              CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END = 'active'
+              AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.snoozedUntil') END IS NOT NULL
+            )
+          )
+          AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pinnedAt') END IS NULL
+          AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.autoSettleDisabledAt') END IS NULL
+      `;
+    }
+
+    const otherIndexes = new Set(
+      (yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_schema
+          WHERE type = 'index'
+            AND tbl_name IN (
+              'orchestration_v2_projection_turn_items',
+              'orchestration_v2_projection_provider_threads',
+              'orchestration_v2_projection_run_attempts'
+            )
+        `).map((row) => row.name),
+    );
+    for (const retired of [
+      "orchestration_v2_projection_turn_items_timeline_index_idx",
+      "orchestration_v2_projection_provider_threads_active_idx",
+    ]) {
+      if (otherIndexes.has(retired)) {
+        yield* sql.unsafe(`DROP INDEX IF EXISTS ${retired}`);
+      }
+    }
+    if (!otherIndexes.has("orchestration_v2_projection_run_attempts_thread_run_ordinal_idx")) {
+      // Covers getThreadRecords(attempts) ordering without a temp B-tree sort.
+      yield* sql`
+        CREATE INDEX IF NOT EXISTS orchestration_v2_projection_run_attempts_thread_run_ordinal_idx
+        ON orchestration_v2_projection_run_attempts(thread_id, run_id, attempt_ordinal)
+      `;
+    }
+  },
+);
+
+const layerSetup = makeLayerSetup(runMigrations().pipe(Effect.andThen(ensurePerformanceIndexes())));
 
 const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<never, E, R>) =>
   Effect.fn("makeSqlitePersistenceLive")(function* (dbPath: string) {
@@ -148,6 +231,8 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
       sqliteClientLayer({
         filename: dbPath,
         readerWorker: true,
+        // Lazy workers: extra slots stay unspawned when idle and keep interactive reads moving during sweeps.
+        readerPoolSize: 8,
         // A slow disk then delays writes instead of freezing every client.
         writerWorker: true,
         spanAttributes: {

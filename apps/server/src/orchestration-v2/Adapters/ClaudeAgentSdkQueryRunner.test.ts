@@ -31,6 +31,8 @@ import * as McpClientOAuth from "../../mcp/McpClientOAuth.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import * as SessionKeeper from "../../provider/SessionKeeper.ts";
+import { DevShellEnvironment } from "../../provider/DevShellEnvironment.ts";
 import {
   ClaudeAgentSdkQueryRunner,
   type ClaudeAgentSdkBindings,
@@ -927,19 +929,49 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
   const rootRefusal =
     "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons";
 
-  const startupFailureMessage = (stderr: string) =>
+  const startupFailureMessage = (stderr: string, kept = false) =>
     Effect.gen(function* () {
       const cli = fakeClaudeCli(`printf '%s\\n' '${stderr}' >&2\nexit 1`);
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => NodeFS.rmSync(NodePath.dirname(cli), { recursive: true, force: true })),
       );
-      const session = yield* openFakeCli(cli);
+      const open = openFakeCli(cli);
+      const session = yield* kept
+        ? open.pipe(
+            Effect.provide(
+              realQueryRunner.pipe(
+                Layer.provide(
+                  SessionKeeper.layer.pipe(
+                    Layer.provide(
+                      Layer.mergeAll(
+                        ServerConfig.layerTest(NodePath.dirname(cli), NodePath.dirname(cli)),
+                        Layer.succeed(HostProcess.Environment, {
+                          ...process.env,
+                          T3CODE_KEEP_SESSIONS: "1",
+                          T3CODE_SESSION_KEEPER_PATH: cli,
+                        }),
+                      ),
+                    ),
+                    Layer.provide(NodeServices.layer),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : open;
       const exit = yield* Stream.runDrain(session.messages).pipe(Effect.exit);
       assert.isTrue(Exit.isFailure(exit));
       return Exit.isFailure(exit)
         ? makeProviderFailure({ cause: exit.cause, class: "transport_error" }).message
         : "";
     });
+
+  // The keeper forwards the CLI's stderr, so a kept CLI's root refusal still reaches the failure.
+  it.effect("reports the root refusal of a CLI started through the session keeper", () =>
+    Effect.gen(function* () {
+      assert.include(yield* startupFailureMessage(rootRefusal, true), rootRefusal);
+    }).pipe(Effect.provide(realQueryRunner)),
+  );
 
   // Startup stderr can carry paths, tokens, or settings, so only the known
   // refusal reaches the failure the client shows.
@@ -1133,6 +1165,81 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         yield* Effect.promise(() => agentReleased);
         assert.equal(runningAgents, 0);
       }).pipe(Effect.provide(runner));
+    },
+  );
+
+  it.effect(
+    "applies CLAUDE_ENV_FILE over inherited host CLAUDE_ENV_FILE while preserving explicit overrides",
+    () => {
+      const prepared: Array<string> = [];
+      const capturedEnvs: Array<Record<string, string | undefined> | undefined> = [];
+      const hostEnv = { ...process.env, CLAUDE_ENV_FILE: "/host/inherited-claude-env.sh" };
+      const runnerLayer = makeLayerQueryRunner({
+        query: (input) => {
+          capturedEnvs.push(input.options?.env);
+          return { close: () => {} } as unknown as ClaudeSdk.Query;
+        },
+      }).pipe(
+        Layer.provide(PortScanner.layerTest),
+        Layer.provide(
+          Layer.succeed(ProviderEventLoggers, { native: undefined, canonical: undefined }),
+        ),
+        Layer.provide(
+          Layer.succeed(
+            DevShellEnvironment,
+            DevShellEnvironment.of({
+              environment: {},
+              claudeEnvironment: { CLAUDE_ENV_FILE: "/t3/dev-shells/claude-env.sh" },
+              prepare: (cwd) =>
+                Effect.sync(() => {
+                  prepared.push(cwd);
+                }),
+              drain: Effect.void,
+            }),
+          ),
+        ),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provide(Layer.succeed(HostProcess.Environment, hostEnv)),
+      );
+
+      return Effect.gen(function* () {
+        const runner = yield* ClaudeAgentSdkQueryRunner;
+        const baseOptions = {
+          model: "claude-sonnet-4-6",
+          tools: [] as Array<string>,
+          permissionMode: "default" as const,
+        };
+
+        // Inherited host CLAUDE_ENV_FILE is replaced by T3's chaining claude-env.sh.
+        const first = yield* runner.open({
+          threadId: ThreadId.make("thread-claude-devshell-1"),
+          providerSessionId: ProviderSessionId.make("session-claude-devshell-1"),
+          options: {
+            ...baseOptions,
+            sessionId: "00000000-0000-4000-8000-000000000001",
+            cwd: "/repo/wt1",
+            env: { ...hostEnv },
+          },
+        });
+        yield* first.close;
+
+        // An explicit per-instance CLAUDE_ENV_FILE override is preserved.
+        const second = yield* runner.open({
+          threadId: ThreadId.make("thread-claude-devshell-2"),
+          providerSessionId: ProviderSessionId.make("session-claude-devshell-2"),
+          options: {
+            ...baseOptions,
+            sessionId: "00000000-0000-4000-8000-000000000002",
+            cwd: "/repo/wt2",
+            env: { ...hostEnv, CLAUDE_ENV_FILE: "/custom/override-claude-env.sh" },
+          },
+        });
+        yield* second.close;
+
+        assert.equal(capturedEnvs[0]?.CLAUDE_ENV_FILE, "/t3/dev-shells/claude-env.sh");
+        assert.equal(capturedEnvs[1]?.CLAUDE_ENV_FILE, "/custom/override-claude-env.sh");
+        assert.deepEqual(prepared, ["/repo/wt1", "/repo/wt2"]);
+      }).pipe(Effect.provide(runnerLayer));
     },
   );
 });

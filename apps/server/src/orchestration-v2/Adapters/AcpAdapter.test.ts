@@ -5834,4 +5834,63 @@ describe("AcpAdapter", () => {
         assert.deepEqual(activity?.acpRunningBackgroundTaskIds, ["bg-restored-1"]);
       }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "skips session config writes during live reattach and forces resend on a subsequent switch",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-test-reattach-skip-config");
+        const threadId = ThreadId.make("thread-acp-reattach-skip-config");
+        const writes: Array<{
+          readonly configId: string;
+          readonly value: string | boolean;
+          readonly resendCurrentValue: boolean | undefined;
+        }> = [];
+        // Cached handshake still advertises `fast` even though the kept process already switched
+        // to `smart` before the restart.
+        const staleHandshakeOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> = [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "fast",
+            options: [
+              { value: "fast", name: "Fast" },
+              { value: "smart", name: "Smart" },
+            ],
+          },
+        ];
+
+        const acp = yield* openAcpHarness({
+          instanceId,
+          threadId,
+          modelSelection: { instanceId, model: "smart" },
+          flavor: {
+            isReattaching: () => true,
+          },
+          runtime: {
+            configOptions: staleHandshakeOptions,
+            onSetConfigOption: (configId, value, _ctrl, setOptions) =>
+              Effect.sync(() => {
+                writes.push({
+                  configId,
+                  value,
+                  resendCurrentValue: setOptions?.resendCurrentValue,
+                });
+                return { configOptions: staleHandshakeOptions };
+              }),
+          },
+        });
+
+        // Reattach must not mutate config options on the live kept process during openSession.
+        assert.deepEqual(writes, []);
+
+        // Switching back to `fast` (which matches the stale handshake cache) must resend once.
+        yield* acp.thread.turn("switch back", {
+          modelSelection: { instanceId, model: "fast" },
+        });
+        assert.deepEqual(writes, [{ configId: "model", value: "fast", resendCurrentValue: true }]);
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

@@ -110,6 +110,94 @@ it("moves a new request off an id the agent still owes the previous server", () 
   });
 });
 
+it("does not swallow the next real prompt on idle reattach with a detached open prompt", () => {
+  const rewrite = new AcpReattachment({
+    ...record,
+    continueRun: false,
+  });
+  assert.isUndefined(rewrite.keptPrompt);
+  // Handshake is still answered synthetically.
+  assert.deepEqual(
+    rewrite.fromClient('{"jsonrpc":"2.0","id":1073741824,"method":"initialize","params":{}}')
+      .answers,
+    ['{"jsonrpc":"2.0","id":1073741824,"result":{"protocolVersion":1}}'],
+  );
+  // A new prompt that reuses the old detached prompt's id is remapped and forwarded, never dropped.
+  const next = rewrite.fromClient(
+    '{"jsonrpc":"2.0","id":1073741827,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"hi"}]}}',
+  );
+  assert.strictEqual(
+    next.forward,
+    '{"jsonrpc":"2.0","id":2147483648,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"hi"}]}}',
+  );
+  assert.deepEqual(next.answers, []);
+  assert.isUndefined(next.promptAnswer);
+  // Late answer to the old detached prompt is dropped; answer to the new prompt is remapped back.
+  assert.deepEqual(rewrite.fromAgent(promptDone), { line: undefined });
+  assert.deepEqual(
+    rewrite.fromAgent('{"jsonrpc":"2.0","id":2147483648,"result":{"stopReason":"end_turn"}}'),
+    { line: '{"jsonrpc":"2.0","id":1073741827,"result":{"stopReason":"end_turn"}}' },
+  );
+});
+
+it("does not splice an open prompt when the adopted turn already settled its prompt", () => {
+  const rewrite = new AcpReattachment({
+    ...record,
+    continueRun: true,
+    consumers: [
+      {
+        threadId: ThreadId.make("thread-1"),
+        providerThreadId: ProviderThreadId.make("provider-thread-1"),
+        nativeTurnIds: [],
+        acpTurn: {
+          nativeTurnId: "s1:turn:1",
+          nextAssistantSegment: 1,
+          nextReasoningSegment: 0,
+          nextUserSegment: 0,
+          itemOrdinals: [],
+          promptSettled: true,
+        },
+      },
+    ],
+  });
+  assert.isUndefined(rewrite.keptPrompt);
+  const next = rewrite.fromClient(
+    '{"jsonrpc":"2.0","id":1073741830,"method":"session/prompt","params":{}}',
+  );
+  assert.strictEqual(
+    next.forward,
+    '{"jsonrpc":"2.0","id":1073741830,"method":"session/prompt","params":{}}',
+  );
+  assert.deepEqual(rewrite.fromAgent(promptDone), { line: undefined });
+});
+
+it("splices onto the latest open prompt when an older detached prompt is also still open", () => {
+  const rewrite = new AcpReattachment({
+    replies: record.replies,
+    continueRun: true,
+    clientRequests: [
+      { id: "1073741827", method: "session/prompt" },
+      { id: "2147483648", method: "session/prompt" },
+    ],
+  });
+  assert.strictEqual(rewrite.keptPrompt, "2147483648");
+  // Old detached prompt finishing must be dropped, not complete the adopted turn.
+  assert.deepEqual(rewrite.fromAgent(promptDone), { line: undefined });
+  const spliced = rewrite.fromClient(
+    '{"jsonrpc":"2.0","id":1073741830,"method":"session/prompt","params":{}}',
+  );
+  assert.isUndefined(spliced.forward);
+  assert.isUndefined(spliced.promptAnswer);
+  // Active prompt finishing answers the spliced continuation prompt.
+  assert.deepEqual(
+    rewrite.fromAgent('{"jsonrpc":"2.0","id":2147483648,"result":{"stopReason":"end_turn"}}'),
+    {
+      line: '{"jsonrpc":"2.0","id":1073741830,"result":{"stopReason":"end_turn"}}',
+      promptAnswer: true,
+    },
+  );
+});
+
 it.effect(
   "holds a reattached session's output for the turn and ends it with the kept prompt's result",
   () =>

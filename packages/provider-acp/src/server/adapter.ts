@@ -572,6 +572,8 @@ export interface AcpAdapterFlavor {
   >;
   /** Whether this provider session is currently detaching into t3-session-keeper for a restart. */
   readonly isDetaching?: (providerSessionId: ProviderSessionId) => boolean;
+  /** Whether this provider session is reattaching a live kept process from t3-session-keeper. */
+  readonly isReattaching?: (providerSessionId: ProviderSessionId) => boolean;
   /** Releases held output for a kept session reattached between turns (with background work). */
   readonly releaseIdleKeptSession?: (
     providerSessionId: ProviderSessionId,
@@ -11096,9 +11098,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
 
         // Read before the session exists: its own config updates replace what the client showed.
         const unsetOptionDefaults = yield* flavor.unsetOptionDefaults ?? Effect.succeed([]);
+        const reattaching = flavor.isReattaching?.(input.providerSessionId) === true;
         const initialStart = yield* Effect.result(
           startAcpRuntime(input.threadId, input.initialNativeThreadId),
         );
+        const reattachedLive = reattaching && Result.isSuccess(initialStart);
         let started;
         if (Result.isSuccess(initialStart)) {
           started = initialStart.success;
@@ -11125,7 +11129,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         yield* Ref.set(activeSessionId, started.sessionId);
         yield* Ref.set(
           resumedSessionAwaitingFirstPrompt,
-          Result.isSuccess(initialStart) &&
+          !reattachedLive &&
+            Result.isSuccess(initialStart) &&
             input.initialNativeThreadId !== undefined &&
             started.sessionId === input.initialNativeThreadId &&
             started.initializeResult.agentCapabilities?.sessionCapabilities?.resume != null &&
@@ -11229,6 +11234,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
         });
 
+        // A reattached session replayed cached setup options from before the restart, so the
+        // first real config change after reattach resends even if it matches that stale cache.
+        let reattachedConfigUnverified = reattachedLive;
         const configureSession = Effect.fnUntraced(function* (
           startResult: AcpSessionRuntime.AcpSessionRuntimeStartResult,
           modelSelection: ModelSelection,
@@ -11236,6 +11244,32 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           unsetOptionDefaults: NonNullable<ModelSelection["options"]> = [],
         ) {
           yield* Ref.set(activeSelection, null);
+          const forceResend = reattachedConfigUnverified;
+          const configRuntime = forceResend
+            ? {
+                ...runtime,
+                setConfigOption: (
+                  configId: string,
+                  value: string | boolean,
+                  setOptions?: Parameters<typeof runtime.setConfigOption>[2],
+                ) =>
+                  runtime.setConfigOption(configId, value, {
+                    resendCurrentValue: true,
+                    ...setOptions,
+                  }),
+                setModel: (model: string) =>
+                  runtime.getConfigOptions.pipe(
+                    Effect.flatMap((configOptions) =>
+                      runtime.setConfigOption(
+                        findModelConfigOption(configOptions)?.id ?? "model",
+                        model,
+                        { resendCurrentValue: true },
+                      ),
+                    ),
+                    Effect.asVoid,
+                  ),
+              }
+            : runtime;
           const requestedModel = flavor.resolveModelId?.(modelSelection) ?? modelSelection.model;
           // Invalid params is the agent refusing the value, and the runtime
           // raises the same code when the session's model option does not offer
@@ -11275,9 +11309,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               ) {
                 return false;
               }
-              yield* runtime
+              yield* configRuntime
                 .setConfigOption(modelOption.id, requestedModel, {
-                  resendCurrentValue: flavor.alwaysSetModel === true,
+                  resendCurrentValue: flavor.alwaysSetModel === true || forceResend,
                 })
                 .pipe(Effect.mapError(rejectedModel));
             } else if (
@@ -11285,7 +11319,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               (isCustomModel ||
                 modelState.availableModels.some((model) => model.modelId === requestedModel))
             ) {
-              if (modelState.currentModelId !== requestedModel) {
+              if (modelState.currentModelId !== requestedModel || forceResend) {
                 yield* runtime.setSessionModel(requestedModel).pipe(Effect.mapError(rejectedModel));
               }
             } else {
@@ -11298,7 +11332,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (flavor.applyModelSelection !== undefined) {
             const applied = yield* flavor
               .applyModelSelection({
-                runtime,
+                runtime: configRuntime,
                 startResult,
                 modelSelection,
               })
@@ -11400,7 +11434,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               );
               if (!advertisedValues.includes(selection.value)) continue;
             }
-            yield* runtime.setConfigOption(selection.id, selection.value).pipe(
+            yield* configRuntime.setConfigOption(selection.id, selection.value).pipe(
               Effect.catchTags({
                 AcpRequestError: (error) =>
                   error.code === -32602
@@ -11516,17 +11550,26 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             }
           }
           yield* validateModelSelection(modelSelection);
+          reattachedConfigUnverified = false;
           yield* Ref.set(configuredModes, yield* readModes);
           yield* Ref.set(configuredRuntimeMode, runtimePolicy.runtimeMode);
           yield* publishSessionConfiguration(runtime);
         });
 
-        yield* configureSession(
-          started,
-          input.modelSelection,
-          input.runtimePolicy,
-          started.sessionId !== input.initialNativeThreadId ? unsetOptionDefaults : [],
-        );
+        // A kept process already carries its live model and mode; re-sending config writes from a
+        // stale cached handshake reply disrupts active turns and can fail if the catalog shifted.
+        if (reattachedLive) {
+          yield* Ref.set(configuredModes, yield* readModes);
+          yield* Ref.set(configuredRuntimeMode, input.runtimePolicy.runtimeMode);
+          yield* publishSessionConfiguration(runtime);
+        } else {
+          yield* configureSession(
+            started,
+            input.modelSelection,
+            input.runtimePolicy,
+            started.sessionId !== input.initialNativeThreadId ? unsetOptionDefaults : [],
+          );
+        }
         yield* Ref.set(activeSelection, input.modelSelection);
         yield* Ref.set(activeInteractionMode, input.runtimePolicy.interactionMode);
         const createdAt = yield* DateTime.now;

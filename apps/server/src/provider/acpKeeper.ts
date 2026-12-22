@@ -55,10 +55,23 @@ export class AcpReattachment {
   private readonly remapped = new Map<string, unknown>();
   private nextId = REMAPPED_ID_START;
 
-  constructor(record: Pick<KeptSession, "replies" | "clientRequests">) {
+  constructor(
+    record: Pick<KeptSession, "replies" | "clientRequests"> & {
+      readonly continueRun?: boolean;
+      readonly consumers?: KeptSession["consumers"];
+    },
+  ) {
     this.replies = new Map(record.replies?.map(({ method, result }) => [method, result]));
     this.stale = new Set(record.clientRequests?.map(({ id }) => id));
-    this.keptPrompt = record.clientRequests?.find(({ method }) => method === "session/prompt")?.id;
+    // Only splice onto an open prompt when the successor adopts that in-flight prompt. Idle
+    // reattaches and turns whose prompt already settled can still have an older detached
+    // session/prompt open on the wire; keeping it only in `stale` drops any late reply without
+    // swallowing the next real prompt. When multiple prompts stay open, splice onto the latest.
+    const splicePrompt =
+      record.continueRun !== false && record.consumers?.[0]?.acpTurn?.promptSettled !== true;
+    this.keptPrompt = splicePrompt
+      ? record.clientRequests?.findLast(({ method }) => method === "session/prompt")?.id
+      : undefined;
   }
 
   /**

@@ -25,6 +25,7 @@ import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 
+import type * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Base64 from "effect/encoding/Base64";
@@ -198,6 +199,7 @@ import {
   skipUnchangedThreadShells,
   toShellApplicationEvent,
   type ShellApplicationEvent,
+  type ShellLiveItem,
 } from "./orchestration-v2/ShellStream.ts";
 import { shellReplayFromChanges } from "./orchestration-v2/ShellChangeLog.ts";
 import {
@@ -1558,6 +1560,60 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       ),
     );
 
+    const loadThreadSnapshotItem = Effect.fn("ws.orchestrationV2.loadThreadSnapshotItem")(
+      function* () {
+        const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
+        const snapshot = yield* (
+          useBoundedSnapshot
+            ? threadManagement.getThreadSnapshotWindow(input.threadId, {
+                rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+                deferWork:
+                  input.acceptDeferredWork === true
+                    ? input.acceptDeferredTurns === true
+                      ? "turn"
+                      : true
+                    : false,
+                pruneOffWindowMessages,
+                detachPrompt: input.acceptHistoryGap === true,
+                userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+              })
+            : threadManagement.getThreadSnapshot(input.threadId)
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestrationV2GetThreadProjectionError({
+                threadId: input.threadId,
+                message: `Failed to load orchestration V2 thread ${input.threadId}`,
+                cause,
+              }),
+          ),
+        );
+        if (preloadAdapter)
+          yield* preloadAdapter(snapshot.projection.thread.modelSelection.instanceId);
+        const { snapshotSequence } = snapshot;
+        const snapshotItem: OrchestrationV2ThreadStreamItem = useBoundedSnapshot
+          ? buildBoundedThreadStreamSnapshot({
+              ...snapshot,
+              compactTurnItems: input.acceptCompactTurnItems === true,
+              dedupeBodies,
+              compactIds: input.acceptCompactIds === true,
+              compactItemBodies,
+              pruneOffWindowMessages,
+            })
+          : (() => {
+              const projection = projectThreadProjectionForWire(snapshot.projection, {
+                compactItemBodies,
+              });
+              return {
+                kind: "snapshot" as const,
+                snapshotSequence,
+                projection: dedupeBodies ? dedupeSnapshotBodies(projection) : projection,
+              };
+            })();
+        return { snapshotSequence, snapshotItem };
+      },
+    );
+
     const eventStreamFrom = (afterSequence: number) =>
       threadManagement
         .streamStoredEventsFrom({
@@ -1575,6 +1631,40 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
                 cause,
               }),
           ),
+          // Subagent reparenting removes/inserts parent records that have no incremental delete
+          // wire event; emit a standard snapshot so vanilla clients replace the projection cleanly.
+          // Preserve chunk boundaries so downstream text-delta coalescing keeps chunking intact.
+          Stream.mapArrayEffect(
+            (
+              items,
+            ): Effect.Effect<
+              Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem>,
+              OrchestrationV2GetThreadProjectionError
+            > =>
+              items.some(
+                (item) => item.kind === "event" && item.event.type === "subagent.reparented",
+              )
+                ? Effect.forEach(
+                    items,
+                    (
+                      item,
+                    ): Effect.Effect<
+                      OrchestrationV2ThreadStreamItem,
+                      OrchestrationV2GetThreadProjectionError
+                    > =>
+                      item.kind === "event" && item.event.type === "subagent.reparented"
+                        ? loadThreadSnapshotItem().pipe(
+                            Effect.map(({ snapshotItem }) => snapshotItem),
+                          )
+                        : Effect.succeed(item),
+                  ).pipe(
+                    Effect.map(
+                      (mapped) =>
+                        mapped as Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem>,
+                    ),
+                  )
+                : Effect.succeed(items),
+          ),
         );
 
     const loadReplayThrough = (afterSequence: number, throughSequence: number) =>
@@ -1588,6 +1678,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           skipUnknownEventTypes: true,
         })
         .pipe(
+          Stream.filter((stored) => stored.event.type !== "subagent.reparented"),
           Stream.map((stored) => ({
             kind: "event" as const,
             sequence: stored.sequence,
@@ -1617,54 +1708,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       ).pipe(Stream.concat(eventStreamFrom(liveAfterSequence)), withLiveDedupe);
 
     const snapshotThenLive = Effect.fn("ws.orchestrationV2.threadSnapshotThenLive")(function* () {
-      const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
-      const snapshot = yield* (
-        useBoundedSnapshot
-          ? threadManagement.getThreadSnapshotWindow(input.threadId, {
-              rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
-              deferWork:
-                input.acceptDeferredWork === true
-                  ? input.acceptDeferredTurns === true
-                    ? "turn"
-                    : true
-                  : false,
-              pruneOffWindowMessages,
-              detachPrompt: input.acceptHistoryGap === true,
-              userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
-            })
-          : threadManagement.getThreadSnapshot(input.threadId)
-      ).pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestrationV2GetThreadProjectionError({
-              threadId: input.threadId,
-              message: `Failed to load orchestration V2 thread ${input.threadId}`,
-              cause,
-            }),
-        ),
-      );
-      if (preloadAdapter)
-        yield* preloadAdapter(snapshot.projection.thread.modelSelection.instanceId);
-      const { snapshotSequence } = snapshot;
-      const snapshotItem = useBoundedSnapshot
-        ? buildBoundedThreadStreamSnapshot({
-            ...snapshot,
-            compactTurnItems: input.acceptCompactTurnItems === true,
-            dedupeBodies,
-            compactIds: input.acceptCompactIds === true,
-            compactItemBodies,
-            pruneOffWindowMessages,
-          })
-        : (() => {
-            const projection = projectThreadProjectionForWire(snapshot.projection, {
-              compactItemBodies,
-            });
-            return {
-              kind: "snapshot" as const,
-              snapshotSequence,
-              projection: dedupeBodies ? dedupeSnapshotBodies(projection) : projection,
-            };
-          })();
+      const { snapshotSequence, snapshotItem } = yield* loadThreadSnapshotItem();
       return initialThenLive([snapshotItem], snapshotSequence);
     });
 
@@ -1721,7 +1765,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       ) {
         return yield* snapshotThenLive();
       }
-      if (stats.hasCreateEvent) {
+      if (stats.hasCreateEvent || stats.hasSnapshotResetEvent === true) {
         const shell = yield* threadManagement.getThreadShell(input.threadId).pipe(
           Effect.mapError(
             (cause) =>
@@ -1732,7 +1776,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               }),
           ),
         );
-        // Retained creation events may describe deleted threads; replace replay only if a snapshot exists.
+        // Retained creation/reset events may describe deleted threads; replace replay only if a snapshot exists.
         if (shell !== null) return yield* snapshotThenLive();
       }
       const replayed = yield* loadReplayThrough(input.afterSequence, highWater);
@@ -1885,6 +1929,22 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       events: ReadonlyArray<ShellApplicationEvent>,
     ) {
       const coalesced = coalesceShellApplicationEvents(events);
+      if (
+        coalesced.some((stored) => "requiresSnapshot" in stored && stored.requiresSnapshot === true)
+      ) {
+        // An authoritative shell snapshot without resolvedRepositoryIdentityRoots atomically
+        // replaces shell rows and bumps client generation so cached thread families refetch.
+        const loaded = yield* loadSnapshot().pipe(
+          Effect.provideService(
+            ProjectEnrichmentService.ProjectEnrichmentService,
+            projectEnrichment,
+          ),
+        );
+        const snapshotItems: ReadonlyArray<ShellLiveItem> = [
+          { kind: "snapshot", snapshot: loaded.snapshot },
+        ];
+        return snapshotItems;
+      }
       const missing = coalesced.flatMap((stored) =>
         "event" in stored && !shellReads.has(stored.event) ? [stored.event] : [],
       );
@@ -1921,7 +1981,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
           shellReads.set(key, read);
         }
       }
-      return yield* Effect.forEach(
+      const items: ReadonlyArray<ShellLiveItem> = yield* Effect.forEach(
         coalesced,
         (stored) =>
           Effect.gen(function* () {
@@ -1933,6 +1993,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
           }),
         { concurrency: 8 },
       );
+      return items;
     });
 
     const toShellStream = <E, R>(stream: Stream.Stream<ShellApplicationEvent, E, R>) =>

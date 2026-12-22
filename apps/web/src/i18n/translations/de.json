@@ -13824,7 +13824,17 @@
   "ec4bf0bce12d6b9c": "Wird verknüpft...",
   "3e42814d5a07cf27": "Verknüpfen",
   "2fa87a620c5db1e0": "Pull Request verknüpfen",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " möchte mergen in ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " möchte mergen in ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Maintainer-Zugriff konnte nicht gespeichert werden",
   "0132728080519974": [
     [
@@ -15413,7 +15423,14 @@
   "90084d8fffa782d8": "Von dir verknüpft",
   "d7ed527e069220cf": "Aus diesem Thread erstellt",
   "8f6d43742110dd63": "Vom Agenten verknüpft",
-  "a3d03da7c8b9912e": ["verknüpft", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "verknüpft",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Im Stack gefunden",
   "edd5611a96a67013": "Verworfen",
   "3d6039f3e56f6448": "Warte auf Status des Hosts",
@@ -15442,10 +15459,24 @@
   "5f029a6440de2840": "Verknüpfte Elemente nicht verfügbar",
   "f4c3f09d10b451b3": "Die Umgebung des Threads ist nicht verfügbar.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " verknüpft"], "other": [["count"], " verknüpft"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " verknüpft"],
+        "other": [["count"], " verknüpft"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " offen"], "other": [["count"], " offen"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " offen"],
+        "other": [["count"], " offen"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Beobachtet: Der Agent wird geweckt, wenn Checks fertig sind, jemand kommentiert oder der Branch Konflikte hat",
   "15a560968264b0ed": "Öffnen",
@@ -16145,7 +16176,16 @@
   "e05df18a60c4310e": "Gemeinsame Richtlinie",
   "1a242d5421628927": "Steuert, ob Hintergrundarbeit laufen darf, nachdem ein abonniertes Intervall ausgelöst wurde.",
   "77fdf9a4e5c0285d": "Status der Remote-Branches im Hintergrund aktualisieren.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "Sekunde", "other": "Sekunden" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "Sekunde",
+        "other": "Sekunden"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervall für Anbieterzustand",
   "bae66b38e31db722": "Verfügbarkeit, Versionen und Anmeldestatus der Anbieter aktualisieren. Aktualisierungen des Modellkatalogs folgen den Update-Prüfungen der Anbieter.",
   "4105164e21ea3baf": "Energiemonitor des Hosts",
@@ -17740,6 +17780,14 @@
   "a9a30551ce8c448f": "Simlock-Geräte-Hosts",
   "852caba091be79ab": "Auf einem Mac neue Worktrees aus einem im T3-Home-Ordner zwischengespeicherten Checkout klonen, statt jede Datei zu schreiben. Verwendet den normalen Git-Checkout, wenn das nicht geht. Beim Ausschalten wird der Cache gelöscht.",
   "eaa192350a5a77de": "Schneller Worktree-Checkout",
+  "d41d7325bf5a8c03": "Adaptive (1x-3x)",
+  "0260effd3654982c": "Fixed 1x",
+  "ef3eee96e86e6501": "Fixed 2x",
+  "de8a894ca9988378": "Fixed 3x",
+  "a6816b13849213a1": "Off (plain QUIC)",
+  "fcabf84b48d3b104": "Route remote environments over a native Rust QUIC tunnel with semantic traffic classes: prioritized interactive streams, dedicated terminal sockets, unreliable QUIC datagram preview video with XOR FEC, and parallel quinn-bulk transfers.",
+  "8086372e6d9ee82f": "QUIC flaky-link transport",
+  "894619c1f1ca711a": "Packet duplication mode",
   "c883c4e2a030429c": "Die ausgewählten Rechner verwenden unterschiedliche Modi für Agenten-Feedback.",
   "81db114dcfa23e26": "Agenten-Feedback",
   "ec7623deed751c05": [
@@ -17770,6 +17818,8 @@
     },
     ". Eine Alpha-Version, die sich ändern oder kaputtgehen kann. T3 Code installiert Simlock nie."
   ],
+  "10e8874a125212bc": "Packet duplication mode",
+  "14ad7b6e623dcaed": "Migrate path",
   "3836976622328d61": "Was Agenten von hier dort tun dürfen",
   "b20c269e7ad96f42": "Ein Agent bekommt dort nie mehr Zugriff als sein eigener Modus hier. Unterhalb von Vollzugriff kann er nur Threads ändern, die diese Verknüpfung gestartet hat, nicht die eigenen Threads, Projekte oder Einstellungen dieses Rechners.",
   "3aea27773d2ebc38": "Andere Adresse…",
@@ -18599,6 +18649,126 @@
   "db1e3734340dd332": "Berechtigung für Pull-Request-Routing konnte nicht gespeichert werden",
   "e91d7f236678f00d": ["Pull-Request-Routing für ", ["environment"]],
   "ae4761ddc038b102": "Rechner, denen du hier vertraust, können PR-Daten über den Versionskontrollzugriff des jeweils anderen lesen. Aktiviere es auf beiden Rechnern. „Lesen und handeln“ kann weitergehende Berechtigungen nutzen als der Rechner, dem sie gehören. Gilt nur für dieses Gerät.",
+  "45630dc026d9a1b3": "Collecting samples...",
+  "2bb7bdedcbc8d3c8": "now",
+  "7ca68c61081862d2": ["RTT ", ["rtt"], "ms · loss ", ["loss"], "% · ", ["factor"], "x dup"],
+  "c37b77f80c0f073a": ["down ", ["down"], " · up ", ["up"], " · video ", ["fps"], " fps"],
+  "64dab6f69e8761c9": [
+    "interactive ",
+    ["interactive"],
+    " · preview ",
+    ["preview"],
+    " · bulk ",
+    ["bulk"],
+    " · video ",
+    ["video"]
+  ],
+  "7c068188eb6cbcca": "Traffic type",
+  "8a8808879b2ec8e2": "QUIC",
+  "eadbfb61f144eb30": "Transport",
+  "5ed05240027442f0": "Health",
+  "6717c2453827cb55": "Live detail",
+  "729e77721e9988cf": ["Use QUIC for ", ["category"]],
+  "9545408c1b77b684": [["alpn"], " + bulk (", ["lanes"], " lanes)"],
+  "ea1522373bbea754": [
+    ["factor"],
+    "x | RTT ",
+    ["rtt"],
+    " ms | loss ",
+    ["loss"],
+    "% | dup ",
+    ["sent"],
+    "/",
+    ["dropped"],
+    " | mig ",
+    ["migrations"],
+    " | ↓",
+    ["down"],
+    " ↑",
+    ["up"]
+  ],
+  "78fd3c3ca1e1133c": [
+    "QUIC session down; ",
+    ["count"],
+    " connections served over direct HTTPS while it retries."
+  ],
+  "f7bd34caf15c8a88": "QUIC session down and no direct HTTPS fallback is configured; retrying.",
+  "5e88a24f395fae4a": [" Last dial error: ", ["error"]],
+  "a14f676c5fcda0cd": "The server only speaks t3-quic/1 (older bridge build): all traffic shares raw QUIC streams without per-type routing, datagram video or the bulk sidecar. Update the server to get t3-quic/2.",
+  "b3d28d8444cc8323": "Last 1 hour",
+  "6918fb2745271dea": ["30s buckets (", ["count"], ")"],
+  "a90c9796ecfe5fa4": "Last 5 minutes",
+  "c61d0aef89aa2a6a": ["2s live (", ["count"], ")"],
+  "1da36a90875f462f": "Per-category QUIC routing (no active remote QUIC tunnel yet)",
+  "ff3bc859b6f39f6d": "Connection telemetry & per-type transport health",
+  "7e4d4c303d2efe80": "Throughput",
+  "79eeb28b12199fd3": "By type",
+  "219a7340b1260b2c": "QUIC down · HTTPS fallback",
+  "50d897bf543fdeef": "Lossy",
+  "154362ef31a4ea4f": ["Protected ", ["factor"], "x"],
+  "e2564071fd4217cc": "Healthy",
+  "1104f044b5f27489": "HTTPS fallback",
+  "275f8b1a3ca328cf": ["Dup ", ["factor"], "x"],
+  "89861d533120de4d": "Raw stream",
+  "a3a80cbb00f78a9d": "No datagrams",
+  "e682c151a657654e": "Dropping",
+  "acecf3e3756814c9": "FEC Active",
+  "2a6e6bce52728581": "Datagram Ready",
+  "b9b7e184647c8de6": "No sidecar",
+  "4b2beae04f2c556a": "Sidecar reconnecting",
+  "27b5de42be5aaa86": "Heavy FEC",
+  "7596e1d887aa927d": "MDS FEC Active",
+  "c281701ee83edc1d": [["lanes"], " Lanes Ready"],
+  "688ace9967ebe3a0": "t3-quic/1 raw stream · server has no per-type routing",
+  "23fe603292bfac36": "HTTP over QUIC stream (bulk sidecar reconnecting)",
+  "34f59af3c0189945": "QUIC reconnecting · direct HTTPS/TCP meanwhile",
+  "c9c37df50fdfc27a": "QUIC off · direct HTTPS/TCP",
+  "3576091d5c4ec528": "Bypassed",
+  "16c8ae36fb79d740": "Control",
+  "ac69a33aca306aed": ["t3-quic/1 raw stream · adaptive ", ["factor"], "x dup"],
+  "86cc8518dc1bc5a7": ["t3-quic/2 stream P100 · adaptive ", ["factor"], "x dup"],
+  "2261752c608ebafd": [["count"], " streams · ", ["size"], " · ", ["rtt"], " ms RTT"],
+  "a7c3073e132ce917": "RPC & orchestration",
+  "a743b0be1eb6cc27": "Dedicated /api/terminals/ws P85 · isolated from /ws",
+  "da7ae47465fcaf7b": [["count"], " sessions · ", ["size"]],
+  "41350227df74cba9": "Interactive PTY sockets",
+  "e379e56b2e341e98": "Realtime Audio",
+  "e94c9ea2a6113da4": ["QUIC stream P80 · adaptive ", ["factor"], "x dup"],
+  "39833d211f51128b": [["count"], " streams · ", ["size"]],
+  "a93ef3cee87831ba": "Live voice streams",
+  "153da9847f5b1521": "Realtime Video",
+  "f90ca577ace272bc": "Unreliable QUIC DATAGRAMs · 25% XOR FEC · stale-frame drop",
+  "1e8df1a07fab8f68": [
+    ["delivered"],
+    " ok · ",
+    ["fec"],
+    " FEC · ",
+    ["dropped"],
+    " drop (",
+    ["pct"],
+    "%)"
+  ],
+  "4ab5a3e8a59e8a6a": "Live preview video frames",
+  "a1efd43b02ddda60": "Preview Tunnel",
+  "78730b946a940b4a": "QUIC stream P25 · ordered local dev TCP",
+  "ccb72bc229b88947": [["count"], " tunnels · ", ["size"]],
+  "5ebd25ab23aad645": "Forwarded dev ports",
+  "d1fb1010274ae090": "Bulk Snapshot",
+  "da143df9934647a2": "t3-quic-bulk/1 P0 express · Zstd · GF(2^8) MDS FEC",
+  "9e9b096ec5ab9800": [["p0"], " P0 express · ", ["batches"], " DAG batches · ", ["size"]],
+  "e0b3831f62281b70": "Diffs, scrollback & git state",
+  "4d70d72dc925f7db": "Bulk File",
+  "685caa031d214527": "t3-quic-bulk/1 P1/P2 · direct-to-disk · MIME Zstd/raw",
+  "6c06b26a68fe2886": [["total"], " objects (", ["direct"], " direct) · ", ["size"]],
+  "aba507f1ab421561": "Attachments, files & updates",
+  "3dd61e2003828165": "RTT",
+  "908c5ab5753015f0": "Loss %",
+  "a12d54f94a8abfd0": "Dup",
+  "998739eb1d84c69b": "Down B/s",
+  "6ad15e00fff9b990": "Up B/s",
+  "4ff33b840a98709b": "Interactive",
+  "04f012ea41e737b9": "Bulk",
+  "644942c3dcd95544": "Video",
   "add9fe899cdbb545": "Verbinde dich mit dieser Umgebung, um sie umzubenennen.",
   "b628f596e7e9e45d": "Aktualisiere T3 Code in dieser Umgebung, um sie umzubenennen.",
   "d9b307729a2ddeaf": "Rechnername",
@@ -21403,6 +21573,7 @@
   "6c09c8eca7fa5da8": "Simlock-Geräte-Hosts (Alpha)",
   "f64cfb78d6194173": "beta alpha simlock callstack simulator emulator ios android pool lease gateway",
   "53893f6abff70b43": "beta schneller worktree checkout klonen apfs copy-on-write cache macos geschwindigkeit",
+  "32409b35c7be8b8a": "beta quic udp bbr packet duplication redundancy flaky wifi hotspot 0-rtt migration",
   "7980d0b2268783f3": "mikrofon audio senden diktat ziel sprache spracheingabe stt transkription umgebung rechner einwilligung datenschutz cloud OpenAI Grok OpenRouter",
   "3645943f4c91d7ff": "mikrofon eingabe audio gerät reihenfolge priorität bevorzugt",
   "a2fbf8687257120c": "sprache spracheingabe tastatur hotkey halten umschalten auto",
@@ -23868,8 +24039,21 @@
   "a0a40e4f3b7652dd": [["label"], ": Einträge"],
   "6bfbb7478e35f0f6": "Wörterbuch",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" über ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " über ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Die Skill-Anweisungen konnten nicht eingefügt werden. Wähle eine vollständige, lesbare lokale Skill-Datei.",
   "c626556267b04869": "Das Diktat wurde nicht gesendet. Sichere oder entferne die Schlüssel im ursprünglichen Entwurf und sende ihn erneut.",
@@ -23893,11 +24077,21 @@
     " in den Versionskontrolle-Einstellungen."
   ],
   "a21254b9f28477f8": [["label"], " Konto für ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Standard (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Standard (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Standard",
   "9074ac3bf0bf490a": [
     "Diese Anmeldung ist nicht mehr angemeldet, daher verwendet ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " das Standardkonto."
   ],
   "4e1b110c75783939": "Überschreibung entfernen",

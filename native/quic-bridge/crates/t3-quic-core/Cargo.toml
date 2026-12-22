@@ -1,0 +1,24 @@
+[package]
+name = "t3-quic-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+blake3.workspace = true
+bytes.workspace = true
+oxbulk-core.workspace = true
+quinn.workspace = true
+quinn-bulk.workspace = true
+quinn-flaky.workspace = true
+quinn-proto.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

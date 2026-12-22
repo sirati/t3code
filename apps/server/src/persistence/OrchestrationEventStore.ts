@@ -98,6 +98,7 @@ export class OrchestrationEventStore extends Context.Service<
         readonly eventCount: number;
         readonly rawPayloadBytes: number;
         readonly hasCreateEvent: boolean;
+        readonly hasSnapshotResetEvent?: boolean;
       },
       OrchestrationEventStoreError
     >;
@@ -109,6 +110,7 @@ export class OrchestrationEventStore extends Context.Service<
       {
         readonly eventCount: number;
         readonly rawPayloadBytes: number;
+        readonly hasSnapshotResetEvent?: boolean;
       },
       OrchestrationEventStoreError
     >;
@@ -780,11 +782,13 @@ const makeEventStore = Effect.gen(function* () {
       readonly eventCount: number;
       readonly rawPayloadBytes: number;
       readonly hasCreateEvent: number;
+      readonly hasSnapshotResetEvent: number;
     }>`
       SELECT
         COUNT(*) AS "eventCount",
         COALESCE(SUM(payload_bytes), 0) AS "rawPayloadBytes",
-        COALESCE(MAX(event_type = 'thread.created'), 0) AS "hasCreateEvent"
+        COALESCE(MAX(event_type = 'thread.created'), 0) AS "hasCreateEvent",
+        COALESCE(MAX(event_type = 'subagent.reparented'), 0) AS "hasSnapshotResetEvent"
       FROM (
         SELECT ${restoredPayloadBytes} AS payload_bytes, event_type
         FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
@@ -803,14 +807,20 @@ const makeEventStore = Effect.gen(function* () {
         eventCount: rows[0]?.eventCount ?? 0,
         rawPayloadBytes: rows[0]?.rawPayloadBytes ?? 0,
         hasCreateEvent: (rows[0]?.hasCreateEvent ?? 0) !== 0,
+        ...(rows[0]?.hasSnapshotResetEvent ? { hasSnapshotResetEvent: true } : {}),
       })),
     );
 
   const getReplayStats: OrchestrationEventStore["Service"]["getReplayStats"] = (input) =>
-    sql<{ readonly eventCount: number; readonly rawPayloadBytes: number }>`
+    sql<{
+      readonly eventCount: number;
+      readonly rawPayloadBytes: number;
+      readonly hasSnapshotResetEvent: number;
+    }>`
       SELECT
         COUNT(*) AS "eventCount",
-        COALESCE(SUM(${restoredPayloadBytes}), 0) AS "rawPayloadBytes"
+        COALESCE(SUM(${restoredPayloadBytes}), 0) AS "rawPayloadBytes",
+        COALESCE(MAX(event_type = 'subagent.reparented'), 0) AS "hasSnapshotResetEvent"
       FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
       WHERE sequence > ${input.afterSequence}
         AND sequence <= ${input.throughSequence}
@@ -824,6 +834,7 @@ const makeEventStore = Effect.gen(function* () {
       Effect.map((rows) => ({
         eventCount: rows[0]?.eventCount ?? 0,
         rawPayloadBytes: rows[0]?.rawPayloadBytes ?? 0,
+        ...(rows[0]?.hasSnapshotResetEvent ? { hasSnapshotResetEvent: true } : {}),
       })),
     );
 

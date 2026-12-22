@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -9,9 +10,12 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  UsageLimitSourceId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ServerCommand,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -30,12 +34,14 @@ import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as CliproxyRecovery from "../usage/CliproxyRecovery.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import {
   makeRun,
@@ -46,6 +52,366 @@ import {
 } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import { makeSweep } from "./UsageLimitRecoveryWorker.ts";
+
+const makeCliproxyTestLayer = (overrides: Partial<CliproxyRecovery.CliproxyRecovery["Service"]>) =>
+  Layer.succeed(CliproxyRecovery.CliproxyRecovery, {
+    lookup: () => Effect.succeed("waiting" as const),
+    watch: () => Effect.succeed("expired" as const),
+    wait: () => Effect.succeed("expired" as const),
+    waitForRoute: () => Effect.succeed("available" as const),
+    ...overrides,
+  });
+
+const makeProxySweepLayer = (input: {
+  readonly name: string;
+  readonly onDispatch: (
+    command: OrchestrationV2ServerCommand,
+    sink: EventSink.EventSinkV2["Service"],
+  ) => Effect.Effect<void>;
+  readonly recovery: Partial<CliproxyRecovery.CliproxyRecovery["Service"]>;
+}) => {
+  const settings = {
+    autoResumeLimitedThreads: true,
+    snoozeLimitedThreads: false,
+    usageLimitSources: {
+      [UsageLimitSourceId.make("hub")]: {
+        kind: "cliproxy" as const,
+        url: "https://hub.test",
+        managementKey: "key",
+        enabled: true,
+      },
+    },
+  };
+  const databaseLayer = SqlitePersistence.layerMemory;
+  const baseRuntime = ProviderReplayHarness.layerWithRegistry(
+    { name: input.name },
+    ProviderAdapterRegistry.layerFromAdapters([]),
+    { databaseLayer, runEffectWorker: false, settings },
+  );
+  const interceptedThreads = Layer.effect(
+    ThreadManagement.ThreadManagementService,
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const sink = yield* EventSink.EventSinkV2;
+      return ThreadManagement.ThreadManagementService.of({
+        ...threads,
+        dispatch: (command) =>
+          input.onDispatch(command, sink).pipe(Effect.as({ sequence: 1, storedEvents: [] })),
+      });
+    }),
+  ).pipe(Layer.provide(baseRuntime));
+  return Layer.mergeAll(
+    baseRuntime,
+    interceptedThreads,
+    makeCliproxyTestLayer(input.recovery),
+    ServerSettings.layerTest(settings),
+  );
+};
+
+const seedProxyCandidate = (input: {
+  readonly sink: EventSink.EventSinkV2["Service"];
+  readonly name: string;
+  readonly now: DateTime.Utc;
+  readonly resetAt: string | null;
+  readonly ticket?: string;
+  readonly providerInstanceId?: ProviderInstanceId;
+  readonly model?: string;
+}) => {
+  const threadId = ThreadId.make(`recover:${input.name}`);
+  const runId = RunId.make(`recover:${input.name}:run`);
+  const ticket = input.ticket ?? `ticket${input.name}`.padEnd(16, "x");
+  const instanceId = input.providerInstanceId ?? ProviderInstanceId.make("claudeAgent");
+  const thread = makeThread(threadId, input.now, {
+    providerInstanceId: instanceId,
+    modelSelection: {
+      instanceId,
+      model: input.model ?? "claude-opus-5-5",
+    },
+    limitRecovery: {
+      runId,
+      resetAt: input.resetAt,
+      proxyRecoveryId: ticket,
+      autoResume: true,
+      requestId: CommandId.make(`recover:${input.name}:request`),
+    },
+  });
+  const run = makeRun(threadId, runId, input.now, {
+    status: "failed",
+    completedAt: input.now,
+    providerInstanceId: instanceId,
+  });
+  return input.sink
+    .write({
+      events: [
+        threadCreatedEvent(`event:${input.name}:thread`, thread, input.now),
+        runEvent(`event:${input.name}:run`, "run.created", run, input.now),
+        turnItemUpdatedEvent(
+          `event:${input.name}:error`,
+          {
+            id: TurnItemId.make(`item:${input.name}:error`),
+            threadId,
+            runId,
+            nodeId: run.rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "failed",
+            title: null,
+            startedAt: input.now,
+            completedAt: input.now,
+            updatedAt: input.now,
+            type: "error",
+            failure: makeProviderFailure({
+              class: "usage_limit",
+              message: "Rate limited",
+              resetAt: input.resetAt,
+              proxyRecoveryId: ticket,
+            }),
+          },
+          input.now,
+        ),
+      ],
+    })
+    .pipe(Effect.as({ thread, run }));
+};
+
+it.effect.each([
+  "available",
+  "cancelled",
+  "expired",
+  "past-reset-available",
+  "past-reset-expired",
+] as const)(
+  "waits without dispatching model work and handles a subscription becoming %s",
+  (ending) =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const released = yield* Deferred.make<void>();
+      const outcome = yield* Deferred.make<"available" | "expired">();
+      const dispatched = yield* Deferred.make<OrchestrationV2ServerCommand>();
+      const commands: OrchestrationV2ServerCommand[] = [];
+      const now = yield* DateTime.now;
+      const resetAt = ending.startsWith("past-reset")
+        ? DateTime.formatIso(DateTime.add(now, { minutes: 1 }))
+        : null;
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const { thread } = yield* seedProxyCandidate({
+          sink,
+          name: "thread",
+          now,
+          resetAt,
+          ticket: "K5wVx3M9Sq1zAx7B",
+          providerInstanceId: ProviderInstanceId.make("opencode"),
+        });
+        const sweep = yield* makeSweep;
+        yield* sweep();
+        yield* Deferred.await(started);
+        yield* sweep();
+        assert.lengthOf(commands, 0);
+        if (resetAt !== null) {
+          yield* TestClock.adjust("1 minute");
+          yield* sweep();
+          assert.lengthOf(commands, 0);
+        }
+        if (ending === "cancelled") {
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("event:thread:disarm"),
+                type: "thread.metadata-updated",
+                threadId: thread.id,
+                providerInstanceId: thread.providerInstanceId,
+                occurredAt: yield* DateTime.now,
+                payload: {
+                  ...thread,
+                  limitRecovery: {
+                    ...thread.limitRecovery!,
+                    autoResume: false,
+                  },
+                },
+              },
+            ],
+          });
+          yield* sweep();
+          yield* Deferred.await(released);
+          yield* Deferred.succeed(outcome, "available");
+          assert.lengthOf(commands, 0);
+        } else {
+          yield* Deferred.succeed(outcome, ending.endsWith("available") ? "available" : "expired");
+          yield* Deferred.await(released);
+          if (ending.endsWith("available")) {
+            // The next sweep resumes it, with the thread as it is by then.
+            yield* Effect.yieldNow;
+            yield* sweep();
+            const command = yield* Deferred.await(dispatched);
+            if (command.type !== "message.dispatch") return assert.fail("Expected a continuation");
+            assert.equal(command.threadId, thread.id);
+            assert.lengthOf(commands, 1);
+          } else {
+            yield* sweep();
+            assert.lengthOf(commands, ending === "past-reset-expired" ? 1 : 0);
+          }
+        }
+      }).pipe(
+        Effect.provide(
+          makeProxySweepLayer({
+            name: `proxy-wait-${ending}`,
+            onDispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+              }).pipe(Effect.andThen(Deferred.succeed(dispatched, command)), Effect.asVoid),
+            recovery: {
+              wait: () =>
+                Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Deferred.await(outcome)),
+                  Effect.ensuring(Deferred.succeed(released, undefined)),
+                ),
+            },
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect("resumes every thread a freed route unblocks, one every ten seconds", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const resumed: Array<string> = [];
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      for (const name of ["a", "b", "c"]) {
+        yield* seedProxyCandidate({ sink, name, now, resetAt: null });
+      }
+      const sweep = yield* makeSweep;
+      yield* sweep();
+      yield* Effect.yieldNow;
+      yield* sweep();
+      assert.lengthOf(resumed, 1);
+      yield* TestClock.adjust("5 seconds");
+      yield* sweep();
+      assert.lengthOf(resumed, 1);
+      yield* TestClock.adjust("5 seconds");
+      yield* sweep();
+      assert.lengthOf(resumed, 2);
+      yield* TestClock.adjust("10 seconds");
+      yield* sweep();
+      assert.deepEqual(resumed, ["recover:a", "recover:b", "recover:c"]);
+    }).pipe(
+      Effect.provide(
+        makeProxySweepLayer({
+          name: "proxy-spacing",
+          onDispatch: (command, sink) =>
+            Effect.gen(function* () {
+              if (command.type !== "message.dispatch")
+                return yield* Effect.die("expected a resume");
+              resumed.push(command.threadId);
+              const at = yield* DateTime.now;
+              yield* sink
+                .write({
+                  events: [
+                    runEvent(
+                      `event:resumed:${command.threadId}`,
+                      "run.created",
+                      makeRun(command.threadId, RunId.make(`resumed:${command.threadId}`), at, {
+                        ordinal: 2,
+                        status: "running",
+                      }),
+                      at,
+                    ),
+                  ],
+                })
+                .pipe(Effect.orDie);
+            }),
+          recovery: { wait: () => Effect.succeed("available" as const) },
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("watches account cooldowns for a thread whose ticket the proxy forgot", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const freed = yield* Deferred.make<void>();
+    const routes: Array<CliproxyRecovery.RecoveryRoute> = [];
+    const resumed: Array<string> = [];
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      yield* seedProxyCandidate({
+        sink,
+        name: "lost",
+        now,
+        resetAt: null,
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-5-5",
+      });
+      yield* seedProxyCandidate({
+        sink,
+        name: "lost-ag",
+        now,
+        resetAt: null,
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-4-neon",
+      });
+      const sweep = yield* makeSweep;
+      yield* sweep();
+      yield* Effect.yieldNow;
+      yield* sweep();
+      assert.lengthOf(resumed, 0);
+      assert.deepEqual(routes, [
+        { provider: "claude", model: "claude-opus-5-5" },
+        { provider: "antigravity", model: "gemini-4-neon" },
+      ]);
+      yield* Deferred.succeed(freed, undefined);
+      yield* Effect.yieldNow;
+      yield* sweep();
+      assert.deepEqual(resumed, ["recover:lost"]);
+      yield* TestClock.adjust("10 seconds");
+      yield* sweep();
+      assert.deepEqual(resumed, ["recover:lost", "recover:lost-ag"]);
+    }).pipe(
+      Effect.provide(
+        makeProxySweepLayer({
+          name: "proxy-fallback",
+          onDispatch: (command, sink) =>
+            Effect.gen(function* () {
+              if (command.type !== "message.dispatch")
+                return yield* Effect.die("expected a resume");
+              resumed.push(command.threadId);
+              const at = yield* DateTime.now;
+              yield* sink
+                .write({
+                  events: [
+                    runEvent(
+                      `event:resumed:${command.threadId}`,
+                      "run.created",
+                      makeRun(command.threadId, RunId.make(`resumed:${command.threadId}`), at, {
+                        ordinal: 2,
+                        status: "running",
+                      }),
+                      at,
+                    ),
+                  ],
+                })
+                .pipe(Effect.orDie);
+            }),
+          recovery: {
+            wait: () => Effect.succeed("expired" as const),
+            waitForRoute: (_sources, route) =>
+              Effect.sync(() => routes.push(route)).pipe(
+                Effect.andThen(Deferred.await(freed)),
+                Effect.as("available" as const),
+              ),
+          },
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
 
 it.effect("idle sweeps skip SQL until the next wake time or a relevant event", () =>
   Effect.gen(function* () {

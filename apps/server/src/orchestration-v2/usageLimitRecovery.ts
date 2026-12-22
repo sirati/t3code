@@ -9,31 +9,37 @@ export function limitRecoveryCommand(
   autoResume: boolean,
   nowMs: number,
   snooze = false,
+  proxyAvailable = false,
 ): OrchestrationV2Command | null {
   if (
     thread.status !== "failed" ||
     thread.lastErrorClass !== "usage_limit" ||
     !thread.latestRunId ||
-    !thread.usageLimitResetAt ||
+    (!thread.usageLimitResetAt && !thread.proxyRecoveryId) ||
     thread.archivedAt !== null ||
     thread.settledOverride === "settled" ||
     thread.pendingRuntimeRequest !== null
   )
     return null;
-  const resetMs = Date.parse(thread.usageLimitResetAt);
+  const resetAt = thread.usageLimitResetAt ?? null;
+  const reportedResetMs = resetAt === null ? Number.POSITIVE_INFINITY : Date.parse(resetAt);
+  const completedMs = DateTime.toEpochMillis(
+    thread.latestRunCompletedAt ?? thread.latestRunRequestedAt ?? thread.updatedAt,
+  );
+  const resetMs =
+    thread.proxyRecoveryId && reportedResetMs <= completedMs
+      ? Number.POSITIVE_INFINITY
+      : reportedResetMs;
   // An already-expired window reported with a fresh failure cannot start a retry loop.
-  if (
-    !Number.isFinite(resetMs) ||
-    resetMs <=
-      DateTime.toEpochMillis(
-        thread.latestRunCompletedAt ?? thread.latestRunRequestedAt ?? thread.updatedAt,
-      )
-  )
-    return null;
-  const identity = `${thread.id}:${thread.latestRunId}:${resetMs}`;
+  if (!thread.proxyRecoveryId && (!Number.isFinite(resetMs) || resetMs <= completedMs)) return null;
+  const identity = `${thread.id}:${thread.latestRunId}:${thread.proxyRecoveryId ?? resetMs}`;
   const recovery = thread.limitRecovery;
-  if (recovery?.runId !== thread.latestRunId || recovery.resetAt !== thread.usageLimitResetAt) {
-    if (nowMs - resetMs > MAX_OVERDUE_ARM_MS) return null;
+  if (
+    recovery?.runId !== thread.latestRunId ||
+    recovery.resetAt !== resetAt ||
+    (recovery.proxyRecoveryId ?? null) !== (thread.proxyRecoveryId ?? null)
+  ) {
+    if (!thread.proxyRecoveryId && nowMs - resetMs > MAX_OVERDUE_ARM_MS) return null;
     // A per-thread resume of the run a refused continuation retries still applies.
     const resumes =
       autoResume ||
@@ -45,15 +51,16 @@ export function limitRecoveryCommand(
       threadId: thread.id,
       limitRecovery: {
         runId: thread.latestRunId,
-        resetAt: thread.usageLimitResetAt,
+        resetAt,
         autoResume: resumes,
-        snooze: snooze && resetMs > nowMs,
+        snooze: snooze && Number.isFinite(resetMs) && resetMs > nowMs,
+        ...(thread.proxyRecoveryId ? { proxyRecoveryId: thread.proxyRecoveryId } : {}),
       },
     };
   }
   if (
     !recovery.autoResume ||
-    resetMs > nowMs ||
+    (!proxyAvailable && resetMs > nowMs) ||
     (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
   )
     return null;
@@ -64,6 +71,9 @@ export function limitRecoveryCommand(
     messageId: MessageId.make(`limit-resume:${deliveryIdentity}`),
     threadId: thread.id,
     usageLimitContinuationOfRunId: thread.latestRunId,
+    ...(proxyAvailable && thread.proxyRecoveryId
+      ? { proxyRecoveryAvailableId: thread.proxyRecoveryId }
+      : {}),
     ...(recovery.requestId === undefined
       ? {}
       : { usageLimitRecoveryRequestId: recovery.requestId }),

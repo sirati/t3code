@@ -237,6 +237,23 @@ function heldForLimitRecovery(
     snoozedUntilMs: thread.snoozedUntil ? DateTime.toEpochMillis(thread.snoozedUntil) : null,
     nowMs: now,
   });
+  if (thread.proxyRecoveryId) {
+    const resetMs = resetAt ? Date.parse(resetAt) : Number.NaN;
+    if (
+      recovery?.runId === thread.latestRunId &&
+      recovery.resetAt === (thread.usageLimitResetAt ?? null) &&
+      recovery.proxyRecoveryId === thread.proxyRecoveryId
+    ) {
+      return (
+        recovery.autoResume ||
+        (recovery.snooze === true && Number.isFinite(resetMs) && resetMs > now)
+      );
+    }
+    return (
+      settings.autoResumeLimitedThreads ||
+      (settings.snoozeLimitedThreads && Number.isFinite(resetMs) && resetMs > now)
+    );
+  }
   if (!resetAt) return false;
   const resetMs = Date.parse(resetAt);
   if (recovery?.runId === thread.latestRunId && recovery.resetAt === resetAt)

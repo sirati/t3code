@@ -6598,8 +6598,35 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
       result:
         "API Error: Request rejected (429) · All credentials for model claude-opus-5-5 are cooling down",
     },
+    {
+      name: "503 wrapped gateway limit with recovery ticket",
+      status: 503,
+      cooldown: "4m 6s",
+      seconds: 246,
+      proxy: false,
+      ticket: true,
+    },
+    {
+      name: "503 wrapped gateway limit without cooldown with recovery ticket",
+      status: 503,
+      cooldown: "unknown",
+      seconds: 0,
+      proxy: false,
+      ticket: true,
+    },
+    {
+      name: "429 proxy retry after last error with recovery ticket",
+      status: 429,
+      cooldown: "retry after last error",
+      seconds: 7706,
+      proxy: true,
+      ticket: true,
+      result:
+        "API Error: Request rejected (429) · All credentials for model claude-opus-5-5 are cooling down (last error: rate_limit_error: This request would exceed your account's rate limit. Please try again later.) (retry after 2h8m26s) [cliproxy-recovery:K5wVx3M9Sq1zAx7B]",
+    },
   ])("recovers wrapped & direct gateway limits: $name", (row) =>
     Effect.gen(function* () {
+      const ticket = "ticket" in row && row.ticket ? "K5wVx3M9Sq1zAx7B" : undefined;
       const h = yield* makeClaudeHarness();
       const now = yield* DateTime.now;
       yield* h.startTurn("Continue.");
@@ -6608,7 +6635,7 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
           ? row.result
           : row.proxy
             ? `API Error: Request rejected (429) · All credentials for model claude-opus-5-5 are cooling down (reset after ${row.cooldown}) (last error: rate_limit_error: Please try again later.)`
-            : `API Error: ${row.status} [claude/claude-opus-5-5] [429]: {"type":"error","error":{"type":"${"errorType" in row ? row.errorType : "rate_limit_error"}","message":"Please try again later."}} (reset after ${row.cooldown}).`;
+            : `API Error: ${row.status} [claude/claude-opus-5-5] [429]: {"type":"error","error":{"type":"${"errorType" in row ? row.errorType : "rate_limit_error"}","message":"Please try again later."}} (reset after ${row.cooldown}).${ticket ? ` [cliproxy-recovery:${ticket}]` : ""}`;
       yield* h.claude.emitAll([
         ...("sdkResetSeconds" in row && row.sdkResetSeconds !== undefined
           ? [
@@ -6636,8 +6663,9 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
       if (terminal.status !== "failed") return;
       assert.equal(
         terminal.failure.class,
-        row.seconds > 0 || row.proxy ? "usage_limit" : "provider_error",
+        row.seconds > 0 || row.proxy || ticket ? "usage_limit" : "provider_error",
       );
+      assert.equal(terminal.failure.proxyRecoveryId, ticket);
       if (row.seconds > 0) {
         const modelReset = DateTime.formatIso(
           DateTime.makeUnsafe(DateTime.toEpochMillis(now) + row.seconds * 1_000),
@@ -6657,7 +6685,7 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
         }
         assert.equal(terminal.failure.resetAt, row.sdkResetSeconds === null ? null : modelReset);
       } else {
-        assert.equal(terminal.failure.resetAt, row.proxy ? null : undefined);
+        assert.equal(terminal.failure.resetAt, row.proxy || ticket ? null : undefined);
       }
     }).pipe(Effect.provide(layerAdapterTest)),
   );

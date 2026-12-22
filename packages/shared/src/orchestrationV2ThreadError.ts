@@ -54,6 +54,7 @@ export function threadErrorSummary(
   return {
     usageLimitResetAt:
       currentFailure?.class === "usage_limit" ? (currentFailure.resetAt ?? null) : null,
+    proxyRecoveryId: currentFailure?.proxyRecoveryId ?? null,
     lastError: sessionError ?? failure?.message ?? null,
     lastErrorClass: currentFailure?.class ?? null,
     lastErrorCode: currentFailure?.code ?? null,
@@ -196,7 +197,9 @@ export function usageLimitNoticeResetAt(input: {
 }): string | null {
   const { runId, resetAt, stoppedAtMs, recovery, snoozedUntilMs, nowMs } = input;
   if (resetAt != null && Date.parse(resetAt) > stoppedAtMs) return resetAt;
-  if (runId == null || recovery?.runId !== runId) return resetAt ?? null;
+  if (runId == null || recovery?.runId !== runId || recovery.resetAt === null) {
+    return resetAt ?? null;
+  }
   const retryMs = Date.parse(recovery.resetAt);
   const armed =
     recovery.autoResume ||

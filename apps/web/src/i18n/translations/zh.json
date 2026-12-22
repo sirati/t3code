@@ -7696,7 +7696,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ]
       }
@@ -12665,7 +12669,17 @@
   "ec4bf0bce12d6b9c": "正在关联…",
   "3e42814d5a07cf27": "关联",
   "2fa87a620c5db1e0": "关联 PR",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " 想要合并到 ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " 想要合并到 ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "无法保存维护者权限",
   "0132728080519974": [
     "复制 ",
@@ -14229,7 +14243,14 @@
   "90084d8fffa782d8": "由你关联",
   "d7ed527e069220cf": "从本会话创建",
   "8f6d43742110dd63": "由智能体关联",
-  "a3d03da7c8b9912e": ["关联于", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "关联于",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "在堆叠中发现",
   "edd5611a96a67013": "已忽略",
   "3d6039f3e56f6448": "等待托管平台状态",
@@ -14255,8 +14276,24 @@
   "4b45e056cfaefaf6": "从会话中忽略",
   "5f029a6440de2840": "已关联项不可用",
   "f4c3f09d10b451b3": "此会话的环境不可用。",
-  "d2645d42c8609ac7": [["count", "plural", { "other": ["已关联 ", ["count"], " 个"] }]],
-  "5b244ccb8a5d771e": [["count", "plural", { "other": [["count"], " 个开放"] }]],
+  "d2645d42c8609ac7": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["已关联 ", ["count"], " 个"]
+      }
+    ]
+  ],
+  "5b244ccb8a5d771e": [
+    [
+      "count",
+      "plural",
+      {
+        "other": [["count"], " 个开放"]
+      }
+    ]
+  ],
   "106c1bf3308a8c33": "关注中：检查完成、有人评论或分支出现冲突时，智能体会被唤醒",
   "15a560968264b0ed": "打开",
   "a4e0e1e0bad3dcd8": "没有已关联的 PR",
@@ -14900,7 +14937,15 @@
   "e05df18a60c4310e": "共享策略",
   "1a242d5421628927": "控制后台任务达到设定间隔后是否允许运行。",
   "77fdf9a4e5c0285d": "在后台刷新远程分支状态。",
-  "f611fca39aa67e8f": [["count", "plural", { "other": "秒" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "other": "秒"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "提供方状态检查间隔",
   "bae66b38e31db722": "刷新提供方的可用状态、版本和认证状态。模型目录是否更新取决于“提供方更新检查”设置。",
   "4105164e21ea3baf": "主机电源监测",
@@ -16403,6 +16448,14 @@
   "a9a30551ce8c448f": "Simlock 设备主机",
   "852caba091be79ab": "在 Mac 上，从缓存在 T3 主目录中的工作副本克隆新的工作树，无需逐个写入每个文件。无法使用时改为 Git 的常规检出。关闭后会删除缓存。",
   "eaa192350a5a77de": "快速创建工作树",
+  "d41d7325bf5a8c03": "Adaptive (1x-3x)",
+  "0260effd3654982c": "Fixed 1x",
+  "ef3eee96e86e6501": "Fixed 2x",
+  "de8a894ca9988378": "Fixed 3x",
+  "a6816b13849213a1": "Off (plain QUIC)",
+  "fcabf84b48d3b104": "Route remote environments over a native Rust QUIC tunnel with semantic traffic classes: prioritized interactive streams, dedicated terminal sockets, unreliable QUIC datagram preview video with XOR FEC, and parallel quinn-bulk transfers.",
+  "8086372e6d9ee82f": "QUIC flaky-link transport",
+  "894619c1f1ca711a": "Packet duplication mode",
   "c883c4e2a030429c": "所选机器使用的智能体反馈模式不同。",
   "81db114dcfa23e26": "智能体反馈",
   "ec7623deed751c05": [
@@ -16433,6 +16486,10 @@
     },
     "中添加。此为 alpha 功能，可能会变更或失效。T3 Code 从不安装 Simlock。"
   ],
+  "91acbe9a7ded11c6": "Default packet duplication mode",
+  "77bc2c34a8ecdb7a": "Live QUIC, quinn-bulk, 0-RTT reconnect telemetry, and per-type controls are shown per endpoint under Environments.",
+  "10e8874a125212bc": "Packet duplication mode",
+  "14ad7b6e623dcaed": "Migrate path",
   "3836976622328d61": "这里的智能体在另一环境中的权限",
   "b20c269e7ad96f42": "智能体在另一环境中的权限不会高于它在这里的运行模式。未授予完全访问权限时，它只能更改通过此连接启动的会话，不能更改该机器自身的会话、项目或设置。",
   "3aea27773d2ebc38": "其他地址…",
@@ -17162,8 +17219,8 @@
   "e466d65f3252de93": ["无法更新 ", ["provider"]],
   "f3d22b20bb1626fd": "无法启动提供方更新命令。",
   "bf8dc75bfb03ff52": "无法更新提供方实例",
-  "16cd2351d95d9dbc": "此环境运行的 T3 Code 版本中已不再有此设置。",
   "1e152e52e1854268": "此环境不支持该设置，请更新该环境上的 T3 Code。",
+  "16cd2351d95d9dbc": "此环境运行的 T3 Code 版本中已不再有此设置。",
   "169deb753849aaea": ["移除 ", ["provider"], " 提供方实例？"],
   "c7cbf68c5346e288": "无法删除提供方实例",
   "e2b388715f77b641": "已删除提供方，但仍有托管文件残留",
@@ -17235,6 +17292,127 @@
   "db1e3734340dd332": "无法保存 pull request 路由权限",
   "e91d7f236678f00d": [["environment"], " 的 PR 路由"],
   "ae4761ddc038b102": "此处信任的机器可借助彼此的版本控制访问权限读取 PR 数据。需要在两台机器上都启用。“读取并操作”可能使用比权限所属机器更广的权限。此设置仅适用于当前设备。",
+  "45630dc026d9a1b3": "Collecting samples...",
+  "2bb7bdedcbc8d3c8": "now",
+  "7ca68c61081862d2": ["RTT ", ["rtt"], "ms · loss ", ["loss"], "% · ", ["factor"], "x dup"],
+  "c37b77f80c0f073a": ["down ", ["down"], " · up ", ["up"], " · video ", ["fps"], " fps"],
+  "64dab6f69e8761c9": [
+    "interactive ",
+    ["interactive"],
+    " · preview ",
+    ["preview"],
+    " · bulk ",
+    ["bulk"],
+    " · video ",
+    ["video"]
+  ],
+  "7c068188eb6cbcca": "Traffic type",
+  "8a8808879b2ec8e2": "QUIC",
+  "eadbfb61f144eb30": "Transport",
+  "5ed05240027442f0": "Health",
+  "6717c2453827cb55": "Live detail",
+  "729e77721e9988cf": ["Use QUIC for ", ["category"]],
+  "9545408c1b77b684": [["alpn"], " + bulk (", ["lanes"], " lanes)"],
+  "ea1522373bbea754": [
+    ["factor"],
+    "x | RTT ",
+    ["rtt"],
+    " ms | loss ",
+    ["loss"],
+    "% | dup ",
+    ["sent"],
+    "/",
+    ["dropped"],
+    " | mig ",
+    ["migrations"],
+    " | ↓",
+    ["down"],
+    " ↑",
+    ["up"]
+  ],
+  "b07472be085e2561": ["0-RTT ", ["accepted"], "/", ["attempts"], ["_gt_1"]],
+  "78fd3c3ca1e1133c": [
+    "QUIC session down; ",
+    ["count"],
+    " connections served over direct HTTPS while it retries."
+  ],
+  "f7bd34caf15c8a88": "QUIC session down and no direct HTTPS fallback is configured; retrying.",
+  "5e88a24f395fae4a": [" Last dial error: ", ["error"]],
+  "a14f676c5fcda0cd": "The server only speaks t3-quic/1 (older bridge build): all traffic shares raw QUIC streams without per-type routing, datagram video or the bulk sidecar. Update the server to get t3-quic/2.",
+  "b3d28d8444cc8323": "Last 1 hour",
+  "6918fb2745271dea": ["30s buckets (", ["count"], ")"],
+  "a90c9796ecfe5fa4": "Last 5 minutes",
+  "c61d0aef89aa2a6a": ["2s live (", ["count"], ")"],
+  "1da36a90875f462f": "Per-category QUIC routing (no active remote QUIC tunnel yet)",
+  "ff3bc859b6f39f6d": "Connection telemetry & per-type transport health",
+  "7e4d4c303d2efe80": "Throughput",
+  "79eeb28b12199fd3": "By type",
+  "219a7340b1260b2c": "QUIC down · HTTPS fallback",
+  "50d897bf543fdeef": "Lossy",
+  "154362ef31a4ea4f": ["Protected ", ["factor"], "x"],
+  "e2564071fd4217cc": "Healthy",
+  "1104f044b5f27489": "HTTPS fallback",
+  "275f8b1a3ca328cf": ["Dup ", ["factor"], "x"],
+  "89861d533120de4d": "Raw stream",
+  "a3a80cbb00f78a9d": "No datagrams",
+  "e682c151a657654e": "Dropping",
+  "acecf3e3756814c9": "FEC Active",
+  "2a6e6bce52728581": "Datagram Ready",
+  "b9b7e184647c8de6": "No sidecar",
+  "4b2beae04f2c556a": "Sidecar reconnecting",
+  "27b5de42be5aaa86": "Heavy FEC",
+  "7596e1d887aa927d": "MDS FEC Active",
+  "c281701ee83edc1d": [["lanes"], " Lanes Ready"],
+  "688ace9967ebe3a0": "t3-quic/1 raw stream · server has no per-type routing",
+  "23fe603292bfac36": "HTTP over QUIC stream (bulk sidecar reconnecting)",
+  "34f59af3c0189945": "QUIC reconnecting · direct HTTPS/TCP meanwhile",
+  "c9c37df50fdfc27a": "QUIC off · direct HTTPS/TCP",
+  "3576091d5c4ec528": "Bypassed",
+  "16c8ae36fb79d740": "Control",
+  "ac69a33aca306aed": ["t3-quic/1 raw stream · adaptive ", ["factor"], "x dup"],
+  "86cc8518dc1bc5a7": ["t3-quic/2 stream P100 · adaptive ", ["factor"], "x dup"],
+  "2261752c608ebafd": [["count"], " streams · ", ["size"], " · ", ["rtt"], " ms RTT"],
+  "a7c3073e132ce917": "RPC & orchestration",
+  "a743b0be1eb6cc27": "Dedicated /api/terminals/ws P85 · isolated from /ws",
+  "da7ae47465fcaf7b": [["count"], " sessions · ", ["size"]],
+  "41350227df74cba9": "Interactive PTY sockets",
+  "e379e56b2e341e98": "Realtime Audio",
+  "e94c9ea2a6113da4": ["QUIC stream P80 · adaptive ", ["factor"], "x dup"],
+  "39833d211f51128b": [["count"], " streams · ", ["size"]],
+  "a93ef3cee87831ba": "Live voice streams",
+  "153da9847f5b1521": "Realtime Video",
+  "f90ca577ace272bc": "Unreliable QUIC DATAGRAMs · 25% XOR FEC · stale-frame drop",
+  "1e8df1a07fab8f68": [
+    ["delivered"],
+    " ok · ",
+    ["fec"],
+    " FEC · ",
+    ["dropped"],
+    " drop (",
+    ["pct"],
+    "%)"
+  ],
+  "4ab5a3e8a59e8a6a": "Live preview video frames",
+  "a1efd43b02ddda60": "Preview Tunnel",
+  "78730b946a940b4a": "QUIC stream P25 · ordered local dev TCP",
+  "ccb72bc229b88947": [["count"], " tunnels · ", ["size"]],
+  "5ebd25ab23aad645": "Forwarded dev ports",
+  "d1fb1010274ae090": "Bulk Snapshot",
+  "da143df9934647a2": "t3-quic-bulk/1 P0 express · Zstd · GF(2^8) MDS FEC",
+  "9e9b096ec5ab9800": [["p0"], " P0 express · ", ["batches"], " DAG batches · ", ["size"]],
+  "e0b3831f62281b70": "Diffs, scrollback & git state",
+  "4d70d72dc925f7db": "Bulk File",
+  "685caa031d214527": "t3-quic-bulk/1 P1/P2 · direct-to-disk · MIME Zstd/raw",
+  "6c06b26a68fe2886": [["total"], " objects (", ["direct"], " direct) · ", ["size"]],
+  "aba507f1ab421561": "Attachments, files & updates",
+  "3dd61e2003828165": "RTT",
+  "908c5ab5753015f0": "Loss %",
+  "a12d54f94a8abfd0": "Dup",
+  "998739eb1d84c69b": "Down B/s",
+  "6ad15e00fff9b990": "Up B/s",
+  "4ff33b840a98709b": "Interactive",
+  "04f012ea41e737b9": "Bulk",
+  "644942c3dcd95544": "Video",
   "add9fe899cdbb545": "连接到此环境后才能重命名它。",
   "b628f596e7e9e45d": "在此环境中更新 T3 Code 后才能重命名它。",
   "d9b307729a2ddeaf": "机器名称",
@@ -17417,6 +17595,9 @@
       }
     ]
   ],
+  "1134dfc6a7a9bb74": ["QUIC · ", ["lanes"], "L"],
+  "2f7e62bb403f3ba0": "HTTPS",
+  "98c345b96af7c66c": "No active QUIC tunnel for this endpoint yet (using HTTPS/TCP until a QUIC session connects).",
   "356a351409aa54b5": [["label"], " 服务器"],
   "7c16da895b8f6c2a": "更新",
   "b0c86b3130480d20": ["关闭 ", ["label"]],
@@ -17464,6 +17645,9 @@
   "74e07ef595e2da40": "要编辑这些设置，请在配对此连接时同时授予“查看中继”和“管理中继”权限。",
   "381a8aa201ad37bb": "点击“添加环境”配对其他环境，或从 T3 Connect 连接一个环境。",
   "65bd4de1da736b95": "点击“添加环境”配对其他环境。",
+  "a266ad2b8f8a73e2": "Connectivity",
+  "9a5aa02d8eaac4ea": "QUIC transport is switched off on this device. This endpoint is using direct HTTPS/TCP.",
+  "37cf87a8ce8d6c70": "Enable QUIC",
   "579a261154e2db62": "复制 MCP URL",
   "4a1e6124e121d54f": "复制追踪 ID",
   "ffd3cdd328e21c9d": "复制",
@@ -19928,6 +20112,7 @@
   "6c09c8eca7fa5da8": "Simlock 设备主机（早期测试）",
   "f64cfb78d6194173": "测试版 alpha simlock callstack 模拟器 ios android 池 租用 网关",
   "53893f6abff70b43": "测试版 快速工作树检出 克隆 apfs 写时复制 缓存 macos 速度",
+  "32409b35c7be8b8a": "beta quic udp bbr packet duplication redundancy flaky wifi hotspot 0-rtt migration",
   "7980d0b2268783f3": "发送 麦克风 音频 听写 目标 语音 stt 转写 环境 机器 授权 隐私 云 OpenAI Grok OpenRouter",
   "3645943f4c91d7ff": "麦克风 输入 音频 设备 顺序 优先级 首选",
   "a2fbf8687257120c": "语音 键盘 热键 长按 切换 自动",
@@ -22064,8 +22249,24 @@
   "f98a3eced4876b0c": "娱乐与生活",
   "99787fcc8906b220": "表情",
   "9f218771174cc38d": "字母图标",
-  "d181b3bad4079daa": [["count", "plural", { "other": ["已撰写 ", ["count"], " 份 T3 反馈"] }]],
-  "e7c9da1231bedb7a": [["count", "plural", { "other": ["尝试撰写 ", ["count"], " 份 T3 反馈"] }]],
+  "d181b3bad4079daa": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["已撰写 ", ["count"], " 份 T3 反馈"]
+      }
+    ]
+  ],
+  "e7c9da1231bedb7a": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["尝试撰写 ", ["count"], " 份 T3 反馈"]
+      }
+    ]
+  ],
   "99d5c1ebf7b55fa5": [
     [
       "status",
@@ -22080,8 +22281,24 @@
       }
     ]
   ],
-  "7691b8f075264bbf": [["count", "plural", { "other": ["已搜索 T3 工具 ", ["count"], " 次"] }]],
-  "8da6d26f2524bdc3": [["count", "plural", { "other": ["尝试搜索 T3 工具 ", ["count"], " 次"] }]],
+  "7691b8f075264bbf": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["已搜索 T3 工具 ", ["count"], " 次"]
+      }
+    ]
+  ],
+  "8da6d26f2524bdc3": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["尝试搜索 T3 工具 ", ["count"], " 次"]
+      }
+    ]
+  ],
   "0bbbf11cb77ddc50": [
     [
       "status",
@@ -22155,18 +22372,32 @@
   "a0a40e4f3b7652dd": [["label"], "条目"],
   "6bfbb7478e35f0f6": "词典",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": ["（经由 ", { "i": 3, "v": "v" }, "）"] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        "（经由 ",
+        {
+          "i": 3,
+          "v": "v"
+        },
+        "）"
+      ]
+    }
   ],
   "1d39176684bf17b3": "无法插入技能说明。请选择完整且可读的本地技能文件。",
   "c626556267b04869": "听写内容未发送。请先安全保存或移除原草稿中的密钥，然后重新发送。",
   "215ec8bfe5df602c": "仍在把技能说明插入这条消息。",
   "3f03e263cdc77407": "说明出现在草稿中后请再次发送。",
-  "1774ab1bf4f8947d": "共享面板宽度",
-  "0a29678f5952bd2d": "右侧 侧边 面板 差异 更改 浏览器 调整大小 尺寸 每个 所有 会话 panel width",
   "b782e83d7a9d58a7": "在所有会话中使用统一的右侧面板宽度。关闭后，每个会话会保留各自的宽度。",
   "73002d07c97d5cdf": "重置共享面板宽度为默认值",
   "7617d40445b3d64c": "在所有会话中使用相同的右侧面板宽度",
+  "1774ab1bf4f8947d": "共享面板宽度",
+  "0a29678f5952bd2d": "右侧 侧边 面板 差异 更改 浏览器 调整大小 尺寸 每个 所有 会话 panel width",
   "ecc1823f3b7b99dc": [["host"], " 上 ", ["owner"], " 使用的 ", ["label"], " 账户"],
   "371d90deafc56de4": [["host"], " 上 ", ["repository"], " 使用的 ", ["label"], " 账户"],
   "54603e12d94d2b7d": [["label"], " 账户 · ", ["environment"]],
@@ -22180,9 +22411,23 @@
     " 所有者的设置。"
   ],
   "a21254b9f28477f8": [["repository"], " 使用的 ", ["label"], " 账户"],
-  "ee6b90e6f14ca6b5": ["默认（", { "t": "RedactedLogin", "i": 1 }, "）"],
+  "ee6b90e6f14ca6b5": [
+    "默认（",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    "）"
+  ],
   "affaa9baf4210546": "默认",
-  "9074ac3bf0bf490a": ["此登录账户已不再登录，因此 ", { "i": 1, "v": "v" }, " 使用默认账户。"],
+  "9074ac3bf0bf490a": [
+    "此登录账户已不再登录，因此 ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " 使用默认账户。"
+  ],
   "4e1b110c75783939": "清除覆盖",
   "8c55d525001ecbb6": "仓库所有者",
   "4e15e440ba9dc3f5": "仓库",

@@ -7,9 +7,12 @@ import type {
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 
 import {
@@ -124,9 +127,63 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
   });
 });
 
+const QUIC_PIN_HEAD_START_MS = 100;
+const QUIC_PREFERENCE_GRACE_MS = 300;
+const PARALLEL_HTTP_PROBE_TIMEOUT_MS = 2_500;
+
 const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")(function* () {
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+  const quicGateway = yield* ClientCapabilities.QuicTunnelGateway;
+  const httpClient = yield* HttpClient.HttpClient;
+
+  const authorizeWithEndpoint = Effect.fn("clientRuntime.connection.broker.authorizeWithEndpoint")(
+    function* (
+      entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
+      profile: BearerConnectionProfile,
+      httpBaseUrl: string,
+      wsBaseUrl: string,
+      tunneled: boolean,
+    ) {
+      const target = entry.target;
+      if (profile.authorization === "t3-connect") {
+        const authorized = yield* remote.authorizeDpop({
+          expectedEnvironmentId: target.environmentId,
+          directEndpoint: { httpBaseUrl, wsBaseUrl, ...(tunneled ? { tunneled: true } : {}) },
+        });
+        return { ...authorized, target } satisfies PreparedConnection;
+      }
+      const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
+        Effect.flatMap(
+          Option.match({
+            onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
+            onSome: Effect.succeed,
+          }),
+        ),
+      );
+      const authorized =
+        credential._tag === "DpopConnectionCredential"
+          ? yield* remote.authorizeDirectDpop({
+              expectedEnvironmentId: target.environmentId,
+              connectionId: credentialConnectionId(target.connectionId),
+              httpBaseUrl,
+              wsBaseUrl,
+              ...(tunneled ? { tunneled: true } : {}),
+            })
+          : yield* remote.authorizeBearer({
+              expectedEnvironmentId: target.environmentId,
+              httpBaseUrl,
+              wsBaseUrl,
+              bearerToken: credential.token,
+              connectionMethod: "direct",
+              ...(tunneled ? { tunneled: true } : {}),
+            });
+      return {
+        ...authorized,
+        target,
+      } satisfies PreparedConnection;
+    },
+  );
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
     entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
@@ -149,40 +206,210 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         actual: profile.environmentId,
       });
     }
-    if (profile.authorization === "t3-connect") {
-      const authorized = yield* remote.authorizeDpop({
-        expectedEnvironmentId: target.environmentId,
-        directEndpoint: { httpBaseUrl: profile.httpBaseUrl, wsBaseUrl: profile.wsBaseUrl },
-      });
-      return { ...authorized, target } satisfies PreparedConnection;
-    }
-    const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
-      Effect.flatMap(
-        Option.match({
-          onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
-          onSome: Effect.succeed,
+
+    const keepsItsHost = profile.httpBaseUrl.startsWith("https:");
+    const probeHttpDescriptor = () =>
+      fetchRemoteEnvironmentDescriptor({
+        httpBaseUrl: profile.httpBaseUrl,
+        timeoutMs: PARALLEL_HTTP_PROBE_TIMEOUT_MS,
+        hedge: false,
+      }).pipe(
+        Effect.result,
+        Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
+        Effect.provideService(HttpClient.HttpClient, httpClient),
+      );
+
+    const failFromProbeError = Effect.fnUntraced(function* (
+      httpFailure: Parameters<typeof mapRemoteEnvironmentError>[0],
+    ) {
+      if (profile.authorization !== "t3-connect") {
+        const savedCredential = yield* credentials.get(credentialConnectionId(target.connectionId));
+        if (Option.isNone(savedCredential)) {
+          return yield* credentialMissingError(target.connectionId);
+        }
+      }
+      return yield* mapRemoteEnvironmentError(httpFailure, "direct");
+    });
+
+    const authorizeQuicWithFallback = (
+      tunneled: ClientCapabilities.QuicTunneledEndpoint,
+      tcpAlreadyFailed: boolean,
+    ) =>
+      authorizeWithEndpoint(entry, profile, tunneled.httpBaseUrl, tunneled.wsBaseUrl, true).pipe(
+        // Only fall back to direct TCP when direct TCP is actually reachable; if TCP already
+        // failed or does not answer a bounded probe, preserve the QUIC error without stalling.
+        Effect.catchTags({
+          ConnectionTransientError: (quicError) => {
+            if (tcpAlreadyFailed) {
+              return Effect.fail(quicError);
+            }
+            return probeHttpDescriptor().pipe(
+              Effect.flatMap((probe) => {
+                if (Result.isFailure(probe)) {
+                  return Effect.fail(quicError);
+                }
+                return remote
+                  .rememberCheckedDescriptor(
+                    profile.httpBaseUrl,
+                    Option.some(probe.success),
+                    keepsItsHost,
+                  )
+                  .pipe(
+                    Effect.andThen(
+                      authorizeWithEndpoint(
+                        entry,
+                        profile,
+                        profile.httpBaseUrl,
+                        profile.wsBaseUrl,
+                        false,
+                      ),
+                    ),
+                  );
+              }),
+            );
+          },
         }),
-      ),
+      );
+
+    const handleHttpFallbackResult = Effect.fnUntraced(function* (
+      httpResult: Result.Result<
+        ExecutionEnvironmentDescriptor,
+        Parameters<typeof mapRemoteEnvironmentError>[0]
+      >,
+    ) {
+      if (Result.isFailure(httpResult)) {
+        return yield* failFromProbeError(httpResult.failure);
+      }
+      const descriptor = httpResult.success;
+      yield* remote.rememberCheckedDescriptor(
+        profile.httpBaseUrl,
+        Option.some(descriptor),
+        keepsItsHost,
+      );
+      if (descriptor.capabilities.quicTransport !== undefined) {
+        const discovered = yield* quicGateway.resolve({
+          httpBaseUrl: profile.httpBaseUrl,
+          wsBaseUrl: profile.wsBaseUrl,
+        });
+        if (Option.isSome(discovered)) {
+          yield* remote.rememberCheckedDescriptor(
+            discovered.value.httpBaseUrl,
+            Option.some(descriptor),
+            true,
+          );
+          return yield* authorizeQuicWithFallback(discovered.value, false);
+        }
+      }
+      return yield* authorizeWithEndpoint(
+        entry,
+        profile,
+        profile.httpBaseUrl,
+        profile.wsBaseUrl,
+        false,
+      );
+    });
+
+    const resolvePinned = quicGateway.resolvePinned;
+    if (resolvePinned === undefined) {
+      const tunneled = yield* quicGateway.resolve({
+        httpBaseUrl: profile.httpBaseUrl,
+        wsBaseUrl: profile.wsBaseUrl,
+      });
+      if (Option.isSome(tunneled)) {
+        return yield* authorizeQuicWithFallback(tunneled.value, false);
+      }
+      return yield* authorizeWithEndpoint(
+        entry,
+        profile,
+        profile.httpBaseUrl,
+        profile.wsBaseUrl,
+        false,
+      );
+    }
+
+    const quicFiber = yield* Effect.forkChild(
+      resolvePinned({
+        httpBaseUrl: profile.httpBaseUrl,
+        wsBaseUrl: profile.wsBaseUrl,
+      }),
     );
-    const authorized =
-      credential._tag === "DpopConnectionCredential"
-        ? yield* remote.authorizeDirectDpop({
-            expectedEnvironmentId: target.environmentId,
-            connectionId: credentialConnectionId(target.connectionId),
+
+    const headStart = yield* Fiber.join(quicFiber).pipe(
+      Effect.map((tunneled) => ({ _tag: "Quic" as const, tunneled })),
+      Effect.timeoutOrElse({
+        duration: QUIC_PIN_HEAD_START_MS,
+        orElse: () => Effect.succeed({ _tag: "HeadStartExpired" as const }),
+      }),
+    );
+
+    if (headStart._tag === "Quic") {
+      if (Option.isSome(headStart.tunneled)) {
+        return yield* authorizeQuicWithFallback(headStart.tunneled.value, false);
+      }
+      return yield* handleHttpFallbackResult(yield* probeHttpDescriptor());
+    }
+
+    const httpFiber = yield* Effect.forkChild(probeHttpDescriptor());
+
+    const first = yield* Effect.raceFirst(
+      Fiber.join(quicFiber).pipe(Effect.map((tunneled) => ({ _tag: "Quic" as const, tunneled }))),
+      Fiber.join(httpFiber).pipe(Effect.map((result) => ({ _tag: "Http" as const, result }))),
+    );
+
+    if (first._tag === "Quic") {
+      if (Option.isSome(first.tunneled)) {
+        yield* Fiber.interrupt(httpFiber);
+        return yield* authorizeQuicWithFallback(first.tunneled.value, false);
+      }
+      return yield* handleHttpFallbackResult(yield* Fiber.join(httpFiber));
+    }
+
+    if (Result.isSuccess(first.result)) {
+      const descriptor = first.result.success;
+      yield* remote.rememberCheckedDescriptor(
+        profile.httpBaseUrl,
+        Option.some(descriptor),
+        keepsItsHost,
+      );
+      // If pinned QUIC is nearly ready right behind HTTPS, prefer QUIC within a brief grace window.
+      const gracedQuic = yield* Fiber.join(quicFiber).pipe(
+        Effect.timeoutOrElse({
+          duration: QUIC_PREFERENCE_GRACE_MS,
+          orElse: () => Effect.succeedNone,
+        }),
+      );
+      if (Option.isSome(gracedQuic)) {
+        yield* remote.rememberCheckedDescriptor(
+          gracedQuic.value.httpBaseUrl,
+          Option.some(descriptor),
+          true,
+        );
+        return yield* authorizeQuicWithFallback(gracedQuic.value, false);
+      }
+      yield* Fiber.interrupt(quicFiber);
+      if (descriptor.capabilities.quicTransport !== undefined) {
+        // Warm up / refresh the QUIC pin in the background so subsequent reconnects dial 0-RTT QUIC.
+        yield* quicGateway
+          .resolve({
             httpBaseUrl: profile.httpBaseUrl,
             wsBaseUrl: profile.wsBaseUrl,
           })
-        : yield* remote.authorizeBearer({
-            expectedEnvironmentId: target.environmentId,
-            httpBaseUrl: profile.httpBaseUrl,
-            wsBaseUrl: profile.wsBaseUrl,
-            bearerToken: credential.token,
-            connectionMethod: "direct",
-          });
-    return {
-      ...authorized,
-      target,
-    } satisfies PreparedConnection;
+          .pipe(Effect.ignore, Effect.forkDetach);
+      }
+      return yield* authorizeWithEndpoint(
+        entry,
+        profile,
+        profile.httpBaseUrl,
+        profile.wsBaseUrl,
+        false,
+      );
+    }
+
+    const quicFallback = yield* Fiber.join(quicFiber);
+    if (Option.isSome(quicFallback)) {
+      return yield* authorizeQuicWithFallback(quicFallback.value, true);
+    }
+    return yield* failFromProbeError(first.result.failure);
   });
 });
 

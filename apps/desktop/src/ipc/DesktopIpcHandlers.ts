@@ -23,6 +23,13 @@ import {
   setTailscaleServeEnabled,
 } from "./methods/serverExposure.ts";
 import {
+  ensureQuicTunnel,
+  getQuicTunnelStatuses,
+  migrateQuicTunnels,
+  setQuicDisabledClasses,
+  setQuicRedundancyMode,
+} from "./methods/quicTunnel.ts";
+import {
   bootstrapSshBearerSession,
   disconnectSshEnvironment,
   discoverSshHosts,
@@ -157,6 +164,12 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(bootstrapSshBearerSession);
   yield* ipc.handle(fetchSshSessionState);
   yield* ipc.handle(resolveSshPasswordPrompt);
+
+  yield* ipc.handle(ensureQuicTunnel);
+  yield* ipc.handle(getQuicTunnelStatuses);
+  yield* ipc.handle(migrateQuicTunnels);
+  yield* ipc.handle(setQuicRedundancyMode);
+  yield* ipc.handle(setQuicDisabledClasses);
 
   yield* ipc.handle(getServerExposureState);
   yield* ipc.handle(setServerExposureMode);

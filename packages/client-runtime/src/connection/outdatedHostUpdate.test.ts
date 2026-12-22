@@ -6,11 +6,14 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Socket from "effect/socket/Socket";
 
@@ -343,5 +346,111 @@ describe("updateOutdatedHost", () => {
       expect(result.targetVersion).toBe("0.0.46");
       expect(calls).toEqual(["compatibility:clear"]);
     }),
+  );
+
+  it.effect(
+    "resumes over the active QUIC loopback endpoint without stalling on a blackholed TCP route URL",
+    () =>
+      Effect.gen(function* () {
+        const quicLocalHttp = "http://127.0.0.1:41888";
+        let served = descriptor(undefined, "0.0.45");
+        let quicPollCount = 0;
+        const sockets: Array<OutdatedHostSocket> = [];
+        const entries = yield* SubscriptionRef.make(
+          new Map<EnvironmentId, ConnectionCatalogEntry>([
+            [
+              TARGET.environmentId,
+              {
+                target: TARGET,
+                profile: Option.none(),
+                enabled: false,
+                unsupportedReason: "outdated",
+                serverUpdateRequired: true,
+              },
+            ],
+          ]),
+        );
+        const registry = EnvironmentRegistry.EnvironmentRegistry.of({
+          entries,
+          setCompatibility: () => Effect.void,
+          setEnabled: () => Effect.void,
+        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        const resolver = ConnectionResolver.ConnectionResolver.of({
+          prepare: () => Effect.die(new Error("The update must bypass the protocol gate.")),
+          prepareForUpdate: () =>
+            Effect.sync(() => ({
+              descriptor: served,
+              prepared: {
+                environmentId: TARGET.environmentId,
+                label: TARGET.label,
+                httpBaseUrl: quicLocalHttp,
+                socketUrl: "ws://127.0.0.1:41888/ws?wsTicket=ticket",
+                httpAuthorization: null,
+                target: TARGET,
+              },
+            })),
+        });
+        const httpClient = HttpClient.make((request) => {
+          if (request.url.startsWith(TARGET.httpBaseUrl)) {
+            // Raw TCP route URL is blackholed (hangs forever).
+            return Effect.never;
+          }
+          quicPollCount += 1;
+          if (quicPollCount === 1) {
+            return Effect.fail(
+              new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({
+                  request,
+                  cause: new Error("server restarting"),
+                }),
+              }),
+            );
+          }
+          return Effect.sync(() =>
+            HttpClientResponse.fromWeb(request, new Response(encodeDescriptor(served))),
+          );
+        });
+
+        const fiber = yield* Effect.forkChild(
+          updateOutdatedHost(
+            TARGET.environmentId,
+            { targetVersion: "0.0.46" },
+            () => Effect.void,
+          ).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry),
+                Layer.succeed(ConnectionResolver.ConnectionResolver, resolver),
+                Layer.succeed(
+                  RelayEnvironmentDiscovery.RelayEnvironmentDiscovery,
+                  RelayEnvironmentDiscovery.RelayEnvironmentDiscovery.of({
+                    state: yield* SubscriptionRef.make(
+                      RelayEnvironmentDiscovery.EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE,
+                    ),
+                    refresh: Effect.void,
+                  }),
+                ),
+                Layer.succeed(HttpClient.HttpClient, httpClient),
+                Layer.succeed(Socket.WebSocketConstructor, (url) => {
+                  const socket = new OutdatedHostSocket(url, () => {
+                    served = descriptor(ORCHESTRATION_PROTOCOL_VERSION, "0.0.46");
+                  });
+                  sockets.push(socket);
+                  return socket as unknown as globalThis.WebSocket;
+                }),
+              ),
+            ),
+          ),
+        );
+
+        // First QUIC poll fails while server restarts and the raw TCP URL hangs forever.
+        // Only 1 second of virtual time is needed to retry QUIC and succeed — proving the
+        // hanging TCP route URL never stalls QUIC polling for its 10s HTTP timeout.
+        yield* TestClock.adjust("2 seconds");
+        const result = yield* Fiber.join(fiber);
+
+        expect(result.targetVersion).toBe("0.0.46");
+        expect(quicPollCount).toBe(2);
+      }),
   );
 });

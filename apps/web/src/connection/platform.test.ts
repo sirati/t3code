@@ -1,13 +1,23 @@
 import {
   AuthStandardClientScopes,
   EnvironmentId,
+  ExecutionEnvironmentDescriptor,
+  ORCHESTRATION_PROTOCOL_VERSION,
   type DesktopBridge,
   type DesktopSshEnvironmentBootstrap,
   type DesktopSshEnvironmentTarget,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { afterEach, vi } from "vite-plus/test";
 import {
   ConnectionBlockedError,
@@ -17,6 +27,8 @@ import {
 import {
   canRetainCachedPlatformRegistrationAfterRefreshFailure,
   canReuseCachedPlatformRegistration,
+  canonicalQuicPinKey,
+  createDesktopQuicTunnelGateway,
   isRejectedSecondaryBootstrap,
   nextRejectedSecondaryBootstrap,
   prepareDesktopSshEnvironment,
@@ -413,4 +425,138 @@ describe("desktop-local bearer cache across token changes", () => {
     ).toBe(true);
     expect(canReuseCachedPlatformRegistration(cached, "http://b|ws://b", 10_000)).toBe(false);
   });
+});
+
+const encodeQuicDescriptor = Schema.encodeSync(
+  Schema.fromJsonString(ExecutionEnvironmentDescriptor),
+);
+
+describe("desktop QUIC tunnel gateway when TCP is dead", () => {
+  it("normalizes trailing slashes, default ports, and hostname case in QUIC pin keys", () => {
+    expect(canonicalQuicPinKey("https://PAPA.example.ts.net:443/")).toBe(
+      "https://papa.example.ts.net",
+    );
+    expect(canonicalQuicPinKey("https://papa.example.ts.net")).toBe("https://papa.example.ts.net");
+    expect(canonicalQuicPinKey("http://192.168.1.5:3773/")).toBe("http://192.168.1.5:3773");
+  });
+
+  it.effect(
+    "matches legacy trailing-slash pins and refreshes pins over the QUIC tunnel without touching dead TCP",
+    () =>
+      Effect.gen(function* () {
+        const oldFp = "a".repeat(64);
+        const newFp = "b".repeat(64);
+        const localHttp = "http://127.0.0.1:41999";
+        const localWs = "ws://127.0.0.1:41999";
+        const pinUpdated = yield* Deferred.make<void>();
+        const store = new Map<string, string>([
+          [
+            "t3.quic.pins.v1",
+            JSON.stringify({
+              "https://papa.example.ts.net/": {
+                port: 3773,
+                fingerprintSha256: oldFp,
+                alpn: "t3-quic/1",
+                adaptiveRedundancy: true,
+              },
+            }),
+          ],
+        ]);
+        const storage: Pick<Storage, "getItem" | "setItem"> = {
+          getItem: (key) => store.get(key) ?? null,
+          setItem: (key, value) => {
+            store.set(key, value);
+            Deferred.doneUnsafe(pinUpdated, Exit.void);
+          },
+        };
+        const requestedUrls: Array<string> = [];
+        const updatedDescriptor: ExecutionEnvironmentDescriptor = {
+          environmentId: EnvironmentId.make("env-desktop-quic"),
+          label: "Papa",
+          platform: { os: "linux", arch: "x64" },
+          serverVersion: "0.1.18",
+          orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+          capabilities: {
+            repositoryIdentity: true,
+            quicTransport: {
+              port: 3773,
+              fingerprintSha256: newFp,
+              alpn: "t3-quic/2",
+              adaptiveRedundancy: true,
+            },
+          },
+        };
+        const httpLayer = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((req) => {
+            requestedUrls.push(req.url);
+            if (req.url.startsWith(localHttp)) {
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  req,
+                  new Response(encodeQuicDescriptor(updatedDescriptor), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                  }),
+                ),
+              );
+            }
+            return Effect.fail(
+              new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({
+                  request: req,
+                  cause: new Error("TCP blocked"),
+                }),
+              }),
+            );
+          }),
+        );
+        const bridge = {
+          getClientSettings: async () => ({
+            quicTransportEnabled: true,
+            quicTransportRedundancy: "auto",
+            quicTransportDisabledClasses: [],
+          }),
+          quic: {
+            ensureTunnel: async () => ({
+              localHttpBaseUrl: localHttp,
+              localWsBaseUrl: localWs,
+              remoteAddr: "100.64.0.9:3773",
+              rttMs: 14,
+              redundancyFactor: 1,
+              bulkSidecar: true,
+              bulkPipelineDepth: 8,
+              negotiatedAlpn: "t3-quic/2",
+            }),
+          },
+        } as unknown as DesktopBridge;
+
+        const gateway = createDesktopQuicTunnelGateway({
+          getBridge: () => bridge,
+          storage,
+          httpLayer,
+        });
+
+        // Look up WITHOUT trailing slash against a pin persisted WITH trailing slash.
+        const resolved = yield* gateway.resolvePinned({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net",
+        });
+
+        expect(Option.getOrNull(resolved)).toEqual({
+          httpBaseUrl: localHttp,
+          wsBaseUrl: localWs,
+        });
+
+        yield* Deferred.await(pinUpdated);
+
+        expect(requestedUrls).toEqual([`${localHttp}/.well-known/t3/environment`]);
+        const persisted = JSON.parse(store.get("t3.quic.pins.v1") ?? "{}") as Record<
+          string,
+          { readonly fingerprintSha256: string; readonly alpn: string }
+        >;
+        expect(persisted["https://papa.example.ts.net"]?.fingerprintSha256).toBe(newFp);
+        expect(persisted["https://papa.example.ts.net"]?.alpn).toBe("t3-quic/2");
+      }),
+  );
 });

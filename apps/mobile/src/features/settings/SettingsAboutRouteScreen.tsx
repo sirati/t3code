@@ -4,13 +4,24 @@ import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScroll
 import * as Application from "expo-application";
 import Constants from "expo-constants";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { useDeadlinePassed } from "../../lib/clock";
+import {
+  type AndroidSelfUpdateProgressEvent,
+  type CheckedAndroidUpdate,
+  checkAndroidSelfUpdate,
+  downloadAndInstallAndroidSelfUpdate,
+  getAndroidSelfUpdateConfig,
+  openAndroidInstallPermissionSettings,
+  subscribeAndroidSelfUpdateProgress,
+} from "../../native/androidSelfUpdate";
+import { isMobileQuicAvailable } from "../../native/quicTunnel";
 import {
   type AppUpdateCheckState,
   isAppUpdateCheckAvailable,
@@ -35,6 +46,7 @@ export function SettingsAboutRouteScreen() {
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
         <AppSettingsSection />
+        <AndroidSelfUpdateSection />
       </ScrollView>
     </SettingsScreen>
   );
@@ -155,4 +167,150 @@ function AppSettingsSection() {
 
 function capitalize(value: string): string {
   return value.length > 0 ? value.charAt(0).toUpperCase() + value.slice(1) : value;
+}
+
+function formatMegabytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function AndroidSelfUpdateSection() {
+  const gt = useGT();
+  const config = getAndroidSelfUpdateConfig();
+  const [phase, setPhase] = useState<
+    "idle" | "checking" | "available" | "up_to_date" | "downloading" | "needs_permission" | "error"
+  >("idle");
+  const [checked, setChecked] = useState<CheckedAndroidUpdate | null>(null);
+  const [progress, setProgress] = useState<AndroidSelfUpdateProgressEvent | null>(null);
+  const [errorDetail, setErrorDetail] = useState<string | null>(null);
+  const quicReady = isMobileQuicAvailable();
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to native Android APK download progress events while mounted.
+  useEffect(() => {
+    if (!config.enabled) return;
+    return subscribeAndroidSelfUpdateProgress((event) => {
+      setProgress(event);
+    });
+  }, [config.enabled]);
+
+  if (!config.enabled) return null;
+
+  const pinnedHost = config.allowedHosts[0] ?? "";
+
+  async function handleCheck() {
+    setPhase("checking");
+    setErrorDetail(null);
+    try {
+      const result = await checkAndroidSelfUpdate(pinnedHost);
+      setChecked(result);
+      if (result === null) {
+        setPhase("up_to_date");
+      } else if (result.isNewer) {
+        setPhase("available");
+      } else {
+        setPhase("up_to_date");
+      }
+    } catch (error) {
+      setErrorDetail(error instanceof Error ? error.message : String(error));
+      setPhase("error");
+    }
+  }
+
+  async function handleDownloadAndInstall() {
+    if (!checked) return;
+    setPhase("downloading");
+    setProgress(null);
+    setErrorDetail(null);
+    try {
+      const result = await downloadAndInstallAndroidSelfUpdate(checked);
+      if (result.status === "needs_permission") {
+        setPhase("needs_permission");
+        Dialog.alert(
+          gt`Allow app installs`,
+          gt`Enable "Install unknown apps" for T3 Code, then tap Install update again.`,
+        );
+        openAndroidInstallPermissionSettings();
+      } else {
+        setPhase("available");
+      }
+    } catch (error) {
+      setErrorDetail(error instanceof Error ? error.message : String(error));
+      setPhase("error");
+    }
+  }
+
+  const busy = phase === "checking" || phase === "downloading";
+  const downloadLabel =
+    progress && progress.totalBytes > 0
+      ? `${Math.min(100, Math.round((progress.bytesDownloaded / progress.totalBytes) * 100))}% · ${formatMegabytes(progress.bytesDownloaded)} / ${formatMegabytes(progress.totalBytes)} (${progress.transport === "quic" ? "QUIC UDP" : "HTTPS"})`
+      : progress
+        ? `${formatMegabytes(progress.bytesDownloaded)} (${progress.transport === "quic" ? "QUIC UDP" : "HTTPS"})`
+        : gt`Downloading update…`;
+
+  return (
+    <SettingsSection title={gt`Self-update`}>
+      <View className="gap-3 p-4">
+        <View className="gap-1">
+          <Text className="text-base font-medium text-foreground">{pinnedHost}</Text>
+          <Text className="text-xs text-foreground-muted">
+            {quicReady
+              ? gt`QUIC UDP transport enabled · installed build ${{ build: String(config.installedVersionCode) }}`
+              : gt`HTTPS transport · installed build ${{ build: String(config.installedVersionCode) }}`}
+          </Text>
+        </View>
+
+        {phase === "available" && checked ? (
+          <Text className="text-sm text-foreground">
+            {gt`Update ${{ version: checked.manifest.versionName }} ready (${{ size: formatMegabytes(checked.manifest.sizeBytes) }}, ${{ transport: checked.viaQuic ? "QUIC UDP" : "HTTPS" }})`}
+          </Text>
+        ) : null}
+
+        {phase === "up_to_date" ? (
+          <Text className="text-sm text-foreground-muted">
+            {checked
+              ? gt`Up to date (server has ${{ version: checked.manifest.versionName }} via ${{ transport: checked.viaQuic ? "QUIC UDP" : "HTTPS" }}).`
+              : gt`No newer APK published on ${{ host: pinnedHost }}.`}
+          </Text>
+        ) : null}
+
+        {phase === "downloading" ? (
+          <Text className="text-sm text-foreground-muted">{downloadLabel}</Text>
+        ) : null}
+
+        {phase === "needs_permission" ? (
+          <Text className="text-sm text-foreground-muted">
+            {gt`Grant install permission in Android settings, then tap Install update again.`}
+          </Text>
+        ) : null}
+
+        {phase === "error" && errorDetail ? (
+          <Text className="text-sm text-danger-foreground">{errorDetail}</Text>
+        ) : null}
+
+        <View className="flex-row flex-wrap gap-2">
+          <Button
+            tone="secondary"
+            size="compact"
+            label={phase === "checking" ? gt`Checking…` : gt`Check for update`}
+            loading={phase === "checking"}
+            disabled={busy}
+            onPress={() => {
+              void handleCheck();
+            }}
+          />
+          {checked && (checked.isNewer || phase === "needs_permission") ? (
+            <Button
+              tone="primary"
+              size="compact"
+              label={phase === "downloading" ? gt`Downloading…` : gt`Download & install`}
+              loading={phase === "downloading"}
+              disabled={busy}
+              onPress={() => {
+                void handleDownloadAndInstall();
+              }}
+            />
+          ) : null}
+        </View>
+      </View>
+    </SettingsSection>
+  );
 }

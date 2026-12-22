@@ -84,7 +84,7 @@ export function browseInputEndPaddingClass(input: {
   return "*:data-[slot=autocomplete-input]:pr-24!";
 }
 
-export type SearchOverlayMode = "command" | "files" | "content";
+export type SearchOverlayMode = "command" | "files" | "content" | "threads";
 
 export interface WorkspaceFolderPickerTarget {
   readonly thread: ScopedThreadRef;

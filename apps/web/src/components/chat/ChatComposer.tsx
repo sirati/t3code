@@ -4,6 +4,9 @@ import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { recordingFile } from "../files/voiceWaveform";
 import { readVoiceRecording, saveVoiceRecording } from "../../lib/voiceRecordingStore";
 import { VoiceInputSetup } from "./VoiceInputSetup";
+import { useStore } from "zustand";
+import { captureComposerDictationDraft } from "../../lib/composerDictation";
+import { dictationState, dictationTargetIdForDraft } from "../../lib/dictationState";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
 import type { ComposerAttachmentInsertion } from "@t3tools/client-runtime/composer-editor/attachment-insertion";
@@ -618,6 +621,10 @@ export interface ChatComposerProps {
     | undefined;
 
   onCompactContext: () => void;
+  captureDictationSubmission: () => ((prompt: string) => void) | undefined;
+  capturePendingDictationDraft: () =>
+    | { read(): string; write(value: string, submit: boolean): boolean }
+    | undefined;
   onSend: (
     e?: { preventDefault: () => void },
     dispatchMode?: ComposerDispatchMode,
@@ -2353,7 +2360,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
   const readComposerSnapshotStable = useStableCallback(readComposerSnapshot);
 
+  // The editor's broker target follows the draft and, while one is open, the pending question.
+  const dictationDraftKey = JSON.stringify([
+    composerDraftTargetKey,
+    activePendingProgress ? pendingUserInputs[0]?.requestId : null,
+    activePendingProgress?.activeQuestion?.id ?? null,
+  ]);
+  // Two dictations into one draft would reject each other's transcript, so in-app voice input
+  // waits while the system broker writes here; the broker's offers are refused while the
+  // editor is frozen for in-app voice input.
+  const brokerDictationActive = useStore(dictationState, (state) =>
+    state.sessions.some(
+      (session) => session.targetId === dictationTargetIdForDraft(dictationDraftKey),
+    ),
+  );
   const dictationDisabled =
+    brokerDictationActive ||
     !canOperateThread ||
     environmentUnavailable !== null ||
     projectSelectionRequired ||
@@ -5150,6 +5172,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   )}
                 </button>
                 {collapsedComposerImagePreviews}
+                <span
+                  data-dictation-composer-controls=""
+                  className="flex shrink-0 items-center empty:hidden"
+                />
                 <CollapsedComposerStopAction
                   key={`${environmentId}:${activeThreadId ?? "new"}`}
                   canOperateThread={canOperateThread}
@@ -5283,6 +5309,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               </div>
 
               <div
+                data-dictation-composer-editor=""
                 className={cn(
                   "relative transition-opacity duration-150",
                   composerSendHeld && "opacity-65",
@@ -5299,6 +5326,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   <ComposerPromptEditor
                     draftKey={composerDraftTargetKey}
                     answeringQuestion={activePendingProgress !== null}
+                    dictationDraftKey={dictationDraftKey}
+                    captureDictationDraft={() =>
+                      activePendingProgress
+                        ? props.capturePendingDictationDraft()
+                        : captureComposerDictationDraft(
+                            composerDraftTarget,
+                            props.captureDictationSubmission(),
+                          )
+                    }
                     // Switching threads lands focus here, so the label names the thread.
                     ariaLabel={
                       activeThread
@@ -5396,6 +5432,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     data-chat-composer-mobile-pending-actions="true"
                     className="absolute bottom-0 right-0 flex items-center justify-end gap-1"
                   >
+                    <span
+                      data-dictation-composer-controls=""
+                      className="flex shrink-0 items-center empty:hidden"
+                    />
                     <ComposerPrimaryActions
                       compact
                       canOperateThread={canOperateThread}
@@ -5478,6 +5518,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   >
                     {composerControls}
                   </div>
+                  <span
+                    data-dictation-composer-controls=""
+                    className="flex shrink-0 items-center empty:hidden"
+                  />
                   <ComposerFooterPrimaryActions
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}

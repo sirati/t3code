@@ -69,6 +69,9 @@ import {
   type RefObject,
 } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
+import type { CitationDictationTargetConfig } from "../lib/dictationCitation";
+import { dictationTargetIdForCitation } from "../lib/dictationState";
+import { registerDictationTiptap } from "../lib/dictationTiptap";
 
 import {
   clampCollapsedComposerCursor,
@@ -220,6 +223,13 @@ export interface ComposerPromptEditorProps {
   draftKey?: string;
   /** The value is a question answer that temporarily replaces the draft. */
   answeringQuestion?: boolean;
+  dictationDraftKey?: string;
+  captureDictationDraft?: () =>
+    | {
+        read(): string;
+        write(value: string, submit: boolean, contextIds: string[]): boolean;
+      }
+    | undefined;
   value: string;
   cursor: number;
   richTextEnabled?: boolean;
@@ -300,6 +310,8 @@ type OpenCitationComment = {
 const ComposerCitationCommentContext = createContext<{
   draftKey: string;
   citationVoiceDraft?: ComposerCitationVoiceDraft | undefined;
+  readCurrentDraftKey: () => string;
+  readDocRebuildGeneration: () => number;
   openComment: OpenCitationComment | null;
   onOpenChange: (
     citeKey: string,
@@ -310,6 +322,8 @@ const ComposerCitationCommentContext = createContext<{
   onSubmitAndSend: () => boolean;
 }>({
   draftKey: "",
+  readCurrentDraftKey: () => "",
+  readDocRebuildGeneration: () => 0,
   openComment: null,
   onOpenChange: () => {},
   onDraftChange: () => {},
@@ -623,6 +637,128 @@ function ComposerCitationNodeView({ node, editor, getPos }: NodeViewProps) {
     commentContext.openComment?.key === citeKey ? commentContext.openComment : null;
   const citationVoiceDraft = commentContext.citationVoiceDraft;
   const voiceIdentity = commentTarget?.voiceIdentity;
+  const citationDictationTargetId = dictationTargetIdForCitation(
+    citationVoiceDraft?.ownerScope ?? commentContext.draftKey,
+    citeKey,
+  );
+  const dictationTarget: CitationDictationTargetConfig = {
+    targetId: citationDictationTargetId,
+    captureSavedTarget: () => {
+      const capturedDraftKey = commentContext.draftKey;
+      const capturedRebuildGeneration = commentContext.readDocRebuildGeneration();
+      const capturedOccurrence =
+        voiceIdentity ?? resolveAssistantCitationOccurrence(editor.state.doc, citeKey);
+      const capturedVoiceDraft = citationVoiceDraft;
+      const readCurrentDraftKey = commentContext.readCurrentDraftKey;
+      const readDocRebuildGeneration = commentContext.readDocRebuildGeneration;
+      const isOnLiveDraft = () =>
+        !editor.isDestroyed &&
+        editor.view.dom.isConnected &&
+        readCurrentDraftKey() === capturedDraftKey;
+      const findLiveCitationNode = () => {
+        if (!isOnLiveDraft()) return null;
+        const [byKey] = findChildren(
+          editor.state.doc,
+          (candidate) =>
+            candidate.type.name === "composer-citation" && candidate.attrs.citeKey === citeKey,
+        );
+        if (byKey) return byKey;
+        // If no controlled rewrite rebuilt the doc, a missing citeKey means this chip was deleted.
+        if (readDocRebuildGeneration() === capturedRebuildGeneration) return null;
+        if (!capturedOccurrence) return null;
+        const map = serializeEditorDoc(editor.state.doc);
+        const matching = findChildren(
+          editor.state.doc,
+          (candidate) => candidate.type.name === "composer-citation",
+        ).filter((entry) => {
+          const run = map.runs.find(
+            (r) =>
+              r.kind === "token" && r.nodeName === "composer-citation" && r.pmPos === entry.pos,
+          );
+          if (!run) return false;
+          const occurrence = resolveCitationVoiceIdentityAtRun(
+            map,
+            run,
+            entry.node.attrs.citation as AssistantCitation,
+          );
+          return occurrence?.baseHref === capturedOccurrence.baseHref;
+        });
+        return matching.length === capturedOccurrence.count
+          ? (matching[capturedOccurrence.index] ?? null)
+          : null;
+      };
+      return {
+        targetId: citationDictationTargetId,
+        readSavedComment: () => {
+          if (isOnLiveDraft()) {
+            const target = findLiveCitationNode();
+            return target
+              ? ((target.node.attrs.citation as AssistantCitation).comment ?? "")
+              : null;
+          }
+          if (capturedVoiceDraft && capturedOccurrence) {
+            const storedPrompt = capturedVoiceDraft.readPrompt();
+            return storedPrompt === null
+              ? null
+              : readStoredAssistantCitationComment(storedPrompt, capturedOccurrence);
+          }
+          return null;
+        },
+        writeSavedComment: (nextComment) => {
+          if (isOnLiveDraft()) {
+            if (!editor.isEditable) {
+              return { ok: false, reason: "The original citation editor is now read-only." };
+            }
+            const target = findLiveCitationNode();
+            if (!target) {
+              return {
+                ok: false,
+                reason: "The saved citation was removed before dictation finished.",
+              };
+            }
+            if (nextComment.trim().length > ASSISTANT_CITATION_MAX_COMMENT_LENGTH) {
+              return { ok: false, reason: "Citation comment exceeds maximum length." };
+            }
+            const currentCitation = target.node.attrs.citation as AssistantCitation;
+            const next = withAssistantCitationComment(currentCitation, nextComment);
+            if (next.comment === currentCitation.comment) return { ok: true };
+            const tr = editor.state.tr.setNodeMarkup(target.pos, undefined, {
+              ...target.node.attrs,
+              citation: next,
+              source: serializeAssistantCitation(next),
+            });
+            editor.view.dispatch(tr);
+            return { ok: true };
+          }
+          if (capturedVoiceDraft && capturedOccurrence) {
+            const storedPrompt = capturedVoiceDraft.readPrompt();
+            if (storedPrompt === null) {
+              return { ok: false, reason: "The saved citation draft is no longer available." };
+            }
+            const nextPrompt = writeStoredAssistantCitationComment(
+              storedPrompt,
+              capturedOccurrence,
+              nextComment,
+            );
+            if (nextPrompt === null) {
+              if (nextComment.trim().length > ASSISTANT_CITATION_MAX_COMMENT_LENGTH) {
+                return { ok: false, reason: "Citation comment exceeds maximum length." };
+              }
+              return {
+                ok: false,
+                reason: "The saved citation was removed before dictation finished.",
+              };
+            }
+            if (nextPrompt !== storedPrompt) {
+              capturedVoiceDraft.commitPrompt(nextPrompt);
+            }
+            return { ok: true };
+          }
+          return { ok: false, reason: "The saved citation draft is no longer available." };
+        },
+      };
+    },
+  };
   const speechTarget: AssistantCitationSpeechTarget | undefined =
     voiceIdentity && citationVoiceDraft
       ? {
@@ -756,6 +892,7 @@ function ComposerCitationNodeView({ node, editor, getPos }: NodeViewProps) {
           open: commentTarget !== null,
           sourceAnchor: commentTarget?.sourceAnchor,
           speechTarget,
+          dictationTarget,
           onOpenChange: (open) => {
             if (open && !editor.isEditable) return;
             commentContext.onOpenChange(
@@ -1406,6 +1543,7 @@ function ComposerPromptEditorTiptapInner(
   // The editor config is built once, so its handlers reach the current callbacks through here.
   const lastKeydownRef = useRef({ code: "", shiftKey: false });
   const readCallbacks = useStableCallback(() => ({
+    captureDictationDraft: props.captureDictationDraft,
     onChange,
     onVisibleSelectionChange,
     onCommandKeyDown,
@@ -1452,11 +1590,14 @@ function ComposerPromptEditorTiptapInner(
   }
   const hiddenThread = use(HiddenThreadContext);
   const appliedDraftKeyRef = useRef(draftKey);
+  const docRebuildGenerationRef = useRef(0);
   const draftSetAsideRef = useRef<{ key: string; state: EditorState } | null>(null);
 
   const citationCommentActions = {
     draftKey,
     citationVoiceDraft,
+    readCurrentDraftKey: () => appliedDraftKeyRef.current,
+    readDocRebuildGeneration: () => docRebuildGenerationRef.current,
     openComment: openCitation,
     onOpenChange: (
       nodeKey: string,
@@ -2197,6 +2338,24 @@ function ComposerPromptEditorTiptapInner(
     }
   }, [disabled, editor]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Register the mounted editor with the dictation target registry until unmount.
+  useLayoutEffect(() => {
+    if (!editor) return;
+    return registerDictationTiptap(
+      editor,
+      () => {
+        const draft = readCallbacks().captureDictationDraft?.();
+        if (!draft) return undefined;
+        return (before, after, submit) => {
+          if (draft.read() !== serializeEditorDoc(before.doc).value) return false;
+          const { value, contextIds } = serializeEditorDoc(after.doc);
+          return draft.write(value, submit, [...contextIds]);
+        };
+      },
+      props.dictationDraftKey ?? draftKey,
+    );
+  }, [editor, readCallbacks, props.dictationDraftKey, draftKey]);
+
   // Push attributes before layout measurements; Tiptap updates them later in a passive effect.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes DOM attributes into the ProseMirror view before layout measurements read them
   useLayoutEffect(() => {
@@ -2333,6 +2492,7 @@ function ComposerPromptEditorTiptapInner(
     };
 
     const applyRestoredHistoryState = (restoredState: EditorState) => {
+      docRebuildGenerationRef.current += 1;
       editor.view.updateState(restoredState);
       // Edits from another draft or answer were grouped last, so the next edit starts its own step.
       editor.view.dispatch(closeHistory(editor.state.tr));
@@ -2366,6 +2526,7 @@ function ComposerPromptEditorTiptapInner(
       if (restoredState) {
         applyRestoredHistoryState(restoredState);
       } else {
+        docRebuildGenerationRef.current += 1;
         editor.view.updateState(
           EditorState.create({
             doc: editor.schema.nodeFromJSON(
@@ -2384,6 +2545,7 @@ function ComposerPromptEditorTiptapInner(
       if (restoredState) {
         applyRestoredHistoryState(restoredState);
       } else if (value.length > 0) {
+        docRebuildGenerationRef.current += 1;
         // Hydrate initial drafts here instead of passing content to useEditor, which would rebuild doc JSON on every render.
         editor.view.updateState(
           EditorState.create({
@@ -2400,6 +2562,7 @@ function ComposerPromptEditorTiptapInner(
       }
     } else if (previousSnapshot.value !== value) {
       saveCitationDraft(editor, previousSnapshot.value, draftKey);
+      docRebuildGenerationRef.current += 1;
       editor.commands.setContent(
         buildDocJson(value, skillLabelFor, { styling: richText, literalText, isKnownModel }),
         {

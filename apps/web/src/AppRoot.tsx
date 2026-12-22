@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { RouterProvider } from "@tanstack/react-router";
 import { isElectron } from "./env";
 import { startDesktopUpdateLaunchNotice } from "./components/sidebar/updateEverythingRun";
@@ -42,7 +43,13 @@ function AppNotifications({ router }: { readonly router: AppRouter }) {
 }
 
 // Keep webviews outside the router but inside its atom registry so route changes preserve them.
-export function AppRoot({ router }: { readonly router: AppRouter }) {
+export function AppRoot({
+  router,
+  children,
+}: {
+  readonly router: AppRouter;
+  readonly children?: ReactNode;
+}) {
   return (
     <I18nProvider>
       <AppAtomRegistryProvider>
@@ -50,6 +57,7 @@ export function AppRoot({ router }: { readonly router: AppRouter }) {
         <RouterProvider router={router} />
         <ElectronBrowserHost />
         <QuitHoldOverlay />
+        {children}
       </AppAtomRegistryProvider>
     </I18nProvider>
   );

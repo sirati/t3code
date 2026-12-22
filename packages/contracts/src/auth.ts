@@ -29,6 +29,8 @@ export const ServerAuthSessionMethod = Schema.Literals([
 export type ServerAuthSessionMethod = typeof ServerAuthSessionMethod.Type;
 
 export const AuthOrchestrationReadScope = "orchestration:read" as const;
+export const AuthThreadNotifyScope = "threads:notify" as const;
+export const AuthThreadTitleReadScope = "threads:read-title" as const;
 export const AuthOrchestrationOperateScope = "orchestration:operate" as const;
 export const AuthSettingsWriteScope = "settings:write" as const;
 // Also decides where credentials go: secret providers, references, and key-bearing endpoints.
@@ -49,6 +51,8 @@ export const AuthRelayReadScope = "relay:read" as const;
 export const AuthRelayWriteScope = "relay:write" as const;
 export const AuthRelayConfigureScope = "relay:configure" as const;
 export const AuthEnvironmentScope = Schema.Literals([
+  AuthThreadNotifyScope,
+  AuthThreadTitleReadScope,
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
@@ -101,6 +105,8 @@ const authScopeResponseFields = {
 
 // Client-only fallback for old servers. Servers never expand grants; empty permissions grant nothing.
 const legacyParents: Partial<Record<AuthEnvironmentScope, AuthEnvironmentScope>> = {
+  [AuthThreadNotifyScope]: AuthOrchestrationOperateScope,
+  [AuthThreadTitleReadScope]: AuthOrchestrationReadScope,
   [AuthFilesystemReadScope]: AuthOrchestrationReadScope,
   [AuthDiagnosticsReadScope]: AuthOrchestrationReadScope,
   [AuthSettingsWriteScope]: AuthOrchestrationOperateScope,

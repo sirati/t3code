@@ -1,6 +1,9 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 
 import {
+  AuthThreadNotifyScope,
+  AuthThreadTitleReadScope,
+  ThreadNotification,
   ModelSelection,
   NonNegativeInt,
   OrchestratorMcpFailure,
@@ -37,6 +40,8 @@ import * as Stream from "effect/Stream";
 import * as Struct from "effect/Struct";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as RunningServer from "./runningServer.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
@@ -1274,6 +1279,153 @@ const answerPendingQuestion = Effect.fn("cli.thread.answerPendingQuestion")(func
   return requestId;
 });
 
+const threadIdCommand = Command.make("id", { json: jsonFlag }).pipe(
+  Command.withDescription(
+    "Print the calling agent's T3 thread ID for external workflow notifications.",
+  ),
+  Command.withHandler(({ json }) =>
+    Effect.gen(function* () {
+      const current = (yield* HostProcess.Environment).T3CODE_THREAD_ID?.trim();
+      if (!current)
+        return yield* new ThreadUsageError({
+          detail: "No T3CODE_THREAD_ID. Run this command inside a T3 agent shell.",
+        });
+      const threadId = yield* decodeThreadId(current);
+      yield* json ? printJson({ threadId }) : Console.log(threadId);
+    }).pipe(reportThreadErrors),
+  ),
+);
+
+const decodeNotification = Schema.decodeEffect(ThreadNotification);
+const threadNotifyCommand = Command.make("notify", {
+  ...projectLocationFlags,
+  thread: threadArgument,
+  message: messageArgument,
+  mode: Flag.Literals("mode", ["auto", "queue", "steer"]).pipe(Flag.withDefault("auto")),
+  requestId: Flag.String("request-id").pipe(
+    Flag.withDescription("Reuse this ID when retrying the same warning."),
+    Flag.optional,
+  ),
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription(
+    "Notify an agent by thread ID. Steer active work or start a turn when idle, without answering questions.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const threadId = yield* decodeThreadId(flags.thread);
+      const message = yield* readMessageArgument(flags.message);
+      const payload = yield* decodeNotification({
+        message,
+        mode: flags.mode,
+        ...Option.match(flags.requestId, {
+          onNone: () => ({}),
+          onSome: (clientRequestId) => ({ clientRequestId }),
+        }),
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ThreadUsageError({
+              detail:
+                "Invalid notification. Use up to 32768 characters and a nonempty request ID of at most 256 characters.",
+              cause,
+            }),
+        ),
+      );
+      const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+        quietLogs: flags.json,
+      });
+      const running = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
+      if (Option.isNone(running))
+        return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
+      const origin = running.value.origin;
+      const result = yield* RunningServer.serverClient(origin, [AuthThreadNotifyScope]).pipe(
+        Effect.flatMap((client) =>
+          client.orchestration.notifyThread({ headers: {}, params: { threadId }, payload }),
+        ),
+        Effect.timeout("30 seconds"),
+        Effect.scoped,
+        Effect.provide(
+          Layer.merge(
+            FetchHttpClient.layer,
+            EnvironmentAuth.layerRuntime.pipe(
+              Layer.provide(ServerConfig.layer(config)),
+              Layer.provide(
+                Layer.succeed(References.MinimumLogLevel, flags.json ? "Error" : config.logLevel),
+              ),
+            ),
+          ),
+        ),
+        Effect.mapError(
+          (cause) =>
+            new ThreadUsageError({
+              detail:
+                cause instanceof Error ? cause.message : "Could not deliver the notification.",
+              cause,
+            }),
+        ),
+      );
+      yield* flags.json ? printJson(result) : Console.log(result.delivery);
+    }).pipe(reportThreadErrors),
+  ),
+);
+
+const threadTitleCommand = Command.make("title", {
+  ...projectLocationFlags,
+  thread: threadArgument,
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription(
+    "Print a thread's title by ID, including its parent thread when it is a subagent.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const threadId = yield* decodeThreadId(flags.thread);
+      const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+        quietLogs: flags.json,
+      });
+      const running = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
+      if (Option.isNone(running))
+        return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
+      const origin = running.value.origin;
+      const result = yield* RunningServer.serverClient(origin, [AuthThreadTitleReadScope]).pipe(
+        Effect.flatMap((client) =>
+          client.orchestration.threadTitle({ headers: {}, params: { threadId } }),
+        ),
+        Effect.timeout("30 seconds"),
+        Effect.scoped,
+        Effect.provide(
+          Layer.merge(
+            FetchHttpClient.layer,
+            EnvironmentAuth.layerRuntime.pipe(
+              Layer.provide(ServerConfig.layer(config)),
+              Layer.provide(
+                Layer.succeed(References.MinimumLogLevel, flags.json ? "Error" : config.logLevel),
+              ),
+            ),
+          ),
+        ),
+        Effect.mapError(
+          (cause) =>
+            new ThreadUsageError({
+              detail: cause instanceof Error ? cause.message : "Could not read the thread title.",
+              cause,
+            }),
+        ),
+      );
+      if (flags.json) return yield* printJson(result);
+      yield* Console.log(result.title);
+      if (result.parent !== null) {
+        const location =
+          result.parent.environmentId === undefined ? "" : ` @ ${result.parent.environmentId}`;
+        yield* Console.log(
+          `parent: ${result.parent.title ?? "(unavailable)"} (${result.parent.threadId}${location})`,
+        );
+      }
+    }).pipe(reportThreadErrors),
+  ),
+);
+
 const threadSendCommand = Command.make("send", {
   ...projectLocationFlags,
   thread: threadArgument,
@@ -1457,6 +1609,9 @@ const threadConfigureCommand = Command.make("configure", {
 export const threadCommand = Command.make("thread").pipe(
   Command.withDescription("Start, message, and read threads on the running server."),
   Command.withSubcommands([
+    threadIdCommand,
+    threadNotifyCommand,
+    threadTitleCommand,
     threadListCommand,
     threadStartCommand,
     threadSendCommand,

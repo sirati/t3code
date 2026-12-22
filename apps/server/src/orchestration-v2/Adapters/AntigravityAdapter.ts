@@ -3,6 +3,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ModelSelection,
+  type ProviderSessionId,
   type ProviderSetupError,
   type ServerProviderModel,
 } from "@t3tools/contracts";
@@ -100,6 +101,7 @@ export type AntigravityAdapterRuntimeInput = Omit<
 > & {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly profileMcpLogFile?: string;
+  readonly session?: NonNullable<AcpAdapterRuntimeInput["session"]>;
 };
 
 // A child transcript can still encode the thinking level in the model ID.
@@ -149,6 +151,11 @@ export interface AntigravityAdapterOptions {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  /** Picks up a session the session keeper held through a server restart. */
+  readonly keptTurn?: AcpAdapterFlavor["keptTurn"];
+  readonly isDetaching?: AcpAdapterFlavor["isDetaching"];
+  readonly releaseIdleKeptSession?: AcpAdapterFlavor["releaseIdleKeptSession"];
+  readonly isReattaching?: (providerSessionId: ProviderSessionId) => boolean;
 }
 
 /**
@@ -209,7 +216,11 @@ export function makeAntigravityAcpAdapterFlavor(
               "log",
               `acp-server-t3-${yield* options.random.uuidV4()}.log`,
             );
-      let profileMcpChecked = false;
+      // A reattached agy process already finished its initial MCP startup before the restart.
+      let profileMcpChecked =
+        profileDirectory === undefined ||
+        (input.session !== undefined &&
+          options.isReattaching?.(input.session.providerSessionId) === true);
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
       const runtime = yield* options
         .withProcess(
@@ -410,6 +421,11 @@ export function makeAntigravityAcpAdapterFlavor(
     deferMcpTools: "proxy",
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
     makeRuntime,
+    ...(options.keptTurn === undefined ? {} : { keptTurn: options.keptTurn }),
+    ...(options.isDetaching === undefined ? {} : { isDetaching: options.isDetaching }),
+    ...(options.releaseIdleKeptSession === undefined
+      ? {}
+      : { releaseIdleKeptSession: options.releaseIdleKeptSession }),
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
         input: text,

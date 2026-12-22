@@ -20,6 +20,7 @@ import {
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import type { ProviderMaintenanceManagedAction } from "@t3tools/provider-core/server/maintenance";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   NodeRuntimeUnavailableError,
@@ -88,6 +89,8 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import type { AntigravityAdapterRuntimeInput } from "../../orchestration-v2/Adapters/AntigravityAdapter.ts";
 import { ProviderDriverError } from "../Errors.ts";
+import { makeAcpKeeperSpawner, unscopedAgentScope } from "../acpKeeper.ts";
+import { SessionKeeper } from "../SessionKeeper.ts";
 import { DevShellEnvironment, mergeDevShellEnvironment } from "../DevShellEnvironment.ts";
 import {
   AntigravityProbeIncompatibility,
@@ -419,6 +422,9 @@ export const AntigravityDriver: ProviderDriver<
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER);
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+    // With the session keeper on, agents outlive a server restart while they work.
+    const sessionKeeper = Option.getOrUndefined(yield* Effect.serviceOption(SessionKeeper));
+    const keeperPath = sessionKeeper?.keeperPath;
     const hostEnvironment = yield* HostProcess.Environment;
     const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
     const settings = { ...config, enabled } satisfies AntigravitySettings;
@@ -774,7 +780,12 @@ export const AntigravityDriver: ProviderDriver<
     > {
       // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables and project
       // dev-shell hooks only reach the agent's shell through `baseEnv`.
-      const { processEnvironment: threadEnvironment, profileMcpLogFile, ...runtimeInput } = input;
+      const {
+        processEnvironment: threadEnvironment,
+        profileMcpLogFile,
+        session,
+        ...runtimeInput
+      } = input;
       if (devShells !== undefined) {
         yield* devShells.prepare(runtimeInput.cwd);
       }
@@ -789,14 +800,36 @@ export const AntigravityDriver: ProviderDriver<
         ),
         profileMcpLogFile,
       );
+      const agentScope = yield* AgentScope;
+      const kept =
+        sessionKeeper === undefined || keeperPath === undefined || session === undefined
+          ? undefined
+          : makeAcpKeeperSpawner({
+              spawner,
+              keeper: sessionKeeper,
+              keeperPath,
+              agentScope,
+              threadId: yield* AgentScopeThreadId,
+              providerSessionId: session.providerSessionId,
+              driver: DRIVER,
+              activity: session.activity,
+            });
       const { makeAntigravityAcpRuntime } = yield* loadAcpSupport;
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
         authMethod: auth.authMethod,
-        childProcessSpawner: spawner,
+        childProcessSpawner: kept ?? spawner,
         spawn,
         profileMcpNames,
-      }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
+      }).pipe(
+        Effect.provideService(SecureRandom.SecureRandom, random),
+        // The keeper spawner scoped the agent already, in a scope that outlives the server.
+        Effect.provideService(
+          AgentScope,
+          kept === undefined ? agentScope : unscopedAgentScope(agentScope),
+        ),
+      );
+      // A custom or PATH executable has no version until it answers initialize.
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {
         // A launcher can select a different runtime based on the thread's environment.
         const observeVersion = executable.version === null && threadEnvironment === undefined;
@@ -1268,6 +1301,34 @@ export const AntigravityDriver: ProviderDriver<
               : Effect.void;
           },
           continuationRequests,
+          ...(sessionKeeper === undefined || keeperPath === undefined
+            ? {}
+            : {
+                keptTurn: ({ providerSessionId, providerThreadId }) =>
+                  Effect.sync(() => {
+                    const turns = sessionKeeper.reattachedTurns(
+                      providerSessionId,
+                      providerThreadId,
+                    );
+                    return turns === undefined
+                      ? undefined
+                      : {
+                          promptInFlight: turns.nativeTurnIds.length > 0,
+                          release: turns.release,
+                          isAlive: sessionKeeper.isSessionAlive(providerSessionId),
+                          ...(turns.consumer?.acpTurn === undefined
+                            ? {}
+                            : { acpTurn: turns.consumer.acpTurn }),
+                        };
+                  }),
+                isDetaching: (providerSessionId) =>
+                  sessionKeeper.isDetaching?.(providerSessionId) === true,
+                releaseIdleKeptSession: (providerSessionId) =>
+                  sessionKeeper.releaseIdleReattach?.(providerSessionId),
+                isReattaching: (providerSessionId) =>
+                  sessionKeeper.peekReattach?.(providerSessionId) !== undefined ||
+                  sessionKeeper.whenReattached(providerSessionId) !== undefined,
+              }),
           nativeLogging: (threadId) =>
             makeNativeLogger({
               nativeEventLogger: loggers.native,

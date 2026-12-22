@@ -15,6 +15,9 @@ A fake CLIProxyAPI hub that serves the Limits evidence scenarios in `scenarios.j
 Reset times are minute offsets from `n0`. An account's `state` of `malformed` or `refused` makes
 its usage unreadable, so Limits leaves it out.
 
+Antigravity accounts are served from `/v8/management/antigravity/quota`, as the hub's relay records
+them five minutes before `n0`; `refused` stands for a credential with no record yet.
+
 ## Rebuild a capture
 
 1. Start a dev server with empty provider homes, so local logins add no accounts:

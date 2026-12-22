@@ -3,6 +3,8 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES,
+  classifyBulkCompressionForMime,
+  semanticBulkHeaders,
   type ChatAttachment,
   type EnvironmentId,
 } from "@t3tools/contracts";
@@ -41,7 +43,7 @@ import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import type { AttachmentUploadState, ReadyAttachmentUpload } from "./attachmentUploadState";
 import { forgetVoiceRecording, readVoiceRecording } from "./voiceRecordingStore";
 
-const MAX_UPLOADS_PER_ENVIRONMENT = 3;
+const MAX_UPLOADS_PER_ENVIRONMENT = 6;
 const UPLOAD_STALL_TIMEOUT_MS = 5 * 60_000;
 
 interface AttachmentUploadStore {
@@ -156,6 +158,15 @@ function uploadBytes(input: {
     xhr.open("POST", input.url, true);
     xhr.timeout = UPLOAD_STALL_TIMEOUT_MS;
     xhr.setRequestHeader("Content-Type", input.mimeType);
+    for (const [headerName, headerValue] of Object.entries(
+      semanticBulkHeaders({
+        transportClass: "bulk-file",
+        priority: "1",
+        compression: classifyBulkCompressionForMime(input.mimeType),
+      }),
+    )) {
+      xhr.setRequestHeader(headerName, headerValue);
+    }
     const startedAt = performance.now();
     xhr.upload.addEventListener("progress", (event) => {
       // `timeout` counts from the start of the request. Moving it forward with each progress

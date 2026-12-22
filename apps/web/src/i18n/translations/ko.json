@@ -7865,7 +7865,15 @@
       "plural",
       {
         "other": [
-          ["term", "select", { "cr": "변경 요청", "mr": "병합 요청", "other": "풀 리퀘스트" }],
+          [
+            "term",
+            "select",
+            {
+              "cr": "변경 요청",
+              "mr": "병합 요청",
+              "other": "풀 리퀘스트"
+            }
+          ],
           " ",
           ["count"],
           "개"
@@ -12937,9 +12945,15 @@
   "3e42814d5a07cf27": "연결",
   "2fa87a620c5db1e0": "풀 리퀘스트 연결",
   "d623762e04508b76": [
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " 님이 ",
-    { "i": 2, "v": "v" },
+    {
+      "i": 2,
+      "v": "v"
+    },
     "(으)로 병합하려고 합니다"
   ],
   "0c29d9cc83d6b7a4": "관리자 액세스를 저장할 수 없습니다",
@@ -14497,7 +14511,14 @@
   "90084d8fffa782d8": "내가 연결함",
   "d7ed527e069220cf": "이 스레드에서 생성됨",
   "8f6d43742110dd63": "에이전트가 연결함",
-  "a3d03da7c8b9912e": [{ "i": 1, "v": "v" }, " ", "연결됨"],
+  "a3d03da7c8b9912e": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " ",
+    "연결됨"
+  ],
   "3b86a20ad2f01d95": "스택에서 발견됨",
   "edd5611a96a67013": "무시됨",
   "3d6039f3e56f6448": "호스트 상태 대기 중",
@@ -14529,8 +14550,24 @@
   "4b45e056cfaefaf6": "스레드에서 제외",
   "5f029a6440de2840": "연결된 항목을 사용할 수 없음",
   "f4c3f09d10b451b3": "스레드의 환경을 사용할 수 없습니다.",
-  "d2645d42c8609ac7": [["count", "plural", { "other": [["count"], "개 연결됨"] }]],
-  "5b244ccb8a5d771e": [["count", "plural", { "other": [["count"], "개 열림"] }]],
+  "d2645d42c8609ac7": [
+    [
+      "count",
+      "plural",
+      {
+        "other": [["count"], "개 연결됨"]
+      }
+    ]
+  ],
+  "5b244ccb8a5d771e": [
+    [
+      "count",
+      "plural",
+      {
+        "other": [["count"], "개 열림"]
+      }
+    ]
+  ],
   "106c1bf3308a8c33": "지켜보는 중: 검사가 끝나거나, 누군가 댓글을 달거나, 브랜치가 충돌하면 에이전트가 깨어납니다",
   "15a560968264b0ed": "열기",
   "a4e0e1e0bad3dcd8": "연결된 풀 리퀘스트 없음",
@@ -15177,7 +15214,15 @@
   "e05df18a60c4310e": "공유 정책",
   "1a242d5421628927": "구독한 간격이 도래한 후 백그라운드 작업 실행 여부를 제어합니다.",
   "77fdf9a4e5c0285d": "백그라운드에서 원격 브랜치 상태를 새로 고칩니다.",
-  "f611fca39aa67e8f": [["count", "plural", { "other": "초" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "other": "초"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "제공자 상태 확인 간격",
   "bae66b38e31db722": "제공자 사용 가능 여부, 버전, 인증 상태를 새로 고칩니다. 모델 카탈로그 업데이트는 제공자 업데이트 확인을 따릅니다.",
   "4105164e21ea3baf": "호스트 전원 모니터",
@@ -16700,6 +16745,14 @@
   "a9a30551ce8c448f": "Simlock 기기 호스트",
   "852caba091be79ab": "Mac에서 모든 파일을 쓰는 대신 T3 홈 폴더에 캐시된 체크아웃에서 새 워크트리를 복제합니다. 불가능하면 Git의 일반 체크아웃을 사용합니다. 끄면 캐시가 삭제됩니다.",
   "eaa192350a5a77de": "빠른 워크트리 체크아웃",
+  "d41d7325bf5a8c03": "Adaptive (1x-3x)",
+  "0260effd3654982c": "Fixed 1x",
+  "ef3eee96e86e6501": "Fixed 2x",
+  "de8a894ca9988378": "Fixed 3x",
+  "a6816b13849213a1": "Off (plain QUIC)",
+  "fcabf84b48d3b104": "Route remote environments over a native Rust QUIC tunnel with semantic traffic classes: prioritized interactive streams, dedicated terminal sockets, unreliable QUIC datagram preview video with XOR FEC, and parallel quinn-bulk transfers.",
+  "8086372e6d9ee82f": "QUIC flaky-link transport",
+  "894619c1f1ca711a": "Packet duplication mode",
   "c883c4e2a030429c": "선택한 컴퓨터의 에이전트 피드백 모드가 서로 다릅니다.",
   "81db114dcfa23e26": "에이전트 피드백",
   "ec7623deed751c05": [
@@ -16730,6 +16783,10 @@
     },
     "에서 추가합니다. 알파 기능으로 변경되거나 동작하지 않을 수 있습니다. T3 Code는 Simlock을 설치하지 않습니다."
   ],
+  "91acbe9a7ded11c6": "Default packet duplication mode",
+  "77bc2c34a8ecdb7a": "Live QUIC, quinn-bulk, 0-RTT reconnect telemetry, and per-type controls are shown per endpoint under Environments.",
+  "10e8874a125212bc": "Packet duplication mode",
+  "14ad7b6e623dcaed": "Migrate path",
   "3836976622328d61": "이곳의 에이전트가 그곳에서 할 수 있는 작업",
   "b20c269e7ad96f42": "에이전트는 그곳에서 이곳의 자체 모드보다 더 많은 액세스 권한을 얻지 않습니다. 전체 액세스 미만이면 이 링크가 시작한 스레드만 변경할 수 있으며, 해당 머신 자체의 스레드, 프로젝트, 설정은 변경할 수 없습니다.",
   "3aea27773d2ebc38": "다른 주소…",
@@ -17462,8 +17519,8 @@
   "e466d65f3252de93": [["provider"], "을(를) 업데이트할 수 없습니다"],
   "f3d22b20bb1626fd": "제공자 업데이트 명령을 시작할 수 없습니다.",
   "bf8dc75bfb03ff52": "제공자 인스턴스를 업데이트할 수 없습니다",
-  "16cd2351d95d9dbc": "이 설정은 이 환경에서 실행 중인 T3 Code 버전에 더 이상 없습니다.",
   "1e152e52e1854268": "이 환경은 이 설정을 지원하지 않습니다. 해당 환경의 T3 Code를 업데이트하세요.",
+  "16cd2351d95d9dbc": "이 설정은 이 환경에서 실행 중인 T3 Code 버전에 더 이상 없습니다.",
   "169deb753849aaea": [["provider"], " 제공자 인스턴스를 제거할까요?"],
   "c7cbf68c5346e288": "제공자 인스턴스를 삭제할 수 없습니다",
   "e2b388715f77b641": "제공자는 삭제되었지만 관리 파일이 남아 있습니다",
@@ -17538,6 +17595,127 @@
   "db1e3734340dd332": "풀 리퀘스트 라우팅 권한을 저장할 수 없습니다",
   "e91d7f236678f00d": [["environment"], " 풀 리퀘스트 라우팅"],
   "ae4761ddc038b102": "여기서 신뢰하는 머신은 서로의 소스 제어 액세스를 통해 PR 데이터를 읽을 수 있습니다. 두 머신 모두에서 사용하도록 설정하세요. 읽기 및 작업은 해당 권한을 소유한 머신보다 넓은 권한을 사용할 수 있습니다. 이 기기에만 적용됩니다.",
+  "45630dc026d9a1b3": "Collecting samples...",
+  "2bb7bdedcbc8d3c8": "now",
+  "7ca68c61081862d2": ["RTT ", ["rtt"], "ms · loss ", ["loss"], "% · ", ["factor"], "x dup"],
+  "c37b77f80c0f073a": ["down ", ["down"], " · up ", ["up"], " · video ", ["fps"], " fps"],
+  "64dab6f69e8761c9": [
+    "interactive ",
+    ["interactive"],
+    " · preview ",
+    ["preview"],
+    " · bulk ",
+    ["bulk"],
+    " · video ",
+    ["video"]
+  ],
+  "7c068188eb6cbcca": "Traffic type",
+  "8a8808879b2ec8e2": "QUIC",
+  "eadbfb61f144eb30": "Transport",
+  "5ed05240027442f0": "Health",
+  "6717c2453827cb55": "Live detail",
+  "729e77721e9988cf": ["Use QUIC for ", ["category"]],
+  "9545408c1b77b684": [["alpn"], " + bulk (", ["lanes"], " lanes)"],
+  "ea1522373bbea754": [
+    ["factor"],
+    "x | RTT ",
+    ["rtt"],
+    " ms | loss ",
+    ["loss"],
+    "% | dup ",
+    ["sent"],
+    "/",
+    ["dropped"],
+    " | mig ",
+    ["migrations"],
+    " | ↓",
+    ["down"],
+    " ↑",
+    ["up"]
+  ],
+  "b07472be085e2561": ["0-RTT ", ["accepted"], "/", ["attempts"], ["_gt_1"]],
+  "78fd3c3ca1e1133c": [
+    "QUIC session down; ",
+    ["count"],
+    " connections served over direct HTTPS while it retries."
+  ],
+  "f7bd34caf15c8a88": "QUIC session down and no direct HTTPS fallback is configured; retrying.",
+  "5e88a24f395fae4a": [" Last dial error: ", ["error"]],
+  "a14f676c5fcda0cd": "The server only speaks t3-quic/1 (older bridge build): all traffic shares raw QUIC streams without per-type routing, datagram video or the bulk sidecar. Update the server to get t3-quic/2.",
+  "b3d28d8444cc8323": "Last 1 hour",
+  "6918fb2745271dea": ["30s buckets (", ["count"], ")"],
+  "a90c9796ecfe5fa4": "Last 5 minutes",
+  "c61d0aef89aa2a6a": ["2s live (", ["count"], ")"],
+  "1da36a90875f462f": "Per-category QUIC routing (no active remote QUIC tunnel yet)",
+  "ff3bc859b6f39f6d": "Connection telemetry & per-type transport health",
+  "7e4d4c303d2efe80": "Throughput",
+  "79eeb28b12199fd3": "By type",
+  "219a7340b1260b2c": "QUIC down · HTTPS fallback",
+  "50d897bf543fdeef": "Lossy",
+  "154362ef31a4ea4f": ["Protected ", ["factor"], "x"],
+  "e2564071fd4217cc": "Healthy",
+  "1104f044b5f27489": "HTTPS fallback",
+  "275f8b1a3ca328cf": ["Dup ", ["factor"], "x"],
+  "89861d533120de4d": "Raw stream",
+  "a3a80cbb00f78a9d": "No datagrams",
+  "e682c151a657654e": "Dropping",
+  "acecf3e3756814c9": "FEC Active",
+  "2a6e6bce52728581": "Datagram Ready",
+  "b9b7e184647c8de6": "No sidecar",
+  "4b2beae04f2c556a": "Sidecar reconnecting",
+  "27b5de42be5aaa86": "Heavy FEC",
+  "7596e1d887aa927d": "MDS FEC Active",
+  "c281701ee83edc1d": [["lanes"], " Lanes Ready"],
+  "688ace9967ebe3a0": "t3-quic/1 raw stream · server has no per-type routing",
+  "23fe603292bfac36": "HTTP over QUIC stream (bulk sidecar reconnecting)",
+  "34f59af3c0189945": "QUIC reconnecting · direct HTTPS/TCP meanwhile",
+  "c9c37df50fdfc27a": "QUIC off · direct HTTPS/TCP",
+  "3576091d5c4ec528": "Bypassed",
+  "16c8ae36fb79d740": "Control",
+  "ac69a33aca306aed": ["t3-quic/1 raw stream · adaptive ", ["factor"], "x dup"],
+  "86cc8518dc1bc5a7": ["t3-quic/2 stream P100 · adaptive ", ["factor"], "x dup"],
+  "2261752c608ebafd": [["count"], " streams · ", ["size"], " · ", ["rtt"], " ms RTT"],
+  "a7c3073e132ce917": "RPC & orchestration",
+  "a743b0be1eb6cc27": "Dedicated /api/terminals/ws P85 · isolated from /ws",
+  "da7ae47465fcaf7b": [["count"], " sessions · ", ["size"]],
+  "41350227df74cba9": "Interactive PTY sockets",
+  "e379e56b2e341e98": "Realtime Audio",
+  "e94c9ea2a6113da4": ["QUIC stream P80 · adaptive ", ["factor"], "x dup"],
+  "39833d211f51128b": [["count"], " streams · ", ["size"]],
+  "a93ef3cee87831ba": "Live voice streams",
+  "153da9847f5b1521": "Realtime Video",
+  "f90ca577ace272bc": "Unreliable QUIC DATAGRAMs · 25% XOR FEC · stale-frame drop",
+  "1e8df1a07fab8f68": [
+    ["delivered"],
+    " ok · ",
+    ["fec"],
+    " FEC · ",
+    ["dropped"],
+    " drop (",
+    ["pct"],
+    "%)"
+  ],
+  "4ab5a3e8a59e8a6a": "Live preview video frames",
+  "a1efd43b02ddda60": "Preview Tunnel",
+  "78730b946a940b4a": "QUIC stream P25 · ordered local dev TCP",
+  "ccb72bc229b88947": [["count"], " tunnels · ", ["size"]],
+  "5ebd25ab23aad645": "Forwarded dev ports",
+  "d1fb1010274ae090": "Bulk Snapshot",
+  "da143df9934647a2": "t3-quic-bulk/1 P0 express · Zstd · GF(2^8) MDS FEC",
+  "9e9b096ec5ab9800": [["p0"], " P0 express · ", ["batches"], " DAG batches · ", ["size"]],
+  "e0b3831f62281b70": "Diffs, scrollback & git state",
+  "4d70d72dc925f7db": "Bulk File",
+  "685caa031d214527": "t3-quic-bulk/1 P1/P2 · direct-to-disk · MIME Zstd/raw",
+  "6c06b26a68fe2886": [["total"], " objects (", ["direct"], " direct) · ", ["size"]],
+  "aba507f1ab421561": "Attachments, files & updates",
+  "3dd61e2003828165": "RTT",
+  "908c5ab5753015f0": "Loss %",
+  "a12d54f94a8abfd0": "Dup",
+  "998739eb1d84c69b": "Down B/s",
+  "6ad15e00fff9b990": "Up B/s",
+  "4ff33b840a98709b": "Interactive",
+  "04f012ea41e737b9": "Bulk",
+  "644942c3dcd95544": "Video",
   "add9fe899cdbb545": "이름을 바꾸려면 이 환경에 연결하세요.",
   "b628f596e7e9e45d": "이름을 바꾸려면 이 환경의 T3 Code를 업데이트하세요.",
   "d9b307729a2ddeaf": "기기 이름",
@@ -17720,6 +17898,9 @@
       }
     ]
   ],
+  "1134dfc6a7a9bb74": ["QUIC · ", ["lanes"], "L"],
+  "2f7e62bb403f3ba0": "HTTPS",
+  "98c345b96af7c66c": "No active QUIC tunnel for this endpoint yet (using HTTPS/TCP until a QUIC session connects).",
   "356a351409aa54b5": [["label"], " 서버"],
   "7c16da895b8f6c2a": "업데이트",
   "b0c86b3130480d20": [["label"], " 끄기"],
@@ -17773,6 +17954,9 @@
   "74e07ef595e2da40": "이 설정을 편집하려면 릴레이 보기 및 릴레이 관리 권한을 모두 사용해 이 연결을 페어링하세요.",
   "381a8aa201ad37bb": "다른 환경을 페어링하려면 “환경 추가”를 클릭하거나 T3 Connect에서 연결하세요.",
   "65bd4de1da736b95": "다른 환경을 페어링하려면 “환경 추가”를 클릭하세요.",
+  "a266ad2b8f8a73e2": "Connectivity",
+  "9a5aa02d8eaac4ea": "QUIC transport is switched off on this device. This endpoint is using direct HTTPS/TCP.",
+  "37cf87a8ce8d6c70": "Enable QUIC",
   "579a261154e2db62": "MCP URL 복사",
   "4a1e6124e121d54f": "추적 ID 복사",
   "ffd3cdd328e21c9d": "복사",
@@ -20274,6 +20458,7 @@
   "6c09c8eca7fa5da8": "Simlock 기기 호스트(알파)",
   "f64cfb78d6194173": "베타 알파 simlock callstack 시뮬레이터 에뮬레이터 iOS Android 풀 임대 게이트웨이",
   "53893f6abff70b43": "베타 빠른 워크트리 체크아웃 복제 apfs copy-on-write 캐시 macOS 속도",
+  "32409b35c7be8b8a": "beta quic udp bbr packet duplication redundancy flaky wifi hotspot 0-rtt migration",
   "7980d0b2268783f3": "마이크 오디오 보내기 받아쓰기 대상 음성 stt 받아쓰기 환경 머신 동의 개인정보 클라우드 OpenAI Grok OpenRouter",
   "3645943f4c91d7ff": "마이크 입력 오디오 장치 순서 우선순위 선호",
   "a2fbf8687257120c": "음성 키보드 단축키 길게 누르기 전환 자동",
@@ -22450,8 +22635,24 @@
   "f98a3eced4876b0c": "취미와 생활",
   "99787fcc8906b220": "이모지",
   "9f218771174cc38d": "모노그램",
-  "d181b3bad4079daa": [["count", "plural", { "other": ["T3 피드백 ", ["count"], "건을 작성함"] }]],
-  "e7c9da1231bedb7a": [["count", "plural", { "other": ["T3 피드백 ", ["count"], "건 작성 시도"] }]],
+  "d181b3bad4079daa": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["T3 피드백 ", ["count"], "건을 작성함"]
+      }
+    ]
+  ],
+  "e7c9da1231bedb7a": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["T3 피드백 ", ["count"], "건 작성 시도"]
+      }
+    ]
+  ],
   "99d5c1ebf7b55fa5": [
     [
       "status",
@@ -22466,8 +22667,24 @@
       }
     ]
   ],
-  "7691b8f075264bbf": [["count", "plural", { "other": ["T3 도구 ", ["count"], "회 검색함"] }]],
-  "8da6d26f2524bdc3": [["count", "plural", { "other": ["T3 도구 검색 ", ["count"], "회 시도"] }]],
+  "7691b8f075264bbf": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["T3 도구 ", ["count"], "회 검색함"]
+      }
+    ]
+  ],
+  "8da6d26f2524bdc3": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["T3 도구 검색 ", ["count"], "회 시도"]
+      }
+    ]
+  ],
   "0bbbf11cb77ddc50": [
     [
       "status",
@@ -22541,18 +22758,31 @@
   "a0a40e4f3b7652dd": [["label"], " 항목"],
   "6bfbb7478e35f0f6": "사전",
   "08af79b31299d04c": [
-    { "t": "span", "i": 2, "c": [{ "i": 3, "v": "v" }, "을(를) 통한 "] },
-    { "i": 1, "v": "v" }
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        {
+          "i": 3,
+          "v": "v"
+        },
+        "을(를) 통한 "
+      ]
+    },
+    {
+      "i": 1,
+      "v": "v"
+    }
   ],
   "1d39176684bf17b3": "스킬 지침을 삽입하지 못했습니다. 완전하고 읽을 수 있는 로컬 스킬 파일을 선택하세요.",
   "c626556267b04869": "받아쓰기 내용이 전송되지 않았습니다. 원래 초안에서 키를 안전하게 저장하거나 삭제한 후 다시 보내세요.",
   "215ec8bfe5df602c": "스킬 지침을 아직 이 메시지에 삽입하는 중입니다.",
   "3f03e263cdc77407": "초안에 표시되면 다시 보내세요.",
-  "1774ab1bf4f8947d": "공유 패널 너비",
-  "0a29678f5952bd2d": "오른쪽 사이드 패널 diff 변경 사항 브라우저 크기 조절 크기 모든 각 스레드 panel width",
   "b782e83d7a9d58a7": "모든 스레드에서 동일한 오른쪽 패널 너비를 사용합니다. 끄면 각 스레드가 자체 너비를 유지합니다.",
   "73002d07c97d5cdf": "공유 패널 너비 기본값으로 재설정",
   "7617d40445b3d64c": "모든 스레드에서 동일한 오른쪽 패널 너비 사용",
+  "1774ab1bf4f8947d": "공유 패널 너비",
+  "0a29678f5952bd2d": "오른쪽 사이드 패널 diff 변경 사항 브라우저 크기 조절 크기 모든 각 스레드 panel width",
   "ecc1823f3b7b99dc": [["host"], "의 ", ["owner"], "에 대한 ", ["label"], " 계정"],
   "371d90deafc56de4": [["host"], "의 ", ["repository"], "에 대한 ", ["label"], " 계정"],
   "54603e12d94d2b7d": [["label"], " 계정 · ", ["environment"]],
@@ -22565,11 +22795,21 @@
     " 소유자 설정을 따릅니다."
   ],
   "a21254b9f28477f8": [["repository"], "에 대한 ", ["label"], " 계정"],
-  "ee6b90e6f14ca6b5": ["기본값(", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "기본값(",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "기본값",
   "9074ac3bf0bf490a": [
     "이 로그인이 더 이상 로그인되어 있지 않아 ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     "은(는) 기본 계정을 사용합니다."
   ],
   "4e1b110c75783939": "재정의 해제",

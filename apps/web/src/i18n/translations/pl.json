@@ -7685,6 +7685,7 @@
     }
   ],
   "de57709b5c104ab0": "Wymaga projektu i dostawcy Replay (dev), które uruchamiają serwery deweloperskie.",
+  "55f81785ee2fcdfc": "Moving dictation here",
   "ee3d9f83f7b1f447": "Skopiuj ścieżkę pliku",
   "f0f10661820bdfea": "Skopiowano",
   "3ca50086601d8df1": "Skopiuj ścieżkę",
@@ -9327,7 +9328,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesty", "mr": "merge requesty", "other": "pull requesty" }
+            {
+              "cr": "change requesty",
+              "mr": "merge requesty",
+              "other": "pull requesty"
+            }
           ]
         ],
         "many": [
@@ -9336,7 +9341,11 @@
           [
             "term",
             "select",
-            { "cr": "change requestów", "mr": "merge requestów", "other": "pull requestów" }
+            {
+              "cr": "change requestów",
+              "mr": "merge requestów",
+              "other": "pull requestów"
+            }
           ]
         ],
         "one": [
@@ -9345,7 +9354,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -9354,7 +9367,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesta", "mr": "merge requesta", "other": "pull requesta" }
+            {
+              "cr": "change requesta",
+              "mr": "merge requesta",
+              "other": "pull requesta"
+            }
           ]
         ]
       }
@@ -10085,6 +10102,11 @@
   ],
   "7bd8c69e96c39d0f": "Clipboard API jest niedostępne podczas kopiowania linku pull requesta.",
   "094eb44f1a7fd0a1": "Nie udało się skopiować linku pull requesta do schowka.",
+  "a801f8fb9fb11bda": "Dictation timed out",
+  "ada607e0e83e0900": "Could not move dictation",
+  "b66b0ccd35d5c585": "The session may already be finishing. Try again while dictation is active.",
+  "d5e0a9f118570b74": "Could not cancel dictation",
+  "a8b5b77883c23807": "The session may already be finishing.",
   "4bb536911ff6387f": "Clipboard API jest niedostępne podczas kopiowania wątku.",
   "c9a0425e19eb9812": "Nie udało się skopiować wątku do schowka.",
   "7f7093c3dd4d29db": "Ten plik zmienił się od wczytania diff. Odśwież diff, aby go rozwinąć.",
@@ -10763,6 +10785,15 @@
   "0c9a4cf1a81a384e": ["Pobieranie modelu ", ["percent"], "%"],
   "b40f317a248dc666": "Nagrywanie",
   "50fbd8d1734a2f2a": "Transkrybowanie…",
+  "107cabd9097d011f": "Inserting…",
+  "62e599f32cd2b35b": "Recording",
+  "81f5c0d8437b628d": "Recording. This provider does not supply voice levels.",
+  "4f97978e6d33e576": "text field",
+  "e530f384a0d19632": "Cancel dictation",
+  "64669b9a3e55de45": [["status"], ": ", ["field"]],
+  "80247643b737d0ce": ["Move dictation here: ", ["field"], " (", ["provider"], ")"],
+  "70c5b954c0103523": ["Move dictation here: ", ["field"]],
+  "01d4f8a1078871df": "Move ongoing dictation here",
   "bcf43ae7b6c16ae5": "Czyszczenie…",
   "21755d6e9eaa5f1c": "Rozpocznij wprowadzanie głosowe",
   "6d1165b931746846": "Pomiń",
@@ -14822,7 +14853,17 @@
   "ec4bf0bce12d6b9c": "Podlinkowywanie...",
   "3e42814d5a07cf27": "Podlinkuj",
   "2fa87a620c5db1e0": "Podlinkuj pull requesta",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " chce scalić do ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " chce scalić do ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Nie udało się zapisać dostępu opiekuna",
   "0132728080519974": [
     "Nie udało się skopiować linku do ",
@@ -16687,7 +16728,14 @@
   "90084d8fffa782d8": "Powiązane przez Ciebie",
   "d7ed527e069220cf": "Utworzone z tego wątku",
   "8f6d43742110dd63": "Powiązane przez agenta",
-  "a3d03da7c8b9912e": ["powiązano", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "powiązano",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Znalezione w stacku",
   "edd5611a96a67013": "Odrzucone",
   "3d6039f3e56f6448": "Oczekiwanie na stan hosta",
@@ -17466,7 +17514,12 @@
     [
       "count",
       "plural",
-      { "few": "sekundy", "many": "sekund", "one": "sekunda", "other": "sekundy" }
+      {
+        "few": "sekundy",
+        "many": "sekund",
+        "one": "sekunda",
+        "other": "sekundy"
+      }
     ]
   ],
   "ec045fc4902f8611": "Interwał sprawdzania stanu dostawcy",
@@ -25513,8 +25566,21 @@
   "a0a40e4f3b7652dd": [["label"], ": wpisy"],
   "6bfbb7478e35f0f6": "słownik",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" przez ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " przez ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Nie udało się wstawić instrukcji umiejętności. Wybierz kompletny, czytelny lokalny plik umiejętności.",
   "c626556267b04869": "Nie wysłano podyktowanej wiadomości. Zabezpiecz lub usuń klucze w pierwotnej wersji roboczej i wyślij ponownie.",
@@ -25538,11 +25604,21 @@
     " w ustawieniach Kontroli wersji."
   ],
   "a21254b9f28477f8": ["Konto ", ["label"], " dla ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Domyślne (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Domyślne (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Domyślne",
   "9074ac3bf0bf490a": [
     "Ten login nie jest już zalogowany, więc ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " używa konta domyślnego."
   ],
   "4e1b110c75783939": "Usuń nadpisanie",

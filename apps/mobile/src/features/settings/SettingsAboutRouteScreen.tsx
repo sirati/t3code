@@ -3,14 +3,27 @@ import * as Dialog from "../../components/ui/Dialog";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import * as Application from "expo-application";
 import Constants from "expo-constants";
+import { useAtomValue } from "@effect/atom-react";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { useDeadlinePassed } from "../../lib/clock";
+import {
+  type AndroidSelfUpdateTransport,
+  getAndroidSelfUpdateConfig,
+} from "../../native/androidSelfUpdate";
+import { isMobileQuicAvailable } from "../../native/quicTunnel";
+import {
+  androidSelfUpdateStateAtom,
+  checkAndroidSelfUpdateManual,
+  downloadOrInstallAndroidSelfUpdateManual,
+} from "../updates/android-self-update-coordinator";
+import { doesCachedUpdateSatisfyManifest } from "../updates/android-self-update-idle";
 import {
   type AppUpdateCheckState,
   isAppUpdateCheckAvailable,
@@ -35,6 +48,7 @@ export function SettingsAboutRouteScreen() {
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
         <AppSettingsSection />
+        <AndroidSelfUpdateSection />
       </ScrollView>
     </SettingsScreen>
   );
@@ -155,4 +169,146 @@ function AppSettingsSection() {
 
 function capitalize(value: string): string {
   return value.length > 0 ? value.charAt(0).toUpperCase() + value.slice(1) : value;
+}
+
+function formatMegabytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatSelfUpdateTransport(transport: AndroidSelfUpdateTransport): string {
+  switch (transport) {
+    case "quic-bulk":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- Protocol transport label, matching QUIC UDP and HTTPS.
+      return "QUIC Bulk";
+    case "quic":
+      return "QUIC UDP";
+    case "https":
+      return "HTTPS";
+  }
+}
+
+function AndroidSelfUpdateSection() {
+  const gt = useGT();
+  const config = getAndroidSelfUpdateConfig();
+  const updateState = useAtomValue(androidSelfUpdateStateAtom);
+  const quicReady = isMobileQuicAvailable();
+
+  if (!config.enabled) return null;
+
+  const pinnedHost = config.allowedHosts[0] ?? "";
+  const { phase, cached, checked, progress, idleWaitReason, errorDetail } = updateState;
+  const cachedSatisfiesChecked =
+    cached !== null &&
+    (checked === null ||
+      !checked.isNewer ||
+      doesCachedUpdateSatisfyManifest(cached, checked.manifest));
+  const hasNewerDownloadPending =
+    checked !== null &&
+    checked.isNewer &&
+    !doesCachedUpdateSatisfyManifest(cached, checked.manifest);
+  const canInstallDirectly = cached !== null && cachedSatisfiesChecked;
+  const busy = phase === "checking" || phase === "downloading";
+
+  const downloadLabel =
+    progress && progress.totalBytes > 0
+      ? `${Math.min(100, Math.round((progress.bytesDownloaded / progress.totalBytes) * 100))}% · ${formatMegabytes(progress.bytesDownloaded)} / ${formatMegabytes(progress.totalBytes)} (${formatSelfUpdateTransport(progress.transport)})`
+      : progress
+        ? `${formatMegabytes(progress.bytesDownloaded)} (${formatSelfUpdateTransport(progress.transport)})`
+        : gt`Downloading update…`;
+
+  const idleReasonLabel =
+    idleWaitReason === "syncing"
+      ? gt`Waiting for sync to finish before downloading in the background…`
+      : idleWaitReason === "loading_thread"
+        ? gt`Waiting for thread load to finish before downloading in the background…`
+        : idleWaitReason === "uploading"
+          ? gt`Waiting for uploads to finish before downloading in the background…`
+          : idleWaitReason === "bulk_transfer_active" || idleWaitReason === "link_busy"
+            ? gt`Waiting for idle link capacity before downloading in the background…`
+            : gt`Queued to download automatically when the connection is idle…`;
+
+  return (
+    <SettingsSection title={gt`Self-update`}>
+      <View className="gap-3 p-4">
+        <View className="gap-1">
+          <Text className="text-base font-medium text-foreground">{pinnedHost}</Text>
+          <Text className="text-xs text-foreground-muted">
+            {quicReady
+              ? gt`QUIC UDP transport enabled · installed build ${{ build: String(config.installedVersionCode) }}`
+              : gt`HTTPS transport · installed build ${{ build: String(config.installedVersionCode) }}`}
+          </Text>
+        </View>
+
+        {canInstallDirectly && cached ? (
+          <Text className="text-sm text-adaptive-emerald-700-300">
+            {gt`Downloaded and ready to install: ${{ version: cached.versionName || `build ${cached.versionCode}` }} (${{ size: formatMegabytes(cached.sizeBytes) }}, ${{ transport: formatSelfUpdateTransport(cached.transport) }})`}
+          </Text>
+        ) : null}
+
+        {hasNewerDownloadPending && checked && phase !== "downloading" ? (
+          <View className="gap-1">
+            <Text className="text-sm text-foreground">
+              {gt`Update ${{ version: checked.manifest.versionName }} available (${{ size: formatMegabytes(checked.manifest.sizeBytes) }}, ${{ transport: formatSelfUpdateTransport(checked.transport) }})`}
+            </Text>
+            {phase === "waiting_for_idle" ? (
+              <Text className="text-xs text-foreground-muted">{idleReasonLabel}</Text>
+            ) : null}
+          </View>
+        ) : null}
+
+        {phase === "up_to_date" && !cached ? (
+          <Text className="text-sm text-foreground-muted">
+            {checked
+              ? gt`Up to date (server has ${{ version: checked.manifest.versionName }} via ${{ transport: formatSelfUpdateTransport(checked.transport) }}).`
+              : gt`No newer APK published on ${{ host: pinnedHost }}.`}
+          </Text>
+        ) : null}
+
+        {phase === "downloading" ? (
+          <Text className="text-sm text-foreground-muted">{downloadLabel}</Text>
+        ) : null}
+
+        {phase === "needs_permission" ? (
+          <Text className="text-sm text-foreground-muted">
+            {gt`Grant install permission in Android settings, then tap Install update again. The downloaded APK stays cached.`}
+          </Text>
+        ) : null}
+
+        {phase === "error" && errorDetail ? (
+          <Text className="text-sm text-danger-foreground">{errorDetail}</Text>
+        ) : null}
+
+        <View className="flex-row flex-wrap gap-2">
+          <Button
+            tone="secondary"
+            size="compact"
+            label={phase === "checking" ? gt`Checking…` : gt`Check for update`}
+            loading={phase === "checking"}
+            disabled={busy}
+            onPress={() => {
+              void checkAndroidSelfUpdateManual().catch(() => {});
+            }}
+          />
+          {canInstallDirectly || hasNewerDownloadPending || phase === "needs_permission" ? (
+            <Button
+              tone="primary"
+              size="compact"
+              label={
+                phase === "downloading"
+                  ? gt`Downloading…`
+                  : canInstallDirectly
+                    ? gt`Install update`
+                    : gt`Download & install`
+              }
+              loading={phase === "downloading"}
+              disabled={busy}
+              onPress={() => {
+                void downloadOrInstallAndroidSelfUpdateManual().catch(() => {});
+              }}
+            />
+          ) : null}
+        </View>
+      </View>
+    </SettingsSection>
+  );
 }

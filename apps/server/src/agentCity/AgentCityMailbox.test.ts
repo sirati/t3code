@@ -740,13 +740,16 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
           );
           expect(trimRes.message.deliveredText).toContain(trimRes.message.id);
 
-          // 2. Escalate on BUSY main thread invokes pluggable cache-preserving busy-thread fork hook!
+          // 2. Escalate on BUSY main thread invokes pluggable cache-preserving busy-thread fork hook
+          //    and propagates busyForkStrategy / busyForkPolicy from sendThroughPostbox!
           modeToExecute = "escalate";
           const escalateRes = yield* svc.sendThroughPostbox(
             {
               toThreadId: mainThread,
               externalSource: "architect",
               body: "Should we replace SQLite with Postgres right now?",
+              busyForkStrategy: "yield_current_turn",
+              busyForkPolicy: { maxNewTokensForDirectFork: 2_000 },
             },
             { environmentId: EnvironmentId.make("env:prod") },
           );
@@ -755,6 +758,8 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
           expect(busyHookCalls[0]?.sourceThreadId).toBe(mainThread);
           expect(busyHookCalls[0]?.purpose).toBe("mailbox_escalation");
           expect(busyHookCalls[0]?.pinnedAccount).toBe("acct-main@example.com");
+          expect(busyHookCalls[0]?.busyForkStrategy).toBe("yield_current_turn");
+          expect(busyHookCalls[0]?.busyForkPolicy).toEqual({ maxNewTokensForDirectFork: 2_000 });
           const escalationMsg = harness.sent.find(
             (s) => s.threadId === escalateRes.message.escalatedThreadId,
           );

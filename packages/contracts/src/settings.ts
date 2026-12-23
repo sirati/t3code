@@ -102,6 +102,11 @@ import {
 import { DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG } from "./turnCompletionVerifier.ts";
 import { DEFAULT_FORK_SCHEDULED_REMINDERS } from "./scheduledReminderFork.ts";
 import { MailboxHarnessConfigMap } from "./agentCity.ts";
+import {
+  BusyForkPolicy,
+  BusyForkPolicyPatch,
+  DEFAULT_BUSY_FORK_POLICY,
+} from "./forkCacheMonitor.ts";
 
 export const QuicRedundancyMode = Schema.Literals(["auto", "1", "2", "3", "off"]);
 export type QuicRedundancyMode = typeof QuicRedundancyMode.Type;
@@ -1878,6 +1883,10 @@ export const ServerSettings = Schema.Struct({
   mailboxHarnessConfigs: MailboxHarnessConfigMap.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /** Default strategy and freshness thresholds when forking a thread with an active turn. */
+  busyForkPolicy: BusyForkPolicy.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_BUSY_FORK_POLICY)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -1915,6 +1924,7 @@ const SPARSE_NESTED_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "observability",
   "sourceControlWritingStyle",
   "turnCompletionVerifier",
+  "busyForkPolicy",
 ]);
 
 const LEGACY_PROJECT_OVERRIDE_KEYS = [
@@ -2622,6 +2632,7 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   forkScheduledReminders: Schema.optionalKey(Schema.Boolean),
   mailboxHarnessConfigs: Schema.optionalKey(MailboxHarnessConfigMap),
+  busyForkPolicy: Schema.optionalKey(BusyForkPolicyPatch),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

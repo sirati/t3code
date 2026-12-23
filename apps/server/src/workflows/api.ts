@@ -26,3 +26,10 @@ export {
 } from "./workflow.ts";
 export { agent, ask } from "./workflowAgent.ts";
 export { compact, fork, forkLoop, postbox } from "./workflowAgentCity.ts";
+export type {
+  CompactStepOptions,
+  ForkLoopStepOptions,
+  ForkStepOptions,
+  PostboxStepOptions,
+} from "./workflowAgentCity.ts";
+export type { BusyForkPolicy, BusyForkStrategy } from "@t3tools/contracts";

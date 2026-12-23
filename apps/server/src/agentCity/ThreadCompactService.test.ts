@@ -1,6 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  type CachePreservingForkInput,
+  ContextTransferId,
   IDLE_COMPACTION_TEXT,
   ProjectId,
   ProviderDriverKind,
@@ -14,6 +16,7 @@ import * as Layer from "effect/Layer";
 
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as CachePreservingForkService from "./CachePreservingForkService.ts";
 import * as ThreadCompactService from "./ThreadCompactService.ts";
 
 interface RecordedSend {
@@ -25,10 +28,12 @@ function makeTestHarness(options: {
   readonly driver: string;
   readonly reflectionOutput?: { readonly hasNewInfo: boolean; readonly note?: string };
   readonly replyByThreadText?: (threadId: ThreadId, text: string) => string;
+  readonly useCachePreservingFork?: boolean;
 }) {
   const sent: Array<RecordedSend> = [];
   const dispatched: Array<{ readonly type: string; readonly payload: Record<string, unknown> }> =
     [];
+  const cacheForkCalls: Array<CachePreservingForkInput> = [];
   let runSeq = 0;
 
   const instanceId = ProviderInstanceId.make("provider-test");
@@ -131,17 +136,43 @@ function makeTestHarness(options: {
     ]),
   } as unknown as ProviderRegistry.ProviderRegistry["Service"];
 
+  const cacheForkLayer = options.useCachePreservingFork
+    ? Layer.succeed(CachePreservingForkService.CachePreservingForkService, {
+        forkPreservingCache: (input) =>
+          Effect.sync(() => {
+            cacheForkCalls.push(input);
+            const targetThreadId = input.targetThreadId ?? ThreadId.make("thread:cache-forked");
+            registerThread(targetThreadId, input.title ?? "Cache forked");
+            return {
+              sourceThreadId: input.threadId,
+              targetThreadId,
+              transferId: ContextTransferId.make(`transfer:${targetThreadId}`),
+              forkKind: input.forkKind ?? "fork",
+              driver: ProviderDriverKind.make(options.driver),
+              strategy: "busy_native_direct" as const,
+              sourceWasBusy: true,
+              preferredAccount: null,
+              yieldedRunId: null,
+              resumedMainThread: false,
+              continueSkippedReason: "not_yielded" as const,
+              initialRunId: null,
+            };
+          }),
+      })
+    : Layer.empty;
+
   const layer = ThreadCompactService.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         Layer.succeed(ThreadManagement.ThreadManagementService, threadMgmt),
         Layer.succeed(ProviderRegistry.ProviderRegistry, providerRegistry),
+        cacheForkLayer,
         NodeCrypto.layer,
       ),
     ),
   );
 
-  return { layer, sent, dispatched, registerThread };
+  return { layer, sent, dispatched, cacheForkCalls, registerThread };
 }
 
 describe("ThreadCompactService", () => {
@@ -273,6 +304,54 @@ describe("ThreadCompactService", () => {
         const baseMessages = harness.sent.filter((s) => s.threadId === baseThread);
         expect(baseMessages).toHaveLength(1);
         expect(baseMessages[0]?.text).toContain("X-Tenant-Id");
+      }),
+  );
+
+  it.effect(
+    "forwards busyForkStrategy and busyForkPolicy from forkWithHandoff and runForkLoop into CachePreservingForkService",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeTestHarness({
+          driver: "claudeAgent",
+          useCachePreservingFork: true,
+          reflectionOutput: { hasNewInfo: false },
+          replyByThreadText: () => "Done.",
+        });
+        const sourceThread = ThreadId.make("thread:busy-claude-source");
+        harness.registerThread(sourceThread, "Busy Claude Thread");
+
+        yield* Effect.flatMap(ThreadCompactService.ThreadCompactService, (svc) =>
+          Effect.gen(function* () {
+            yield* svc.forkWithHandoff({
+              sourceThreadId: sourceThread,
+              role: "reviewer",
+              busyForkStrategy: "yield_current_turn",
+              busyForkPolicy: { maxNewTokensForDirectFork: 2_500 },
+              message: "Review active work at T = now.",
+            });
+
+            yield* svc.runForkLoop({
+              baseThreadId: sourceThread,
+              taskPrompt: "Check CI status without interrupting main.",
+              busyForkStrategy: "last_completed_turn",
+              busyForkPolicy: { maxActiveTurnAgeMsForDirectFork: 600_000 },
+            });
+          }),
+        ).pipe(Effect.provide(harness.layer));
+
+        expect(harness.cacheForkCalls).toHaveLength(2);
+        expect(harness.cacheForkCalls[0]).toMatchObject({
+          threadId: sourceThread,
+          forkKind: "fork",
+          busyForkStrategy: "yield_current_turn",
+          busyForkPolicy: { maxNewTokensForDirectFork: 2_500 },
+        });
+        expect(harness.cacheForkCalls[1]).toMatchObject({
+          threadId: sourceThread,
+          forkKind: "compact_loop",
+          busyForkStrategy: "last_completed_turn",
+          busyForkPolicy: { maxActiveTurnAgeMsForDirectFork: 600_000 },
+        });
       }),
   );
 });

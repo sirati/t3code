@@ -1,12 +1,16 @@
 import {
-  ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT,
-  ANTIGRAVITY_YIELD_TO_FORK_PROMPT,
+  type BusyForkPolicy,
+  type BusyForkStrategy,
   CachePreservingForkError,
   CommandId,
   ContextTransferId,
-  DEFAULT_ANTIGRAVITY_YIELD_TIMEOUT_MS,
+  DEFAULT_BUSY_FORK_POLICY,
+  DEFAULT_BUSY_YIELD_TIMEOUT_MS,
   latestProviderTurnForAttempt,
   MessageId,
+  orchestrationV2RunWorkStartedAt,
+  RESUME_AFTER_FORK_PROMPT,
+  YIELD_TO_FORK_PROMPT,
   type CachePreservingForkContinueSkipReason,
   type CachePreservingForkInput,
   type CachePreservingForkResult,
@@ -21,6 +25,7 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadForkSourcePoint,
+  type OrchestrationV2TurnItem,
   type ProviderDriverKind,
   type ProviderInstanceId,
   type RunId,
@@ -30,6 +35,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -42,6 +48,7 @@ import { isForkableSourceRunStatus } from "../orchestration-v2/ThreadForkService
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ForkCacheMonitor from "./ForkCacheMonitor.ts";
 
 const ANTIGRAVITY_DRIVER = "antigravity";
@@ -50,43 +57,291 @@ const STEER_RETRY_DELAY_MS = 250;
 const MAX_STEER_START_RETRIES = 4;
 
 export interface BusyForkDecisionInput {
+  readonly providerDriver: ProviderDriverKind | string | null;
+  readonly canForkWhileSourceRunning: boolean;
+  readonly sourceBusy: boolean;
+  readonly strategy?: BusyForkStrategy | undefined;
+  readonly policy?: Partial<BusyForkPolicy> | undefined;
+  readonly activeTurnAgeMs?: number | undefined;
+  readonly estimatedNewTokens?: number | undefined;
+  readonly allowPortableFallback?: boolean | undefined;
+}
+
+export type BusyForkExecutionRoute =
+  | "direct_idle"
+  | "direct_busy"
+  | "yield_then_fork"
+  | "direct_busy_portable_fallback";
+
+export interface ActiveTurnTokenEstimateProjection {
+  readonly runs: ReadonlyArray<
+    Pick<OrchestrationV2Run, "id" | "ordinal" | "status" | "activeAttemptId">
+  >;
+  readonly providerTurns: ReadonlyArray<
+    Pick<OrchestrationV2ProviderTurn, "runAttemptId" | "ordinal" | "tokenUsage" | "turnTokenUsage">
+  >;
+  readonly messages?:
+    | ReadonlyArray<
+        Pick<OrchestrationV2ConversationMessage, "id" | "text"> & {
+          readonly runId?: RunId | null | undefined;
+        }
+      >
+    | undefined;
+  readonly turnItems?: ReadonlyArray<OrchestrationV2TurnItem> | undefined;
+}
+
+export function resolveBusyForkPolicy(
+  base?: Partial<BusyForkPolicy> | undefined,
+  override?: Partial<BusyForkPolicy> | undefined,
+): BusyForkPolicy {
+  return {
+    defaultStrategy:
+      override?.defaultStrategy ??
+      base?.defaultStrategy ??
+      DEFAULT_BUSY_FORK_POLICY.defaultStrategy,
+    maxNewTokensForDirectFork:
+      override?.maxNewTokensForDirectFork ??
+      base?.maxNewTokensForDirectFork ??
+      DEFAULT_BUSY_FORK_POLICY.maxNewTokensForDirectFork,
+    maxActiveTurnAgeMsForDirectFork:
+      override?.maxActiveTurnAgeMsForDirectFork ??
+      base?.maxActiveTurnAgeMsForDirectFork ??
+      DEFAULT_BUSY_FORK_POLICY.maxActiveTurnAgeMsForDirectFork,
+  };
+}
+
+export function computeActiveTurnAgeMs(
+  activeRun: Pick<OrchestrationV2Run, "workStartedAt" | "startedAt" | "requestedAt">,
+  nowMs: number,
+): number {
+  const startedMs = DateTime.toEpochMillis(orchestrationV2RunWorkStartedAt(activeRun));
+  return Math.max(0, nowMs - startedMs);
+}
+
+function cumulativeTokensFromUsage(
+  usage: OrchestrationV2ProviderTurn["tokenUsage"],
+): number | null {
+  if (usage === undefined) return null;
+  if (usage.usedTokens > 0) return usage.usedTokens;
+  const sum =
+    (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) + (usage.reasoningOutputTokens ?? 0);
+  return sum > 0 ? sum : 0;
+}
+
+function cumulativeTokensFromTurnUsage(
+  usage: OrchestrationV2ProviderTurn["turnTokenUsage"],
+): number | null {
+  if (usage === undefined) return null;
+  const sum = (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
+  return sum > 0 ? sum : null;
+}
+
+function serializedCharLength(value: unknown): number {
+  if (value === null || value === undefined) return 0;
+  if (typeof value === "string") return value.length;
+  try {
+    return JSON.stringify(value)?.length ?? 0;
+  } catch {
+    return String(value).length;
+  }
+}
+
+function turnItemCharLength(item: OrchestrationV2TurnItem, seenMessageIds: Set<string>): number {
+  switch (item.type) {
+    case "user_message":
+    case "assistant_message":
+      if (item.text.length > 0) {
+        seenMessageIds.add(item.messageId);
+      }
+      return item.text.length;
+    case "reasoning":
+      return item.text.length;
+    case "proposed_plan":
+      return item.markdown.length;
+    case "todo_list": {
+      let chars = item.explanation?.length ?? 0;
+      for (const step of item.steps) {
+        chars += step.text.length;
+      }
+      return chars;
+    }
+    case "file_change":
+      return (
+        item.fileName.length +
+        (item.diffStr?.length ?? 0) +
+        (item.oldStr?.length ?? 0) +
+        (item.newStr?.length ?? 0)
+      );
+    case "command_execution":
+      return item.input.length + (item.description?.length ?? 0) + (item.output?.length ?? 0);
+    case "file_search": {
+      let chars = item.pattern?.length ?? 0;
+      for (const result of item.results ?? []) {
+        chars += result.fileName.length + (result.preview?.length ?? 0);
+      }
+      return chars;
+    }
+    case "web_search": {
+      let chars = 0;
+      for (const pattern of item.patterns ?? []) {
+        chars += pattern.length;
+      }
+      for (const result of item.results ?? []) {
+        chars +=
+          (result.title?.length ?? 0) + (result.url?.length ?? 0) + (result.snippet?.length ?? 0);
+      }
+      return chars;
+    }
+    case "dynamic_tool":
+      return (
+        (item.toolName?.length ?? 0) +
+        serializedCharLength(item.input) +
+        serializedCharLength(item.output)
+      );
+    case "subagent":
+      return item.prompt.length + (item.progress?.length ?? 0) + (item.result?.length ?? 0);
+    case "compaction":
+    case "handoff":
+      return item.summary?.length ?? 0;
+    case "error":
+      return item.failure.message.length;
+    case "system_notice":
+      return item.message.length;
+    case "notification":
+      return item.summary.length + (item.detail?.length ?? 0);
+    default:
+      return 0;
+  }
+}
+
+/**
+ * Estimates tokens produced by the currently running turn since the last completed turn.
+ * Prefers live `providerTurn.tokenUsage` delta when available, otherwise falls back to
+ * `Math.ceil(chars / 4)` summed across the active run's turn items and non-duplicate messages.
+ */
+export function estimateActiveTurnNewTokens(
+  projection: ActiveTurnTokenEstimateProjection,
+  activeRun: Pick<OrchestrationV2Run, "id" | "ordinal" | "activeAttemptId">,
+): number {
+  const activeTurn = latestProviderTurnForAttempt(
+    projection.providerTurns,
+    activeRun.activeAttemptId,
+  );
+  const activeTokens = cumulativeTokensFromUsage(activeTurn?.tokenUsage);
+  if (activeTokens !== null) {
+    const priorCompletedRun = projection.runs
+      .filter(
+        (run) =>
+          run.id !== activeRun.id &&
+          run.ordinal < activeRun.ordinal &&
+          isForkableSourceRunStatus(run.status),
+      )
+      .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+
+    if (priorCompletedRun === undefined) {
+      return activeTokens;
+    }
+
+    const priorTurn = latestProviderTurnForAttempt(
+      projection.providerTurns,
+      priorCompletedRun.activeAttemptId,
+    );
+    const priorTokens =
+      cumulativeTokensFromUsage(priorTurn?.tokenUsage) ??
+      cumulativeTokensFromTurnUsage(priorTurn?.turnTokenUsage);
+    if (priorTokens !== null && activeTokens >= priorTokens) {
+      return activeTokens - priorTokens;
+    }
+  }
+
+  const seenMessageIds = new Set<string>();
+  let totalChars = 0;
+
+  for (const item of projection.turnItems ?? []) {
+    if (item.runId !== activeRun.id) continue;
+    totalChars += turnItemCharLength(item, seenMessageIds);
+  }
+
+  for (const message of projection.messages ?? []) {
+    if (message.runId !== activeRun.id) continue;
+    if (seenMessageIds.has(message.id)) continue;
+    totalChars += message.text.length;
+  }
+
+  return totalChars <= 0 ? 0 : Math.ceil(totalChars / 4);
+}
+
+export function resolveCanForkWhileSourceRunning(input: {
   readonly driver: ProviderDriverKind | string | null;
   readonly capabilities?: OrchestrationV2ProviderCapabilities | undefined;
   readonly hasNativeTurnBoundary: boolean;
   readonly hasForkableSourceRun: boolean;
-}
-
-export type BusyForkExecutionRoute =
-  | "direct_native"
-  | "antigravity_yield_workaround"
-  | "direct_fallback";
-
-/**
- * Routes a busy parent fork: Codex (`thread/fork` + `lastTurnId`) and Claude Code
- * (`forkSession` + `upToMessageId`) fork natively without interrupting the active turn;
- * Antigravity/ACP lacks mid-turn `session/fork` and uses the temporary yield workaround.
- */
-export function decideBusyForkExecutionRoute(input: BusyForkDecisionInput): BusyForkExecutionRoute {
+}): boolean {
+  if (!input.hasForkableSourceRun) {
+    return false;
+  }
   if (input.capabilities !== undefined) {
-    if (
+    return (
       input.capabilities.threads.canForkThread &&
       canForkBusySourceNatively(input.capabilities, input.hasNativeTurnBoundary)
-    ) {
-      return "direct_native";
-    }
-    if (input.driver === ANTIGRAVITY_DRIVER) {
-      return "antigravity_yield_workaround";
-    }
-    return "direct_fallback";
+    );
+  }
+  return input.driver !== null && BUSY_NATIVE_FORK_DRIVERS.has(input.driver);
+}
+
+/**
+ * Pure policy evaluator deciding how to fork a thread given busyness, provider mid-turn
+ * capabilities, chosen strategy, and freshness thresholds (new tokens and active turn age).
+ */
+export function decideBusyForkExecutionRoute(input: BusyForkDecisionInput): BusyForkExecutionRoute {
+  if (!input.sourceBusy) {
+    return "direct_idle";
   }
 
-  if (input.driver !== null && BUSY_NATIVE_FORK_DRIVERS.has(input.driver)) {
-    return "direct_native";
+  const effectivePolicy = resolveBusyForkPolicy(input.policy);
+  const strategy: BusyForkStrategy = input.strategy ?? effectivePolicy.defaultStrategy;
+
+  if (strategy === "yield_current_turn") {
+    return "yield_then_fork";
   }
-  if (input.driver === ANTIGRAVITY_DRIVER) {
-    return "antigravity_yield_workaround";
+
+  if (strategy === "last_completed_turn") {
+    if (input.canForkWhileSourceRunning) {
+      return "direct_busy";
+    }
+    return input.allowPortableFallback === true
+      ? "direct_busy_portable_fallback"
+      : "yield_then_fork";
   }
-  return "direct_fallback";
+
+  if (!input.canForkWhileSourceRunning) {
+    return "yield_then_fork";
+  }
+
+  const estimatedNewTokens = Math.max(0, input.estimatedNewTokens ?? 0);
+  const activeTurnAgeMs = Math.max(0, input.activeTurnAgeMs ?? 0);
+  if (
+    estimatedNewTokens < effectivePolicy.maxNewTokensForDirectFork &&
+    activeTurnAgeMs < effectivePolicy.maxActiveTurnAgeMsForDirectFork
+  ) {
+    return "direct_busy";
+  }
+
+  return "yield_then_fork";
+}
+
+function yieldResultStrategy(
+  driver: ProviderDriverKind | string | null,
+  outcome: "continue" | "override" | "timeout_fallback",
+): CachePreservingForkStrategy {
+  if (driver === ANTIGRAVITY_DRIVER) {
+    if (outcome === "continue") return "antigravity_yield_fork_continue";
+    if (outcome === "override") return "antigravity_yield_fork_override_detected";
+    return "antigravity_yield_timeout_fallback";
+  }
+  if (outcome === "continue") return "yield_fork_continue";
+  if (outcome === "override") return "yield_fork_override_detected";
+  return "yield_timeout_fallback";
 }
 
 function isCancelledBeforeStart(run: OrchestrationV2Run): boolean {
@@ -179,8 +434,8 @@ function errorMessage(error: unknown): string {
 
 export interface CachePreservingForkServiceShape {
   /**
-   * Forks a thread with soft CLIProxy account affinity, taking direct native fork when idle
-   * or on Codex/Claude, and using the temporary yield-to-fork workaround on busy Antigravity.
+   * Forks a thread with soft CLIProxy account affinity and configurable busy-thread policy
+   * (`"auto"`, `"yield_current_turn"`, or `"last_completed_turn"`).
    */
   readonly forkPreservingCache: (
     input: CachePreservingForkInput,
@@ -196,6 +451,7 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const forkCacheMonitor = yield* Effect.serviceOption(ForkCacheMonitor.ForkCacheMonitor);
+  const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const pinStore = yield* CliproxyAccountPinStore;
   const random = yield* SecureRandom.SecureRandom;
   const yieldLocks = yield* KeyedLock.make<ThreadId>();
@@ -225,6 +481,7 @@ const make = Effect.gen(function* () {
         "providerTurns",
         "providerSessions",
         "messages",
+        "turnItems",
       ])
       .pipe(
         Effect.mapError(
@@ -456,7 +713,7 @@ const make = Effect.gen(function* () {
         commandId: continueCommandId,
         threadId: params.sourceThreadId,
         messageId: continueMessageId,
-        text: ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT,
+        text: RESUME_AFTER_FORK_PROMPT,
         attachments: [],
         mode: "queue",
         createdBy: "system",
@@ -464,7 +721,7 @@ const make = Effect.gen(function* () {
       }),
     );
     if (Exit.isFailure(sendExit)) {
-      yield* Effect.logWarning("Failed to send post-fork continue to yielded Antigravity thread", {
+      yield* Effect.logWarning("Failed to send post-fork continue to yielded thread", {
         sourceThreadId: params.sourceThreadId,
         yieldedRunId: params.yieldedRun.id,
         cause: sendExit.cause,
@@ -481,188 +738,72 @@ const make = Effect.gen(function* () {
     };
   });
 
-  // oxlint-disable-next-line t3code/no-low-value-comments -- Required detailed removal criteria and rationale for temporary Antigravity workaround.
-  /*
-   * TEMPORARY ANTIGRAVITY-ONLY WORKAROUND: YIELD-TO-FORK FOR BUSY THREADS
-   *
-   * 1. WHY THIS EXISTS:
-   *    Antigravity (`agy acp`, routed through `packages/provider-acp/src/server/adapter.ts`)
-   *    currently does NOT support mid-turn cache-preserving `session/fork`:
-   *    - `AntigravityProviderCapabilities` inherits `AcpProviderCapabilities` with
-   *      `canForkFromTurn: false` and `canForkWhileSourceRunning` unset.
-   *    - `AcpAdapter.forkThread` only allows head-only `session/fork` on an idle session
-   *      ("ACP session/fork can only fork the current session head").
-   *    - When the source thread is busy, `CommandPolicy.decideForkExecution` and
-   *      `ProviderTurnStartService` fall back to `"portable_context"` (`full_thread_summary`
-   *      in a fresh native session), which destroys the upstream prompt cache and forces
-   *      full history reprocessing on the fork's first turn.
-   *    Steering the busy Antigravity turn to cleanly yield (without stopping or aborting
-   *    work), forking at the resulting clean turn boundary with soft CLIProxy account
-   *    affinity, and then sending `"continue"` preserves the prompt cache on both threads.
-   *
-   * 2. STRICTLY TEMPORARY AND ANTIGRAVITY-ONLY:
-   *    This workaround MUST ONLY run for Antigravity (`driver === "antigravity"`).
-   *    Codex (`codex`) and Claude Code (`claudeAgent`) already support clean mid-turn
-   *    native forking from the latest completed turn (`canForkWhileSourceRunning: true`,
-   *    `canForkFromTurn: true`) via `thread/fork(lastTurnId)` and `forkSession(upToMessageId)`
-   *    without disrupting the active turn or losing prompt cache.
-   *
-   * 3. EXACT REMOVAL CONDITION & MANDATORY VERIFICATION GATE:
-   *    Remove this entire yield-to-fork block once Antigravity/ACP implements mid-turn
-   *    cache-preserving `session/fork` and advertises `canForkWhileSourceRunning: true`
-   *    (and `canForkFromTurn: true`) in `AntigravityAdapter` / negotiated ACP capabilities.
-   *    BEFORE deleting this workaround, you MUST retest against `ForkCacheMonitor`
-   *    cache-hit telemetry on a live busy Antigravity turn to empirically confirm that
-   *    direct mid-turn forks achieve real prompt-cache hits (`outcome === "cache_hit"`).
-   */
-  const forkBusyAntigravityViaYieldWorkaround = Effect.fn(
-    "CachePreservingForkService.forkBusyAntigravityViaYieldWorkaround",
-  )(function* (params: {
-    readonly input: CachePreservingForkInput;
-    readonly targetThreadId: ThreadId;
-    readonly forkKind: ForkKind;
-    readonly driver: ProviderDriverKind | null;
-    readonly initialActiveRun: OrchestrationV2Run;
-    readonly initialRecords: Awaited<Effect.Success<ReturnType<typeof loadSourceState>>>;
-  }): Effect.fn.Return<CachePreservingForkResult, CachePreservingForkError> {
-    const { input, targetThreadId, forkKind, driver } = params;
-    const yieldTimeoutMs = input.yieldTimeoutMs ?? DEFAULT_ANTIGRAVITY_YIELD_TIMEOUT_MS;
-    const activeRun = params.initialActiveRun;
-    const sourceThread = params.initialRecords.thread;
-    const baselineUserMessageIds = new Set<string>(
-      params.initialRecords.messages
-        .filter((message) => message.role === "user")
-        .map((message) => message.id),
-    );
-
-    // `waiting` means the provider turn already completed and only checkpoint capture is pending.
-    // Wait for checkpoint settlement without sending a yield prompt or "continue".
-    if (activeRun.status === "waiting") {
-      const waited = yield* threads
-        .waitForThread({
-          projectId: sourceThread.projectId,
-          threadId: input.threadId,
-          runId: activeRun.id,
-          timeoutMs: yieldTimeoutMs,
-        })
-        .pipe(
-          Effect.mapError(
-            (cause) =>
-              new CachePreservingForkError({
-                code: "internal",
-                sourceThreadId: input.threadId,
-                targetThreadId,
-                message: `Failed waiting for settling Antigravity run ${activeRun.id}: ${errorMessage(cause)}`,
-                cause,
-              }),
-          ),
-        );
-      if (waited.timedOut) {
-        return yield* new CachePreservingForkError({
-          code: "yield_timeout",
-          sourceThreadId: input.threadId,
-          targetThreadId,
-          message: `Timed out after ${yieldTimeoutMs}ms waiting for Antigravity run ${activeRun.id} to settle before fork.`,
-        });
-      }
-      const preferredAccount = yield* resolvePreferredAccount(input.threadId);
-      const settledRecords = yield* loadSourceState(input.threadId);
-      const settledTurn = latestProviderTurnForAttempt(
-        settledRecords.providerTurns,
-        activeRun.activeAttemptId,
-      );
-      const forkResult = yield* executeForkAndOptionalStart({
-        input,
-        sourceThread: settledRecords.thread,
-        targetThreadId,
-        forkKind,
-        driver,
-        preferredAccount,
-        sourcePoint: input.sourcePoint ?? { type: "run", runId: activeRun.id },
-        parentContextTokens: parentContextTokensFromTurn(settledTurn),
-        canonicalSourcePoint: { threadId: input.threadId, runId: activeRun.id },
-      });
-      return {
-        sourceThreadId: input.threadId,
-        targetThreadId,
-        transferId: forkResult.transferId,
-        forkKind,
-        driver,
-        strategy: "idle_direct",
-        sourceWasBusy: false,
-        preferredAccount,
-        yieldedRunId: null,
-        resumedMainThread: false,
-        continueSkippedReason: "not_yielded",
-        initialRunId: forkResult.initialRunId,
-      };
-    }
-
-    const yieldCommandId = CommandId.make(yield* nextToken("cache-fork:yield"));
-    const yieldMessageId = MessageId.make(yield* nextToken("cache-fork:yield-msg"));
-
-    // Send the exact Antigravity yield steer; retry briefly if the active turn is still in
-    // `preparing`/`starting` before transitioning to `running`.
-    let steerSent = false;
-    for (let attempt = 0; attempt <= MAX_STEER_START_RETRIES; attempt += 1) {
-      const steerExit = yield* Effect.exit(
-        threads.sendToThread({
-          projectId: sourceThread.projectId,
-          commandId:
-            attempt === 0 ? yieldCommandId : CommandId.make(`${yieldCommandId}:retry-${attempt}`),
-          threadId: input.threadId,
-          messageId: yieldMessageId,
-          text: ANTIGRAVITY_YIELD_TO_FORK_PROMPT,
-          attachments: [],
-          mode: "steer",
-          createdBy: "system",
-          creationSource: "server",
-        }),
+  const forkBusyThreadViaYield = Effect.fn("CachePreservingForkService.forkBusyThreadViaYield")(
+    function* (params: {
+      readonly input: CachePreservingForkInput;
+      readonly targetThreadId: ThreadId;
+      readonly forkKind: ForkKind;
+      readonly driver: ProviderDriverKind | null;
+      readonly initialActiveRun: OrchestrationV2Run;
+      readonly initialRecords: Awaited<Effect.Success<ReturnType<typeof loadSourceState>>>;
+    }): Effect.fn.Return<CachePreservingForkResult, CachePreservingForkError> {
+      const { input, targetThreadId, forkKind, driver } = params;
+      const driverLabel = driver ?? "thread";
+      const yieldTimeoutMs = input.yieldTimeoutMs ?? DEFAULT_BUSY_YIELD_TIMEOUT_MS;
+      const activeRun = params.initialActiveRun;
+      const sourceThread = params.initialRecords.thread;
+      const baselineUserMessageIds = new Set<string>(
+        params.initialRecords.messages
+          .filter((message) => message.role === "user")
+          .map((message) => message.id),
       );
 
-      if (Exit.isSuccess(steerExit)) {
-        steerSent = true;
-        break;
-      }
-
-      const failure = steerExit.cause;
-      if (Cause.hasInterruptsOnly(failure)) {
-        return yield* Effect.interrupt;
-      }
-      const squashed = Cause.squash(failure);
-      if (!isNoSteerableRunError(squashed)) {
-        return yield* new CachePreservingForkError({
-          code: "yield_failed",
-          sourceThreadId: input.threadId,
-          targetThreadId,
-          message: `Could not steer busy Antigravity thread ${input.threadId} to yield: ${errorMessage(squashed)}`,
-          cause: failure,
-        });
-      }
-
-      // Check whether the active run finished on its own between our check and steer.
-      const rechecked = yield* loadSourceState(input.threadId);
-      const stillActive = rechecked.runs.findLast(isActiveRun);
-      if (stillActive === undefined) {
+      // `waiting` means the provider turn already completed and only checkpoint capture is pending.
+      // Wait for checkpoint settlement without sending a yield prompt or "continue".
+      if (activeRun.status === "waiting") {
+        const waited = yield* threads
+          .waitForThread({
+            projectId: sourceThread.projectId,
+            threadId: input.threadId,
+            runId: activeRun.id,
+            timeoutMs: yieldTimeoutMs,
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new CachePreservingForkError({
+                  code: "internal",
+                  sourceThreadId: input.threadId,
+                  targetThreadId,
+                  message: `Failed waiting for settling ${driverLabel} run ${activeRun.id}: ${errorMessage(cause)}`,
+                  cause,
+                }),
+            ),
+          );
+        if (waited.timedOut) {
+          return yield* new CachePreservingForkError({
+            code: "yield_timeout",
+            sourceThreadId: input.threadId,
+            targetThreadId,
+            message: `Timed out after ${yieldTimeoutMs}ms waiting for ${driverLabel} run ${activeRun.id} to settle before fork.`,
+          });
+        }
         const preferredAccount = yield* resolvePreferredAccount(input.threadId);
-        const latestDone = latestForkableRun(rechecked.runs);
-        const latestTurn = latestProviderTurnForAttempt(
-          rechecked.providerTurns,
-          latestDone?.activeAttemptId,
+        const settledRecords = yield* loadSourceState(input.threadId);
+        const settledTurn = latestProviderTurnForAttempt(
+          settledRecords.providerTurns,
+          activeRun.activeAttemptId,
         );
         const forkResult = yield* executeForkAndOptionalStart({
           input,
-          sourceThread: rechecked.thread,
+          sourceThread: settledRecords.thread,
           targetThreadId,
           forkKind,
           driver,
           preferredAccount,
-          sourcePoint: input.sourcePoint ?? { type: "latest_stable" },
-          parentContextTokens: parentContextTokensFromTurn(latestTurn),
-          canonicalSourcePoint:
-            latestDone === undefined
-              ? { threadId: input.threadId }
-              : { threadId: input.threadId, runId: latestDone.id },
+          sourcePoint: input.sourcePoint ?? { type: "run", runId: activeRun.id },
+          parentContextTokens: parentContextTokensFromTurn(settledTurn),
+          canonicalSourcePoint: { threadId: input.threadId, runId: activeRun.id },
         });
         return {
           sourceThreadId: input.threadId,
@@ -680,193 +821,290 @@ const make = Effect.gen(function* () {
         };
       }
 
-      if (attempt < MAX_STEER_START_RETRIES) {
-        yield* Effect.sleep(`${STEER_RETRY_DELAY_MS} millis`);
+      const yieldCommandId = CommandId.make(yield* nextToken("cache-fork:yield"));
+      const yieldMessageId = MessageId.make(yield* nextToken("cache-fork:yield-msg"));
+
+      // Send the yield steer; retry briefly if the active turn is still in
+      // `preparing`/`starting` before transitioning to `running`.
+      let steerSent = false;
+      for (let attempt = 0; attempt <= MAX_STEER_START_RETRIES; attempt += 1) {
+        const steerExit = yield* Effect.exit(
+          threads.sendToThread({
+            projectId: sourceThread.projectId,
+            commandId:
+              attempt === 0 ? yieldCommandId : CommandId.make(`${yieldCommandId}:retry-${attempt}`),
+            threadId: input.threadId,
+            messageId: yieldMessageId,
+            text: YIELD_TO_FORK_PROMPT,
+            attachments: [],
+            mode: "steer",
+            createdBy: "system",
+            creationSource: "server",
+          }),
+        );
+
+        if (Exit.isSuccess(steerExit)) {
+          steerSent = true;
+          break;
+        }
+
+        const failure = steerExit.cause;
+        if (Cause.hasInterruptsOnly(failure)) {
+          return yield* Effect.interrupt;
+        }
+        const squashed = Cause.squash(failure);
+        if (!isNoSteerableRunError(squashed)) {
+          return yield* new CachePreservingForkError({
+            code: "yield_failed",
+            sourceThreadId: input.threadId,
+            targetThreadId,
+            message: `Could not steer busy ${driverLabel} thread ${input.threadId} to yield: ${errorMessage(squashed)}`,
+            cause: failure,
+          });
+        }
+
+        // Check whether the active run finished on its own between our check and steer.
+        const rechecked = yield* loadSourceState(input.threadId);
+        const stillActive = rechecked.runs.findLast(isActiveRun);
+        if (stillActive === undefined) {
+          const preferredAccount = yield* resolvePreferredAccount(input.threadId);
+          const latestDone = latestForkableRun(rechecked.runs);
+          const latestTurn = latestProviderTurnForAttempt(
+            rechecked.providerTurns,
+            latestDone?.activeAttemptId,
+          );
+          const forkResult = yield* executeForkAndOptionalStart({
+            input,
+            sourceThread: rechecked.thread,
+            targetThreadId,
+            forkKind,
+            driver,
+            preferredAccount,
+            sourcePoint: input.sourcePoint ?? { type: "latest_stable" },
+            parentContextTokens: parentContextTokensFromTurn(latestTurn),
+            canonicalSourcePoint:
+              latestDone === undefined
+                ? { threadId: input.threadId }
+                : { threadId: input.threadId, runId: latestDone.id },
+          });
+          return {
+            sourceThreadId: input.threadId,
+            targetThreadId,
+            transferId: forkResult.transferId,
+            forkKind,
+            driver,
+            strategy: "idle_direct",
+            sourceWasBusy: false,
+            preferredAccount,
+            yieldedRunId: null,
+            resumedMainThread: false,
+            continueSkippedReason: "not_yielded",
+            initialRunId: forkResult.initialRunId,
+          };
+        }
+
+        if (attempt < MAX_STEER_START_RETRIES) {
+          yield* Effect.sleep(`${STEER_RETRY_DELAY_MS} millis`);
+        }
       }
-    }
 
-    if (!steerSent) {
-      return yield* new CachePreservingForkError({
-        code: "yield_timeout",
-        sourceThreadId: input.threadId,
-        targetThreadId,
-        message: `Busy Antigravity run ${activeRun.id} never became steerable before yield retry limit.`,
-      });
-    }
+      if (!steerSent) {
+        return yield* new CachePreservingForkError({
+          code: "yield_timeout",
+          sourceThreadId: input.threadId,
+          targetThreadId,
+          message: `Busy ${driverLabel} run ${activeRun.id} never became steerable before yield retry limit.`,
+        });
+      }
 
-    // Wait (with bounded timeout) for the active turn to yield/settle.
-    const waited = yield* threads
-      .waitForThread({
-        projectId: sourceThread.projectId,
-        threadId: input.threadId,
-        runId: activeRun.id,
-        timeoutMs: yieldTimeoutMs,
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new CachePreservingForkError({
-              code: "internal",
-              sourceThreadId: input.threadId,
-              targetThreadId,
-              message: `Failed while waiting for Antigravity turn ${activeRun.id} to yield: ${errorMessage(cause)}`,
-              cause,
-            }),
-        ),
+      // Wait (with bounded timeout) for the active turn to yield/settle.
+      const waited = yield* threads
+        .waitForThread({
+          projectId: sourceThread.projectId,
+          threadId: input.threadId,
+          runId: activeRun.id,
+          timeoutMs: yieldTimeoutMs,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new CachePreservingForkError({
+                code: "internal",
+                sourceThreadId: input.threadId,
+                targetThreadId,
+                message: `Failed while waiting for ${driverLabel} turn ${activeRun.id} to yield: ${errorMessage(cause)}`,
+                cause,
+              }),
+          ),
+        );
+
+      if (waited.timedOut) {
+        yield* Effect.logWarning("Timed out waiting for active turn to yield for fork", {
+          sourceThreadId: input.threadId,
+          driver,
+          activeRunId: activeRun.id,
+          yieldTimeoutMs,
+          fallbackOnYieldTimeout: input.fallbackOnYieldTimeout === true,
+        });
+
+        if (input.fallbackOnYieldTimeout === true) {
+          const preferredAccount = yield* resolvePreferredAccount(input.threadId);
+          const latestRecords = yield* loadSourceState(input.threadId);
+          const fallbackSourceRun = latestForkableRun(latestRecords.runs);
+          const fallbackTurn = latestProviderTurnForAttempt(
+            latestRecords.providerTurns,
+            fallbackSourceRun?.activeAttemptId,
+          );
+          const forkResult = yield* executeForkAndOptionalStart({
+            input,
+            sourceThread: latestRecords.thread,
+            targetThreadId,
+            forkKind,
+            driver,
+            preferredAccount,
+            sourcePoint:
+              input.sourcePoint ??
+              (fallbackSourceRun === undefined
+                ? { type: "latest_stable" }
+                : { type: "run", runId: fallbackSourceRun.id }),
+            parentContextTokens: parentContextTokensFromTurn(fallbackTurn),
+            canonicalSourcePoint:
+              fallbackSourceRun === undefined
+                ? { threadId: input.threadId }
+                : { threadId: input.threadId, runId: fallbackSourceRun.id },
+          });
+          return {
+            sourceThreadId: input.threadId,
+            targetThreadId,
+            transferId: forkResult.transferId,
+            forkKind,
+            driver,
+            strategy: yieldResultStrategy(driver, "timeout_fallback"),
+            sourceWasBusy: true,
+            preferredAccount,
+            yieldedRunId: null,
+            resumedMainThread: false,
+            continueSkippedReason: "yield_not_completed",
+            initialRunId: forkResult.initialRunId,
+          };
+        }
+
+        return yield* new CachePreservingForkError({
+          code: "yield_timeout",
+          sourceThreadId: input.threadId,
+          targetThreadId,
+          message: `Timed out after ${yieldTimeoutMs}ms waiting for ${driverLabel} thread ${input.threadId} (run ${activeRun.id}) to yield before fork.`,
+        });
+      }
+
+      const settledRun = waited.run ?? activeRun;
+      if (settledRun.status === "interrupted" || settledRun.status === "cancelled") {
+        return yield* new CachePreservingForkError({
+          code: "yield_interrupted",
+          sourceThreadId: input.threadId,
+          targetThreadId,
+          message: `${driverLabel} run ${settledRun.id} was ${settledRun.status} while yielding for fork; aborting fork and skipping continue.`,
+        });
+      }
+      if (settledRun.status !== "completed" && settledRun.status !== "waiting") {
+        return yield* new CachePreservingForkError({
+          code: "yield_failed",
+          sourceThreadId: input.threadId,
+          targetThreadId,
+          message: `${driverLabel} run ${settledRun.id} ended with status "${settledRun.status}" while yielding for fork; skipping continue.`,
+        });
+      }
+
+      // The agent yielded cleanly at our request. From this point on, even if forking fails or
+      // the caller interrupts us, we MUST check for overrides and send "continue" so the user's
+      // main thread is never left stranded waiting for resumption.
+      let continueHandled = false;
+      let resumeResult: {
+        readonly resumedMainThread: boolean;
+        readonly continueSkippedReason: CachePreservingForkContinueSkipReason | null;
+      } = {
+        resumedMainThread: false,
+        continueSkippedReason: null,
+      };
+
+      const ensureResumeIfStillNeeded = Effect.uninterruptible(
+        Effect.suspend(() => {
+          if (continueHandled) return Effect.void;
+          continueHandled = true;
+          return maybeSendContinueToMainThread({
+            sourceThreadId: input.threadId,
+            projectId: sourceThread.projectId,
+            yieldedRun: settledRun,
+            yieldMessageId,
+            baselineUserMessageIds,
+          }).pipe(
+            Effect.tap((outcome) =>
+              Effect.sync(() => {
+                resumeResult = outcome;
+              }),
+            ),
+            Effect.asVoid,
+          );
+        }),
       );
 
-    if (waited.timedOut) {
-      yield* Effect.logWarning("Timed out waiting for Antigravity turn to yield for fork", {
-        sourceThreadId: input.threadId,
-        activeRunId: activeRun.id,
-        yieldTimeoutMs,
-        fallbackOnYieldTimeout: input.fallbackOnYieldTimeout === true,
-      });
-
-      if (input.fallbackOnYieldTimeout === true) {
+      return yield* Effect.gen(function* () {
         const preferredAccount = yield* resolvePreferredAccount(input.threadId);
-        const latestRecords = yield* loadSourceState(input.threadId);
-        const fallbackSourceRun = latestForkableRun(latestRecords.runs);
-        const fallbackTurn = latestProviderTurnForAttempt(
-          latestRecords.providerTurns,
-          fallbackSourceRun?.activeAttemptId,
+        const settledRecords = yield* loadSourceState(input.threadId);
+        const settledTurn = latestProviderTurnForAttempt(
+          settledRecords.providerTurns,
+          settledRun.activeAttemptId,
         );
+
+        // Dispatch `thread.fork` (and optional `initialPrompt`) BEFORE sending "continue" so the
+        // fork resolves against the clean idle turn boundary while `sourceBusy` is false.
         const forkResult = yield* executeForkAndOptionalStart({
           input,
-          sourceThread: latestRecords.thread,
+          sourceThread: settledRecords.thread,
           targetThreadId,
           forkKind,
           driver,
           preferredAccount,
-          sourcePoint:
-            input.sourcePoint ??
-            (fallbackSourceRun === undefined
-              ? { type: "latest_stable" }
-              : { type: "run", runId: fallbackSourceRun.id }),
-          parentContextTokens: parentContextTokensFromTurn(fallbackTurn),
-          canonicalSourcePoint:
-            fallbackSourceRun === undefined
-              ? { threadId: input.threadId }
-              : { threadId: input.threadId, runId: fallbackSourceRun.id },
+          sourcePoint: input.sourcePoint ?? { type: "run", runId: settledRun.id },
+          parentContextTokens: parentContextTokensFromTurn(settledTurn),
+          canonicalSourcePoint: { threadId: input.threadId, runId: settledRun.id },
         });
+
+        yield* ensureResumeIfStillNeeded;
+
+        const strategy = yieldResultStrategy(
+          driver,
+          resumeResult.resumedMainThread ? "continue" : "override",
+        );
+
         return {
           sourceThreadId: input.threadId,
           targetThreadId,
           transferId: forkResult.transferId,
           forkKind,
           driver,
-          strategy: "antigravity_yield_timeout_fallback",
+          strategy,
           sourceWasBusy: true,
           preferredAccount,
-          yieldedRunId: null,
-          resumedMainThread: false,
-          continueSkippedReason: "yield_not_completed",
+          yieldedRunId: settledRun.id,
+          resumedMainThread: resumeResult.resumedMainThread,
+          continueSkippedReason: resumeResult.continueSkippedReason,
           initialRunId: forkResult.initialRunId,
         };
-      }
+      }).pipe(Effect.ensuring(ensureResumeIfStillNeeded));
+    },
+  );
 
-      return yield* new CachePreservingForkError({
-        code: "yield_timeout",
-        sourceThreadId: input.threadId,
-        targetThreadId,
-        message: `Timed out after ${yieldTimeoutMs}ms waiting for Antigravity thread ${input.threadId} (run ${activeRun.id}) to yield before fork.`,
-      });
-    }
-
-    const settledRun = waited.run ?? activeRun;
-    if (settledRun.status === "interrupted" || settledRun.status === "cancelled") {
-      return yield* new CachePreservingForkError({
-        code: "yield_interrupted",
-        sourceThreadId: input.threadId,
-        targetThreadId,
-        message: `Antigravity run ${settledRun.id} was ${settledRun.status} while yielding for fork; aborting fork and skipping continue.`,
-      });
-    }
-    if (settledRun.status !== "completed" && settledRun.status !== "waiting") {
-      return yield* new CachePreservingForkError({
-        code: "yield_failed",
-        sourceThreadId: input.threadId,
-        targetThreadId,
-        message: `Antigravity run ${settledRun.id} ended with status "${settledRun.status}" while yielding for fork; skipping continue.`,
-      });
-    }
-
-    // The agent yielded cleanly at our request. From this point on, even if forking fails or
-    // the caller interrupts us, we MUST check for overrides and send "continue" so the user's
-    // main thread is never left stranded waiting for resumption.
-    let continueHandled = false;
-    let resumeResult: {
-      readonly resumedMainThread: boolean;
-      readonly continueSkippedReason: CachePreservingForkContinueSkipReason | null;
-    } = {
-      resumedMainThread: false,
-      continueSkippedReason: null,
-    };
-
-    const ensureResumeIfStillNeeded = Effect.uninterruptible(
-      Effect.suspend(() => {
-        if (continueHandled) return Effect.void;
-        continueHandled = true;
-        return maybeSendContinueToMainThread({
-          sourceThreadId: input.threadId,
-          projectId: sourceThread.projectId,
-          yieldedRun: settledRun,
-          yieldMessageId,
-          baselineUserMessageIds,
-        }).pipe(
-          Effect.tap((outcome) =>
-            Effect.sync(() => {
-              resumeResult = outcome;
-            }),
-          ),
-          Effect.asVoid,
-        );
-      }),
-    );
-
-    return yield* Effect.gen(function* () {
-      const preferredAccount = yield* resolvePreferredAccount(input.threadId);
-      const settledRecords = yield* loadSourceState(input.threadId);
-      const settledTurn = latestProviderTurnForAttempt(
-        settledRecords.providerTurns,
-        settledRun.activeAttemptId,
-      );
-
-      // Dispatch `thread.fork` (and optional `initialPrompt`) BEFORE sending "continue" so the
-      // fork resolves against the clean idle turn boundary while `sourceBusy` is false.
-      const forkResult = yield* executeForkAndOptionalStart({
-        input,
-        sourceThread: settledRecords.thread,
-        targetThreadId,
-        forkKind,
-        driver,
-        preferredAccount,
-        sourcePoint: input.sourcePoint ?? { type: "run", runId: settledRun.id },
-        parentContextTokens: parentContextTokensFromTurn(settledTurn),
-        canonicalSourcePoint: { threadId: input.threadId, runId: settledRun.id },
-      });
-
-      yield* ensureResumeIfStillNeeded;
-
-      const strategy: CachePreservingForkStrategy = resumeResult.resumedMainThread
-        ? "antigravity_yield_fork_continue"
-        : "antigravity_yield_fork_override_detected";
-
-      return {
-        sourceThreadId: input.threadId,
-        targetThreadId,
-        transferId: forkResult.transferId,
-        forkKind,
-        driver,
-        strategy,
-        sourceWasBusy: true,
-        preferredAccount,
-        yieldedRunId: settledRun.id,
-        resumedMainThread: resumeResult.resumedMainThread,
-        continueSkippedReason: resumeResult.continueSkippedReason,
-        initialRunId: forkResult.initialRunId,
-      };
-    }).pipe(Effect.ensuring(ensureResumeIfStillNeeded));
+  const resolveEffectiveBusyForkPolicy = Effect.fn(
+    "CachePreservingForkService.resolveEffectiveBusyForkPolicy",
+  )(function* (overridePolicy: CachePreservingForkInput["busyForkPolicy"]) {
+    const settingsPolicy = Option.isSome(serverSettings)
+      ? yield* serverSettings.value.getSettings.pipe(
+          Effect.map((current) => current.busyForkPolicy),
+          Effect.orElseSucceed(() => DEFAULT_BUSY_FORK_POLICY),
+        )
+      : DEFAULT_BUSY_FORK_POLICY;
+    return resolveBusyForkPolicy(settingsPolicy, overridePolicy);
   });
 
   const forkPreservingCache: CachePreservingForkServiceShape["forkPreservingCache"] = Effect.fn(
@@ -929,21 +1167,35 @@ const make = Effect.gen(function* () {
           };
         }
 
-        // Busy path: consult session capabilities and verified harness support.
+        // Busy path: apply ServerSettings busyForkPolicy + per-call overrides and freshness metrics.
+        const effectivePolicy = yield* resolveEffectiveBusyForkPolicy(input.busyForkPolicy);
         const activeSession = records.providerSessions.find(
           (session) =>
             session.id === activeProviderThread?.providerSessionId &&
             session.providerInstanceId === sourceThread.providerInstanceId,
         );
-        const route = decideBusyForkExecutionRoute({
+        const canForkWhileSourceRunning = resolveCanForkWhileSourceRunning({
           driver,
           capabilities: activeSession?.capabilities,
           hasNativeTurnBoundary: latestDoneTurn?.nativeTurnRef != null,
           hasForkableSourceRun: latestDone !== undefined,
         });
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const activeTurnAgeMs = computeActiveTurnAgeMs(activeRun, nowMs);
+        const estimatedNewTokens = estimateActiveTurnNewTokens(records, activeRun);
+        const route = decideBusyForkExecutionRoute({
+          providerDriver: driver,
+          canForkWhileSourceRunning,
+          sourceBusy: true,
+          strategy: input.busyForkStrategy ?? effectivePolicy.defaultStrategy,
+          policy: effectivePolicy,
+          activeTurnAgeMs,
+          estimatedNewTokens,
+          allowPortableFallback: input.allowPortableFallback,
+        });
 
-        if (route === "antigravity_yield_workaround") {
-          return yield* forkBusyAntigravityViaYieldWorkaround({
+        if (route === "yield_then_fork") {
+          return yield* forkBusyThreadViaYield({
             input,
             targetThreadId,
             forkKind,
@@ -953,8 +1205,8 @@ const make = Effect.gen(function* () {
           });
         }
 
-        // Codex, Claude Code, and any future mid-turn-capable harness fork directly from the
-        // latest completed turn boundary without disrupting the running turn.
+        // Direct busy fork (`direct_busy` on mid-turn-capable providers, or explicit
+        // `direct_busy_portable_fallback` when opted in).
         const preferredAccount = yield* resolvePreferredAccount(input.threadId);
         const directSourcePoint: OrchestrationV2ThreadForkSourcePoint =
           input.sourcePoint ??
@@ -982,7 +1234,10 @@ const make = Effect.gen(function* () {
           transferId: forkResult.transferId,
           forkKind,
           driver,
-          strategy: "busy_native_direct" as const,
+          strategy:
+            route === "direct_busy_portable_fallback"
+              ? ("busy_portable_fallback" as const)
+              : ("busy_native_direct" as const),
           sourceWasBusy: true,
           preferredAccount,
           yieldedRunId: null,

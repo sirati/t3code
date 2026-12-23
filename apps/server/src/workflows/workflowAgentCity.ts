@@ -1,5 +1,6 @@
 // Durable workflow DSL helpers for thread forking, on-demand compaction,
 // context-preserving recurrent fork loops, and postbox-triaged messaging.
+import type { BusyForkPolicy, BusyForkStrategy } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -49,6 +50,8 @@ export interface ForkStepOptions {
       };
   readonly sideChat?: boolean;
   readonly model?: AgentModel;
+  readonly busyForkStrategy?: BusyForkStrategy;
+  readonly busyForkPolicy?: Partial<BusyForkPolicy>;
 }
 
 /**
@@ -90,6 +93,8 @@ export const fork = Effect.fn("workflow.fork")(function* (
         ...compactConfig,
         sideChat: options.sideChat,
         model: options.model,
+        busyForkStrategy: options.busyForkStrategy,
+        busyForkPolicy: options.busyForkPolicy,
       });
     }),
   );
@@ -135,6 +140,8 @@ export interface ForkLoopStepOptions {
   readonly reflectionPrompt?: string;
   readonly title?: string;
   readonly model?: AgentModel;
+  readonly busyForkStrategy?: BusyForkStrategy;
+  readonly busyForkPolicy?: Partial<BusyForkPolicy>;
 }
 
 /**
@@ -164,6 +171,8 @@ export const forkLoop = Effect.fn("workflow.forkLoop")(function* (
         reflectionPrompt: options.reflectionPrompt,
         title: options.title,
         model: options.model,
+        busyForkStrategy: options.busyForkStrategy,
+        busyForkPolicy: options.busyForkPolicy,
       });
     }),
   );
@@ -176,6 +185,8 @@ export interface PostboxStepOptions {
   readonly subject?: string;
   readonly body: string;
   readonly bypassTriage?: boolean;
+  readonly busyForkStrategy?: BusyForkStrategy;
+  readonly busyForkPolicy?: Partial<BusyForkPolicy>;
 }
 
 /**
@@ -211,6 +222,8 @@ export const postbox = Effect.fn("workflow.postbox")(function* (
         subject: options.subject,
         body: options.body,
         bypassTriage: options.bypassTriage,
+        busyForkStrategy: options.busyForkStrategy,
+        busyForkPolicy: options.busyForkPolicy,
       });
     }),
   );

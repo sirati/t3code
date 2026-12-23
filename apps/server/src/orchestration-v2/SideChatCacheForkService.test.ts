@@ -1,8 +1,10 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  type BusyForkPolicy,
   CommandId,
   ContextTransferId,
+  DEFAULT_SERVER_SETTINGS,
   EventId,
   MessageId,
   NodeId,
@@ -14,6 +16,7 @@ import {
   ProviderTurnId,
   RunAttemptId,
   RunId,
+  TurnItemId,
   type OrchestrationV2AppThread,
   type OrchestrationV2ContextTransfer,
   type OrchestrationV2ConversationMessage,
@@ -26,6 +29,7 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2StoredEvent,
+  type OrchestrationV2TurnItem,
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
@@ -45,6 +49,9 @@ import * as TestClock from "effect/testing/TestClock";
 import {
   ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT,
   ANTIGRAVITY_YIELD_TO_FORK_PROMPT,
+  DEFAULT_BUSY_FORK_POLICY,
+  RESUME_AFTER_FORK_PROMPT,
+  YIELD_TO_FORK_PROMPT,
 } from "../../../../packages/contracts/src/forkCacheMonitor.ts";
 const TURN_COMPLETION_VERIFIER_THREAD_ID_PREFIX = "t3-verifier:";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
@@ -54,6 +61,7 @@ import {
   makeCliproxyAccountPinStore,
 } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapterSupport.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EventSink from "./EventSink.ts";
@@ -87,6 +95,7 @@ interface MutableThreadRecord {
   providerTurns: Array<OrchestrationV2ProviderTurn>;
   providerSessions: Array<OrchestrationV2ProviderSession>;
   messages: Array<OrchestrationV2ConversationMessage>;
+  turnItems: Array<OrchestrationV2TurnItem>;
   contextTransfers: Array<OrchestrationV2ContextTransfer>;
   runtimeRequests: Array<OrchestrationV2RuntimeRequest>;
 }
@@ -141,6 +150,11 @@ function makeHarness(options: {
   readonly autoBindNativeFork?: boolean;
   readonly failParentSteer?: boolean;
   readonly failReanchorWrite?: boolean;
+  readonly activeRunStartedAt?: DateTime.Utc;
+  readonly completedTurnTokenUsage?: OrchestrationV2ProviderTurn["tokenUsage"];
+  readonly activeTurnTokenUsage?: OrchestrationV2ProviderTurn["tokenUsage"];
+  readonly sourceTurnItems?: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly busyForkPolicySettings?: Partial<BusyForkPolicy>;
   readonly onParentSteer?: (
     ctx: {
       readonly sourceRecord: MutableThreadRecord;
@@ -213,6 +227,7 @@ function makeHarness(options: {
     completedAt: NOW,
   };
 
+  const activeRunStartedAt = options.activeRunStartedAt ?? NOW;
   const activeRun: OrchestrationV2Run = {
     id: activeRunId,
     threadId: sourceThreadId,
@@ -229,8 +244,8 @@ function makeHarness(options: {
     queuePosition: null,
     checkpointId: null,
     contextHandoffId: null,
-    requestedAt: NOW,
-    startedAt: NOW,
+    requestedAt: activeRunStartedAt,
+    startedAt: activeRunStartedAt,
     completedAt: null,
   };
 
@@ -252,29 +267,38 @@ function makeHarness(options: {
     providerTurnId: ProviderTurnId.make(`pturn:${run.id}`),
     reason: "initial",
     status: run.status === "completed" ? "completed" : "running",
-    startedAt: NOW,
+    startedAt: run.startedAt ?? NOW,
     completedAt: run.status === "completed" ? NOW : null,
   }));
 
-  const sourceProviderTurns: Array<OrchestrationV2ProviderTurn> = sourceRuns.map((run) => ({
-    id: ProviderTurnId.make(`pturn:${run.id}`),
-    providerThreadId,
-    nodeId: run.rootNodeId!,
-    runAttemptId: run.activeAttemptId!,
-    nativeTurnRef: { driver, nativeId: `native-turn-${run.ordinal}`, strength: "strong" },
-    ordinal: run.ordinal,
-    status: run.status === "completed" ? "completed" : "running",
-    startedAt: NOW,
-    completedAt: run.status === "completed" ? NOW : null,
-    turnTokenUsage: {
-      usageScope: "main_agent",
-      usageStatus: "complete",
-      hasSubagents: false,
-      inputTokens: 20_000 + run.ordinal * 4_000,
-      cachedInputTokens: 16_000,
-      outputTokens: 350,
-    },
-  }));
+  const sourceProviderTurns: Array<OrchestrationV2ProviderTurn> = sourceRuns.map((run) => {
+    const tokenUsage =
+      run.id === activeRunId
+        ? options.activeTurnTokenUsage
+        : run.id === completedRunId
+          ? options.completedTurnTokenUsage
+          : undefined;
+    return {
+      id: ProviderTurnId.make(`pturn:${run.id}`),
+      providerThreadId,
+      nodeId: run.rootNodeId!,
+      runAttemptId: run.activeAttemptId!,
+      nativeTurnRef: { driver, nativeId: `native-turn-${run.ordinal}`, strength: "strong" },
+      ordinal: run.ordinal,
+      status: run.status === "completed" ? "completed" : "running",
+      startedAt: run.startedAt ?? NOW,
+      completedAt: run.status === "completed" ? NOW : null,
+      ...(tokenUsage === undefined ? {} : { tokenUsage }),
+      turnTokenUsage: {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 20_000 + run.ordinal * 4_000,
+        cachedInputTokens: 16_000,
+        outputTokens: 350,
+      },
+    };
+  });
 
   const sourceMessages: Array<OrchestrationV2ConversationMessage> = sourceRuns.map((run) => ({
     id: run.userMessageId,
@@ -377,6 +401,7 @@ function makeHarness(options: {
       },
     ],
     messages: sourceMessages,
+    turnItems: [...(options.sourceTurnItems ?? [])],
     contextTransfers: [],
     runtimeRequests: [],
   };
@@ -474,6 +499,7 @@ function makeHarness(options: {
       providerTurns: [],
       providerSessions: [],
       messages: [],
+      turnItems: [],
       contextTransfers: opts.nonSideChat ? [] : [pendingTransfer],
       runtimeRequests: [],
     };
@@ -604,6 +630,7 @@ function makeHarness(options: {
           providerTurns: [...record.providerTurns],
           providerSessions: [...record.providerSessions],
           messages: [...record.messages],
+          turnItems: [...record.turnItems],
           contextTransfers: [...record.contextTransfers],
           runtimeRequests: [...record.runtimeRequests],
         });
@@ -977,6 +1004,19 @@ function makeHarness(options: {
       notifications: Stream.empty,
     } satisfies ForkCacheMonitor.ForkCacheMonitorShape;
 
+    const settingsLayer =
+      options.busyForkPolicySettings === undefined
+        ? Layer.empty
+        : Layer.succeed(ServerSettings.ServerSettingsService, {
+            getSettings: Effect.succeed({
+              ...DEFAULT_SERVER_SETTINGS,
+              busyForkPolicy: {
+                ...DEFAULT_BUSY_FORK_POLICY,
+                ...options.busyForkPolicySettings,
+              },
+            }),
+          } as unknown as ServerSettings.ServerSettingsService["Service"]);
+
     const deps = Layer.mergeAll(
       Layer.succeed(Orchestrator.OrchestratorV2, orchestratorStub),
       Layer.succeed(EventSink.EventSinkV2, eventSinkStub),
@@ -984,6 +1024,7 @@ function makeHarness(options: {
       Layer.succeed(ProviderRegistry.ProviderRegistry, providerRegistryStub),
       Layer.succeed(ForkCacheMonitor.ForkCacheMonitor, monitorStub),
       Layer.succeed(CliproxyAccountPinStore, pinStore),
+      settingsLayer,
       Layer.succeed(
         SideChatCacheForkService.SideChatCacheForkConfigOverride,
         options.configOverride,
@@ -1276,6 +1317,122 @@ describe("SideChatCacheForkService", () => {
       sourceDriver: ProviderDriverKind.make("codex"),
     });
     expect(busyCodex).toEqual({ action: "passthrough", reason: "busy_native_supported" });
+
+    // Busy Claude over >= 20m age -> yield_and_fork under default "auto" policy
+    const agedClaude = SideChatCacheForkService.evaluateSideChatCacheForkNeed({
+      thread: {
+        ...baseSideThread,
+        providerInstanceId: claudeInstance,
+        modelSelection: { instanceId: claudeInstance, model: "claude-sonnet" },
+      },
+      targetRuns: [],
+      contextTransfers: [{ ...transfer, sourceProviderInstanceId: claudeInstance }],
+      targetModelSelection: { instanceId: claudeInstance, model: "claude-sonnet" },
+      sourceThread: { ...baseSourceThread, providerInstanceId: claudeInstance },
+      sourceRuns: [
+        { ...run1, providerInstanceId: claudeInstance },
+        { ...run2Running, providerInstanceId: claudeInstance },
+      ],
+      sourceProviderThreads: [
+        {
+          ...agyProviderThread,
+          providerInstanceId: claudeInstance,
+          driver: ProviderDriverKind.make("claudeAgent"),
+        },
+      ],
+      sourceProviderTurns: [],
+      sourceAttempts: [],
+      sourceProviderSessions: [
+        {
+          ...agySession,
+          providerInstanceId: claudeInstance,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          capabilities: ClaudeProviderCapabilities,
+        },
+      ],
+      sourceDriver: ProviderDriverKind.make("claudeAgent"),
+      nowMs: DateTime.toEpochMillis(NOW) + 25 * 60 * 1000,
+    });
+    expect(agedClaude.action).toBe("yield_and_fork");
+
+    // Busy Codex over >= 4k live token delta (even at 1m) -> yield_and_fork under "auto",
+    // but explicit "last_completed_turn" stays instant passthrough (busy_native_supported).
+    const heavyCodexBase = {
+      thread: {
+        ...baseSideThread,
+        providerInstanceId: codexInstance,
+        modelSelection: { instanceId: codexInstance, model: "gpt-5" },
+      },
+      targetRuns: [],
+      contextTransfers: [{ ...transfer, sourceProviderInstanceId: codexInstance }],
+      targetModelSelection: { instanceId: codexInstance, model: "gpt-5" },
+      sourceThread: { ...baseSourceThread, providerInstanceId: codexInstance },
+      sourceRuns: [
+        { ...run1, providerInstanceId: codexInstance },
+        { ...run2Running, providerInstanceId: codexInstance },
+      ],
+      sourceProviderThreads: [
+        {
+          ...agyProviderThread,
+          providerInstanceId: codexInstance,
+          driver: ProviderDriverKind.make("codex"),
+        },
+      ],
+      sourceProviderTurns: [
+        {
+          id: ProviderTurnId.make("pturn:1"),
+          providerThreadId: ptId,
+          nodeId: NodeId.make("node:1"),
+          runAttemptId: RunAttemptId.make("att:1"),
+          nativeTurnRef: {
+            driver: ProviderDriverKind.make("codex"),
+            nativeId: "turn-1",
+            strength: "strong" as const,
+          },
+          ordinal: 1,
+          status: "completed" as const,
+          startedAt: NOW,
+          completedAt: NOW,
+          tokenUsage: { usedTokens: 12_000, updatedAt: "2026-12-23T10:28:00.000Z" },
+        },
+        {
+          id: ProviderTurnId.make("pturn:2"),
+          providerThreadId: ptId,
+          nodeId: NodeId.make("node:2"),
+          runAttemptId: RunAttemptId.make("att:2"),
+          nativeTurnRef: {
+            driver: ProviderDriverKind.make("codex"),
+            nativeId: "turn-2",
+            strength: "strong" as const,
+          },
+          ordinal: 2,
+          status: "running" as const,
+          startedAt: NOW,
+          completedAt: null,
+          tokenUsage: { usedTokens: 16_500, updatedAt: "2026-12-23T10:31:00.000Z" },
+        },
+      ],
+      sourceAttempts: [],
+      sourceProviderSessions: [
+        {
+          ...agySession,
+          providerInstanceId: codexInstance,
+          driver: ProviderDriverKind.make("codex"),
+          capabilities: CodexProviderCapabilities,
+        },
+      ],
+      sourceDriver: ProviderDriverKind.make("codex"),
+      nowMs: DateTime.toEpochMillis(NOW) + 60 * 1000,
+    };
+    expect(SideChatCacheForkService.evaluateSideChatCacheForkNeed(heavyCodexBase).action).toBe(
+      "yield_and_fork",
+    );
+    expect(
+      SideChatCacheForkService.evaluateSideChatCacheForkNeed({
+        ...heavyCodexBase,
+        busyForkStrategy: "last_completed_turn",
+      }),
+    ).toEqual({ action: "passthrough", reason: "busy_native_supported" });
 
     // Verifier thread -> passthrough
     const verifier = SideChatCacheForkService.evaluateSideChatCacheForkNeed({
@@ -2145,6 +2302,129 @@ describe("SideChatCacheForkService", () => {
         expect(outcome.yieldedRunId).toBe(harness.activeRunId);
         expect(outcome.reanchoredSourceRunId).toBe(harness.activeRunId);
         expect(outcome.resumedMainThread).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "honors ServerSettings.busyForkPolicy on busy Claude and Codex /side threads (yields over 20m or 4k tokens, stays instant for short turns or last_completed_turn)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(NOW));
+
+        // 1. Busy 6-hour Claude turn under default "auto" -> yields, re-anchors to yielded turn, binds, and sends "continue"
+        const sixHoursAgo = DateTime.makeUnsafe("2026-12-23T04:30:00.000Z");
+        const longClaudeHarness = yield* makeHarness({
+          driver: "claudeAgent",
+          busy: true,
+          activeRunStartedAt: sixHoursAgo,
+          busyForkPolicySettings: { defaultStrategy: "auto" },
+        });
+        const cmd1 = makeMessageDispatchCommand({ threadId: longClaudeHarness.sideChatThreadId });
+        const out1 = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) =>
+            svc.dispatchMessageWithOutcome(cmd1, () => longClaudeHarness.dispatchInnerFor(cmd1)),
+        ).pipe(Effect.provide(longClaudeHarness.layer));
+
+        expect(out1.strategy).toBe("yield_fork_continue");
+        expect(out1.yieldedRunId).toBe(longClaudeHarness.activeRunId);
+        expect(out1.reanchoredSourceRunId).toBe(longClaudeHarness.activeRunId);
+        expect(out1.resumedMainThread).toBe(true);
+        expect(longClaudeHarness.timeline.map((e) => e.kind)).toEqual([
+          "parent_steer",
+          "reanchor_write",
+          "side_chat_dispatch",
+          "side_chat_native_bind",
+          "parent_continue",
+        ]);
+        expect(longClaudeHarness.timeline[0]?.detail).toMatchObject({
+          text: YIELD_TO_FORK_PROMPT,
+        });
+        expect(longClaudeHarness.timeline[4]?.detail).toMatchObject({
+          text: RESUME_AFTER_FORK_PROMPT,
+        });
+
+        // 2. Busy Codex turn at 1m age with >= 4k estimated tokens via turnItems fallback -> yields under "auto"
+        const oneMinuteAgo = DateTime.makeUnsafe("2026-12-23T10:29:00.000Z");
+        const heavyCodexHarness = yield* makeHarness({
+          driver: "codex",
+          busy: true,
+          activeRunStartedAt: oneMinuteAgo,
+          busyForkPolicySettings: { defaultStrategy: "auto" },
+          sourceTurnItems: [
+            {
+              id: TurnItemId.make("item:heavy-codex"),
+              threadId: ThreadId.make("thread:codex-parent"),
+              runId: RunId.make("run:parent-2"),
+              nodeId: NodeId.make("node:parent-2"),
+              providerThreadId: ProviderThreadId.make("pt:thread:codex-parent"),
+              providerTurnId: ProviderTurnId.make("pturn:run:parent-2"),
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: null,
+              type: "command_execution",
+              input: "pnpm test",
+              output: "x".repeat(16_400),
+              startedAt: oneMinuteAgo,
+              completedAt: NOW,
+              updatedAt: NOW,
+            },
+          ],
+        });
+        const cmd2 = makeMessageDispatchCommand({ threadId: heavyCodexHarness.sideChatThreadId });
+        const out2 = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) =>
+            svc.dispatchMessageWithOutcome(cmd2, () => heavyCodexHarness.dispatchInnerFor(cmd2)),
+        ).pipe(Effect.provide(heavyCodexHarness.layer));
+
+        expect(out2.strategy).toBe("yield_fork_continue");
+        expect(out2.yieldedRunId).toBe(heavyCodexHarness.activeRunId);
+        expect(out2.resumedMainThread).toBe(true);
+
+        // 3. Same 6-hour Claude turn with busyForkPolicy.defaultStrategy = "last_completed_turn" -> instant passthrough
+        const lastCompletedHarness = yield* makeHarness({
+          driver: "claudeAgent",
+          busy: true,
+          activeRunStartedAt: sixHoursAgo,
+          busyForkPolicySettings: { defaultStrategy: "last_completed_turn" },
+        });
+        const cmd3 = makeMessageDispatchCommand({
+          threadId: lastCompletedHarness.sideChatThreadId,
+        });
+        const out3 = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) =>
+            svc.dispatchMessageWithOutcome(cmd3, () => lastCompletedHarness.dispatchInnerFor(cmd3)),
+        ).pipe(Effect.provide(lastCompletedHarness.layer));
+
+        expect(out3.strategy).toBe("passthrough");
+        expect(out3.skipReason).toBe("busy_native_supported");
+        expect(lastCompletedHarness.timeline.some((e) => e.kind === "parent_steer")).toBe(false);
+
+        // 4. Brand-new short Codex turn with busyForkPolicy.defaultStrategy = "yield_current_turn" -> yields
+        const forceYieldCodexHarness = yield* makeHarness({
+          driver: "codex",
+          busy: true,
+          activeRunStartedAt: NOW,
+          busyForkPolicySettings: { defaultStrategy: "yield_current_turn" },
+        });
+        const cmd4 = makeMessageDispatchCommand({
+          threadId: forceYieldCodexHarness.sideChatThreadId,
+        });
+        const out4 = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) =>
+            svc.dispatchMessageWithOutcome(cmd4, () =>
+              forceYieldCodexHarness.dispatchInnerFor(cmd4),
+            ),
+        ).pipe(Effect.provide(forceYieldCodexHarness.layer));
+
+        expect(out4.strategy).toBe("yield_fork_continue");
+        expect(out4.yieldedRunId).toBe(forceYieldCodexHarness.activeRunId);
+        expect(out4.resumedMainThread).toBe(true);
       }),
   );
 });

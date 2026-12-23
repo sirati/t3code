@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
@@ -24,16 +25,56 @@ export const FORK_CACHE_MONITOR_MIN_RATIO_ENV = "T3CODE_FORK_CACHE_MONITOR_MIN_R
 export const FORK_CACHE_DIAGNOSTIC_LOG_FILENAME = "fork-cache-monitor.ndjson";
 
 /**
- * Exact yield steer prompt sent to a busy Antigravity thread under the temporary
- * yield-to-fork workaround so the agent ends its turn cleanly without aborting work.
+ * Exact yield steer prompt sent to a busy thread when performing a cache-preserving
+ * yield-to-fork so the agent ends its turn cleanly without aborting work.
  */
 export const ANTIGRAVITY_YIELD_TO_FORK_PROMPT =
   "Please yield (end your turn) now. This is not a stop command, do not cancel or abort anything, everything will proceed as if you never were interrupted and you are to continue unless the next message says otherwise. you will receive 'continue' if you are to continue as if this never happened.";
 
-/** Resume message sent after a clean Antigravity yield-to-fork when no override message arrived. */
+/** Provider-agnostic alias for the gentle yield steer prompt used before a busy head fork. */
+export const YIELD_TO_FORK_PROMPT = ANTIGRAVITY_YIELD_TO_FORK_PROMPT;
+
+/** Resume message sent after a clean yield-to-fork when no override message arrived. */
 export const ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT = "continue";
 
+/** Provider-agnostic alias for the resume prompt sent after a clean yield-to-fork. */
+export const RESUME_AFTER_FORK_PROMPT = ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT;
+
 export const DEFAULT_ANTIGRAVITY_YIELD_TIMEOUT_MS = 60_000;
+export const DEFAULT_BUSY_YIELD_TIMEOUT_MS = DEFAULT_ANTIGRAVITY_YIELD_TIMEOUT_MS;
+
+export const BusyForkStrategy = Schema.Literals([
+  "auto",
+  "yield_current_turn",
+  "last_completed_turn",
+]);
+export type BusyForkStrategy = typeof BusyForkStrategy.Type;
+
+export const DEFAULT_BUSY_FORK_STRATEGY: BusyForkStrategy = "auto";
+export const DEFAULT_BUSY_FORK_MAX_NEW_TOKENS = 4_000;
+export const DEFAULT_BUSY_FORK_MAX_AGE_MS = 20 * 60 * 1000;
+
+export const BusyForkPolicy = Schema.Struct({
+  defaultStrategy: BusyForkStrategy.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_BUSY_FORK_STRATEGY)),
+  ),
+  maxNewTokensForDirectFork: NonNegativeInt.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_BUSY_FORK_MAX_NEW_TOKENS)),
+  ),
+  maxActiveTurnAgeMsForDirectFork: NonNegativeInt.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_BUSY_FORK_MAX_AGE_MS)),
+  ),
+});
+export type BusyForkPolicy = typeof BusyForkPolicy.Type;
+
+export const DEFAULT_BUSY_FORK_POLICY: BusyForkPolicy = Schema.decodeSync(BusyForkPolicy)({});
+
+export const BusyForkPolicyPatch = Schema.Struct({
+  defaultStrategy: Schema.optionalKey(BusyForkStrategy),
+  maxNewTokensForDirectFork: Schema.optionalKey(NonNegativeInt),
+  maxActiveTurnAgeMsForDirectFork: Schema.optionalKey(NonNegativeInt),
+});
+export type BusyForkPolicyPatch = typeof BusyForkPolicyPatch.Type;
 
 export const ForkKind = Schema.Literals([
   "side_chat",
@@ -209,6 +250,10 @@ export type ForkCacheDiagnosticsQuery = typeof ForkCacheDiagnosticsQuery.Type;
 export const CachePreservingForkStrategy = Schema.Literals([
   "idle_direct",
   "busy_native_direct",
+  "busy_portable_fallback",
+  "yield_fork_continue",
+  "yield_fork_override_detected",
+  "yield_timeout_fallback",
   "antigravity_yield_fork_continue",
   "antigravity_yield_fork_override_detected",
   "antigravity_yield_timeout_fallback",
@@ -238,6 +283,9 @@ export const CachePreservingForkInput = Schema.Struct({
   creationSource: Schema.optionalKey(OrchestrationV2CreationSource),
   yieldTimeoutMs: Schema.optionalKey(PositiveInt),
   fallbackOnYieldTimeout: Schema.optionalKey(Schema.Boolean),
+  busyForkStrategy: Schema.optionalKey(BusyForkStrategy),
+  busyForkPolicy: Schema.optionalKey(BusyForkPolicyPatch),
+  allowPortableFallback: Schema.optionalKey(Schema.Boolean),
 });
 export type CachePreservingForkInput = typeof CachePreservingForkInput.Type;
 

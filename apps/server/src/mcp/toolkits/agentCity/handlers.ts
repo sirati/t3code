@@ -71,6 +71,10 @@ export const layer = McpToolAccess.toLayer(AgentCityToolkit, {
               : { compactInstructions: input.compactInstructions }),
             ...(input.sideChat === undefined ? {} : { sideChat: input.sideChat }),
             ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+            ...(input.busyForkStrategy === undefined
+              ? {}
+              : { busyForkStrategy: input.busyForkStrategy }),
+            ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
           })
           .pipe(Effect.mapError(mapCityError));
       }),
@@ -224,6 +228,12 @@ export const layer = McpToolAccess.toLayer(AgentCityToolkit, {
                 ...(input.compactSummary === undefined
                   ? {}
                   : { compactSummary: input.compactSummary }),
+                ...(input.busyForkStrategy === undefined
+                  ? {}
+                  : { busyForkStrategy: input.busyForkStrategy }),
+                ...(input.busyForkPolicy === undefined
+                  ? {}
+                  : { busyForkPolicy: input.busyForkPolicy }),
               },
               { environmentId: scope.environmentId },
             )
@@ -264,6 +274,12 @@ export const layer = McpToolAccess.toLayer(AgentCityToolkit, {
                 ? {}
                 : { reflectionPrompt: input.reflectionPrompt }),
               ...(input.title === undefined ? {} : { title: input.title }),
+              ...(input.busyForkStrategy === undefined
+                ? {}
+                : { busyForkStrategy: input.busyForkStrategy }),
+              ...(input.busyForkPolicy === undefined
+                ? {}
+                : { busyForkPolicy: input.busyForkPolicy }),
             })
             .pipe(Effect.mapError(mapCityError));
         }),
@@ -322,6 +338,10 @@ export const layerMailboxTools = McpToolAccess.toLayer(AgentCityMailboxToolkit, 
             ? {}
             : { unclearInstructionRef: input.unclearInstructionRef }),
           ...(input.reason === undefined ? {} : { reason: input.reason }),
+          ...(input.busyForkStrategy === undefined
+            ? {}
+            : { busyForkStrategy: input.busyForkStrategy }),
+          ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
           environmentId: scope.environmentId,
         })
         .pipe(Effect.mapError(mapCityError));

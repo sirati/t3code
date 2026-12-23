@@ -3,10 +3,12 @@ import {
   CommandId,
   MessageId,
   type ModelSelection,
+  PostboxId,
   ProjectId,
   ProviderInstanceId,
   type RunId,
   ThreadId,
+  TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -32,6 +34,8 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as AgentCityService from "../agentCity/AgentCityService.ts";
+import * as ThreadCompactService from "../agentCity/ThreadCompactService.ts";
 import * as WorkflowAgentLinks from "./WorkflowAgentLinks.ts";
 import {
   isProjectPath,
@@ -74,6 +78,8 @@ const make = Effect.gen(function* () {
   const linked = yield* WorkflowAgentLinks.make;
   const forge = yield* WorkflowForge;
   const threadIssues = yield* ThreadIssueService.ThreadIssueService;
+  const compactService = yield* Effect.serviceOption(ThreadCompactService.ThreadCompactService);
+  const cityService = yield* Effect.serviceOption(AgentCityService.AgentCityService);
   const scope = yield* Effect.scope;
   // The step records its turn only once `start` returns, so a slow or down tracker must not
   // hold that up or cost the step its agent.
@@ -376,6 +382,113 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(failed("Could not stop the thread")));
       return stopped.type === "interrupt_requested" ? ("stopped" as const) : ("ended" as const);
     }),
+    fork: Effect.fn("WorkflowAgentThreads.fork")(function* (input) {
+      if (Option.isNone(compactService)) {
+        return yield* new WorkflowAgentError({
+          reason: "Thread fork handoff service is not available on this server.",
+        });
+      }
+      const res = yield* compactService.value
+        .forkWithHandoff({
+          sourceThreadId: ThreadId.make(input.sourceThreadId),
+          ...(input.title ? { title: TrimmedNonEmptyString.make(input.title) } : {}),
+          ...(input.role === undefined ? {} : { role: input.role }),
+          ...(input.sourceRole === undefined ? {} : { sourceRole: input.sourceRole }),
+          ...(input.prelude === undefined ? {} : { prelude: input.prelude }),
+          ...(input.message === undefined ? {} : { message: input.message }),
+          ...(input.compact === undefined ? {} : { compact: input.compact }),
+          ...(input.compactInstructions === undefined
+            ? {}
+            : { compactInstructions: input.compactInstructions }),
+          ...(input.askSourceToListPreserved === undefined
+            ? {}
+            : { askSourceToListPreserved: input.askSourceToListPreserved }),
+          ...(input.sideChat === undefined ? {} : { sideChat: input.sideChat }),
+          ...(input.model === undefined
+            ? {}
+            : {
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make(input.model.instanceId),
+                  model: input.model.model,
+                  ...(input.model.options === undefined ? {} : { options: input.model.options }),
+                },
+              }),
+        })
+        .pipe(Effect.mapError(failed("Could not fork workflow thread")));
+      return {
+        threadId: res.targetThreadId,
+        compacted: res.compacted,
+        ...(res.runId ? { turnId: res.runId } : {}),
+      };
+    }),
+    compact: Effect.fn("WorkflowAgentThreads.compact")(function* (input) {
+      if (Option.isNone(compactService)) {
+        return yield* new WorkflowAgentError({
+          reason: "Thread compaction service is not available on this server.",
+        });
+      }
+      const res = yield* compactService.value
+        .compactThread({
+          threadId: ThreadId.make(input.threadId),
+          ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
+          waitForCompletion: true,
+        })
+        .pipe(Effect.mapError(failed("Could not compact workflow thread")));
+      return {
+        threadId: res.threadId,
+        compacted: res.compacted,
+        strategy: res.strategy,
+      };
+    }),
+    forkLoop: Effect.fn("WorkflowAgentThreads.forkLoop")(function* (input) {
+      if (Option.isNone(compactService)) {
+        return yield* new WorkflowAgentError({
+          reason: "Thread fork-loop service is not available on this server.",
+        });
+      }
+      return yield* compactService.value
+        .runForkLoop({
+          baseThreadId: ThreadId.make(input.baseThreadId),
+          taskPrompt: TrimmedNonEmptyString.make(input.taskPrompt),
+          ...(input.reflectionPrompt === undefined
+            ? {}
+            : { reflectionPrompt: input.reflectionPrompt }),
+          ...(input.title ? { title: TrimmedNonEmptyString.make(input.title) } : {}),
+          ...(input.model === undefined
+            ? {}
+            : {
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make(input.model.instanceId),
+                  model: input.model.model,
+                  ...(input.model.options === undefined ? {} : { options: input.model.options }),
+                },
+              }),
+        })
+        .pipe(Effect.mapError(failed("Could not execute workflow fork loop")));
+    }),
+    postbox: Effect.fn("WorkflowAgentThreads.postbox")(function* (input) {
+      if (Option.isNone(cityService)) {
+        return yield* new WorkflowAgentError({
+          reason: "Postbox service is not available on this server.",
+        });
+      }
+      const res = yield* cityService.value
+        .sendThroughPostbox({
+          toThreadId: ThreadId.make(input.toThreadId),
+          ...(input.fromThreadId ? { fromThreadId: ThreadId.make(input.fromThreadId) } : {}),
+          ...(input.postboxId ? { postboxId: PostboxId.make(input.postboxId) } : {}),
+          ...(input.subject === undefined ? {} : { subject: input.subject }),
+          body: TrimmedNonEmptyString.make(input.body),
+          ...(input.bypassTriage === undefined ? {} : { bypassTriage: input.bypassTriage }),
+        })
+        .pipe(Effect.mapError(failed("Could not send workflow postbox message")));
+      return {
+        messageId: res.message.id,
+        delivered: res.delivered,
+        triageAction: res.message.triageAction,
+        triageSummary: res.message.triageSummary,
+      };
+    }),
   });
   // Thread launches and sends are user work, not engine bookkeeping, so they are never sampled.
   return WorkflowAgents.of({
@@ -387,6 +500,18 @@ const make = Effect.gen(function* () {
     }),
     interrupt: Effect.fnUntraced(function* (target, options) {
       return yield* withoutRoutineSpans(agents.interrupt(target, options));
+    }),
+    fork: Effect.fnUntraced(function* (input) {
+      return yield* withoutRoutineSpans(agents.fork!(input));
+    }),
+    compact: Effect.fnUntraced(function* (input) {
+      return yield* withoutRoutineSpans(agents.compact!(input));
+    }),
+    forkLoop: Effect.fnUntraced(function* (input) {
+      return yield* withoutRoutineSpans(agents.forkLoop!(input));
+    }),
+    postbox: Effect.fnUntraced(function* (input) {
+      return yield* withoutRoutineSpans(agents.postbox!(input));
     }),
   });
 });

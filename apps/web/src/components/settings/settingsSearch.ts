@@ -668,6 +668,13 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("workflow history retention delete old skipped runs webhook")],
   },
   {
+    id: "triage-model",
+    title: msg("Postbox & router triage model"),
+    to: "/settings/labs",
+    scope: "environment-defaults",
+    searchTerms: [msg("agent city postbox mailbox router hydrogen lightweight triage model")],
+  },
+  {
     id: "background-compaction-beta",
     title: msg("Background compaction"),
     to: "/settings/labs",

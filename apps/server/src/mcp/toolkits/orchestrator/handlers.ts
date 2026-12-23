@@ -1,18 +1,34 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import {
+  CommandId,
+  MailboxDeliveryId,
+  MessageId,
+  OrchestratorMcpFailure,
+} from "@t3tools/contracts";
+import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { OrchestratorToolkit } from "./tools.ts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 
+import * as AsyncInboxService from "../../../agentCity/AsyncInboxService.ts";
+import type {
+  AsyncInboxDelivery,
+  AsyncInboxSourceKind,
+} from "../../../agentCity/MailboxInboxBroker.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
-import { readCaller } from "../../threadAccess.ts";
+import { assertSendableThread, readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ToolFailures from "../../ToolFailures.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
+
+let asyncInboxSendSequence = 0;
 
 // A linked machine with Thread groups on answers with groups; this machine's setting still decides.
 const groupsHidden = Effect.map(
@@ -225,6 +241,170 @@ const handlers = {
         Effect.gen(function* () {
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const mode = input.mode ?? "auto";
+
+          // Route inter-agent and external MCP tool messages into the recipient's active,
+          // verified async inbox listener without disrupting its turn as a synthetic user message.
+          if (
+            (mode === "auto" || mode === "steer") &&
+            input.freshContext !== true &&
+            input.outputSchema === undefined
+          ) {
+            const asyncInboxOpt = yield* Effect.serviceOption(AsyncInboxService.AsyncInboxService);
+            if (Option.isSome(asyncInboxOpt)) {
+              const asyncInbox = asyncInboxOpt.value;
+              const threads = yield* ThreadManagementService.ThreadManagementService;
+              const targetShell = yield* threads
+                .getThreadShell(input.threadId)
+                .pipe(Effect.orElseSucceed(() => null));
+              if (
+                targetShell !== null &&
+                targetShell.deletedAt === null &&
+                targetShell.archivedAt === null &&
+                targetShell.activeRunId !== null
+              ) {
+                const activeRunId = targetShell.activeRunId;
+                const hasVerifiedListener = yield* asyncInbox.hasActiveVerifiedListener(
+                  input.threadId,
+                  activeRunId,
+                );
+                if (hasVerifiedListener) {
+                  yield* assertSendableThread(targetShell, scope.thread?.threadId);
+
+                  const senderThreadId =
+                    scope.thread?.threadId ?? scope.client?.senderThread?.threadId ?? null;
+                  let fromLabel = "external-tool";
+                  let fromLink: string | null = null;
+                  let externalSource: string | null = null;
+                  let sourceKind: AsyncInboxSourceKind = "external_tool";
+
+                  if (scope.thread !== undefined) {
+                    sourceKind = "thread_send";
+                    const senderShell = yield* threads
+                      .getThreadShell(scope.thread.threadId)
+                      .pipe(Effect.orElseSucceed(() => null));
+                    fromLabel = senderShell?.title ?? scope.thread.threadId;
+                    fromLink = McpInvocationContext.threadLinkFor(
+                      scope,
+                      scope.thread.threadId,
+                      senderShell?.title,
+                    );
+                  } else if (scope.client?.senderThread !== undefined) {
+                    sourceKind = "thread_send";
+                    fromLabel =
+                      scope.client.senderThread.title ??
+                      scope.client.label ??
+                      scope.client.senderThread.threadId;
+                    fromLink = formatThreadLink(
+                      {
+                        environmentId: scope.client.senderThread.environmentId,
+                        threadId: scope.client.senderThread.threadId,
+                      },
+                      scope.client.senderThread.title,
+                    );
+                    externalSource = scope.client.label;
+                  } else if (scope.client !== undefined) {
+                    sourceKind = "external_tool";
+                    fromLabel = scope.client.label || "external-mcp-client";
+                    externalSource = scope.client.label || "external-mcp-client";
+                  } else {
+                    externalSource = "external-tool";
+                  }
+
+                  const nowMs = yield* Clock.currentTimeMillis;
+                  asyncInboxSendSequence += 1;
+                  const suffix = input.clientRequestId ?? `${nowMs}-${asyncInboxSendSequence}`;
+                  const deliveryId = MailboxDeliveryId.make(
+                    `inbx-send:${scope.requestNamespace}:${suffix}`,
+                  );
+                  const messageId = MessageId.make(deliveryId);
+
+                  const dispatchFallback = Effect.fn("t3_thread_send.asyncInboxFallback")(
+                    function* (delivery: AsyncInboxDelivery) {
+                      const baseSend = {
+                        projectId: targetShell.projectId,
+                        commandId: CommandId.make(`async-inbox:fallback:${delivery.deliveryId}`),
+                        threadId: input.threadId,
+                        ...(scope.thread === undefined
+                          ? {}
+                          : { senderThreadId: scope.thread.threadId }),
+                        ...(scope.thread === undefined && scope.client?.senderThread !== undefined
+                          ? { linkedSender: scope.client.senderThread }
+                          : {}),
+                        messageId,
+                        text: input.message,
+                        attachments: [] as const,
+                        createdBy: "agent" as const,
+                        creationSource: "mcp" as const,
+                      };
+                      const fallbackMode = mode === "steer" ? "steer" : "auto";
+                      yield* threads.sendToThread({ ...baseSend, mode: fallbackMode }).pipe(
+                        Effect.catchIf(
+                          (error) =>
+                            fallbackMode === "steer" &&
+                            error._tag === "ThreadManagementNoSteerableRunError",
+                          () =>
+                            threads.sendToThread({
+                              ...baseSend,
+                              commandId: CommandId.make(
+                                `async-inbox:fallback-auto:${delivery.deliveryId}`,
+                              ),
+                              mode: "auto",
+                            }),
+                        ),
+                        Effect.asVoid,
+                        Effect.catchCause((cause) =>
+                          Effect.logWarning(
+                            "Async inbox 1-minute steer fallback failed for t3_thread_send",
+                            {
+                              targetThreadId: input.threadId,
+                              deliveryId: delivery.deliveryId,
+                              cause,
+                            },
+                          ),
+                        ),
+                      );
+                    },
+                  );
+
+                  const outcome = yield* asyncInbox.enqueueIncomingMessage({
+                    deliveryId,
+                    sourceKind,
+                    fromThreadId: senderThreadId,
+                    externalSource,
+                    fromLabel,
+                    fromLink,
+                    toThreadId: input.threadId,
+                    subject: null,
+                    compactSummary: null,
+                    message: input.message,
+                    urgent: true,
+                    requireVerifiedWaiter: true,
+                    armFallbackForNonUrgent: true,
+                    fallbackOnDisconnect: true,
+                    onSteerFallback: dispatchFallback,
+                  });
+
+                  if (outcome.mode === "async_inbox") {
+                    return {
+                      threadId: input.threadId,
+                      link: McpInvocationContext.threadLinkFor(
+                        scope,
+                        input.threadId,
+                        targetShell.title,
+                      ),
+                      messageId,
+                      runId: activeRunId,
+                      status: targetShell.activityRunStatus ?? "running",
+                      delivery: "steered" as const,
+                      read: false,
+                    };
+                  }
+                }
+              }
+            }
+          }
+
           return yield* service.sendToThread(scope, input);
         }),
     ),

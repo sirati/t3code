@@ -1,3 +1,4 @@
+import { AgentCityError, TrimmedNonEmptyString } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -67,6 +68,10 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as WorkflowRuntime from "../workflows/WorkflowRuntime.ts";
+import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
+import * as AsyncInboxService from "../agentCity/AsyncInboxService.ts";
+import * as ThreadCompactService from "../agentCity/ThreadCompactService.ts";
+import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
 import * as CachePreservingForkService from "../agentCity/CachePreservingForkService.ts";
 import * as ThreadIssueService from "./ThreadIssueService.ts";
@@ -324,6 +329,38 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
 const layerCachePreservingForkProvided = CachePreservingForkService.layer.pipe(
   Layer.provide(Layer.merge(layerThreadManagementProvided, layerForkCacheMonitorProvided)),
 );
+const layerMailboxBusyThreadForkHook = Layer.effect(
+  AgentCityService.MailboxBusyThreadForkHook,
+  Effect.map(
+    CachePreservingForkService.CachePreservingForkService,
+    (cacheFork) => (input) =>
+      cacheFork
+        .forkPreservingCache({
+          threadId: input.sourceThreadId,
+          targetThreadId: input.targetThreadId,
+          forkKind: "escalate",
+          title: TrimmedNonEmptyString.make(input.title),
+          ...(input.sideChat === undefined ? {} : { sideChat: input.sideChat }),
+          sourcePoint: { type: "latest_stable" },
+          createdBy: "system",
+          creationSource: "server",
+          fallbackOnYieldTimeout: true,
+        })
+        .pipe(
+          Effect.map((result) => ({
+            targetThreadId: result.targetThreadId,
+            usedCachePreservingFork: result.strategy !== "antigravity_yield_timeout_fallback",
+          })),
+          Effect.mapError(
+            (error) =>
+              new AgentCityError({
+                code: "fork_failed",
+                message: `Could not fork busy thread ${input.sourceThreadId} for mailbox escalation: ${error.message}`,
+              }),
+          ),
+        ),
+  ),
+).pipe(Layer.provide(layerCachePreservingForkProvided));
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
   Layer.provide(layerProjectService),
   // Whether a thread came from a linked environment, which skips setup.
@@ -347,11 +384,31 @@ const layerThreadLaunchProvided = ThreadLaunchService.layer.pipe(
 const layerThreadImportProvided = ThreadImportService.layer.pipe(
   Layer.provide(Layer.merge(layerEventSink, layerThreadManagementProvided)),
 );
+const layerThreadCompactProvided = ThreadCompactService.layer.pipe(
+  Layer.provide(layerThreadManagementProvided),
+);
+const layerAsyncInboxProvided = AsyncInboxService.layer.pipe(
+  Layer.provide(Layer.mergeAll(layerOrchestratorProvided, layerThreadManagementProvided)),
+);
+const layerAgentCityProvided = AgentCityService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      AgentCityStore.layer,
+      layerThreadLaunchProvided,
+      layerThreadManagementProvided,
+      layerThreadCompactProvided,
+      layerMailboxBusyThreadForkHook,
+      AsyncInboxService.layerMailboxBrokerBridge.pipe(Layer.provide(layerAsyncInboxProvided)),
+    ),
+  ),
+);
 const layerWorkflowsProvided = WorkflowRuntime.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
+      layerThreadCompactProvided,
+      layerAgentCityProvided,
       ThreadIssueService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
     ).pipe(Layer.provideMerge(layerProjectService)),
   ),
@@ -494,6 +551,9 @@ export const layerProduction = Layer.mergeAll(
   layerSideChatCacheForkProvided,
   layerScheduledTaskProvided,
   layerWorkflowsProvided,
+  layerThreadCompactProvided,
+  layerAsyncInboxProvided,
+  layerAgentCityProvided,
   layerThreadWorkspaceServiceProvided,
   layerSecretRequestsProvided,
   layerFeedbackStoreProvided,

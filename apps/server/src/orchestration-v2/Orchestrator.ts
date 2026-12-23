@@ -4948,12 +4948,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {}
         : { delegatedFrom: command.delegatedFrom }),
       ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
-      lineage: {
-        parentThreadId: null,
-        relationshipToParent: null,
-        rootThreadId: command.threadId,
-        ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
-      },
+      lineage:
+        command.subagentParent !== undefined
+          ? {
+              parentThreadId: command.subagentParent.parentThreadId,
+              relationshipToParent: "subagent",
+              rootThreadId: command.subagentParent.rootThreadId,
+              ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
+            }
+          : {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: command.threadId,
+              ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
+            },
       forkedFrom: null,
       createdAt: now,
       updatedAt: now,

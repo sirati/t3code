@@ -1,0 +1,991 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { describe, expect, it } from "@effect/vitest";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  type ModelSelection,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RunId,
+  type ServerProvider,
+  type ServerProviderUsageWindow,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import {
+  CliproxyAccountPinStore,
+  makeCliproxyAccountPinStore,
+} from "../provider/antigravityAuthSupport.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as AgentCityService from "./AgentCityService.ts";
+import * as AgentCityStore from "./AgentCityStore.ts";
+import { type BusyThreadForkInput, MailboxBusyThreadForkHook } from "./MailboxForkHook.ts";
+import * as ThreadCompactService from "./ThreadCompactService.ts";
+
+interface MockThreadShell {
+  id: ThreadId;
+  projectId: ProjectId;
+  title: string;
+  providerInstanceId: ProviderInstanceId;
+  modelSelection: ModelSelection;
+  runtimeMode: "full-access" | "auto" | "approval-required";
+  interactionMode: "default" | "plan";
+  branch: string | null;
+  worktreePath: string | null;
+  lineage: {
+    readonly parentThreadId: ThreadId | null;
+    readonly relationshipToParent: "root" | "subagent" | "fork";
+    readonly rootThreadId: ThreadId;
+  };
+  latestRunId: RunId | null;
+  activeRunId: RunId | null;
+  activityRunStatus: "preparing" | "starting" | "running" | "waiting" | null;
+  status: "idle" | "running" | "failed";
+  lastError: string | null;
+  lastErrorClass: string | null;
+  limitRecovery: { readonly runId: RunId } | null;
+  deletedAt: null;
+}
+
+interface RecordedSend {
+  readonly threadId: ThreadId;
+  readonly text: string;
+  readonly mode: string;
+  readonly runId: RunId;
+}
+
+interface RecordedDispatch {
+  readonly type: string;
+  readonly command: Record<string, unknown>;
+}
+
+const makeProvider = (options: {
+  readonly instanceId: string;
+  readonly driver: string;
+  readonly models: ReadonlyArray<{ slug: string; name: string }>;
+  readonly usageWindows?: ReadonlyArray<ServerProviderUsageWindow>;
+}): ServerProvider =>
+  ({
+    instanceId: ProviderInstanceId.make(options.instanceId),
+    driver: ProviderDriverKind.make(options.driver),
+    status: "ready",
+    enabled: true,
+    installed: true,
+    auth: { status: "authenticated" },
+    models: options.models.map((m) => ({
+      slug: m.slug,
+      name: m.name,
+      isCustom: false,
+      capabilities: null,
+    })),
+    ...(options.usageWindows ? { usageLimits: { windows: options.usageWindows } } : {}),
+  }) as unknown as ServerProvider;
+
+function makeMailboxTestHarness(options?: {
+  readonly providers?: ReadonlyArray<ServerProvider>;
+  readonly settingsPatch?: Record<string, unknown>;
+  readonly busyForkHook?: (
+    input: BusyThreadForkInput,
+  ) => Effect.Effect<
+    { readonly targetThreadId: ThreadId; readonly usedCachePreservingFork: boolean },
+    never
+  >;
+  readonly onSend?: (ctx: {
+    readonly threadId: ThreadId;
+    readonly text: string;
+    readonly mode: string;
+    readonly shell: MockThreadShell;
+    readonly service: () => AgentCityService.AgentCityServiceShape;
+    readonly pinStore: ReturnType<typeof makeCliproxyAccountPinStore>;
+  }) => Effect.Effect<
+    {
+      readonly status?: "completed" | "failed" | undefined;
+      readonly errorClass?: string | undefined;
+      readonly errorText?: string | undefined;
+    } | void,
+    unknown
+  >;
+}) {
+  const shells = new Map<ThreadId, MockThreadShell>();
+  const sent: RecordedSend[] = [];
+  const dispatched: RecordedDispatch[] = [];
+  const launched: Array<Record<string, unknown>> = [];
+  const runStatus = new Map<RunId, "completed" | "failed">();
+  const pinStore = makeCliproxyAccountPinStore();
+  let runSeq = 0;
+  let capturedService: AgentCityService.AgentCityServiceShape | null = null;
+
+  const defaultProviders: ReadonlyArray<ServerProvider> = options?.providers ?? [
+    makeProvider({
+      instanceId: "antigravity",
+      driver: "antigravity",
+      models: [
+        { slug: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { slug: "gemini-helium", name: "Gemini Helium" },
+        { slug: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+      ],
+    }),
+    makeProvider({
+      instanceId: "claudeAgent",
+      driver: "claudeAgent",
+      models: [
+        { slug: "claude-opus-5-5", name: "Claude Opus 5.5" },
+        { slug: "claude-haiku-5-5", name: "Claude Haiku 5.5" },
+      ],
+    }),
+  ];
+
+  const registerThread = (input: {
+    readonly id: ThreadId;
+    readonly title: string;
+    readonly instanceId?: string;
+    readonly model?: string;
+    readonly interactionMode?: "default" | "plan";
+    readonly worktreePath?: string | null;
+    readonly busy?: boolean;
+  }) => {
+    const providerInstanceId = ProviderInstanceId.make(input.instanceId ?? "antigravity");
+    const shell: MockThreadShell = {
+      id: input.id,
+      projectId: ProjectId.make("project:alpha"),
+      title: input.title,
+      providerInstanceId,
+      modelSelection: {
+        instanceId: providerInstanceId,
+        model: input.model ?? "gemini-4-neon",
+      },
+      runtimeMode: "full-access",
+      interactionMode: input.interactionMode ?? "default",
+      branch: input.worktreePath ? "feat/mailbox" : null,
+      worktreePath: input.worktreePath ?? null,
+      lineage: {
+        parentThreadId: null,
+        relationshipToParent: "root",
+        rootThreadId: input.id,
+      },
+      latestRunId: RunId.make(`run:init:${input.id}`),
+      activeRunId: input.busy ? RunId.make(`run:active:${input.id}`) : null,
+      activityRunStatus: input.busy ? "running" : null,
+      status: input.busy ? "running" : "idle",
+      lastError: null,
+      lastErrorClass: null,
+      limitRecovery: null,
+      deletedAt: null,
+    };
+    shells.set(input.id, shell);
+    return shell;
+  };
+
+  const threadMgmt = {
+    getThreadShell: (threadId: ThreadId) => Effect.succeed(shells.get(threadId) ?? null),
+    dispatch: (command: Record<string, unknown>) =>
+      Effect.sync(() => {
+        dispatched.push({ type: String(command.type), command });
+        if (command.type === "thread.fork") {
+          const source = shells.get(command.sourceThreadId as ThreadId);
+          const targetId = command.targetThreadId as ThreadId;
+          if (source !== undefined) {
+            shells.set(targetId, {
+              ...source,
+              id: targetId,
+              title: String(command.title ?? `${source.title} fork`),
+              lineage: {
+                parentThreadId: source.id,
+                relationshipToParent: "fork",
+                rootThreadId: source.lineage.rootThreadId,
+              },
+              activeRunId: null,
+              activityRunStatus: null,
+              status: "idle",
+              lastError: null,
+              lastErrorClass: null,
+              limitRecovery: null,
+            });
+          }
+        } else if (
+          command.type === "thread.model-selection.set" ||
+          command.type === "provider.switch"
+        ) {
+          const shell = shells.get(command.threadId as ThreadId);
+          const sel = command.modelSelection as ModelSelection;
+          if (shell !== undefined && sel !== undefined) {
+            shell.modelSelection = sel;
+            shell.providerInstanceId = sel.instanceId;
+          }
+        } else if (command.type === "thread.interaction-mode.set") {
+          const shell = shells.get(command.threadId as ThreadId);
+          if (shell !== undefined) {
+            shell.interactionMode = command.interactionMode as "default" | "plan";
+          }
+        }
+        return { sequence: dispatched.length, storedEvents: [] };
+      }),
+    sendToThread: (input: {
+      readonly threadId: ThreadId;
+      readonly text: string;
+      readonly mode: string;
+    }) =>
+      Effect.gen(function* () {
+        runSeq += 1;
+        const id = RunId.make(`run:${runSeq}`);
+        sent.push({ threadId: input.threadId, text: input.text, mode: input.mode, runId: id });
+        const shell = shells.get(input.threadId)!;
+        shell.latestRunId = id;
+        shell.lastError = null;
+        shell.lastErrorClass = null;
+
+        let status: "completed" | "failed" = "completed";
+        if (options?.onSend !== undefined) {
+          const outcome = yield* options
+            .onSend({
+              threadId: input.threadId,
+              text: input.text,
+              mode: input.mode,
+              shell,
+              service: () => capturedService!,
+              pinStore,
+            })
+            .pipe(Effect.orDie);
+          if (outcome?.status === "failed") {
+            status = "failed";
+            shell.lastErrorClass = outcome.errorClass ?? null;
+            shell.lastError = outcome.errorText ?? null;
+          }
+        }
+        runStatus.set(id, status);
+        return {
+          run: {
+            id,
+            status,
+            activeAttemptId: null,
+            rootNodeId: `node:${id}`,
+          },
+        };
+      }),
+    waitForThread: (input: { readonly runId: RunId }) =>
+      Effect.succeed({
+        run: {
+          id: input.runId,
+          status: runStatus.get(input.runId) ?? "completed",
+          activeAttemptId: null,
+          rootNodeId: `node:${input.runId}`,
+        },
+      }),
+    getThreadRecords: () =>
+      Effect.succeed({
+        messages: [],
+        turnItems: [],
+        providerTurns: [],
+      }),
+  } as unknown as ThreadManagement.ThreadManagementService["Service"];
+
+  const threadLaunch = {
+    launch: (input: Record<string, unknown>) =>
+      Effect.sync(() => {
+        launched.push(input);
+        const id = input.threadId as ThreadId;
+        const modelSelection = input.modelSelection as ModelSelection;
+        runSeq += 1;
+        const initRunId = RunId.make(`run:boot:${runSeq}`);
+        runStatus.set(initRunId, "completed");
+        const subagentParent = input.subagentParent as
+          | { readonly parentThreadId: ThreadId; readonly rootThreadId: ThreadId }
+          | undefined;
+        shells.set(id, {
+          id,
+          projectId: input.projectId as ProjectId,
+          title: String(input.title),
+          providerInstanceId: modelSelection.instanceId,
+          modelSelection,
+          runtimeMode: (input.runtimeMode as MockThreadShell["runtimeMode"]) ?? "full-access",
+          interactionMode: (input.interactionMode as MockThreadShell["interactionMode"]) ?? "plan",
+          branch: null,
+          worktreePath: null,
+          lineage: {
+            parentThreadId: subagentParent?.parentThreadId ?? null,
+            relationshipToParent: subagentParent ? "subagent" : "root",
+            rootThreadId: subagentParent?.rootThreadId ?? id,
+          },
+          latestRunId: initRunId,
+          activeRunId: null,
+          activityRunStatus: null,
+          status: "idle",
+          lastError: null,
+          lastErrorClass: null,
+          limitRecovery: null,
+          deletedAt: null,
+        });
+        return {
+          threadId: id,
+          resumed: false,
+          projection: {
+            runs: [
+              {
+                id: initRunId,
+                status: "completed" as const,
+                activeAttemptId: null,
+                rootNodeId: `node:${initRunId}`,
+              },
+            ],
+          },
+        };
+      }),
+  } as unknown as ThreadLaunch.ThreadLaunchService["Service"];
+
+  const projectService = {
+    getById: () => Effect.succeed(Option.none()),
+  } as unknown as ProjectService.ProjectService["Service"];
+
+  const providerRegistry = {
+    getProviders: Effect.succeed(defaultProviders),
+  } as unknown as ProviderRegistry.ProviderRegistry["Service"];
+
+  const serverSettings = {
+    getSettings: Effect.succeed({
+      ...DEFAULT_SERVER_SETTINGS,
+      ...(options?.settingsPatch ?? {}),
+    }),
+  } as unknown as ServerSettings.ServerSettingsService["Service"];
+
+  const compactService = {
+    compactThread: () => Effect.die("unused"),
+    forkWithHandoff: () => Effect.die("unused"),
+    runForkLoop: () => Effect.die("unused"),
+  } as unknown as ThreadCompactService.ThreadCompactService["Service"];
+
+  const baseDeps = Layer.mergeAll(
+    AgentCityStore.layer.pipe(Layer.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    Layer.succeed(ThreadManagement.ThreadManagementService, threadMgmt),
+    Layer.succeed(ThreadLaunch.ThreadLaunchService, threadLaunch),
+    Layer.succeed(ProjectService.ProjectService, projectService),
+    Layer.succeed(ProviderRegistry.ProviderRegistry, providerRegistry),
+    Layer.succeed(ServerSettings.ServerSettingsService, serverSettings),
+    Layer.succeed(ThreadCompactService.ThreadCompactService, compactService),
+    Layer.succeed(CliproxyAccountPinStore, pinStore),
+    ...(options?.busyForkHook
+      ? [Layer.succeed(MailboxBusyThreadForkHook, options.busyForkHook)]
+      : []),
+    NodeCrypto.layer,
+  );
+
+  const layer = AgentCityService.layer.pipe(Layer.provideMerge(baseDeps));
+
+  const setCapturedService = (svc: AgentCityService.AgentCityServiceShape) => {
+    capturedService = svc;
+  };
+
+  return {
+    layer,
+    shells,
+    sent,
+    dispatched,
+    launched,
+    pinStore,
+    registerThread,
+    setCapturedService,
+  };
+}
+
+describe("AgentCity Mailbox / Postbox Triage", () => {
+  it.effect(
+    "self-setup creates a read-only Antigravity gemini-helium postbox inheriting worktree and supports summary-only browse vs full-body search",
+    () =>
+      Effect.gen(function* () {
+        let observedPinDuringFork: string | undefined;
+        let observedPrompt = "";
+
+        const harness = makeMailboxTestHarness({
+          onSend: ({ threadId, text, shell, service, pinStore }) =>
+            Effect.gen(function* () {
+              if (!threadId.startsWith("postbox-triage:")) return;
+              observedPrompt = text;
+              observedPinDuringFork = pinStore.getPinnedAccount(threadId);
+              expect(shell.interactionMode).toBe("plan");
+
+              // First attempt an invalid summary (has numbers & abbreviations) to verify strict rejection.
+              const invalidExit = yield* Effect.exit(
+                service().executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  action: "submit_summary",
+                  compactSummary: "PR #99 broke CI with 12% latency spike.",
+                }),
+              );
+              expect(invalidExit._tag).toBe("Failure");
+
+              // Submit a valid plain-English compact summary, then forward unmodified with steer.
+              const validSummary =
+                "The implementer finished updating the database schema and requested confirmation before migrating staging.";
+              yield* service().executeMailboxTriageAction({
+                callerThreadId: threadId,
+                action: "submit_summary",
+                compactSummary: validSummary,
+              });
+              yield* service().executeMailboxTriageAction({
+                callerThreadId: threadId,
+                action: "forward",
+                steer: true,
+                reason: "Needs quick confirmation from main agent.",
+              });
+            }),
+        });
+
+        const mainThread = ThreadId.make("thread:main-owner");
+        const senderThread = ThreadId.make("thread:implementer-1");
+        harness.registerThread({
+          id: mainThread,
+          title: "Main Coordinator",
+          worktreePath: "/tmp/worktree-alpha",
+        });
+        harness.registerThread({ id: senderThread, title: "Implementer" });
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentCityService.AgentCityService;
+          harness.setCapturedService(svc);
+
+          const setup = yield* svc.setupMailbox(
+            {
+              ownerThreadId: mainThread,
+              instructions: "Escalate architecture questions and forward urgent blockers.",
+            },
+            { environmentId: EnvironmentId.make("env:local") },
+          );
+
+          expect(setup.created).toBe(true);
+          expect(setup.mailbox.modelSelection).toEqual({
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "gemini-helium",
+          });
+          expect(harness.launched).toHaveLength(1);
+          expect(harness.launched[0]?.interactionMode).toBe("plan");
+          expect(harness.launched[0]?.workspaceStrategy).toEqual({
+            type: "existing_worktree",
+            worktreePath: "/tmp/worktree-alpha",
+            branch: "feat/mailbox",
+          });
+
+          // Bind a CLIProxy account to the unforked base postbox thread.
+          harness.pinStore.recordBoundAccount(
+            setup.mailbox.baseThreadId,
+            "acct-cliproxy-1@example.com",
+          );
+
+          const sendRes = yield* svc.sendThroughPostbox(
+            {
+              toThreadId: mainThread,
+              fromThreadId: senderThread,
+              subject: "Database migration check",
+              body: "Full detailed body mentioning unique-needle-quartz-token and exact migration SQL steps.",
+              attemptedSteer: false,
+            },
+            { environmentId: EnvironmentId.make("env:local") },
+          );
+
+          // Same-account CLIProxy pin was applied to the triage fork and cleaned up afterwards.
+          expect(observedPinDuringFork).toBe("acct-cliproxy-1@example.com");
+          expect(
+            harness.pinStore.getPinnedAccount(sendRes.message.triageForkThreadId!),
+          ).toBeUndefined();
+
+          // Prompt reminded the postbox about read-only research and unsteered hours/days delay.
+          expect(observedPrompt).toContain("read-only mode");
+          expect(observedPrompt).toContain("NOT steered");
+          expect(observedPrompt).toContain("hours or days");
+
+          // Base postbox thread was NOT polluted by the triage prompt.
+          const baseThreadSends = harness.sent.filter(
+            (entry) => entry.threadId === setup.mailbox.baseThreadId,
+          );
+          expect(baseThreadSends).toHaveLength(0);
+
+          // Main thread received the exact unmodified raw body with mode "steer".
+          const mainDeliveries = harness.sent.filter((entry) => entry.threadId === mainThread);
+          expect(mainDeliveries).toHaveLength(1);
+          expect(mainDeliveries[0]?.mode).toBe("steer");
+          expect(mainDeliveries[0]?.text).toContain("unique-needle-quartz-token");
+
+          // Browsing/listing without query returns ONLY compact summary + metadata (NO rawBody!).
+          const browsed = yield* svc.browseMailboxMessages({
+            postboxId: setup.mailbox.postboxId,
+          });
+          expect(browsed).toHaveLength(1);
+          expect(browsed[0]?.compactSummary).toBe(
+            "The implementer finished updating the database schema and requested confirmation before migrating staging.",
+          );
+          expect("rawBody" in (browsed[0] as Record<string, unknown>)).toBe(false);
+
+          // Searching matches BOTH full body AND compact summary.
+          const bodySearch = yield* svc.searchMailboxMessages({
+            postboxId: setup.mailbox.postboxId,
+            query: "unique-needle-quartz-token",
+          });
+          expect(bodySearch.matches).toHaveLength(1);
+          expect(bodySearch.matches[0]?.matchedIn).toContain("body");
+          expect(bodySearch.matches[0]?.bodyExcerpt).toContain("unique-needle-quartz-token");
+
+          const summarySearch = yield* svc.searchMailboxMessages({
+            postboxId: setup.mailbox.postboxId,
+            query: "migrating staging",
+          });
+          expect(summarySearch.matches).toHaveLength(1);
+          expect(summarySearch.matches[0]?.matchedIn).toContain("summary");
+
+          // Manual read fetches the full original message.
+          const full = yield* svc.readMailboxMessage(sendRes.message.id);
+          expect(full?.rawBody).toContain("unique-needle-quartz-token");
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "automatically switches mailbox model/harness along fallback chain when quota limit is hit",
+    () =>
+      Effect.gen(function* () {
+        const modelsTriedOnFork: string[] = [];
+
+        const harness = makeMailboxTestHarness({
+          settingsPatch: {
+            mailboxHarnessConfigs: {
+              antigravity: {
+                model: "gemini-helium",
+                fallbacks: [
+                  { providerInstanceId: "antigravity", model: "gemini-4-hydrogen" },
+                  { providerInstanceId: "claudeAgent", model: "claude-haiku-5-5" },
+                ],
+              },
+            },
+          },
+          onSend: ({ threadId, shell, service }) =>
+            Effect.gen(function* () {
+              if (!threadId.startsWith("postbox-triage:")) return;
+              modelsTriedOnFork.push(`${shell.providerInstanceId}:${shell.modelSelection.model}`);
+              // Simulate Antigravity helium & hydrogen both hitting quota; Claude Haiku succeeds!
+              if (shell.providerInstanceId === ProviderInstanceId.make("antigravity")) {
+                return {
+                  status: "failed" as const,
+                  errorClass: "usage_limit",
+                  errorText: "Error 429: QUOTA_EXHAUSTED",
+                };
+              }
+              yield* service().executeMailboxTriageAction({
+                callerThreadId: threadId,
+                action: "forward",
+                compactSummary: "Another agent reported a build failure needing attention.",
+                steer: false,
+              });
+              return { status: "completed" as const };
+            }),
+        });
+
+        const mainThread = ThreadId.make("thread:main-quota");
+        harness.registerThread({ id: mainThread, title: "Main Quota Test" });
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentCityService.AgentCityService;
+          harness.setCapturedService(svc);
+
+          const setup = yield* svc.setupMailbox({ ownerThreadId: mainThread });
+          expect(setup.mailbox.modelSelection.model).toBe("gemini-helium");
+
+          const sendRes = yield* svc.sendThroughPostbox({
+            toThreadId: mainThread,
+            externalSource: "ci-webhook",
+            body: "Build failed on linux target.",
+            attemptedSteer: true,
+          });
+
+          expect(modelsTriedOnFork).toEqual([
+            "antigravity:gemini-helium",
+            "antigravity:gemini-4-hydrogen",
+            "claudeAgent:claude-haiku-5-5",
+          ]);
+          expect(sendRes.delivered).toBe(true);
+          expect(sendRes.switchedModel).toEqual({
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-haiku-5-5",
+          });
+
+          // Verify the base postbox thread itself switched to Claude Haiku via provider.switch!
+          const switchedCommands = harness.dispatched.filter(
+            (d) =>
+              d.command.threadId === setup.mailbox.baseThreadId &&
+              (d.type === "thread.model-selection.set" || d.type === "provider.switch"),
+          );
+          expect(switchedCommands.map((c) => c.type)).toEqual([
+            "thread.model-selection.set",
+            "provider.switch",
+          ]);
+          expect(harness.shells.get(setup.mailbox.baseThreadId)?.modelSelection).toEqual({
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-haiku-5-5",
+          });
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "supports all remaining triage actions: trim, escalate (with busy-thread cache-preserving fork hook), redirect wrapper, and self_clarify wrapper",
+    () =>
+      Effect.gen(function* () {
+        const busyHookCalls: BusyThreadForkInput[] = [];
+        let modeToExecute: "trim" | "escalate" | "redirect" | "self_clarify_then_withhold" = "trim";
+        const redirectTarget = ThreadId.make("thread:specialist-agent");
+
+        const harness = makeMailboxTestHarness({
+          busyForkHook: (input) =>
+            Effect.sync(() => {
+              busyHookCalls.push(input);
+              const source = harness.shells.get(input.sourceThreadId)!;
+              harness.shells.set(input.targetThreadId, {
+                ...source,
+                id: input.targetThreadId,
+                title: input.title,
+                activeRunId: null,
+                activityRunStatus: null,
+                status: "idle",
+              });
+              return { targetThreadId: input.targetThreadId, usedCachePreservingFork: true };
+            }),
+          onSend: ({ threadId, service }) =>
+            Effect.gen(function* () {
+              if (!threadId.startsWith("postbox-triage:")) return;
+
+              if (modeToExecute === "trim") {
+                yield* service().executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  action: "trim",
+                  compactSummary:
+                    "Colleague shared deployment notes and asked about rollback policy.",
+                  trimmedSummary:
+                    "Staging deployment finished; colleague wants rollback policy confirmed.",
+                  quotedSpans: ["Should we auto-rollback if health checks fail?"],
+                  steer: false,
+                });
+              } else if (modeToExecute === "escalate") {
+                yield* service().executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  action: "escalate",
+                  compactSummary: "Partner agent proposed replacing the storage backend.",
+                  escalationReason:
+                    "Unclear whether the main agent wants a breaking storage change in this milestone.",
+                  questions: ["Should we defer storage replacement to the next release?"],
+                });
+              } else if (modeToExecute === "redirect") {
+                yield* service().executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  action: "redirect",
+                  compactSummary: "Frontend agent asked about mobile icon layout styling.",
+                  targetThreadId: redirectTarget,
+                  redirectReason: "The specialist thread owns mobile layout styling.",
+                  steer: false,
+                });
+              } else if (modeToExecute === "self_clarify_then_withhold") {
+                yield* service().executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  action: "self_clarify",
+                  unclearInstructionRef: "Previous note about deployment alerts",
+                  clarification:
+                    "Staging-only notices without failures should be treated as routine unless release freeze is active.",
+                });
+                yield* service().executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  action: "withhold",
+                  compactSummary: "Routine staging notice archived without disturbing main.",
+                  reason: "No action needed under clarified staging guidance.",
+                });
+              }
+            }),
+        });
+
+        const mainThread = ThreadId.make("thread:main-actions");
+        harness.registerThread({ id: mainThread, title: "Main Actions Thread", busy: true });
+        harness.registerThread({ id: redirectTarget, title: "Mobile Specialist" });
+        harness.pinStore.recordBoundAccount(mainThread, "acct-main@example.com");
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentCityService.AgentCityService;
+          harness.setCapturedService(svc);
+
+          const setup = yield* svc.setupMailbox(
+            { ownerThreadId: mainThread },
+            { environmentId: EnvironmentId.make("env:prod") },
+          );
+
+          // 1. Trim
+          modeToExecute = "trim";
+          const trimRes = yield* svc.sendThroughPostbox(
+            {
+              toThreadId: mainThread,
+              externalSource: "deploy-bot",
+              body: "Very long log...\nShould we auto-rollback if health checks fail?\nMore logs...",
+            },
+            { environmentId: EnvironmentId.make("env:prod") },
+          );
+          expect(trimRes.message.triageAction).toBe("trim");
+          expect(trimRes.message.deliveredText).toContain("[Postbox Trimmed");
+          expect(trimRes.message.deliveredText).toContain(
+            "> Should we auto-rollback if health checks fail?",
+          );
+          expect(trimRes.message.deliveredText).toContain(trimRes.message.id);
+
+          // 2. Escalate on BUSY main thread invokes pluggable cache-preserving busy-thread fork hook!
+          modeToExecute = "escalate";
+          const escalateRes = yield* svc.sendThroughPostbox(
+            {
+              toThreadId: mainThread,
+              externalSource: "architect",
+              body: "Should we replace SQLite with Postgres right now?",
+            },
+            { environmentId: EnvironmentId.make("env:prod") },
+          );
+          expect(escalateRes.message.triageAction).toBe("escalate");
+          expect(busyHookCalls).toHaveLength(1);
+          expect(busyHookCalls[0]?.sourceThreadId).toBe(mainThread);
+          expect(busyHookCalls[0]?.purpose).toBe("mailbox_escalation");
+          expect(busyHookCalls[0]?.pinnedAccount).toBe("acct-main@example.com");
+          const escalationMsg = harness.sent.find(
+            (s) => s.threadId === escalateRes.message.escalatedThreadId,
+          );
+          expect(escalationMsg?.text).toContain("decide and execute all three outcomes");
+          expect(escalationMsg?.text).toContain("t3_mailbox_instruct");
+          expect(escalationMsg?.text).toContain("additional_instructions");
+
+          // 3. Redirect wrapper includes clickable original thread link & does NOT tell target to forward back
+          modeToExecute = "redirect";
+          const redirectRes = yield* svc.sendThroughPostbox(
+            {
+              toThreadId: mainThread,
+              externalSource: "designer",
+              body: "Please tweak the mobile tab bar padding.",
+            },
+            { environmentId: EnvironmentId.make("env:prod") },
+          );
+          expect(redirectRes.message.triageAction).toBe("redirect");
+          expect(redirectRes.message.redirectedToThreadId).toBe(redirectTarget);
+          const redirectedSend = harness.sent.find((s) => s.threadId === redirectTarget);
+          expect(redirectedSend?.text).toContain(
+            "[Main Actions Thread](t3-thread://v2/env:prod/thread:main-actions)",
+          );
+          expect(redirectedSend?.text).toContain("more likely to handle it");
+          expect(redirectedSend?.text.toLowerCase()).not.toContain("forward it to");
+          expect(redirectedSend?.text.toLowerCase()).not.toContain("forward this to");
+
+          // 4. Self-clarify delivers wrapped non-override clarification to unforked base postbox & updates fork point!
+          modeToExecute = "self_clarify_then_withhold";
+          const beforeSelfClarifyStatus = yield* svc.getMailboxStatus({
+            ownerThreadId: mainThread,
+          });
+          const oldForkRunId = beforeSelfClarifyStatus.mailbox?.baseForkRunId;
+
+          const clarifyRes = yield* svc.sendThroughPostbox(
+            {
+              toThreadId: mainThread,
+              externalSource: "staging-cron",
+              body: "Staging deploy finished cleanly.",
+            },
+            { environmentId: EnvironmentId.make("env:prod") },
+          );
+          expect(clarifyRes.message.triageAction).toBe("withhold");
+
+          const baseSelfClarifySend = harness.sent.find(
+            (s) =>
+              s.threadId === setup.mailbox.baseThreadId &&
+              s.text.includes("Postbox Self-Clarification"),
+          );
+          expect(baseSelfClarifySend).toBeDefined();
+          expect(baseSelfClarifySend?.text).toContain("forked version of you");
+          expect(baseSelfClarifySend?.text).toContain("CANNOT override actual instructions");
+
+          const afterSelfClarifyStatus = yield* svc.getMailboxStatus({ ownerThreadId: mainThread });
+          expect(afterSelfClarifyStatus.mailbox?.baseForkRunId).not.toBe(oldForkRunId);
+          expect(afterSelfClarifyStatus.mailbox?.baseForkRunId).toBe(baseSelfClarifySend?.runId);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "supports unforked additional_instructions becoming the new fork point and re_audit_mail re-triaging existing messages",
+    () =>
+      Effect.gen(function* () {
+        let shouldForwardOnAudit = false;
+        const forkSourcePoints: Array<unknown> = [];
+
+        const harness = makeMailboxTestHarness({
+          onSend: ({ threadId, text, service }) =>
+            Effect.gen(function* () {
+              if (!threadId.startsWith("postbox-triage:")) return;
+              if (text.includes("[RE-AUDIT REQUEST]") && shouldForwardOnAudit) {
+                yield* service().executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  action: "forward",
+                  compactSummary: "Security notice surfaced after updated instructions.",
+                  steer: true,
+                });
+              } else {
+                yield* service().executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  action: "withhold",
+                  compactSummary: "Security notice initially withheld by postbox.",
+                  reason: "Not marked urgent under initial guidance.",
+                });
+              }
+            }),
+        });
+
+        const mainThread = ThreadId.make("thread:main-instruct");
+        harness.registerThread({ id: mainThread, title: "Main Instruct Test" });
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentCityService.AgentCityService;
+          harness.setCapturedService(svc);
+
+          const setup = yield* svc.setupMailbox({ ownerThreadId: mainThread });
+
+          // Initial mail gets withheld.
+          const initial = yield* svc.sendThroughPostbox({
+            toThreadId: mainThread,
+            externalSource: "security-scanner",
+            body: "Dependency advisory detected in transit package.",
+          });
+          expect(initial.message.triageAction).toBe("withhold");
+          expect(initial.delivered).toBe(false);
+
+          // Main agent sends `additional_instructions` directly to the UNFORKED base postbox thread.
+          const instructRes = yield* svc.instructMailbox({
+            ownerThreadId: mainThread,
+            type: "additional_instructions",
+            instructions: TrimmedNonEmptyString.make(
+              "Always forward dependency security advisories immediately with steer enabled.",
+            ),
+          });
+          expect(instructRes.type).toBe("additional_instructions");
+          expect(instructRes.baseThreadId).toBe(setup.mailbox.baseThreadId);
+          expect(instructRes.newForkRunId).not.toBeNull();
+
+          const baseInstructionSend = harness.sent.find(
+            (s) =>
+              s.threadId === setup.mailbox.baseThreadId &&
+              s.text.includes("Main Agent Instruction Update"),
+          );
+          expect(baseInstructionSend?.runId).toBe(instructRes.newForkRunId);
+
+          // Trigger `re_audit_mail` and confirm the triage fork starts from the new fork point!
+          shouldForwardOnAudit = true;
+          const reAuditRes = yield* svc.instructMailbox({
+            ownerThreadId: mainThread,
+            type: "re_audit_mail",
+          });
+
+          for (const d of harness.dispatched) {
+            if (
+              d.type === "thread.fork" &&
+              d.command.sourceThreadId === setup.mailbox.baseThreadId
+            ) {
+              forkSourcePoints.push(d.command.sourcePoint);
+            }
+          }
+          expect(forkSourcePoints.at(-1)).toEqual({
+            type: "run",
+            runId: instructRes.newForkRunId,
+          });
+
+          expect(reAuditRes.reAuditedCount).toBe(1);
+          expect(reAuditRes.reAudited[0]?.messageId).toBe(initial.message.id);
+          expect(reAuditRes.reAudited[0]?.previousAction).toBe("withhold");
+          expect(reAuditRes.reAudited[0]?.newAction).toBe("forward");
+          expect(reAuditRes.reAudited[0]?.delivered).toBe(true);
+
+          const reloaded = yield* svc.readMailboxMessage(initial.message.id);
+          expect(reloaded?.reAuditCount).toBe(1);
+          expect(reloaded?.triageAction).toBe("forward");
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "delivers urgent mail through async receive without disrupting chat, and falls back to steering after 1 minute if unhandled",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeMailboxTestHarness({
+          onSend: ({ threadId, service }) =>
+            Effect.gen(function* () {
+              if (!threadId.startsWith("postbox-triage:")) return;
+              yield* service().executeMailboxTriageAction({
+                callerThreadId: threadId,
+                action: "forward",
+                compactSummary: "Urgent incident notice forwarded to main agent.",
+                steer: true,
+              });
+            }),
+        });
+
+        const mainThread = ThreadId.make("thread:main-async");
+        harness.registerThread({ id: mainThread, title: "Main Async Inbox" });
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentCityService.AgentCityService;
+          harness.setCapturedService(svc);
+
+          yield* svc.setupMailbox({ ownerThreadId: mainThread });
+
+          // 1. Active blocking receiver catches urgent mail non-disruptively (zero chat steer!).
+          const receiveFiber = yield* Effect.forkChild(
+            svc.receiveMailboxMessages({ threadId: mainThread, waitMs: 30_000 }),
+          );
+          yield* Effect.yieldNow;
+
+          const firstSend = yield* svc.sendThroughPostbox({
+            toThreadId: mainThread,
+            externalSource: "pager",
+            body: "Incident one: database failover started.",
+            attemptedSteer: true,
+          });
+          expect(firstSend.deliveryMethod).toBe("async_inbox");
+
+          const pulled = yield* Fiber.join(receiveFiber);
+          expect(pulled.messages).toHaveLength(1);
+          expect(pulled.messages[0]?.deliveredText).toContain("Incident one");
+          expect(harness.sent.filter((s) => s.threadId === mainThread)).toHaveLength(0);
+
+          // 2. Active poller lease exists, second urgent message arrives and is NOT pulled -> 1-minute fallback steers into chat!
+          const secondSend = yield* svc.sendThroughPostbox({
+            toThreadId: mainThread,
+            externalSource: "pager",
+            body: "Incident two: unhandled urgent alert.",
+            attemptedSteer: true,
+          });
+          expect(secondSend.deliveryMethod).toBe("async_inbox");
+          expect(harness.sent.filter((s) => s.threadId === mainThread)).toHaveLength(0);
+
+          // Advance 59s -> still not steered into chat.
+          yield* TestClock.adjust(Duration.seconds(59));
+          yield* Effect.yieldNow;
+          expect(harness.sent.filter((s) => s.threadId === mainThread)).toHaveLength(0);
+
+          // Advance 1 more second (total 1 minute) -> falls back to steering directly into chat!
+          yield* TestClock.adjust(Duration.seconds(1));
+          yield* Effect.yieldNow;
+          const mainSteers = harness.sent.filter((s) => s.threadId === mainThread);
+          expect(mainSteers).toHaveLength(1);
+          expect(mainSteers[0]?.mode).toBe("steer");
+          expect(mainSteers[0]?.text).toContain("Incident two");
+
+          const reloadedSecond = yield* svc.readMailboxMessage(secondSend.message.id);
+          expect(reloadedSecond?.deliveryMethod).toBe("steer_fallback");
+          expect(reloadedSecond?.deliveredRunId).toBe(mainSteers[0]?.runId);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+});

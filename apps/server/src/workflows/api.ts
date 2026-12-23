@@ -25,3 +25,4 @@ export {
   workflow,
 } from "./workflow.ts";
 export { agent, ask } from "./workflowAgent.ts";
+export { compact, fork, forkLoop, postbox } from "./workflowAgentCity.ts";

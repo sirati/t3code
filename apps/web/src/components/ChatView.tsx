@@ -389,6 +389,7 @@ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
+import { AgentCityBar } from "./agentCity/AgentCityBar";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
@@ -4236,6 +4237,14 @@ export default function ChatView(props: ChatViewProps) {
             />
           </header>
         )}
+        {isServerThread ? (
+          <AgentCityBar
+            environmentId={activeThread.environmentId}
+            threadId={activeThread.id}
+            threadTitle={activeThread.title}
+            onOpenThread={onOpenRelatedThreadStable}
+          />
+        ) : null}
 
         <div className="relative flex min-h-0 min-w-0 flex-1">
           <ThreadFindCanvas

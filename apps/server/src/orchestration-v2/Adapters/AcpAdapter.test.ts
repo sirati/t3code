@@ -5893,4 +5893,56 @@ describe("AcpAdapter", () => {
         assert.deepEqual(writes, [{ configId: "model", value: "fast", resendCurrentValue: true }]);
       }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "drops a pending continuation offer once a hidden outcome failure condemns the runtime",
+    () =>
+      Effect.gen(function* () {
+        const quota = {
+          class: "usage_limit",
+          message: "Quota exhausted.",
+          code: "RESOURCE_EXHAUSTED",
+          retryable: true,
+          resetAt: "2030-01-01T00:00:00.000Z",
+        } as const;
+        let failNext = false;
+        const acp = yield* openAcpHarness({
+          continuation: true,
+          flavor: {
+            enablePostSettleContinuation: true,
+            deferFinalizeForBackgroundWork: true,
+            replyEndsWithUsageUpdate: true,
+            watchPromptOutcome: () =>
+              Effect.succeed(() =>
+                Effect.succeed(
+                  failNext ? { failure: quota, threadDisposition: "reusable" as const } : undefined,
+                ),
+              ),
+          },
+          runtime: {
+            onPrompt: () => Effect.succeed(END_TURN),
+          },
+        });
+
+        assert.equal((yield* acp.thread.turn("turn 1")).terminal.status, "completed");
+        // Wake buffers and offers a continuation, but a user turn beats it and hits a hidden quota failure.
+        yield* acp.controller().emitSessionUpdate(u.msg("Late wake"));
+        assert.lengthOf(acp.offers, 1);
+
+        failNext = true;
+        const t2 = yield* acp.thread.turn("turn 2");
+        assert.equal(t2.terminal.status, "failed");
+        assert.deepEqual(t2.terminal.failure, quota);
+
+        // The earlier continuation offer must decline dispatch instead of starting on a restarted runtime.
+        let dispatched = false;
+        const result = yield* acp.offers[0]!.dispatchIfCurrent!(
+          Effect.sync(() => {
+            dispatched = true;
+          }),
+        );
+        assert.isTrue(Option.isNone(result));
+        assert.isFalse(dispatched);
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

@@ -1,13 +1,18 @@
 import { selectedNavigationTab, visibleNavigationTabs } from "./navigation-tab-order";
 import { requireNativeView } from "expo";
+import * as Haptics from "expo-haptics";
 import { useRef } from "react";
 import { View, useWindowDimensions, type NativeSyntheticEvent, type ViewProps } from "react-native";
 import { GestureDetector } from "react-native-gesture-handler";
 import { useControlTheme } from "../../../components/ui/useControlTheme";
 import { nativeSidebarColumnWidth } from "../../../lib/layout";
 import { useDeviceType } from "../../../native/native-layout-metrics";
-import { openThreadViewSwitcher } from "../../../state/threadViews";
-import { isTouchInsideTabSlot } from "./mobileTabLongPress";
+import {
+  finishThreadViewSwitcherGesture,
+  openThreadViewSwitcher,
+  updateThreadViewSwitcherPointer,
+} from "../../../state/threadViews";
+import { computeTabSlotWindowRect, isTouchInsideTabSlot } from "./mobileTabLongPress";
 import { useTabSlotLongPressGesture } from "./useTabSlotLongPressGesture";
 import { useNavigationTabOrder, useHiddenNavigationTabs } from "./navigation-tabs";
 import { useWorkspaceTabs } from "./WorkspaceTabsContext";
@@ -63,21 +68,43 @@ export function WorkspaceTabDock(props: { readonly placement: "column" | "window
   const tabBarKey = tabs.join(":");
   const barSizeRef = useRef({ width: 0, height: 0 });
   const showsCompose = onCompose !== undefined;
-  const chatsLongPressGesture = useTabSlotLongPressGesture((x, y) => {
-    const { width, height } = barSizeRef.current;
-    if (
-      isTouchInsideTabSlot({
-        x,
-        y,
+  const chatsLongPressGesture = useTabSlotLongPressGesture({
+    onActivate: (point) => {
+      const { width, height } = barSizeRef.current;
+      const slotInput = {
+        x: point.x,
+        y: point.y,
         containerWidth: width,
         containerHeight: height,
         tabs,
         targetTab: "threads",
         trailingInset: showsCompose ? 64 : 0,
-      })
-    ) {
-      openThreadViewSwitcher();
-    }
+      };
+      if (!isTouchInsideTabSlot(slotInput)) {
+        return false;
+      }
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      const anchorRect = computeTabSlotWindowRect({
+        ...slotInput,
+        absoluteX: point.absoluteX,
+        absoluteY: point.absoluteY,
+      });
+      openThreadViewSwitcher({
+        anchor: anchorRect ? { rect: anchorRect, placement: "above" } : null,
+        gestureActive: true,
+        pointer: { x: point.absoluteX, y: point.absoluteY },
+      });
+      return true;
+    },
+    onMove: (point) => {
+      updateThreadViewSwitcherPointer({ x: point.absoluteX, y: point.absoluteY });
+    },
+    onRelease: (point, cancelled) => {
+      finishThreadViewSwitcherGesture(
+        point ? { x: point.absoluteX, y: point.absoluteY } : null,
+        cancelled,
+      );
+    },
   });
   return (
     <GestureDetector gesture={chatsLongPressGesture}>

@@ -237,7 +237,7 @@ export function HomeRouteScreen() {
               })),
               activeViewId: activeThreadView.id,
               onSelectView: selectThreadView,
-              onManageViews: openThreadViewSwitcher,
+              onManageViews: () => openThreadViewSwitcher(),
               selectedEnvironmentId,
               selectedProjectKey,
               onEnvironmentChange: setSelectedEnvironmentId,

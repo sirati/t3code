@@ -1,3 +1,4 @@
+import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
 import {
   WORKSPACE_TAB_LABELS,
@@ -18,8 +19,12 @@ import { View, type NativeSyntheticEvent } from "react-native";
 import { GestureDetector } from "react-native-gesture-handler";
 import { Tabs, type TabSelectedEvent, type TabSelectionRejectedEvent } from "react-native-screens";
 
-import { openThreadViewSwitcher } from "../../../state/threadViews";
-import { isTouchInsideTabSlot } from "./mobileTabLongPress";
+import {
+  finishThreadViewSwitcherGesture,
+  openThreadViewSwitcher,
+  updateThreadViewSwitcherPointer,
+} from "../../../state/threadViews";
+import { computeTabSlotWindowRect, isTouchInsideTabSlot } from "./mobileTabLongPress";
 import { useTabSlotLongPressGesture } from "./useTabSlotLongPressGesture";
 
 import { WorkspaceTabsContext, useWorkspaceTabs } from "./WorkspaceTabsContext";
@@ -220,22 +225,45 @@ export function WorkspaceNativeTabs(props: {
   const containerSizeRef = useRef({ width: 0, height: 0 });
   const visibleSlots = [...primaryTabs, "settings"];
   const systemTabBarVisible = systemTabBar && !props.hidden;
-  const systemTabBarLongPressGesture = useTabSlotLongPressGesture((x, y) => {
-    if (!systemTabBarVisible) return;
-    const { width, height } = containerSizeRef.current;
-    if (
-      isTouchInsideTabSlot({
-        x,
-        y,
+  const systemTabBarLongPressGesture = useTabSlotLongPressGesture({
+    cancelsTouchesInView: false,
+    onActivate: (point) => {
+      if (!systemTabBarVisible) return false;
+      const { width, height } = containerSizeRef.current;
+      const slotInput = {
+        x: point.x,
+        y: point.y,
         containerWidth: width,
         containerHeight: height,
         tabs: visibleSlots,
         targetTab: "threads",
         bandHeightFromBottom: 92,
-      })
-    ) {
-      openThreadViewSwitcher();
-    }
+      };
+      if (!isTouchInsideTabSlot(slotInput)) {
+        return false;
+      }
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      const anchorRect = computeTabSlotWindowRect({
+        ...slotInput,
+        absoluteX: point.absoluteX,
+        absoluteY: point.absoluteY,
+      });
+      openThreadViewSwitcher({
+        anchor: anchorRect ? { rect: anchorRect, placement: "above" } : null,
+        gestureActive: true,
+        pointer: { x: point.absoluteX, y: point.absoluteY },
+      });
+      return true;
+    },
+    onMove: (point) => {
+      updateThreadViewSwitcherPointer({ x: point.absoluteX, y: point.absoluteY });
+    },
+    onRelease: (point, cancelled) => {
+      finishThreadViewSwitcherGesture(
+        point ? { x: point.absoluteX, y: point.absoluteY } : null,
+        cancelled,
+      );
+    },
   });
   return (
     <GestureDetector gesture={systemTabBarLongPressGesture}>

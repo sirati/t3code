@@ -8,6 +8,7 @@ import {
   TrimmedNonEmptyString,
   ThreadId,
   RunId,
+  RuntimeRequestId,
   OrchestrationV2DelegatedFrom,
   OrchestrationV2WorkflowOrigin,
   OrchestrationV2RunStatus,
@@ -257,9 +258,82 @@ const ThreadImportTool = Tool.make("t3_thread_import", {
   // A linked environment's handoff calls this; nothing else is offered it.
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.linkedCallersOnly);
 
+const ThreadSetProjectResult = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("changed"),
+    threadId: ThreadId,
+    previousProjectId: ProjectId,
+    projectId: ProjectId,
+    projectTitle: Schema.String,
+    cwd: Schema.String,
+    worktreePath: Schema.NullOr(Schema.String),
+    changed: Schema.Boolean,
+    note: Schema.String,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("awaiting_user_approval"),
+    requestId: RuntimeRequestId,
+    threadId: ThreadId,
+    previousProjectId: ProjectId,
+    previousProjectTitle: Schema.String,
+    projectId: ProjectId,
+    projectTitle: Schema.String,
+    message: Schema.String,
+  }),
+  Schema.Struct({
+    status: Schema.Literal("declined"),
+    requestId: RuntimeRequestId,
+    threadId: ThreadId,
+    previousProjectId: ProjectId,
+    projectId: ProjectId,
+    projectTitle: Schema.String,
+    message: Schema.String,
+  }),
+]);
+
+const ThreadSetProjectTool = Tool.make("t3_thread_set_project", {
+  ...shared,
+  description:
+    'Move THIS thread to another project (for example right after `t3_project_create`). Runs immediately without user permission when this thread is in the built-in "No project" scratch project, clearing its scratch folder so `delegate_task` and `t3_worktree_handoff` use the new project. When already in a real project, creates an async approval request (`awaiting_user_approval`) and wakes this thread once the user clicks Allow or Disallow.',
+  parameters: Schema.Struct({
+    projectId: ProjectId.annotate({
+      description: "Target project ID (from `t3_project_create` or `t3_project_list`).",
+    }),
+    threadId: Schema.optional(
+      ThreadId.annotate({
+        description:
+          "Optional. Must match this thread's own ID if passed; moving another thread is refused.",
+      }),
+    ),
+    reason: Schema.optional(
+      TrimmedNonEmptyString.check(Schema.isMaxLength(400)).annotate({
+        description:
+          "Short reason shown to the user when approval is required (already in a real project).",
+      }),
+    ),
+    continuationPrompt: Schema.optional(
+      TrimmedNonEmptyString.check(Schema.isMaxLength(4000)).annotate({
+        description:
+          "Optional follow-up prompt delivered in the new project after moving or after user approval.",
+      }),
+    ),
+    clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  }),
+  success: ThreadSetProjectResult,
+  dependencies: [
+    ...shared.dependencies,
+    ManagedProjectFolders.ManagedProjectFolders,
+    FileSystem.FileSystem,
+  ],
+})
+  .annotate(Tool.Title, "Change thread project")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const ProjectToolkit = Toolkit.make(
   ThreadLaunchTool,
   ThreadImportTool,
+  ThreadSetProjectTool,
   ProjectListTool,
   ProjectReadTool,
   ProjectCreateTool,

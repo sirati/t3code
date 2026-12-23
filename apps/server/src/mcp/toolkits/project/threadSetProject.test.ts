@@ -1,0 +1,918 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderTurnId,
+  ScheduledTaskId,
+  ThreadId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+
+import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
+import { CodexProviderCapabilities } from "../../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
+import * as Project from "../../../project/ProjectService.ts";
+import * as DocumentText from "../../../provider/DocumentText.ts";
+import * as ProviderRegistryMock from "../../../provider/testUtils/providerRegistryMock.ts";
+import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
+import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
+import * as VcsStatusBroadcaster from "../../../vcs/VcsStatusBroadcaster.ts";
+import * as BackgroundPolicy from "../../../background/BackgroundPolicy.ts";
+import * as HostPowerMonitor from "../../../background/HostPowerMonitor.ts";
+import * as GitWorkflowService from "../../../git/GitWorkflowService.ts";
+import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as McpToolAccess from "../../McpToolAccess.ts";
+import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
+import * as WorktreeMcpService from "../../WorktreeMcpService.ts";
+import * as ProjectHandlers from "./handlers.ts";
+import { ProjectToolkit } from "./tools.ts";
+
+const environmentId = EnvironmentId.make("environment:set-project-test");
+const codexInstanceId = ProviderInstanceId.make("codex");
+const codexDriver = ProviderDriverKind.make("codex");
+const modelSelection = { instanceId: codexInstanceId, model: "gpt-5.4" };
+
+const providers: ReadonlyArray<ServerProvider> = [
+  {
+    instanceId: codexInstanceId,
+    driver: codexDriver,
+    enabled: true,
+    installed: true,
+    status: "ready",
+    version: "1.0.0",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-01-01T00:00:00Z",
+    models: [
+      {
+        slug: "gpt-5.4",
+        name: "GPT-5.4",
+        isCustom: false,
+        capabilities: null,
+      },
+    ],
+    slashCommands: [],
+    skills: [],
+    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "auto", "full-access"],
+  },
+];
+
+const initGitRepo = Effect.fn("test.initGitRepo")(function* (cwd: string) {
+  const git = yield* GitVcsDriver.GitVcsDriver;
+  for (const args of [
+    ["init", "-b", "main"],
+    [
+      "-c",
+      "user.email=t@t",
+      "-c",
+      "user.name=t",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "Initial commit",
+    ],
+  ]) {
+    yield* git.execute({ operation: "test.initGitRepo", cwd, args });
+  }
+});
+
+const makeHarness = Effect.fn("test.makeSetProjectHarness")(function* (options?: {
+  readonly runEffectWorker?: boolean;
+}) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const baseDir = yield* fileSystem.realPath(
+    yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-set-project-base-" }),
+  );
+  const repoA = path.join(baseDir, "repo-a");
+  const repoB = path.join(baseDir, "repo-b");
+  yield* fileSystem.makeDirectory(repoA, { recursive: true });
+  yield* fileSystem.makeDirectory(repoB, { recursive: true });
+
+  const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+  const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+    instanceId: codexInstanceId,
+    driver: codexDriver,
+    model: modelSelection.model,
+    cwd: baseDir,
+    capabilities: CodexProviderCapabilities,
+    turns,
+  });
+
+  const layerBase = McpToolkitSupport.makeMcpTestBaseLayer({
+    baseDir,
+    prefix: "t3-set-project-",
+    name: "mcp-thread-set-project",
+    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([adapter]),
+    providerRegistry: ProviderRegistryMock.layer(providers),
+    ...(options?.runEffectWorker === undefined ? {} : { runEffectWorker: options.runEffectWorker }),
+    environmentDescriptor: {
+      environmentId,
+      label: "Test",
+      platform: { os: "linux", arch: "x64" },
+      serverVersion: "0.0.0",
+      capabilities: { repositoryIdentity: false },
+    },
+  });
+
+  const layerVcsBroadcaster = VcsStatusBroadcaster.layer.pipe(
+    Layer.provide(VcsStatusBroadcaster.layerAutoPullPolicy),
+    Layer.provide(
+      BackgroundPolicy.layer.pipe(
+        Layer.provide(Layer.effect(HostPowerMonitor.HostPowerMonitor, HostPowerMonitor.make())),
+      ),
+    ),
+    Layer.provide(layerBase),
+  );
+
+  const layerGitWorkflow = Layer.effect(
+    GitWorkflowService.GitWorkflowService,
+    Effect.map(GitWorkflowService.GitWorkflowService, (real) =>
+      GitWorkflowService.GitWorkflowService.of({
+        ...real,
+        localStatus: (input) =>
+          real.currentBranch(input.cwd).pipe(
+            Effect.map((branch) => ({
+              isRepo: true,
+              hasPrimaryRemote: false,
+              isDefaultRef: branch === "main",
+              refName: branch,
+              hasWorkingTreeChanges: false,
+              workingTree: { files: [], insertions: 0, deletions: 0 },
+            })),
+          ),
+      }),
+    ),
+  ).pipe(Layer.provide(layerBase));
+
+  const layerExtra = Layer.mergeAll(
+    layerBase,
+    layerGitWorkflow,
+    layerVcsBroadcaster,
+    DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer)),
+  );
+  const layerMcpServices = Layer.mergeAll(
+    OrchestratorMcpService.layer,
+    WorktreeMcpService.layer,
+    McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer),
+  ).pipe(Layer.provideMerge(layerExtra));
+
+  const built = yield* Layer.build(layerMcpServices);
+  const projects = yield* Project.ProjectService.pipe(Effect.provideContext(built));
+  const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders.pipe(
+    Effect.provideContext(built),
+  );
+  const threads = yield* ThreadManagement.ThreadManagementService.pipe(
+    Effect.provideContext(built),
+  );
+  const orchestrator = yield* Orchestrator.OrchestratorV2.pipe(Effect.provideContext(built));
+  const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService.pipe(
+    Effect.provideContext(built),
+  );
+  const orchestratorMcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+    Effect.provideContext(built),
+  );
+  const worktreeMcp = yield* WorktreeMcpService.WorktreeMcpService.pipe(
+    Effect.provideContext(built),
+  );
+  const toolkit = yield* ProjectToolkit.pipe(Effect.provideContext(built));
+
+  yield* initGitRepo(repoA).pipe(Effect.provideContext(built));
+  yield* initGitRepo(repoB).pipe(Effect.provideContext(built));
+
+  const projectA = yield* projects.create({
+    commandId: CommandId.make("seed:project-a"),
+    projectId: ProjectId.make("project:a"),
+    title: "Project A",
+    workspaceRoot: repoA,
+  });
+  const projectB = yield* projects.create({
+    commandId: CommandId.make("seed:project-b"),
+    projectId: ProjectId.make("project:b"),
+    title: "Project B",
+    workspaceRoot: repoB,
+  });
+
+  const makeScope = (
+    threadId: ThreadId | undefined,
+    options?: {
+      readonly subagent?: boolean;
+      readonly capabilities?: ReadonlyArray<McpInvocationContext.McpCapability>;
+      readonly providerSessionId?: string;
+    },
+  ): McpInvocationContext.McpInvocationScope => ({
+    environmentId,
+    requestNamespace: threadId === undefined ? "client:outside" : `session:${threadId}`,
+    thread:
+      threadId === undefined
+        ? undefined
+        : {
+            threadId,
+            providerSessionId: options?.providerSessionId ?? `provider-session:${threadId}`,
+            providerInstanceId: codexInstanceId,
+            ...(options?.subagent ? { subagent: true } : {}),
+          },
+    client:
+      threadId === undefined
+        ? { sessionId: "outside-1", label: "External CLI", access: "full-access" }
+        : undefined,
+    issuedAt: 1,
+    capabilities: new Set(options?.capabilities ?? ["orchestration", "worktree"]),
+  });
+
+  const callAs = <Name extends keyof typeof ProjectToolkit.tools>(
+    scope: McpInvocationContext.McpInvocationScope,
+    name: Name,
+    params: Parameters<typeof toolkit.handle<Name>>[1],
+  ) =>
+    toolkit.handle(name, params).pipe(
+      Stream.unwrap,
+      Stream.runCollect,
+      Effect.map((collected) => collected.at(-1)?.result),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+      Effect.provideContext(built),
+    );
+
+  const createActiveThread = Effect.fn("test.createActiveThread")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
+    readonly title: string;
+    readonly worktreePath?: string | null;
+    readonly branch?: string | null;
+  }) {
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`create:${input.threadId}`),
+      threadId: input.threadId,
+      projectId: input.projectId,
+      title: input.title,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: input.branch ?? null,
+      worktreePath: input.worktreePath ?? null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(`start:${input.threadId}`),
+      threadId: input.threadId,
+      messageId: MessageId.make(`msg:start:${input.threadId}`),
+      text: "Start work.",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const projection = yield* orchestrator.getThreadProjection(input.threadId);
+    const activeRun = projection.runs[0]!;
+    return { activeRunId: activeRun.id, projection };
+  });
+
+  return {
+    baseDir,
+    repoA,
+    repoB,
+    projectA,
+    projectB,
+    projects,
+    managedFolders,
+    threads,
+    orchestrator,
+    scheduledTasks,
+    orchestratorMcp,
+    worktreeMcp,
+    makeScope,
+    callAs,
+    createActiveThread,
+    turns,
+    built,
+  };
+});
+
+it.effect(
+  "moves own thread from No project (scratch) into a new or existing project without approval and immediately updates delegate_task and t3_worktree_handoff",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const { projectId: scratchProjectId } = yield* h.managedFolders.ensureScratchProject;
+      const threadId = ThreadId.make("thread:from-scratch");
+      const scratchFolder = yield* h.managedFolders.folderForThread({
+        projectId: scratchProjectId,
+        threadId,
+        text: "Build a brand new app",
+      });
+      expect(scratchFolder._tag).toBe("Some");
+      const scratchPath = scratchFolder._tag === "Some" ? scratchFolder.value : null;
+
+      const { activeRunId } = yield* h.createActiveThread({
+        threadId,
+        projectId: scratchProjectId,
+        title: "Scratch thread",
+        worktreePath: scratchPath,
+      });
+
+      const { task } = yield* h.scheduledTasks.upsert({
+        id: ScheduledTaskId.make("task:scratch-follow"),
+        projectId: scratchProjectId,
+        threadId,
+        title: "Follow up",
+        prompt: "Check progress",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 60_000 },
+        workspaceStrategy: { type: "root" },
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+
+      const scope = h.makeScope(threadId);
+      const moved = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: h.projectA.id,
+      });
+      expect(moved).toMatchObject({
+        status: "changed",
+        threadId,
+        previousProjectId: scratchProjectId,
+        projectId: h.projectA.id,
+        projectTitle: "Project A",
+        cwd: h.repoA,
+        worktreePath: null,
+        changed: true,
+      });
+
+      const updatedShell = yield* h.threads.getThreadShell(threadId);
+      expect(updatedShell?.projectId).toBe(h.projectA.id);
+      expect(updatedShell?.worktreePath).toBeNull();
+      expect(updatedShell?.branch).toBeNull();
+      expect(updatedShell?.pendingRuntimeRequest).toBeNull();
+
+      const updatedTask = (yield* h.scheduledTasks.list()).tasks.find(
+        (candidate) => candidate.id === task.id,
+      );
+      expect(updatedTask?.projectId).toBe(h.projectA.id);
+
+      // Subsequent worktree status immediately sees the new project's workspace root and no scratch folder.
+      const worktreeStatus = yield* h.worktreeMcp.status(scope);
+      expect(worktreeStatus).toMatchObject({
+        attached: false,
+        worktreePath: null,
+        projectWorkspaceRoot: h.repoA,
+      });
+
+      // Subsequent delegate_task with isolation: "worktree" immediately targets the new project's git repo.
+      const delegated = yield* h.orchestratorMcp.delegateTask(scope, {
+        task: "Implement feature in new project",
+        isolation: "worktree",
+        mode: "async",
+      });
+      expect(delegated.childThreadId).not.toBeNull();
+      const childShell = yield* h.threads.getThreadShell(delegated.childThreadId!);
+      expect(childShell?.projectId).toBe(h.projectA.id);
+
+      // Subsequent t3_worktree_handoff immediately succeeds in the new project's git repo.
+      const handedOff = yield* h.worktreeMcp.handoff(
+        scope,
+        { branch: "feat/after-scratch-move", startFromOrigin: false },
+        activeRunId,
+      );
+      expect(handedOff.branch).toBe("feat/after-scratch-move");
+      expect(handedOff.worktreePath).toBeTruthy();
+      const postHandoffShell = yield* h.threads.getThreadShell(threadId);
+      expect(postHandoffShell?.projectId).toBe(h.projectA.id);
+      expect(postHandoffShell?.worktreePath).toBe(handedOff.worktreePath);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "creates an async approval when already in a real project, applies the move and wakes the agent on Allow",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const threadId = ThreadId.make("thread:approve-move");
+      yield* h.createActiveThread({
+        threadId,
+        projectId: h.projectA.id,
+        title: "Work in Project A",
+      });
+      const { task } = yield* h.scheduledTasks.upsert({
+        id: ScheduledTaskId.make("task:approve-move"),
+        projectId: h.projectA.id,
+        threadId,
+        title: "Follow up",
+        prompt: "Check status",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 60_000 },
+        workspaceStrategy: { type: "root" },
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+
+      const scope = h.makeScope(threadId);
+      const pending = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: h.projectB.id,
+        reason: "Move to backend repo",
+        clientRequestId: "move-to-b",
+      });
+      expect(pending).toMatchObject({
+        status: "awaiting_user_approval",
+        threadId,
+        previousProjectId: h.projectA.id,
+        previousProjectTitle: "Project A",
+        projectId: h.projectB.id,
+        projectTitle: "Project B",
+      });
+      if (pending === undefined || !("requestId" in pending)) {
+        throw new Error("Expected awaiting_user_approval result with requestId");
+      }
+
+      // Thread has not moved yet, and pendingRuntimeRequest + approval_request item are projected for UI.
+      const shellBefore = yield* h.threads.getThreadShell(threadId);
+      expect(shellBefore?.projectId).toBe(h.projectA.id);
+      expect(shellBefore?.pendingRuntimeRequest).toMatchObject({
+        id: pending.requestId,
+        kind: "mcp-elicitation",
+      });
+
+      const projectionBefore = yield* h.threads.getThreadProjection(threadId);
+      const approvalItem = projectionBefore.turnItems.find(
+        (item) => item.type === "approval_request" && item.requestId === pending.requestId,
+      );
+      expect(approvalItem).toMatchObject({
+        type: "approval_request",
+        status: "waiting",
+        prompt: 'Move this thread from "Project A" to "Project B"?',
+        reason: "Move to backend repo",
+        options: [
+          { decision: "decline", label: "Disallow" },
+          { decision: "accept", label: "Allow" },
+        ],
+      });
+
+      // Retrying with the same clientRequestId returns the same pending approval idempotently.
+      const retried = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: h.projectB.id,
+        clientRequestId: "move-to-b",
+      });
+      expect(retried).toMatchObject({
+        status: "awaiting_user_approval",
+        requestId: pending.requestId,
+      });
+
+      // User clicks Allow (dispatches runtime-request.respond with decision: "accept").
+      yield* h.threads.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("user:allow-project-move"),
+        threadId,
+        requestId: pending.requestId,
+        decision: "accept",
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const shellAfter = yield* h.threads.getThreadShell(threadId);
+      expect(shellAfter?.projectId).toBe(h.projectB.id);
+      expect(shellAfter?.worktreePath).toBeNull();
+      expect(shellAfter?.pendingRuntimeRequest).toBeNull();
+
+      const updatedTask = (yield* h.scheduledTasks.list()).tasks.find(
+        (candidate) => candidate.id === task.id,
+      );
+      expect(updatedTask?.projectId).toBe(h.projectB.id);
+
+      const projectionAfter = yield* h.threads.getThreadProjection(threadId);
+      const wakeMessage = projectionAfter.messages.find((message) =>
+        message.text.includes(
+          'The user allowed moving this thread from "Project A" to "Project B"',
+        ),
+      );
+      expect(wakeMessage).toBeDefined();
+
+      // Subsequent operations immediately see Project B.
+      const statusAfter = yield* h.worktreeMcp.status(scope);
+      expect(statusAfter.projectWorkspaceRoot).toBe(h.repoB);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "keeps the original project and wakes the agent with denial when the user clicks Disallow",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const threadId = ThreadId.make("thread:deny-move");
+      yield* h.createActiveThread({
+        threadId,
+        projectId: h.projectA.id,
+        title: "Stay in Project A",
+      });
+
+      const scope = h.makeScope(threadId);
+      const pending = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: h.projectB.id,
+        clientRequestId: "deny-move-1",
+      });
+      expect(pending).toMatchObject({ status: "awaiting_user_approval" });
+      if (pending === undefined || !("requestId" in pending)) {
+        throw new Error("Expected awaiting_user_approval result with requestId");
+      }
+
+      yield* h.threads.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("user:disallow-project-move"),
+        threadId,
+        requestId: pending.requestId,
+        decision: "decline",
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const shellAfter = yield* h.threads.getThreadShell(threadId);
+      expect(shellAfter?.projectId).toBe(h.projectA.id);
+      expect(shellAfter?.pendingRuntimeRequest).toBeNull();
+
+      const projectionAfter = yield* h.threads.getThreadProjection(threadId);
+      const denialMessage = projectionAfter.messages.find((message) =>
+        message.text.includes(
+          'The user disallowed moving this thread from "Project A" to "Project B"',
+        ),
+      );
+      expect(denialMessage).toBeDefined();
+
+      // Retrying with the same clientRequestId reflects the declined outcome.
+      const retried = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: h.projectB.id,
+        clientRequestId: "deny-move-1",
+      });
+      expect(retried).toMatchObject({ status: "declined", requestId: pending.requestId });
+
+      // A second distinct response command is rejected because the request is already resolved.
+      const doubleRespond = yield* h.threads
+        .dispatch({
+          type: "runtime-request.respond",
+          commandId: CommandId.make("user:disallow-project-move-again"),
+          threadId,
+          requestId: pending.requestId,
+          decision: "accept",
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(Effect.flip);
+      expect(doubleRespond._tag).toBe("OrchestratorDispatchError");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "refuses moving another thread, outside clients, subagents, side chats, scratch targets, and nonexistent or deleted projects",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const { projectId: scratchProjectId } = yield* h.managedFolders.ensureScratchProject;
+      const ownThreadId = ThreadId.make("thread:own");
+      const otherThreadId = ThreadId.make("thread:other");
+      yield* h.createActiveThread({
+        threadId: ownThreadId,
+        projectId: scratchProjectId,
+        title: "Own thread",
+      });
+      yield* h.createActiveThread({
+        threadId: otherThreadId,
+        projectId: scratchProjectId,
+        title: "Other thread",
+      });
+
+      const ownScope = h.makeScope(ownThreadId);
+
+      // Refuses moving another thread.
+      const otherThreadRefused = yield* h.callAs(ownScope, "t3_thread_set_project", {
+        threadId: otherThreadId,
+        projectId: h.projectA.id,
+      });
+      expect(otherThreadRefused).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringMatching(/own project|another thread/i),
+      });
+
+      // Refuses outside-thread MCP client.
+      const outsideRefused = yield* h.callAs(h.makeScope(undefined), "t3_thread_set_project", {
+        projectId: h.projectA.id,
+      });
+      expect(outsideRefused).toMatchObject({ code: "thread_credential_required" });
+
+      // Refuses subagent caller.
+      const subagentRefused = yield* h.callAs(
+        h.makeScope(ownThreadId, { subagent: true }),
+        "t3_thread_set_project",
+        { projectId: h.projectA.id },
+      );
+      expect(subagentRefused).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringMatching(/subagent/i),
+      });
+
+      // Refuses moving into the built-in scratch project.
+      const intoScratchRefused = yield* h.callAs(ownScope, "t3_thread_set_project", {
+        projectId: scratchProjectId,
+      });
+      expect(intoScratchRefused).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringMatching(/scratch|no project/i),
+      });
+
+      // Refuses nonexistent target project.
+      const missingRefused = yield* h.callAs(ownScope, "t3_thread_set_project", {
+        projectId: ProjectId.make("project:does-not-exist"),
+      });
+      expect(missingRefused).toMatchObject({ code: "invalid_request" });
+
+      // Refuses deleted target project.
+      const tempDir = yield* FileSystem.FileSystem.pipe(
+        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "t3-deleted-proj-" })),
+      );
+      const doomed = yield* h.projects.create({
+        commandId: CommandId.make("seed:doomed"),
+        projectId: ProjectId.make("project:doomed"),
+        title: "Doomed",
+        workspaceRoot: tempDir,
+      });
+      yield* h.projects.delete({
+        commandId: CommandId.make("delete:doomed"),
+        projectId: doomed.id,
+        force: true,
+      });
+      const deletedRefused = yield* h.callAs(ownScope, "t3_thread_set_project", {
+        projectId: doomed.id,
+      });
+      expect(deletedRefused).toMatchObject({ code: "invalid_request" });
+
+      // Side chat cannot change projects.
+      const sideChatId = ThreadId.make("thread:side-chat");
+      yield* h.orchestrator.dispatch({
+        type: "thread.fork",
+        commandId: CommandId.make("fork:side-chat"),
+        sourceThreadId: ownThreadId,
+        targetThreadId: sideChatId,
+        sourcePoint: { type: "latest_stable" },
+        sideChat: true,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* h.orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start:side-chat"),
+        threadId: sideChatId,
+        messageId: MessageId.make("msg:side-chat"),
+        text: "Side chat turn",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const sideChatRefused = yield* h.callAs(h.makeScope(sideChatId), "t3_thread_set_project", {
+        projectId: h.projectA.id,
+      });
+      expect(sideChatRefused).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringMatching(/side chat/i),
+      });
+
+      // Moving own thread to Project A (explicitly passing own threadId) succeeds, and repeating is a no-op without approval.
+      const moved = yield* h.callAs(ownScope, "t3_thread_set_project", {
+        threadId: ownThreadId,
+        projectId: h.projectA.id,
+      });
+      expect(moved).toMatchObject({ status: "changed", changed: true, projectId: h.projectA.id });
+
+      const noop = yield* h.callAs(ownScope, "t3_thread_set_project", {
+        projectId: h.projectA.id,
+      });
+      expect(noop).toMatchObject({ status: "changed", changed: false, projectId: h.projectA.id });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "rejects gracefully if the target project is deleted before the user approves a pending request",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const tempDir = yield* FileSystem.FileSystem.pipe(
+        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "t3-vanish-proj-" })),
+      );
+      const temporary = yield* h.projects.create({
+        commandId: CommandId.make("seed:vanishing"),
+        projectId: ProjectId.make("project:vanishing"),
+        title: "Vanishing",
+        workspaceRoot: tempDir,
+      });
+
+      const threadId = ThreadId.make("thread:vanishing-target");
+      yield* h.createActiveThread({
+        threadId,
+        projectId: h.projectA.id,
+        title: "Wait for vanishing project",
+      });
+
+      const scope = h.makeScope(threadId);
+      const pending = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: temporary.id,
+      });
+      expect(pending).toMatchObject({ status: "awaiting_user_approval" });
+      if (pending === undefined || !("requestId" in pending)) {
+        throw new Error("Expected awaiting_user_approval result with requestId");
+      }
+
+      // Target project is deleted before user clicks Allow.
+      yield* h.projects.delete({
+        commandId: CommandId.make("delete:vanishing"),
+        projectId: temporary.id,
+        force: true,
+      });
+
+      const failed = yield* h.threads
+        .dispatch({
+          type: "runtime-request.respond",
+          commandId: CommandId.make("user:allow-vanished"),
+          threadId,
+          requestId: pending.requestId,
+          decision: "accept",
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(Effect.flip);
+      expect(failed._tag).toBe("OrchestratorDispatchError");
+
+      const shell = yield* h.threads.getThreadShell(threadId);
+      expect(shell?.projectId).toBe(h.projectA.id);
+      expect(shell?.pendingRuntimeRequest).toBeNull();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "creates a new managed project via t3_project_create from No project and moves the current thread into it without approval",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const { projectId: scratchProjectId } = yield* h.managedFolders.ensureScratchProject;
+      const threadId = ThreadId.make("thread:create-and-move");
+      yield* h.createActiveThread({
+        threadId,
+        projectId: scratchProjectId,
+        title: "Create and move",
+      });
+
+      const scope = h.makeScope(threadId);
+      const created = yield* h.callAs(scope, "t3_project_create", {
+        title: "Fresh Project",
+      });
+      if (created === undefined || !("id" in created)) {
+        throw new Error("Expected t3_project_create to return the created project");
+      }
+      if (created.commitError !== undefined) {
+        // Test hosts without global git user.name/user.email leave the managed repo unborn.
+        yield* initGitRepo(created.workspaceRoot).pipe(Effect.provideContext(h.built));
+      }
+
+      const moved = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: created.id,
+      });
+      expect(moved).toMatchObject({
+        status: "changed",
+        threadId,
+        previousProjectId: scratchProjectId,
+        projectId: created.id,
+        projectTitle: "Fresh Project",
+        cwd: created.workspaceRoot,
+        worktreePath: null,
+        changed: true,
+      });
+
+      const delegated = yield* h.orchestratorMcp.delegateTask(scope, {
+        task: "Inspect the newly created project",
+        isolation: "worktree",
+        mode: "async",
+      });
+      expect(delegated.childThreadId).not.toBeNull();
+      const childShell = yield* h.threads.getThreadShell(delegated.childThreadId!);
+      expect(childShell?.projectId).toBe(created.id);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "applies an approved project change via thread.workspace.move after the requesting turn completes and starts a wake turn",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ runEffectWorker: true });
+      const threadId = ThreadId.make("thread:idle-approve-move");
+      yield* h.createActiveThread({
+        threadId,
+        projectId: h.projectA.id,
+        title: "Idle approval move",
+      });
+
+      // Wait for the scripted turn to start.
+      for (let attempt = 0; attempt < 50 && h.turns.length === 0; attempt += 1) {
+        yield* Effect.sleep("20 millis");
+      }
+      expect(h.turns.length).toBeGreaterThanOrEqual(1);
+      const firstTurn = h.turns[0]!;
+
+      const scope = h.makeScope(
+        threadId,
+        firstTurn.turn.providerThread.providerSessionId === null
+          ? undefined
+          : { providerSessionId: firstTurn.turn.providerThread.providerSessionId },
+      );
+      const pending = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: h.projectB.id,
+        continuationPrompt: "Resume work in Project B.",
+      });
+      expect(pending).toMatchObject({ status: "awaiting_user_approval" });
+      if (pending === undefined || !("requestId" in pending)) {
+        throw new Error("Expected awaiting_user_approval result with requestId");
+      }
+
+      // Finish the requesting turn so the thread is idle and checkpoint capture settles.
+      const completedAt = yield* DateTime.now;
+      const firstProviderTurnId = ProviderTurnId.make(`provider-turn:${firstTurn.turn.attemptId}`);
+      yield* Queue.offer(firstTurn.events, {
+        type: "provider_turn.updated",
+        driver: codexDriver,
+        providerTurn: {
+          id: firstProviderTurnId,
+          providerThreadId: firstTurn.turn.providerThread.id,
+          nodeId: firstTurn.turn.rootNodeId,
+          runAttemptId: firstTurn.turn.attemptId,
+          nativeTurnRef: null,
+          ordinal: firstTurn.turn.providerTurnOrdinal,
+          status: "completed",
+          startedAt: completedAt,
+          completedAt,
+        },
+      });
+      yield* Queue.offer(firstTurn.events, {
+        type: "turn.terminal",
+        driver: codexDriver,
+        providerThreadId: firstTurn.turn.providerThread.id,
+        providerTurnId: firstProviderTurnId,
+        runOrdinal: firstTurn.turn.runOrdinal,
+        status: "completed",
+        failure: null,
+        threadDisposition: "reusable",
+      });
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const projection = yield* h.threads.getThreadProjection(threadId);
+        const unsettled = yield* h.orchestrator.hasUnsettledCheckpointCapture(threadId);
+        if (
+          projection.runs.every((run) => ThreadManagement.isTerminalRunStatus(run.status)) &&
+          !unsettled
+        ) {
+          break;
+        }
+        yield* Effect.sleep("20 millis");
+      }
+      const settledProjection = yield* h.threads.getThreadProjection(threadId);
+      expect(
+        settledProjection.runs.every((run) => ThreadManagement.isTerminalRunStatus(run.status)),
+      ).toBe(true);
+
+      yield* h.threads.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("user:allow-after-idle"),
+        threadId,
+        requestId: pending.requestId,
+        decision: "accept",
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const shellAfter = yield* h.threads.getThreadShell(threadId);
+      expect(shellAfter?.projectId).toBe(h.projectB.id);
+      expect(shellAfter?.worktreePath).toBeNull();
+      expect(shellAfter?.pendingRuntimeRequest).toBeNull();
+
+      // Wake message starts a new turn on the moved thread in Project B.
+      for (let attempt = 0; attempt < 100 && h.turns.length < 2; attempt += 1) {
+        yield* Effect.sleep("20 millis");
+      }
+      expect(h.turns.length).toBeGreaterThanOrEqual(2);
+      const wakeTurn = h.turns[1]!;
+      expect(wakeTurn.turn.appThread.projectId).toBe(h.projectB.id);
+      expect(wakeTurn.turn.message.text).toContain("Resume work in Project B.");
+      expect(wakeTurn.turn.message.text).toContain('from "Project A" to "Project B"');
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

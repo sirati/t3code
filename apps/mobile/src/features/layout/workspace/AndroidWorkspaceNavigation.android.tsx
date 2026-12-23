@@ -4,6 +4,7 @@ import {
   visibleNavigationTabs,
 } from "./navigation-tab-order";
 import { requireNativeView } from "expo";
+import * as Haptics from "expo-haptics";
 import { msg, useGT, useMessages } from "gt-react-native";
 import { CommonActions, useNavigation } from "@react-navigation/native";
 import { useRef } from "react";
@@ -18,8 +19,12 @@ import {
 import { GestureDetector } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { openThreadViewSwitcher } from "../../../state/threadViews";
-import { isTouchInsideTabSlot } from "./mobileTabLongPress";
+import {
+  finishThreadViewSwitcherGesture,
+  openThreadViewSwitcher,
+  updateThreadViewSwitcherPointer,
+} from "../../../state/threadViews";
+import { computeTabSlotWindowRect, isTouchInsideTabSlot } from "./mobileTabLongPress";
 import { useTabSlotLongPressGesture } from "./useTabSlotLongPressGesture";
 
 import { useAndroidControlSizing } from "../../../components/ui/useAndroidControlSizing";
@@ -96,6 +101,21 @@ export function AndroidWorkspaceNavigation(props: {
   /** The rail needs the whole workspace while it widens over the list. */
   readonly onOverlayChange?: (overlay: boolean) => void;
 }) {
+  const keyboardVisible = useSoftKeyboardShowing();
+  const rail = Boolean(props.rail);
+  if (!rail && keyboardVisible) return null;
+  return <AndroidWorkspaceNavigationSurface {...props} rail={rail} />;
+}
+
+function AndroidWorkspaceNavigationSurface(props: {
+  readonly onNewThread: () => void;
+  readonly rail: boolean;
+  readonly floating?: boolean;
+  readonly fillWidth?: boolean;
+  readonly paneWidth?: number;
+  readonly onSelect?: () => void;
+  readonly onOverlayChange?: (overlay: boolean) => void;
+}) {
   const workspace = useWorkspaceTabs()!;
   const gt = useGT();
   const m = useMessages();
@@ -106,12 +126,11 @@ export function AndroidWorkspaceNavigation(props: {
   const insets = useSafeAreaInsets();
   const toolbar = useToolbarLayout();
   const connectionState = useWorkspaceConnectionState();
-  const keyboardVisible = useSoftKeyboardShowing();
   const { layout } = useAdaptiveWorkspaceLayout();
   const { themeAppearance, themeVariables: colors } = useAppearancePreferences();
   const { scale, fabSize } = useAndroidControlSizing();
   const window = useWindowDimensions();
-  const rail = Boolean(props.rail);
+  const rail = props.rail;
   const floating = !rail && Boolean(props.floating);
   const tabs = [...visibleNavigationTabs(order, hidden, rail ? 5 : 4), "settings" as const];
   const { containerColor, indicatorColor, selectedColor, unselectedColor } =
@@ -128,27 +147,48 @@ export function AndroidWorkspaceNavigation(props: {
   const metrics = floatingTabsMetrics(tabs.length, scale, fabSize, barWidth, props.fillWidth);
   const navSizeRef = useRef({ width: 0, height: 0 });
   const toolbarTop = toolbar.paddingTop + toolbar.height;
-  const chatsLongPressGesture = useTabSlotLongPressGesture((x, y) => {
-    const { width, height } = navSizeRef.current;
-    if (
-      isTouchInsideTabSlot({
-        x,
-        y,
+  const chatsLongPressGesture = useTabSlotLongPressGesture({
+    onActivate: (point) => {
+      const { width, height } = navSizeRef.current;
+      const slotInput = {
+        x: point.x,
+        y: point.y,
         containerWidth: width,
         containerHeight: height,
         tabs,
         targetTab: "threads",
-        orientation: rail ? "vertical" : "horizontal",
+        orientation: rail ? ("vertical" as const) : ("horizontal" as const),
         leadingInset: floating ? FLOATING_TABS.shadow : 0,
         trailingInset: floating ? FLOATING_TABS.shadow : 0,
         topInset: rail ? toolbarTop : 0,
-      })
-    ) {
+      };
+      if (!isTouchInsideTabSlot(slotInput)) {
+        return false;
+      }
       Keyboard.dismiss();
-      openThreadViewSwitcher();
-    }
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      const anchorRect = computeTabSlotWindowRect({
+        ...slotInput,
+        absoluteX: point.absoluteX,
+        absoluteY: point.absoluteY,
+      });
+      openThreadViewSwitcher({
+        anchor: anchorRect ? { rect: anchorRect, placement: rail ? "right" : "above" } : null,
+        gestureActive: true,
+        pointer: { x: point.absoluteX, y: point.absoluteY },
+      });
+      return true;
+    },
+    onMove: (point) => {
+      updateThreadViewSwitcherPointer({ x: point.absoluteX, y: point.absoluteY });
+    },
+    onRelease: (point, cancelled) => {
+      finishThreadViewSwitcherGesture(
+        point ? { x: point.absoluteX, y: point.absoluteY } : null,
+        cancelled,
+      );
+    },
   });
-  if (!rail && keyboardVisible) return null;
 
   return (
     <GestureDetector gesture={chatsLongPressGesture}>

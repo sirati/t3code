@@ -1,3 +1,4 @@
+import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
 import { Pressable } from "react-native";
 import { SymbolView } from "../../../components/ui/AppSymbol";
@@ -44,8 +45,11 @@ export function WorkspaceTabToolbarButtons() {
               accessibilityLabel={m(WORKSPACE_TAB_LABELS[tab])}
               accessibilityHint={gt`Long-press to switch thread views`}
               onPress={() => selectTab(tab)}
-              onLongPress={openThreadViewSwitcher}
-              delayLongPress={350}
+              onLongPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                openThreadViewSwitcher();
+              }}
+              delayLongPress={300}
               style={{
                 minWidth: 36,
                 minHeight: 36,

@@ -452,12 +452,12 @@ function AppContent() {
                 />
                 <Dialog.Host />
                 <ThreadArrangementHost />
-                <ThreadViewSwitcherHost />
                 <AccountSheetHost />
                 <ProjectChipIconRasterizer />
               </NativeLayoutMetricsProvider>
             </GlobalVoiceInputControl>
             <OverlayPortalHost />
+            <ThreadViewSwitcherHost />
             {hasCloudPublicConfig() ? <WelcomeAfterSignOut /> : null}
           </SafeAreaProvider>
         </KeyboardProvider>

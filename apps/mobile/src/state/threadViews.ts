@@ -34,22 +34,105 @@ import {
 } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 
+import {
+  clearThreadViewPopupGesturePointer,
+  dispatchThreadViewPopupGestureRelease,
+  dispatchThreadViewPopupPointerMove,
+  registerThreadViewPopupGestureController,
+  setInitialThreadViewPopupGesturePointer,
+  type ThreadViewPopupGestureController,
+} from "../features/layout/workspace/threadViewPopupController";
+import type {
+  PopupPoint,
+  ThreadViewPopupAnchor,
+} from "../features/layout/workspace/threadViewPopupGeometry";
 import { appAtomRegistry } from "./atom-registry";
 import { mobilePreferencesAtom, saveMobilePreferences } from "./preferences";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { useAtomCommand } from "./use-atom-command";
 
-export const threadViewSwitcherOpenAtom = Atom.make(false).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("mobile:thread-view-switcher:open"),
-);
+export interface ThreadViewSwitcherState {
+  readonly mode: "closed" | "popup" | "editor";
+  readonly anchor: ThreadViewPopupAnchor | null;
+  readonly gestureActive: boolean;
+  readonly initialPointer: PopupPoint | null;
+  readonly editingView: ThreadView | "new" | null;
+}
 
-export function openThreadViewSwitcher(): void {
-  appAtomRegistry.set(threadViewSwitcherOpenAtom, true);
+const CLOSED_THREAD_VIEW_SWITCHER_STATE: ThreadViewSwitcherState = {
+  mode: "closed",
+  anchor: null,
+  gestureActive: false,
+  initialPointer: null,
+  editingView: null,
+};
+
+export const threadViewSwitcherStateAtom = Atom.make<ThreadViewSwitcherState>(
+  CLOSED_THREAD_VIEW_SWITCHER_STATE,
+).pipe(Atom.keepAlive, Atom.withLabel("mobile:thread-view-switcher:state"));
+
+export const threadViewSwitcherOpenAtom = Atom.make(
+  (get) => get(threadViewSwitcherStateAtom).mode !== "closed",
+).pipe(Atom.keepAlive, Atom.withLabel("mobile:thread-view-switcher:open"));
+
+export { registerThreadViewPopupGestureController, type ThreadViewPopupGestureController };
+
+export function openThreadViewSwitcher(options?: {
+  readonly anchor?: ThreadViewPopupAnchor | null;
+  readonly gestureActive?: boolean;
+  readonly pointer?: PopupPoint | null;
+}): void {
+  setInitialThreadViewPopupGesturePointer(options?.pointer ?? null);
+  appAtomRegistry.set(threadViewSwitcherStateAtom, {
+    mode: "popup",
+    anchor: options?.anchor ?? null,
+    gestureActive: options?.gestureActive ?? false,
+    initialPointer: options?.pointer ?? null,
+    editingView: null,
+  });
+}
+
+export function openThreadViewEditor(editingView: ThreadView | "new"): void {
+  clearThreadViewPopupGesturePointer();
+  appAtomRegistry.set(threadViewSwitcherStateAtom, {
+    mode: "editor",
+    anchor: null,
+    gestureActive: false,
+    initialPointer: null,
+    editingView,
+  });
+}
+
+export function updateThreadViewSwitcherPointer(point: PopupPoint): void {
+  dispatchThreadViewPopupPointerMove(point);
+}
+
+export function finishThreadViewSwitcherGesture(point: PopupPoint | null, cancelled = false): void {
+  if (dispatchThreadViewPopupGestureRelease(point, cancelled)) {
+    return;
+  }
+  const current = appAtomRegistry.get(threadViewSwitcherStateAtom);
+  if (current.mode === "popup" && current.gestureActive) {
+    appAtomRegistry.set(threadViewSwitcherStateAtom, {
+      ...current,
+      gestureActive: false,
+    });
+  }
+}
+
+export function keepThreadViewPopupOpenAfterGesture(): void {
+  const current = appAtomRegistry.get(threadViewSwitcherStateAtom);
+  if (current.mode === "popup" && current.gestureActive) {
+    appAtomRegistry.set(threadViewSwitcherStateAtom, {
+      ...current,
+      gestureActive: false,
+    });
+  }
 }
 
 export function closeThreadViewSwitcher(): void {
-  appAtomRegistry.set(threadViewSwitcherOpenAtom, false);
+  clearThreadViewPopupGesturePointer();
+  appAtomRegistry.set(threadViewSwitcherStateAtom, CLOSED_THREAD_VIEW_SWITCHER_STATE);
 }
 
 type MobileMailboxAdvancePlanner = (threadRef: ScopedThreadRef) => () => boolean;

@@ -15,164 +15,95 @@ import {
   type ThreadViewWorkingVisibility,
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react-native";
-import { useState } from "react";
-import { Modal, Pressable, ScrollView, Switch, TextInput, View } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import { useEffect, useState } from "react";
+import {
+  BackHandler,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../../components/ui/AppSymbol";
-import { AppText as Text } from "../../../components/ui/AppText";
-import { SheetHeader } from "../../../components/ui/SheetHeader";
+import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
+import { ThemedSwitch } from "../../../components/ui/ThemedSwitch";
 import { cn } from "../../../lib/cn";
 import { useProjects } from "../../../state/entities";
 import {
   closeThreadViewSwitcher,
-  threadViewSwitcherOpenAtom,
+  keepThreadViewPopupOpenAfterGesture,
+  openThreadViewEditor,
+  threadViewSwitcherStateAtom,
   useMobileThreadViews,
 } from "../../../state/threadViews";
+import { ThreadViewPopupMenu } from "./ThreadViewPopupMenu";
 
 export function ThreadViewSwitcherHost() {
-  const open = useAtomValue(threadViewSwitcherOpenAtom);
-  if (!open) return null;
-  return <ThreadViewSwitcherModal />;
+  const switcherState = useAtomValue(threadViewSwitcherStateAtom);
+  if (switcherState.mode === "closed") return null;
+  return <ThreadViewSwitcherOverlay />;
 }
 
-function ThreadViewSwitcherModal() {
-  const gt = useGT();
+function ThreadViewSwitcherOverlay() {
+  const switcherState = useAtomValue(threadViewSwitcherStateAtom);
   const projects = useProjects();
   const { views, activeView, selectView, saveView, removeView } = useMobileThreadViews();
-  const [editingView, setEditingView] = useState<ThreadView | "new" | null>(null);
 
-  return (
-    <Modal
-      visible
-      animationType="slide"
-      presentationStyle="pageSheet"
-      onRequestClose={closeThreadViewSwitcher}
-    >
-      <SafeAreaProvider>
-        <SafeAreaView className="flex-1 bg-sheet" edges={["top", "bottom"]}>
-          {editingView !== null ? (
-            <MobileViewEditor
-              initialView={editingView === "new" ? null : editingView}
-              existingViews={views}
-              projects={projects}
-              onCancel={() => setEditingView(null)}
-              onSave={(saved) => {
-                saveView(saved);
-                selectView(saved.id);
-                setEditingView(null);
+  if (switcherState.mode === "popup") {
+    return (
+      <ThreadViewPopupMenu
+        views={views}
+        activeView={activeView}
+        anchor={switcherState.anchor}
+        gestureActive={switcherState.gestureActive}
+        initialPointer={switcherState.initialPointer}
+        onSelectView={selectView}
+        onEditCurrentView={() => {
+          if (activeView.id !== DEFAULT_THREAD_VIEW_ID) {
+            openThreadViewEditor(activeView);
+          }
+        }}
+        onNewView={() => openThreadViewEditor("new")}
+        onKeepOpenAfterGesture={keepThreadViewPopupOpenAfterGesture}
+        onClose={closeThreadViewSwitcher}
+      />
+    );
+  }
+
+  if (switcherState.mode === "editor") {
+    const editingView = switcherState.editingView;
+    const initialView = editingView === "new" || editingView === null ? null : editingView;
+    return (
+      <MobileViewEditorOverlay
+        key={initialView?.id ?? "new"}
+        initialView={initialView}
+        existingViews={views}
+        projects={projects}
+        onCancel={closeThreadViewSwitcher}
+        onSave={(saved) => {
+          saveView(saved);
+          selectView(saved.id);
+          closeThreadViewSwitcher();
+        }}
+        onDelete={
+          initialView !== null && initialView.id !== DEFAULT_THREAD_VIEW_ID
+            ? () => {
+                removeView(initialView.id);
                 closeThreadViewSwitcher();
-              }}
-              onDelete={
-                editingView !== "new" && editingView.id !== DEFAULT_THREAD_VIEW_ID
-                  ? () => {
-                      removeView(editingView.id);
-                      setEditingView(null);
-                    }
-                  : undefined
               }
-            />
-          ) : (
-            <View className="flex-1">
-              <SheetHeader
-                presentation="inline"
-                title={gt`Views`}
-                onClose={closeThreadViewSwitcher}
-                actions={[
-                  {
-                    icon: "plus",
-                    accessibilityLabel: gt`New view`,
-                    onPress: () => setEditingView("new"),
-                  },
-                ]}
-              />
-              <ScrollView className="flex-1" contentContainerClassName="gap-1.5 px-4 py-3">
-                {views.map((view) => {
-                  const selected = view.id === activeView.id;
-                  const isCustom = view.id !== DEFAULT_THREAD_VIEW_ID;
-                  return (
-                    <View
-                      key={view.id}
-                      className={cn(
-                        "flex-row items-center rounded-xl border px-3.5 py-3",
-                        selected
-                          ? "border-primary/40 bg-primary/10"
-                          : "border-border-subtle bg-card",
-                      )}
-                    >
-                      <Pressable
-                        className="flex-1 flex-row items-center gap-3"
-                        accessibilityRole="button"
-                        accessibilityState={{ selected }}
-                        onPress={() => {
-                          selectView(view.id);
-                          closeThreadViewSwitcher();
-                        }}
-                      >
-                        <SymbolView
-                          name={view.mode === "mailbox" ? "envelope.badge" : "square.grid.2x2"}
-                          size={18}
-                          tintColorClassName={
-                            view.mode === "mailbox" ? "accent-primary" : "accent-foreground-muted"
-                          }
-                        />
-                        <View className="min-w-0 flex-1">
-                          <View className="flex-row items-center gap-2">
-                            <Text
-                              className="text-base font-t3-medium text-foreground"
-                              numberOfLines={1}
-                            >
-                              {view.name}
-                            </Text>
-                            {view.mode === "mailbox" ? (
-                              <View className="rounded bg-primary/15 px-1.5 py-0.5">
-                                <Text className="text-[11px] font-t3-medium text-primary">
-                                  <T>Mailbox</T>
-                                </Text>
-                              </View>
-                            ) : null}
-                          </View>
-                          <Text className="text-xs text-foreground-muted" numberOfLines={1}>
-                            {view.projectKeys.length === 0
-                              ? gt`All projects`
-                              : gt`${{ count: view.projectKeys.length }} selected projects`}
-                          </Text>
-                        </View>
-                        {selected ? (
-                          <SymbolView
-                            name="checkmark"
-                            size={16}
-                            tintColorClassName="accent-primary"
-                          />
-                        ) : null}
-                      </Pressable>
-                      {isCustom ? (
-                        <Pressable
-                          className="ml-2 p-1.5"
-                          accessibilityRole="button"
-                          accessibilityLabel={gt`Edit ${{ name: view.name }}`}
-                          onPress={() => setEditingView(view)}
-                        >
-                          <SymbolView
-                            name="pencil"
-                            size={16}
-                            tintColorClassName="accent-foreground-muted"
-                          />
-                        </Pressable>
-                      ) : null}
-                    </View>
-                  );
-                })}
-              </ScrollView>
-            </View>
-          )}
-        </SafeAreaView>
-      </SafeAreaProvider>
-    </Modal>
-  );
+            : undefined
+        }
+      />
+    );
+  }
+
+  return null;
 }
 
-function MobileViewEditor(props: {
+function MobileViewEditorOverlay(props: {
   readonly initialView: ThreadView | null;
   readonly existingViews: ReadonlyArray<ThreadView>;
   readonly projects: ReadonlyArray<{
@@ -185,7 +116,9 @@ function MobileViewEditor(props: {
   readonly onSave: (view: ThreadView) => void;
   readonly onDelete?: () => void;
 }) {
+  const { onCancel } = props;
   const gt = useGT();
+  const insets = useSafeAreaInsets();
   const [name, setName] = useState(props.initialView?.name ?? "");
   const [mode, setMode] = useState<ThreadViewMode>(props.initialView?.mode ?? "standard");
   const [selectedProjects, setSelectedProjects] = useState<ReadonlySet<string>>(
@@ -204,6 +137,16 @@ function MobileViewEditor(props: {
     props.initialView?.groupMode ?? "separate",
   );
   const [submitted, setSubmitted] = useState(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- dismisses the view editor overlay on Android hardware Back
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      onCancel();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [onCancel]);
 
   const error = threadViewNameError(name, props.existingViews, props.initialView?.id ?? null);
   const listedProjects = props.projects.filter((project) => !project.isScratch);
@@ -233,188 +176,221 @@ function MobileViewEditor(props: {
   };
 
   return (
-    <View className="flex-1">
-      <SheetHeader
-        presentation="inline"
-        title={props.initialView ? gt`Edit view` : gt`New view`}
-        onCancel={props.onCancel}
-        confirm={{ label: gt`Save`, onPress: handleSave }}
-      />
-      <ScrollView className="flex-1" contentContainerClassName="gap-4 px-4 py-3">
-        <View className="gap-1.5">
-          <Text className="text-xs font-t3-medium text-foreground-muted">
-            <T>Name</T>
+    <View style={StyleSheet.absoluteFill} className="bg-sheet-solid">
+      <KeyboardAvoidingView
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        style={{ flex: 1, paddingTop: insets.top, paddingBottom: insets.bottom }}
+      >
+        <View className="flex-row items-center gap-3 border-b border-border-subtle px-4 py-3">
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Cancel`}
+            onPress={props.onCancel}
+            className="size-10 items-center justify-center rounded-full"
+          >
+            <SymbolView name="xmark" size={20} tintColorClassName="accent-foreground" />
+          </Pressable>
+          <Text numberOfLines={1} className="min-w-0 flex-1 text-base font-t3-bold text-foreground">
+            {props.initialView ? gt`Edit view` : gt`New view`}
           </Text>
-          <TextInput
-            value={name}
-            onChangeText={setName}
-            maxLength={THREAD_VIEW_NAME_MAX_LENGTH}
-            placeholder={gt`e.g. Inbox, Reviews`}
-            className="rounded-xl border border-border-subtle bg-card px-3.5 py-2.5 text-base text-foreground"
-          />
-          {submitted && error !== null ? (
-            <Text className="text-xs text-danger-foreground">{error}</Text>
-          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Save`}
+            onPress={handleSave}
+            className="rounded-full bg-primary px-4 py-2"
+          >
+            <Text className="text-sm font-t3-semibold text-primary-foreground">{gt`Save`}</Text>
+          </Pressable>
         </View>
 
-        <View className="flex-row items-center justify-between rounded-xl border border-border-subtle bg-card px-3.5 py-3">
-          <View className="mr-3 flex-1 gap-0.5">
-            <Text className="text-sm font-t3-medium text-foreground">
-              <T>Mailbox mode</T>
-            </Text>
-            <Text className="text-xs text-foreground-muted">
-              <T>
-                Order by unread / waiting on you, auto-advance on send, collapse read into Not
-                Settled.
-              </T>
-            </Text>
-          </View>
-          <Switch
-            value={mode === "mailbox"}
-            onValueChange={(checked) => {
-              setMode(checked ? "mailbox" : "standard");
-              if (checked && !props.initialView && pinnedBehavior === "top") {
-                setPinnedBehavior("follow-working");
-              }
-            }}
-          />
-        </View>
-
-        <View className="gap-1.5">
-          <Text className="text-xs font-t3-medium text-foreground-muted">
-            <T>Projects (empty = all projects)</T>
-          </Text>
-          <View className="overflow-hidden rounded-xl border border-border-subtle bg-card">
-            {listedProjects.length === 0 ? (
-              <Text className="px-3.5 py-3 text-xs text-foreground-muted">
-                <T>No projects available</T>
-              </Text>
-            ) : (
-              listedProjects.map((project) => {
-                const key = `${project.environmentId}:${project.id}`;
-                const checked = selectedProjects.has(key);
-                return (
-                  <Pressable
-                    key={key}
-                    className="flex-row items-center justify-between border-b border-border-subtle px-3.5 py-2.5 last:border-b-0"
-                    onPress={() => {
-                      setSelectedProjects((current) => {
-                        const next = new Set(current);
-                        if (!next.delete(key)) next.add(key);
-                        return next;
-                      });
-                    }}
-                  >
-                    <Text className="flex-1 text-sm text-foreground" numberOfLines={1}>
-                      {project.title}
-                    </Text>
-                    {checked ? (
-                      <SymbolView name="checkmark" size={16} tintColorClassName="accent-primary" />
-                    ) : null}
-                  </Pressable>
-                );
-              })
-            )}
-          </View>
-        </View>
-
-        <View className="gap-1.5">
-          <Text className="text-xs font-t3-medium text-foreground-muted">
-            <T>Pins</T>
-          </Text>
-          <View className="flex-row flex-wrap gap-2">
-            {(
-              [
-                ["separate", gt`Separate`],
-                ["inherit", gt`Inherit from default`],
-                ["same_as_default", gt`Same as default`],
-                ["disabled", gt`Disabled`],
-              ] as ReadonlyArray<readonly [ThreadViewPinMode, string]>
-            ).map(([option, label]) => (
-              <Pressable
-                key={option}
-                onPress={() => setPinMode(option)}
-                className={cn(
-                  "rounded-lg border px-3 py-1.5",
-                  pinMode === option
-                    ? "border-primary bg-primary/15"
-                    : "border-border-subtle bg-card",
-                )}
-              >
-                <Text className="text-xs font-t3-medium text-foreground">{label}</Text>
-              </Pressable>
-            ))}
-          </View>
-        </View>
-
-        <View className="gap-1.5">
-          <Text className="text-xs font-t3-medium text-foreground-muted">
-            <T>Groups</T>
-          </Text>
-          <View className="flex-row flex-wrap gap-2">
-            {(
-              [
-                ["separate", gt`Separate`],
-                ["inherit", gt`Inherit from default`],
-                ["same_as_default", gt`Same as default`],
-                ["disabled", gt`Disabled`],
-              ] as ReadonlyArray<readonly [ThreadViewGroupMode, string]>
-            ).map(([option, label]) => (
-              <Pressable
-                key={option}
-                onPress={() => setGroupMode(option)}
-                className={cn(
-                  "rounded-lg border px-3 py-1.5",
-                  groupMode === option
-                    ? "border-primary bg-primary/15"
-                    : "border-border-subtle bg-card",
-                )}
-              >
-                <Text className="text-xs font-t3-medium text-foreground">{label}</Text>
-              </Pressable>
-            ))}
-          </View>
-        </View>
-
-        <View className="gap-1.5">
-          <Text className="text-xs font-t3-medium text-foreground-muted">
-            <T>Working threads</T>
-          </Text>
-          <View className="flex-row flex-wrap gap-2">
-            {(
-              (mode === "mailbox"
-                ? ["inherit", "shelf", "hidden"]
-                : [
-                    "inherit",
-                    "shelf",
-                    "inline",
-                    "hidden",
-                  ]) as ReadonlyArray<ThreadViewWorkingVisibility>
-            ).map((option) => (
-              <Pressable
-                key={option}
-                onPress={() => setWorkingVisibility(option)}
-                className={cn(
-                  "rounded-lg border px-3 py-1.5",
-                  workingVisibility === option
-                    ? "border-primary bg-primary/15"
-                    : "border-border-subtle bg-card",
-                )}
-              >
-                <Text className="text-xs font-t3-medium text-foreground">{option}</Text>
-              </Pressable>
-            ))}
-          </View>
-        </View>
-
-        {pinMode !== "disabled" ? (
+        <ScrollView
+          className="flex-1"
+          keyboardShouldPersistTaps="handled"
+          contentContainerClassName="gap-4 px-4 py-4"
+        >
           <View className="gap-1.5">
             <Text className="text-xs font-t3-medium text-foreground-muted">
-              <T>Pinned threads</T>
+              <T>Name</T>
+            </Text>
+            <AppTextInput
+              value={name}
+              onChangeText={setName}
+              maxLength={THREAD_VIEW_NAME_MAX_LENGTH}
+              placeholder={gt`e.g. Inbox, Reviews`}
+              className="min-h-12 rounded-xl border border-border-subtle bg-card px-3.5 py-2.5 text-base text-foreground"
+            />
+            {submitted && error !== null ? (
+              <Text className="text-xs text-danger-foreground">{error}</Text>
+            ) : null}
+          </View>
+
+          <View className="flex-row items-center justify-between rounded-xl border border-border-subtle bg-card px-3.5 py-3">
+            <View className="mr-3 flex-1 gap-0.5">
+              <Text className="text-sm font-t3-medium text-foreground">
+                <T>Mailbox mode</T>
+              </Text>
+              <Text className="text-xs text-foreground-muted">
+                <T>
+                  Order by unread / waiting on you, auto-advance on send, collapse read into Not
+                  Settled.
+                </T>
+              </Text>
+            </View>
+            <ThemedSwitch
+              accessibilityLabel={gt`Mailbox mode`}
+              value={mode === "mailbox"}
+              onValueChange={(checked) => {
+                setMode(checked ? "mailbox" : "standard");
+                if (checked && !props.initialView && pinnedBehavior === "top") {
+                  setPinnedBehavior("follow-working");
+                }
+              }}
+            />
+          </View>
+
+          <View className="gap-1.5">
+            <Text className="text-xs font-t3-medium text-foreground-muted">
+              <T>Projects (empty = all projects)</T>
+            </Text>
+            <View className="overflow-hidden rounded-xl border border-border-subtle bg-card">
+              {listedProjects.length === 0 ? (
+                <Text className="px-3.5 py-3 text-xs text-foreground-muted">
+                  <T>No projects available</T>
+                </Text>
+              ) : (
+                listedProjects.map((project, index) => {
+                  const key = `${project.environmentId}:${project.id}`;
+                  const checked = selectedProjects.has(key);
+                  return (
+                    <Pressable
+                      key={key}
+                      className={cn(
+                        "flex-row items-center justify-between px-3.5 py-2.5",
+                        index < listedProjects.length - 1 && "border-b border-border-subtle",
+                      )}
+                      onPress={() => {
+                        setSelectedProjects((current) => {
+                          const next = new Set(current);
+                          if (!next.delete(key)) next.add(key);
+                          return next;
+                        });
+                      }}
+                    >
+                      <Text className="flex-1 text-sm text-foreground" numberOfLines={1}>
+                        {project.title}
+                      </Text>
+                      {checked ? (
+                        <SymbolView
+                          name="checkmark"
+                          size={16}
+                          tintColorClassName="accent-primary"
+                        />
+                      ) : null}
+                    </Pressable>
+                  );
+                })
+              )}
+            </View>
+          </View>
+
+          <View className="gap-1.5">
+            <Text className="text-xs font-t3-medium text-foreground-muted">
+              <T>Pins</T>
             </Text>
             <View className="flex-row flex-wrap gap-2">
-              {(["top", "follow-working", "ignore"] as ReadonlyArray<ThreadViewPinnedBehavior>).map(
-                (option) => (
+              {(
+                [
+                  ["separate", gt`Separate`],
+                  ["inherit", gt`Inherit from default`],
+                  ["same_as_default", gt`Same as default`],
+                  ["disabled", gt`Disabled`],
+                ] as ReadonlyArray<readonly [ThreadViewPinMode, string]>
+              ).map(([option, label]) => (
+                <Pressable
+                  key={option}
+                  onPress={() => setPinMode(option)}
+                  className={cn(
+                    "rounded-lg border px-3 py-1.5",
+                    pinMode === option
+                      ? "border-primary bg-primary/15"
+                      : "border-border-subtle bg-card",
+                  )}
+                >
+                  <Text className="text-xs font-t3-medium text-foreground">{label}</Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+
+          <View className="gap-1.5">
+            <Text className="text-xs font-t3-medium text-foreground-muted">
+              <T>Groups</T>
+            </Text>
+            <View className="flex-row flex-wrap gap-2">
+              {(
+                [
+                  ["separate", gt`Separate`],
+                  ["inherit", gt`Inherit from default`],
+                  ["same_as_default", gt`Same as default`],
+                  ["disabled", gt`Disabled`],
+                ] as ReadonlyArray<readonly [ThreadViewGroupMode, string]>
+              ).map(([option, label]) => (
+                <Pressable
+                  key={option}
+                  onPress={() => setGroupMode(option)}
+                  className={cn(
+                    "rounded-lg border px-3 py-1.5",
+                    groupMode === option
+                      ? "border-primary bg-primary/15"
+                      : "border-border-subtle bg-card",
+                  )}
+                >
+                  <Text className="text-xs font-t3-medium text-foreground">{label}</Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+
+          <View className="gap-1.5">
+            <Text className="text-xs font-t3-medium text-foreground-muted">
+              <T>Working threads</T>
+            </Text>
+            <View className="flex-row flex-wrap gap-2">
+              {(
+                (mode === "mailbox"
+                  ? ["inherit", "shelf", "hidden"]
+                  : [
+                      "inherit",
+                      "shelf",
+                      "inline",
+                      "hidden",
+                    ]) as ReadonlyArray<ThreadViewWorkingVisibility>
+              ).map((option) => (
+                <Pressable
+                  key={option}
+                  onPress={() => setWorkingVisibility(option)}
+                  className={cn(
+                    "rounded-lg border px-3 py-1.5",
+                    workingVisibility === option
+                      ? "border-primary bg-primary/15"
+                      : "border-border-subtle bg-card",
+                  )}
+                >
+                  <Text className="text-xs font-t3-medium text-foreground">{option}</Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+
+          {pinMode !== "disabled" ? (
+            <View className="gap-1.5">
+              <Text className="text-xs font-t3-medium text-foreground-muted">
+                <T>Pinned threads</T>
+              </Text>
+              <View className="flex-row flex-wrap gap-2">
+                {(
+                  ["top", "follow-working", "ignore"] as ReadonlyArray<ThreadViewPinnedBehavior>
+                ).map((option) => (
                   <Pressable
                     key={option}
                     onPress={() => setPinnedBehavior(option)}
@@ -427,23 +403,23 @@ function MobileViewEditor(props: {
                   >
                     <Text className="text-xs font-t3-medium text-foreground">{option}</Text>
                   </Pressable>
-                ),
-              )}
+                ))}
+              </View>
             </View>
-          </View>
-        ) : null}
+          ) : null}
 
-        {props.onDelete ? (
-          <Pressable
-            onPress={props.onDelete}
-            className="mt-2 items-center rounded-xl border border-danger-foreground/30 py-3"
-          >
-            <Text className="text-sm font-t3-medium text-danger-foreground">
-              <T>Delete view</T>
-            </Text>
-          </Pressable>
-        ) : null}
-      </ScrollView>
+          {props.onDelete ? (
+            <Pressable
+              onPress={props.onDelete}
+              className="mt-2 items-center rounded-xl border border-danger-foreground/30 py-3"
+            >
+              <Text className="text-sm font-t3-medium text-danger-foreground">
+                <T>Delete view</T>
+              </Text>
+            </Pressable>
+          ) : null}
+        </ScrollView>
+      </KeyboardAvoidingView>
     </View>
   );
 }

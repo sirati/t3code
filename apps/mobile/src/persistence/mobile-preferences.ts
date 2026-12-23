@@ -224,7 +224,9 @@ export interface Preferences {
   readonly threadListHiddenShelfExpanded?: boolean;
   readonly activeThreadViewId?: string;
   readonly localThreadViews?: ReadonlyArray<ThreadView>;
+  readonly localThreadViewsUpdatedAt?: string | null;
   readonly localMailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
+  readonly localMailboxQueueDeferralsUpdatedAt?: string | null;
   readonly threadListCollapsedProjectFolders?: readonly string[];
   /** Thread groups collapsed or expanded away from how their section starts. */
   readonly threadListToggledGroups?: readonly string[];
@@ -347,7 +349,9 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     threadListHiddenShelfExpanded?: boolean;
     activeThreadViewId?: string;
     localThreadViews?: ReadonlyArray<ThreadView>;
+    localThreadViewsUpdatedAt?: string | null;
     localMailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
+    localMailboxQueueDeferralsUpdatedAt?: string | null;
     threadListCollapsedProjectFolders?: readonly string[];
     threadListToggledGroups?: readonly string[];
     threadListFilters?: ThreadListFilters;
@@ -607,10 +611,28 @@ function sanitizePreferences(parsed: Preferences): Preferences {
       parsed.localThreadViews.filter(isThreadView),
     );
   }
+  if (
+    typeof parsed.localThreadViewsUpdatedAt === "string" &&
+    parsed.localThreadViewsUpdatedAt.trim().length > 0
+  ) {
+    preferences.localThreadViewsUpdatedAt = parsed.localThreadViewsUpdatedAt.trim().slice(0, 64);
+  } else if (parsed.localThreadViewsUpdatedAt === null) {
+    preferences.localThreadViewsUpdatedAt = null;
+  }
   if (Array.isArray(parsed.localMailboxQueueDeferrals)) {
     preferences.localMailboxQueueDeferrals = normalizeMailboxQueueDeferrals(
       parsed.localMailboxQueueDeferrals.filter(isMailboxQueueDeferral),
     );
+  }
+  if (
+    typeof parsed.localMailboxQueueDeferralsUpdatedAt === "string" &&
+    parsed.localMailboxQueueDeferralsUpdatedAt.trim().length > 0
+  ) {
+    preferences.localMailboxQueueDeferralsUpdatedAt = parsed.localMailboxQueueDeferralsUpdatedAt
+      .trim()
+      .slice(0, 64);
+  } else if (parsed.localMailboxQueueDeferralsUpdatedAt === null) {
+    preferences.localMailboxQueueDeferralsUpdatedAt = null;
   }
   const uniqueKeys = (keys: readonly unknown[]) => [
     ...new Set(keys.filter((key): key is string => typeof key === "string" && key.length > 0)),

@@ -1,12 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  DEFAULT_THREAD_VIEW_ID,
-  normalizeMailboxQueueDeferrals,
-  normalizeThreadViews,
-  type MailboxQueueDeferral,
-  type ThreadGroup,
-  type ThreadView,
-} from "@t3tools/contracts";
+import { DEFAULT_THREAD_VIEW_ID, type ThreadGroup, type ThreadView } from "@t3tools/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
   clearMailboxDeferral,
@@ -29,62 +22,25 @@ import {
   type ThreadViewGroupChange,
 } from "@t3tools/client-runtime/state/thread-list";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { useSyncExternalStore } from "react";
 
-import { usePrimaryEnvironment } from "../state/environments";
-import { primaryServerSettingsAtom } from "../state/server";
 import {
-  getLocalThreadViewsFallbackSnapshot,
+  convergedThreadViewsStateAtom,
+  persistThreadViewsPatch,
   selectActiveThreadView,
-  subscribeLocalThreadViewsFallback,
-  writeLocalThreadViewsFallback,
 } from "../state/threadViews";
-import { useClientSettings, useUpdatePrimarySettings } from "./useSettings";
+import { useClientSettings } from "./useSettings";
 
 export function useThreadViews() {
-  const primaryEnvironment = usePrimaryEnvironment();
-  const primaryServerSettings = useAtomValue(primaryServerSettingsAtom);
-  const updatePrimarySettings = useUpdatePrimarySettings();
-  const activeThreadViewId = useClientSettings((settings) => settings.activeThreadViewId);
-  const localFallback = useSyncExternalStore(
-    subscribeLocalThreadViewsFallback,
-    getLocalThreadViewsFallbackSnapshot,
-    getLocalThreadViewsFallbackSnapshot,
+  const { threadViews: persistedViews, mailboxQueueDeferrals } = useAtomValue(
+    convergedThreadViewsStateAtom,
   );
-
-  const hasPrimaryServer = primaryEnvironment !== null;
-  const persistedViews = hasPrimaryServer
-    ? primaryServerSettings.threadViews
-    : localFallback.threadViews;
-  const mailboxQueueDeferrals = hasPrimaryServer
-    ? primaryServerSettings.mailboxQueueDeferrals
-    : localFallback.mailboxQueueDeferrals;
+  const activeThreadViewId = useClientSettings((settings) => settings.activeThreadViewId);
 
   const views = resolveThreadViews(persistedViews);
   const activeView = resolveActiveThreadView(persistedViews, activeThreadViewId);
 
   const persistViews = (nextViews: ReadonlyArray<ThreadView>) => {
-    const normalized = normalizeThreadViews(nextViews);
-    if (hasPrimaryServer) {
-      updatePrimarySettings({ threadViews: normalized });
-    } else {
-      writeLocalThreadViewsFallback({
-        ...getLocalThreadViewsFallbackSnapshot(),
-        threadViews: normalized,
-      });
-    }
-  };
-
-  const persistDeferrals = (nextDeferrals: ReadonlyArray<MailboxQueueDeferral>) => {
-    const normalized = normalizeMailboxQueueDeferrals(nextDeferrals);
-    if (hasPrimaryServer) {
-      updatePrimarySettings({ mailboxQueueDeferrals: normalized });
-    } else {
-      writeLocalThreadViewsFallback({
-        ...getLocalThreadViewsFallbackSnapshot(),
-        mailboxQueueDeferrals: normalized,
-      });
-    }
+    persistThreadViewsPatch({ threadViews: nextViews });
   };
 
   return {
@@ -156,36 +112,49 @@ export function useThreadViews() {
     },
     deferThreadInMailbox: (
       thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
-      deferredAt = new Date().toISOString(),
+      deferredAt?: string,
       options?: DeferMailboxThreadOptions,
     ) => {
-      persistDeferrals(deferMailboxThread(mailboxQueueDeferrals, thread, deferredAt, options));
+      const nextDeferrals = deferMailboxThread(
+        mailboxQueueDeferrals,
+        thread,
+        deferredAt ?? new Date().toISOString(),
+        options,
+      );
       const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
       const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
-      if (nextViews !== persistedViews) {
-        persistViews(nextViews);
-      }
+      persistThreadViewsPatch({
+        mailboxQueueDeferrals: nextDeferrals,
+        ...(nextViews !== persistedViews ? { threadViews: nextViews } : {}),
+      });
     },
     snoozeThreadInMailbox: (
       viewId: string,
       thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
-      snoozedAt = new Date().toISOString(),
+      snoozedAt?: string,
       durationMs?: number,
     ) => {
-      const next = snoozeThreadInMailboxView(persistedViews, viewId, thread, snoozedAt, durationMs);
+      const next = snoozeThreadInMailboxView(
+        persistedViews,
+        viewId,
+        thread,
+        snoozedAt ?? new Date().toISOString(),
+        durationMs,
+      );
       if (next !== persistedViews) {
         persistViews(next);
       }
     },
     clearThreadDeferral: (threadKey: string) => {
-      const next = clearMailboxDeferral(mailboxQueueDeferrals, threadKey);
-      if (next !== mailboxQueueDeferrals) {
-        persistDeferrals(next);
-      }
+      const nextDeferrals = clearMailboxDeferral(mailboxQueueDeferrals, threadKey);
       const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
-      if (nextViews !== persistedViews) {
-        persistViews(nextViews);
-      }
+      if (nextDeferrals === mailboxQueueDeferrals && nextViews === persistedViews) return;
+      persistThreadViewsPatch({
+        ...(nextDeferrals !== mailboxQueueDeferrals
+          ? { mailboxQueueDeferrals: nextDeferrals }
+          : {}),
+        ...(nextViews !== persistedViews ? { threadViews: nextViews } : {}),
+      });
     },
   };
 }

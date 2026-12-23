@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { createDefaultMobileThreadViewsSyncRuntime } from "./threadViewsSync";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   clearMailboxDeferral,
@@ -24,10 +24,6 @@ import {
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   DEFAULT_THREAD_VIEW_ID,
-  normalizeMailboxQueueDeferrals,
-  normalizeThreadViews,
-  type EnvironmentId,
-  type MailboxQueueDeferral,
   type ScopedThreadRef,
   type ThreadGroup,
   type ThreadView,
@@ -66,47 +62,26 @@ export function planMobileMailboxAdvance(threadRef: ScopedThreadRef): (() => boo
   return registeredMobileMailboxPlanner?.(threadRef) ?? null;
 }
 
-function selectPrimarySettingsTarget(
-  configs: ReadonlyMap<
-    EnvironmentId,
-    {
-      readonly settings: {
-        readonly threadViews: ReadonlyArray<ThreadView>;
-        readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
-      };
-    }
-  >,
-): {
-  readonly environmentId: EnvironmentId;
-  readonly threadViews: ReadonlyArray<ThreadView>;
-  readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
-} | null {
-  let fallback: {
-    readonly environmentId: EnvironmentId;
-    readonly threadViews: ReadonlyArray<ThreadView>;
-    readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
-  } | null = null;
-  for (const [environmentId, config] of configs) {
-    const candidate = {
-      environmentId,
-      threadViews: config.settings.threadViews,
-      mailboxQueueDeferrals: config.settings.mailboxQueueDeferrals,
-    };
-    if (candidate.threadViews.length > 0 || candidate.mailboxQueueDeferrals.length > 0) {
-      return candidate;
-    }
-    fallback ??= candidate;
-  }
-  return fallback;
+const threadViewsSync = createDefaultMobileThreadViewsSyncRuntime({
+  serverConfigsAtom: environmentServerConfigsAtom,
+  updateSettings: serverEnvironment.updateSettings,
+});
+
+export const convergedMobileThreadViewsAtom = threadViewsSync.convergedStateAtom;
+
+export function installMobileThreadViewsSync(): () => void {
+  return threadViewsSync.install();
+}
+
+export function __resetMobileThreadViewsSyncForTests(): void {
+  threadViewsSync.resetForTests();
 }
 
 function readPersistedMobileThreadViewsState() {
   const preferencesResult = appAtomRegistry.get(mobilePreferencesAtom);
   const preferences = AsyncResult.isSuccess(preferencesResult) ? preferencesResult.value : {};
-  const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
-  const serverTarget = selectPrimarySettingsTarget(serverConfigs);
-  const persistedViews = serverTarget?.threadViews ?? preferences.localThreadViews ?? [];
-  return { preferences, serverTarget, persistedViews };
+  const converged = appAtomRegistry.get(threadViewsSync.convergedStateAtom);
+  return { preferences, persistedViews: converged.threadViews };
 }
 
 export function readActiveMobileThreadView(): ThreadView {
@@ -115,25 +90,7 @@ export function readActiveMobileThreadView(): ThreadView {
 }
 
 function persistMobileThreadViewsImperative(nextViews: ReadonlyArray<ThreadView>): void {
-  const normalized = normalizeThreadViews(nextViews);
-  const { serverTarget } = readPersistedMobileThreadViewsState();
-  void runAtomCommand(
-    appAtomRegistry,
-    saveMobilePreferences,
-    { localThreadViews: normalized },
-    { reportFailure: false },
-  );
-  if (serverTarget) {
-    void runAtomCommand(
-      appAtomRegistry,
-      serverEnvironment.updateSettings,
-      {
-        environmentId: serverTarget.environmentId,
-        input: { patch: { threadViews: normalized } },
-      },
-      { reportFailure: false },
-    );
-  }
+  threadViewsSync.persistPatch({ threadViews: nextViews });
 }
 
 export function setMobileThreadGroupsImperative(
@@ -162,39 +119,18 @@ export function editMobileThreadGroupImperative(
 
 export function useMobileThreadViews() {
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
-  const serverConfigs = useAtomValue(environmentServerConfigsAtom);
+  const { threadViews: persistedViews, mailboxQueueDeferrals } = useAtomValue(
+    threadViewsSync.convergedStateAtom,
+  );
   const savePreferences = useAtomCommand(saveMobilePreferences);
-  const updateServerSettings = useAtomCommand(serverEnvironment.updateSettings);
 
   const preferences = AsyncResult.isSuccess(preferencesResult) ? preferencesResult.value : {};
-  const serverTarget = selectPrimarySettingsTarget(serverConfigs);
-  const persistedViews = serverTarget?.threadViews ?? preferences.localThreadViews ?? [];
-  const mailboxQueueDeferrals =
-    serverTarget?.mailboxQueueDeferrals ?? preferences.localMailboxQueueDeferrals ?? [];
 
   const views = resolveThreadViews(persistedViews);
   const activeView = resolveActiveThreadView(persistedViews, preferences.activeThreadViewId);
 
   const persistViews = (nextViews: ReadonlyArray<ThreadView>) => {
-    const normalized = normalizeThreadViews(nextViews);
-    void savePreferences({ localThreadViews: normalized });
-    if (serverTarget) {
-      void updateServerSettings({
-        environmentId: serverTarget.environmentId,
-        input: { patch: { threadViews: normalized } },
-      });
-    }
-  };
-
-  const persistDeferrals = (nextDeferrals: ReadonlyArray<MailboxQueueDeferral>) => {
-    const normalized = normalizeMailboxQueueDeferrals(nextDeferrals);
-    void savePreferences({ localMailboxQueueDeferrals: normalized });
-    if (serverTarget) {
-      void updateServerSettings({
-        environmentId: serverTarget.environmentId,
-        input: { patch: { mailboxQueueDeferrals: normalized } },
-      });
-    }
+    threadViewsSync.persistPatch({ threadViews: nextViews });
   };
 
   return {
@@ -270,36 +206,49 @@ export function useMobileThreadViews() {
     },
     deferThreadInMailbox: (
       thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
-      deferredAt = new Date().toISOString(),
+      deferredAt?: string,
       options?: DeferMailboxThreadOptions,
     ) => {
-      persistDeferrals(deferMailboxThread(mailboxQueueDeferrals, thread, deferredAt, options));
+      const nextDeferrals = deferMailboxThread(
+        mailboxQueueDeferrals,
+        thread,
+        deferredAt ?? new Date().toISOString(),
+        options,
+      );
       const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
       const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
-      if (nextViews !== persistedViews) {
-        persistViews(nextViews);
-      }
+      threadViewsSync.persistPatch({
+        mailboxQueueDeferrals: nextDeferrals,
+        ...(nextViews !== persistedViews ? { threadViews: nextViews } : {}),
+      });
     },
     snoozeThreadInMailbox: (
       viewId: string,
       thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
-      snoozedAt = new Date().toISOString(),
+      snoozedAt?: string,
       durationMs?: number,
     ) => {
-      const next = snoozeThreadInMailboxView(persistedViews, viewId, thread, snoozedAt, durationMs);
+      const next = snoozeThreadInMailboxView(
+        persistedViews,
+        viewId,
+        thread,
+        snoozedAt ?? new Date().toISOString(),
+        durationMs,
+      );
       if (next !== persistedViews) {
         persistViews(next);
       }
     },
     clearThreadDeferral: (threadKey: string) => {
-      const next = clearMailboxDeferral(mailboxQueueDeferrals, threadKey);
-      if (next !== mailboxQueueDeferrals) {
-        persistDeferrals(next);
-      }
+      const nextDeferrals = clearMailboxDeferral(mailboxQueueDeferrals, threadKey);
       const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
-      if (nextViews !== persistedViews) {
-        persistViews(nextViews);
-      }
+      if (nextDeferrals === mailboxQueueDeferrals && nextViews === persistedViews) return;
+      threadViewsSync.persistPatch({
+        ...(nextDeferrals !== mailboxQueueDeferrals
+          ? { mailboxQueueDeferrals: nextDeferrals }
+          : {}),
+        ...(nextViews !== persistedViews ? { threadViews: nextViews } : {}),
+      });
     },
   };
 }

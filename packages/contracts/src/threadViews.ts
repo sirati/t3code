@@ -18,6 +18,10 @@ export const MAILBOX_VIEW_SNOOZE_DURATION_MS = 4 * 60 * 60 * 1000;
 export const MAX_MAILBOX_QUEUE_DEFERRALS = 500;
 export const MAILBOX_REMINDER_SNIPPET_MAX_LENGTH = 240;
 
+/** Monotonic ISO revision timestamp for cross-environment synced collection settings. */
+export const SyncedSettingUpdatedAt = TrimmedNonEmptyString.check(Schema.isMaxLength(64));
+export type SyncedSettingUpdatedAt = typeof SyncedSettingUpdatedAt.Type;
+
 /** Control characters could collide with client cache-key delimiters. */
 export const ThreadViewId = TrimmedNonEmptyString.check(
   Schema.isMaxLength(THREAD_VIEW_ID_MAX_LENGTH),

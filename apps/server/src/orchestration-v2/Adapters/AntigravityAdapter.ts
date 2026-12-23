@@ -640,7 +640,10 @@ export function makeAntigravityAcpAdapterFlavor(
           },
           Effect.tap((started) =>
             Effect.sync(() => {
-              acpSessionId = started.sessionId;
+              runtimeState.acpSessionId = started.sessionId;
+              if (runtimeState.ownerSessionId === undefined) {
+                runtimeState.ownerSessionId = started.sessionId;
+              }
             }),
           ),
         ),
@@ -660,7 +663,10 @@ export function makeAntigravityAcpAdapterFlavor(
           },
           Effect.tap((started) =>
             Effect.sync(() => {
-              acpSessionId = started.sessionId;
+              runtimeState.acpSessionId = started.sessionId;
+              if (runtimeState.ownerSessionId === undefined) {
+                runtimeState.ownerSessionId = started.sessionId;
+              }
             }),
           ),
         ),

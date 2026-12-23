@@ -97,7 +97,10 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
     props.activeWorkspace !== undefined &&
     props.onSelectWorkspace !== undefined;
 
-  const estimatedHeight = Math.min(380, 56 + (showWorkspacesStrip ? 44 : 0) + views.length * 46 + 16);
+  const estimatedHeight = Math.min(
+    380,
+    56 + (showWorkspacesStrip ? 44 : 0) + views.length * 46 + 16,
+  );
   const frame = computeThreadViewPopupFrame({
     anchor,
     windowWidth: window.width,
@@ -384,49 +387,6 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
           </Pressable>
         </View>
 
-        {showWorkspacesStrip ? (
-          <View className="border-b border-border-subtle px-2 py-1.5">
-            <ScrollView
-              horizontal
-              bounces={false}
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={{ gap: 6 }}
-            >
-              {props.workspaces!.map((workspace) => {
-                const isSelected = workspace.id === props.activeWorkspace!.id;
-                return (
-                  <Pressable
-                    key={workspace.id}
-                    testID={`thread-view-popup-workspace-${workspace.id}`}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: isSelected }}
-                    onPress={() => {
-                      props.onSelectWorkspace!(workspace.id);
-                      props.onClose();
-                    }}
-                    className={cn(
-                      "rounded-full border px-2.5 py-1",
-                      isSelected
-                        ? "border-primary/40 bg-primary/15"
-                        : "border-border-subtle bg-subtle",
-                    )}
-                  >
-                    <Text
-                      className={cn(
-                        "text-xs font-t3-medium",
-                        isSelected ? "text-primary" : "text-foreground",
-                      )}
-                      numberOfLines={1}
-                    >
-                      {workspace.name}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          </View>
-        ) : null}
-
         <View collapsable={false} onLayout={handleListContainerLayout} style={{ flexShrink: 1 }}>
           <ScrollView
             bounces={false}
@@ -491,6 +451,49 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
             })}
           </ScrollView>
         </View>
+
+        {showWorkspacesStrip ? (
+          <View className="border-t border-border-subtle px-2 py-1.5">
+            <ScrollView
+              horizontal
+              bounces={false}
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ gap: 6 }}
+            >
+              {props.workspaces!.map((workspace) => {
+                const isSelected = workspace.id === props.activeWorkspace!.id;
+                return (
+                  <Pressable
+                    key={workspace.id}
+                    testID={`thread-view-popup-workspace-${workspace.id}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: isSelected }}
+                    onPress={() => {
+                      props.onSelectWorkspace!(workspace.id);
+                      props.onClose();
+                    }}
+                    className={cn(
+                      "rounded-full border px-2.5 py-1",
+                      isSelected
+                        ? "border-primary/40 bg-primary/15"
+                        : "border-border-subtle bg-subtle",
+                    )}
+                  >
+                    <Text
+                      className={cn(
+                        "text-xs font-t3-medium",
+                        isSelected ? "text-primary" : "text-foreground",
+                      )}
+                      numberOfLines={1}
+                    >
+                      {workspace.name}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        ) : null}
       </View>
     </View>
   );

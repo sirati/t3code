@@ -179,6 +179,7 @@ import {
   backgroundWorkNotification,
 } from "@t3tools/provider-core/server/notification";
 import {
+  classifyUsageLimitText,
   makeProviderFailure,
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
@@ -452,18 +453,182 @@ class AcpModelSelectionError extends Schema.TaggedError<AcpModelSelectionError>(
   }
 }
 
-const isAcpModelSelectionError = Schema.is(AcpModelSelectionError);
-const isProviderCompactionUnsupportedError = Schema.is(
-  ProviderAdapter.ProviderCompactionUnsupportedError,
-);
+const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
+const isAcpTransportError = Schema.is(EffectAcpErrors.AcpTransportError);
 
-/**
- * Turn-start refusals that leave the session usable. Other start failures, such as a session that
- * cannot be reopened or a setup step that fails, can mean the agent lost the session, so the
- * server keeps its recovery for them.
- */
-const refusedWithSessionIntact = (cause: unknown) =>
-  isAcpModelSelectionError(cause) || isProviderCompactionUnsupportedError(cause);
+const ACP_SESSION_LOAD_METHODS: ReadonlySet<unknown> = new Set(["session/load", "session/resume"]);
+const ACP_NON_ACTIVATION_METHODS: ReadonlySet<unknown> = new Set([
+  "initialize",
+  "authenticate",
+  "session/new",
+  "session/set_config_option",
+  "session/set_model",
+  "session/set_mode",
+]);
+const ACP_PROTOCOL_LINE_TOO_LARGE_PATTERN = /protocol line (?:that is )?too large/iu;
+const ACP_SESSION_TRANSIENT_OR_AUTH_PATTERN =
+  /\b(?:unauthorized|unauthenticated|auth(?:entication)? (?:required|failed|expired)|sign in|login required|no browser is available|rate limit|quota|resource_exhausted|quota_exhausted|too many requests|timeout|timed out|deadline exceeded|temporarily unavailable|service unavailable|bad gateway|gateway timeout|econnrefused|econnreset|etimedout|enotfound|network|proxy|502|503|504|429)\b/iu;
+const ACP_SESSION_MISSING_PATTERN =
+  /\b(?:session|conversation|thread|chat|trajectory)\b[^\n]{0,80}\b(?:not found|does not exist|missing|deleted|expired|unknown|removed)\b|\b(?:session_not_found|no such session|unknown session|session not found|enoent)\b/iu;
+const ACP_SESSION_CORRUPTED_PATTERN =
+  /\b(?:corrupt(?:ed)?|malformed|unreadable|invalid (?:history|transcript|session|trajectory|database)|cannot be deserialized|parse error)\b/iu;
+const ACP_SESSION_INCOMPATIBLE_PATTERN =
+  /\b(?:another workspace|different workspace|workspace mismatch|wrong workspace|incompatible)\b/iu;
+
+function acpErrorSearchText(cause: unknown): string | undefined {
+  const parts: Array<string> = [];
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 8 && cause != null && !seen.has(cause); depth++) {
+    seen.add(cause);
+    if (Cause.isCause(cause)) {
+      cause = Cause.squash(cause);
+      continue;
+    }
+    if (isAcpRequestError(cause)) {
+      if (cause.errorMessage.length > 0) parts.push(cause.errorMessage);
+      if (cause.data !== undefined) {
+        try {
+          parts.push(typeof cause.data === "string" ? cause.data : JSON.stringify(cause.data));
+        } catch {
+          // ignore unserializable error data
+        }
+      }
+      cause = cause.cause;
+      continue;
+    }
+    if (isAcpTransportError(cause)) {
+      if (cause.detail !== undefined && cause.detail.length > 0) parts.push(cause.detail);
+      cause = cause.cause;
+      continue;
+    }
+    if (cause instanceof Error && cause.message.length > 0) {
+      parts.push(cause.message);
+    }
+    if (typeof cause === "object" && "cause" in cause) {
+      cause = (cause as Record<string, unknown>).cause;
+    } else {
+      break;
+    }
+  }
+  return parts.length === 0 ? undefined : parts.join("\n");
+}
+
+function isAcpSignInError(cause: unknown, flavor: AcpAdapterFlavor): boolean {
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 8 && cause != null && !seen.has(cause); depth++) {
+    seen.add(cause);
+    if (Cause.isCause(cause)) {
+      cause = Cause.squash(cause);
+      continue;
+    }
+    if (flavor.requiresSignIn?.(cause) === true) return true;
+    if (isAcpRequestError(cause) && cause.code === -32000) return true;
+    if (typeof cause === "object" && "cause" in cause) {
+      cause = (cause as Record<string, unknown>).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+function classifyAcpLifecycleFailure(
+  cause: unknown,
+  flavor: AcpAdapterFlavor,
+  now?: DateTime.Utc,
+): OrchestrationV2ProviderFailure | undefined {
+  const flavorFailure = flavor.promptFailure?.(cause, now);
+  if (
+    flavorFailure !== undefined &&
+    (flavorFailure.class === "usage_limit" ||
+      flavorFailure.class === "permission_error" ||
+      flavorFailure.class === "transport_error" ||
+      flavorFailure.code === "provider_storage_full" ||
+      flavorFailure.proxyRecoveryId !== undefined)
+  ) {
+    return flavorFailure;
+  }
+  const text = acpErrorSearchText(cause);
+  return text === undefined ? undefined : classifyUsageLimitText(text, { now });
+}
+
+function classifyAcpSessionActivationUnusable(
+  cause: unknown,
+  flavor: AcpAdapterFlavor,
+  options?: { readonly requireLoadOrResumeMethod?: boolean },
+): ProviderAdapter.ProviderAdapterNativeSessionUnusableReason | undefined {
+  if (isAcpSignInError(cause, flavor)) return undefined;
+  const classified = classifyAcpLifecycleFailure(cause, flavor);
+  if (classified !== undefined) return undefined;
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 8 && cause != null && !seen.has(cause); depth++) {
+    seen.add(cause);
+    if (Cause.isCause(cause)) {
+      cause = Cause.squash(cause);
+      continue;
+    }
+    if (isAcpTransportError(cause)) {
+      const detail = cause.detail ?? "";
+      const causeMessage = cause.cause instanceof Error ? cause.cause.message : "";
+      if (
+        ACP_PROTOCOL_LINE_TOO_LARGE_PATTERN.test(detail) ||
+        ACP_PROTOCOL_LINE_TOO_LARGE_PATTERN.test(causeMessage)
+      ) {
+        return "corrupted";
+      }
+      return undefined;
+    }
+    if (isAcpRequestError(cause)) {
+      if (options?.requireLoadOrResumeMethod === true) {
+        if (!ACP_SESSION_LOAD_METHODS.has(cause.method)) return undefined;
+      } else if (ACP_NON_ACTIVATION_METHODS.has(cause.method)) {
+        return undefined;
+      }
+      if (cause.code === -32000) return undefined;
+      if (cause.code === -32002) return "missing";
+      if (cause.code === -32601) return "unsupported";
+      if (cause.code === -32602) return "incompatible";
+      if (ACP_SESSION_TRANSIENT_OR_AUTH_PATTERN.test(cause.errorMessage)) return undefined;
+      if (ACP_SESSION_INCOMPATIBLE_PATTERN.test(cause.errorMessage)) return "incompatible";
+      if (ACP_SESSION_CORRUPTED_PATTERN.test(cause.errorMessage)) return "corrupted";
+      if (ACP_SESSION_MISSING_PATTERN.test(cause.errorMessage)) return "missing";
+      return undefined;
+    }
+    if (typeof cause === "object" && "cause" in cause) {
+      cause = (cause as Record<string, unknown>).cause;
+    } else {
+      break;
+    }
+  }
+  return undefined;
+}
+
+function isAcpRuntimeBrokenError(cause: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 8 && cause != null && !seen.has(cause); depth++) {
+    seen.add(cause);
+    if (Cause.isCause(cause)) {
+      cause = Cause.squash(cause);
+      continue;
+    }
+    if (
+      typeof cause === "object" &&
+      "_tag" in cause &&
+      (cause._tag === "AcpTransportError" ||
+        cause._tag === "AcpProcessExitedError" ||
+        cause._tag === "AcpInputStreamEndedError" ||
+        cause._tag === "AcpSpawnError")
+    ) {
+      return true;
+    }
+    if (typeof cause === "object" && "cause" in cause) {
+      cause = (cause as Record<string, unknown>).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
 
 /** A prompt-steered turn spans several prompts, each reporting its own usage. */
 function addAcpUsage(
@@ -588,7 +753,10 @@ export interface AcpAdapterFlavor {
     readonly resolveAttachmentPath: (attachment: ChatAttachment) => string | null;
     readonly promptCapabilities: EffectAcpSchema.AgentCapabilities["promptCapabilities"];
   }) => Effect.Effect<ReadonlyArray<EffectAcpSchema.ContentBlock>, EffectAcpErrors.AcpError>;
-  readonly promptFailure?: (cause: unknown) => OrchestrationV2ProviderFailure | undefined;
+  readonly promptFailure?: (
+    cause: unknown,
+    now?: DateTime.Utc,
+  ) => OrchestrationV2ProviderFailure | undefined;
   /** The flavor's runtime refuses a version the policy rates broken when it starts. */
   readonly checksVersionAtHandshake?: boolean;
   /**
@@ -3255,6 +3423,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const initialSessionActivationFailure = yield* Ref.make<{
           readonly sessionId: string;
           readonly error: EffectAcpErrors.AcpError;
+          readonly unusableReason: ProviderAdapter.ProviderAdapterNativeSessionUnusableReason;
         } | null>(null);
         const activeSessionSetup =
           yield* Ref.make<AcpSessionRuntime.AcpSessionRuntimeStartResult | null>(null);
@@ -11243,17 +11412,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         if (Result.isSuccess(initialStart)) {
           started = initialStart.success;
         } else {
-          const failedMethod =
-            "method" in initialStart.failure ? initialStart.failure.method : undefined;
-          if (
-            input.initialNativeThreadId === undefined ||
-            (failedMethod !== "session/load" && failedMethod !== "session/resume")
-          ) {
+          const unusableReason =
+            input.initialNativeThreadId === undefined
+              ? undefined
+              : classifyAcpSessionActivationUnusable(initialStart.failure, flavor, {
+                  requireLoadOrResumeMethod: true,
+                });
+          if (unusableReason === undefined) {
             return yield* initialStart.failure;
           }
           yield* Ref.set(initialSessionActivationFailure, {
-            sessionId: input.initialNativeThreadId,
+            sessionId: input.initialNativeThreadId!,
             error: initialStart.failure,
+            unusableReason,
           });
           itemIdentityVersion = 2;
           yield* Ref.set(runtimeRestartRequired, false);
@@ -11302,12 +11473,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const activateSession = Effect.fnUntraced(function* (
           sessionId: string,
           threadId: ThreadId | null,
+          onUnusableReason?: (
+            reason: ProviderAdapter.ProviderAdapterNativeSessionUnusableReason | undefined,
+          ) => void,
         ) {
           const initialFailure = yield* Ref.modify(initialSessionActivationFailure, (failure) =>
-            failure?.sessionId === sessionId ? [failure.error, null] : [undefined, failure],
+            failure?.sessionId === sessionId ? [failure, null] : [undefined, failure],
           );
           if (initialFailure !== undefined) {
-            return yield* initialFailure;
+            onUnusableReason?.(initialFailure.unusableReason);
+            return yield* initialFailure.error;
           }
           const mcpContext = yield* readSessionMcpContext(threadId);
           const activationOptions = acpMcpActivation(mcpContext);
@@ -11315,6 +11490,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* Ref.set(loadingSessionId, sessionId);
           const activated = yield* Effect.gen(function* () {
             if (!canLoadSession && !canResumeSession) {
+              onUnusableReason?.("unsupported");
               return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                 driver,
                 detail: `ACP driver cannot load or resume session ${sessionId}`,
@@ -11323,9 +11499,21 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             yield* reportStartupPhase("resume");
             const usedResume =
               canResumeSession && (flavor.preferResumeSession === true || !canLoadSession);
-            const activatedSession = usedResume
-              ? yield* runtime.resumeSession(sessionId, activationOptions)
-              : yield* runtime.loadSession(sessionId, activationOptions);
+            const activatedSession = yield* (
+              usedResume
+                ? runtime.resumeSession(sessionId, activationOptions)
+                : runtime.loadSession(sessionId, activationOptions)
+            ).pipe(
+              Effect.tapError((cause) =>
+                Effect.gen(function* () {
+                  const unusable = classifyAcpSessionActivationUnusable(cause, flavor);
+                  onUnusableReason?.(unusable);
+                  if (unusable === undefined && isAcpRuntimeBrokenError(cause)) {
+                    yield* requireRuntimeRestart;
+                  }
+                }),
+              ),
+            );
             yield* Ref.set(
               resumedSessionAwaitingFirstPrompt,
               usedResume ? activatedSession.sessionId : null,
@@ -13666,10 +13854,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       yield* clearTerminatedBackgroundWork();
                     }
                   }
+                  const promptFailedAt = yield* DateTime.now;
                   yield* finalizeTurn(
                     context,
                     interrupted ? "interrupted" : "failed",
-                    flavor.promptFailure?.(failure) ??
+                    flavor.promptFailure?.(failure, promptFailedAt) ??
                       makeProviderFailure({
                         cause: failure,
                         class: "provider_error",
@@ -13691,8 +13880,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           );
         };
 
-        const startTurnUnlocked = Effect.fn("AcpAdapter.startTurn")(
-          function* (turnInput: ProviderAdapter.ProviderAdapterTurnInput) {
+        const startTurnUnlocked = Effect.fn("AcpAdapter.startTurn")(function* (
+          turnInput: ProviderAdapter.ProviderAdapterTurnInput,
+        ) {
+          let startUnusableReason:
+            | ProviderAdapter.ProviderAdapterNativeSessionUnusableReason
+            | undefined;
+          return yield* Effect.gen(function* () {
             yield* awaitRuntimeTeardown();
             const existing = yield* Ref.get(activeTurn);
             if (existing !== null) {
@@ -13706,14 +13900,26 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             // load/resume can invoke client methods; install the incoming policy before activation.
             latestRuntimePolicy = turnInput.runtimePolicy;
             latestModelSelection = turnInput.modelSelection;
-            const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
+            const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread).pipe(
+              Effect.tapError(() =>
+                Effect.sync(() => {
+                  startUnusableReason = "missing";
+                }),
+              ),
+            );
             const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
               turnInput.threadId,
             );
             const needsSessionActivation =
               (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartAfterInterrupt;
             if (needsSessionActivation) {
-              const activated = yield* activateSession(requestedSessionId, turnInput.threadId);
+              const activated = yield* activateSession(
+                requestedSessionId,
+                turnInput.threadId,
+                (reason) => {
+                  startUnusableReason = reason;
+                },
+              );
               yield* Ref.set(activeSessionId, activated.sessionId);
               yield* Ref.set(loadingSessionId, null);
               yield* setActiveSessionSetup(activated);
@@ -14332,24 +14538,36 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 compactSession,
               },
             ).pipe(Effect.forkIn(sessionScope));
-          },
-          (effect, turnInput) =>
-            effect.pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver,
-                    threadId: turnInput.threadId,
-                    providerThreadId: turnInput.providerThread.id,
-                    runId: turnInput.runId,
-                    cause,
-                    // The prompt is sent from a forked fiber, and its failures settle the turn
-                    // instead of reaching here, so no prompt was sent when this fails.
-                    ...(refusedWithSessionIntact(cause) ? { refusedBeforePrompt: true } : {}),
-                  }),
-              ),
+          }).pipe(
+            Effect.catch((cause) =>
+              Effect.gen(function* () {
+                const now = yield* DateTime.now;
+                const failure = classifyAcpLifecycleFailure(cause, flavor, now);
+                const requiresSignIn = isAcpSignInError(cause, flavor);
+                const unusable =
+                  startUnusableReason !== undefined &&
+                  !requiresSignIn &&
+                  failure?.class !== "usage_limit"
+                    ? startUnusableReason
+                    : undefined;
+                return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver,
+                  threadId: turnInput.threadId,
+                  providerThreadId: turnInput.providerThread.id,
+                  runId: turnInput.runId,
+                  cause,
+                  // The prompt is sent from a forked fiber, and its failures settle the turn
+                  // instead of reaching here, so no prompt was sent when this fails. Leave
+                  // refusedBeforePrompt unset only when the native session itself failed to reopen.
+                  ...(unusable === undefined
+                    ? { refusedBeforePrompt: true }
+                    : { nativeSessionUnusable: unusable }),
+                  ...(failure === undefined ? {} : { failure }),
+                });
+              }),
             ),
-        );
+          );
+        });
 
         const startTurn = Effect.fn("AcpAdapter.startTurn.transition")(function* (
           turnInput: ProviderAdapter.ProviderAdapterTurnInput,
@@ -14899,15 +15117,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 ),
               ),
           ),
-          resumeThread: Effect.fn("AcpAdapter.resumeThread")(
-            function* (threadInput: {
-              readonly providerThread: OrchestrationV2ProviderThread;
-              readonly appThread?: OrchestrationV2AppThread;
-              readonly modelSelection?: ModelSelection;
-              readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
-            }) {
+          resumeThread: Effect.fn("AcpAdapter.resumeThread")(function* (threadInput: {
+            readonly providerThread: OrchestrationV2ProviderThread;
+            readonly appThread?: OrchestrationV2AppThread;
+            readonly modelSelection?: ModelSelection;
+            readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
+          }) {
+            let resumeUnusableReason:
+              | ProviderAdapter.ProviderAdapterNativeSessionUnusableReason
+              | undefined;
+            return yield* Effect.gen(function* () {
               if (threadInput.providerThread.status === "error") {
                 // A broken turn left this native history unusable; the caller recovers in a fresh session.
+                resumeUnusableReason = "broken";
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver,
                   detail: "The native session history is unusable.",
@@ -14916,7 +15138,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               return yield* runtimeTransitionPermit.withPermit(
                 Effect.gen(function* () {
                   yield* awaitRuntimeTeardown();
-                  const sessionId = yield* nativeThreadId(driver, threadInput.providerThread);
+                  const sessionId = yield* nativeThreadId(driver, threadInput.providerThread).pipe(
+                    Effect.tapError(() =>
+                      Effect.sync(() => {
+                        resumeUnusableReason = "missing";
+                      }),
+                    ),
+                  );
                   const previousItemIdentityVersion = itemIdentityVersion;
                   useProviderThreadIdentity(threadInput.providerThread);
                   const restorePreviousItemIdentity = Effect.sync(() => {
@@ -14934,6 +15162,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     const activated = yield* activateSession(
                       sessionId,
                       threadInput.providerThread.appThreadId,
+                      (reason) => {
+                        resumeUnusableReason = reason;
+                      },
                     ).pipe(Effect.tapError(() => restorePreviousItemIdentity));
                     yield* Ref.set(activeSessionId, activated.sessionId);
                     yield* Ref.set(loadingSessionId, null);
@@ -14981,20 +15212,31 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   return resumedThread;
                 }),
               );
-            },
-            (effect, threadInput) =>
-              effect.pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderAdapter.ProviderAdapterResumeThreadError({
-                      driver,
-                      providerSessionId: input.providerSessionId,
-                      providerThreadId: threadInput.providerThread.id,
-                      cause,
-                    }),
-                ),
+            }).pipe(
+              Effect.catch((cause) =>
+                Effect.gen(function* () {
+                  const now = yield* DateTime.now;
+                  const failure = classifyAcpLifecycleFailure(cause, flavor, now);
+                  const requiresSignIn = isAcpSignInError(cause, flavor);
+                  const unusable =
+                    resumeUnusableReason !== undefined &&
+                    !requiresSignIn &&
+                    failure?.class !== "usage_limit"
+                      ? resumeUnusableReason
+                      : undefined;
+                  return yield* new ProviderAdapter.ProviderAdapterResumeThreadError({
+                    driver,
+                    providerSessionId: input.providerSessionId,
+                    providerThreadId: threadInput.providerThread.id,
+                    ...(unusable === undefined ? {} : { nativeSessionUnusable: unusable }),
+                    ...(requiresSignIn ? { requiresSignIn: true } : {}),
+                    ...(failure === undefined ? {} : { failure }),
+                    cause,
+                  });
+                }),
               ),
-          ),
+            );
+          }),
           startTurn,
           ...(compactsContext
             ? {
@@ -15828,14 +16070,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
       },
       (effect, input) =>
         effect.pipe(
-          Effect.mapError(
-            (cause) =>
-              new ProviderAdapter.ProviderAdapterOpenSessionError({
+          Effect.catch((cause) =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              const failure = classifyAcpLifecycleFailure(cause, flavor, now);
+              const requiresSignIn = isAcpSignInError(cause, flavor);
+              return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
                 driver,
                 providerSessionId: input.providerSessionId,
-                ...(flavor.requiresSignIn?.(cause) === true ? { requiresSignIn: true } : {}),
+                ...(requiresSignIn ? { requiresSignIn: true } : {}),
+                ...(failure === undefined ? {} : { failure }),
                 cause,
-              }),
+              });
+            }),
           ),
         ),
     ),

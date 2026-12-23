@@ -324,6 +324,7 @@ export class ProviderAdapterOpenSessionError extends Schema.TaggedError<Provider
     driver: ProviderDriverKind,
     providerSessionId: ProviderSessionId,
     requiresSignIn: Schema.optional(Schema.Literal(true)),
+    failure: Schema.optional(OrchestrationV2ProviderFailure),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
@@ -345,12 +346,30 @@ export class ProviderAdapterCloseSessionError extends Schema.TaggedError<Provide
   }
 }
 
+/**
+ * Why a native provider session itself cannot be resumed and requires starting a fresh
+ * native session with context handoff. Absent on transient, quota, auth, timeout, or
+ * configuration failures where the existing native session must stay intact for retry.
+ */
+export const ProviderAdapterNativeSessionUnusableReason = Schema.Literals([
+  "missing",
+  "corrupted",
+  "incompatible",
+  "broken",
+  "unsupported",
+]);
+export type ProviderAdapterNativeSessionUnusableReason =
+  typeof ProviderAdapterNativeSessionUnusableReason.Type;
+
 export class ProviderAdapterResumeThreadError extends Schema.TaggedError<ProviderAdapterResumeThreadError>()(
   "ProviderAdapterResumeThreadError",
   {
     driver: ProviderDriverKind,
     providerSessionId: ProviderSessionId,
     providerThreadId: ProviderThreadId,
+    nativeSessionUnusable: Schema.optional(ProviderAdapterNativeSessionUnusableReason),
+    requiresSignIn: Schema.optional(Schema.Literal(true)),
+    failure: Schema.optional(OrchestrationV2ProviderFailure),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
@@ -464,6 +483,9 @@ export class ProviderAdapterTurnStartError extends Schema.TaggedError<ProviderAd
     cause: Schema.optional(Schema.Defect()),
     /** The agent received no part of the turn, so context staged for it is still unsent. */
     refusedBeforePrompt: Schema.optional(Schema.Boolean),
+    /** Set only when starting proved the native session itself is unusable before prompting. */
+    nativeSessionUnusable: Schema.optional(ProviderAdapterNativeSessionUnusableReason),
+    failure: Schema.optional(OrchestrationV2ProviderFailure),
   },
 ) {
   override get message(): string {

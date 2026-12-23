@@ -4407,4 +4407,146 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
         }).pipe(Effect.provide(layerSession)),
     );
   });
+
+  describe("AntigravityAdapter resume and quota preservation", () => {
+    const QUOTA_RPC_MESSAGE =
+      "Error 429, Message: Quota exhausted for test model. [cliproxy-recovery:AgQuota123456789], Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetTimeStamp:2026-12-23T15:05:00Z] reason:QUOTA_EXHAUSTED]]";
+
+    it.effect(
+      "keeps the native session reusable after a usage_limit turn and after transient or quota session/resume failures",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-quota-resume-");
+          const resumedSessions: Array<string> = [];
+          let resumeAttempt = 0;
+          const agy = yield* openAgyHarness({
+            profileDirectory: profile.dir,
+            runtime: (index) => ({
+              onResumeSession: (id) => {
+                resumedSessions.push(id);
+                resumeAttempt += 1;
+                if (resumeAttempt === 1) {
+                  return Effect.fail(
+                    acpRequestError({
+                      code: -32603,
+                      message: QUOTA_RPC_MESSAGE,
+                      method: "session/resume",
+                    }),
+                  );
+                }
+                if (resumeAttempt === 2) {
+                  return Effect.fail(
+                    new EffectAcpErrors.AcpTransportError({
+                      detail: "session/resume timed out",
+                      method: "session/resume",
+                      cause: new Error("timeout"),
+                    }),
+                  );
+                }
+                return Effect.succeed(agyStartResult(id));
+              },
+              onPrompt: () =>
+                index === 0
+                  ? profile
+                      .appendStep(17, 3, QUOTA_RPC_MESSAGE)
+                      .pipe(Effect.as({ stopReason: "refusal" as const }))
+                  : Effect.succeed(END_TURN),
+            }),
+          });
+
+          // Turn 1 hits quota: session remains reusable and is never marked status "error".
+          const t1 = yield* agy.thread.turn("turn 1");
+          assert.equal(t1.terminal.status, "failed");
+          assert.equal(t1.terminal.threadDisposition, "reusable");
+          assert.equal(t1.terminal.failure?.class, "usage_limit");
+          assert.equal(t1.terminal.failure?.resetAt, "2026-12-23T15:05:00.000Z");
+          assert.equal(t1.terminal.failure?.proxyRecoveryId, "AgQuota123456789");
+          assert.notEqual(
+            agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread.status,
+            "error",
+          );
+
+          // Turn 2 hits quota during session/resume: classified as usage_limit, not nativeSessionUnusable.
+          const t2Err = yield* Effect.flip(agy.thread.turn("turn 2"));
+          assert.instanceOf(t2Err, ProviderAdapter.ProviderAdapterTurnStartError);
+          assert.isUndefined(t2Err.nativeSessionUnusable);
+          assert.isTrue(t2Err.refusedBeforePrompt);
+          assert.equal(t2Err.failure?.class, "usage_limit");
+          assert.equal(t2Err.failure?.resetAt, "2026-12-23T15:05:00.000Z");
+          assert.equal(t2Err.failure?.proxyRecoveryId, "AgQuota123456789");
+
+          // Turn 3 hits a transport timeout during session/resume: still keeps the native session intact.
+          const t3Err = yield* Effect.flip(agy.thread.turn("turn 3"));
+          assert.instanceOf(t3Err, ProviderAdapter.ProviderAdapterTurnStartError);
+          assert.isUndefined(t3Err.nativeSessionUnusable);
+          assert.isTrue(t3Err.refusedBeforePrompt);
+
+          // Turn 4 succeeds by resuming the original warm native session.
+          const t4 = yield* agy.thread.turn("turn 4");
+          assert.equal(t4.terminal.status, "completed");
+          assert.deepEqual(resumedSessions, [SESSION_ID, SESSION_ID, SESSION_ID]);
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect.each([
+      {
+        label: "quota exhaustion",
+        error: () =>
+          acpRequestError({
+            code: -32603,
+            message: QUOTA_RPC_MESSAGE,
+            method: "session/resume",
+          }),
+        assertError: (err: ProviderAdapter.ProviderAdapterOpenSessionError) => {
+          assert.equal(err.failure?.class, "usage_limit");
+          assert.equal(err.failure?.resetAt, "2026-12-23T15:05:00.000Z");
+          assert.equal(err.failure?.proxyRecoveryId, "AgQuota123456789");
+        },
+      },
+      {
+        label: "auth required",
+        error: () =>
+          acpRequestError({
+            code: -32000,
+            message: "Authentication required",
+            method: "session/resume",
+          }),
+        assertError: (err: ProviderAdapter.ProviderAdapterOpenSessionError) => {
+          assert.isTrue(err.requiresSignIn);
+        },
+      },
+      {
+        label: "startup timeout",
+        error: () =>
+          new EffectAcpErrors.AcpTransportError({
+            detail: "session/resume timed out",
+            method: "session/resume",
+            cause: new Error("timeout"),
+          }),
+        assertError: (err: ProviderAdapter.ProviderAdapterOpenSessionError) => {
+          assert.isUndefined(err.requiresSignIn);
+          assert.isUndefined(err.failure);
+        },
+      },
+    ])(
+      "propagates eager session/resume $label from openSession instead of spawning a fresh fallback session",
+      ({ error, assertError }) =>
+        Effect.gen(function* () {
+          let spawns = 0;
+          const openErr = yield* Effect.flip(
+            openAgyHarness({
+              initialNativeThreadId: "047c62f6-607b-44db-bfbe-f83b67e9e8b1",
+              ensureThread: false,
+              runtime: () => {
+                spawns += 1;
+                return { onStart: () => Effect.fail(error()) };
+              },
+            }),
+          );
+          assert.instanceOf(openErr, ProviderAdapter.ProviderAdapterOpenSessionError);
+          assert.equal(spawns, 1, "must not spawn a throwaway fresh session");
+          assertError(openErr);
+        }).pipe(Effect.provide(layerSession)),
+    );
+  });
 });

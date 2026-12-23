@@ -1,6 +1,7 @@
 import {
   ProviderDriverKind,
   sanitizeCliproxyPinAccount,
+  sanitizeCliproxyProvider,
   sanitizeCliproxySessionId,
   settingsSecretLiteral,
   UsageLimitSourceConfig,
@@ -80,7 +81,83 @@ export const CliproxySessionAffinityFetch = Context.Reference<typeof fetch>(
   },
 );
 
+export interface CliproxyProviderModelEntry {
+  readonly id: string;
+  readonly displayName?: string | undefined;
+  readonly bucket?: string | undefined;
+  readonly available: boolean;
+  readonly retryAt?: string | undefined;
+  readonly supportingCredentials: number;
+  readonly availableCredentials: number;
+  readonly tiers: ReadonlyArray<string>;
+  readonly freeTierSupported: boolean;
+}
+
+export interface CliproxyProviderModelsCatalog {
+  readonly provider: string;
+  readonly observedAt?: string | undefined;
+  readonly credentialsTotal: number;
+  readonly credentialsEnabled: number;
+  readonly tiers: ReadonlyArray<string>;
+  readonly models: ReadonlyArray<CliproxyProviderModelEntry>;
+}
+
+export interface CliproxyProviderModelsLookupInput {
+  readonly provider: string;
+  readonly endpointUrl?: string | undefined;
+}
+
+export interface CliproxyProviderModelsLookupShape {
+  readonly fetchProviderModels: (
+    input: CliproxyProviderModelsLookupInput,
+  ) => Effect.Effect<CliproxyProviderModelsCatalog | null>;
+}
+
+export class CliproxyProviderModelsLookup extends Context.Reference<
+  CliproxyProviderModelsLookupShape | undefined
+>("t3/usage/CliproxyProviderModelsLookup", {
+  defaultValue: () => undefined,
+}) {}
+
+export const CliproxyProviderModelsFetch = Context.Reference<typeof fetch>(
+  "t3/usage/CliproxyProviderModelsFetch",
+  {
+    defaultValue: () => globalThis.fetch,
+  },
+);
+
+export type CliproxySourceLike =
+  | CliproxyHub
+  | (Pick<UsageLimitSourceConfig, "url" | "managementKey"> & {
+      readonly kind?: UsageLimitSourceConfig["kind"] | undefined;
+      readonly enabled?: boolean | undefined;
+      readonly label?: UsageLimitSourceConfig["label"] | undefined;
+    });
+
 const SESSION_AFFINITY_TIMEOUT_MS = 2_000;
+const PROVIDER_MODELS_TIMEOUT_MS = 3_000;
+
+const CliproxyProviderModelSummaryWire = Schema.Struct({
+  id: Schema.String,
+  display_name: Schema.optional(Schema.NullOr(Schema.String)),
+  bucket: Schema.optional(Schema.NullOr(Schema.String)),
+  available: Schema.optional(Schema.Boolean),
+  retry_at: Schema.optional(Schema.NullOr(Schema.String)),
+  supporting_credentials: Schema.optional(Schema.Number),
+  available_credentials: Schema.optional(Schema.Number),
+  tiers: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+  free_tier_supported: Schema.optional(Schema.Boolean),
+});
+
+const CliproxyProviderModelsResponseWire = Schema.Struct({
+  provider: Schema.String,
+  observed_at: Schema.optional(Schema.NullOr(Schema.String)),
+  credentials_total: Schema.optional(Schema.Number),
+  credentials_enabled: Schema.optional(Schema.Number),
+  tiers: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+  models: Schema.optional(Schema.NullOr(Schema.Array(CliproxyProviderModelSummaryWire))),
+});
+const decodeProviderModelsResponse = Schema.decodeUnknownOption(CliproxyProviderModelsResponseWire);
 
 const SessionAffinityResponse = Schema.Struct({
   bound: Schema.optional(Schema.NullOr(Schema.Boolean)),
@@ -93,7 +170,7 @@ const SessionAffinityResponse = Schema.Struct({
 });
 const decodeSessionAffinityResponse = Schema.decodeUnknownOption(SessionAffinityResponse);
 
-export function cliproxyManagementEndpointUrl(hubUrl: string, path: string): string | undefined {
+function cliproxyBaseUrl(hubUrl: string): URL | undefined {
   const base = URL.parse(hubUrl);
   if (base === null || (base.protocol !== "http:" && base.protocol !== "https:")) {
     return undefined;
@@ -102,8 +179,310 @@ export function cliproxyManagementEndpointUrl(hubUrl: string, path: string): str
   base.pathname = base.pathname.replace(/(?:\/(?:v[08]\/management|management\.html))?\/?$/i, "/");
   base.search = "";
   base.hash = "";
+  return base;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
+}
+
+function effectiveUrlPort(url: URL): string {
+  return url.port || (url.protocol === "https:" ? "443" : "80");
+}
+
+export function cliproxyEndpointMatchesSource(endpointUrl: string, sourceUrl: string): boolean {
+  const endpoint = URL.parse(endpointUrl);
+  const source = cliproxyBaseUrl(sourceUrl);
+  if (
+    endpoint === null ||
+    source === undefined ||
+    (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") ||
+    endpoint.protocol !== source.protocol ||
+    effectiveUrlPort(endpoint) !== effectiveUrlPort(source)
+  ) {
+    return false;
+  }
+  const endpointHost = endpoint.hostname.toLowerCase().replace(/\.+$/, "");
+  const sourceHost = source.hostname.toLowerCase().replace(/\.+$/, "");
+  const hostsMatch =
+    endpointHost === sourceHost || (isLoopbackHost(endpointHost) && isLoopbackHost(sourceHost));
+  if (!hostsMatch) return false;
+  const prefix = source.pathname.replace(/\/+$/, "");
+  if (!prefix) return true;
+  const endpointPath = endpoint.pathname.replace(/\/+$/, "");
+  return endpointPath === prefix || endpointPath.startsWith(`${prefix}/`);
+}
+
+export function isConfiguredCliproxyEndpoint(
+  endpointUrl: string | null | undefined,
+  usageLimitSources: ServerSettings["usageLimitSources"] | undefined,
+): boolean {
+  const trimmed = endpointUrl?.trim();
+  if (!trimmed || !usageLimitSources) return false;
+  return Object.values(usageLimitSources).some(
+    (source) =>
+      source.enabled &&
+      source.kind === "cliproxy" &&
+      cliproxyEndpointMatchesSource(trimmed, source.url),
+  );
+}
+
+export function cliproxyManagementEndpointUrl(hubUrl: string, path: string): string | undefined {
+  const base = cliproxyBaseUrl(hubUrl);
+  if (base === undefined) return undefined;
   return URL.parse(path, base.toString())?.toString();
 }
+
+function normalizeCliproxyProviderModelsResponse(
+  body: unknown,
+  expectedProvider: string,
+): CliproxyProviderModelsCatalog | null {
+  const decoded = Option.getOrUndefined(decodeProviderModelsResponse(body));
+  if (decoded === undefined) return null;
+  const responseProvider = sanitizeCliproxyProvider(decoded.provider);
+  if (responseProvider !== expectedProvider) return null;
+  const tiers = [
+    ...new Set((decoded.tiers ?? []).map((tier) => tier.trim()).filter(Boolean)),
+  ].toSorted();
+  const seenModels = new Set<string>();
+  const models: Array<CliproxyProviderModelEntry> = [];
+  for (const item of decoded.models ?? []) {
+    const id = item.id.trim();
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (seenModels.has(key)) continue;
+    seenModels.add(key);
+    const displayName = item.display_name?.trim() || undefined;
+    const bucket = item.bucket?.trim() || undefined;
+    const retryAt = item.retry_at?.trim() || undefined;
+    const itemTiers = [
+      ...new Set((item.tiers ?? []).map((tier) => tier.trim()).filter(Boolean)),
+    ].toSorted();
+    models.push({
+      id,
+      ...(displayName === undefined ? {} : { displayName }),
+      ...(bucket === undefined ? {} : { bucket }),
+      available: item.available === true,
+      ...(retryAt === undefined ? {} : { retryAt }),
+      supportingCredentials:
+        typeof item.supporting_credentials === "number" &&
+        Number.isFinite(item.supporting_credentials)
+          ? Math.max(0, Math.trunc(item.supporting_credentials))
+          : 0,
+      availableCredentials:
+        typeof item.available_credentials === "number" &&
+        Number.isFinite(item.available_credentials)
+          ? Math.max(0, Math.trunc(item.available_credentials))
+          : 0,
+      tiers: itemTiers,
+      freeTierSupported: item.free_tier_supported === true,
+    });
+  }
+  const observedAt = decoded.observed_at?.trim() || undefined;
+  return {
+    provider: responseProvider,
+    ...(observedAt === undefined ? {} : { observedAt }),
+    credentialsTotal:
+      typeof decoded.credentials_total === "number" && Number.isFinite(decoded.credentials_total)
+        ? Math.max(0, Math.trunc(decoded.credentials_total))
+        : 0,
+    credentialsEnabled:
+      typeof decoded.credentials_enabled === "number" &&
+      Number.isFinite(decoded.credentials_enabled)
+        ? Math.max(0, Math.trunc(decoded.credentials_enabled))
+        : 0,
+    tiers,
+    models,
+  };
+}
+
+function mergeCliproxyProviderModelCatalogs(
+  catalogs: ReadonlyArray<CliproxyProviderModelsCatalog>,
+): CliproxyProviderModelsCatalog | null {
+  const first = catalogs[0];
+  if (first === undefined) return null;
+  if (catalogs.length === 1) return first;
+  const tiers = new Set<string>();
+  let credentialsTotal = 0;
+  let credentialsEnabled = 0;
+  let latestObservedAt: string | undefined;
+  const byModel = new Map<string, CliproxyProviderModelEntry>();
+
+  for (const catalog of catalogs) {
+    credentialsTotal += catalog.credentialsTotal;
+    credentialsEnabled += catalog.credentialsEnabled;
+    for (const tier of catalog.tiers) tiers.add(tier);
+    if (
+      catalog.observedAt !== undefined &&
+      (latestObservedAt === undefined || catalog.observedAt > latestObservedAt)
+    ) {
+      latestObservedAt = catalog.observedAt;
+    }
+    for (const model of catalog.models) {
+      const key = model.id.toLowerCase();
+      const existing = byModel.get(key);
+      if (existing === undefined) {
+        byModel.set(key, model);
+        continue;
+      }
+      const available = existing.available || model.available;
+      const mergedTiers = [...new Set([...existing.tiers, ...model.tiers])].toSorted();
+      const retryAt = available
+        ? undefined
+        : existing.retryAt !== undefined && model.retryAt !== undefined
+          ? Date.parse(existing.retryAt) <= Date.parse(model.retryAt)
+            ? existing.retryAt
+            : model.retryAt
+          : (existing.retryAt ?? model.retryAt);
+      const displayName = existing.displayName ?? model.displayName;
+      const bucket = existing.bucket ?? model.bucket;
+      byModel.set(key, {
+        id: existing.id,
+        ...(displayName === undefined ? {} : { displayName }),
+        ...(bucket === undefined ? {} : { bucket }),
+        available,
+        ...(retryAt === undefined ? {} : { retryAt }),
+        supportingCredentials: existing.supportingCredentials + model.supportingCredentials,
+        availableCredentials: existing.availableCredentials + model.availableCredentials,
+        tiers: mergedTiers,
+        freeTierSupported: existing.freeTierSupported || model.freeTierSupported,
+      });
+    }
+  }
+  return {
+    provider: first.provider,
+    ...(latestObservedAt === undefined ? {} : { observedAt: latestObservedAt }),
+    credentialsTotal,
+    credentialsEnabled,
+    tiers: [...tiers].toSorted(),
+    models: [...byModel.values()],
+  };
+}
+
+const resolveCliproxyManagementKey = Effect.fn("CliproxyApi.resolveManagementKey")(function* (
+  config: CliproxySourceLike,
+  secretResolver?: SecretResolver.SecretResolver["Service"] | undefined,
+): Effect.fn.Return<string> {
+  if (typeof config.managementKey === "string") {
+    return config.managementKey.trim();
+  }
+  if (secretResolver === undefined) {
+    return "";
+  }
+  const source: UsageLimitSourceConfig = {
+    kind: ("kind" in config ? config.kind : undefined) ?? "cliproxy",
+    url: config.url,
+    managementKey: config.managementKey,
+    enabled: ("enabled" in config ? config.enabled : undefined) ?? true,
+    ...("label" in config && config.label !== undefined ? { label: config.label } : {}),
+  };
+  return yield* resolveSettingsSecrets(secretResolver, UsageLimitSourceConfig, source).pipe(
+    Effect.map((resolved) => settingsSecretLiteral(resolved.managementKey).trim()),
+    Effect.orElseSucceed(() => ""),
+  );
+});
+
+function providerModelsRelativePath(provider: string): string | undefined {
+  const safeProvider = sanitizeCliproxyProvider(provider);
+  if (safeProvider === undefined) return undefined;
+  return `v8/management/routing/providers/${encodeURIComponent(safeProvider)}/models`;
+}
+
+export const fetchCliproxyProviderModels = Effect.fn("CliproxyApi.fetchProviderModels")(function* (
+  config: CliproxySourceLike,
+  provider: string,
+  options?: {
+    readonly secretResolver?: SecretResolver.SecretResolver["Service"] | undefined;
+    readonly fetchFn?: typeof fetch | undefined;
+    readonly timeoutMs?: number | undefined;
+  },
+): Effect.fn.Return<CliproxyProviderModelsCatalog | null> {
+  if ("enabled" in config && config.enabled === false) return null;
+  if ("kind" in config && config.kind !== undefined && config.kind !== "cliproxy") return null;
+  const safeProvider = sanitizeCliproxyProvider(provider);
+  const relativePath =
+    safeProvider === undefined ? undefined : providerModelsRelativePath(safeProvider);
+  if (safeProvider === undefined || relativePath === undefined) return null;
+  const managementKey = yield* resolveCliproxyManagementKey(config, options?.secretResolver);
+  if (!managementKey) return null;
+  const url = cliproxyManagementEndpointUrl(config.url, relativePath);
+  if (url === undefined) return null;
+  const fetchImpl = options?.fetchFn ?? (yield* CliproxyProviderModelsFetch);
+  const timeoutMs = options?.timeoutMs ?? PROVIDER_MODELS_TIMEOUT_MS;
+  return yield* Effect.tryPromise({
+    try: async (signal) => {
+      const response = await fetchImpl(url, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${managementKey}` },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+        redirect: "error",
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return null;
+      }
+      const body: unknown = await response.json().catch(() => undefined);
+      return normalizeCliproxyProviderModelsResponse(body, safeProvider);
+    },
+    catch: () => null,
+  }).pipe(Effect.orElseSucceed(() => null));
+});
+
+export const fetchCliproxyProviderModelsFromSettings = Effect.fn(
+  "CliproxyApi.fetchProviderModelsFromSettings",
+)(function* (options: {
+  readonly getSettings: Effect.Effect<Pick<ServerSettings, "usageLimitSources"> | undefined>;
+  readonly secretResolver?: SecretResolver.SecretResolver["Service"] | undefined;
+  readonly provider: string;
+  readonly endpointUrl?: string | undefined;
+  readonly fetchFn?: typeof fetch | undefined;
+}): Effect.fn.Return<CliproxyProviderModelsCatalog | null> {
+  const safeProvider = sanitizeCliproxyProvider(options.provider);
+  if (safeProvider === undefined) return null;
+  const override = yield* CliproxyProviderModelsLookup;
+  if (override !== undefined) {
+    return yield* override
+      .fetchProviderModels({
+        provider: safeProvider,
+        ...(options.endpointUrl === undefined ? {} : { endpointUrl: options.endpointUrl }),
+      })
+      .pipe(
+        Effect.map((catalog) =>
+          catalog !== null && sanitizeCliproxyProvider(catalog.provider) === safeProvider
+            ? catalog
+            : null,
+        ),
+        Effect.orElseSucceed(() => null),
+      );
+  }
+  const settings = yield* options.getSettings;
+  const entries = Object.entries(settings?.usageLimitSources ?? {})
+    .filter(([, config]) => config.enabled && config.kind === "cliproxy")
+    .toSorted(([left], [right]) => left.localeCompare(right));
+  if (entries.length === 0) return null;
+
+  const matchingEntries =
+    options.endpointUrl === undefined
+      ? []
+      : entries.filter(([, config]) =>
+          cliproxyEndpointMatchesSource(options.endpointUrl!, config.url),
+        );
+  const targets = matchingEntries.length > 0 ? matchingEntries : entries;
+  const catalogs = yield* Effect.forEach(
+    targets,
+    ([, config]) =>
+      fetchCliproxyProviderModels(config, safeProvider, {
+        secretResolver: options.secretResolver,
+        fetchFn: options.fetchFn,
+      }),
+    { concurrency: 4 },
+  );
+  const valid = catalogs.filter(
+    (catalog): catalog is CliproxyProviderModelsCatalog => catalog !== null,
+  );
+  return mergeCliproxyProviderModelCatalogs(valid);
+});
 
 export function extractCliproxySessionAffinityAccount(body: unknown): string | undefined {
   const decoded = Option.getOrUndefined(decodeSessionAffinityResponse(body));
@@ -191,20 +570,8 @@ export const lookupCliproxySessionAffinityFromSettings = Effect.fn(
         ];
 
   for (const [, config] of ordered) {
-    const managementKey =
-      typeof config.managementKey === "string"
-        ? config.managementKey
-        : options.secretResolver === undefined
-          ? ""
-          : yield* resolveSettingsSecrets(
-              options.secretResolver,
-              UsageLimitSourceConfig,
-              config,
-            ).pipe(
-              Effect.map((resolved) => settingsSecretLiteral(resolved.managementKey)),
-              Effect.orElseSucceed(() => ""),
-            );
-    if (!managementKey.trim()) continue;
+    const managementKey = yield* resolveCliproxyManagementKey(config, options.secretResolver);
+    if (!managementKey) continue;
     const account = yield* lookupCliproxySessionAffinity(
       { url: config.url, managementKey },
       { sessionId: options.input.sessionId, provider: options.input.provider },
@@ -649,6 +1016,21 @@ export const makeCliproxyApi = Effect.gen(function* () {
     );
   });
 
+  const fetchProviderModels = Effect.fn("CliproxyApi.fetchProviderModels")(function* (
+    hub: CliproxyHub,
+    provider: string,
+  ): Effect.fn.Return<CliproxyProviderModelsCatalog | null> {
+    if (!hub.managementKey.trim()) return null;
+    const safeProvider = sanitizeCliproxyProvider(provider);
+    const path = safeProvider === undefined ? undefined : providerModelsRelativePath(safeProvider);
+    if (safeProvider === undefined || path === undefined) return null;
+    return yield* hubRequest(hub, path).pipe(
+      Effect.timeout(OPTIONAL_HUB_CALL_TIMEOUT),
+      Effect.map((body) => normalizeCliproxyProviderModelsResponse(body, safeProvider)),
+      Effect.orElseSucceed(() => null),
+    );
+  });
+
   const management = Effect.fn("CliproxyApi.management")(function* (
     hub: CliproxyHub,
     path: string,
@@ -899,5 +1281,5 @@ export const makeCliproxyApi = Effect.gen(function* () {
       ),
     );
   });
-  return { readAccounts, consume, lookupSessionAffinity };
+  return { readAccounts, consume, lookupSessionAffinity, fetchProviderModels };
 });

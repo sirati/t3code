@@ -30,8 +30,11 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import type { ServerProvider } from "@t3tools/contracts";
 import {
+  buildAntigravityModelsFromCliproxyCatalog,
   buildAntigravityModelsFromSession,
   makeAntigravityProvider,
+  mergeAntigravityModelsWithCliproxyCatalog,
+  type AntigravityCliproxyCatalogResult,
 } from "./AntigravityProvider.ts";
 import { mergeProviderSnapshot } from "./ProviderRegistry.ts";
 
@@ -158,6 +161,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly readAccountEmail?: Effect.Effect<string | undefined>;
     readonly usageAccess?: Effect.Effect<boolean>;
     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
+    readonly fetchCliproxyModels?: Effect.Effect<AntigravityCliproxyCatalogResult>;
   } = {},
 ) {
   const savedRuntimeModes = yield* Ref.make<ReadonlyArray<ReadonlyArray<RuntimeMode>>>([]);
@@ -179,6 +183,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
       ...(options.rememberedRuntimeModes
         ? { rememberedRuntimeModes: options.rememberedRuntimeModes }
         : {}),
+      ...(options.fetchCliproxyModels ? { fetchCliproxyModels: options.fetchCliproxyModels } : {}),
       rememberRuntimeModes: (modes) => Ref.update(savedRuntimeModes, (saved) => [...saved, modes]),
       probe: Ref.update(probeCalls, (count) => count + 1).pipe(
         Effect.andThen(Ref.get(probe)),
@@ -284,6 +289,209 @@ describe("Antigravity model catalog", () => {
     expect(thinkingOf("claude")).toMatchObject({ id: "thinking_level", currentValue: "low" });
     expect(thinkingOf("plain")).toBeUndefined();
     expect(thinkingOf("unseen")).toBeUndefined();
+  });
+
+  it("maps CLIProxyAPI aggregated Antigravity variants into canonical models with thought_level and zero duplicates", () => {
+    const models = buildAntigravityModelsFromCliproxyCatalog({
+      provider: "antigravity",
+      observedAt: "2026-12-23T16:10:00Z",
+      credentialsTotal: 6,
+      credentialsEnabled: 6,
+      tiers: ["free-tier", "g1-pro-tier", "g1-ultra-tier"],
+      models: [
+        {
+          id: "gemini-4-neon-xhigh",
+          displayName: "Gemini 4 Neon (Extra High)",
+          bucket: "gemini-weekly",
+          available: true,
+          supportingCredentials: 5,
+          availableCredentials: 2,
+          tiers: ["g1-pro-tier", "g1-ultra-tier"],
+          freeTierSupported: false,
+        },
+        {
+          id: "gemini-4-neon-high",
+          displayName: "Gemini 4 Neon (High)",
+          bucket: "gemini-weekly",
+          available: true,
+          supportingCredentials: 5,
+          availableCredentials: 2,
+          tiers: ["g1-pro-tier", "g1-ultra-tier"],
+          freeTierSupported: false,
+        },
+        {
+          id: "gemini-4-neon-low",
+          displayName: "Gemini 4 Neon (Low)",
+          bucket: "gemini-weekly",
+          available: true,
+          supportingCredentials: 5,
+          availableCredentials: 2,
+          tiers: ["g1-pro-tier", "g1-ultra-tier"],
+          freeTierSupported: false,
+        },
+        {
+          id: "claude-opus-5-5-high",
+          displayName: "Claude Opus 5.5 (High)",
+          bucket: "3p-weekly",
+          available: true,
+          supportingCredentials: 5,
+          availableCredentials: 3,
+          tiers: ["g1-pro-tier", "g1-ultra-tier"],
+          freeTierSupported: false,
+        },
+        {
+          id: "gemini-3.5-flash-lite",
+          displayName: "Gemini 3.5 Flash Lite",
+          bucket: "gemini-weekly",
+          available: true,
+          supportingCredentials: 6,
+          availableCredentials: 6,
+          tiers: ["free-tier", "g1-pro-tier", "g1-ultra-tier"],
+          freeTierSupported: true,
+        },
+        {
+          id: "gpt-oss-120b-medium",
+          displayName: "GPT-OSS 120B (Medium)",
+          available: true,
+          supportingCredentials: 5,
+          availableCredentials: 5,
+          tiers: ["g1-pro-tier"],
+          freeTierSupported: false,
+        },
+        // Internal Cloud Code plumbing models must never surface in the picker.
+        {
+          id: "chat_internal",
+          available: true,
+          supportingCredentials: 1,
+          availableCredentials: 1,
+          tiers: ["free-tier"],
+          freeTierSupported: true,
+        },
+      ],
+    });
+
+    expect(models.map((m) => [m.slug, m.name])).toEqual([
+      ["gemini-4-neon", "Gemini 4 Neon"],
+      ["claude-opus-5-5", "Claude Opus 5.5"],
+      ["gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"],
+      ["gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"],
+    ]);
+    expect(models.find((m) => m.slug === "gemini-4-neon")?.capabilities?.optionDescriptors).toEqual(
+      [
+        {
+          id: "thought_level",
+          label: "Thinking Level",
+          type: "select",
+          role: "reasoning",
+          currentValue: "high",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra High" },
+          ],
+        },
+      ],
+    );
+    expect(
+      models.find((m) => m.slug === "claude-opus-5-5")?.capabilities?.optionDescriptors,
+    ).toEqual([
+      {
+        id: "thought_level",
+        label: "Thinking Level",
+        type: "select",
+        role: "reasoning",
+        currentValue: "high",
+        options: [{ id: "high", label: "High" }],
+      },
+    ]);
+    expect(
+      models.find((m) => m.slug === "gemini-3.5-flash-lite")?.capabilities?.optionDescriptors,
+    ).toEqual([]);
+
+    // Non-Antigravity catalogs are strictly ignored so Claude Code models can never leak in.
+    expect(
+      buildAntigravityModelsFromCliproxyCatalog({
+        provider: "claude",
+        credentialsTotal: 1,
+        credentialsEnabled: 1,
+        tiers: [],
+        models: [
+          {
+            id: "claude-opus-5-6",
+            displayName: "Claude Opus 5.6",
+            available: true,
+            supportingCredentials: 1,
+            availableCredentials: 1,
+            tiers: [],
+            freeTierSupported: false,
+          },
+        ],
+      }),
+    ).toEqual([]);
+  });
+
+  it("merges free-tier agy models with CLIProxyAPI union and prevents catalog shrinking on transient failure", () => {
+    const freeOnlyAgy = buildAntigravityModelsFromSession({
+      configOptions: [
+        {
+          ...modelConfig,
+          currentValue: "gemini-3.5-flash-lite",
+          options: [{ value: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash Lite" }],
+        },
+      ],
+    });
+    const merged = mergeAntigravityModelsWithCliproxyCatalog({
+      agyModels: freeOnlyAgy,
+      cliproxyActive: true,
+      cliproxyCatalog: {
+        provider: "antigravity",
+        credentialsTotal: 6,
+        credentialsEnabled: 6,
+        tiers: ["free-tier", "g1-pro-tier"],
+        models: [
+          {
+            id: "gemini-4-neon-high",
+            displayName: "Gemini 4 Neon (High)",
+            available: true,
+            supportingCredentials: 5,
+            availableCredentials: 2,
+            tiers: ["g1-pro-tier"],
+            freeTierSupported: false,
+          },
+          {
+            id: "gemini-3.5-flash-lite",
+            displayName: "Gemini 3.5 Flash Lite",
+            available: true,
+            supportingCredentials: 6,
+            availableCredentials: 6,
+            tiers: ["free-tier", "g1-pro-tier"],
+            freeTierSupported: true,
+          },
+        ],
+      },
+    });
+    expect(merged.map((m) => m.slug)).toEqual(["gemini-3.5-flash-lite", "gemini-4-neon"]);
+    expect(
+      merged.find((m) => m.slug === "gemini-4-neon")?.capabilities?.optionDescriptors?.[0],
+    ).toMatchObject({
+      id: "thought_level",
+      role: "reasoning",
+      currentValue: "high",
+      options: [{ id: "high", label: "High" }],
+    });
+
+    // Transient 503/offline failure preserves previously known paid models alongside agy's free-tier probe.
+    const afterTransientFailure = mergeAntigravityModelsWithCliproxyCatalog({
+      agyModels: freeOnlyAgy,
+      cliproxyCatalog: null,
+      cliproxyActive: true,
+      previousModels: merged,
+    });
+    expect(afterTransientFailure.map((m) => m.slug)).toEqual([
+      "gemini-3.5-flash-lite",
+      "gemini-4-neon",
+    ]);
+    expect(afterTransientFailure.filter((m) => m.isDefault)).toHaveLength(1);
   });
 });
 
@@ -1178,5 +1386,118 @@ it.layer(makeLayerTest(true))("Antigravity periodic health checks", (it) => {
       expect(auth.slice(auth.indexOf("unauthenticated"))).not.toContain("authenticated");
       expect(auth.at(-1)).toBe("unauthenticated");
     }),
+  );
+
+  it.effect(
+    "keeps paid CLIProxyAPI models when a free-tier agy session starts or updates configOptions, and falls back gracefully on 503",
+    () =>
+      Effect.gen(function* () {
+        const cliproxyResult = yield* Ref.make<AntigravityCliproxyCatalogResult>({
+          active: true,
+          catalog: {
+            provider: "antigravity",
+            observedAt: "2026-12-23T16:10:00Z",
+            credentialsTotal: 6,
+            credentialsEnabled: 6,
+            tiers: ["free-tier", "g1-pro-tier"],
+            models: [
+              {
+                id: "gemini-4-neon-low",
+                displayName: "Gemini 4 Neon (Low)",
+                available: true,
+                supportingCredentials: 5,
+                availableCredentials: 2,
+                tiers: ["g1-pro-tier"],
+                freeTierSupported: false,
+              },
+              {
+                id: "gemini-4-neon-high",
+                displayName: "Gemini 4 Neon (High)",
+                available: true,
+                supportingCredentials: 5,
+                availableCredentials: 2,
+                tiers: ["g1-pro-tier"],
+                freeTierSupported: false,
+              },
+              {
+                id: "gemini-3.5-flash-lite",
+                displayName: "Gemini 3.5 Flash Lite",
+                available: true,
+                supportingCredentials: 6,
+                availableCredentials: 6,
+                tiers: ["free-tier", "g1-pro-tier"],
+                freeTierSupported: true,
+              },
+            ],
+          },
+        });
+        const harness = yield* makeHarness({
+          fetchCliproxyModels: Ref.get(cliproxyResult),
+        });
+        yield* harness.initialize;
+
+        // Even before a session starts, health check populates the CLIProxyAPI union.
+        expect((yield* harness.provider.snapshot.getSnapshot).models.map((m) => m.slug)).toEqual([
+          "gemini-4-neon",
+          "gemini-3.5-flash-lite",
+        ]);
+
+        // A free-tier agy session reporting only gemini-3.5-flash-lite must NOT wipe out gemini-4-neon.
+        const freeOnlyConfig = {
+          ...modelConfig,
+          currentValue: "gemini-3.5-flash-lite",
+          options: [{ value: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash Lite" }],
+        } satisfies EffectAcpSchema.SessionConfigOption;
+        yield* harness.provider.onSessionStarted(
+          {
+            ...started,
+            sessionSetupResult: {
+              sessionId: "session-free-tier",
+              configOptions: [freeOnlyConfig],
+            },
+          },
+          "/workspace",
+        );
+        const afterFreeStart = yield* harness.provider.snapshot.getSnapshot;
+        expect(afterFreeStart.models.map((m) => m.slug)).toEqual([
+          "gemini-3.5-flash-lite",
+          "gemini-4-neon",
+        ]);
+        expect(
+          afterFreeStart.models.find((m) => m.slug === "gemini-4-neon")?.capabilities
+            ?.optionDescriptors?.[0],
+        ).toMatchObject({
+          id: "thought_level",
+          currentValue: "high",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+        });
+
+        // A live ConfigOptionsUpdated with only free-tier models still preserves paid models.
+        yield* harness.provider.onConfigOptionsUpdated([freeOnlyConfig]);
+        expect((yield* harness.provider.snapshot.getSnapshot).models.map((m) => m.slug)).toEqual([
+          "gemini-3.5-flash-lite",
+          "gemini-4-neon",
+        ]);
+
+        // Transient CLIProxyAPI 503 failure must not shrink the already-known catalog.
+        yield* Ref.set(cliproxyResult, { active: true, catalog: null, transientFailure: true });
+        yield* harness.provider.onSessionStarted(
+          {
+            ...started,
+            sessionSetupResult: {
+              sessionId: "session-free-during-outage",
+              configOptions: [freeOnlyConfig],
+            },
+          },
+          "/workspace",
+        );
+        expect((yield* harness.provider.snapshot.getSnapshot).models.map((m) => m.slug)).toEqual([
+          "gemini-3.5-flash-lite",
+          "gemini-4-neon",
+        ]);
+      }),
   );
 });

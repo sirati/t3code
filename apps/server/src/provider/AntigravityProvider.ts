@@ -52,7 +52,16 @@ import {
   withUsageAccess,
 } from "@t3tools/provider-core/server/usageLimits";
 
-import { antigravityThinkingConfig } from "./acp/AntigravityConfig.ts";
+import {
+  ANTIGRAVITY_THOUGHT_LEVELS,
+  antigravityThinkingConfig,
+  cleanAntigravityModelDisplayName,
+  defaultAntigravityThoughtLevel,
+  isInternalAntigravityCatalogModelId,
+  parseAntigravityThinkingVariant,
+  type AntigravityThoughtLevelId,
+} from "./acp/AntigravityConfig.ts";
+import type { CliproxyProviderModelsCatalog } from "../usage/cliproxyApi.ts";
 
 const EMPTY_MODEL_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
 const MAX_WORKSPACE_SNAPSHOTS = 32;
@@ -85,6 +94,19 @@ type ThinkingConfig = Omit<RawThinkingConfig, "currentValue"> & {
 /** Thinking options each model reported when selected; `null` means it has none. */
 export type AntigravityThinkingLevels = ReadonlyMap<string, ThinkingConfig | null>;
 
+export interface AntigravityCliproxyCatalogResult {
+  readonly active: boolean;
+  readonly catalog: CliproxyProviderModelsCatalog | null;
+  readonly transientFailure?: boolean | undefined;
+}
+
+const ANTIGRAVITY_THOUGHT_LEVEL_RANK = new Map<string, number>(
+  ANTIGRAVITY_THOUGHT_LEVELS.map((level, index) => [level.id, index] as const),
+);
+const ANTIGRAVITY_THOUGHT_LEVEL_LABEL = new Map<string, string>(
+  ANTIGRAVITY_THOUGHT_LEVELS.map((level) => [level.id, level.label] as const),
+);
+
 function thinkingCapabilities(config: ThinkingConfig | null | undefined) {
   const descriptor = config
     ? acpProviderOptionDescriptors({ configOptions: [config], modeState: undefined })[0]
@@ -97,6 +119,261 @@ function selectOptionValues(config: ThinkingConfig): ReadonlyArray<string> {
   return config.options.flatMap((entry) =>
     "value" in entry ? [entry.value] : entry.options.map((option) => option.value),
   );
+}
+
+function selectOptionEntries(
+  config: ThinkingConfig,
+): ReadonlyArray<{ readonly value: string; readonly name: string }> {
+  return config.options.flatMap((entry) =>
+    "value" in entry
+      ? [{ value: entry.value, name: entry.name }]
+      : entry.options.map((option) => ({ value: option.value, name: option.name })),
+  );
+}
+
+export function extractAntigravityThinkingConfigFromModel(
+  model: ServerProviderModel,
+): ThinkingConfig | undefined {
+  const descriptor = model.capabilities?.optionDescriptors?.find(
+    (candidate) =>
+      candidate.type === "select" &&
+      (candidate.role === "reasoning" ||
+        candidate.id === "thought_level" ||
+        candidate.id === "thinking_level"),
+  );
+  if (descriptor?.type !== "select" || descriptor.options.length === 0) return undefined;
+  return {
+    id: descriptor.id,
+    name: descriptor.label,
+    category: "thought_level",
+    type: "select",
+    ...(descriptor.currentValue === undefined ? {} : { currentValue: descriptor.currentValue }),
+    options: descriptor.options.map((choice) => ({
+      value: choice.id,
+      name: choice.label,
+    })),
+  };
+}
+
+function buildSyntheticThinkingConfig(
+  levels: ReadonlyArray<AntigravityThoughtLevelId>,
+): ThinkingConfig | undefined {
+  if (levels.length === 0) return undefined;
+  const currentValue = defaultAntigravityThoughtLevel(levels);
+  return {
+    id: "thought_level",
+    name: "Thinking Level",
+    category: "thought_level",
+    type: "select",
+    ...(currentValue === undefined ? {} : { currentValue }),
+    options: levels.map((level) => ({
+      value: level,
+      name: ANTIGRAVITY_THOUGHT_LEVEL_LABEL.get(level) ?? level,
+    })),
+  };
+}
+
+function mergeThinkingConfigs(
+  primary: ThinkingConfig | null | undefined,
+  supplementary: ThinkingConfig | undefined,
+): ThinkingConfig | null | undefined {
+  if (primary === undefined) return supplementary;
+  if (primary === null) return null;
+  if (supplementary === undefined) return primary;
+  const primaryEntries = selectOptionEntries(primary);
+  const existingValues = new Set(primaryEntries.map((entry) => entry.value));
+  const additions = selectOptionEntries(supplementary).filter(
+    (entry) => !existingValues.has(entry.value),
+  );
+  if (additions.length === 0) return primary;
+  const combined = [...primaryEntries, ...additions];
+  const allCanonical = combined.every((entry) => ANTIGRAVITY_THOUGHT_LEVEL_RANK.has(entry.value));
+  const ordered = allCanonical
+    ? combined.toSorted(
+        (left, right) =>
+          (ANTIGRAVITY_THOUGHT_LEVEL_RANK.get(left.value) ?? 0) -
+          (ANTIGRAVITY_THOUGHT_LEVEL_RANK.get(right.value) ?? 0),
+      )
+    : combined;
+  return {
+    ...primary,
+    options: ordered,
+    ...(primary.currentValue !== undefined
+      ? { currentValue: primary.currentValue }
+      : supplementary.currentValue !== undefined &&
+          ordered.some((entry) => entry.value === supplementary.currentValue)
+        ? { currentValue: supplementary.currentValue }
+        : {}),
+  };
+}
+
+export function buildAntigravityModelsFromCliproxyCatalog(
+  catalog: CliproxyProviderModelsCatalog,
+  options?: {
+    readonly preserveExactSlugs?: ReadonlySet<string> | undefined;
+    readonly thinkingLevels?: AntigravityThinkingLevels | undefined;
+    readonly rememberedThinkingLevels?: AntigravityThinkingLevels | undefined;
+    readonly supportsAudioInput?: boolean | undefined;
+  },
+): ReadonlyArray<ServerProviderModel> {
+  if (catalog.provider.trim().toLowerCase() !== "antigravity") return [];
+  interface GroupedModel {
+    readonly slug: string;
+    name: string;
+    hasDisplayName: boolean;
+    hasBareEntry: boolean;
+    readonly levels: Set<AntigravityThoughtLevelId>;
+  }
+  const grouped = new Map<string, GroupedModel>();
+  for (const item of catalog.models) {
+    const rawId = item.id.trim();
+    if (!rawId) continue;
+    if (
+      isInternalAntigravityCatalogModelId(rawId) &&
+      options?.preserveExactSlugs?.has(rawId) !== true
+    ) {
+      continue;
+    }
+    const { canonicalSlug, thoughtLevel } = parseAntigravityThinkingVariant(rawId, {
+      preserveExactSlugs: options?.preserveExactSlugs,
+    });
+    if (!canonicalSlug) continue;
+    const key = canonicalSlug.toLowerCase();
+    const cleanedName = cleanAntigravityModelDisplayName(
+      item.displayName,
+      canonicalSlug,
+      thoughtLevel !== undefined,
+    );
+    const hasDisplayName = Boolean(item.displayName?.trim());
+    let group = grouped.get(key);
+    if (group === undefined) {
+      group = {
+        slug: canonicalSlug,
+        name: cleanedName,
+        hasDisplayName,
+        hasBareEntry: thoughtLevel === undefined,
+        levels: new Set(),
+      };
+      grouped.set(key, group);
+    } else {
+      if (thoughtLevel === undefined) {
+        if (hasDisplayName && (!group.hasBareEntry || !group.hasDisplayName)) {
+          group.name = cleanedName;
+          group.hasDisplayName = true;
+        }
+        group.hasBareEntry = true;
+      } else if (hasDisplayName && !group.hasDisplayName) {
+        group.name = cleanedName;
+        group.hasDisplayName = true;
+      }
+    }
+    if (thoughtLevel !== undefined) {
+      group.levels.add(thoughtLevel);
+    }
+  }
+  const names = new Set<string>();
+  const models: Array<ServerProviderModel> = [];
+  for (const group of grouped.values()) {
+    const baseName = group.name.trim() || group.slug;
+    const name = names.has(baseName) ? `${baseName} (${group.slug})` : baseName;
+    names.add(baseName);
+    const orderedLevels = [...group.levels].toSorted(
+      (left, right) =>
+        (ANTIGRAVITY_THOUGHT_LEVEL_RANK.get(left) ?? 0) -
+        (ANTIGRAVITY_THOUGHT_LEVEL_RANK.get(right) ?? 0),
+    );
+    const syntheticThinking = buildSyntheticThinkingConfig(orderedLevels);
+    const observed =
+      options?.thinkingLevels?.get(group.slug) ??
+      options?.rememberedThinkingLevels?.get(group.slug);
+    const effectiveThinking = mergeThinkingConfigs(observed, syntheticThinking);
+    models.push({
+      slug: group.slug,
+      name,
+      isCustom: false,
+      ...(options?.supportsAudioInput ? { supportsAudioInput: true } : {}),
+      capabilities: thinkingCapabilities(effectiveThinking),
+    });
+  }
+  return models;
+}
+
+export function mergeAntigravityModelsWithCliproxyCatalog(input: {
+  readonly agyModels: ReadonlyArray<ServerProviderModel>;
+  readonly cliproxyCatalog: CliproxyProviderModelsCatalog | null | undefined;
+  readonly previousModels?: ReadonlyArray<ServerProviderModel> | undefined;
+  readonly cliproxyActive?: boolean | undefined;
+  readonly thinkingLevels?: AntigravityThinkingLevels | undefined;
+  readonly rememberedThinkingLevels?: AntigravityThinkingLevels | undefined;
+  readonly supportsAudioInput?: boolean | undefined;
+}): ReadonlyArray<ServerProviderModel> {
+  const exactAgySlugs = new Set(input.agyModels.map((model) => model.slug));
+  const agySlugsLower = new Set(input.agyModels.map((model) => model.slug.toLowerCase()));
+  const previousBySlug = new Map(
+    (input.previousModels ?? []).map((model) => [model.slug.toLowerCase(), model] as const),
+  );
+
+  if (input.cliproxyCatalog != null && input.cliproxyCatalog.models.length > 0) {
+    const cliproxyModels = buildAntigravityModelsFromCliproxyCatalog(input.cliproxyCatalog, {
+      preserveExactSlugs: exactAgySlugs,
+      thinkingLevels: input.thinkingLevels,
+      rememberedThinkingLevels: input.rememberedThinkingLevels,
+      supportsAudioInput: input.supportsAudioInput,
+    });
+    if (cliproxyModels.length > 0) {
+      const cliproxyBySlug = new Map(
+        cliproxyModels.map((model) => [model.slug.toLowerCase(), model] as const),
+      );
+      const usedNames = new Set<string>();
+      const mergedAgy = input.agyModels.map((model) => {
+        usedNames.add(model.name);
+        const cliproxyModel = cliproxyBySlug.get(model.slug.toLowerCase());
+        if (cliproxyModel === undefined) return model;
+        const primaryThinking = extractAntigravityThinkingConfigFromModel(model);
+        const cliproxyThinking = extractAntigravityThinkingConfigFromModel(cliproxyModel);
+        if (cliproxyThinking === undefined) return model;
+        const mergedThinking = mergeThinkingConfigs(
+          primaryThinking ?? (input.thinkingLevels?.get(model.slug) === null ? null : undefined),
+          cliproxyThinking,
+        );
+        const capabilities = thinkingCapabilities(mergedThinking);
+        return Equal.equals(model.capabilities, capabilities) ? model : { ...model, capabilities };
+      });
+      const extraCliproxy: Array<ServerProviderModel> = [];
+      for (const model of cliproxyModels) {
+        const key = model.slug.toLowerCase();
+        if (agySlugsLower.has(key)) continue;
+        const previous = previousBySlug.get(key);
+        const previousThinking =
+          previous === undefined ? undefined : extractAntigravityThinkingConfigFromModel(previous);
+        const cliproxyThinking = extractAntigravityThinkingConfigFromModel(model);
+        const mergedThinking = mergeThinkingConfigs(previousThinking, cliproxyThinking);
+        const capabilities =
+          mergedThinking === undefined ? model.capabilities : thinkingCapabilities(mergedThinking);
+        const baseName = model.name;
+        const name = usedNames.has(baseName) ? `${baseName} (${model.slug})` : baseName;
+        usedNames.add(baseName);
+        extraCliproxy.push({
+          ...model,
+          name,
+          capabilities,
+        });
+      }
+      return [...mergedAgy, ...extraCliproxy];
+    }
+  }
+
+  if (!input.cliproxyActive) {
+    return input.agyModels;
+  }
+  const hasAgyDefault = input.agyModels.some((model) => model.isDefault === true);
+  const retainedPrevious = (input.previousModels ?? []).flatMap((model): ServerProviderModel[] => {
+    if (model.isCustom || agySlugsLower.has(model.slug.toLowerCase())) return [];
+    if (!hasAgyDefault) return [model];
+    const { isDefault: _isDefault, aliases: _aliases, ...withoutDefault } = model;
+    return [withoutDefault];
+  });
+  return [...input.agyModels, ...retainedPrevious];
 }
 
 function mergeLiveThinkingConfig(
@@ -271,6 +548,10 @@ interface AntigravityProviderOptions {
   readonly rememberRuntimeModes?: (modes: ReadonlyArray<RuntimeMode>) => Effect.Effect<void>;
   /** Last saved values, because passive health checks do not open an ACP session to observe slash commands or unversioned overrides. */
   readonly rememberedMetadata?: Pick<ServerProvider, "version" | "slashCommands">;
+  /** Cached per-model thinking descriptors from a prior run, used to enrich CLIProxyAPI models before agy probes them. */
+  readonly rememberedThinkingLevels?: AntigravityThinkingLevels;
+  /** Optional multi-account CLIProxyAPI model catalog lookup for Antigravity relay pools. */
+  readonly fetchCliproxyModels?: Effect.Effect<AntigravityCliproxyCatalogResult>;
 }
 
 const RUNTIME_MODES_WITHOUT_AUTO = [
@@ -340,6 +621,36 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const workspaceCommands = new Map<string, ServerProvider["slashCommands"]>();
   const thinkingLevels = new Map<string, ThinkingConfig | null>();
   let defaultModelSlug: string | undefined;
+  let cliproxyCatalog: CliproxyProviderModelsCatalog | null = null;
+  let cliproxyActive = false;
+  const refreshCliproxyCatalog = Effect.fn("AntigravityProvider.refreshCliproxyCatalog")(
+    function* () {
+      if (options.fetchCliproxyModels === undefined) {
+        cliproxyActive = false;
+        cliproxyCatalog = null;
+        return;
+      }
+      const fetched = yield* options.fetchCliproxyModels.pipe(
+        Effect.orElseSucceed((): AntigravityCliproxyCatalogResult => ({
+          active: cliproxyActive,
+          catalog: null,
+          transientFailure: true,
+        })),
+      );
+      if (fetched.active) {
+        cliproxyActive = true;
+        if (fetched.catalog !== null && fetched.catalog.models.length > 0) {
+          cliproxyCatalog = fetched.catalog;
+        }
+        return;
+      }
+      if (fetched.transientFailure === true && cliproxyActive) {
+        return;
+      }
+      cliproxyActive = false;
+      cliproxyCatalog = null;
+    },
+  );
   const observeThinkingLevels = (
     configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null | undefined,
     authoritative: boolean,
@@ -490,6 +801,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
               : `Antigravity did not respond to its local health check within ${timeoutMs / 1_000} seconds.`;
     const supportsTextGeneration =
       initialized !== undefined ? yield* options.supportsTextGeneration : false;
+    if (initialized !== undefined && before.draft.auth.status !== "unauthenticated") {
+      yield* refreshCliproxyCatalog();
+    }
     const email = yield* readAccountEmail;
     const accountChanged = isOtherAccount(before.draft, email);
     // A read already running belongs to the previous account; stop it before the address changes.
@@ -502,6 +816,22 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const previousVersion =
         initialized?.invalidatedVersion === draft.version ? null : draft.version;
       const authenticated = draft.auth.status === "authenticated";
+      const models =
+        !missingInstallation &&
+        initialized !== undefined &&
+        draft.auth.status !== "unauthenticated" &&
+        cliproxyCatalog !== null &&
+        cliproxyCatalog.models.length > 0
+          ? mergeAntigravityModelsWithCliproxyCatalog({
+              agyModels: draft.models,
+              cliproxyCatalog,
+              previousModels: draft.models,
+              cliproxyActive,
+              thinkingLevels,
+              rememberedThinkingLevels: options.rememberedThinkingLevels,
+              supportsAudioInput: state.supportsAudioInput,
+            })
+          : draft.models;
       const message =
         errorMessage ??
         (authenticated
@@ -525,6 +855,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           version: version === "unknown" ? previousVersion : version || previousVersion,
           status: errorMessage ? "error" : authenticated ? "ready" : "warning",
           checkedAt: updatedAt,
+          models,
           usageLimits:
             missingInstallation ||
             (draft.usageLimits?.windows.length && isOtherAccount(draft, email))
@@ -620,6 +951,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     }
     observeThinkingLevels(started.sessionSetupResult.configOptions, authoritative);
     const before = yield* SubscriptionRef.get(metadata);
+    yield* refreshCliproxyCatalog();
     const supportsTextGeneration = yield* options.supportsTextGeneration;
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     const supportedRuntimeModes = antigravityRuntimeModes(started.sessionSetupResult);
@@ -656,9 +988,21 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
             ...(email && !draft.usageLimits?.needsUsageAccess ? { email } : {}),
           },
           checkedAt: updatedAt,
-          models: buildAntigravityModelsFromSession(started.sessionSetupResult, thinkingLevels, {
-            defaultModel: defaultModelSlug,
-            authoritative,
+          models: mergeAntigravityModelsWithCliproxyCatalog({
+            agyModels: buildAntigravityModelsFromSession(
+              started.sessionSetupResult,
+              thinkingLevels,
+              {
+                defaultModel: defaultModelSlug,
+                authoritative,
+                supportsAudioInput,
+              },
+            ),
+            cliproxyCatalog,
+            previousModels: draft.models,
+            cliproxyActive,
+            thinkingLevels,
+            rememberedThinkingLevels: options.rememberedThinkingLevels,
             supportsAudioInput,
           }),
           supportedRuntimeModes,
@@ -724,9 +1068,17 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     observeThinkingLevels(configOptions, authoritative);
     yield* SubscriptionRef.updateSome(metadata, (state) => {
       if (state.draft.auth.status !== "authenticated") return Option.none();
-      const models = buildAntigravityModelsFromSession({ configOptions }, thinkingLevels, {
-        defaultModel: defaultModelSlug,
-        authoritative,
+      const models = mergeAntigravityModelsWithCliproxyCatalog({
+        agyModels: buildAntigravityModelsFromSession({ configOptions }, thinkingLevels, {
+          defaultModel: defaultModelSlug,
+          authoritative,
+          supportsAudioInput: state.supportsAudioInput,
+        }),
+        cliproxyCatalog,
+        previousModels: state.draft.models,
+        cliproxyActive,
+        thinkingLevels,
+        rememberedThinkingLevels: options.rememberedThinkingLevels,
         supportsAudioInput: state.supportsAudioInput,
       });
       if (Equal.equals(state.draft.models, models)) return Option.none();
@@ -811,6 +1163,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     workspaceCommands.clear();
     thinkingLevels.clear();
     defaultModelSlug = undefined;
+    cliproxyCatalog = null;
+    cliproxyActive = false;
   });
 
   const snapshotForCwd = Effect.fn("AntigravityProvider.snapshotForCwd")(function* (

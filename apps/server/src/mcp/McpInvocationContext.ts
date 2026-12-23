@@ -10,6 +10,7 @@ import {
   type OrchestrationV2LinkedSender,
   type RunId,
   type RuntimeMode,
+  type ScheduledTaskId,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -194,6 +195,13 @@ export interface McpInvocationScope {
         readonly parentRunId: RunId;
       }
     | undefined;
+  /** Set when the calling thread is an active forked scheduled reminder subthread. */
+  readonly scheduledReminderFork?:
+    | {
+        readonly parentThreadId: ThreadId;
+        readonly taskId: ScheduledTaskId;
+      }
+    | undefined;
 }
 
 /**
@@ -256,6 +264,13 @@ export const turnCompletionVerifierOnly = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.thread !== undefined && scope.turnCompletionVerifier !== undefined;
+};
+
+/** `McpSchema.EnabledWhen` for tools only an active forked scheduled reminder subthread sees. */
+export const scheduledReminderForkOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.scheduledReminderFork !== undefined;
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */

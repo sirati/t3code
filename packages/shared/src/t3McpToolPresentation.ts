@@ -493,6 +493,14 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Send", "Sending", "Sent", "follow-up to parent thread"],
     "thread-send",
   ),
+  t3_reminder_notify_agent: tool(
+    ["Notify", "Notifying", "Notified", "main thread agent"],
+    "thread-send",
+  ),
+  t3_reminder_message_human: tool(
+    ["Post", "Posting", "Posted", "reminder update to chat"],
+    "send-to-user",
+  ),
   t3_project_list: tool(["List", "Listing", "Listed", "projects"], "project-list"),
   t3_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),
   t3_project_create: tool(["Register", "Registering", "Registered", "a project"], "project-create"),

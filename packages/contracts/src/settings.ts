@@ -92,6 +92,7 @@ import {
   type ThreadView,
 } from "./threadViews.ts";
 import { DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG } from "./turnCompletionVerifier.ts";
+import { DEFAULT_FORK_SCHEDULED_REMINDERS } from "./scheduledReminderFork.ts";
 
 export const QuicRedundancyMode = Schema.Literals(["auto", "1", "2", "3", "off"]);
 export type QuicRedundancyMode = typeof QuicRedundancyMode.Type;
@@ -1833,6 +1834,10 @@ export const ServerSettings = Schema.Struct({
   turnCompletionVerifier: TurnCompletionVerifierSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /** Run scheduled thread reminders in an isolated cache-preserving fork before notifying main. */
+  forkScheduledReminders: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_FORK_SCHEDULED_REMINDERS)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2570,6 +2575,7 @@ export const ServerSettingsPatch = Schema.Struct({
       maxContinuationsPerUserTurn: Schema.optionalKey(PositiveInt),
     }),
   ),
+  forkScheduledReminders: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

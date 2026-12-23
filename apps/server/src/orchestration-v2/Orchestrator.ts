@@ -21,6 +21,7 @@ import {
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   isListedThreadLineage,
+  isScheduledReminderForkThreadId,
   isTurnCompletionVerifierThreadId,
   sameThreadGroup,
   threadIssueKeysEqual,
@@ -10846,12 +10847,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
     // The framing note goes in even when the parent has no activity after the fork point.
-    // Turn-completion verifier forks supply their own prompts and must not get side-chat Q&A framing.
+    // Turn-completion verifier and scheduled-reminder forks supply their own prompts and must not get side-chat Q&A framing.
     const sideChatContextHandoff =
       !sideChatFork ||
       pendingForkTransfer === undefined ||
       sourceProjection === null ||
-      isTurnCompletionVerifierThreadId(command.threadId)
+      isTurnCompletionVerifierThreadId(command.threadId) ||
+      isScheduledReminderForkThreadId(command.threadId)
         ? null
         : yield* contextHandoffService
             .prepareSideChatContext({

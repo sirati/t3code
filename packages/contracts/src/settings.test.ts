@@ -423,3 +423,14 @@ describe("ServerSettings turnCompletionVerifier", () => {
     });
   });
 });
+
+describe("ServerSettings forkScheduledReminders", () => {
+  it("defaults forkScheduledReminders to true and decodes patches", () => {
+    const decoded = Schema.decodeUnknownSync(ServerSettings)({});
+    expect(decoded.forkScheduledReminders).toBe(true);
+    const patch = Schema.decodeUnknownSync(ServerSettingsPatch)({
+      forkScheduledReminders: false,
+    });
+    expect(patch).toEqual({ forkScheduledReminders: false });
+  });
+});

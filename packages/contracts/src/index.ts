@@ -88,5 +88,6 @@ export * from "./quicTransport.ts";
 export * from "./readAloud.ts";
 export * from "./cliproxyAccountAffinity.ts";
 export * from "./turnCompletionVerifier.ts";
+export * from "./scheduledReminderFork.ts";
 export * from "./forkCacheMonitor.ts";
 export * from "./selfFork.ts";

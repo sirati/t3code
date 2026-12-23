@@ -422,6 +422,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
   t3_thread_configure: tool(["Use", "Using", "Used", "thread model settings"], "thread-configure"),
   t3_thread_transfer: tool(["Use", "Using", "Used", "thread transfers"], "thread-fork"),
   t3_thread_fork: tool(["Fork", "Forking", "Requested a fork of", "this thread"], "thread-fork"),
+  t3_thread_fork_self: tool(
+    ["Fork", "Forking", "Requested a self-fork of", "this thread"],
+    "thread-fork",
+  ),
   t3_thread_merge_back: tool(
     ["Merge", "Merging", "Requested a merge of", "thread context"],
     "thread-merge",

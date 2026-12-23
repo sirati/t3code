@@ -107,6 +107,8 @@ import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
 import { AgentCityToolkit } from "./toolkits/agentCity/tools.ts";
 import * as AgentCityHandlers from "./toolkits/agentCity/handlers.ts";
+import { SelfForkToolkit } from "./toolkits/selfFork/tools.ts";
+import * as SelfForkHandlers from "./toolkits/selfFork/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -1929,6 +1931,7 @@ export const layerPullRequestsToolkit = servedToolkitRegistration(
 ).pipe(Layer.provide(PullRequestWatchService.layer));
 
 const layerIssuesToolkit = servedToolkitRegistration(IssuesToolkit, IssuesHandlers.layer);
+const layerSelfForkToolkit = servedToolkitRegistration(SelfForkToolkit, SelfForkHandlers.layer);
 
 const layerAgentCityToolkit = servedToolkitRegistration(AgentCityToolkit, AgentCityHandlers.layer);
 
@@ -1983,6 +1986,7 @@ export const layerTools = Layer.mergeAll(
   layerThreadToolkit,
   layerWorkflowToolkit,
   layerAgentCityToolkit,
+  layerSelfForkToolkit,
   layerAttachmentToolkit,
   layerProjectRegistration,
   layerFeedbackToolkit,

@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import {
   CheckpointScopeId,
+  ContextTransferId,
   MessageId,
   NodeId,
   ProjectId,
@@ -14,6 +15,7 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -32,7 +34,16 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as SessionKeeper from "../provider/SessionKeeper.ts";
+import {
+  CliproxyAccountPinStore,
+  makeCliproxyAccountPinStore,
+  type CliproxyAccountPinStoreShape,
+} from "../provider/antigravityAuthSupport.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  CliproxySessionAffinityLookup,
+  type CliproxySessionAffinityLookupShape,
+} from "../usage/cliproxyApi.ts";
 import { layerThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -53,11 +64,15 @@ import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 const makeTurnStartTestLayer = (options: {
   readonly name: string;
   readonly getThreadRecords: ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"];
+  readonly getTurnStartContext?: ProjectionStore.ProjectionStoreV2Shape["getTurnStartContext"];
+  readonly getRun?: ProjectionStore.ProjectionStoreV2Shape["getRun"];
   readonly getInheritedBackgroundTurnItems?: ProjectionStore.ProjectionStoreV2Shape["getInheritedBackgroundTurnItems"];
   readonly write: EventSink.EventSinkV2["Service"]["write"];
   readonly open: ProviderSessionManager.ProviderSessionManagerV2["Service"]["open"];
   readonly startRootRun: RunExecutionService.RunExecutionServiceV2Shape["startRootRun"];
   readonly sessionKeeper?: Partial<SessionKeeper.SessionKeeperShape>;
+  readonly cliproxyPinStore?: CliproxyAccountPinStoreShape;
+  readonly cliproxyLookup?: CliproxySessionAffinityLookupShape;
 }) => {
   const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
   const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
@@ -107,7 +122,11 @@ const makeTurnStartTestLayer = (options: {
     Effect.map(ProjectStore.ProjectStoreV2, (base) =>
       ProjectStore.ProjectStoreV2.of({
         ...base,
-        get: () => Effect.succeedSome({ workspaceRoot: "/tmp/reattach-project" } as never),
+        get: () =>
+          Effect.succeedSome({
+            workspaceRoot: "/tmp/reattach-project",
+            trackedFolders: [],
+          } as never),
       }),
     ),
   ).pipe(Layer.provide(layerBaseStores));
@@ -116,7 +135,11 @@ const makeTurnStartTestLayer = (options: {
     Effect.map(ProjectService.ProjectService, (base) =>
       ProjectService.ProjectService.of({
         ...base,
-        getById: () => Effect.succeedSome({ workspaceRoot: "/tmp/reattach-project" } as never),
+        getById: () =>
+          Effect.succeedSome({
+            workspaceRoot: "/tmp/reattach-project",
+            trackedFolders: [],
+          } as never),
       }),
     ),
   ).pipe(Layer.provide(ProviderTurnStartFixtures.layer));
@@ -126,6 +149,10 @@ const makeTurnStartTestLayer = (options: {
       ProjectionStore.ProjectionStoreV2.of({
         ...base,
         getThreadRecords: options.getThreadRecords,
+        ...(options.getTurnStartContext === undefined
+          ? {}
+          : { getTurnStartContext: options.getTurnStartContext }),
+        ...(options.getRun === undefined ? {} : { getRun: options.getRun }),
         ...(options.getInheritedBackgroundTurnItems === undefined
           ? {}
           : { getInheritedBackgroundTurnItems: options.getInheritedBackgroundTurnItems }),
@@ -221,6 +248,12 @@ const makeTurnStartTestLayer = (options: {
           }),
         ),
         layerSessionKeeper,
+        ...(options.cliproxyPinStore === undefined
+          ? []
+          : [Layer.succeed(CliproxyAccountPinStore, options.cliproxyPinStore)]),
+        ...(options.cliproxyLookup === undefined
+          ? []
+          : [Layer.succeed(CliproxySessionAffinityLookup, options.cliproxyLookup)]),
       ),
     ),
   );
@@ -704,6 +737,422 @@ effectIt.effect(
         });
         expect(failedResult.failedThreadIds).toEqual([failedThreadId]);
         expect(releasedOrphanHold).toHaveBeenCalledOnce();
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+effectIt.effect(
+  "start resolves parent CLIProxy soft affinity before opening sessions for pending native forks and forwards initialNativeMetadata on resume",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-12-06T22:00:00.000Z");
+      const projectId = ProjectId.make("project-fork-affinity");
+      const pinStore = makeCliproxyAccountPinStore();
+      const affinityCalls: Array<{
+        readonly sessionId: string;
+        readonly provider: string;
+      }> = [];
+
+      const cases = [
+        {
+          label: "antigravity-persisted",
+          driver: ProviderDriverKind.make("antigravity"),
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-4-neon",
+          sourceNativeId: "cascade-parent-1",
+          sourceNativeMetadata: {
+            cliproxyRelayInstanceId: "11111111-1111-4111-8111-111111111111",
+            cliproxyServingAccountId: "agy-parent@example.com",
+          } satisfies OrchestrationV2ProviderThread["nativeMetadata"],
+          expectedAccount: "agy-parent@example.com",
+        },
+        {
+          label: "claude-hub-lookup",
+          driver: ProviderDriverKind.make("claudeAgent"),
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-4-6",
+          sourceNativeId: "claude-parent-sess-7",
+          sourceNativeMetadata: null,
+          expectedAccount: "claude-hub-acct-7@example.com",
+        },
+        {
+          label: "codex-live-resolver",
+          driver: ProviderDriverKind.make("codex"),
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+          sourceNativeId: "codex-parent-sess-3",
+          sourceNativeMetadata: null,
+          expectedAccount: "codex-live-acct-3@example.com",
+          registerLiveResolver: true,
+        },
+      ] as const;
+
+      const projections = new Map<ThreadId, OrchestrationV2ThreadProjection>();
+      const attemptStatuses = new Map<ThreadId, "starting" | "completed">();
+
+      const makeBaseThread = (
+        tid: ThreadId,
+        instanceId: ProviderInstanceId,
+        model: string,
+        activeProviderThreadId: ProviderThreadId | null,
+      ) => ({
+        id: tid,
+        projectId,
+        title: `Thread ${tid}`,
+        branch: null,
+        worktreePath: null,
+        providerInstanceId: instanceId,
+        modelSelection: { instanceId, model },
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        creationSource: "mcp" as const,
+        activeProviderThreadId,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: tid },
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+      });
+
+      const forkTargets: Array<{
+        readonly label: string;
+        readonly targetThreadId: ThreadId;
+        readonly runId: RunId;
+        readonly expectedAccount: string;
+      }> = [];
+
+      for (const entry of cases) {
+        const sourceThreadId = ThreadId.make(`thread-source-${entry.label}`);
+        const targetThreadId = ThreadId.make(`thread-fork-${entry.label}`);
+        const sourceRunId = RunId.make(`run-source-${entry.label}`);
+        const targetRunId = RunId.make(`run-fork-${entry.label}`);
+        const sourceProviderThreadId = ProviderThreadId.make(`pthread-source-${entry.label}`);
+        const targetProviderThreadId = ProviderThreadId.make(`pthread-fork-${entry.label}`);
+        const targetSessionId = ProviderSessionId.make(`session-fork-${entry.label}`);
+        const rootNodeId = NodeId.make(`node-fork-${entry.label}`);
+        const attemptId = RunAttemptId.make(`attempt-fork-${entry.label}`);
+        const checkpointScopeId = CheckpointScopeId.make(`scope-fork-${entry.label}`);
+        const userMessageId = MessageId.make(`msg-fork-${entry.label}`);
+
+        if ("registerLiveResolver" in entry && entry.registerLiveResolver) {
+          pinStore.registerAccountResolver(sourceThreadId, Effect.succeed(entry.expectedAccount));
+        }
+
+        projections.set(sourceThreadId, {
+          thread: makeBaseThread(
+            sourceThreadId,
+            entry.instanceId,
+            entry.model,
+            sourceProviderThreadId,
+          ),
+          runs: [
+            {
+              id: sourceRunId,
+              threadId: sourceThreadId,
+              ordinal: 1,
+              status: "completed" as const,
+              providerThreadId: sourceProviderThreadId,
+              providerInstanceId: entry.instanceId,
+            },
+          ],
+          attempts: [],
+          nodes: [],
+          providerThreads: [
+            {
+              id: sourceProviderThreadId,
+              driver: entry.driver,
+              providerInstanceId: entry.instanceId,
+              providerSessionId: ProviderSessionId.make(`session-source-${entry.label}`),
+              appThreadId: sourceThreadId,
+              status: "idle" as const,
+              nativeThreadRef: {
+                driver: entry.driver,
+                nativeId: entry.sourceNativeId,
+                strength: "strong" as const,
+              },
+              nativeMetadata: entry.sourceNativeMetadata,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          providerSessions: [],
+          providerTurns: [],
+          messages: [],
+          turnItems: [],
+          subagents: [],
+          runtimeRequests: [],
+          checkpointScopes: [],
+          checkpoints: [],
+          contextHandoffs: [],
+          contextTransfers: [],
+        } as unknown as OrchestrationV2ThreadProjection);
+
+        projections.set(targetThreadId, {
+          thread: makeBaseThread(
+            targetThreadId,
+            entry.instanceId,
+            entry.model,
+            targetProviderThreadId,
+          ),
+          runs: [
+            {
+              id: targetRunId,
+              threadId: targetThreadId,
+              ordinal: 1,
+              status: "starting" as const,
+              userMessageId,
+              activeAttemptId: attemptId,
+              rootNodeId,
+              providerThreadId: targetProviderThreadId,
+              providerInstanceId: entry.instanceId,
+              modelSelection: { instanceId: entry.instanceId, model: entry.model },
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+              createdAt: now,
+              startedAt: null,
+              completedAt: null,
+            },
+          ],
+          attempts: [
+            {
+              id: attemptId,
+              runId: targetRunId,
+              threadId: targetThreadId,
+              status: "starting" as const,
+              providerThreadId: targetProviderThreadId,
+            },
+          ],
+          nodes: [
+            {
+              id: rootNodeId,
+              threadId: targetThreadId,
+              runId: targetRunId,
+              checkpointScopeId,
+            },
+          ],
+          providerThreads: [
+            {
+              id: targetProviderThreadId,
+              driver: entry.driver,
+              providerInstanceId: entry.instanceId,
+              providerSessionId: targetSessionId,
+              appThreadId: targetThreadId,
+              status: "idle" as const,
+              nativeThreadRef: null,
+              nativeMetadata: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          providerSessions: [],
+          providerTurns: [],
+          messages: [
+            {
+              id: userMessageId,
+              threadId: targetThreadId,
+              role: "user" as const,
+              text: "continue from fork",
+              attachments: [],
+              createdAt: now,
+            },
+          ],
+          turnItems: [],
+          subagents: [],
+          runtimeRequests: [],
+          checkpointScopes: [{ id: checkpointScopeId, threadId: targetThreadId }],
+          checkpoints: [],
+          contextHandoffs: [],
+          contextTransfers: [
+            {
+              id: ContextTransferId.make(`transfer-fork-${entry.label}`),
+              type: "fork" as const,
+              sourceThreadId,
+              sourcePoint: { type: "run" as const, threadId: sourceThreadId, runId: sourceRunId },
+              targetThreadId,
+              targetRunId,
+              status: "pending" as const,
+              resolution: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+        } as unknown as OrchestrationV2ThreadProjection);
+        attemptStatuses.set(targetThreadId, "starting");
+        forkTargets.push({
+          label: entry.label,
+          targetThreadId,
+          runId: targetRunId,
+          expectedAccount: entry.expectedAccount,
+        });
+      }
+
+      // Also verify resumed Antigravity thread forwards persisted initialNativeMetadata (and drops it when broken).
+      const resumedThreadId = ThreadId.make("thread-resume-metadata");
+      const resumedRunId = RunId.make("run-resume-metadata");
+      const resumedProviderThreadId = ProviderThreadId.make("pthread-resume-metadata");
+      const resumedSessionId = ProviderSessionId.make("session-resume-metadata");
+      const resumedMetadata = {
+        cliproxyRelayInstanceId: "22222222-2222-4222-8222-222222222222",
+        cliproxyServingAccountId: "resumed-agy@example.com",
+      } satisfies OrchestrationV2ProviderThread["nativeMetadata"];
+      const agyInstanceId = ProviderInstanceId.make("antigravity");
+      const agyDriver = ProviderDriverKind.make("antigravity");
+      projections.set(resumedThreadId, {
+        thread: makeBaseThread(
+          resumedThreadId,
+          agyInstanceId,
+          "gemini-4-neon",
+          resumedProviderThreadId,
+        ),
+        runs: [
+          {
+            id: resumedRunId,
+            threadId: resumedThreadId,
+            ordinal: 2,
+            status: "starting" as const,
+            userMessageId: MessageId.make("msg-resume-metadata"),
+            activeAttemptId: RunAttemptId.make("attempt-resume-metadata"),
+            rootNodeId: NodeId.make("node-resume-metadata"),
+            providerThreadId: resumedProviderThreadId,
+            providerInstanceId: agyInstanceId,
+            modelSelection: { instanceId: agyInstanceId, model: "gemini-4-neon" },
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            createdAt: now,
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        attempts: [
+          {
+            id: RunAttemptId.make("attempt-resume-metadata"),
+            runId: resumedRunId,
+            threadId: resumedThreadId,
+            status: "starting" as const,
+            providerThreadId: resumedProviderThreadId,
+          },
+        ],
+        nodes: [
+          {
+            id: NodeId.make("node-resume-metadata"),
+            threadId: resumedThreadId,
+            runId: resumedRunId,
+            checkpointScopeId: CheckpointScopeId.make("scope-resume-metadata"),
+          },
+        ],
+        providerThreads: [
+          {
+            id: resumedProviderThreadId,
+            driver: agyDriver,
+            providerInstanceId: agyInstanceId,
+            providerSessionId: resumedSessionId,
+            appThreadId: resumedThreadId,
+            status: "idle" as const,
+            nativeThreadRef: {
+              driver: agyDriver,
+              nativeId: "cascade-resumed-2",
+              strength: "strong" as const,
+            },
+            nativeMetadata: resumedMetadata,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        providerSessions: [],
+        providerTurns: [],
+        messages: [
+          {
+            id: MessageId.make("msg-resume-metadata"),
+            threadId: resumedThreadId,
+            role: "user" as const,
+            text: "resume after restart",
+            attachments: [],
+            createdAt: now,
+          },
+        ],
+        turnItems: [],
+        subagents: [],
+        runtimeRequests: [],
+        checkpointScopes: [
+          { id: CheckpointScopeId.make("scope-resume-metadata"), threadId: resumedThreadId },
+        ],
+        checkpoints: [],
+        contextHandoffs: [],
+        contextTransfers: [],
+      } as unknown as OrchestrationV2ThreadProjection);
+      attemptStatuses.set(resumedThreadId, "starting");
+
+      const observedOpens: Array<{
+        readonly threadId: ThreadId;
+        readonly pinnedAtOpen: string | undefined;
+        readonly initialNativeThreadId: string | undefined;
+        readonly initialNativeMetadata: OrchestrationV2ProviderThread["nativeMetadata"] | undefined;
+      }> = [];
+
+      const readProjection = (tid: ThreadId) => {
+        const base = projections.get(tid)!;
+        const status = attemptStatuses.get(tid);
+        if (status === undefined || status === "starting") return base;
+        return {
+          ...base,
+          runs: base.runs.map((run) => ({ ...run, status })),
+          attempts: base.attempts.map((attempt) => ({ ...attempt, status })),
+        } as unknown as OrchestrationV2ThreadProjection;
+      };
+
+      const layer = makeTurnStartTestLayer({
+        name: "fork-affinity",
+        getThreadRecords: (tid) => Effect.succeed(readProjection(tid) as never),
+        getTurnStartContext: (tid) => Effect.succeed(readProjection(tid) as never),
+        getRun: (tid, rid) =>
+          Effect.succeed(readProjection(tid).runs.find((candidate) => candidate.id === rid)),
+        getInheritedBackgroundTurnItems: () => Effect.succeed([]),
+        write: () => Effect.succeed([]),
+        open: (openInput) =>
+          Effect.sync(() => {
+            observedOpens.push({
+              threadId: openInput.threadId,
+              pinnedAtOpen: pinStore.getPinnedAccount(openInput.threadId),
+              initialNativeThreadId: openInput.initialNativeThreadId,
+              initialNativeMetadata: openInput.initialNativeMetadata,
+            });
+            attemptStatuses.set(openInput.threadId, "completed");
+            return {
+              driver: openInput.expectedDriver ?? agyDriver,
+              providerSessionId: openInput.providerSessionId,
+            } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime;
+          }),
+        startRootRun: () => Effect.void,
+        cliproxyPinStore: pinStore,
+        cliproxyLookup: {
+          lookupSessionAffinity: (input) => {
+            affinityCalls.push({ sessionId: input.sessionId, provider: input.provider });
+            return Effect.succeed(
+              input.sessionId === "claude-parent-sess-7" && input.provider === "claude"
+                ? "claude-hub-acct-7@example.com"
+                : undefined,
+            );
+          },
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+        for (const target of forkTargets) {
+          yield* service.start({ threadId: target.targetThreadId, runId: target.runId });
+        }
+        yield* service.start({ threadId: resumedThreadId, runId: resumedRunId });
+
+        expect(observedOpens).toHaveLength(4);
+        for (const target of forkTargets) {
+          const opened = observedOpens.find((entry) => entry.threadId === target.targetThreadId);
+          expect(opened?.pinnedAtOpen).toBe(target.expectedAccount);
+          expect(pinStore.getPinnedAccount(target.targetThreadId)).toBe(target.expectedAccount);
+        }
+        expect(affinityCalls).toEqual([{ sessionId: "claude-parent-sess-7", provider: "claude" }]);
+
+        const resumedOpen = observedOpens.find((entry) => entry.threadId === resumedThreadId);
+        expect(resumedOpen?.initialNativeThreadId).toBe("cascade-resumed-2");
+        expect(resumedOpen?.initialNativeMetadata).toEqual(resumedMetadata);
       }).pipe(Effect.provide(layer));
     }),
 );

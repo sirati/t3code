@@ -19307,6 +19307,31 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               // Let the SDK find the session by ID within this Claude home.
               const forkOptions: ForkSessionOptions =
                 upToMessageId === undefined ? {} : { upToMessageId };
+              const sourceProxyBaseUrl = resolveClaudeProxyBaseUrl(
+                adapterOptions.environment.ANTHROPIC_BASE_URL,
+              );
+              if (
+                sourceProxyBaseUrl !== undefined &&
+                pinStore.getPinnedAccount(forkInput.targetThreadId) === undefined
+              ) {
+                const sourceAppThreadId = forkInput.sourceProviderThread.appThreadId;
+                const inheritedAccount =
+                  (sourceAppThreadId === null
+                    ? undefined
+                    : yield* pinStore
+                        .resolveBoundAccount(sourceAppThreadId)
+                        .pipe(Effect.orElseSucceed(() => undefined))) ??
+                  sanitizeAntigravityRelayPinAccount(
+                    forkInput.sourceProviderThread.nativeMetadata?.cliproxyServingAccountId,
+                  ) ??
+                  (sourceAppThreadId === null
+                    ? undefined
+                    : pinStore.getPinnedAccount(sourceAppThreadId)) ??
+                  (yield* lookupClaudeSessionAffinity(sourceNativeThreadId, sourceProxyBaseUrl));
+                if (inheritedAccount !== undefined) {
+                  pinStore.pinThreadAccount(forkInput.targetThreadId, inheritedAccount);
+                }
+              }
               const forkProxyBaseUrl = resolveClaudeProxyBaseUrl(
                 adapterOptions.environment.ANTHROPIC_BASE_URL,
               );

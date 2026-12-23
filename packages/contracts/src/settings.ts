@@ -80,6 +80,7 @@ import {
   McpServerProjectOverrides,
   McpServers,
 } from "./agentTools.ts";
+import { DEFAULT_FORK_SCHEDULED_REMINDERS } from "./scheduledReminderFork.ts";
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
@@ -1774,6 +1775,10 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Skill names hidden from every agent on this environment. */
   disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Run scheduled thread reminders in an isolated cache-preserving fork before notifying main. */
+  forkScheduledReminders: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_FORK_SCHEDULED_REMINDERS)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2500,6 +2505,7 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({ projectId: ProjectId, name: McpServerName }),
   ),
   disabledSkills: Schema.optionalKey(DisabledSkills),
+  forkScheduledReminders: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

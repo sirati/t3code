@@ -564,3 +564,102 @@ it.effect("portable fork history stops at /clear (freshContext) and drops ancest
     assert.deepEqual(texts, ["after clear"]);
   }),
 );
+
+it.effect(
+  "excludes human-only reminder notices from provider handoffs, fork deltas, legacy imports, and side-chat digests",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const threadId = ThreadId.make("thread:human-only-filter");
+      const targetRunId = RunId.make("run:human-only-filter");
+      const normalUser = importedItem({
+        role: "user",
+        id: "normal-user",
+        text: "Check deployment status",
+        ordinal: 1,
+      });
+      const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+      const humanOnlyNotice: Extract<
+        OrchestrationV2TurnItem,
+        { readonly type: "assistant_message" }
+      > = {
+        id: TurnItemId.make("t3-reminder-human:task-1:1"),
+        threadId: ThreadId.make("thread:legacy-context"),
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        status: "completed",
+        title: "Scheduled reminder: Deploy check",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "assistant_message",
+        messageId: MessageId.make("t3-reminder-human:task-1:1"),
+        text: "PRIVATE HUMAN REMINDER ONLY",
+        streaming: false,
+        delivery: "async",
+      };
+      const normalAssistant = importedItem({
+        role: "assistant",
+        id: "normal-assistant",
+        text: "Deployment is green",
+        ordinal: 3,
+      });
+      const items = [normalUser, humanOnlyNotice, normalAssistant];
+
+      const providerHandoff = yield* service.prepareProviderHandoff({
+        threadId,
+        targetRunId,
+        transferId: null,
+        fromProviderThreadIds: [ProviderThreadId.make("pt:source")],
+        toProviderThreadId: ProviderThreadId.make("pt:target"),
+        fromProviderInstanceId: ProviderInstanceId.make("codex"),
+        toProviderInstanceId: ProviderInstanceId.make("antigravity"),
+        coveredRunOrdinals: { from: 1, to: 1 },
+        strategy: "full_thread_summary",
+        items,
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      });
+      assert.notInclude(providerHandoff.summaryText, "PRIVATE HUMAN REMINDER ONLY");
+      assert.notInclude(providerHandoff.summaryText, "t3-reminder-human:task-1:1");
+      assert.include(providerHandoff.summaryText, "Deployment is green");
+
+      const forkDelta = yield* service.prepareForkDelta({
+        sourceThreadId: threadId,
+        targetThreadId: ThreadId.make("thread:parent"),
+        targetRunId,
+        transferId: null,
+        fromProviderThreadIds: [ProviderThreadId.make("pt:source")],
+        toProviderThreadId: ProviderThreadId.make("pt:target"),
+        fromProviderInstanceId: ProviderInstanceId.make("codex"),
+        toProviderInstanceId: ProviderInstanceId.make("codex"),
+        coveredRunOrdinals: { from: 1, to: 1 },
+        deltaItems: items,
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      });
+      assert.notInclude(forkDelta.summaryText, "PRIVATE HUMAN REMINDER ONLY");
+      assert.include(forkDelta.summaryText, "Deployment is green");
+
+      const legacyImport = yield* service.prepareLegacyImport({
+        threadId,
+        targetRunId,
+        toProviderThreadId: ProviderThreadId.make("pt:target"),
+        toProviderInstanceId: ProviderInstanceId.make("codex"),
+        items,
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      });
+      assert.notInclude(legacyImport.summaryText, "PRIVATE HUMAN REMINDER ONLY");
+      assert.include(legacyImport.summaryText, "Deployment is green");
+
+      const sideChat = ContextHandoffService.makeSideChatContext({
+        parentThreadId: threadId,
+        digest: items,
+      });
+      assert.notInclude(sideChat, "PRIVATE HUMAN REMINDER ONLY");
+      assert.include(sideChat, "Deployment is green");
+    }).pipe(Effect.provide(layerTest)),
+);

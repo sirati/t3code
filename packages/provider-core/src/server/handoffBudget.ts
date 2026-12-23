@@ -8,7 +8,11 @@ import type {
   OrchestrationV2ProviderThread,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
-import { isCompactionCommandMessage, withMessageSenderNote } from "@t3tools/contracts";
+import {
+  isCompactionCommandMessage,
+  isHumanOnlyExcludedFromProviderContextItem,
+  withMessageSenderNote,
+} from "@t3tools/contracts";
 
 import * as Config from "effect/Config";
 
@@ -157,6 +161,7 @@ const isCompactionCommand = (message: OrchestrationV2HistoricalMessage): boolean
 export function historicalMessage(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2HistoricalMessage | null {
+  if (isHumanOnlyExcludedFromProviderContextItem(item)) return null;
   let text: string;
   switch (item.type) {
     case "user_message":

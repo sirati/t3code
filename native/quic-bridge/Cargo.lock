@@ -809,9 +809,9 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "oxbulk-core"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdab227ed20cb3a9b1cac846e42a59db7178f63ec14084d835ca444ccc783d1f"
+checksum = "8e3a7beed6280507ba51a4bb7957ca0b86f738d29f277cd81690feb64071df07"
 dependencies = [
  "blake3",
  "bytes",
@@ -894,9 +894,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-bulk"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5da2c93afda9f32d98cb91b337a5529e0829e5ba4854ffd06dcf5bf0336ebf1"
+checksum = "2e8e1bc0103429974dcfd825e62435e29df17c775057d4610af5a6f2b3f50302"
 dependencies = [
  "blake3",
  "bytes",
@@ -913,9 +913,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-flaky"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6ffb953a6c91bdc8a77b27a2d5e07275c0eb4b9b776a0adba2a6ad7ed1f187c"
+checksum = "5dec6c5622c8a76f44f7da10250ded1990f4680e1d6d8a82baf85a3d74bdf157"
 dependencies = [
  "quinn",
  "rustls",

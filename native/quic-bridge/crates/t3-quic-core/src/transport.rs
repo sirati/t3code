@@ -1,7 +1,8 @@
 //! QUIC transport and TLS configuration builders backed by `quinn-flaky` and `quinn-bulk`.
 //!
 //! - Interactive connections (`t3-quic/2`, with `t3-quic/1` legacy fallback) use
-//!   `quinn_flaky::flaky_transport_config` (BBR, tight loss recovery, 0-RTT, active migration).
+//!   `quinn_flaky::flaky_transport_config` paired with `quinn_bulk::LossTolerantBbrFactory`
+//!   (`InteractiveCoexistence` 25 ms delay target, 0-RTT, active migration).
 //! - Bulk sidecar connections (`t3-quic-bulk/1`) share the SAME UDP port and endpoint via
 //!   initial DCID prefix routing (`BULK_DCID_MAGIC`) and use `quinn_bulk::BulkTransportConfig`
 //!   (`LossTolerantBbrFactory`, `DelayTargetMode::InteractiveCoexistence`, 8 MiB DATAGRAM buffers)
@@ -11,8 +12,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, EndpointConfig, ServerConfig};
-use quinn_bulk::{BulkTransportConfig, CcTelemetryBridge, DelayTargetMode, MemoryBudget, PathKind};
+use quinn::{ClientConfig, EndpointConfig, ServerConfig, TransportConfig};
+use quinn_bulk::{
+    BulkTransportConfig, CcTelemetryBridge, DelayTargetMode, LossTolerantBbrFactory, MemoryBudget,
+    PathKind,
+};
 use quinn_flaky::{
     AdaptiveRedundancySocket, build_server_config as flaky_build_server_config,
     flaky_endpoint_config, flaky_transport_config,
@@ -116,18 +120,33 @@ pub fn build_bulk_client_tls(
     build_pinned_client_tls(expected_fingerprint, vec![BULK_ALPN.as_bytes().to_vec()])
 }
 
+/// Interactive QUIC transport config backed by `quinn_flaky::flaky_transport_config` and
+/// `quinn_bulk::LossTolerantBbrFactory` in `InteractiveCoexistence` mode (25 ms delay target).
+pub fn build_interactive_transport_config() -> TransportConfig {
+    let mut transport = flaky_transport_config(false, 120, 10);
+    // `quinn-flaky >= 0.1.2` installs Cubic by default because `quinn-proto`'s experimental
+    // `BbrConfig` has an unbounded Startup cwnd bug. Attach `LossTolerantBbrFactory` with the
+    // 25 ms interactive delay target so random non-congestive UDP loss does not collapse cwnd.
+    transport.congestion_controller_factory(Arc::new(LossTolerantBbrFactory::new(
+        Duration::from_millis(100),
+        128 * 1024,
+        false,
+        true,
+    )));
+    // Enable RFC 9221 unreliable QUIC DATAGRAMs on `t3-quic/2` for live browser preview video.
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(4 * 1024 * 1024);
+    transport
+}
+
 /// Interactive QUIC client config backed by a reusable `Arc<rustls::ClientConfig>`.
 pub fn build_interactive_client_config(
     tls: Arc<rustls::ClientConfig>,
 ) -> Result<ClientConfig, String> {
     let quic_crypto = QuicClientConfig::try_from(tls)
         .map_err(|e| format!("interactive QUIC client crypto error: {e}"))?;
-    let mut transport = flaky_transport_config(true, 120, 10);
-    // Enable RFC 9221 unreliable QUIC DATAGRAMs on `t3-quic/2` for live browser preview video.
-    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-    transport.datagram_send_buffer_size(4 * 1024 * 1024);
     let mut cfg = ClientConfig::new(Arc::new(quic_crypto));
-    cfg.transport_config(Arc::new(transport));
+    cfg.transport_config(Arc::new(build_interactive_transport_config()));
     Ok(cfg)
 }
 
@@ -141,11 +160,7 @@ pub fn build_interactive_server_config(
         alpns.push(LEGACY_ALPN.as_bytes().to_vec());
     }
     let tls = build_server_tls(identity, alpns)?;
-    let mut transport = flaky_transport_config(true, 120, 10);
-    // Enable RFC 9221 unreliable QUIC DATAGRAMs on `t3-quic/2` for live browser preview video.
-    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
-    transport.datagram_send_buffer_size(4 * 1024 * 1024);
-    flaky_build_server_config(tls, Arc::new(transport))
+    flaky_build_server_config(tls, Arc::new(build_interactive_transport_config()))
         .map_err(|e| format!("interactive QUIC server config error: {e}"))
 }
 
@@ -195,4 +210,32 @@ pub fn build_bulk_server_config(
     cfg.transport_config(Arc::new(transport));
     cfg.migration(true);
     Ok((cfg, cc_bridge))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_transport_config_uses_flaky_defaults_datagrams_and_loss_tolerant_bbr() {
+        let transport = build_interactive_transport_config();
+        let dbg = format!("{transport:?}");
+        assert!(dbg.contains("initial_mtu: 1200"), "unexpected debug: {dbg}");
+        assert!(
+            dbg.contains("stream_receive_window: 2097152"),
+            "unexpected debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("datagram_receive_buffer_size: Some(4194304)"),
+            "unexpected debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("datagram_send_buffer_size: 4194304"),
+            "unexpected debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("keep_alive_interval: Some(10s)"),
+            "unexpected debug: {dbg}"
+        );
+    }
 }

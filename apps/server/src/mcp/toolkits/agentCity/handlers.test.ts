@@ -383,13 +383,24 @@ describe("AgentCity MCP toolkit handlers", () => {
             senderScope,
           );
           expect(sendRes.isFailure).toBe(false);
+          const sentMessage = (
+            sendRes.result as unknown as {
+              message: {
+                id: string;
+                triageForkThreadId?: string | null;
+                triageForkLink?: string | null;
+              };
+            }
+          ).message;
+          expect(sentMessage.triageForkThreadId).toMatch(/^postbox-triage:/);
+          expect(sentMessage.triageForkLink).toContain(sentMessage.triageForkThreadId!);
 
           // 4. Main pulls queued urgent delivery non-disruptively via t3_mailbox_receive
           const recvRes = yield* callMailbox("t3_mailbox_receive", { waitMs: 0 }, mainScope);
           expect(recvRes.isFailure).toBe(false);
           expect((recvRes.result as unknown as { messages: unknown[] }).messages).toHaveLength(1);
 
-          // 5. Main browses mail via t3_mailbox(list) -> compact summary ONLY (no rawBody)
+          // 5. Main browses mail via t3_mailbox(list) -> compact summary ONLY (no rawBody) + triage fork link
           const listRes = yield* callCity("t3_mailbox", { action: "list" }, mainScope);
           expect(listRes.isFailure).toBe(false);
           const listed = (listRes.result as unknown as { messages: Array<Record<string, unknown>> })
@@ -399,8 +410,10 @@ describe("AgentCity MCP toolkit handlers", () => {
             "Sender asked main agent to verify the release notes.",
           );
           expect("rawBody" in listed[0]!).toBe(false);
+          expect(listed[0]?.triageForkThreadId).toBe(sentMessage.triageForkThreadId);
+          expect(listed[0]?.triageForkLink).toBe(sentMessage.triageForkLink);
 
-          // 6. Main searches mail via t3_mailbox(search) -> matches full body!
+          // 6. Main searches mail via t3_mailbox(search) -> matches full body + surfaces triage fork link!
           const searchRes = yield* callCity(
             "t3_mailbox",
             {
@@ -410,7 +423,33 @@ describe("AgentCity MCP toolkit handlers", () => {
             mainScope,
           );
           expect(searchRes.isFailure).toBe(false);
-          expect((searchRes.result as unknown as { matches: unknown[] }).matches).toHaveLength(1);
+          const searchMatches = (
+            searchRes.result as unknown as { matches: Array<Record<string, unknown>> }
+          ).matches;
+          expect(searchMatches).toHaveLength(1);
+          expect(searchMatches[0]?.triageForkThreadId).toBe(sentMessage.triageForkThreadId);
+          expect(searchMatches[0]?.triageForkLink).toBe(sentMessage.triageForkLink);
+
+          // 6b. Main reads individual mail via t3_mailbox(read) -> includes triageForkThreadId + triageForkLink!
+          const readRes = yield* callCity(
+            "t3_mailbox",
+            {
+              action: "read",
+              messageId: sentMessage.id as never,
+            },
+            mainScope,
+          );
+          expect(readRes.isFailure).toBe(false);
+          const readMessage = (
+            readRes.result as unknown as {
+              message: {
+                triageForkThreadId?: string | null;
+                triageForkLink?: string | null;
+              } | null;
+            }
+          ).message;
+          expect(readMessage?.triageForkThreadId).toBe(sentMessage.triageForkThreadId);
+          expect(readMessage?.triageForkLink).toBe(sentMessage.triageForkLink);
 
           // 7. Main instructs mailbox via t3_mailbox_instruct
           const instructRes = yield* callMailbox(

@@ -315,15 +315,19 @@ export interface AgentCityServiceShape {
   ) => Effect.Effect<MailboxTriageActionResult, AgentCityError>;
   readonly readMailboxMessage: (
     messageId: MailboxMessageId,
+    options?: { readonly environmentId?: EnvironmentId | undefined },
   ) => Effect.Effect<MailboxMessage | null, AgentCityError>;
   readonly listMailboxMessages: (
     input: MailboxListInput,
+    options?: { readonly environmentId?: EnvironmentId | undefined },
   ) => Effect.Effect<ReadonlyArray<MailboxMessage>, AgentCityError>;
   readonly browseMailboxMessages: (
     input: MailboxListInput,
+    options?: { readonly environmentId?: EnvironmentId | undefined },
   ) => Effect.Effect<ReadonlyArray<MailboxSummaryEntry>, AgentCityError>;
   readonly searchMailboxMessages: (
     input: MailboxSearchInput,
+    options?: { readonly environmentId?: EnvironmentId | undefined },
   ) => Effect.Effect<MailboxSearchResult, AgentCityError>;
   readonly receiveMailboxMessages: (
     input: ReceiveDeliveriesInput,
@@ -377,6 +381,51 @@ const make = Effect.gen(function* () {
       return formatThreadLink({ environmentId, threadId }, title);
     },
   );
+
+  const attachTriageForkLinks = Effect.fn("AgentCityService.attachTriageForkLinks")(function* <
+    T extends {
+      readonly id: MailboxMessageId;
+      readonly triageForkThreadId?: ThreadId | null | undefined;
+    },
+  >(entries: ReadonlyArray<T>, explicitEnvironmentId?: EnvironmentId | null) {
+    const forkIds = Array.from(
+      new Set(
+        entries.flatMap((entry) =>
+          entry.triageForkThreadId !== undefined && entry.triageForkThreadId !== null
+            ? [entry.triageForkThreadId]
+            : [],
+        ),
+      ),
+    );
+    if (forkIds.length === 0) {
+      return entries.map((entry) => ({ ...entry }));
+    }
+    const environmentId = yield* resolveEnvironmentId(explicitEnvironmentId);
+    const titlesById = new Map<ThreadId, string>();
+    if (typeof threads.getThreadTitles === "function") {
+      const titles = yield* threads
+        .getThreadTitles(forkIds)
+        .pipe(Effect.orElseSucceed(() => ({}) as Record<ThreadId, string>));
+      for (const forkId of forkIds) {
+        const title = titles[forkId];
+        if (title !== undefined) titlesById.set(forkId, title);
+      }
+    }
+    for (const forkId of forkIds) {
+      if (titlesById.has(forkId)) continue;
+      const shell = yield* threads.getThreadShell(forkId).pipe(Effect.orElseSucceed(() => null));
+      if (shell !== null) titlesById.set(forkId, shell.title);
+    }
+    return entries.map((entry) => {
+      const forkId = entry.triageForkThreadId ?? null;
+      if (forkId === null) return { ...entry };
+      const title = titlesById.get(forkId) ?? `[Postbox Triage] ${entry.id.slice(0, 8)}`;
+      return {
+        ...entry,
+        triageForkLink: formatThreadLink({ environmentId, threadId: forkId }, title),
+      };
+    });
+  });
 
   const switchThreadModelSelection = Effect.fn("AgentCityService.switchThreadModelSelection")(
     function* (
@@ -2344,8 +2393,12 @@ const make = Effect.gen(function* () {
           : { busyForkStrategy: input.busyForkStrategy }),
         ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
       });
+      const [messageWithLink] = yield* attachTriageForkLinks(
+        [triaged.message],
+        options?.environmentId,
+      );
       return {
-        message: triaged.message,
+        message: messageWithLink ?? triaged.message,
         delivered: triaged.delivered,
         deliveryMethod: triaged.deliveryMethod,
         ...(triaged.switchedModel === null ? {} : { switchedModel: triaged.switchedModel }),
@@ -2357,6 +2410,7 @@ const make = Effect.gen(function* () {
       subject: input.subject ?? null,
       body: input.body,
     });
+    let legacyTriageForkThreadId: ThreadId | null = null;
 
     if (route?.baseThreadId !== null && route?.baseThreadId !== undefined) {
       const baseShell = yield* threads
@@ -2390,6 +2444,7 @@ const make = Effect.gen(function* () {
           .pipe(Effect.option);
 
         if (Option.isSome(loopAttempt)) {
+          legacyTriageForkThreadId = loopAttempt.value.forkThreadId;
           const parsed = parseTriageFromReply(loopAttempt.value.taskReply);
           if (parsed !== null) {
             triage = parsed;
@@ -2446,19 +2501,44 @@ const make = Effect.gen(function* () {
       steered: isUrgent && delivered,
       deliveredText,
       deliveryMethod,
+      triageForkThreadId: legacyTriageForkThreadId,
       updatedAt: deliveredAt ?? createdAt,
     });
+    const [updatedWithLink] = yield* attachTriageForkLinks([updated], options?.environmentId);
 
     return {
-      message: updated,
+      message: updatedWithLink ?? updated,
       delivered,
       deliveryMethod,
     };
   });
 
+  const readMailboxMessage: AgentCityServiceShape["readMailboxMessage"] = Effect.fn(
+    "AgentCityService.readMailboxMessage",
+  )(function* (messageId, options) {
+    const message = yield* store.getMailboxMessage(messageId);
+    if (message === null) return null;
+    const [enriched] = yield* attachTriageForkLinks([message], options?.environmentId);
+    return enriched ?? message;
+  });
+
+  const listMailboxMessages: AgentCityServiceShape["listMailboxMessages"] = Effect.fn(
+    "AgentCityService.listMailboxMessages",
+  )(function* (input, options) {
+    const messages = yield* store.listMailboxMessages(input);
+    return yield* attachTriageForkLinks(messages, options?.environmentId);
+  });
+
+  const browseMailboxMessages: AgentCityServiceShape["browseMailboxMessages"] = Effect.fn(
+    "AgentCityService.browseMailboxMessages",
+  )(function* (input, options) {
+    const entries = yield* store.browseMailboxMessages(input);
+    return yield* attachTriageForkLinks(entries, options?.environmentId);
+  });
+
   const searchMailboxMessages: AgentCityServiceShape["searchMailboxMessages"] = Effect.fn(
     "AgentCityService.searchMailboxMessages",
-  )(function* (input) {
+  )(function* (input, options) {
     const matches = yield* store.searchMailboxMessages({
       query: input.query,
       cityId: input.cityId,
@@ -2466,9 +2546,10 @@ const make = Effect.gen(function* () {
       toThreadId: input.toThreadId,
       limit: input.limit,
     });
+    const enrichedMatches = yield* attachTriageForkLinks(matches, options?.environmentId);
     return {
       query: input.query,
-      matches,
+      matches: enrichedMatches,
     };
   });
 
@@ -2541,9 +2622,9 @@ const make = Effect.gen(function* () {
     instructMailbox,
     sendThroughPostbox,
     executeMailboxTriageAction,
-    readMailboxMessage: store.getMailboxMessage,
-    listMailboxMessages: store.listMailboxMessages,
-    browseMailboxMessages: store.browseMailboxMessages,
+    readMailboxMessage,
+    listMailboxMessages,
+    browseMailboxMessages,
     searchMailboxMessages,
     receiveMailboxMessages,
     routeUserMessage,

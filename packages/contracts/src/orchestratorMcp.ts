@@ -557,6 +557,20 @@ export const OrchestratorMcpThreadReadInput = Schema.Struct({
   maxCharsPerItem: Schema.optional(clampedPositiveInt(20_000)).annotate({
     description: "Max 20000.",
   }),
+  includeInheritedPrefix: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "For forked threads, include inherited parent prefix items instead of returning only fork-local items and a forkPrefix pointer. Default false.",
+  }),
+  includeForks: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Include compact childForks summaries for forks branched from this thread. Default true on first page when child forks exist.",
+  }),
+  forksLimit: Schema.optional(clampedPositiveInt(100)).annotate({
+    description: "Max child forks to include (default 25, max 100).",
+  }),
+  includeArchivedForks: Schema.optional(Schema.Boolean).annotate({
+    description: "Include archived child/ephemeral forks in childForks. Default true.",
+  }),
 });
 export type OrchestratorMcpThreadReadInput = typeof OrchestratorMcpThreadReadInput.Type;
 
@@ -651,6 +665,40 @@ export const OrchestratorMcpThreadTimelineItem = Schema.Struct({
 });
 export type OrchestratorMcpThreadTimelineItem = typeof OrchestratorMcpThreadTimelineItem.Type;
 
+export const OrchestratorMcpChildForkKind = Schema.Literals([
+  "postbox_triage",
+  "verifier",
+  "scheduled_reminder",
+  "side_chat",
+  "fork",
+]);
+export type OrchestratorMcpChildForkKind = typeof OrchestratorMcpChildForkKind.Type;
+
+export const OrchestratorMcpThreadChildFork = Schema.Struct({
+  threadId: ThreadId,
+  link: Schema.String,
+  title: Schema.String,
+  kind: OrchestratorMcpChildForkKind,
+  forkedFromRunId: Schema.NullOr(RunId),
+  status: OrchestratorMcpThreadStatus,
+  archived: Schema.Boolean,
+  localItemCount: NonNegativeInt,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type OrchestratorMcpThreadChildFork = typeof OrchestratorMcpThreadChildFork.Type;
+
+export const OrchestratorMcpThreadForkPrefix = Schema.Struct({
+  parentThreadId: ThreadId,
+  parentLink: Schema.String,
+  forkedFromRunId: Schema.NullOr(RunId),
+  forkedFromMessageId: Schema.NullOr(MessageId),
+  forkedFromPosition: Schema.NullOr(NonNegativeInt),
+  omittedPrefixItemCount: NonNegativeInt,
+  instruction: Schema.String,
+});
+export type OrchestratorMcpThreadForkPrefix = typeof OrchestratorMcpThreadForkPrefix.Type;
+
 export const OrchestratorMcpThreadReadResult = Schema.Struct({
   thread: OrchestratorMcpThreadDetail,
   recentRuns: Schema.Array(OrchestratorMcpThreadRun),
@@ -659,7 +707,13 @@ export const OrchestratorMcpThreadReadResult = Schema.Struct({
   hasMore: Schema.Boolean,
   /** null when nothing is older than the page. Missing from peers that only read forward. */
   earlierPosition: Schema.optional(Schema.NullOr(NonNegativeInt)),
-  /** How to read the rest of cut-off items; present only when an item has `textTruncated`. */
+  /** Pointer to the omitted shared parent prefix when reading a forked thread delta-only. */
+  forkPrefix: Schema.optional(OrchestratorMcpThreadForkPrefix),
+  /** Compact summaries of child/ephemeral forks branched from this thread, newest first. */
+  childForks: Schema.optional(Schema.Array(OrchestratorMcpThreadChildFork)),
+  /** Total number of matching child forks when childForks is returned. */
+  totalForkCount: Schema.optional(NonNegativeInt),
+  /** How to read the rest of cut-off items or an omitted fork prefix. */
   note: Schema.optional(Schema.String),
 });
 export type OrchestratorMcpThreadReadResult = typeof OrchestratorMcpThreadReadResult.Type;

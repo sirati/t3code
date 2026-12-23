@@ -399,6 +399,7 @@ const cleanupFixture = (
       include: ((worktree: string) => boolean) | undefined;
     }> = [];
     let snapshotReads = 0;
+    let ephemeralForkCompactions = 0;
     let terminals: TerminalSummary[] = [];
     let taskFolders: Pick<TaskFolders.TaskFolders["Service"], "find" | "remove"> = {
       find: () => Effect.succeed(null),
@@ -472,6 +473,16 @@ const cleanupFixture = (
           Effect.sync(() => threads.find((thread) => thread.id === threadId) ?? null),
         findThread: (threadId: ThreadId) =>
           Effect.sync(() => threads.find((thread) => thread.id === threadId) ?? null),
+        compactEphemeralForkHandoffs: () =>
+          Effect.sync(() => {
+            ephemeralForkCompactions++;
+            return {
+              compactedHandoffCount: 0,
+              compactedTurnItemCount: 0,
+              compactedThreadCount: 0,
+              bytesSaved: 0,
+            };
+          }),
       } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         getShellSnapshot: (input?: { threadIds?: ReadonlyArray<ThreadId> }) =>
@@ -701,6 +712,7 @@ const cleanupFixture = (
       fullStatusCalls: () => fullStatusCalls,
       statusCommands: () => statusCommands,
       snapshotReads: () => snapshotReads,
+      ephemeralForkCompactions: () => ephemeralForkCompactions,
       sessionLiveChecks: () => sessionLiveChecks,
       activate: (domainEvents: Stream.Stream<OrchestrationV2DomainEvent>) => {
         events = domainEvents;
@@ -4065,6 +4077,35 @@ describe("settled worktree rechecks", () => {
             "Thread activity or shared worktree changed since check",
           );
           expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+        }),
+      ),
+  );
+});
+
+describe("ephemeral fork retention during storage cleanup sweeps", () => {
+  it.effect(
+    "runs redundant prefix handoff compaction during sweeps while retaining archived ephemeral forks",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture();
+          const archivedEphemeralFork = shell({
+            id: ThreadId.make("postbox-triage:msg-retained"),
+            title: "[Postbox Triage] Retained",
+            lineage: {
+              rootThreadId: ThreadId.make("thread-parent"),
+              parentThreadId: ThreadId.make("thread-parent"),
+              relationshipToParent: "fork",
+              sideChat: true,
+            },
+            archivedAt: at(-15 * DAY_MS),
+            settledOverride: "settled",
+            settledAt: at(-15 * DAY_MS),
+          });
+          fixture.setThreads([archivedEphemeralFork]);
+          yield* fixture.service.runNow;
+          expect(fixture.ephemeralForkCompactions()).toBe(1);
         }),
       ),
   );

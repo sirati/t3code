@@ -2940,6 +2940,20 @@ const make = Effect.gen(function* () {
     yield* cleanCheckpointRefs().pipe(
       Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
     );
+    // Keep settled/archived ephemeral forks queryable as lightweight delta-only records by
+    // stripping only redundant copied prefix handoff blobs, never deleting their SQLite rows.
+    if (projections.compactEphemeralForkHandoffs !== undefined) {
+      yield* projections.compactEphemeralForkHandoffs().pipe(
+        Effect.tap((compacted) =>
+          compacted.compactedHandoffCount > 0
+            ? Effect.logInfo("storage cleanup compacted ephemeral fork prefix handoffs", compacted)
+            : Effect.void,
+        ),
+        Effect.catch((cause) =>
+          Effect.logWarning("ephemeral fork prefix handoff compaction failed", { cause }),
+        ),
+      );
+    }
     yield* retryLeftovers(entries).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {

@@ -1516,6 +1516,10 @@ export const OrchestrationV2ContextHandoff = Schema.Struct({
     }),
   ),
   detailInTurnItem: Schema.optional(Schema.Literal(true)),
+  /** Set once redundant prefix text/history has been replaced with a compact source pointer. */
+  compactedPrefixPointer: Schema.optional(Schema.Literal(true)),
+  sourceThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  sourceRunId: Schema.optional(Schema.NullOr(RunId)),
   createdByProviderInstanceId: Schema.NullOr(ProviderInstanceId),
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,

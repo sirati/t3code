@@ -244,6 +244,9 @@ import {
   isSnoozed,
   threadShellFromProjection,
   ProjectionStoreV2,
+  type ProjectionChildForksResult,
+  type ProjectionEphemeralForkCompactionResult,
+  type ProjectionForkPrefixInfo,
   type ProjectionRecordField,
   type ProjectionTimelinePage,
   type ProjectionTimelinePageOptions,
@@ -256,6 +259,15 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
+import {
+  compactForkPrefixHandoff,
+  compactForkPrefixHandoffTurnItem,
+  forkParentThreadId,
+  forkSourceRunId,
+  isEphemeralForkThread,
+  isForkedThread,
+  isRedundantForkPrefixHandoff,
+} from "./ephemeralForkRetention.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -622,6 +634,16 @@ export interface OrchestratorV2Shape {
     threadId: ThreadId,
     options: ProjectionTimelinePageOptions,
   ) => Effect.Effect<ProjectionTimelinePage, OrchestratorProjectionError>;
+  readonly getForkPrefixInfo?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ProjectionForkPrefixInfo | null, OrchestratorProjectionError>;
+  readonly listChildForks?: (
+    parentThreadId: ThreadId,
+    options?: { readonly limit?: number; readonly includeArchived?: boolean },
+  ) => Effect.Effect<ProjectionChildForksResult, OrchestratorProjectionError>;
+  readonly compactEphemeralForkHandoffs?: (options?: {
+    readonly threadId?: ThreadId;
+  }) => Effect.Effect<ProjectionEphemeralForkCompactionResult, OrchestratorProjectionError>;
   readonly getMessageCount: (threadId: ThreadId) => Effect.Effect<number, OrchestratorV2Error>;
   readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, OrchestratorV2Error>;
   readonly getMessagesById: (
@@ -7062,6 +7084,70 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (command.type === "thread.archive" || command.type === "thread.settle") {
       yield* closePendingLinkRequests({ command, events, threadId: command.threadId, now });
+      if (isForkedThread(updatedThread)) {
+        const compactionRecords = yield* projectionStore
+          .getThreadRecords(
+            command.threadId,
+            ["runs", "messages", "contextHandoffs", "turnItems"],
+            {
+              messageRoles: ["user"],
+              turnItemTypes: ["handoff"],
+            },
+          )
+          .pipe(Effect.orElseSucceed(() => null));
+        if (compactionRecords !== null) {
+          const hasScheduledTask = compactionRecords.messages.some(
+            (message) => message.scheduledTaskId !== undefined,
+          );
+          const hasRemainingActiveRun = compactionRecords.runs.some(
+            (run) =>
+              run.status === "starting" ||
+              run.status === "running" ||
+              run.status === "waiting" ||
+              (command.type !== "thread.archive" &&
+                (run.status === "queued" || run.status === "preparing")),
+          );
+          if (isEphemeralForkThread(updatedThread, hasScheduledTask) && !hasRemainingActiveRun) {
+            const sourceThreadId = forkParentThreadId(updatedThread);
+            const sourceRunId = forkSourceRunId(updatedThread);
+            const emitCompactionEvent = emit(events, command);
+            for (const handoff of compactionRecords.contextHandoffs) {
+              if (!isRedundantForkPrefixHandoff(handoff)) continue;
+              const compacted = compactForkPrefixHandoff(handoff, {
+                sourceThreadId,
+                sourceRunId,
+                updatedAt: now,
+              });
+              yield* emitCompactionEvent({
+                type: "context-handoff.updated",
+                threadId: command.threadId,
+                runId: handoff.targetRunId,
+                providerInstanceId: updatedThread.providerInstanceId,
+                occurredAt: now,
+                cleanup: true,
+                payload: compacted,
+              });
+              for (const item of compactionRecords.turnItems) {
+                if (item.type !== "handoff" || item.contextHandoffId !== handoff.id) continue;
+                yield* emitCompactionEvent({
+                  type: "turn-item.updated",
+                  threadId: command.threadId,
+                  ...(item.runId === null ? {} : { runId: item.runId }),
+                  ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+                  providerInstanceId: updatedThread.providerInstanceId,
+                  occurredAt: now,
+                  cleanup: true,
+                  payload: compactForkPrefixHandoffTurnItem(item, {
+                    sourceThreadId,
+                    sourceRunId,
+                    updatedAt: now,
+                  }),
+                });
+              }
+            }
+          }
+        }
+      }
     }
 
     if (liveSessions.length > 0) {
@@ -21882,6 +21968,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getTimelinePage(threadId, options)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
     }),
+    getForkPrefixInfo: Effect.fn("OrchestratorV2.getForkPrefixInfo")(function (threadId) {
+      if (projectionStore.getForkPrefixInfo === undefined) return Effect.succeed(null);
+      return projectionStore
+        .getForkPrefixInfo(threadId)
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    }),
+    listChildForks: Effect.fn("OrchestratorV2.listChildForks")(function (parentThreadId, options) {
+      if (projectionStore.listChildForks === undefined) {
+        return Effect.succeed({ forks: [], totalCount: 0 });
+      }
+      return projectionStore
+        .listChildForks(parentThreadId, options)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: parentThreadId, cause }),
+          ),
+        );
+    }),
+    compactEphemeralForkHandoffs: Effect.fn("OrchestratorV2.compactEphemeralForkHandoffs")(
+      function (options) {
+        if (projectionStore.compactEphemeralForkHandoffs === undefined) {
+          return Effect.succeed({
+            compactedHandoffCount: 0,
+            compactedTurnItemCount: 0,
+            compactedThreadCount: 0,
+            bytesSaved: 0,
+          });
+        }
+        return projectionStore.compactEphemeralForkHandoffs(options).pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestratorProjectionError({
+                threadId: options?.threadId ?? ThreadId.make("ephemeral-fork-compaction"),
+                cause,
+              }),
+          ),
+        );
+      },
+    ),
     getMessageCount: Effect.fn("OrchestratorV2.getMessageCount")(function (threadId) {
       return projectionStore
         .getMessageCount(threadId)

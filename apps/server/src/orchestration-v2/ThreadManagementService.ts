@@ -495,6 +495,9 @@ export interface ThreadManagementServiceShape {
     ]
   ) => ReturnType<Orchestrator.OrchestratorV2["Service"]["getThreadHistoryPage"]>;
   readonly getTimelinePage: Orchestrator.OrchestratorV2["Service"]["getTimelinePage"];
+  readonly getForkPrefixInfo?: Orchestrator.OrchestratorV2["Service"]["getForkPrefixInfo"];
+  readonly listChildForks?: Orchestrator.OrchestratorV2["Service"]["listChildForks"];
+  readonly compactEphemeralForkHandoffs?: Orchestrator.OrchestratorV2["Service"]["compactEphemeralForkHandoffs"];
   readonly getMessageCount: Orchestrator.OrchestratorV2["Service"]["getMessageCount"];
   readonly getRunCount: Orchestrator.OrchestratorV2["Service"]["getRunCount"];
   readonly getMessagesById: Orchestrator.OrchestratorV2["Service"]["getMessagesById"];
@@ -3414,6 +3417,31 @@ const make = Effect.gen(function* () {
             withLiveRows(page.items).pipe(Effect.map((items) => ({ ...page, items }))),
           ),
         );
+      },
+    ),
+    getForkPrefixInfo: Effect.fn("ThreadManagementService.getForkPrefixInfo")(function (threadId) {
+      if (orchestrator.getForkPrefixInfo === undefined) return Effect.succeed(null);
+      return orchestrator.getForkPrefixInfo(threadId);
+    }),
+    listChildForks: Effect.fn("ThreadManagementService.listChildForks")(
+      function (parentThreadId, options) {
+        if (orchestrator.listChildForks === undefined) {
+          return Effect.succeed({ forks: [], totalCount: 0 });
+        }
+        return orchestrator.listChildForks(parentThreadId, options);
+      },
+    ),
+    compactEphemeralForkHandoffs: Effect.fn("ThreadManagementService.compactEphemeralForkHandoffs")(
+      function (options) {
+        if (orchestrator.compactEphemeralForkHandoffs === undefined) {
+          return Effect.succeed({
+            compactedHandoffCount: 0,
+            compactedTurnItemCount: 0,
+            compactedThreadCount: 0,
+            bytesSaved: 0,
+          });
+        }
+        return orchestrator.compactEphemeralForkHandoffs(options);
       },
     ),
     getMessageCount: Effect.fn("ThreadManagementService.getMessageCount")(function (threadId) {

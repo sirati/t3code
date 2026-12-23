@@ -33,6 +33,8 @@ use tokio::io::{
 };
 use tokio::net::TcpStream;
 
+use crate::server::UpstreamConnector;
+
 use crate::bulk::{
     BULK_SPOOL_RAM_THRESHOLD, BulkPlane, DEFAULT_BULK_THRESHOLD_BYTES,
     EXPLICIT_SEMANTIC_BULK_THRESHOLD_BYTES, MAX_BULK_OBJECT_BYTES, SpooledBulkSource,
@@ -926,13 +928,10 @@ fn rewrite_prefetch_headers(raw_head: &[u8], body_len: usize) -> Vec<u8> {
 }
 
 async fn fetch_local_upstream_for_prefetch(
-    upstream_addr: SocketAddr,
+    upstream: &UpstreamConnector,
     path: &str,
 ) -> Option<ReconnectPrefetchItem> {
-    let mut tcp = tokio::time::timeout(Duration::from_millis(750), TcpStream::connect(upstream_addr))
-        .await
-        .ok()?
-        .ok()?;
+    let (mut tcp, upstream_addr) = upstream.connect_for_prefetch().await.ok()?;
     let _ = tcp.set_nodelay(true);
     let req_head = format!(
         "GET {path} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n"
@@ -1148,7 +1147,7 @@ pub async fn server_read_reconnect_prefetch_req(
 /// stream back the compact [`ReconnectPrefetchResponse`].
 pub async fn server_write_reconnect_prefetch_resp(
     mut send: quinn::SendStream,
-    upstream_addr: SocketAddr,
+    upstream: UpstreamConnector,
     paths: Vec<String>,
     bulk_max_depth: Option<u8>,
 ) {
@@ -1158,7 +1157,8 @@ pub async fn server_write_reconnect_prefetch_resp(
         if !is_reconnect_prefetch_path_allowed(&path) {
             continue;
         }
-        fetches.spawn(async move { fetch_local_upstream_for_prefetch(upstream_addr, &path).await });
+        let upstream_clone = upstream.clone();
+        fetches.spawn(async move { fetch_local_upstream_for_prefetch(&upstream_clone, &path).await });
     }
     let mut items = Vec::new();
     while let Some(joined) = fetches.join_next().await {
@@ -1613,10 +1613,10 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
 pub async fn handle_server_http_bulk_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-    upstream_addr: SocketAddr,
+    upstream: UpstreamConnector,
     bulk_plane: Option<Arc<BulkPlane>>,
 ) {
-    let Ok(upstream) = TcpStream::connect(upstream_addr).await else {
+    let Ok((upstream, _)) = upstream.connect().await else {
         let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
         let _ = send.finish();
         return;
@@ -2016,13 +2016,14 @@ pub struct BulkBatchResult {
 /// Fetch a single local upstream HTTP resource into a [`SpooledTempFile`] (used by DAG batch
 /// and direct-file server handlers).
 async fn fetch_local_upstream_to_spool(
-    upstream_addr: SocketAddr,
+    upstream: &UpstreamConnector,
     method: &str,
     path: &str,
     headers: &HashMap<String, String>,
     inject_quic_bulk: bool,
 ) -> Result<(u16, Option<String>, SpooledTempFile, u64), String> {
-    let mut tcp = TcpStream::connect(upstream_addr)
+    let (mut tcp, upstream_addr) = upstream
+        .connect()
         .await
         .map_err(|e| format!("upstream connect failed: {e}"))?;
     let _ = tcp.set_nodelay(true);
@@ -2136,7 +2137,7 @@ async fn fetch_local_upstream_to_spool(
 pub async fn handle_server_bulk_batch_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-    upstream_addr: SocketAddr,
+    upstream: UpstreamConnector,
     bulk_plane: Option<Arc<BulkPlane>>,
 ) {
     let Ok(req) = read_json_frame::<BulkBatchRequest>(&mut recv).await else {
@@ -2182,9 +2183,10 @@ pub async fn handle_server_bulk_batch_stream(
     // Fetch all batch items concurrently from local loopback upstream.
     let mut fetches = tokio::task::JoinSet::new();
     for item in req.items {
+        let upstream_clone = upstream.clone();
         fetches.spawn(async move {
             let res = fetch_local_upstream_to_spool(
-                upstream_addr,
+                &upstream_clone,
                 &item.method,
                 &item.path,
                 &item.headers,
@@ -2472,7 +2474,7 @@ pub struct DirectFileUploadResult {
 pub async fn handle_server_direct_file_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-    upstream_addr: SocketAddr,
+    upstream: UpstreamConnector,
     bulk_plane: Option<Arc<BulkPlane>>,
 ) {
     let Ok(mode) = read_u8(&mut recv).await else {
@@ -2491,7 +2493,7 @@ pub async fn handle_server_direct_file_stream(
                 return;
             };
             let priority = BulkPriority(req.priority.min(2));
-            match fetch_local_upstream_to_spool(upstream_addr, "GET", &req.path, &req.headers, true)
+            match fetch_local_upstream_to_spool(&upstream, "GET", &req.path, &req.headers, true)
                 .await
             {
                 Ok((status, content_type, file, len)) if (200..300).contains(&status) => {
@@ -2585,7 +2587,7 @@ pub async fn handle_server_direct_file_stream(
             };
 
             let resp = forward_spooled_upload_to_upstream(
-                upstream_addr,
+                &upstream,
                 &req.method,
                 &req.path,
                 &req.headers,
@@ -2615,14 +2617,15 @@ pub async fn handle_server_direct_file_stream(
 }
 
 async fn forward_spooled_upload_to_upstream(
-    upstream_addr: SocketAddr,
+    upstream: &UpstreamConnector,
     method: &str,
     path: &str,
     headers: &HashMap<String, String>,
     file: &mut SpooledTempFile,
     content_length: u64,
 ) -> Result<(u16, Option<String>), String> {
-    let mut tcp = TcpStream::connect(upstream_addr)
+    let (mut tcp, upstream_addr) = upstream
+        .connect()
         .await
         .map_err(|e| format!("upstream connect failed: {e}"))?;
     let _ = tcp.set_nodelay(true);

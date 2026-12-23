@@ -3147,4 +3147,128 @@ mod tests {
         srv_task.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[tokio::test]
+    async fn detached_quic_bridge_rides_out_upstream_restart_without_dropping_requests() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "t3-quic-detach-handover-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let upstream1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream1_addr = upstream1.local_addr().unwrap();
+        let srv1 = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream1.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngen1",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream1_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Off,
+        )
+        .expect("start server");
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let tunnel = mgr
+            .ensure_tunnel(TunnelEnsureRequest {
+                remote_host: "127.0.0.1".into(),
+                quic_port: server.ready.port,
+                fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+                alpn: Some(DEFAULT_ALPN.into()),
+                redundancy_mode: Some(RedundancyMode::Off),
+                connect_timeout_ms: Some(2_000),
+                direct_fallback_addr: None,
+                disabled_classes: Vec::new(),
+                path_silence_fallback_ms: None,
+                prefetch_paths: Vec::new(),
+            })
+            .await
+            .expect("ensure tunnel");
+        let local_port: u16 = tunnel
+            .local_http_base_url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // Confirm gen1 works over QUIC.
+        {
+            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+                .await
+                .unwrap();
+            tcp.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut raw = Vec::new();
+            tcp.read_to_end(&mut raw).await.unwrap();
+            assert!(String::from_utf8_lossy(&raw).contains("gen1"));
+        }
+
+        // Simulate T3 restart handover: bridge detaches, gen1 stops listening.
+        server.set_detached(true);
+        srv1.abort();
+        let _ = srv1.await;
+
+        // Fire an HTTP request over the surviving QUIC session while upstream is completely down.
+        let req_task = tokio::spawn(async move {
+            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+                .await
+                .unwrap();
+            tcp.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut raw = Vec::new();
+            tcp.read_to_end(&mut raw).await.unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+
+        // Wait 250ms before successor T3 binds and reattaches to the bridge.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let upstream2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream2_addr = upstream2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream2.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngen2",
+                        )
+                        .await;
+                });
+            }
+        });
+        server.set_upstream(upstream2_addr);
+        server.set_detached(false);
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), req_task)
+            .await
+            .expect("request should not time out during handover")
+            .unwrap();
+        assert!(
+            reply.contains("200 OK") && reply.contains("gen2"),
+            "expected gen2 response after handover, got:\n{reply}"
+        );
+
+        mgr.close_all();
+        server.shutdown();
+        srv2.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

@@ -30,7 +30,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -232,7 +234,7 @@ import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
 import * as CloudLink from "./cloud/CloudLink.ts";
 import * as HostEnrollment from "./cloud/HostEnrollment.ts";
 import * as ConnectReachability from "./cloud/ConnectReachability.ts";
-import { pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
+import { pendingServiceUpdateExists, pendingUpdateHandoffExists } from "./cloud/updateHandoff.ts";
 import * as RelayTracing from "./cloud/relayTracing.ts";
 import * as CloudManagedEndpointRuntime from "./cloud/ManagedEndpointRuntime.ts";
 import * as RelayClientLedger from "./cloud/RelayClientLedger.ts";
@@ -1226,10 +1228,23 @@ const layerMakeServer = Layer.unwrap(
               if (typeof address === "string" || !("port" in address)) {
                 return false;
               }
+              const env = yield* HostProcess.Environment;
+              const fs = yield* FileSystem.FileSystem;
+              const path = yield* Path.Path;
+              const keepSessions = env.T3CODE_KEEP_SESSIONS === "1";
+              const keepRouteOnShutdown = keepSessions
+                ? Effect.succeed(true)
+                : pendingUpdateHandoffExists.pipe(
+                    Effect.provideService(ServerConfig.ServerConfig, config),
+                    Effect.provideService(FileSystem.FileSystem, fs),
+                    Effect.provideService(Path.Path, path),
+                    Effect.orElseSucceed(() => false),
+                  );
               return yield* manageTailscaleServe({
                 localPort: address.port,
                 servePort: config.tailscaleServePort,
                 localHost: loopbackUrlHostForAddress(address),
+                keepRouteOnShutdown,
               });
             }).pipe(
               Effect.onExit((exit) =>

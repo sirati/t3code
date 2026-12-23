@@ -344,12 +344,23 @@ export interface SessionKeeperShape {
   readonly keptProviderSessionIds?: () => ReadonlySet<ProviderSessionId>;
   /** Whether this provider session is currently detaching for a smooth restart. */
   readonly isDetaching?: (providerSessionId: ProviderSessionId) => boolean;
+  /** Whether this provider session is being kept alive across the current shutdown handover. */
+  readonly isKeptForShutdown?: (providerSessionId: ProviderSessionId) => boolean;
   /** Live kept sessions discovered on startup that still need reattachment. */
   readonly takePendingResumeSessions?: () => ReadonlyArray<KeptSession>;
+  /** Clears startup kept protection for a single session once reattached and unblocks its thread waiters. */
+  readonly markSessionReattached?: (
+    providerSessionId: ProviderSessionId,
+    threadIds?: ReadonlyArray<ThreadId>,
+  ) => void;
   /** Drops a thread from startup kept protection (e.g. if reattachment failed). */
   readonly forgetKeptThread?: (threadId: ThreadId, providerSessionId?: ProviderSessionId) => void;
   /** Clears startup kept-thread protection once all kept sessions have been reattached. */
   readonly clearStartupKept?: () => void;
+  /** Unblocks any thread waiters without clearing startup kept protection (e.g. on shutdown interrupt). */
+  readonly releasePendingReattachWaiters?: () => void;
+  /** Waits until a thread's background startup reattach completes, or returns immediately if none is pending. */
+  readonly awaitThreadReattached?: (threadId: ThreadId) => Effect.Effect<void>;
   /** MCP credentials saved by the previous server for still-alive kept sessions. */
   readonly keptMcpCredentials?: () => ReadonlyArray<PersistedMcpCredential>;
   /** Starts a legacy continuation run for each session kept by the previous server. */
@@ -496,8 +507,41 @@ const make = Effect.gen(function* () {
   const awaitingTurn = new Map<ProviderSessionId, Promise<void>>();
   const startupKeptThreads = new Set<ThreadId>();
   const startupKeptSessionIds = new Set<ProviderSessionId>();
+  const startupThreadsBySession = new Map<ProviderSessionId, Set<ThreadId>>();
+  const pendingReattachByThread = new Map<
+    ThreadId,
+    { readonly promise: Promise<void>; readonly resolve: () => void }
+  >();
   const shutdownKeptThreads = new Set<ThreadId>();
   const shutdownKeptSessionIds = new Set<ProviderSessionId>();
+
+  const registerPendingReattachThread = (threadId: ThreadId) => {
+    if (pendingReattachByThread.has(threadId)) return;
+    let resolve = () => {};
+    const promise = new Promise<void>((res) => {
+      resolve = res;
+    });
+    pendingReattachByThread.set(threadId, { promise, resolve });
+  };
+  const resolvePendingReattachThread = (threadId: ThreadId) => {
+    const entry = pendingReattachByThread.get(threadId);
+    if (entry === undefined) return;
+    pendingReattachByThread.delete(threadId);
+    entry.resolve();
+  };
+  const releasePendingReattachWaiters = () => {
+    for (const entry of pendingReattachByThread.values()) {
+      entry.resolve();
+    }
+    pendingReattachByThread.clear();
+  };
+  const clearStartupThreadIfUnreferenced = (threadId: ThreadId) => {
+    for (const threads of startupThreadsBySession.values()) {
+      if (threads.has(threadId)) return;
+    }
+    startupKeptThreads.delete(threadId);
+    resolvePendingReattachThread(threadId);
+  };
 
   // Sessions the previous server kept wait here; keepers nobody recorded end like on a restart.
   if (keeperPath !== undefined) {
@@ -513,7 +557,9 @@ const make = Effect.gen(function* () {
           kept.set(session.providerSessionId, session);
           pendingResume.set(session.providerSessionId, session);
           startupKeptSessionIds.add(session.providerSessionId);
-          for (const threadId of keptSessionThreadIds(session)) {
+          const sessionThreads = new Set(keptSessionThreadIds(session));
+          startupThreadsBySession.set(session.providerSessionId, sessionThreads);
+          for (const threadId of sessionThreads) {
             startupKeptThreads.add(threadId);
           }
           recorded.add(session.socket);
@@ -696,6 +742,7 @@ const make = Effect.gen(function* () {
     },
     peekReattach: (providerSessionId) => kept.get(providerSessionId),
     detachBusy: Effect.gen(function* () {
+      releasePendingReattachWaiters();
       if (keeperPath === undefined) return new Set<ThreadId>();
       detachBusyNow();
       const detached = yield* Effect.forEach([...detaching.values()], recordDetached, {
@@ -721,10 +768,28 @@ const make = Effect.gen(function* () {
     keptThreadIds: () => new Set([...startupKeptThreads, ...shutdownKeptThreads]),
     keptProviderSessionIds: () => new Set([...startupKeptSessionIds, ...shutdownKeptSessionIds]),
     isDetaching: (providerSessionId) => detaching.has(providerSessionId),
+    isKeptForShutdown: (providerSessionId) =>
+      detaching.has(providerSessionId) || shutdownKeptSessionIds.has(providerSessionId),
     takePendingResumeSessions: () => {
       const list = [...pendingResume.values()];
       pendingResume.clear();
+      for (const session of list) {
+        const sessionThreads = keptSessionThreadIds(session);
+        startupThreadsBySession.set(session.providerSessionId, new Set(sessionThreads));
+        for (const threadId of sessionThreads) {
+          registerPendingReattachThread(threadId);
+        }
+      }
       return list;
+    },
+    markSessionReattached: (providerSessionId, threadIds) => {
+      startupKeptSessionIds.delete(providerSessionId);
+      const tracked = startupThreadsBySession.get(providerSessionId);
+      startupThreadsBySession.delete(providerSessionId);
+      const toCheck = new Set<ThreadId>([...(tracked ?? []), ...(threadIds ?? [])]);
+      for (const threadId of toCheck) {
+        clearStartupThreadIfUnreferenced(threadId);
+      }
     },
     forgetKeptThread: (threadId, providerSessionId) => {
       startupKeptThreads.delete(threadId);
@@ -732,12 +797,29 @@ const make = Effect.gen(function* () {
         startupKeptSessionIds.delete(providerSessionId);
         kept.delete(providerSessionId);
         pendingResume.delete(providerSessionId);
+        const tracked = startupThreadsBySession.get(providerSessionId);
+        if (tracked !== undefined) {
+          tracked.delete(threadId);
+          if (tracked.size === 0) {
+            startupThreadsBySession.delete(providerSessionId);
+          }
+        }
       }
+      resolvePendingReattachThread(threadId);
     },
     clearStartupKept: () => {
       startupKeptThreads.clear();
       startupKeptSessionIds.clear();
+      startupThreadsBySession.clear();
+      releasePendingReattachWaiters();
     },
+    releasePendingReattachWaiters,
+    awaitThreadReattached: Effect.fn("SessionKeeper.awaitThreadReattached")(function* (threadId) {
+      const entry = pendingReattachByThread.get(threadId);
+      if (entry !== undefined) {
+        yield* Effect.promise(() => entry.promise);
+      }
+    }),
     keptMcpCredentials: () => keptCredentials,
     holdReattached: (providerSessionId, nativeTurnIds, consumers, options) => {
       let release = () => {};

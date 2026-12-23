@@ -12,7 +12,6 @@
 //!   stalls Chromium's capture window.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,10 +19,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::semantic::TransportClass;
+use crate::server::UpstreamConnector;
 
 pub const VIDEO_DATAGRAM_MAGIC: [u8; 2] = *b"TV";
 pub const VIDEO_DATAGRAM_HEADER_LEN: usize = 19;
@@ -716,7 +715,7 @@ pub async fn handle_server_preview_video_stream(
     conn: quinn::Connection,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
-    upstream_addr: SocketAddr,
+    upstream: UpstreamConnector,
     metrics: Arc<PreviewVideoMetricsAtomic>,
 ) {
     let _ = send.set_priority(TransportClass::Terminal.quic_stream_priority());
@@ -739,7 +738,7 @@ pub async fn handle_server_preview_video_stream(
         return;
     }
 
-    let Ok(mut upstream) = TcpStream::connect(upstream_addr).await else {
+    let Ok((mut upstream, _)) = upstream.connect().await else {
         let _ = send.finish();
         return;
     };

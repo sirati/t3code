@@ -3696,6 +3696,9 @@ export const layer: Layer.Layer<
           startingRun = run;
         };
         return yield* Effect.gen(function* () {
+          if (sessionKeeper?.awaitThreadReattached !== undefined) {
+            yield* sessionKeeper.awaitThreadReattached(input.threadId);
+          }
           // Storage cleanup removes worktrees under the same lease. Only startup
           // holds it; the provider turn runs after it is released.
           let { thread } = yield* projectionStore.getThreadRecords(input.threadId, []);
@@ -3857,19 +3860,14 @@ export const layer: Layer.Layer<
 
       for (const consumer of consumers) {
         const outcome = yield* Effect.gen(function* () {
-          const projection = yield* projectionStore.getThreadRecords(consumer.threadId, [
+          // Load only lightweight routing records first so idle threads never hydrate full
+          // turn-item histories (which can contain tens of thousands of rows per thread).
+          const baseProjection = yield* projectionStore.getThreadRecords(consumer.threadId, [
             "runs",
-            "attempts",
-            "nodes",
             "providerSessions",
             "providerThreads",
-            "providerTurns",
-            "messages",
-            "checkpointScopes",
-            "subagents",
-            "turnItems",
           ]);
-          const providerThread = projection.providerThreads.find(
+          const providerThread = baseProjection.providerThreads.find(
             (candidate) => candidate.id === consumer.providerThreadId,
           );
           if (providerThread === undefined || providerThread.providerSessionId === null) {
@@ -3878,17 +3876,17 @@ export const layer: Layer.Layer<
           const activeRun =
             (consumer.runId === undefined
               ? undefined
-              : projection.runs.find(
+              : baseProjection.runs.find(
                   (candidate) => candidate.id === consumer.runId && candidate.status === "running",
                 )) ??
             (keptSession.continueRun
-              ? projection.runs.findLast(
+              ? baseProjection.runs.findLast(
                   (candidate) =>
                     candidate.providerThreadId === providerThread.id &&
                     candidate.status === "running",
                 )
               : undefined);
-          const existingSessionProjection = projection.providerSessions.find(
+          const existingSessionProjection = baseProjection.providerSessions.find(
             (candidate) => candidate.id === keptSession.providerSessionId,
           );
 
@@ -3899,16 +3897,17 @@ export const layer: Layer.Layer<
             }
             // Idle between turns with live background work or pending subagents: reattach the
             // session without creating any run or synthetic notification.
-            const latestRun = projection.runs.findLast(
+            const latestRun = baseProjection.runs.findLast(
               (candidate) => candidate.providerThreadId === providerThread.id,
             );
-            const modelSelection = latestRun?.modelSelection ?? projection.thread.modelSelection;
+            const modelSelection =
+              latestRun?.modelSelection ?? baseProjection.thread.modelSelection;
             const resolvedRuntimePolicy = yield* runtimePolicy.resolve({
-              thread: projection.thread,
+              thread: baseProjection.thread,
               modelSelection,
             });
             const session = yield* providerSessions.open({
-              threadId: projection.thread.id,
+              threadId: baseProjection.thread.id,
               providerSessionId: keptSession.providerSessionId,
               modelSelection,
               runtimePolicy: resolvedRuntimePolicy,
@@ -3929,8 +3928,8 @@ export const layer: Layer.Layer<
             if (providerThread.nativeThreadRef !== null) {
               yield* session.resumeThread({
                 providerThread,
-                threadId: projection.thread.id,
-                appThread: projection.thread,
+                threadId: baseProjection.thread.id,
+                appThread: baseProjection.thread,
                 modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
                 importedNativeSession: false,
@@ -3939,6 +3938,27 @@ export const layer: Layer.Layer<
             sessionKeeper?.releaseIdleReattach?.(keptSession.providerSessionId);
             return "idle" as const;
           }
+
+          // Active run reattach only needs the active run's turn items, attempt, and user message.
+          const projection = yield* projectionStore.getThreadRecords(
+            consumer.threadId,
+            [
+              "attempts",
+              "nodes",
+              "providerTurns",
+              "messages",
+              "checkpointScopes",
+              "subagents",
+              "turnItems",
+            ],
+            {
+              ...(activeRun.activeAttemptId === null
+                ? {}
+                : { attemptIds: [activeRun.activeAttemptId] }),
+              messageIds: [activeRun.userMessageId],
+              turnItemRunId: activeRun.id,
+            },
+          );
 
           const rootNode = projection.nodes.find(
             (candidate) => candidate.id === activeRun.rootNodeId,

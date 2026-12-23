@@ -436,9 +436,16 @@ effectIt.effect(
       const startRootRun = vi.fn(() => Effect.void);
       const write = vi.fn(() => Effect.succeed([]));
 
+      const getThreadRecordsCalls: Array<{
+        readonly fields: ReadonlyArray<string> | undefined;
+        readonly filter: unknown;
+      }> = [];
       const layer = makeTurnStartTestLayer({
         name: "active",
-        getThreadRecords: () => Effect.succeed(projection as never),
+        getThreadRecords: (_tid, fields, filter) => {
+          getThreadRecordsCalls.push({ fields: fields as ReadonlyArray<string>, filter });
+          return Effect.succeed(projection as never);
+        },
         getInheritedBackgroundTurnItems: () => Effect.succeed([]),
         write,
         open,
@@ -498,6 +505,14 @@ effectIt.effect(
           }),
         }),
       );
+      const turnItemsCall = getThreadRecordsCalls.find((call) =>
+        call.fields?.includes("turnItems"),
+      );
+      expect(turnItemsCall?.filter).toEqual({
+        attemptIds: [attemptId],
+        messageIds: [userMessageId],
+        turnItemRunId: runId,
+      });
     }),
 );
 
@@ -596,9 +611,15 @@ effectIt.effect(
       const releasedOrphanHold = vi.fn();
       const startRootRun = vi.fn(() => Effect.void);
 
+      const idleRecordFields: Array<ReadonlyArray<string>> = [];
       const layer = makeTurnStartTestLayer({
         name: "misc",
-        getThreadRecords: (tid) => Effect.succeed(projections.get(tid)! as never),
+        getThreadRecords: (tid, fields) => {
+          if (tid === idleThreadId && Array.isArray(fields)) {
+            idleRecordFields.push(fields as ReadonlyArray<string>);
+          }
+          return Effect.succeed(projections.get(tid)! as never);
+        },
         write: () => Effect.succeed([]),
         open: (openInput) =>
           openInput.providerSessionId === failedSessionId
@@ -645,6 +666,7 @@ effectIt.effect(
           }),
         );
         expect(releaseIdleReattach).toHaveBeenCalledWith(idleSessionId);
+        expect(idleRecordFields.some((fields) => fields.includes("turnItems"))).toBe(false);
 
         // 2. Legacy pre-upgrade record (continueRun: true, run already cancelled) falls back cleanly.
         const legacyResult = yield* service.reattachKept!({

@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Spawns and manages the standalone Rust QUIC server daemon (like t3-session-keeper).
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
@@ -61,6 +62,77 @@ function isExecutableFile(candidate: string, platform: NodeJS.Platform): boolean
   }
 }
 
+function resolveExecutableOnPath(
+  executableName: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string | undefined {
+  const pathEnv = env.PATH ?? "";
+  for (const entry of pathEnv.split(NodePath.delimiter)) {
+    if (!entry) continue;
+    const candidate = NodePath.join(entry, executableName);
+    if (isExecutableFile(candidate, platform)) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Resolves `systemd-run` on Linux when a user systemd session (`XDG_RUNTIME_DIR`) is present.
+ * Running `t3-quic-bridge` in its own transient scope under `app.slice` places it outside
+ * `t3code.service`'s cgroup (so `KillMode=mixed` does not `SIGKILL` it on restart) and outside
+ * `app-t3code.slice` (so agent CPU throttling and leftover-agent cleanup do not affect it).
+ */
+export function resolveSystemdRunPath(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (platform !== "linux") return undefined;
+  if (!env.XDG_RUNTIME_DIR?.trim()) return undefined;
+  return resolveExecutableOnPath("systemd-run", env, platform);
+}
+
+export interface BridgeSpawnSpec {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly scoped: boolean;
+}
+
+export function buildBridgeSpawnSpec(input: {
+  readonly binaryPath: string;
+  readonly childArgs: ReadonlyArray<string>;
+  readonly env: NodeJS.ProcessEnv;
+  readonly platform: NodeJS.Platform;
+  readonly useSystemdScope?: boolean;
+  readonly unitSuffix?: string;
+}): BridgeSpawnSpec {
+  const systemdRun =
+    input.useSystemdScope === false ? undefined : resolveSystemdRunPath(input.env, input.platform);
+  if (systemdRun !== undefined) {
+    const suffix = input.unitSuffix ?? NodeCrypto.randomUUID().slice(0, 8);
+    return {
+      command: systemdRun,
+      args: [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        `--unit=t3code-quic-bridge-${suffix}.scope`,
+        "--slice=app.slice",
+        "--property=TimeoutStopSec=10s",
+        "--",
+        input.binaryPath,
+        ...input.childArgs,
+      ],
+      scoped: true,
+    };
+  }
+  return {
+    command: input.binaryPath,
+    args: input.childArgs,
+    scoped: false,
+  };
+}
+
 function resolveQuicBridgeBinaryPath(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
@@ -79,13 +151,7 @@ function resolveQuicBridgeBinaryPath(
   for (const candidate of repoRootCandidates) {
     if (isExecutableFile(candidate, platform)) return candidate;
   }
-  const pathEnv = env.PATH ?? "";
-  for (const entry of pathEnv.split(NodePath.delimiter)) {
-    if (!entry) continue;
-    const candidate = NodePath.join(entry, exe);
-    if (isExecutableFile(candidate, platform)) return candidate;
-  }
-  return undefined;
+  return resolveExecutableOnPath(exe, env, platform);
 }
 
 /**
@@ -159,14 +225,25 @@ function sendControlLine(proc: NodeChildProcess.ChildProcess, payload: unknown):
   }
 }
 
-function detachForHandover(proc: NodeChildProcess.ChildProcess): void {
-  sendControlLine(proc, { type: "detach" });
-  try {
-    proc.stdin?.end();
-  } catch {
-    // Ignore already-closed stdin.
-  }
-  proc.unref();
+const DETACH_CONTROL_LINE = '{"type":"detach"}\n';
+
+function detachForHandover(proc: NodeChildProcess.ChildProcess): Effect.Effect<void> {
+  return Effect.callback<void>((resume) => {
+    try {
+      if (proc.stdin && !proc.stdin.destroyed && proc.exitCode === null) {
+        proc.stdin.write(DETACH_CONTROL_LINE);
+        proc.stdin.end(() => resume(Effect.void));
+        return;
+      }
+    } catch {
+      // Ignore already-closed stdin.
+    }
+    resume(Effect.void);
+  }).pipe(
+    Effect.timeoutOption("200 millis"),
+    Effect.ensuring(Effect.sync(() => proc.unref())),
+    Effect.asVoid,
+  );
 }
 
 function stopChildProcess(proc: NodeChildProcess.ChildProcess): void {
@@ -238,73 +315,102 @@ const make = Effect.gen(function* () {
       redundancyMode,
     ];
 
-    const child = yield* Effect.acquireRelease(
-      Effect.sync(() =>
-        NodeChildProcess.spawn(binaryPath, childArgs, {
+    const awaitServerReady = (proc: NodeChildProcess.ChildProcess) =>
+      Effect.callback<ServerReadyMessage | undefined>((resume) => {
+        let settled = false;
+        let stdoutBuffer = "";
+        const finish = (value: ServerReadyMessage | undefined) => {
+          if (settled) return;
+          settled = true;
+          resume(Effect.succeed(value));
+        };
+
+        const onData = (chunk: string) => {
+          stdoutBuffer += chunk;
+          let newlineIdx = stdoutBuffer.indexOf("\n");
+          while (newlineIdx !== -1) {
+            const line = stdoutBuffer.slice(0, newlineIdx).trim();
+            stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
+            const parsed = parseServerReadyLine(line);
+            if (parsed !== undefined) {
+              finish(parsed);
+              return;
+            }
+            newlineIdx = stdoutBuffer.indexOf("\n");
+          }
+        };
+        const onStop = () => finish(undefined);
+
+        proc.stdout?.setEncoding("utf8");
+        proc.stdout?.on("data", onData);
+        proc.on("error", onStop);
+        proc.on("exit", onStop);
+
+        return Effect.sync(() => {
+          proc.stdout?.off("data", onData);
+          proc.off("error", onStop);
+          proc.off("exit", onStop);
+        });
+      }).pipe(Effect.timeoutOption("5 seconds"));
+
+    let activeChild: NodeChildProcess.ChildProcess | undefined;
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function* () {
+        const proc = activeChild;
+        activeChild = undefined;
+        if (proc === undefined) return;
+        const updating = yield* pendingUpdateHandoffExists.pipe(Effect.orElseSucceed(() => false));
+        if (platform !== "win32" && (updating || keepAliveAcrossRestarts)) {
+          // Handover mode: keep UDP socket & active QUIC connections alive for the successor T3 server.
+          yield* detachForHandover(proc);
+          return;
+        }
+        yield* Effect.sync(() => stopChildProcess(proc));
+      }),
+    );
+
+    const trySpawn = Effect.fn("QuicBridgeServer.trySpawn")(function* (useSystemdScope: boolean) {
+      const spec = buildBridgeSpawnSpec({
+        binaryPath,
+        childArgs,
+        env,
+        platform,
+        useSystemdScope,
+      });
+      const proc = yield* Effect.sync(() => {
+        const spawned = NodeChildProcess.spawn(spec.command, spec.args, {
           stdio: ["pipe", "pipe", "pipe"],
           detached: platform !== "win32",
           windowsHide: true,
-        }),
-      ),
-      (proc) =>
-        Effect.gen(function* () {
-          const updating = yield* pendingUpdateHandoffExists.pipe(
-            Effect.orElseSucceed(() => false),
-          );
-          if (platform !== "win32" && (updating || keepAliveAcrossRestarts)) {
-            // Handover mode: keep UDP socket & active QUIC connections alive for the successor T3 server.
-            yield* Effect.sync(() => detachForHandover(proc));
-            return;
-          }
-          yield* Effect.sync(() => stopChildProcess(proc));
-        }),
-    );
-
-    const readyOption = yield* Effect.callback<ServerReadyMessage | undefined>((resume) => {
-      let settled = false;
-      let stdoutBuffer = "";
-      const finish = (value: ServerReadyMessage | undefined) => {
-        if (settled) return;
-        settled = true;
-        resume(Effect.succeed(value));
-      };
-
-      const onData = (chunk: string) => {
-        stdoutBuffer += chunk;
-        let newlineIdx = stdoutBuffer.indexOf("\n");
-        while (newlineIdx !== -1) {
-          const line = stdoutBuffer.slice(0, newlineIdx).trim();
-          stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
-          const parsed = parseServerReadyLine(line);
-          if (parsed !== undefined) {
-            finish(parsed);
-            return;
-          }
-          newlineIdx = stdoutBuffer.indexOf("\n");
-        }
-      };
-      const onStop = () => finish(undefined);
-
-      child.stdout?.setEncoding("utf8");
-      child.stdout?.on("data", onData);
-      child.on("error", onStop);
-      child.on("exit", onStop);
-
-      return Effect.sync(() => {
-        child.stdout?.off("data", onData);
-        child.off("error", onStop);
-        child.off("exit", onStop);
+        });
+        activeChild = spawned;
+        return spawned;
       });
-    }).pipe(Effect.timeoutOption("5 seconds"));
+      const ready = Option.getOrUndefined(yield* awaitServerReady(proc));
+      if (ready !== undefined) {
+        return { child: proc, ready, scoped: spec.scoped };
+      }
+      if (activeChild === proc) activeChild = undefined;
+      yield* Effect.sync(() => stopChildProcess(proc));
+      return { child: undefined, ready: undefined, scoped: spec.scoped };
+    });
 
-    const ready = Option.getOrUndefined(readyOption);
-    if (ready === undefined) {
+    let started = yield* trySpawn(true);
+    if (started.ready === undefined && started.scoped) {
+      yield* Effect.logDebug(
+        "systemd-run scope unavailable for QUIC bridge; retrying with direct spawn.",
+      );
+      started = yield* trySpawn(false);
+    }
+
+    if (started.ready === undefined || started.child === undefined) {
       yield* Effect.logWarning(
         "QUIC flaky-link bridge did not become ready; falling back to TCP only.",
       );
-      yield* Effect.sync(() => stopChildProcess(child));
       return;
     }
+
+    const { child, ready, scoped } = started;
 
     yield* Ref.set(advertisedRef, {
       port: ready.port,
@@ -328,6 +434,7 @@ const make = Effect.gen(function* () {
         port: ready.port,
         alpn: ready.alpn,
         adaptiveRedundancy: ready.adaptiveRedundancy,
+        scoped,
       },
     );
   });

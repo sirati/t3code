@@ -700,7 +700,9 @@ export const layerWithOptions = (
       );
       const isKeptOrDetaching = (providerSessionId: ProviderSessionId) =>
         sessionKeeper?.isDetaching?.(providerSessionId) === true ||
-        sessionKeeper?.keptProviderSessionIds?.().has(providerSessionId) === true;
+        (sessionKeeper?.isKeptForShutdown !== undefined
+          ? sessionKeeper.isKeptForShutdown(providerSessionId)
+          : sessionKeeper?.keptProviderSessionIds?.().has(providerSessionId) === true);
       // Group signals stop providers before restart capture; drop post-signal events so recovery owns that state.
       const shutdownSignal = { received: false };
       const onShutdownSignal = () => {

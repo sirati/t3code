@@ -109,6 +109,7 @@ async fn try_reattach_existing(
     let mut line = serde_json::to_string(&attach).ok()?;
     line.push('\n');
     write_half.write_all(line.as_bytes()).await.ok()?;
+    write_half.flush().await.ok()?;
 
     let mut reader = BufReader::new(read_half).lines();
     let reply = tokio::time::timeout(Duration::from_secs(3), reader.next_line())
@@ -137,6 +138,7 @@ async fn try_reattach_existing(
                         if write_half.write_all(format!("{trimmed}\n").as_bytes()).await.is_err() {
                             break;
                         }
+                        let _ = write_half.flush().await;
                         if matches!(
                             serde_json::from_str::<ControlCommand>(trimmed),
                             Ok(ControlCommand::Detach | ControlCommand::Shutdown)
@@ -146,6 +148,7 @@ async fn try_reattach_existing(
                     }
                     Ok(None) | Err(_) => {
                         let _ = write_half.write_all(b"{\"type\":\"shutdown\"}\n").await;
+                        let _ = write_half.flush().await;
                         break;
                     }
                 }
@@ -159,6 +162,7 @@ async fn try_reattach_existing(
             } => {
                 // SIGUSR1 mirrors t3-session-keeper: detach for T3 update handover.
                 let _ = write_half.write_all(b"{\"type\":\"detach\"}\n").await;
+                let _ = write_half.flush().await;
                 break;
             }
             _ = async {
@@ -169,6 +173,7 @@ async fn try_reattach_existing(
                 }
             } => {
                 let _ = write_half.write_all(b"{\"type\":\"shutdown\"}\n").await;
+                let _ = write_half.flush().await;
                 break;
             }
         }
@@ -250,6 +255,7 @@ async fn run_server(args: &[String]) -> Result<(), String> {
                                 {
                                     reply.push('\n');
                                     let _ = w.write_all(reply.as_bytes()).await;
+                                    let _ = w.flush().await;
                                 }
                             }
                         });
@@ -338,6 +344,7 @@ async fn run_server(args: &[String]) -> Result<(), String> {
                 match *sig_rx.borrow() {
                     1 => {
                         detached = true;
+                        handle.set_detached(true);
                         detach_deadline.as_mut().reset(tokio::time::Instant::now() + DETACH_GRACE_PERIOD);
                     }
                     2 => break,
@@ -357,6 +364,7 @@ async fn run_server(args: &[String]) -> Result<(), String> {
                             handle.set_redundancy_mode(m);
                         }
                         detached = false;
+                        handle.set_detached(false);
                     }
                     ControlCommand::SetUpstream { upstream } => {
                         if let Ok(addr) = upstream.parse::<SocketAddr>() {
@@ -368,6 +376,7 @@ async fn run_server(args: &[String]) -> Result<(), String> {
                     }
                     ControlCommand::Detach => {
                         detached = true;
+                        handle.set_detached(true);
                         detach_deadline.as_mut().reset(tokio::time::Instant::now() + DETACH_GRACE_PERIOD);
                     }
                     ControlCommand::Shutdown => {

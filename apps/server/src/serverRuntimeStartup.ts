@@ -525,6 +525,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const commandGate = yield* makeCommandGate;
   const httpListening = yield* Deferred.make<void>();
   const effectWorkerFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
+  const reattachKeptFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
@@ -536,6 +537,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           cause: "Server runtime is shutting down.",
         }),
       );
+      const reattachFiber = yield* Ref.getAndSet(reattachKeptFiber, null);
+      if (reattachFiber !== null) {
+        yield* Fiber.interrupt(reattachFiber).pipe(Effect.ignore);
+      }
       // Before anything stops or interrupts turns: busy sessions keep running in their keepers.
       if (sessionKeeper !== undefined) yield* sessionKeeper.detachBusy;
       const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
@@ -611,6 +616,105 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         },
       });
     }
+    const reattachSingleKeptSession = Effect.fn("ServerRuntimeStartup.reattachKeptSession")(
+      function* (
+        keeper: SessionKeeper.SessionKeeperShape,
+        reattach: NonNullable<
+          ProviderTurnStartService.ProviderTurnStartServiceV2Shape["reattachKept"]
+        >,
+        keptSession: SessionKeeper.KeptSession,
+      ) {
+        const result = yield* reattach(keptSession).pipe(Effect.timeoutOption("30 seconds"));
+        const allSessionThreads =
+          keptSession.consumers !== undefined && keptSession.consumers.length > 0
+            ? keptSession.consumers.map((consumer) => consumer.threadId)
+            : [keptSession.threadId];
+        const fallbackFailedThreads = Option.isSome(result)
+          ? result.value.failedThreadIds
+          : allSessionThreads;
+        const legacyConsumers = Option.isSome(result) ? result.value.legacyFallbackConsumers : [];
+        if (Option.isNone(result)) {
+          yield* Effect.logWarning("Timed out reattaching kept provider session", {
+            providerSessionId: keptSession.providerSessionId,
+            threadIds: fallbackFailedThreads,
+          });
+        } else if (
+          result.value.adoptedThreadIds.length > 0 ||
+          result.value.reattachedIdleThreadIds.length > 0
+        ) {
+          yield* Effect.logInfo("Reattached kept provider session in place", {
+            providerSessionId: keptSession.providerSessionId,
+            adoptedThreadIds: result.value.adoptedThreadIds,
+            reattachedIdleThreadIds: result.value.reattachedIdleThreadIds,
+          });
+        }
+        for (const threadId of fallbackFailedThreads) {
+          keeper.forgetKeptThread?.(threadId, keptSession.providerSessionId);
+          if (providerRuntimeRecovery.reconcileThread !== undefined) {
+            yield* providerRuntimeRecovery
+              .reconcileThread(threadId, "startup")
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning(
+                    "Failed fallback recovery after kept session reattach failure",
+                    { threadId, cause: Cause.pretty(cause) },
+                  ),
+                ),
+              );
+          }
+        }
+        for (const legacy of legacyConsumers) {
+          if (keeper.offerLegacyContinuation !== undefined) {
+            yield* keeper.offerLegacyContinuation(legacy);
+          }
+        }
+        // Release per-session startup kept protection and unblock waiters for this session's threads.
+        keeper.markSessionReattached?.(keptSession.providerSessionId, allSessionThreads);
+      },
+    );
+
+    const scheduleKeptSessionReattach = Effect.gen(function* () {
+      if (sessionKeeper === undefined) return;
+      const reattach = providerTurnStart?.reattachKept;
+      if (reattach === undefined) {
+        const fiber = yield* runStartupPhase(
+          "orchestration-v2.kept-sessions.resume",
+          sessionKeeper.resumeKept.pipe(
+            Effect.andThen(Effect.sync(() => sessionKeeper.clearStartupKept?.())),
+            Effect.onInterrupt(() =>
+              Effect.sync(() => sessionKeeper.releasePendingReattachWaiters?.()),
+            ),
+            Effect.ensuring(Ref.set(reattachKeptFiber, null)),
+          ),
+        ).pipe(forkParkedFiber);
+        yield* Ref.set(reattachKeptFiber, fiber);
+        return;
+      }
+      // Claim pending sessions synchronously before activation/command readiness so per-thread
+      // reattach gates are armed before any client command or effect worker runs, while HTTP/WS
+      // and Tailscale Serve activate immediately without waiting for slow provider reattaches.
+      const keptSessions = sessionKeeper.takePendingResumeSessions?.() ?? [];
+      if (keptSessions.length === 0) {
+        sessionKeeper.clearStartupKept?.();
+        return;
+      }
+      const fiber = yield* runStartupPhase(
+        "orchestration-v2.kept-sessions.reattach",
+        Effect.forEach(
+          keptSessions,
+          (keptSession) => reattachSingleKeptSession(sessionKeeper, reattach, keptSession),
+          { concurrency: 8, discard: true },
+        ).pipe(
+          Effect.andThen(Effect.sync(() => sessionKeeper.clearStartupKept?.())),
+          Effect.onInterrupt(() =>
+            Effect.sync(() => sessionKeeper.releasePendingReattachWaiters?.()),
+          ),
+          Effect.ensuring(Ref.set(reattachKeptFiber, null)),
+        ),
+      ).pipe(forkParkedFiber);
+      yield* Ref.set(reattachKeptFiber, fiber);
+    });
+
     const { recovery, bootstrap: bootstrapTargets } = yield* runOrderedV2StartupPhases({
       importLegacyShells: runStartupPhase(
         "orchestration-v2.legacy-v1.import-shells",
@@ -624,76 +728,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       ),
       recover: runStartupPhase(
         "orchestration-v2.recovery",
-        providerRuntimeRecovery.recover.pipe(
-          Effect.tap(() => {
-            if (sessionKeeper === undefined) return Effect.void;
-            const reattach = providerTurnStart?.reattachKept;
-            if (reattach === undefined) {
-              return sessionKeeper.resumeKept.pipe(
-                Effect.ensuring(Effect.sync(() => sessionKeeper.clearStartupKept?.())),
-              );
-            }
-            const keptSessions = sessionKeeper.takePendingResumeSessions?.() ?? [];
-            if (keptSessions.length === 0) {
-              return Effect.sync(() => sessionKeeper.clearStartupKept?.());
-            }
-            return Effect.forEach(
-              keptSessions,
-              (keptSession) =>
-                reattach(keptSession).pipe(
-                  Effect.timeoutOption("30 seconds"),
-                  Effect.flatMap((result) => {
-                    const fallbackFailedThreads = Option.isSome(result)
-                      ? result.value.failedThreadIds
-                      : keptSession.consumers !== undefined && keptSession.consumers.length > 0
-                        ? keptSession.consumers.map((consumer) => consumer.threadId)
-                        : [keptSession.threadId];
-                    const legacyConsumers = Option.isSome(result)
-                      ? result.value.legacyFallbackConsumers
-                      : [];
-                    return Effect.gen(function* () {
-                      if (Option.isNone(result)) {
-                        yield* Effect.logWarning("Timed out reattaching kept provider session", {
-                          providerSessionId: keptSession.providerSessionId,
-                          threadIds: fallbackFailedThreads,
-                        });
-                      } else if (
-                        result.value.adoptedThreadIds.length > 0 ||
-                        result.value.reattachedIdleThreadIds.length > 0
-                      ) {
-                        yield* Effect.logInfo("Reattached kept provider session in place", {
-                          providerSessionId: keptSession.providerSessionId,
-                          adoptedThreadIds: result.value.adoptedThreadIds,
-                          reattachedIdleThreadIds: result.value.reattachedIdleThreadIds,
-                        });
-                      }
-                      for (const threadId of fallbackFailedThreads) {
-                        sessionKeeper.forgetKeptThread?.(threadId, keptSession.providerSessionId);
-                        if (providerRuntimeRecovery.reconcileThread !== undefined) {
-                          yield* providerRuntimeRecovery
-                            .reconcileThread(threadId, "startup")
-                            .pipe(
-                              Effect.catchCause((cause) =>
-                                Effect.logWarning(
-                                  "Failed fallback recovery after kept session reattach failure",
-                                  { threadId, cause: Cause.pretty(cause) },
-                                ),
-                              ),
-                            );
-                        }
-                      }
-                      for (const legacy of legacyConsumers) {
-                        if (sessionKeeper.offerLegacyContinuation !== undefined) {
-                          yield* sessionKeeper.offerLegacyContinuation(legacy);
-                        }
-                      }
-                    });
-                  }),
-                ),
-              { concurrency: 8, discard: true },
-            ).pipe(Effect.ensuring(Effect.sync(() => sessionKeeper.clearStartupKept?.())));
-          }),
-        ),
+        providerRuntimeRecovery.recover.pipe(Effect.tap(() => scheduleKeptSessionReattach)),
       ),
       recoverDelegatedTasks: runStartupPhase(
         "orchestration-v2.delegated-tasks.recover",

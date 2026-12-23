@@ -469,6 +469,24 @@ it.live(
           const pending = keeper.takePendingResumeSessions?.() ?? [];
           assert.lengthOf(pending, 2);
           assert.lengthOf(keeper.takePendingResumeSessions?.() ?? [], 0);
+          assert.isFalse(keeper.isKeptForShutdown?.(activeSessionId));
+          assert.isFalse(keeper.isKeptForShutdown?.(idleSessionId));
+
+          // Per-thread reattach gate blocks only pending kept threads until marked reattached.
+          const unrelatedThreadId = ThreadId.make("thread-unrelated");
+          yield* keeper.awaitThreadReattached!(unrelatedThreadId);
+          const activeWaitDone = yield* Deferred.make<void>();
+          const activeThreadWaiter = yield* keeper.awaitThreadReattached!(activeThreadId).pipe(
+            Effect.andThen(Deferred.succeed(activeWaitDone, undefined)),
+            Effect.forkScoped,
+          );
+          const idleWaitDone = yield* Deferred.make<void>();
+          const idleThreadWaiter = yield* keeper.awaitThreadReattached!(idleThreadId).pipe(
+            Effect.andThen(Deferred.succeed(idleWaitDone, undefined)),
+            Effect.forkScoped,
+          );
+          assert.isTrue(Option.isNone(yield* Deferred.poll(activeWaitDone)));
+          assert.isTrue(Option.isNone(yield* Deferred.poll(idleWaitDone)));
 
           const activeRecord = keeper.takeReattach(activeSessionId);
           assert.isDefined(activeRecord);
@@ -487,6 +505,13 @@ it.live(
           assert.deepEqual(reattached?.consumer?.acpTurn?.runningBackgroundTaskIds, ["bg-task-1"]);
           yield* reattached!.release;
           yield* Effect.promise(() => activeWaiting);
+
+          keeper.markSessionReattached?.(activeSessionId, [activeThreadId]);
+          yield* Fiber.join(activeThreadWaiter);
+          assert.isFalse(keeper.keptThreadIds().has(activeThreadId));
+          assert.isFalse(keeper.keptProviderSessionIds?.().has(activeSessionId));
+          assert.isTrue(keeper.keptThreadIds().has(idleThreadId));
+          assert.isTrue(Option.isNone(yield* Deferred.poll(idleWaitDone)));
 
           const idleRecord = keeper.takeReattach(idleSessionId);
           assert.isDefined(idleRecord);
@@ -508,11 +533,8 @@ it.live(
           assert.deepEqual(idleMeta?.acpRunningBackgroundTaskIds, ["bg-idle-1", "bg-idle-2"]);
           yield* Fiber.join(idleWaiter);
 
-          keeper.forgetKeptThread?.(activeThreadId, activeSessionId);
-          assert.isFalse(keeper.keptThreadIds().has(activeThreadId));
-          assert.isFalse(keeper.keptProviderSessionIds?.().has(activeSessionId));
-          assert.isTrue(keeper.keptThreadIds().has(idleThreadId));
           keeper.clearStartupKept?.();
+          yield* Fiber.join(idleThreadWaiter);
           assert.equal(keeper.keptThreadIds().size, 0);
           assert.equal(keeper.keptProviderSessionIds?.().size, 0);
         }).pipe(

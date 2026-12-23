@@ -13,6 +13,154 @@ use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 
+/// Max wait when retrying loopback upstream connects while attached (covers brief race between
+/// `Attach` and the successor T3 server binding `127.0.0.1:<port>`, or an old server closing its
+/// listener moments before `Detach` arrives).
+pub const ATTACHED_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Max wait while the bridge is detached awaiting a successor T3 server handover.
+pub const DETACHED_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const PREFETCH_ATTACHED_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+const PREFETCH_DETACHED_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn is_retryable_upstream_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::AddrNotAvailable
+    )
+}
+
+/// Shared connector for server-side QUIC handlers dialing the local loopback T3 HTTP upstream.
+///
+/// During a T3 server restart handover (`detached == true`) or the brief gap between `Attach` and
+/// the new server binding `127.0.0.1:<port>`, `TcpStream::connect` transiently hits `ECONNREFUSED`.
+/// Instead of failing streams immediately, `UpstreamConnector` waits briefly with short backoff
+/// and wakes as soon as `Attach` / `SetUpstream` updates the upstream address.
+#[derive(Clone)]
+pub struct UpstreamConnector {
+    upstream_rx: watch::Receiver<SocketAddr>,
+    detached_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl UpstreamConnector {
+    pub fn new(
+        upstream_rx: watch::Receiver<SocketAddr>,
+        detached_rx: watch::Receiver<bool>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            upstream_rx,
+            detached_rx,
+            shutdown_rx,
+        }
+    }
+
+    pub fn current_addr(&self) -> SocketAddr {
+        *self.upstream_rx.borrow()
+    }
+
+    pub async fn connect(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        self.connect_with_timeouts(
+            ATTACHED_UPSTREAM_CONNECT_TIMEOUT,
+            DETACHED_UPSTREAM_CONNECT_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn connect_for_prefetch(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        self.connect_with_timeouts(
+            PREFETCH_ATTACHED_CONNECT_TIMEOUT,
+            PREFETCH_DETACHED_CONNECT_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn connect_with_timeouts(
+        &self,
+        attached_timeout: Duration,
+        detached_timeout: Duration,
+    ) -> std::io::Result<(TcpStream, SocketAddr)> {
+        let mut upstream_rx = self.upstream_rx.clone();
+        let mut detached_rx = self.detached_rx.clone();
+        let mut shutdown_rx = self.shutdown_rx.clone();
+
+        let initial_addr = *upstream_rx.borrow_and_update();
+        let mut last_err = match TcpStream::connect(initial_addr).await {
+            Ok(tcp) => return Ok((tcp, initial_addr)),
+            Err(err) if !is_retryable_upstream_error(&err) => return Err(err),
+            Err(err) => err,
+        };
+
+        let started_at = Instant::now();
+        let mut was_detached = *detached_rx.borrow_and_update();
+        let mut attached_since = if was_detached { None } else { Some(started_at) };
+        let mut backoff = Duration::from_millis(25);
+        let max_total = detached_timeout.max(attached_timeout);
+
+        loop {
+            if *shutdown_rx.borrow_and_update() {
+                return Err(last_err);
+            }
+
+            let is_detached = *detached_rx.borrow();
+            let now = Instant::now();
+            let deadline = if is_detached {
+                started_at + detached_timeout
+            } else {
+                let attach_ref = attached_since.unwrap_or(now);
+                (attach_ref + attached_timeout).min(started_at + max_total)
+            };
+            let Some(remaining) = deadline.checked_duration_since(now) else {
+                return Err(last_err);
+            };
+            let wait = backoff.min(remaining);
+
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {
+                    backoff = (backoff * 2).min(Duration::from_millis(200));
+                }
+                changed = upstream_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(last_err);
+                    }
+                    backoff = Duration::from_millis(25);
+                }
+                changed = detached_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(last_err);
+                    }
+                    let now_detached = *detached_rx.borrow_and_update();
+                    if was_detached && !now_detached {
+                        attached_since = Some(Instant::now());
+                        backoff = Duration::from_millis(25);
+                    } else if now_detached {
+                        attached_since = None;
+                    }
+                    was_detached = now_detached;
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow_and_update() {
+                        return Err(last_err);
+                    }
+                }
+            }
+
+            let addr = *upstream_rx.borrow_and_update();
+            match TcpStream::connect(addr).await {
+                Ok(tcp) => return Ok((tcp, addr)),
+                Err(err) if !is_retryable_upstream_error(&err) => return Err(err),
+                Err(err) => {
+                    last_err = err;
+                }
+            }
+        }
+    }
+}
+
 use crate::bulk::{
     BulkMetricsAtomic, BulkPlane, DEFAULT_BULK_PIPELINE_DEPTH, server_accept_bulk_bind,
     server_send_bulk_bind_ack,
@@ -52,12 +200,17 @@ pub struct QuicServerHandle {
     pub socket: Arc<AdaptiveRedundancySocket>,
     pub endpoint: quinn::Endpoint,
     upstream_tx: watch::Sender<SocketAddr>,
+    detached_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl QuicServerHandle {
     pub fn set_upstream(&self, upstream: SocketAddr) {
         let _ = self.upstream_tx.send(upstream);
+    }
+
+    pub fn set_detached(&self, detached: bool) {
+        let _ = self.detached_tx.send(detached);
     }
 
     pub fn set_redundancy_mode(&self, mode: RedundancyMode) {
@@ -244,7 +397,13 @@ pub fn start_quic_server(
     };
 
     let (upstream_tx, upstream_rx) = watch::channel(initial_upstream);
+    let (detached_tx, detached_rx) = watch::channel(false);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let upstream_connector = UpstreamConnector::new(
+        upstream_rx,
+        detached_rx,
+        shutdown_rx.clone(),
+    );
     let server_metrics = Arc::new(BulkMetricsAtomic::default());
     let registry = BulkSessionRegistry::spawn(server_metrics);
 
@@ -295,7 +454,7 @@ pub fn start_quic_server(
                     }
 
                     let sock_clone = Arc::clone(&accept_sock);
-                    let upstream_watch = upstream_rx.clone();
+                    let connector = upstream_connector.clone();
                     let reg = registry.clone();
                     tokio::spawn(async move {
                         let connecting = match incoming.accept() {
@@ -314,9 +473,9 @@ pub fn start_quic_server(
 
                         if is_legacy {
                             while let Ok((send, recv)) = conn.accept_bi().await {
-                                let upstream = *upstream_watch.borrow();
+                                let conn_upstream = connector.clone();
                                 tokio::spawn(async move {
-                                    if let Ok(tcp) = TcpStream::connect(upstream).await {
+                                    if let Ok((tcp, _)) = conn_upstream.connect().await {
                                         bridge_quic_and_tcp(send, recv, tcp).await;
                                     }
                                 });
@@ -359,46 +518,63 @@ pub fn start_quic_server(
                                     }
                                     let class = TransportClass::from_wire_byte(class_buf[0]);
                                     let _ = send.set_priority(class.quic_stream_priority());
-                                    let upstream = *upstream_watch.borrow();
+                                    let conn_upstream = connector.clone();
                                     tokio::spawn(async move {
-                                        if let Ok(tcp) = TcpStream::connect(upstream).await {
+                                        if let Ok((tcp, _)) = conn_upstream.connect().await {
                                             bridge_quic_and_tcp(send, recv, tcp).await;
                                         }
                                     });
                                 }
                                 STREAM_KIND_HTTP_BULK => {
-                                    let upstream = *upstream_watch.borrow();
+                                    let conn_upstream = connector.clone();
                                     let bulk = bulk_rx.borrow().clone();
                                     tokio::spawn(async move {
-                                        handle_server_http_bulk_stream(send, recv, upstream, bulk)
-                                            .await;
+                                        handle_server_http_bulk_stream(
+                                            send,
+                                            recv,
+                                            conn_upstream,
+                                            bulk,
+                                        )
+                                        .await;
                                     });
                                 }
                                 STREAM_KIND_BULK_BATCH => {
-                                    let upstream = *upstream_watch.borrow();
+                                    let conn_upstream = connector.clone();
                                     let bulk = bulk_rx.borrow().clone();
                                     tokio::spawn(async move {
-                                        handle_server_bulk_batch_stream(send, recv, upstream, bulk)
-                                            .await;
+                                        handle_server_bulk_batch_stream(
+                                            send,
+                                            recv,
+                                            conn_upstream,
+                                            bulk,
+                                        )
+                                        .await;
                                     });
                                 }
                                 STREAM_KIND_DIRECT_FILE => {
-                                    let upstream = *upstream_watch.borrow();
+                                    let conn_upstream = connector.clone();
                                     let bulk = bulk_rx.borrow().clone();
                                     tokio::spawn(async move {
                                         handle_server_direct_file_stream(
-                                            send, recv, upstream, bulk,
+                                            send,
+                                            recv,
+                                            conn_upstream,
+                                            bulk,
                                         )
                                         .await;
                                     });
                                 }
                                 STREAM_KIND_PREVIEW_VIDEO => {
-                                    let upstream = *upstream_watch.borrow();
+                                    let conn_upstream = connector.clone();
                                     let video_conn = conn.clone();
                                     let vm = Arc::clone(&video_metrics);
                                     tokio::spawn(async move {
                                         handle_server_preview_video_stream(
-                                            video_conn, send, recv, upstream, vm,
+                                            video_conn,
+                                            send,
+                                            recv,
+                                            conn_upstream,
+                                            vm,
                                         )
                                         .await;
                                     });
@@ -424,11 +600,11 @@ pub fn start_quic_server(
                                     } else {
                                         None
                                     };
-                                    let upstream = *upstream_watch.borrow();
+                                    let conn_upstream = connector.clone();
                                     tokio::spawn(async move {
                                         server_write_reconnect_prefetch_resp(
                                             send,
-                                            upstream,
+                                            conn_upstream,
                                             prefetch_req.paths,
                                             bulk_max_depth,
                                         )
@@ -458,6 +634,80 @@ pub fn start_quic_server(
         socket,
         endpoint,
         upstream_tx,
+        detached_tx,
         shutdown_tx,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn upstream_connector_waits_through_detach_handover_and_connects_to_new_upstream() {
+        // Reserve and immediately release an ephemeral port so initial connect hits ECONNREFUSED.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let (upstream_tx, upstream_rx) = watch::channel(old_addr);
+        let (detached_tx, detached_rx) = watch::channel(true);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connector = UpstreamConnector::new(upstream_rx, detached_rx, shutdown_rx);
+
+        let connect_task = tokio::spawn(async move {
+            connector
+                .connect_with_timeouts(Duration::from_millis(500), Duration::from_secs(5))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let new_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_addr = new_listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (mut sock, _) = new_listener.accept().await.unwrap();
+            sock.write_all(b"handover-ok").await.unwrap();
+        });
+
+        let _ = upstream_tx.send(new_addr);
+        let _ = detached_tx.send(false);
+
+        let (mut tcp, connected_addr) = connect_task.await.unwrap().expect("handover connect");
+        assert_eq!(connected_addr, new_addr);
+        let mut buf = Vec::new();
+        tcp.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, b"handover-ok");
+        accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upstream_connector_aborts_promptly_on_shutdown() {
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let (_upstream_tx, upstream_rx) = watch::channel(old_addr);
+        let (_detached_tx, detached_rx) = watch::channel(true);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connector = UpstreamConnector::new(upstream_rx, detached_rx, shutdown_rx);
+
+        let started = Instant::now();
+        let connect_task = tokio::spawn(async move {
+            connector
+                .connect_with_timeouts(Duration::from_secs(5), Duration::from_secs(20))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = shutdown_tx.send(true);
+
+        let res = connect_task.await.unwrap();
+        assert!(res.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown should wake parked upstream connect promptly"
+        );
+    }
 }

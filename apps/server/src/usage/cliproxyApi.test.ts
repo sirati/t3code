@@ -6,7 +6,12 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 
-import { makeCliproxyApi } from "./cliproxyApi.ts";
+import {
+  CliproxySessionAffinityFetch,
+  lookupCliproxySessionAffinity,
+  lookupCliproxySessionAffinityFromSettings,
+  makeCliproxyApi,
+} from "./cliproxyApi.ts";
 
 const config = {
   kind: "cliproxy",
@@ -61,6 +66,7 @@ function fixture(
     upstream?: (request: RequestBody) => { status: number; body: unknown; delayMs?: number };
     cooldownStatus?: number;
     models?: (name: string) => Response;
+    antigravityQuota?: () => Response;
   } = {},
 ) {
   const requests: Array<{ path: string; body?: RequestBody }> = [];
@@ -78,6 +84,11 @@ function fixture(
           request,
           options.models?.(new URL(request.url).searchParams.get("name")!) ??
             Response.json({}, { status: 404 }),
+        );
+      if (path === "/v8/management/antigravity/quota")
+        return HttpClientResponse.fromWeb(
+          request,
+          options.antigravityQuota?.() ?? Response.json({}, { status: 404 }),
         );
       if (path.endsWith("/auth-files"))
         return HttpClientResponse.fromWeb(
@@ -352,6 +363,243 @@ describe("CLIProxyAPI built-in management API", () => {
     }),
   );
 
+  const antigravityAccount = {
+    id: "antigravity-g@example.com.json",
+    auth_index: "g",
+    provider: "antigravity",
+    email: "g@example.com",
+  };
+  const relayed = (credential: Record<string, unknown>) => () =>
+    Response.json({
+      credentials: [
+        {
+          auth_index: "g",
+          auth_name: antigravityAccount.id,
+          email: "g@example.com",
+          models: { queried_at: null, items: [] },
+          summary: { queried_at: null, groups: [] },
+          credits: { queried_at: null, tier: null, available_credits: null },
+          ...credential,
+        },
+      ],
+    });
+
+  it.effect(
+    "reads Antigravity limits the hub relayed, as of the client's request, without api-call",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-28T12:30:00Z"));
+        const test = fixture({
+          accounts: [antigravityAccount, { ...antigravityAccount, id: "other.json" }],
+          antigravityQuota: relayed({
+            summary: {
+              queried_at: "2026-11-28T10:00:00Z",
+              groups: [
+                {
+                  display_name: "Gemini Models",
+                  description: "Models within this group: Gemini 3 Pro",
+                  buckets: [
+                    {
+                      bucket_id: "gemini-5h",
+                      display_name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remaining_fraction: 0.75,
+                      remaining_amount: null,
+                      reset_time: "2026-11-28T12:00:00Z",
+                      disabled: false,
+                    },
+                    // Untouched: its reset is a full window from the request, not a real refill.
+                    {
+                      bucket_id: "gemini-weekly",
+                      display_name: "Weekly Limit Remaining",
+                      window: "WEEKLY",
+                      remaining_fraction: 1,
+                      remaining_amount: null,
+                      reset_time: "2026-12-05T10:00:30Z",
+                      disabled: false,
+                    },
+                  ],
+                },
+                {
+                  display_name: "Claude and GPT Models",
+                  description: "",
+                  buckets: [
+                    // Google leaves out a zero fraction, so a spent bucket has only its reset.
+                    {
+                      bucket_id: "3p-5h",
+                      display_name: "Five Hour Limit Remaining",
+                      window: "5H",
+                      remaining_fraction: null,
+                      remaining_amount: null,
+                      reset_time: "2026-11-28T11:00:00Z",
+                      disabled: false,
+                    },
+                    {
+                      bucket_id: "3p-weekly",
+                      display_name: "Weekly Limit Remaining",
+                      window: "weekly",
+                      remaining_fraction: 1,
+                      remaining_amount: null,
+                      reset_time: null,
+                      disabled: true,
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+        });
+        const {
+          accounts: [account, other],
+          unreadProviders,
+        } = yield* (yield* test.api).readAccounts(config);
+        expect(unreadProviders).toEqual([]);
+        expect(account).toMatchObject({ driver: "antigravity", email: "g@example.com" });
+        expect(account?.usageLimits).toEqual({
+          checkedAt: "2026-11-28T10:00:00.000Z",
+          windows: [
+            {
+              id: "3p-5h",
+              label: "Claude & GPT (shared) · 5-hour",
+              kind: "session",
+              usedPercent: 100,
+              resetsAt: "2026-11-28T11:00:00.000Z",
+              windowDurationMins: 300,
+            },
+            {
+              id: "gemini-5h",
+              label: "Gemini · 5-hour",
+              kind: "session",
+              usedPercent: 25,
+              resetsAt: "2026-11-28T12:00:00.000Z",
+              windowDurationMins: 300,
+            },
+            {
+              id: "gemini-weekly",
+              label: "Gemini · Weekly",
+              kind: "weekly",
+              usedPercent: 0,
+              windowDurationMins: 10080,
+            },
+          ],
+        });
+        expect(other?.usageLimits.windows).toEqual(account?.usageLimits.windows);
+        const paths = test.requests.map((request) => request.path);
+        expect(paths.filter((path) => path === "/v8/management/antigravity/quota")).toHaveLength(1);
+        expect(paths).not.toContain("/v0/management/api-call");
+      }),
+  );
+
+  it.effect("falls back to per-model Antigravity quotas when the summary has none", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [antigravityAccount],
+        antigravityQuota: relayed({
+          summary: { queried_at: "2026-11-28T09:00:00Z", groups: [] },
+          models: {
+            queried_at: "2026-11-28T10:06:00Z",
+            items: [
+              { model: "gemini-3-pro-high", display_name: null, remaining_fraction: 0.8 },
+              { model: "gemini-3-flash", remaining_fraction: 0.5, reset_time: null },
+              { model: "claude-sonnet-4-5", reset_time: "2026-11-28T15:00:00Z" },
+              { model: "chat_internal", remaining_fraction: 0 },
+            ],
+          },
+        }),
+      });
+      const {
+        accounts: [account],
+      } = yield* (yield* test.api).readAccounts(config);
+      expect(account?.usageLimits.checkedAt).toBe("2026-11-28T10:06:00.000Z");
+      expect(account?.usageLimits.windows).toEqual([
+        {
+          id: "claude-quota",
+          label: "Claude · Reported quota",
+          kind: "other",
+          usedPercent: 100,
+          resetsAt: "2026-11-28T15:00:00.000Z",
+        },
+        { id: "gemini-quota", label: "Gemini · Reported quota", kind: "other", usedPercent: 50 },
+      ]);
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "a credential the Antigravity client has not used yet",
+      quota: relayed({}),
+      message: "Antigravity limits appear once Antigravity runs a session through this hub.",
+    },
+    {
+      name: "a credential missing from the relay",
+      quota: () => Response.json({ credentials: [] }),
+      message: "Antigravity limits appear once Antigravity runs a session through this hub.",
+    },
+    {
+      name: "a hub without the Antigravity relay",
+      quota: () => Response.json({}, { status: 404 }),
+      message: "Update the hub's CLIProxyAPI to show Antigravity limits.",
+    },
+    {
+      name: "a failing quota read",
+      quota: () => Response.json({ error: "secret detail" }, { status: 500 }),
+      message: "The hub answered with HTTP 500.",
+    },
+    {
+      name: "a malformed quota answer",
+      quota: () => Response.json({ credentials: "x" }),
+      message: "The hub returned an unexpected Antigravity quota response.",
+    },
+  ])("shows no Antigravity limits for $name", ({ quota, message }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-28T12:30:00Z"));
+      const test = fixture({ accounts: [antigravityAccount], antigravityQuota: quota });
+      const {
+        accounts: [account],
+      } = yield* (yield* test.api).readAccounts(config);
+      expect(account).toMatchObject({ driver: "antigravity", email: "g@example.com" });
+      expect(account?.usageLimits).toEqual({
+        checkedAt: "2026-11-28T12:30:00.000Z",
+        windows: [],
+        unavailable: { reason: "probeFailed", message },
+      });
+    }),
+  );
+
+  it.effect.each([
+    { name: "a refused xAI call", provider: "xai", status: 403, body: { error: "denied" } },
+    { name: "a malformed xAI answer", provider: "xai", status: 200, body: { config: "x" } },
+  ])("reports $name as unreadable", ({ provider, status, body }) =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [{ id: `${provider}.json`, auth_index: "a", provider }],
+        upstream: () => ({ status, body }),
+      });
+      const {
+        accounts: [account],
+      } = yield* (yield* test.api).readAccounts(config);
+      expect(account?.usageLimits.unavailable?.reason).toBe("probeFailed");
+    }),
+  );
+
+  it.effect("skips accounts of providers the hub table does not know", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [
+          { id: "kiro.json", auth_index: "k", provider: "kiro", email: "k@example.com" },
+          // Antigravity only allows ACP clients, so its internal quota API is never called.
+          { id: "antigravity.json", auth_index: "g", provider: "antigravity", project_id: "p" },
+          { ...accounts[0]!, provider: "claude" },
+        ],
+        upstream: () => ({ status: 200, body: { five_hour: { utilization: 1, resets_at: null } } }),
+      });
+      const { accounts: result, unreadProviders } = yield* (yield* test.api).readAccounts(config);
+      expect(result.map((account) => account.driver)).toEqual(["antigravity", "claudeAgent"]);
+      expect(unreadProviders).toEqual(["kiro"]);
+      expect(test.requests.map((request) => request.body?.auth_index)).not.toContain("k");
+      expect(test.requests.map((request) => request.body?.auth_index)).not.toContain("g");
+    }),
+  );
   it.effect("pins redemption to the displayed credit and clears only that account's cooldown", () =>
     Effect.gen(function* () {
       const test = fixture();
@@ -394,7 +642,7 @@ describe("CLIProxyAPI built-in management API", () => {
       const test = fixture({
         accounts: [
           { id: "kimi.json", auth_index: "k", provider: "kimi-ai" },
-          { id: "gemini.json", auth_index: "g", provider: "antigravity" },
+          { id: "gemini.json", auth_index: "g", provider: "gemini-cli" },
           { id: "other.json", auth_index: "o", provider: "kimi-ai" },
           { id: "off.json", auth_index: "x", provider: "qwen", disabled: true },
         ],
@@ -402,9 +650,153 @@ describe("CLIProxyAPI built-in management API", () => {
       const api = yield* test.api;
       expect(yield* api.readAccounts(config)).toEqual({
         accounts: [],
-        unreadProviders: ["antigravity", "kimi-ai"],
+        unreadProviders: ["gemini-cli", "kimi-ai"],
       });
       expect(test.requests.every((request) => request.path.endsWith("/auth-files"))).toBe(true);
+    }),
+  );
+
+  it.effect("looks up session affinity via zero-upstream management endpoint", () =>
+    Effect.gen(function* () {
+      const seenUrls: Array<string> = [];
+      const http = HttpClient.make((request) =>
+        Effect.sync(() => {
+          expect(request.method).toBe("GET");
+          expect(request.headers.authorization).toBe("Bearer management-secret");
+          seenUrls.push(request.url);
+          const url = new URL(request.url);
+          const sessionId = url.searchParams.get("session_id");
+          const provider = url.searchParams.get("provider");
+          if (sessionId === "sess-bound" && provider === "claude") {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                bound: true,
+                session_id: "sess-bound",
+                auth_id: "auth-claude-1",
+                email: "alice@example.com",
+              }),
+            );
+          }
+          if (sessionId === "sess-email-only") {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                bound: true,
+                session_id: "sess-email-only",
+                email: "codex@example.com",
+              }),
+            );
+          }
+          if (sessionId === "sess-invalid-email") {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                bound: true,
+                session_id: "sess-invalid-email",
+                email: "account@local.invalid",
+              }),
+            );
+          }
+          if (sessionId === "sess-unbound") {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                bound: false,
+                session_id: "sess-unbound",
+                auth_id: "should-ignore",
+              }),
+            );
+          }
+          return HttpClientResponse.fromWeb(request, Response.json({}, { status: 404 }));
+        }),
+      );
+      const api = yield* makeCliproxyApi.pipe(
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.provide(NodeCrypto.layer),
+      );
+      expect(
+        yield* api.lookupSessionAffinity(
+          { ...config, url: "http://hub.test:8317/v0/management" },
+          { sessionId: "sess-bound", provider: "claude" },
+        ),
+      ).toBe("auth-claude-1");
+      expect(
+        yield* api.lookupSessionAffinity(
+          { ...config, url: "http://hub.test:8317/prefix/management.html" },
+          { sessionId: "sess-email-only", provider: "codex" },
+        ),
+      ).toBe("codex@example.com");
+      expect(
+        yield* api.lookupSessionAffinity(config, {
+          sessionId: "sess-invalid-email",
+          provider: "antigravity",
+        }),
+      ).toBeUndefined();
+      expect(
+        yield* api.lookupSessionAffinity(config, {
+          sessionId: "sess-unbound",
+          provider: "claude",
+        }),
+      ).toBeUndefined();
+      expect(
+        yield* api.lookupSessionAffinity(config, {
+          sessionId: "sess-missing",
+          provider: "claude",
+        }),
+      ).toBeUndefined();
+      expect(seenUrls[0]).toBe(
+        "http://hub.test:8317/v8/management/routing/session-affinity?session_id=sess-bound&provider=claude",
+      );
+      expect(seenUrls[1]).toBe(
+        "http://hub.test:8317/prefix/v8/management/routing/session-affinity?session_id=sess-email-only&provider=codex",
+      );
+
+      // Direct fetch helper and settings-based hub selection prefer matching endpoint origin.
+      const fetchCalls: Array<string> = [];
+      const mockFetch: typeof fetch = async (input, init) => {
+        fetchCalls.push(String(input));
+        expect((init?.headers as Record<string, string>)?.Authorization).toMatch(/^Bearer key-/);
+        if (String(input).startsWith("http://127.0.0.1:8317/")) {
+          return Response.json({ bound: true, auth_id: "auth-local-hub" });
+        }
+        return Response.json({ bound: true, auth_id: "auth-other-hub" });
+      };
+      expect(
+        yield* lookupCliproxySessionAffinity(
+          { url: "http://127.0.0.1:8317", managementKey: "key-local" },
+          { sessionId: "sess-1", provider: "codex" },
+          mockFetch,
+        ),
+      ).toBe("auth-local-hub");
+      fetchCalls.length = 0;
+      const fromSettings = yield* lookupCliproxySessionAffinityFromSettings({
+        getSettings: Effect.succeed({
+          usageLimitSources: {
+            "a-remote": {
+              kind: "cliproxy",
+              url: "https://remote.example:8317",
+              managementKey: "key-remote",
+              enabled: true,
+            },
+            "z-local": {
+              kind: "cliproxy",
+              url: "http://127.0.0.1:8317",
+              managementKey: "key-local",
+              enabled: true,
+            },
+          },
+        }),
+        input: {
+          sessionId: "sess-1",
+          provider: "claude",
+          endpointUrl: "http://127.0.0.1:8317/v1",
+        },
+      }).pipe(Effect.provideService(CliproxySessionAffinityFetch, mockFetch));
+      expect(fromSettings).toBe("auth-local-hub");
+      expect(fetchCalls).toEqual([
+        "http://127.0.0.1:8317/v8/management/routing/session-affinity?session_id=sess-1&provider=claude",
+      ]);
     }),
   );
 });

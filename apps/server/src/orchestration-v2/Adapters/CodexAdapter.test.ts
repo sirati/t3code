@@ -64,9 +64,17 @@ import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachme
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { isCodexAudio } from "../../provider/CodexAudio.ts";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
+import * as SessionKeeper from "../../provider/SessionKeeper.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import { CODEX_DEFAULT_INSTANCE_ID, CODEX_DRIVER_KIND } from "./CodexAdapterSupport.ts";
+import {
+  CliproxyAccountPinStore,
+  CLIPROXY_PARENT_SESSION_ID_HEADER,
+  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
+  makeCliproxyAccountPinStore,
+} from "../../provider/antigravityAuthSupport.ts";
+import { CliproxySessionAffinityLookup } from "../../usage/cliproxyApi.ts";
 import * as CodexAdapter from "./CodexAdapter.ts";
 import {
   codexRpcError,
@@ -660,6 +668,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     readonly backgroundCompaction?: Effect.Effect<boolean>;
     readonly attachmentsDir?: string;
     readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
+    readonly environment?: NodeJS.ProcessEnv;
     readonly ensureThread?: boolean;
   } = {},
 ) {
@@ -675,17 +684,20 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
   const serverConfig = options.attachmentsDir
     ? { ...baseServerConfig, attachmentsDir: options.attachmentsDir }
     : baseServerConfig;
+  let capturedActivity: Effect.Effect<SessionKeeper.SessionActivity | undefined> = Effect.undefined;
   const adapter = yield* CodexAdapter.makeCodexAdapter({
     instanceId: CODEX_DEFAULT_INSTANCE_ID,
     settings: DEFAULT_CODEX_SETTINGS,
-    environment: {},
+    environment: options.environment ?? {},
     clientFactory: {
-      open: () =>
-        Effect.succeed(
+      open: (openInput) => {
+        capturedActivity = openInput.activity ?? Effect.undefined;
+        return Effect.succeed(
           options.windowsShellThreads === undefined
             ? fake.client
             : { ...fake.client, windowsShellThreads: options.windowsShellThreads },
-        ),
+        );
+      },
     },
     ...(options.compatibility === undefined ? {} : { compatibility: options.compatibility }),
     ...(options.onUsageLimits === undefined ? {} : { onUsageLimits: options.onUsageLimits }),
@@ -739,6 +751,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     continuationSignal,
     commandStopWatchers,
     hasPendingBackgroundWork,
+    activity: () => capturedActivity,
     nativeThreadId: () =>
       thread?.currentProviderThread().nativeThreadRef?.nativeId ?? "fake-codex-thread-1",
   };
@@ -779,6 +792,279 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         "the session manager must receive process death so it can retire the shared process",
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  const makeTestSessionKeeper = (
+    overrides: Partial<SessionKeeper.SessionKeeperShape>,
+  ): Layer.Layer<SessionKeeper.SessionKeeper> =>
+    Layer.succeed(SessionKeeper.SessionKeeper, {
+      keeperPath: undefined,
+      socketFor: () => "unused",
+      register: () => () => {},
+      takeReattach: () => undefined,
+      detachBusy: Effect.succeed(new Set<ThreadId>()),
+      keptThreadIds: () => new Set<ThreadId>(),
+      resumeKept: Effect.void,
+      holdReattached: () => Promise.resolve(),
+      whenReattached: () => undefined,
+      reattachedTurns: () => undefined,
+      isSessionAlive: () => Effect.succeed(true),
+      ...overrides,
+    });
+
+  it.effect.each(["provider", "restart", "legacy", "handover"] as const)(
+    "adopts both shared-process turns without submitting empty input: %s",
+    (source) =>
+      Effect.gen(function* () {
+        const held = new Map<
+          ProviderThreadId,
+          { nativeTurnIds: string[]; release: Effect.Effect<void> }
+        >();
+        const released: string[] = [];
+        const keeper = makeTestSessionKeeper({
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = held.get(id);
+            held.delete(id);
+            return value;
+          },
+        });
+        yield* Effect.gen(function* () {
+          let threadStartIndex = 0;
+          const nativeIds = ["kept-first", "kept-second"];
+          const { harness, controller, activity } = yield* openCodexHarness({
+            scenario: `kept-shared-roots-${source}`,
+            ensureThread: false,
+            client: {
+              onRequest: (method, params, _ctrl, fallback) => {
+                if (method === "thread/start") {
+                  const id = nativeIds[threadStartIndex++]!;
+                  return Effect.succeed({
+                    thread: {
+                      id,
+                      preview: "",
+                      ephemeral: false,
+                      modelProvider: "openai",
+                      createdAt: 1,
+                      updatedAt: 1,
+                      status: { type: "idle" },
+                      path: null,
+                      cwd: "/repo",
+                      cliVersion: "0.104.0",
+                      source: "appServer",
+                      agentNickname: null,
+                      agentRole: null,
+                      gitInfo: null,
+                      name: null,
+                      turns: [],
+                    },
+                  });
+                }
+                if (method === "thread/read") {
+                  const threadId = (params as { readonly threadId: string }).threadId;
+                  const suffix = threadId.replace(/^kept-/, "");
+                  return Effect.succeed({
+                    thread: {
+                      id: threadId,
+                      preview: "",
+                      ephemeral: false,
+                      modelProvider: "openai",
+                      createdAt: 1,
+                      updatedAt: 1,
+                      status: { type: "active", activeFlags: [] },
+                      path: null,
+                      cwd: "/repo",
+                      cliVersion: "0.104.0",
+                      source: "appServer",
+                      agentNickname: null,
+                      agentRole: null,
+                      gitInfo: null,
+                      name: null,
+                      turns: [
+                        { id: `turn-${suffix}`, items: [], status: "inProgress", error: null },
+                      ],
+                    },
+                  });
+                }
+                return fallback();
+              },
+            },
+          });
+          const expected: Array<SessionKeeper.KeptConsumer> = [];
+          for (const name of ["first", "second"]) {
+            const threadId = ThreadId.make(`app-${name}`);
+            const thread = yield* harness.ensureThread({
+              threadId,
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            });
+            const providerThread = thread.currentProviderThread();
+            const turnInput = {
+              appThread: thread.appThread,
+              threadId,
+              runId: RunId.make(`run-${name}`),
+              runOrdinal: 1,
+              nativeThreadHasTurns: false,
+              providerTurnOrdinal: 1,
+              attemptId: RunAttemptId.make(`adopt-${name}`),
+              rootNodeId: NodeId.make(`node-${name}`),
+              providerThread,
+              message: {
+                messageId: MessageId.make(`msg-${name}`),
+                text: "",
+                attachments: [],
+                createdBy: "user" as const,
+                creationSource: "web" as const,
+              },
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            } satisfies ProviderAdapter.ProviderAdapterTurnInput;
+            held.set(providerThread.id, {
+              nativeTurnIds: source === "legacy" ? [] : [`turn-${name}`],
+              release: Effect.sync(() => {
+                released.push(name);
+              }),
+            });
+            yield* harness.session.startTurn({
+              ...turnInput,
+              ...(source === "restart"
+                ? { restartContinuationOfRunId: RunId.make(`old-${name}`) }
+                : source === "handover"
+                  ? { keptHandover: true as const }
+                  : {
+                      message: {
+                        ...turnInput.message,
+                        createdBy: "agent" as const,
+                        creationSource: "provider" as const,
+                      },
+                    }),
+            });
+            expected.push({
+              threadId,
+              providerThreadId: providerThread.id,
+              nativeTurnIds: [`turn-${name}`],
+              runId: turnInput.runId,
+              attemptId: turnInput.attemptId,
+              providerTurnId: ProviderTurnId.make(
+                `provider-turn:provider:codex:native-turn:turn-${name}`,
+              ),
+              providerTurnOrdinal: turnInput.providerTurnOrdinal,
+              codexTurn: {
+                nativeTurnId: `turn-${name}`,
+                agentMessages: [],
+                reasoningParts: [],
+                planItems: [],
+                itemPositions: [],
+              },
+            });
+          }
+          assert.deepEqual((yield* activity())?.consumers, expected);
+          assert.deepEqual(released, ["first", "second"]);
+          assert.isFalse(controller.requests().some((req) => req.method === "turn/start"));
+        }).pipe(Effect.provide(keeper));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "continues a streamed agent message and preserves item position across a kept handover",
+    () =>
+      Effect.gen(function* () {
+        const preRestartStartedAt = "2026-12-06T22:00:00.000Z";
+        const nativeTurnId = "turn-kept-stream";
+        const nativeItemId = "item-kept-msg";
+        const held = new Map<
+          ProviderThreadId,
+          {
+            nativeTurnIds: string[];
+            release: Effect.Effect<void>;
+            consumer: SessionKeeper.KeptConsumer;
+          }
+        >();
+        const releaseGate = yield* Deferred.make<void>();
+        const keeper = makeTestSessionKeeper({
+          reattachedTurns: (_, id) => {
+            if (id === undefined) return undefined;
+            const value = held.get(id);
+            held.delete(id);
+            return value;
+          },
+        });
+        yield* Effect.gen(function* () {
+          const { harness, thread, controller, nativeThreadId } = yield* openCodexHarness({
+            scenario: "kept-handover-stream",
+          });
+          const providerThread = thread.currentProviderThread();
+          const threadId = harness.defaultThreadId;
+          const turnInput = {
+            appThread: thread.appThread,
+            threadId,
+            runId: RunId.make("run-kept-stream"),
+            runOrdinal: 1,
+            nativeThreadHasTurns: true,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-kept-stream"),
+            rootNodeId: NodeId.make("node-kept-stream"),
+            providerThread,
+            message: {
+              messageId: MessageId.make("msg-kept-stream"),
+              text: "Original user message",
+              attachments: [],
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+            },
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          } satisfies ProviderAdapter.ProviderAdapterTurnInput;
+          held.set(providerThread.id, {
+            nativeTurnIds: [nativeTurnId],
+            release: Deferred.succeed(releaseGate, undefined).pipe(Effect.asVoid),
+            consumer: {
+              threadId,
+              providerThreadId: providerThread.id,
+              nativeTurnIds: [nativeTurnId],
+              codexTurn: {
+                nativeTurnId,
+                agentMessages: [{ itemId: nativeItemId, text: "- [PR 1A](t3-thread" }],
+                reasoningParts: [],
+                planItems: [],
+                itemPositions: [[nativeItemId, { ordinal: 7, startedAt: preRestartStartedAt }]],
+              },
+            },
+          });
+
+          yield* harness.session.startTurn({
+            ...turnInput,
+            keptHandover: true,
+          });
+          yield* Deferred.await(releaseGate);
+          yield* controller.emitNotification("item/agentMessage/delta", {
+            threadId: nativeThreadId(),
+            turnId: nativeTurnId,
+            itemId: nativeItemId,
+            delta: "144-4cd48a7a8e4d)",
+          });
+          yield* controller.completeTurn({
+            threadId: nativeThreadId(),
+            turnId: nativeTurnId,
+            status: "completed",
+          });
+          yield* harness.awaitEvent((event) => event.type === "turn.terminal");
+
+          const messages = assistantMessages(harness);
+          assert.isNotEmpty(messages);
+          assert.equal(messages.at(-1)?.message.text, "- [PR 1A](t3-thread144-4cd48a7a8e4d)");
+          const assistantTurnItems = harness
+            .eventsOf("turn_item.updated")
+            .filter((event) => event.turnItem.type === "assistant_message")
+            .map((event) => event.turnItem);
+          assert.isNotEmpty(assistantTurnItems);
+          assert.equal(assistantTurnItems.at(-1)?.ordinal, 7);
+          assert.equal(
+            DateTime.formatIso(assistantTurnItems.at(-1)!.startedAt!),
+            preRestartStartedAt,
+          );
+        }).pipe(Effect.provide(keeper));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("sends one initialize when two threads start on a fresh session at once", () =>
@@ -7866,5 +8152,230 @@ describe("CodexAdapter file-change approval paths", () => {
         assert.equal(seen[0]?.kind, "file-change");
         assert.equal(seen[4]?.kind, "file-read");
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+});
+
+describe("CodexAdapter CLIProxy soft-account affinity", () => {
+  it("resolves non-OpenAI proxy providers and merges http_headers cleanly", () => {
+    assert.equal(
+      CodexAdapter.resolveCodexProxyBaseUrl("http://127.0.0.1:8317/v1"),
+      "http://127.0.0.1:8317/v1",
+    );
+    assert.isUndefined(CodexAdapter.resolveCodexProxyBaseUrl("https://api.openai.com/v1"));
+    assert.isUndefined(CodexAdapter.resolveCodexProxyBaseUrl("https://chatgpt.com/backend-api"));
+    assert.isUndefined(CodexAdapter.resolveCodexProxyBaseUrl(undefined));
+
+    const proxyProvider = CodexAdapter.resolveCodexActiveProxyProvider(
+      {
+        model_provider: "cliproxy",
+        model_providers: {
+          cliproxy: {
+            base_url: "http://127.0.0.1:8317/v1",
+            http_headers: {
+              "X-Custom": "keep",
+              "X-CLIProxy-Pin-Account": "stale-old",
+            },
+          },
+        },
+      },
+      {},
+    );
+    assert.deepEqual(proxyProvider, {
+      providerId: "cliproxy",
+      baseUrl: "http://127.0.0.1:8317/v1",
+      existingHttpHeaders: {
+        "X-Custom": "keep",
+        "X-CLIProxy-Pin-Account": "stale-old",
+      },
+    });
+    assert.deepEqual(
+      CodexAdapter.buildCodexCliproxyConfigOverride({
+        proxyProvider,
+        pinAccount: "auth-codex-1",
+        parentSessionId: "codex-parent-9",
+      }),
+      {
+        "model_providers.cliproxy.http_headers": {
+          "X-Custom": "keep",
+          [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "auth-codex-1",
+          [CLIPROXY_PARENT_SESSION_ID_HEADER]: "codex-parent-9",
+        },
+      },
+    );
+    // Built-in openai provider routed through OPENAI_BASE_URL to a proxy is supported too.
+    assert.deepEqual(
+      CodexAdapter.resolveCodexActiveProxyProvider(
+        {},
+        { OPENAI_BASE_URL: "http://127.0.0.1:8317/v1" },
+      ),
+      {
+        providerId: "openai",
+        baseUrl: "http://127.0.0.1:8317/v1",
+        existingHttpHeaders: {},
+      },
+    );
+    // Native OpenAI / ChatGPT URLs are ignored.
+    assert.isUndefined(
+      CodexAdapter.resolveCodexActiveProxyProvider(
+        { model_provider: "openai", openai_base_url: "https://api.openai.com/v1" },
+        {},
+      ),
+    );
+    assert.isUndefined(
+      CodexAdapter.resolveCodexActiveProxyProvider(
+        {},
+        { OPENAI_BASE_URL: "https://chatgpt.com/x" },
+      ),
+    );
+  });
+
+  it.effect(
+    "merges CLIProxy affinity headers into thread/start, thread/fork, and thread/resume only for non-OpenAI proxies and registers/unregisters CliproxyAccountPinStore resolver",
+    () =>
+      Effect.gen(function* () {
+        const pinStore = makeCliproxyAccountPinStore();
+        const threadId = ThreadId.make("thread-codex-cliproxy");
+        const forkThreadId = ThreadId.make("thread-codex-cliproxy-fork");
+        const affinityCalls: Array<{
+          readonly sessionId: string;
+          readonly provider: string;
+          readonly endpointUrl?: string | undefined;
+        }> = [];
+        const affinityLayer = Layer.mergeAll(
+          Layer.succeed(CliproxyAccountPinStore, pinStore),
+          Layer.succeed(CliproxySessionAffinityLookup, {
+            lookupSessionAffinity: (input) => {
+              affinityCalls.push(input);
+              return Effect.succeed(`auth-for-${input.sessionId}`);
+            },
+          }),
+        );
+
+        pinStore.pinThreadAccount(threadId, "auth-codex-pin-1");
+        pinStore.pinThreadAccount(forkThreadId, "auth-codex-pin-fork");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* openCodexHarness({
+              scenario: "codex-cliproxy",
+              client: {
+                onRequest: (method, _params, _ctrl, fallback) =>
+                  method === "config/read"
+                    ? Effect.succeed({
+                        config: {
+                          model_provider: "cliproxy",
+                          model_providers: {
+                            cliproxy: {
+                              base_url: "http://127.0.0.1:8317/v1",
+                              http_headers: {
+                                "X-Org-Header": "preserve-me",
+                                "X-CLIProxy-Pin-Account": "stale-header",
+                              },
+                            },
+                          },
+                        },
+                        origins: {},
+                      })
+                    : fallback(),
+              },
+            });
+
+            const startReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/start");
+            const startConfig = (startReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.deepEqual(startConfig?.["model_providers.cliproxy.http_headers"], {
+              "X-Org-Header": "preserve-me",
+              [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "auth-codex-pin-1",
+            });
+
+            // Resolver queries CliproxyHub with provider="codex" and native Codex thread id.
+            const sourceProviderThread = h.thread!.currentProviderThread();
+            const sourceNativeId = sourceProviderThread.nativeThreadRef?.nativeId;
+            assert.isString(sourceNativeId);
+            if (typeof sourceNativeId !== "string") return;
+            const resolved = yield* pinStore.resolveBoundAccount(threadId);
+            assert.equal(resolved, `auth-for-${sourceNativeId}`);
+            assert.deepEqual(affinityCalls, [
+              {
+                sessionId: sourceNativeId,
+                provider: "codex",
+                endpointUrl: "http://127.0.0.1:8317/v1",
+              },
+            ]);
+
+            // thread/fork includes both X-CLIProxy-Preferred-Account and X-CLIProxy-Parent-Session-ID.
+            const forked = yield* h.harness.session.forkThread({
+              sourceProviderThread,
+              targetThreadId: forkThreadId,
+            });
+            const forkReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/fork");
+            const forkConfig = (forkReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.deepEqual(forkConfig?.["model_providers.cliproxy.http_headers"], {
+              "X-Org-Header": "preserve-me",
+              [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "auth-codex-pin-fork",
+              [CLIPROXY_PARENT_SESSION_ID_HEADER]: sourceNativeId,
+            });
+
+            // thread/resume on the forked thread keeps both preferred account and parent session id.
+            yield* h.harness.session.resumeThread({
+              threadId: forkThreadId,
+              providerThread: forked,
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            });
+            const resumeReq = h.controller
+              .requests()
+              .findLast((request) => request.method === "thread/resume");
+            const resumeConfig = (
+              resumeReq?.params as { readonly config?: Record<string, unknown> }
+            )?.config;
+            assert.deepEqual(resumeConfig?.["model_providers.cliproxy.http_headers"], {
+              "X-Org-Header": "preserve-me",
+              [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "auth-codex-pin-fork",
+              [CLIPROXY_PARENT_SESSION_ID_HEADER]: sourceNativeId,
+            });
+          }).pipe(Effect.provide(affinityLayer)),
+        );
+
+        // Session disposal unregisters the resolver cleanly.
+        const countAfterDispose = affinityCalls.length;
+        yield* pinStore.resolveBoundAccount(threadId);
+        assert.equal(affinityCalls.length, countAfterDispose);
+
+        // Native OpenAI provider (api.openai.com) never injects model_providers.*.http_headers or registers resolver.
+        const nativeThreadId = ThreadId.make("thread-codex-native-openai");
+        pinStore.pinThreadAccount(nativeThreadId, "auth-should-not-leak");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* openCodexHarness({
+              scenario: "codex-native-openai",
+              client: {
+                onRequest: (method, _params, _ctrl, fallback) =>
+                  method === "config/read"
+                    ? Effect.succeed({
+                        config: {
+                          model_provider: "openai",
+                          openai_base_url: "https://api.openai.com/v1",
+                        },
+                        origins: {},
+                      })
+                    : fallback(),
+              },
+            });
+            const startReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/start");
+            const startConfig = (startReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.isUndefined(startConfig?.["model_providers.openai.http_headers"]);
+            assert.isUndefined(yield* pinStore.resolveBoundAccount(nativeThreadId));
+            assert.equal(affinityCalls.length, countAfterDispose);
+          }).pipe(Effect.provide(affinityLayer)),
+        );
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 });

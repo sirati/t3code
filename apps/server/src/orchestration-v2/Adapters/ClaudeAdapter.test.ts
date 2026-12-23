@@ -40,6 +40,7 @@ import {
   OrchestrationV2ProviderThread,
   ProviderDriverKind,
   ProviderSessionId,
+  ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
@@ -104,8 +105,16 @@ import {
 } from "../../provider/ClaudeModelCatalog.ts";
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import { SessionKeeper, type SessionKeeperShape } from "../../provider/SessionKeeper.ts";
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
+import {
+  CliproxyAccountPinStore,
+  CLIPROXY_PARENT_SESSION_ID_HEADER,
+  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
+  makeCliproxyAccountPinStore,
+} from "../../provider/antigravityAuthSupport.ts";
+import { CliproxySessionAffinityLookup } from "../../usage/cliproxyApi.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
 import {
   ClaudeSdkFrames,
@@ -11587,6 +11596,300 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
           .flatMap((e) => (e.providerThread.goal != null ? [e.providerThread.goal] : []));
         assert.equal(goals.at(-1)?.status, "active");
       }).pipe(Effect.provide(layerAdapterTest)),
+    );
+  });
+
+  describe("session-keeper idle reattach background waits", () => {
+    it.effect(
+      "restores awaited, needsUserAction, scheduled wakeup, and wake eligibility on idle reattach",
+      () =>
+        Effect.gen(function* () {
+          const savedEnv = yield* savedClaudeHome(NATIVE_SESSION);
+          let releasedIdle = false;
+          const fakeKeeper: SessionKeeperShape = {
+            keeperPath: "/fake/keeper",
+            socketFor: () => "/fake/socket",
+            register: () => () => {},
+            takeReattach: () => undefined,
+            peekReattach: (providerSessionId) => ({
+              providerSessionId,
+              driver: ClaudeAdapter.CLAUDE_PROVIDER,
+              threadId: ThreadId.make("thread-claude-reattach"),
+              providerThreadId: ProviderThreadId.make("provider-thread-claude-reattach"),
+              socket: "/fake/socket",
+              unit: null,
+              pending: [],
+              nativeTurnIds: [],
+              continueRun: false,
+            }),
+            detachBusy: Effect.succeed(new Set()),
+            keptThreadIds: () => new Set(),
+            resumeKept: Effect.void,
+            holdReattached: async () => {},
+            releaseIdleReattach: () => {
+              releasedIdle = true;
+              return {};
+            },
+            whenReattached: () => undefined,
+            reattachedTurns: () => undefined,
+            isSessionAlive: () => Effect.succeed(true),
+          };
+          const h = yield* makeClaudeHarness({
+            environment: savedEnv,
+            threadId: ThreadId.make("thread-claude-reattach"),
+          }).pipe(Effect.provideService(SessionKeeper, fakeKeeper));
+
+          const persistedProviderThread: OrchestrationV2ProviderThread = {
+            ...h.providerThread,
+            nativeThreadRef: {
+              driver: ClaudeAdapter.CLAUDE_PROVIDER,
+              nativeId: NATIVE_SESSION,
+              strength: "strong",
+            },
+            pendingBackgroundTasks: [
+              {
+                taskId: WAKE_TASK_ID,
+                kind: "command",
+                description: WAKE_TASK_DESCRIPTION,
+                awaited: true,
+                needsUserAction: true,
+              },
+              {
+                taskId: "claude-scheduled-wakeup",
+                kind: "background_task",
+                description: "Scheduled wakeup",
+              },
+            ],
+          };
+
+          yield* h.harness.session.resumeThread({
+            providerThread: persistedProviderThread,
+            appThread: h.thread.appThread,
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+          });
+          assert.isTrue(releasedIdle);
+
+          // A subsequent background task update must keep awaited + needsUserAction + scheduled wakeup.
+          yield* h.claude.emitAll([
+            F.taskStarted({
+              taskId: "other-bg-task",
+              toolUseId: "toolu_other",
+              description: "Secondary command",
+              isBackgrounded: true,
+              taskType: "local_bash",
+            }),
+          ]);
+          const updatedRoster = yield* h.harness.awaitEventOf(
+            "provider_thread.updated",
+            (event) =>
+              event.providerThread.pendingBackgroundTasks?.some(
+                (task) => task.taskId === "other-bg-task",
+              ) === true,
+          );
+          const restoredCmd = updatedRoster.providerThread.pendingBackgroundTasks?.find(
+            (task) => task.taskId === WAKE_TASK_ID,
+          );
+          assert.equal(restoredCmd?.awaited, true);
+          assert.equal(restoredCmd?.needsUserAction, true);
+          assert.isTrue(
+            updatedRoster.providerThread.pendingBackgroundTasks?.some(
+              (task) => task.taskId === "claude-scheduled-wakeup",
+            ),
+          );
+
+          // Completing the restored command must keep it owed until its continuation wake starts,
+          // and awaitBackgroundTasks must recognize it as previously listed ("finished").
+          const updatesBeforeDone = new Set(h.harness.eventsOf("provider_thread.updated"));
+          yield* h.claude.emitAll([wakeNotification]);
+          const afterDone = yield* h.harness.awaitEventOf(
+            "provider_thread.updated",
+            (event) => !updatesBeforeDone.has(event),
+          );
+          const owedCmd = afterDone.providerThread.pendingBackgroundTasks?.find(
+            (task) => task.taskId === WAKE_TASK_ID,
+          );
+          assert.isDefined(owedCmd, "restored command must remain owed until its wake runs");
+          assert.equal(owedCmd?.awaited, true);
+          assert.isUndefined(owedCmd?.needsUserAction);
+
+          const lateAwait = yield* h.harness.session.awaitBackgroundTasks!({
+            providerThread: persistedProviderThread,
+            taskIds: [WAKE_TASK_ID],
+            awaited: true,
+          });
+          assert.deepEqual(lateAwait.matched, []);
+          assert.equal(lateAwait.unmatchedKind, "finished");
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
+  });
+
+  describe("CLIProxy soft-account affinity headers and bound-account resolver", () => {
+    it("recognizes non-Anthropic proxy base URLs and merges ANTHROPIC_CUSTOM_HEADERS cleanly", () => {
+      assert.equal(
+        ClaudeAdapter.resolveClaudeProxyBaseUrl("http://127.0.0.1:8317"),
+        "http://127.0.0.1:8317/",
+      );
+      assert.equal(
+        ClaudeAdapter.resolveClaudeProxyBaseUrl("https://proxy.example.test/v1"),
+        "https://proxy.example.test/v1",
+      );
+      assert.isUndefined(ClaudeAdapter.resolveClaudeProxyBaseUrl(undefined));
+      assert.isUndefined(ClaudeAdapter.resolveClaudeProxyBaseUrl(""));
+      assert.isUndefined(ClaudeAdapter.resolveClaudeProxyBaseUrl("https://api.anthropic.com"));
+      assert.isUndefined(
+        ClaudeAdapter.resolveClaudeProxyBaseUrl("https://staging.anthropic.com/v1"),
+      );
+      assert.isUndefined(ClaudeAdapter.resolveClaudeProxyBaseUrl("https://anthropic.com"));
+
+      assert.equal(
+        ClaudeAdapter.mergeAnthropicCustomHeaders(
+          "X-Org: acme\r\nX-CLIProxy-Pin-Account: stale-old\nX-Trace: 123",
+          {
+            [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "auth-42",
+            [CLIPROXY_PARENT_SESSION_ID_HEADER]: "parent-uuid-1",
+          },
+        ),
+        [
+          "X-Org: acme",
+          "X-Trace: 123",
+          `${CLIPROXY_PREFERRED_ACCOUNT_HEADER}: auth-42`,
+          `${CLIPROXY_PARENT_SESSION_ID_HEADER}: parent-uuid-1`,
+        ].join("\n"),
+      );
+      assert.isUndefined(
+        ClaudeAdapter.mergeAnthropicCustomHeaders("X-CLIProxy-Preferred-Account: stale", {}),
+      );
+    });
+
+    it.effect(
+      "injects X-CLIProxy-Preferred-Account and X-CLIProxy-Parent-Session-ID only for non-Anthropic proxies and resolves affinity via CliproxyAccountPinStore",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-claude-cliproxy-parent");
+          const forkThreadId = ThreadId.make("thread-claude-cliproxy-fork");
+          const affinityCalls: Array<{
+            readonly sessionId: string;
+            readonly provider: string;
+            readonly endpointUrl?: string | undefined;
+          }> = [];
+          const affinityLayer = Layer.mergeAll(
+            Layer.succeed(CliproxyAccountPinStore, pinStore),
+            Layer.succeed(CliproxySessionAffinityLookup, {
+              lookupSessionAffinity: (input) => {
+                affinityCalls.push(input);
+                return Effect.succeed(
+                  input.sessionId === NATIVE_SESSION ? "auth-claude-bound-7" : undefined,
+                );
+              },
+            }),
+          );
+
+          // 1. Proxy ANTHROPIC_BASE_URL: preserves existing custom headers, strips stale X-CLIProxy-*,
+          // appends X-CLIProxy-Preferred-Account and (on fork) X-CLIProxy-Parent-Session-ID, and registers resolver.
+          pinStore.pinThreadAccount(threadId, "auth-claude-pin-1");
+          pinStore.pinThreadAccount(forkThreadId, "auth-claude-bound-7");
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId,
+                environment: {
+                  ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
+                  ANTHROPIC_CUSTOM_HEADERS:
+                    "X-Custom-Header: keep-me\nX-CLIProxy-Pin-Account: stale-leaked",
+                },
+                query: {
+                  onForkSession: () =>
+                    Effect.succeed({ sessionId: "22222222-2222-4222-8222-222222222222" }),
+                },
+              });
+              yield* h.startTurn("hello proxy");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("hi"),
+                F.result({ result: "hi" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+
+              const firstHeaders = h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS;
+              assert.equal(
+                firstHeaders,
+                `X-Custom-Header: keep-me\n${CLIPROXY_PREFERRED_ACCOUNT_HEADER}: auth-claude-pin-1`,
+              );
+
+              // Bound-account resolver queries CliproxyHub with provider="claude" and native session UUID.
+              const resolved = yield* pinStore.resolveBoundAccount(threadId);
+              assert.equal(resolved, "auth-claude-bound-7");
+              assert.deepEqual(affinityCalls, [
+                {
+                  sessionId: NATIVE_SESSION,
+                  provider: "claude",
+                  endpointUrl: "http://127.0.0.1:8317/",
+                },
+              ]);
+
+              // Fork captures parent native Claude session UUID and passes X-CLIProxy-Parent-Session-ID on the fork's turn.
+              const forkedProviderThread = yield* h.runtime.forkThread({
+                sourceProviderThread: h.providerThread,
+                targetThreadId: forkThreadId,
+              });
+              yield* h.startTurn("follow up on fork", {
+                appThread: { id: forkThreadId },
+                providerThread: forkedProviderThread,
+              });
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("fork reply"),
+                F.result({ result: "fork reply" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+
+              const forkHeaders = h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS;
+              assert.equal(
+                forkHeaders,
+                [
+                  "X-Custom-Header: keep-me",
+                  `${CLIPROXY_PREFERRED_ACCOUNT_HEADER}: auth-claude-bound-7`,
+                  `${CLIPROXY_PARENT_SESSION_ID_HEADER}: ${NATIVE_SESSION}`,
+                ].join("\n"),
+              );
+            }).pipe(Effect.provide(affinityLayer)),
+          );
+
+          // Session disposal unregisters the resolver cleanly.
+          const countAfterDispose = affinityCalls.length;
+          yield* pinStore.resolveBoundAccount(threadId);
+          assert.equal(affinityCalls.length, countAfterDispose);
+
+          // 2. Direct Anthropic URL (api.anthropic.com): never injects CLIProxy headers or registers resolver.
+          const directThreadId = ThreadId.make("thread-claude-direct-anthropic");
+          pinStore.pinThreadAccount(directThreadId, "auth-should-not-leak");
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId: directThreadId,
+                environment: {
+                  ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+                  ANTHROPIC_CUSTOM_HEADERS: "X-Custom-Header: direct-only",
+                },
+              });
+              yield* h.startTurn("hello direct");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("ok"),
+                F.result({ result: "ok" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+
+              const directHeaders = h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS;
+              assert.equal(directHeaders, "X-Custom-Header: direct-only");
+              const directBound = yield* pinStore.resolveBoundAccount(directThreadId);
+              assert.isUndefined(directBound);
+              assert.equal(affinityCalls.length, countAfterDispose);
+            }).pipe(Effect.provide(affinityLayer)),
+          );
+        }).pipe(Effect.provide(layerAdapterTest)),
     );
   });
 });

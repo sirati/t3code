@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Tests run the native status fixture on a loopback HTTP server and sqlite step logs.
 import * as NodeHttp from "node:http";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -65,7 +66,11 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
-import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
+import {
+  ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
+  CliproxyAccountPinStore,
+  makeCliproxyAccountPinStore,
+} from "../../provider/antigravityAuthSupport.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as EventSink from "../EventSink.ts";
@@ -373,6 +378,7 @@ interface OpenAgyOptions {
   readonly initialNativeThreadId?: string;
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
   readonly onSessionEvent?: AntigravityAdapterOptions["onSessionEvent"];
+  readonly resolveRelayAccount?: AntigravityAdapterOptions["resolveRelayAccount"];
   readonly flavorOverrides?: Partial<AcpAdapterFlavor>;
   readonly enableContinuation?: boolean;
   readonly ensureThread?: boolean;
@@ -421,6 +427,7 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
     ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
     ...(options.supportsNativeGoals ? { supportsNativeGoals: options.supportsNativeGoals } : {}),
     ...(options.onSessionEvent ? { onSessionEvent: options.onSessionEvent } : {}),
+    ...(options.resolveRelayAccount ? { resolveRelayAccount: options.resolveRelayAccount } : {}),
     ...(options.enableContinuation === false
       ? {}
       : {
@@ -1081,6 +1088,163 @@ describe("AntigravityAdapter profile MCP wait", () => {
       assert.isTrue(yield* Deferred.isDone(steerDispatched));
       assert.deepEqual(yield* Fiber.join(first), { stopReason: "cancelled" });
       assert.deepEqual(sent, ["A"]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "does not block steers behind startOrder on a reattached kept session while the adopted prompt is quiet",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const random = yield* SecureRandom.SecureRandom;
+        const profileDirectory = yield* fileSystem.makeTempDirectoryScoped();
+        const providerSessionId = ProviderSessionId.make("provider-session:reattach-steer");
+        const sent: Array<string> = [];
+        const adoptedEntered = yield* Deferred.make<void>();
+        const finishAdopted = yield* Deferred.make<void>();
+        const inner = {
+          prompt: (payload: { prompt: ReadonlyArray<{ text?: string }> }) =>
+            Effect.gen(function* () {
+              const text = payload.prompt[0]?.text ?? "";
+              sent.push(text);
+              if (text === "adopted") {
+                yield* Deferred.succeed(adoptedEntered, undefined);
+                yield* Deferred.await(finishAdopted);
+              }
+              return END_TURN;
+            }),
+          cancel: Effect.void,
+          handleSessionUpdate: () => Effect.void,
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+        const flavor = makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("antigravity-reattach-steer-test"),
+          random,
+          fileSystem,
+          path,
+          host: undefined as never,
+          selfInvocation: undefined as never,
+          makeRuntime: () => Effect.succeed(inner),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+          profileDirectory,
+          isReattaching: (sid) => sid === providerSessionId,
+        });
+        const runtime = yield* flavor.makeRuntime({
+          cwd: profileDirectory,
+          mcpServers: [],
+          session: { providerSessionId, activity: Effect.undefined },
+        } as unknown as Parameters<typeof flavor.makeRuntime>[0]);
+        yield* runtime.handleSessionUpdate(() => Effect.void);
+
+        const adopted = yield* Effect.forkChild(
+          runtime.prompt({ prompt: [{ type: "text", text: "adopted" }] }),
+          { startImmediately: true },
+        );
+        yield* Deferred.await(adoptedEntered);
+        // No session update arrives after reattach; a steer must still reach agy immediately.
+        const steerResult = yield* runtime.prompt({ prompt: [{ type: "text", text: "steer" }] });
+        assert.deepEqual(steerResult, END_TURN);
+        assert.deepEqual(sent, ["adopted", "steer"]);
+
+        yield* Deferred.succeed(finishAdopted, undefined);
+        yield* Fiber.join(adopted);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("skips the workspace-mismatch resume guard when reattaching a live kept session", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const random = yield* SecureRandom.SecureRandom;
+      const root = yield* fileSystem.makeTempDirectoryScoped();
+      const profileDirectory = path.join(root, "profile");
+      const originalWorkspace = path.join(root, "original-repo");
+      const worktreeWorkspace = path.join(root, "worktree");
+      yield* fileSystem.makeDirectory(originalWorkspace, { recursive: true });
+      yield* fileSystem.makeDirectory(worktreeWorkspace, { recursive: true });
+      const conversationsDir = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fileSystem.makeDirectory(conversationsDir, { recursive: true });
+      const resumeSessionId = "11111111-2222-4333-8444-555555555555";
+      const varint = (value: number): number[] => {
+        const bytes: number[] = [];
+        while (value >= 0x80) {
+          bytes.push((value & 0x7f) | 0x80);
+          value = Math.floor(value / 0x80);
+        }
+        return [...bytes, value];
+      };
+      const protoField = (field: number, value: string | Uint8Array) => {
+        const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+        return [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
+      };
+      const uri = NodeURL.pathToFileURL(originalWorkspace).href;
+      const blob = Uint8Array.from([
+        ...protoField(1, Uint8Array.from(protoField(1, uri))),
+        ...protoField(6, resumeSessionId),
+        ...protoField(7, uri),
+      ]);
+      const db = new NodeSqlite.DatabaseSync(path.join(conversationsDir, `${resumeSessionId}.db`));
+      try {
+        db.exec("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)");
+        db.prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)").run(
+          "main",
+          blob,
+        );
+      } finally {
+        db.close();
+      }
+
+      const providerSessionId = ProviderSessionId.make("provider-session:reattach-workspace");
+      let startCalls = 0;
+      const inner = {
+        start: () =>
+          Effect.sync(() => {
+            startCalls += 1;
+            return {
+              sessionId: resumeSessionId,
+              initializeResult: defaultAcpInitializeResult,
+              sessionSetupResult: { sessionId: resumeSessionId },
+            };
+          }),
+      } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+
+      const makeFlavor = (reattaching: boolean) =>
+        makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("antigravity-reattach-ws-test"),
+          random,
+          fileSystem,
+          path,
+          host: undefined as never,
+          selfInvocation: undefined as never,
+          makeRuntime: () => Effect.succeed(inner),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+          profileDirectory,
+          isReattaching: () => reattaching,
+        });
+
+      // Fresh cold resume in a moved worktree still rejects so the adapter starts fresh.
+      const coldRuntime = yield* makeFlavor(false).makeRuntime({
+        cwd: worktreeWorkspace,
+        resumeSessionId,
+        mcpServers: [],
+        session: { providerSessionId, activity: Effect.undefined },
+      } as unknown as Parameters<AcpAdapterFlavor["makeRuntime"]>[0]);
+      const coldExit = yield* Effect.exit(coldRuntime.start());
+      assert.isTrue(Exit.isFailure(coldExit));
+      assert.strictEqual(startCalls, 0);
+
+      // Live reattachment skips the workspace check and attaches in place.
+      const keptRuntime = yield* makeFlavor(true).makeRuntime({
+        cwd: worktreeWorkspace,
+        resumeSessionId,
+        mcpServers: [],
+        session: { providerSessionId, activity: Effect.undefined },
+      } as unknown as Parameters<AcpAdapterFlavor["makeRuntime"]>[0]);
+      const started = yield* keptRuntime.start();
+      assert.strictEqual(started.sessionId, resumeSessionId);
+      assert.strictEqual(startCalls, 1);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });
@@ -4025,4 +4189,222 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
         assert.deepEqual(rootReadStatuses, ["running", "completed"]);
       }).pipe(Effect.provide(layerSession)),
   );
+
+  describe("post-settle continuation outcome checks", () => {
+    const QUOTA_ERROR_STEP =
+      "RESOURCE_EXHAUSTED (code 429): Exhausted quota. Details: [map[reason:QUOTA_EXHAUSTED quotaResetTimeStamp:2030-01-01T00:00:00Z]]";
+
+    it.effect(
+      "fails a post-settle continuation promptly with usage_limit when the error step lands before the continuation turn starts",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-cont-quota-immediate-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openRunningCommand(
+            { IsDaemon: true, WaitMsBeforeAsync: 500 },
+            {
+              profileDirectory: profile.dir,
+              onFollowUpPrompt: ({ send }) =>
+                send(u.msg("Resumed cleanly.")).pipe(
+                  Effect.andThen(send(AGY_USAGE)),
+                  Effect.as(END_TURN),
+                ),
+            },
+          );
+
+          const t1 = yield* agy.thread.turn("start background job");
+          assert.equal(t1.terminal.status, "completed");
+
+          // Background job wakes agy, which writes step_type=17 and emits the quota banner
+          // before T3 starts the continuation turn.
+          yield* profile.appendStep(101, 3, "[Message] background task finished");
+          yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          assert.lengthOf(agy.offers, 1);
+
+          yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+          const cont = yield* agy.thread.startTurn("Background task completed.", agy.continuation);
+          yield* TestClock.adjust("3 seconds");
+          const contTerminal = yield* cont.awaitTerminal();
+          assert.equal(contTerminal.status, "failed");
+          assert.equal(contTerminal.failure?.class, "usage_limit");
+          assert.equal(contTerminal.failure?.resetAt, "2030-01-01T00:00:00.000Z");
+          assert.equal(contTerminal.threadDisposition, "reusable");
+
+          // A later wake on the condemned runtime must not offer another continuation.
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          assert.lengthOf(agy.offers, 1);
+
+          // Auto-resume starts a fresh runtime and completes cleanly.
+          yield* profile.writePlannerStep(5);
+          const resumed = yield* agy.thread.turn("Continue where you left off.");
+          assert.equal(resumed.terminal.status, "completed");
+          assert.equal(agy.spawnCount(), 2);
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "fails a post-settle continuation with usage_limit when quota is exhausted mid-continuation, while letting a slow clean reply finish",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-cont-quota-mid-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openRunningCommand(
+            { IsDaemon: true, WaitMsBeforeAsync: 500 },
+            { profileDirectory: profile.dir },
+          );
+
+          yield* agy.thread.turn("start job");
+          yield* agy.send(u.cmdDone(agy.command));
+          assert.lengthOf(agy.offers, 1);
+
+          yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+          const cont = yield* agy.thread.startTurn("Background task completed.", agy.continuation);
+
+          // A slow open reply with no error step must stay open past the 3s early probe.
+          yield* agy.send(u.msg("Working on the result..."));
+          yield* TestClock.adjust("10 seconds");
+
+          // Now the next planner call inside the continuation hits quota with no usage_update.
+          yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          yield* TestClock.adjust("3 seconds");
+
+          const contTerminal = yield* cont.awaitTerminal();
+          assert.equal(contTerminal.status, "failed");
+          assert.equal(contTerminal.failure?.class, "usage_limit");
+          assert.equal(contTerminal.failure?.resetAt, "2030-01-01T00:00:00.000Z");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "does not offer a phantom post-settle continuation after a usage_limit turn condemns the runtime",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-condemned-no-cont-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openAgyHarness({
+            profileDirectory: profile.dir,
+            runtime: {
+              onPrompt: Effect.fn("quotaFail.onPrompt")(function* (_payload, _opts, ctrl) {
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_bg",
+                  kind: "execute",
+                  title: "sleep 60",
+                  status: "in_progress",
+                  rawInput: { CommandLine: "sleep 60", WaitMsBeforeAsync: 500 },
+                } as EffectAcpSchema.SessionUpdate);
+                yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+                yield* ctrl.emitSessionUpdate(
+                  u.msg("\n⚠ You have exhausted your quota on this model.\n"),
+                );
+                return END_TURN;
+              }),
+            },
+          });
+
+          const t1 = yield* agy.thread.turn("run job");
+          assert.equal(t1.terminal.status, "failed");
+          assert.equal(t1.terminal.failure?.class, "usage_limit");
+
+          // Late background completion + wake from the old process must not overwrite the failed run.
+          yield* agy.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_bg",
+            status: "completed",
+          } as EffectAcpSchema.SessionUpdate);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          assert.lengthOf(agy.offers, 0);
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "fails a deferred-finalize prompt turn when a post-settle wake hits quota before the turn closes",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-deferred-prompt-quota-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openRunningCommand(
+            { WaitMsBeforeAsync: 10000 },
+            { profileDirectory: profile.dir },
+          );
+
+          const t1 = yield* agy.thread.startTurn("run awaited command");
+          yield* agy.awaitPromptSettled();
+
+          // The awaited command finishes inside the same turn, then agy's wake hits quota.
+          yield* agy.send(u.cmdDone(agy.command));
+          yield* profile.appendStep(101, 3, "[Message] command completed");
+          yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          yield* TestClock.adjust("3 seconds");
+
+          const terminal = yield* t1.awaitTerminal();
+          assert.equal(terminal.status, "failed");
+          assert.equal(terminal.failure?.class, "usage_limit");
+          assert.equal(terminal.failure?.resetAt, "2030-01-01T00:00:00.000Z");
+        }).pipe(Effect.provide(layerSession)),
+    );
+  });
+
+  describe("AntigravityAdapter CLIProxy per-runtime relay instance and account resolver", () => {
+    it.effect(
+      "assigns a fresh relayInstance per runtime, passes session context to resolveRelayAccount, and unregisters on dispose",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-agy-relay-resolver");
+          const seenRuntimeInstances: Array<string | undefined> = [];
+          const seenLookups: Array<{
+            readonly relayInstance?: string | undefined;
+            readonly acpSessionId?: string | undefined;
+            readonly profileMcpLogFile?: string | undefined;
+          }> = [];
+          const profile = yield* makeAgyProfile("t3-agy-relay-resolver-");
+
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const agy = yield* openAgyHarness({
+                threadId,
+                profileDirectory: profile.dir,
+                resolveRelayAccount: (lookup) => {
+                  seenLookups.push({
+                    relayInstance: lookup.relayInstance,
+                    acpSessionId: lookup.acpSessionId,
+                    profileMcpLogFile: lookup.profileMcpLogFile,
+                  });
+                  return Effect.succeed(
+                    lookup.relayInstance && lookup.acpSessionId
+                      ? `auth-${lookup.relayInstance}`
+                      : undefined,
+                  );
+                },
+                runtime: (_index, runtimeInput) => {
+                  seenRuntimeInstances.push(runtimeInput.relayInstance);
+                  return { sessionId: "cascade-live-42" };
+                },
+              });
+              yield* agy.thread.turn("hello");
+              const resolved = yield* pinStore.resolveBoundAccount(threadId);
+              assert.isDefined(seenRuntimeInstances[0]);
+              assert.equal(resolved, `auth-${seenRuntimeInstances[0]}`);
+              assert.deepEqual(seenLookups, [
+                {
+                  relayInstance: seenRuntimeInstances[0],
+                  acpSessionId: "cascade-live-42",
+                  profileMcpLogFile: seenLookups[0]?.profileMcpLogFile,
+                },
+              ]);
+              assert.isDefined(seenLookups[0]?.profileMcpLogFile);
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, pinStore)),
+          );
+
+          // After scope close, the live resolver is unregistered (no new lookup calls).
+          const countBefore = seenLookups.length;
+          yield* pinStore.resolveBoundAccount(threadId);
+          assert.equal(seenLookups.length, countBefore);
+        }).pipe(Effect.provide(layerSession)),
+    );
+  });
 });

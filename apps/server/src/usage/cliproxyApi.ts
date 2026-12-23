@@ -1,18 +1,25 @@
 import {
   ProviderDriverKind,
+  sanitizeCliproxyPinAccount,
+  sanitizeCliproxySessionId,
+  settingsSecretLiteral,
+  UsageLimitSourceConfig,
   UsageLimitSourceError,
   type ProviderConsumeResetCreditResult,
   type ServerProviderUsageWindow,
+  type ServerSettings,
   type UsageLimitSourceAccount,
-  type UsageLimitSourceConfig,
 } from "@t3tools/contracts";
+import type * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import {
   FetchHttpClient,
@@ -23,6 +30,7 @@ import {
 } from "effect/http";
 
 import { transportErrorCode, UNTRUSTED_CERTIFICATE_CODES } from "../httpClientErrors.ts";
+import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 import { codexPlanLabel } from "../provider/CodexProvider.ts";
 import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import { claudeUsageResponseToLimits } from "../provider/claudeUsageLimits.ts";
@@ -31,12 +39,180 @@ import {
   makeUnavailableUsageLimits,
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
+import { AntigravityHubQuota, antigravityHubLimits } from "./antigravityHubLimits.ts";
 
 /** A hub with its management key already read from wherever the setting keeps it. */
 export interface CliproxyHub {
   readonly url: UsageLimitSourceConfig["url"];
   readonly managementKey: string;
 }
+
+export type CliproxySessionAffinityProvider = "claude" | "codex" | "antigravity";
+
+export interface CliproxySessionAffinityInput {
+  readonly sessionId: string;
+  readonly provider?: CliproxySessionAffinityProvider | undefined;
+}
+
+export interface CliproxySessionAffinityLookupInput {
+  readonly sessionId: string;
+  readonly provider: CliproxySessionAffinityProvider;
+  readonly endpointUrl?: string | undefined;
+}
+
+export interface CliproxySessionAffinityLookupShape {
+  readonly lookupSessionAffinity: (
+    input: CliproxySessionAffinityLookupInput,
+  ) => Effect.Effect<string | undefined>;
+}
+
+export class CliproxySessionAffinityLookup extends Context.Reference<
+  CliproxySessionAffinityLookupShape | undefined
+>("t3/usage/CliproxySessionAffinityLookup", {
+  defaultValue: () => undefined,
+}) {}
+
+export const CliproxySessionAffinityFetch = Context.Reference<typeof fetch>(
+  "t3/usage/CliproxySessionAffinityFetch",
+  {
+    defaultValue: () => globalThis.fetch,
+  },
+);
+
+const SESSION_AFFINITY_TIMEOUT_MS = 2_000;
+
+const SessionAffinityResponse = Schema.Struct({
+  bound: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  session_id: Schema.optional(Schema.NullOr(Schema.String)),
+  auth_id: Schema.optional(Schema.NullOr(Schema.String)),
+  auth_index: Schema.optional(Schema.NullOr(Schema.String)),
+  auth_name: Schema.optional(Schema.NullOr(Schema.String)),
+  provider: Schema.optional(Schema.NullOr(Schema.String)),
+  email: Schema.optional(Schema.NullOr(Schema.String)),
+});
+const decodeSessionAffinityResponse = Schema.decodeUnknownOption(SessionAffinityResponse);
+
+export function cliproxyManagementEndpointUrl(hubUrl: string, path: string): string | undefined {
+  const base = URL.parse(hubUrl);
+  if (base === null || (base.protocol !== "http:" && base.protocol !== "https:")) {
+    return undefined;
+  }
+  // Users may paste the web panel URL (management.html) or /v0/management / /v8/management.
+  base.pathname = base.pathname.replace(/(?:\/(?:v[08]\/management|management\.html))?\/?$/i, "/");
+  base.search = "";
+  base.hash = "";
+  return URL.parse(path, base.toString())?.toString();
+}
+
+export function extractCliproxySessionAffinityAccount(body: unknown): string | undefined {
+  const decoded = Option.getOrUndefined(decodeSessionAffinityResponse(body));
+  if (decoded?.bound !== true) return undefined;
+  return (
+    sanitizeCliproxyPinAccount(decoded.auth_id) ??
+    sanitizeCliproxyPinAccount(decoded.email) ??
+    sanitizeCliproxyPinAccount(decoded.auth_name) ??
+    sanitizeCliproxyPinAccount(decoded.auth_index)
+  );
+}
+
+function sessionAffinityRelativePath(input: CliproxySessionAffinityInput): string | undefined {
+  const sessionId = sanitizeCliproxySessionId(input.sessionId);
+  if (sessionId === undefined) return undefined;
+  const query = new URLSearchParams({ session_id: sessionId });
+  if (input.provider !== undefined) {
+    query.set("provider", input.provider);
+  }
+  return `v8/management/routing/session-affinity?${query.toString()}`;
+}
+
+export const lookupCliproxySessionAffinity = Effect.fn("CliproxyApi.lookupSessionAffinity")(
+  function* (
+    hub: CliproxyHub,
+    input: CliproxySessionAffinityInput,
+    fetchFn?: typeof fetch,
+  ): Effect.fn.Return<string | undefined> {
+    const managementKey = hub.managementKey.trim();
+    const relativePath = sessionAffinityRelativePath(input);
+    if (!managementKey || relativePath === undefined) return undefined;
+    const url = cliproxyManagementEndpointUrl(hub.url, relativePath);
+    if (url === undefined) return undefined;
+    const fetchImpl = fetchFn ?? (yield* CliproxySessionAffinityFetch);
+    return yield* Effect.tryPromise({
+      try: async (signal) => {
+        const response = await fetchImpl(url, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${managementKey}` },
+          signal: AbortSignal.any([signal, AbortSignal.timeout(SESSION_AFFINITY_TIMEOUT_MS)]),
+          redirect: "error",
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          return undefined;
+        }
+        const body: unknown = await response.json().catch(() => undefined);
+        return extractCliproxySessionAffinityAccount(body);
+      },
+      catch: () => undefined,
+    }).pipe(Effect.orElseSucceed(() => undefined));
+  },
+);
+
+export const lookupCliproxySessionAffinityFromSettings = Effect.fn(
+  "CliproxyApi.lookupSessionAffinityFromSettings",
+)(function* (options: {
+  readonly getSettings: Effect.Effect<Pick<ServerSettings, "usageLimitSources"> | undefined>;
+  readonly secretResolver?: SecretResolver.SecretResolver["Service"] | undefined;
+  readonly input: CliproxySessionAffinityLookupInput;
+  readonly fetchFn?: typeof fetch;
+}): Effect.fn.Return<string | undefined> {
+  const override = yield* CliproxySessionAffinityLookup;
+  if (override !== undefined) {
+    return yield* override.lookupSessionAffinity(options.input).pipe(
+      Effect.map(sanitizeCliproxyPinAccount),
+      Effect.orElseSucceed(() => undefined),
+    );
+  }
+  const settings = yield* options.getSettings;
+  const entries = Object.entries(settings?.usageLimitSources ?? {})
+    .filter(([, config]) => config.enabled && config.kind === "cliproxy")
+    .toSorted(([left], [right]) => left.localeCompare(right));
+  if (entries.length === 0) return undefined;
+
+  const targetOrigin = options.input.endpointUrl
+    ? URL.parse(options.input.endpointUrl)?.origin
+    : undefined;
+  const ordered =
+    targetOrigin === undefined
+      ? entries
+      : [
+          ...entries.filter(([, config]) => URL.parse(config.url)?.origin === targetOrigin),
+          ...entries.filter(([, config]) => URL.parse(config.url)?.origin !== targetOrigin),
+        ];
+
+  for (const [, config] of ordered) {
+    const managementKey =
+      typeof config.managementKey === "string"
+        ? config.managementKey
+        : options.secretResolver === undefined
+          ? ""
+          : yield* resolveSettingsSecrets(
+              options.secretResolver,
+              UsageLimitSourceConfig,
+              config,
+            ).pipe(
+              Effect.map((resolved) => settingsSecretLiteral(resolved.managementKey)),
+              Effect.orElseSucceed(() => ""),
+            );
+    if (!managementKey.trim()) continue;
+    const account = yield* lookupCliproxySessionAffinity(
+      { url: config.url, managementKey },
+      { sessionId: options.input.sessionId, provider: options.input.provider },
+      options.fetchFn,
+    );
+    if (account !== undefined) return account;
+  }
+  return undefined;
+});
 
 const AuthFile = Schema.Struct({
   id: Schema.String,
@@ -193,6 +369,7 @@ function grokUsageResponseToLimits(response: typeof GrokUsageResponse.Type, chec
 }
 
 const decodeGrokUsage = Schema.decodeUnknownEffect(Schema.fromJsonString(GrokUsageResponse));
+const decodeAntigravityQuota = Schema.decodeUnknownEffect(AntigravityHubQuota);
 const isUsageLimitSourceError = Schema.is(UsageLimitSourceError);
 
 // Hub responses can contain credentials; expose only failure kind, HTTP status or Node code.
@@ -211,6 +388,14 @@ const describeManagementFailure = (error: unknown) => {
   }
   return "The hub management request failed.";
 };
+const managementError = (error: unknown) =>
+  isUsageLimitSourceError(error)
+    ? error
+    : new UsageLimitSourceError({ detail: describeManagementFailure(error) });
+const isNotFound = (error: unknown) =>
+  HttpClientError.isHttpClientError(error) &&
+  error.reason._tag === "StatusCodeError" &&
+  error.reason.response.status === 404;
 const decodeConsumeResponse = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -427,35 +612,62 @@ export const makeCliproxyApi = Effect.gen(function* () {
   const client = yield* HttpClient.HttpClient;
   const digest = yield* Digest.Digest;
 
-  const management = Effect.fn("CliproxyApi.management")(function* (
+  const hubRequest = Effect.fn("CliproxyApi.hubRequest")(function* (
     hub: CliproxyHub,
     path: string,
     body?: unknown,
   ) {
-    const url = yield* Effect.try({
-      try: () => {
-        const base = new URL(hub.url);
-        // Users often paste the hub's web panel URL, which ends in management.html.
-        base.pathname = base.pathname.replace(/(\/management\.html)?\/?$/i, "/");
-        return new URL(`v0/management/${path}`, base).toString();
-      },
-      catch: () => new UsageLimitSourceError({ detail: "The hub URL is not valid." }),
-    });
+    const url = cliproxyManagementEndpointUrl(hub.url, path);
+    if (url === undefined) {
+      return yield* new UsageLimitSourceError({ detail: "The hub URL is not valid." });
+    }
     const request = (
       body === undefined ? HttpClientRequest.get(url) : HttpClientRequest.post(url)
     ).pipe(HttpClientRequest.setHeader("Authorization", `Bearer ${hub.managementKey}`));
-    const response = yield* client
+    return yield* client
       .execute(body === undefined ? request : request.pipe(HttpClientRequest.bodyJsonUnsafe(body)))
       .pipe(
         Effect.flatMap(HttpClientResponse.filterStatusOk),
         Effect.flatMap((response) => response.json),
         Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
         Effect.timeout("15 seconds"),
-        Effect.mapError(
-          (error) => new UsageLimitSourceError({ detail: describeManagementFailure(error) }),
-        ),
       );
-    return response;
+  });
+
+  const lookupSessionAffinity = Effect.fn("CliproxyApi.lookupSessionAffinity")(function* (
+    hub: CliproxyHub,
+    input: CliproxySessionAffinityInput,
+  ): Effect.fn.Return<string | undefined> {
+    if (!hub.managementKey.trim()) return undefined;
+    const path = sessionAffinityRelativePath(input);
+    if (path === undefined) return undefined;
+    return yield* hubRequest(hub, path).pipe(
+      Effect.timeout(OPTIONAL_HUB_CALL_TIMEOUT),
+      Effect.map(extractCliproxySessionAffinityAccount),
+      Effect.orElseSucceed(() => undefined),
+    );
+  });
+
+  const management = Effect.fn("CliproxyApi.management")(function* (
+    hub: CliproxyHub,
+    path: string,
+    body?: unknown,
+  ) {
+    return yield* hubRequest(hub, `v0/management/${path}`, body).pipe(
+      Effect.mapError(managementError),
+    );
+  });
+
+  // Google may flag accounts whose internal APIs other clients call, so Antigravity never goes
+  // through api-call: the hub keeps the quota the official client fetched through its relay.
+  const antigravityQuota = Effect.fn("CliproxyApi.antigravityQuota")(function* (hub: CliproxyHub) {
+    const response = yield* hubRequest(hub, "v8/management/antigravity/quota").pipe(
+      Effect.asSome,
+      Effect.catchIf(isNotFound, () => Effect.succeedNone),
+      Effect.mapError(managementError),
+    );
+    if (Option.isNone(response)) return Option.none();
+    return Option.some((yield* decodeAntigravityQuota(response.value)).credentials);
   });
 
   const authFiles = Effect.fn("CliproxyApi.authFiles")(function* (hub: CliproxyHub) {
@@ -525,6 +737,37 @@ export const makeCliproxyApi = Effect.gen(function* () {
     return { id: account.id, driver: provider.driver, ...reading };
   });
 
+  const readAntigravityAccount = Effect.fn("CliproxyApi.readAntigravityAccount")(function* (
+    account: AuthFile,
+    quota: Effect.Effect<
+      Option.Option<(typeof AntigravityHubQuota.Type)["credentials"]>,
+      UsageLimitSourceError | Schema.SchemaError
+    >,
+  ) {
+    const readAt = DateTime.formatIso(yield* DateTime.now);
+    const unreadable = (message: string) =>
+      makeUnavailableUsageLimits({ checkedAt: readAt, reason: "probeFailed", message });
+    const result = yield* Effect.result(quota);
+    const usageLimits = Result.isFailure(result)
+      ? unreadable(
+          isUsageLimitSourceError(result.failure)
+            ? result.failure.detail
+            : "The hub returned an unexpected Antigravity quota response.",
+        )
+      : Option.isNone(result.success)
+        ? unreadable("Update the hub's CLIProxyAPI to show Antigravity limits.")
+        : antigravityHubLimits(
+            result.success.value.find((credential) => credential.auth_index === account.auth_index),
+            readAt,
+          );
+    return {
+      id: account.id,
+      driver: ProviderDriverKind.make("antigravity"),
+      ...listedIdentity(account),
+      usageLimits,
+    };
+  });
+
   const readAccounts = Effect.fn("CliproxyApi.readAccounts")(function* (
     hub: CliproxyHub,
   ): Effect.fn.Return<
@@ -541,14 +784,23 @@ export const makeCliproxyApi = Effect.gen(function* () {
           : new UsageLimitSourceError({ detail: "The hub could not list accounts." }),
       ),
     );
+    // One quota read serves every Antigravity account, and runs only when the hub lists one.
+    const antigravity = yield* Effect.cached(antigravityQuota(hub));
     const readable = accounts.flatMap((account) => {
+      if (account.disabled) return [];
+      if (account.provider === "antigravity") {
+        return [{ account, read: readAntigravityAccount(account, antigravity) }];
+      }
       const provider = HUB_PROVIDERS.get(account.provider);
-      return provider && !account.disabled ? [{ account, provider }] : [];
+      return provider ? [{ account, read: readAccount(hub, account, provider) }] : [];
     });
     const unreadProviders = [
       ...new Set(
         accounts.flatMap((account) =>
-          account.disabled || HUB_PROVIDERS.has(account.provider) || !account.provider.trim()
+          account.disabled ||
+          account.provider === "antigravity" ||
+          HUB_PROVIDERS.has(account.provider) ||
+          !account.provider.trim()
             ? []
             : [account.provider.trim()],
         ),
@@ -558,9 +810,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     // short deadline; a slow lookup must not push a refresh past its budget.
     const [readings, models] = yield* Effect.all(
       [
-        Effect.forEach(readable, ({ account, provider }) => readAccount(hub, account, provider), {
-          concurrency: 16,
-        }),
+        Effect.forEach(readable, ({ read }) => read, { concurrency: 16 }),
         Effect.forEach(
           readable,
           ({ account }) =>
@@ -640,5 +890,5 @@ export const makeCliproxyApi = Effect.gen(function* () {
       ),
     );
   });
-  return { readAccounts, consume };
+  return { readAccounts, consume, lookupSessionAffinity };
 });

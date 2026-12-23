@@ -1,8 +1,55 @@
-import { describe, expect, it } from "vite-plus/test";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, expect, it } from "@effect/vitest";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  McpServerName,
+  MessageId,
+  NodeId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+  type ModelSelection,
+  type OrchestrationV2PendingBackgroundTask,
+  type OrchestrationV2ProviderThread,
+} from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { noCompatibilityPolicy } from "@t3tools/provider-core/server/compatibility";
+import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import type * as EffectAcpSchema from "effect-acp/compat";
 
-import { EnvironmentId, McpServerName, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
-
-import { acpMcpContext, acpUnnamedTextEndsInsideCode } from "./adapter.ts";
+import {
+  AcpProviderCapabilities,
+  acpMcpContext,
+  acpUnnamedTextEndsInsideCode,
+  makeAcpAdapter,
+  type AcpAdapterFlavor,
+  type AcpSessionActivity,
+} from "./adapter.ts";
+import {
+  makeFakeAcpRuntime,
+  type FakeAcpRuntimeController,
+  type FakeAcpRuntimeOptions,
+} from "../testing.ts";
 
 describe("acpMcpContext", () => {
   it("reaches gateway-routed servers over the stdio bridge when the agent takes no HTTP", () => {
@@ -63,4 +110,585 @@ describe("acpUnnamedTextEndsInsideCode", () => {
     expect(acpUnnamedTextEndsInsideCode("Checking")).toBe(false);
     expect(acpUnnamedTextEndsInsideCode("")).toBe(false);
   });
+});
+
+const acpTestHostLayer = Layer.effect(
+  ProviderHost.ProviderHost,
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fileSystem
+      .makeTempDirectoryScoped({ prefix: "t3-acp-adapter-test-" })
+      .pipe(Effect.orDie);
+    const stateDir = path.join(baseDir, "userdata");
+    const providerStatusCacheDir = path.join(baseDir, "caches");
+    const attachmentsDir = path.join(stateDir, "attachments");
+    for (const directory of [stateDir, providerStatusCacheDir, attachmentsDir]) {
+      yield* fileSystem.makeDirectory(directory, { recursive: true }).pipe(Effect.orDie);
+    }
+    const settings = yield* Ref.make(DEFAULT_SERVER_SETTINGS);
+    return ProviderHost.ProviderHost.of({
+      compatibility: noCompatibilityPolicy,
+      paths: {
+        cwd: process.cwd(),
+        baseDir,
+        stateDir,
+        providerStatusCacheDir,
+        attachmentsDir,
+      },
+      settings: {
+        get: Ref.get(settings),
+        withSnapshot: (use) => Ref.get(settings).pipe(Effect.flatMap(use)),
+        changes: Stream.empty,
+        subscribe: Effect.succeed(Stream.empty),
+      },
+      shouldRunBackgroundWork: () => Effect.succeed(true),
+      resolveAttachmentPath: (attachment) => path.join(attachmentsDir, attachment.id),
+      credentials: (namespace, bindingId) =>
+        Effect.succeed({
+          binding: { owner: "t3" as const, key: `${namespace}:${bindingId}` },
+          get: Effect.succeedNone,
+          set: () => Effect.void,
+          remove: Effect.void,
+        }),
+    });
+  }),
+);
+
+const acpAdapterTestLayer = Layer.mergeAll(
+  IdAllocator.layer,
+  McpProviderSessions.layer,
+  acpTestHostLayer,
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+const END_TURN: EffectAcpSchema.PromptResponse = { stopReason: "end_turn" };
+const USAGE_UPDATE: EffectAcpSchema.SessionUpdate = {
+  sessionUpdate: "usage_update",
+  used: 120_000,
+  size: 1_048_576,
+};
+const textChunk = (text: string): EffectAcpSchema.SessionUpdate => ({
+  sessionUpdate: "agent_message_chunk",
+  content: { type: "text", text },
+});
+
+const openAcpTestSession = Effect.fn("adapter.test.openAcpTestSession")(function* (options: {
+  readonly flavor?: Partial<AcpAdapterFlavor>;
+  readonly runtime?: FakeAcpRuntimeOptions;
+  readonly initialPendingBackgroundTasks?: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
+  readonly sessionId?: string;
+}) {
+  const driver = ProviderDriverKind.make("antigravity");
+  const instanceId = ProviderInstanceId.make("antigravity-test");
+  const threadId = ThreadId.make("thread-acp-regression");
+  const providerSessionId = ProviderSessionId.make("provider-session-acp-regression");
+  const sessionId = options.sessionId ?? "native-session-1";
+  const modelSelection: ModelSelection = { instanceId, model: "default" };
+  const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    cwd: process.cwd(),
+  });
+  const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+  let controller!: FakeAcpRuntimeController;
+  let capturedActivity: Effect.Effect<AcpSessionActivity | undefined> | undefined;
+
+  const adapter = yield* makeAcpAdapter({
+    instanceId,
+    selfInvocation: yield* resolveSelfInvocation(),
+    continuationRequests: {
+      offer: (request) =>
+        Effect.sync(() => {
+          offers.push(request);
+        }),
+    },
+    flavor: {
+      driver,
+      capabilities: AcpProviderCapabilities,
+      enablePostSettleContinuation: true,
+      deferFinalizeForBackgroundWork: true,
+      replyEndsWithUsageUpdate: true,
+      steersWithPrompt: () => true,
+      toolOutlivesPrompt: (tool) => tool.kind === "execute",
+      postSettleCommandHold: {
+        timeout: "30 minutes",
+        isCommand: (tool) => tool.kind === "execute",
+      },
+      unsettledReplyVerifyGrace: "10 seconds",
+      makeRuntime: (runtimeInput) =>
+        Effect.gen(function* () {
+          capturedActivity = runtimeInput.session?.activity;
+          const fake = yield* makeFakeAcpRuntime({
+            sessionId,
+            ...options.runtime,
+          });
+          controller = fake.controller;
+          return fake.attach(runtimeInput);
+        }),
+      ...options.flavor,
+    },
+  });
+
+  const session = yield* adapter.openSession({
+    providerSessionId,
+    threadId,
+    modelSelection,
+    runtimePolicy,
+  });
+
+  const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
+  const terminalQueue =
+    yield* Queue.unbounded<
+      Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn.terminal" }>
+    >();
+  yield* session.events.pipe(
+    Stream.runForEach((event) =>
+      Effect.sync(() => {
+        events.push(event);
+      }).pipe(
+        Effect.andThen(
+          event.type === "turn.terminal"
+            ? Queue.offer(terminalQueue, event).pipe(Effect.asVoid)
+            : Effect.void,
+        ),
+      ),
+    ),
+    Effect.forkScoped,
+  );
+  yield* Effect.yieldNow;
+
+  const now = yield* DateTime.now;
+  const appThread = {
+    id: threadId,
+    projectId: ProjectId.make("project-acp-regression"),
+    title: "ACP regression thread",
+    providerInstanceId: instanceId,
+    modelSelection,
+    runtimeMode: runtimePolicy.runtimeMode,
+    interactionMode: runtimePolicy.interactionMode,
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: {
+      rootThreadId: threadId,
+      parentThreadId: null,
+      relationshipToParent: null,
+      forkedFromRunId: null,
+      forkedFromTurnId: null,
+      depth: 0,
+    },
+    forkedFrom: null,
+    createdBy: "user" as const,
+    creationSource: "web" as const,
+    createdAt: now,
+    updatedAt: now,
+    settledOverride: null,
+    settledAt: null,
+    lastVisitedAt: null,
+    archivedAt: null,
+    deletedAt: null,
+  };
+
+  let providerThread: OrchestrationV2ProviderThread = yield* session.ensureThread({
+    threadId,
+    title: appThread.title,
+    modelSelection,
+    runtimePolicy,
+  });
+  if (options.initialPendingBackgroundTasks !== undefined) {
+    providerThread = {
+      ...providerThread,
+      pendingBackgroundTasks: [...options.initialPendingBackgroundTasks],
+    };
+  }
+
+  let ordinal = 0;
+  const startTurn = (
+    text: string,
+    turnOptions: {
+      readonly continuation?: boolean;
+      readonly keptHandover?: boolean;
+      readonly providerThread?: OrchestrationV2ProviderThread;
+    } = {},
+  ) =>
+    Effect.gen(function* () {
+      ordinal += 1;
+      const runId = RunId.make(`run-${ordinal}`);
+      const attemptId = RunAttemptId.make(`attempt-${ordinal}`);
+      const rootNodeId = NodeId.make(`node-${ordinal}`);
+      const latestPt =
+        turnOptions.providerThread ??
+        events
+          .filter(
+            (
+              e,
+            ): e is Extract<
+              ProviderAdapter.ProviderAdapterEvent,
+              { type: "provider_thread.updated" }
+            > => e.type === "provider_thread.updated",
+          )
+          .at(-1)?.providerThread ??
+        providerThread;
+      yield* session.startTurn({
+        threadId,
+        appThread,
+        runId,
+        runOrdinal: ordinal,
+        providerTurnOrdinal: ordinal,
+        nativeThreadHasTurns: ordinal > 1,
+        attemptId,
+        rootNodeId,
+        providerThread: latestPt,
+        ...(turnOptions.keptHandover === true ? { keptHandover: true } : {}),
+        message: {
+          messageId: MessageId.make(`msg-${ordinal}`),
+          text,
+          attachments: [],
+          createdBy: turnOptions.continuation ? "agent" : "user",
+          creationSource: turnOptions.continuation ? "provider" : "web",
+        },
+        modelSelection,
+        runtimePolicy,
+      });
+    });
+
+  const terminals = () =>
+    events.filter(
+      (e): e is Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn.terminal" }> =>
+        e.type === "turn.terminal",
+    );
+
+  const latestPendingBackgroundTasks = () =>
+    events
+      .filter(
+        (
+          e,
+        ): e is Extract<
+          ProviderAdapter.ProviderAdapterEvent,
+          { type: "provider_thread.updated" }
+        > => e.type === "provider_thread.updated",
+      )
+      .at(-1)?.providerThread.pendingBackgroundTasks;
+
+  const waitForTerminals = (count: number) =>
+    Effect.gen(function* () {
+      while (terminals().length < count) {
+        yield* Queue.take(terminalQueue);
+      }
+      return terminals()[count - 1];
+    });
+
+  return {
+    session,
+    providerSessionId,
+    threadId,
+    appThread,
+    modelSelection,
+    runtimePolicy,
+    get providerThread() {
+      return providerThread;
+    },
+    get controller() {
+      return controller;
+    },
+    get activity() {
+      return capturedActivity;
+    },
+    events,
+    offers,
+    startTurn,
+    terminals,
+    waitForTerminals,
+    latestPendingBackgroundTasks,
+  };
+});
+
+describe("makeAcpAdapter background wait & deferred finalize regressions", () => {
+  it.effect(
+    "does not finalize a continuation turn 3s after mid-turn compaction usage_update when outcome is in_progress or unfinalized",
+    () =>
+      Effect.gen(function* () {
+        for (const intermediateOutcome of ["in_progress" as const, undefined] as const) {
+          let outcomeState: "completed" | "in_progress" | undefined = "completed";
+          const h = yield* openAcpTestSession({
+            flavor: {
+              watchPromptOutcome: () =>
+                Effect.succeed((_result, opts) =>
+                  Effect.succeed(opts?.retired === true ? outcomeState : undefined),
+                ),
+            },
+            runtime: {
+              onPrompt: () => Effect.succeed(END_TURN),
+            },
+          });
+
+          // Turn 1 settles cleanly and confirms planner-step finalization support.
+          yield* h.startTurn("turn 1");
+          assert.equal((yield* h.waitForTerminals(1))?.status, "completed");
+
+          // Post-settle wake starts a continuation turn.
+          yield* h.controller.emitSessionUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId: "call_wake_read",
+            kind: "read",
+            title: "Read file",
+            status: "completed",
+          });
+          assert.lengthOf(h.offers, 1);
+          yield* h.offers[0]!.dispatchIfCurrent!(Effect.void);
+          yield* h.startTurn("wake", { continuation: true });
+
+          // Auto-compaction CHECKPOINT emits usage_update while the next planner step is still running.
+          outcomeState = intermediateOutcome;
+          yield* h.controller.emitSessionUpdate(USAGE_UPDATE);
+          yield* TestClock.adjust("5 seconds");
+          yield* Effect.yieldNow;
+          assert.lengthOf(
+            h.terminals(),
+            1,
+            `continuation turn finalized prematurely after 3s for intermediate outcome=${String(intermediateOutcome)}`,
+          );
+
+          // Next planner step streams its tool calls and final answer, then emits final usage_update.
+          yield* h.controller.emitSessionUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId: "call_post_compact",
+            kind: "read",
+            title: "Read post-compaction file",
+            status: "in_progress",
+          });
+          yield* h.controller.emitSessionUpdate({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_post_compact",
+            status: "completed",
+          });
+          yield* h.controller.emitSessionUpdate(textChunk("Finished after compaction."));
+          outcomeState = "completed";
+          yield* h.controller.emitSessionUpdate(USAGE_UPDATE);
+          yield* TestClock.adjust("3 seconds");
+          const contTerminal = yield* h.waitForTerminals(2);
+          assert.equal(contTerminal?.status, "completed");
+        }
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
+
+  it.effect(
+    "detaches a running non-daemon command launched in a continuation turn into awaited Waiting state after reply end",
+    () =>
+      Effect.gen(function* () {
+        let plannerDone = true;
+        const h = yield* openAcpTestSession({
+          flavor: {
+            watchPromptOutcome: () =>
+              Effect.succeed((_result, opts) =>
+                Effect.succeed(opts?.retired === true && plannerDone ? "completed" : undefined),
+              ),
+          },
+          runtime: {
+            onPrompt: () => Effect.succeed(END_TURN),
+          },
+        });
+
+        // Turn 1 ends cleanly; a late event starts a continuation turn.
+        yield* h.startTurn("turn 1");
+        assert.equal((yield* h.waitForTerminals(1))?.status, "completed");
+
+        yield* h.controller.emitSessionUpdate(textChunk("Waking to launch long GPU job."));
+        assert.lengthOf(h.offers, 1);
+        yield* h.offers[0]!.dispatchIfCurrent!(Effect.void);
+        yield* h.startTurn("wake", { continuation: true });
+
+        // Continuation turn launches a long non-daemon command and finishes its reply.
+        yield* h.controller.emitSessionUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "call_gpu_run",
+          kind: "execute",
+          title: "gpu-run train.py",
+          status: "in_progress",
+          rawInput: { command: "gpu-run train.py", WaitMsBeforeAsync: 5000 },
+        });
+        yield* h.controller.emitSessionUpdate(
+          textChunk("Queued in gpu-run; waiting for completion."),
+        );
+        plannerDone = true;
+        yield* h.controller.emitSessionUpdate(USAGE_UPDATE);
+
+        // After unsettledReplyVerifyGrace (10s), the continuation turn completes with awaited: true (Waiting).
+        yield* TestClock.adjust("11 seconds");
+        const wakeTerminal = yield* h.waitForTerminals(2);
+        assert.equal(wakeTerminal?.status, "completed");
+        assert.deepEqual(h.latestPendingBackgroundTasks(), [
+          {
+            taskId: "call_gpu_run",
+            kind: "command",
+            description: "gpu-run train.py",
+            awaited: true,
+          },
+        ]);
+        assert.isTrue(yield* h.session.hasPendingBackgroundWork!);
+
+        // Must stay awaited past the 30-minute postSettleCommandHold timeout (e.g. 60-minute GPU job).
+        yield* TestClock.adjust("1 hour");
+        yield* Effect.yieldNow;
+        assert.deepEqual(h.latestPendingBackgroundTasks(), [
+          {
+            taskId: "call_gpu_run",
+            kind: "command",
+            description: "gpu-run train.py",
+            awaited: true,
+          },
+        ]);
+
+        // When the long command eventually finishes, it offers a continuation wake and clears on wake start.
+        yield* h.controller.emitSessionUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_gpu_run",
+          status: "completed",
+        });
+        assert.lengthOf(h.offers, 2);
+        yield* h.offers[1]!.dispatchIfCurrent!(Effect.void);
+        yield* h.startTurn("wake 2", { continuation: true });
+        yield* h.controller.emitSessionUpdate(textChunk("GPU job succeeded."));
+        yield* h.controller.emitSessionUpdate(USAGE_UPDATE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* h.waitForTerminals(3))?.status, "completed");
+        assert.deepEqual(h.latestPendingBackgroundTasks(), []);
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
+
+  it.effect(
+    "keeps a silent detached awaited command waiting past 30 minutes and releases it after 3 hours",
+    () =>
+      Effect.gen(function* () {
+        const promptHold = yield* Deferred.make<void>();
+        const h = yield* openAcpTestSession({
+          flavor: {
+            watchPromptOutcome: () =>
+              Effect.succeed((_result, opts) =>
+                Effect.succeed(opts?.retired === true ? "completed" : undefined),
+              ),
+          },
+          runtime: {
+            onPrompt: (_payload, _opts, ctrl) =>
+              Effect.gen(function* () {
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_long_eval",
+                  kind: "execute",
+                  title: "pytest long_eval.py",
+                  status: "in_progress",
+                  rawInput: { command: "pytest long_eval.py", WaitMsBeforeAsync: 5000 },
+                });
+                yield* ctrl.emitSessionUpdate(textChunk("Running long eval."));
+                yield* ctrl.emitSessionUpdate(USAGE_UPDATE);
+                yield* Deferred.await(promptHold);
+                return END_TURN;
+              }),
+          },
+        });
+
+        yield* h.startTurn("run eval");
+        yield* TestClock.adjust("11 seconds");
+        assert.equal((yield* h.waitForTerminals(1))?.status, "completed");
+        assert.deepEqual(h.latestPendingBackgroundTasks(), [
+          {
+            taskId: "call_long_eval",
+            kind: "command",
+            description: "pytest long_eval.py",
+            awaited: true,
+          },
+        ]);
+
+        // Still awaited after 2 hours of ACP silence (well past 30m postSettleCommandHold.timeout).
+        yield* TestClock.adjust("2 hours");
+        yield* Effect.yieldNow;
+        assert.deepEqual(h.latestPendingBackgroundTasks(), [
+          {
+            taskId: "call_long_eval",
+            kind: "command",
+            description: "pytest long_eval.py",
+            awaited: true,
+          },
+        ]);
+
+        // Released once silent for 3 hours so truly stdin-wedged commands do not hold forever.
+        yield* TestClock.adjust("1 hour");
+        yield* Effect.yieldNow;
+        assert.deepEqual(h.latestPendingBackgroundTasks(), []);
+        yield* Deferred.succeed(promptHold, undefined);
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
+
+  it.effect(
+    "restores persisted awaited detached commands on session-keeper idle reattach and preserves them across check-in turns",
+    () =>
+      Effect.gen(function* () {
+        const persistedTask: OrchestrationV2PendingBackgroundTask = {
+          taskId: "call_reattached_gpu",
+          kind: "command",
+          description: "gpu-run kept-job.py",
+          awaited: true,
+        };
+        let reattaching = true;
+        const h = yield* openAcpTestSession({
+          flavor: {
+            isReattaching: () => reattaching,
+            releaseIdleKeptSession: () => {
+              reattaching = false;
+              return {};
+            },
+            watchPromptOutcome: () =>
+              Effect.succeed((_result, opts) =>
+                Effect.succeed(opts?.retired === true ? "completed" : undefined),
+              ),
+          },
+          runtime: {
+            onPrompt: (_payload, _opts, ctrl) =>
+              ctrl
+                .emitSessionUpdate(textChunk("Still compiling on GPU."))
+                .pipe(Effect.andThen(ctrl.emitSessionUpdate(USAGE_UPDATE)), Effect.as(END_TURN)),
+          },
+        });
+
+        yield* h.session.resumeThread({
+          providerThread: {
+            ...h.providerThread,
+            pendingBackgroundTasks: [persistedTask],
+          },
+          appThread: h.appThread,
+          modelSelection: h.modelSelection,
+          runtimePolicy: h.runtimePolicy,
+        });
+
+        assert.isTrue(yield* h.session.hasPendingBackgroundWork!);
+        const activity = yield* h.activity!;
+        assert.equal(activity?.busy, true);
+        assert.equal(activity?.continueRun, false);
+
+        // A follow-up check-in turn while the kept command still runs must NOT strip awaited: true.
+        yield* h.startTurn("status?", {
+          providerThread: {
+            ...h.providerThread,
+            pendingBackgroundTasks: [persistedTask],
+          },
+        });
+        assert.equal((yield* h.waitForTerminals(1))?.status, "completed");
+        assert.deepEqual(h.latestPendingBackgroundTasks(), [persistedTask]);
+
+        // When the kept command finishes while idle, it clears and offers a continuation wake.
+        yield* h.controller.emitSessionUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_reattached_gpu",
+          status: "completed",
+        });
+        assert.lengthOf(h.offers, 1);
+        yield* h.offers[0]!.dispatchIfCurrent!(Effect.void);
+        yield* h.startTurn("wake", { continuation: true });
+        yield* h.controller.emitSessionUpdate(textChunk("Kept GPU job finished."));
+        yield* h.controller.emitSessionUpdate(USAGE_UPDATE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* h.waitForTerminals(2))?.status, "completed");
+        assert.deepEqual(h.latestPendingBackgroundTasks(), []);
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
 });

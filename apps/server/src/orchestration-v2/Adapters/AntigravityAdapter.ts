@@ -3,9 +3,11 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ModelSelection,
+  type ProviderSessionId,
   type ProviderSetupError,
   type ServerProviderModel,
 } from "@t3tools/contracts";
+import { AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -72,7 +74,11 @@ import {
   antigravityPromptFailure,
   diagnoseAntigravityExit,
 } from "../../provider/acp/AntigravityPromptFailure.ts";
-import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
+import {
+  CliproxyAccountPinStore,
+  extractAntigravityRelayAccountFromLog,
+  isAntigravitySignInRequiredError,
+} from "../../provider/antigravityAuthSupport.ts";
 import {
   makeAcpAdapter,
   type AcpAdapterFlavor,
@@ -100,7 +106,20 @@ export type AntigravityAdapterRuntimeInput = Omit<
 > & {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly profileMcpLogFile?: string;
+  readonly session?: NonNullable<AcpAdapterRuntimeInput["session"]>;
+  readonly initialModelSelection?: ModelSelection;
+  readonly targetModel?: string;
+  readonly pinAccount?: string;
+  readonly relayInstance?: string;
 };
+
+export interface AntigravityRelayAccountLookupInput {
+  readonly threadId?: string | undefined;
+  readonly relayInstance?: string | undefined;
+  readonly acpSessionId?: string | undefined;
+  readonly profileMcpLogFile?: string | undefined;
+  readonly processEnvironment?: NodeJS.ProcessEnv | undefined;
+}
 
 // A child transcript can still encode the thinking level in the model ID.
 function subagentModelSelection(
@@ -149,6 +168,14 @@ export interface AntigravityAdapterOptions {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  /** Picks up a session the session keeper held through a server restart. */
+  readonly keptTurn?: AcpAdapterFlavor["keptTurn"];
+  readonly isDetaching?: AcpAdapterFlavor["isDetaching"];
+  readonly releaseIdleKeptSession?: AcpAdapterFlavor["releaseIdleKeptSession"];
+  readonly isReattaching?: (providerSessionId: ProviderSessionId) => boolean;
+  readonly resolveRelayAccount?: (
+    input: AntigravityRelayAccountLookupInput,
+  ) => Effect.Effect<string | undefined>;
 }
 
 /**
@@ -209,14 +236,73 @@ export function makeAntigravityAcpAdapterFlavor(
               "log",
               `acp-server-t3-${yield* options.random.uuidV4()}.log`,
             );
-      let profileMcpChecked = false;
+      const reattaching =
+        input.session !== undefined &&
+        options.isReattaching?.(input.session.providerSessionId) === true;
+      // A reattached agy process already finished its initial MCP startup before the restart.
+      let profileMcpChecked = profileDirectory === undefined || reattaching;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
+      const requestedModel = input.initialModelSelection?.model;
+      const targetModel =
+        requestedModel === undefined
+          ? undefined
+          : requestedModel === ANTIGRAVITY_DEFAULT_MODEL || requestedModel === "default"
+            ? yield* options.defaultModel
+            : requestedModel;
+      const relayInstance = yield* options.random.uuidV4();
+      let acpSessionId: string | undefined = input.resumeSessionId;
+      const scopedThreadId = yield* AgentScopeThreadId;
+      const pinStore = yield* CliproxyAccountPinStore;
+      const pinAccount =
+        scopedThreadId === undefined ? undefined : pinStore.getPinnedAccount(scopedThreadId);
+      const readLogAccount = Effect.suspend(() =>
+        profileMcpLogFile === undefined
+          ? Effect.undefined
+          : options.fileSystem.readFileString(profileMcpLogFile).pipe(
+              Effect.map(extractAntigravityRelayAccountFromLog),
+              Effect.orElseSucceed(() => undefined),
+            ),
+      );
+      if (scopedThreadId !== undefined) {
+        const resolver = Effect.gen(function* () {
+          const fromRelay =
+            options.resolveRelayAccount === undefined
+              ? undefined
+              : yield* options
+                  .resolveRelayAccount({
+                    threadId: scopedThreadId,
+                    relayInstance,
+                    acpSessionId,
+                    profileMcpLogFile,
+                    processEnvironment: input.processEnvironment,
+                  })
+                  .pipe(Effect.orElseSucceed(() => undefined));
+          if (fromRelay !== undefined) return fromRelay;
+          return yield* readLogAccount;
+        });
+        pinStore.registerAccountResolver(scopedThreadId, resolver);
+        yield* Scope.addFinalizer(
+          scope,
+          Effect.gen(function* () {
+            if (pinStore.getBoundAccount(scopedThreadId) === undefined) {
+              const fromLog = yield* readLogAccount;
+              if (fromLog !== undefined) {
+                pinStore.recordBoundAccount(scopedThreadId, fromLog);
+              }
+            }
+            pinStore.unregisterAccountResolver(scopedThreadId, resolver);
+          }),
+        );
+      }
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
           options.makeRuntime({
             ...input,
             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
+            ...(targetModel === undefined ? {} : { targetModel }),
+            ...(pinAccount === undefined ? {} : { pinAccount }),
+            relayInstance,
             clientFileReads: true,
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
             eagerMcpServers: ["t3-code"],
@@ -239,7 +325,9 @@ export function makeAntigravityAcpAdapterFlavor(
       const updates = yield* Semaphore.make(1);
       const startOrder = yield* Semaphore.make(1);
       let startupActivity: Deferred.Deferred<void> | undefined;
-      let startupDone = false;
+      // A reattached agy process is already past initial prompt startup; gating its prompts
+      // behind startOrder would deadlock steers whenever an adopted turn is quiet.
+      let startupDone = reattaching;
       let cancels = 0;
       let projectUpdate: Parameters<typeof runtime.handleSessionUpdate>[0] | undefined;
       return {
@@ -360,6 +448,7 @@ export function makeAntigravityAcpAdapterFlavor(
           function* () {
             const { resumeSessionId } = input;
             if (
+              !reattaching &&
               resumeSessionId !== undefined &&
               profileDirectory !== undefined &&
               (yield* antigravitySessionBelongsToOtherWorkspace({
@@ -380,13 +469,18 @@ export function makeAntigravityAcpAdapterFlavor(
             }
             return yield* runtime.start();
           },
-          Effect.tap(
-            (started) =>
-              options.onSessionStarted?.(started, input.cwd, {
-                resumed:
-                  input.resumeSessionId !== undefined &&
-                  started.sessionId === input.resumeSessionId,
-              }) ?? Effect.void,
+          Effect.tap((started) =>
+            Effect.sync(() => {
+              acpSessionId = started.sessionId;
+            }).pipe(
+              Effect.andThen(
+                options.onSessionStarted?.(started, input.cwd, {
+                  resumed:
+                    input.resumeSessionId !== undefined &&
+                    started.sessionId === input.resumeSessionId,
+                }) ?? Effect.void,
+              ),
+            ),
           ),
         ),
       } satisfies typeof runtime;
@@ -410,6 +504,12 @@ export function makeAntigravityAcpAdapterFlavor(
     deferMcpTools: "proxy",
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
     makeRuntime,
+    ...(options.keptTurn === undefined ? {} : { keptTurn: options.keptTurn }),
+    ...(options.isDetaching === undefined ? {} : { isDetaching: options.isDetaching }),
+    ...(options.isReattaching === undefined ? {} : { isReattaching: options.isReattaching }),
+    ...(options.releaseIdleKeptSession === undefined
+      ? {}
+      : { releaseIdleKeptSession: options.releaseIdleKeptSession }),
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
         input: text,

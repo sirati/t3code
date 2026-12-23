@@ -9,6 +9,9 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ThreadId,
   TrimmedNonEmptyString,
   VcsProcessSpawnError,
 } from "@t3tools/contracts";
@@ -53,6 +56,7 @@ import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderTurnStartService from "./orchestration-v2/ProviderTurnStartService.ts";
 import * as RuntimeLayer from "./orchestration-v2/runtimeLayer.ts";
 import * as RuntimePolicy from "./orchestration-v2/RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
@@ -70,6 +74,7 @@ import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolve
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
+import * as SessionKeeper from "./provider/SessionKeeper.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import { ServerActivation } from "./serverActivation.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
@@ -627,6 +632,119 @@ it.effect("parks automatic pull until activation without delaying command readin
       Effect.provideService(ServerActivation, Deferred.await(activation)),
     );
     assert.isTrue(yield* Deferred.isDone(statusInterrupted));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("parks kept-session reattach after activation without blocking command readiness", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-kept-reattach-startup-" });
+    const activation = yield* Deferred.make<void>();
+    const reattachStarted = yield* Deferred.make<{
+      readonly activatedWhenCalled: boolean;
+    }>();
+    const allowReattachFinish = yield* Deferred.make<void>();
+    const reattachCompleted = yield* Deferred.make<void>();
+    const startupKeptCleared = yield* Deferred.make<void>();
+
+    const keptThreadId = ThreadId.make("thread-kept-slow-reattach");
+    const keptSessionId = ProviderSessionId.make("session-kept-slow-reattach");
+    const keptProviderThreadId = ProviderThreadId.make("pthread-kept-slow-reattach");
+    const keptSession: SessionKeeper.KeptSession = {
+      providerSessionId: keptSessionId,
+      driver: ProviderDriverKind.make("antigravity"),
+      threadId: keptThreadId,
+      providerThreadId: keptProviderThreadId,
+      socket: "/tmp/kept-slow.sock",
+      unit: null,
+      pending: [],
+      nativeTurnIds: ["turn-1"],
+      continueRun: true,
+    };
+    const markedReattached: Array<ProviderSessionId> = [];
+    let pendingList: ReadonlyArray<SessionKeeper.KeptSession> = [keptSession];
+
+    const dependencies = Layer.merge(
+      layerStartupDependencies({
+        cwd,
+        config: { mode: "web" },
+      }),
+      Layer.mergeAll(
+        Layer.succeed(
+          SessionKeeper.SessionKeeper,
+          SessionKeeper.SessionKeeper.of({
+            keeperPath: "/usr/bin/t3-session-keeper",
+            socketFor: () => "/tmp/unused.sock",
+            register: () => () => {},
+            takeReattach: () => undefined,
+            detachBusy: Effect.succeed(new Set()),
+            keptThreadIds: () => new Set([keptThreadId]),
+            keptProviderSessionIds: () => new Set([keptSessionId]),
+            takePendingResumeSessions: () => {
+              const out = pendingList;
+              pendingList = [];
+              return out;
+            },
+            markSessionReattached: (sessionId) => {
+              markedReattached.push(sessionId);
+            },
+            clearStartupKept: () => {
+              Deferred.doneUnsafe(startupKeptCleared, Exit.void);
+            },
+            resumeKept: Effect.void,
+            holdReattached: () => Promise.resolve(),
+            whenReattached: () => undefined,
+            reattachedTurns: () => undefined,
+            isSessionAlive: () => Effect.succeed(true),
+          }),
+        ),
+        Layer.succeed(
+          ProviderTurnStartService.ProviderTurnStartServiceV2,
+          ProviderTurnStartService.ProviderTurnStartServiceV2.of({
+            start: () => Effect.void,
+            failStartingRun: () => Effect.void,
+            reattachKept: (session) =>
+              Effect.gen(function* () {
+                const activatedWhenCalled = yield* Deferred.isDone(activation);
+                yield* Deferred.succeed(reattachStarted, { activatedWhenCalled });
+                yield* Deferred.await(allowReattachFinish);
+                yield* Deferred.succeed(reattachCompleted, undefined);
+                return {
+                  adoptedThreadIds: [session.threadId],
+                  reattachedIdleThreadIds: [],
+                  failedThreadIds: [],
+                  legacyFallbackConsumers: [],
+                };
+              }),
+          }),
+        ),
+      ),
+    );
+
+    yield* Effect.gen(function* () {
+      const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+      yield* startup.markHttpListening;
+
+      // Activation and command readiness must complete immediately even while reattachKept is blocked.
+      yield* Deferred.await(activation);
+      yield* startup.awaitCommandReady;
+
+      const started = yield* Deferred.await(reattachStarted);
+      assert.isTrue(started.activatedWhenCalled);
+      assert.isFalse(yield* Deferred.isDone(reattachCompleted));
+
+      yield* Deferred.succeed(allowReattachFinish, undefined);
+      yield* Deferred.await(reattachCompleted);
+      yield* Deferred.await(startupKeptCleared);
+      assert.deepStrictEqual(markedReattached, [keptSessionId]);
+    }).pipe(
+      Effect.provide(
+        ServerRuntimeStartup.layerWithOptions({
+          activate: Deferred.succeed(activation, undefined).pipe(Effect.asVoid),
+        }).pipe(Layer.provide(dependencies)),
+      ),
+      Effect.provideService(ServerActivation, Deferred.await(activation)),
+    );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

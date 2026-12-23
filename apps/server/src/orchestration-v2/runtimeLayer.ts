@@ -1,8 +1,11 @@
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
-import * as Layer from "effect/Layer";
+import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -44,6 +47,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
+import * as SideChatCacheForkService from "./SideChatCacheForkService.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -63,6 +67,8 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as WorkflowRuntime from "../workflows/WorkflowRuntime.ts";
+import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
+import * as CachePreservingForkService from "../agentCity/CachePreservingForkService.ts";
 import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadImportService from "./ThreadImportService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
@@ -273,6 +279,37 @@ const layerAgentSessionImporterProvided = AgentSessionImporter.layer.pipe(
   ),
 );
 
+const layerForkCacheMissNotifier = Layer.effect(
+  ForkCacheMonitor.ForkCacheMissNotifier,
+  Effect.map(Effect.serviceOption(ServerLifecycleEvents.ServerLifecycleEvents), (lifecycleEvents) =>
+    ForkCacheMonitor.ForkCacheMissNotifier.of({
+      notify: Effect.fn("ForkCacheMonitor.ForkCacheMissNotifier.notify")((payload) =>
+        Option.isSome(lifecycleEvents)
+          ? lifecycleEvents.value
+              .publish({
+                version: 1,
+                type: "forkCacheMiss",
+                payload,
+              })
+              .pipe(Effect.asVoid)
+          : Effect.void,
+      ),
+    }),
+  ),
+);
+const layerForkCacheMonitorProvided = ForkCacheMonitor.layer.pipe(
+  Layer.provide(Layer.merge(layerOrchestratorProvided, layerForkCacheMissNotifier)),
+);
+const layerSideChatCacheForkProvided = SideChatCacheForkService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerOrchestratorProvided,
+      layerEventSink,
+      IdAllocator.layer,
+      layerForkCacheMonitorProvided,
+    ),
+  ),
+);
 const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImporter.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -280,8 +317,12 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
       layerLegacyV1ThreadImporterProvided,
       layerCommandReceiptStoreProvided,
       layerProviderSessionManagerProvided,
+      layerSideChatCacheForkProvided,
     ),
   ),
+);
+const layerCachePreservingForkProvided = CachePreservingForkService.layer.pipe(
+  Layer.provide(Layer.merge(layerThreadManagementProvided, layerForkCacheMonitorProvided)),
 );
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
   Layer.provide(layerProjectService),
@@ -416,6 +457,7 @@ export const layerCore = Layer.mergeAll(
   layerThreadManagementProvided,
   layerEffectWorkerProvided,
   layerProviderSessionManagerProvided,
+  layerProviderTurnStartServiceProvided,
   layerProviderAuthServiceProvided,
   layerProviderRuntimeRecoveryProvided,
   layerProjectionMaintenanceProvided,
@@ -447,6 +489,9 @@ export const layerProduction = Layer.mergeAll(
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerThreadImportProvided,
+  layerForkCacheMonitorProvided,
+  layerCachePreservingForkProvided,
+  layerSideChatCacheForkProvided,
   layerScheduledTaskProvided,
   layerWorkflowsProvided,
   layerThreadWorkspaceServiceProvided,

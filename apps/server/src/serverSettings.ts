@@ -24,6 +24,7 @@ import {
   isSecretReference,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
+  normalizeWorkspaceProfiles,
   type SecretReference,
   withIdleCompaction,
 } from "@t3tools/contracts";
@@ -166,11 +167,37 @@ const normalizeServerSettings = (
   encodeServerSettings(settings).pipe(
     Effect.flatMap(decodeServerSettings),
     Effect.map(normalizeProviderInstances),
-    Effect.map((next) => ({
-      ...next,
-      threadViews: normalizeThreadViews(next.threadViews),
-      mailboxQueueDeferrals: normalizeMailboxQueueDeferrals(next.mailboxQueueDeferrals),
-    })),
+    Effect.map((next) => {
+      const topViews = normalizeThreadViews(next.threadViews);
+      const topDeferrals = normalizeMailboxQueueDeferrals(next.mailboxQueueDeferrals);
+      const normalizedWorkspaces = normalizeWorkspaceProfiles(
+        next.workspaces,
+        next.defaultWorkspaceId,
+      );
+      const migratedWorkspaces =
+        normalizedWorkspaces.workspaces.length === 1 &&
+        normalizedWorkspaces.workspaces[0]!.threadViews.length === 0 &&
+        normalizedWorkspaces.workspaces[0]!.mailboxQueueDeferrals.length === 0 &&
+        (topViews.length > 0 || topDeferrals.length > 0)
+          ? [
+              {
+                ...normalizedWorkspaces.workspaces[0]!,
+                threadViews: topViews,
+                mailboxQueueDeferrals: topDeferrals,
+              },
+            ]
+          : normalizedWorkspaces.workspaces;
+      const defaultWorkspace =
+        migratedWorkspaces.find((ws) => ws.id === normalizedWorkspaces.defaultWorkspaceId) ??
+        migratedWorkspaces[0]!;
+      return {
+        ...next,
+        workspaces: migratedWorkspaces,
+        defaultWorkspaceId: normalizedWorkspaces.defaultWorkspaceId,
+        threadViews: defaultWorkspace.threadViews,
+        mailboxQueueDeferrals: defaultWorkspace.mailboxQueueDeferrals,
+      };
+    }),
     Effect.map((next) => withIdleCompaction(next, globalIdleCompaction(next))),
     Effect.map((next) => ({ ...next, ...deriveLegacyProjectOverrides(next) })),
     Effect.mapError(
@@ -231,6 +258,7 @@ function withLegacySyncedSettingTimestamps(
 export interface SettingsClient {
   readonly secretReferences: boolean;
   readonly httpUsageLimitSources?: boolean;
+  readonly workspaceProfiles?: boolean;
 }
 
 export function redactServerSettingsForClient(

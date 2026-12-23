@@ -19,6 +19,8 @@ export const ORCHESTRATION_PROTOCOL_HEADER = "x-t3-orchestration-protocol";
 
 /** Wire shapes a client understands, comma-separated; a client that omits one gets the older shape. */
 export const CLIENT_CAPABILITIES_QUERY_PARAM = "clientCapabilities";
+/** HTTP header mirror of `clientCapabilities` for authenticated orchestration HTTP endpoints. */
+export const CLIENT_CAPABILITIES_HEADER = "x-t3-client-capabilities";
 /** Secret fields may hold a secret provider reference instead of a string. */
 export const SETTINGS_SECRET_REFERENCES_CAPABILITY = "settingsSecretReferences";
 /** Usage limit sources may be of kind "http", not only "cliproxy". */
@@ -28,6 +30,8 @@ export const HTTP_USAGE_LIMIT_SOURCES_CAPABILITY = "httpUsageLimitSources";
  * (`resetAt: null`). Also accepted as a query parameter on HTTP requests.
  */
 export const PROXY_LIMIT_RECOVERY_CAPABILITY = "proxyLimitRecovery";
+/** Client supports workspace profile projection directly; older clients receive default-workspace projection. */
+export const WORKSPACE_PROFILES_CAPABILITY = "workspaceProfiles";
 
 export const ExecutionEnvironmentPlatformOs = Schema.Literals([
   "darwin",

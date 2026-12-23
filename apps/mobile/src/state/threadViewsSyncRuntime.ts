@@ -96,6 +96,7 @@ export function createMobileThreadViewsSyncRuntime(input: {
     patch: ServerSettingsPatch,
     label: string,
   ) => void;
+  readonly shouldSuspendConvergence?: () => boolean;
 }) {
   const { registry, preferencesAtom, savePreferences, sendUpdateSettings } = input;
   const controller = createThreadViewsSyncController();
@@ -184,6 +185,7 @@ export function createMobileThreadViewsSyncRuntime(input: {
   let lastMirroredLocal: ThreadViewsSyncLocalFallback | null = null;
 
   const syncAcrossEnvironments = (): void => {
+    if (input.shouldSuspendConvergence?.()) return;
     const preferencesResult = registry.get(preferencesAtom);
     if (!AsyncResult.isSuccess(preferencesResult)) return;
     const local = registry.get(localFallbackAtom);

@@ -56,6 +56,7 @@ import { WorkspaceListEmptyDetail } from "../layout/workspace/WorkspaceListEmpty
 import { WorkspaceListHeader } from "../layout/workspace/WorkspaceListHeader";
 import { buildHomeListFilterMenuItems, homeListFilterEnvironments } from "./home-list-filter-menu";
 import { openThreadViewSwitcher, useMobileThreadViews } from "../../state/threadViews";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 
 export function HomeRouteScreen() {
   const gt = useGT();
@@ -80,12 +81,18 @@ export function HomeRouteScreen() {
   useThreadListOnScreen(
     visible && !searching && (!layout.usesSplitView || Boolean(nativePrimaryColumn)),
   );
-  const threads = useLaunchingThreads(
+  const rawThreads = useLaunchingThreads(
     useAtomValueWhileVisible(
       searching ? searchThreadShellsAtom : steadyNavigationThreadShellsAtom,
       visible,
     ),
   );
+  const { isThreadVisibleInActiveWorkspace, projectThreadForActiveWorkspace } =
+    useMobileWorkspaces();
+  const threads = useMemo(() => {
+    if (searching) return rawThreads;
+    return rawThreads.map(projectThreadForActiveWorkspace).filter(isThreadVisibleInActiveWorkspace);
+  }, [rawThreads, searching, projectThreadForActiveWorkspace, isThreadVisibleInActiveWorkspace]);
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
   const navigation = useNavigation();
   const selectTab = useSelectWorkspaceTab();

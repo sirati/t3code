@@ -1,3 +1,10 @@
+import {
+  DEFAULT_WORKSPACE_PROFILE,
+  DEFAULT_WORKSPACE_PROFILE_ID,
+  T3WorkspaceProfileId,
+  T3WorkspaceProfiles,
+  type T3WorkspaceProfile,
+} from "./workspaceProfiles.ts";
 import { ReadAloudPreference } from "./readAloud.ts";
 import { QuicTransportClass } from "./quicTransport.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
@@ -645,6 +652,13 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   activeThreadViewId: ThreadViewId.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_THREAD_VIEW_ID)),
+  ),
+  /** Device-local active workspace selection (never synced across devices). */
+  activeWorkspaceId: Schema.NullOr(T3WorkspaceProfileId).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  activeWorkspaceIdByEnvironment: Schema.Record(TrimmedNonEmptyString, T3WorkspaceProfileId).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
   ),
   timestampFormat: TimestampFormat.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_TIMESTAMP_FORMAT)),
@@ -1840,6 +1854,18 @@ export const ServerSettings = Schema.Struct({
   mailboxQueueDeferralsUpdatedAt: Schema.NullOr(SyncedSettingUpdatedAt).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  /** Workspace profiles for this environment. Single-workspace setups default to `[DEFAULT_WORKSPACE_PROFILE]`. */
+  workspaces: T3WorkspaceProfiles.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed([DEFAULT_WORKSPACE_PROFILE] as ReadonlyArray<T3WorkspaceProfile>),
+    ),
+  ),
+  /** Workspace profile assigned to this environment (used as fallback and for vanilla clients). */
+  defaultWorkspaceId: T3WorkspaceProfileId.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_WORKSPACE_PROFILE_ID)),
+  ),
+  /** Monotonic ISO timestamp of the latest synced workspace / per-workspace views update. */
+  workspacesUpdatedAt: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** Automatic turn-completion verifier fork settings; disabled by default. */
   turnCompletionVerifier: TurnCompletionVerifierSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
@@ -2584,6 +2610,9 @@ export const ServerSettingsPatch = Schema.Struct({
   threadViewsUpdatedAt: Schema.optionalKey(Schema.NullOr(SyncedSettingUpdatedAt)),
   mailboxQueueDeferrals: Schema.optionalKey(MailboxQueueDeferrals),
   mailboxQueueDeferralsUpdatedAt: Schema.optionalKey(Schema.NullOr(SyncedSettingUpdatedAt)),
+  workspaces: Schema.optionalKey(T3WorkspaceProfiles),
+  defaultWorkspaceId: Schema.optionalKey(T3WorkspaceProfileId),
+  workspacesUpdatedAt: Schema.optionalKey(Schema.String),
   turnCompletionVerifier: Schema.optionalKey(
     Schema.Struct({
       enabled: Schema.optionalKey(Schema.Boolean),

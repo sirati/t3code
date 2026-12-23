@@ -1,6 +1,7 @@
 import {
   AuthSettingsWriteScope,
   DEFAULT_THREAD_VIEW_ID,
+  IsoDateTime,
   MailboxQueueDeferrals,
   SyncedSettingUpdatedAt,
   ThreadViews,
@@ -41,6 +42,7 @@ import {
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { updateWorkspaceProfileInSettings } from "@t3tools/client-runtime/state/workspace-profiles";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 import * as Schema from "effect/Schema";
@@ -55,6 +57,12 @@ import {
 import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { environmentSession, sessionHasScope } from "./session";
+import {
+  isWebMultiWorkspaceMode,
+  isWebMultiWorkspaceModeAtom,
+  persistWorkspacesToConnectedEnvironments,
+  syncedWorkspacesStateAtom,
+} from "./workspaceProfiles";
 
 const LOCAL_THREAD_VIEWS_STORAGE_KEY = "t3code:thread-views-local:v1";
 
@@ -162,6 +170,7 @@ export function createWebThreadViewsSyncRuntime(input: {
     patch: ServerSettingsPatch,
     label: string,
   ) => void;
+  readonly shouldSuspendConvergence?: () => boolean;
 }) {
   const controller = createThreadViewsSyncController();
 
@@ -202,6 +211,7 @@ export function createWebThreadViewsSyncRuntime(input: {
   };
 
   const syncAcrossEnvironments = (): void => {
+    if (input.shouldSuspendConvergence?.()) return;
     const plan = controller.planConvergence({
       environments: input.registry.get(syncEnvironmentsAtom),
       local: input.getLocalFallback(),
@@ -273,12 +283,28 @@ const webThreadViewsSync = createWebThreadViewsSyncRuntime({
       { label, reportFailure: false, reportDefect: false },
     );
   },
+  shouldSuspendConvergence: isWebMultiWorkspaceMode,
 });
 
 export const convergedThreadViewsStateAtom = webThreadViewsSync.convergedStateAtom;
 
+export const effectiveThreadViewsStateAtom = Atom.make((get) => {
+  if (get(isWebMultiWorkspaceModeAtom)) {
+    const synced = get(syncedWorkspacesStateAtom);
+    return {
+      threadViews: synced.activeWorkspace.threadViews,
+      mailboxQueueDeferrals: synced.activeWorkspace.mailboxQueueDeferrals,
+    };
+  }
+  const converged = get(convergedThreadViewsStateAtom);
+  return {
+    threadViews: converged.threadViews,
+    mailboxQueueDeferrals: converged.mailboxQueueDeferrals,
+  };
+}).pipe(Atom.withEquality(sameData), Atom.withLabel("web-effective-thread-views"));
+
 export function readPersistedThreadViews(): ReadonlyArray<ThreadView> {
-  return appAtomRegistry.get(convergedThreadViewsStateAtom).threadViews;
+  return appAtomRegistry.get(effectiveThreadViewsStateAtom).threadViews;
 }
 
 export function readResolvedThreadViews(): ReadonlyArray<ThreadView> {
@@ -297,7 +323,7 @@ export function isActiveThreadViewMailboxMode(): boolean {
 }
 
 export function readMailboxQueueDeferrals(): ReadonlyArray<MailboxQueueDeferral> {
-  return appAtomRegistry.get(convergedThreadViewsStateAtom).mailboxQueueDeferrals;
+  return appAtomRegistry.get(effectiveThreadViewsStateAtom).mailboxQueueDeferrals;
 }
 
 const activeThreadViewIdAtom = Atom.make((get) => {
@@ -309,7 +335,7 @@ const activeThreadViewIdAtom = Atom.make((get) => {
 
 /** Reactive atom tracking whether the active view is currently in mailbox mode. */
 export const activeThreadViewIsMailboxAtom = Atom.make((get) => {
-  const persistedViews = get(convergedThreadViewsStateAtom).threadViews;
+  const persistedViews = get(effectiveThreadViewsStateAtom).threadViews;
   const activeView = resolveActiveThreadView(persistedViews, get(activeThreadViewIdAtom));
   return activeView.mode === "mailbox";
 }).pipe(Atom.withLabel("web-active-thread-view-is-mailbox"));
@@ -322,12 +348,63 @@ export function persistThreadViewsPatch(patch: {
   readonly threadViews?: ReadonlyArray<ThreadView> | undefined;
   readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
 }): void {
+  if (isWebMultiWorkspaceMode()) {
+    const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+    const nowIso = IsoDateTime.make(new Date().toISOString());
+    const updated = updateWorkspaceProfileInSettings(
+      {
+        workspaces: synced.workspaces,
+        defaultWorkspaceId: synced.defaultWorkspaceId,
+        workspacesUpdatedAt: synced.workspacesUpdatedAt,
+        threadViews: synced.activeWorkspace.threadViews,
+        mailboxQueueDeferrals: synced.activeWorkspace.mailboxQueueDeferrals,
+      },
+      synced.activeWorkspace.id,
+      {
+        ...(patch.threadViews !== undefined
+          ? { threadViews: normalizeThreadViews(patch.threadViews) }
+          : {}),
+        ...(patch.mailboxQueueDeferrals !== undefined
+          ? { mailboxQueueDeferrals: normalizeMailboxQueueDeferrals(patch.mailboxQueueDeferrals) }
+          : {}),
+        updatedAt: nowIso,
+      },
+    );
+    const targets = persistWorkspacesToConnectedEnvironments(updated.workspaces, nowIso);
+    if (targets.length === 0) {
+      const currentFallback = getLocalThreadViewsFallbackSnapshot();
+      writeLocalThreadViewsFallback({
+        threadViews:
+          patch.threadViews !== undefined
+            ? normalizeThreadViews(patch.threadViews)
+            : currentFallback.threadViews,
+        threadViewsUpdatedAt:
+          patch.threadViews !== undefined ? nowIso : currentFallback.threadViewsUpdatedAt,
+        mailboxQueueDeferrals:
+          patch.mailboxQueueDeferrals !== undefined
+            ? normalizeMailboxQueueDeferrals(patch.mailboxQueueDeferrals)
+            : currentFallback.mailboxQueueDeferrals,
+        mailboxQueueDeferralsUpdatedAt:
+          patch.mailboxQueueDeferrals !== undefined
+            ? nowIso
+            : currentFallback.mailboxQueueDeferralsUpdatedAt,
+      });
+    }
+    return;
+  }
   webThreadViewsSync.persistPatch(patch);
 }
 
 /** Keeps thread views and mailbox deferrals converged across all connected writable environments. */
 export function startThreadViewsSync(): () => void {
-  return webThreadViewsSync.start();
+  const stop = webThreadViewsSync.start();
+  const unsubMultiWorkspace = appAtomRegistry.subscribe(isWebMultiWorkspaceModeAtom, () => {
+    webThreadViewsSync.syncAcrossEnvironments();
+  });
+  return () => {
+    unsubMultiWorkspace();
+    stop();
+  };
 }
 
 export function setThreadsHiddenInViewImperative(

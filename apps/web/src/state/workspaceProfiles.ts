@@ -1,0 +1,427 @@
+import {
+  AuthSettingsWriteScope,
+  DEFAULT_WORKSPACE_PROFILE,
+  DEFAULT_WORKSPACE_PROFILE_ID,
+  normalizeWorkspaceProfiles,
+  resolveWorkspaceProfile,
+  type EnvironmentId,
+  type ScopedThreadRef,
+  type T3WorkspaceProfile,
+  type T3WorkspaceProfileId,
+  type ThreadId,
+  type ThreadWorkspaceStateEntry,
+} from "@t3tools/contracts";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import {
+  EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
+  buildWorkspaceSettingsPatchForEnvironment,
+  createWorkspaceProfileEnvironmentAtoms,
+  createWorkspaceProfilesConvergenceController,
+  isMultiWorkspaceSnapshot,
+  nextWorkspacesUpdatedAt,
+  registerActiveWorkspaceIdResolver,
+  resolveActiveWorkspaceForEnvironment,
+  resolveConvergedWorkspacesState,
+  resolveThreadVisibleWorkspaceIds,
+  type EnvironmentWorkspaceThreadStates,
+  type WorkspaceSyncEnvironmentTarget,
+  type WorkspaceSyncSource,
+} from "@t3tools/client-runtime/state/workspace-profiles";
+import { AsyncResult, Atom } from "effect/reactivity";
+
+import { environmentCatalog } from "../connection/catalog";
+import { connectionAtomRuntime } from "../connection/runtime";
+import {
+  getClientSettings,
+  subscribeClientSettings,
+  updateClientSettings,
+} from "../hooks/useSettings";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
+import {
+  environmentServerConfigsAtom,
+  primaryServerSettingsAtom,
+  serverEnvironment,
+} from "./server";
+import { environmentSession, readEnvironmentScope, readEnvironmentScopeDenied } from "./session";
+
+export const workspaceProfileEnvironment =
+  createWorkspaceProfileEnvironmentAtoms(connectionAtomRuntime);
+
+export const activeWorkspaceIdAtom = Atom.make((get) => {
+  get.addFinalizer(
+    subscribeClientSettings(() => get.setSelf(getClientSettings().activeWorkspaceId)),
+  );
+  return getClientSettings().activeWorkspaceId;
+}).pipe(Atom.withLabel("web-active-workspace-id"));
+
+export const activeWorkspaceIdByEnvironmentAtom = Atom.make((get) => {
+  get.addFinalizer(
+    subscribeClientSettings(() => get.setSelf(getClientSettings().activeWorkspaceIdByEnvironment)),
+  );
+  return getClientSettings().activeWorkspaceIdByEnvironment;
+}).pipe(Atom.withLabel("web-active-workspace-id-by-environment"));
+
+function collectWorkspaceSyncSources(
+  serverConfigs: ReadonlyMap<
+    EnvironmentId,
+    {
+      readonly settings: {
+        readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
+        readonly defaultWorkspaceId: T3WorkspaceProfileId;
+        readonly workspacesUpdatedAt: string;
+        readonly threadViews: T3WorkspaceProfile["threadViews"];
+        readonly threadViewsUpdatedAt?: string | null | undefined;
+        readonly mailboxQueueDeferrals: T3WorkspaceProfile["mailboxQueueDeferrals"];
+        readonly mailboxQueueDeferralsUpdatedAt?: string | null | undefined;
+      };
+    }
+  >,
+  primaryEnvironmentId: EnvironmentId | null,
+  primarySettings: {
+    readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
+    readonly defaultWorkspaceId: T3WorkspaceProfileId;
+    readonly workspacesUpdatedAt: string;
+    readonly threadViews: T3WorkspaceProfile["threadViews"];
+    readonly threadViewsUpdatedAt?: string | null | undefined;
+    readonly mailboxQueueDeferrals: T3WorkspaceProfile["mailboxQueueDeferrals"];
+    readonly mailboxQueueDeferralsUpdatedAt?: string | null | undefined;
+  },
+): ReadonlyArray<WorkspaceSyncSource> {
+  if (serverConfigs.size > 0) {
+    return Array.from(serverConfigs.entries(), ([environmentId, config]) => ({
+      environmentId,
+      settings: config.settings,
+    }));
+  }
+  if (primaryEnvironmentId !== null) {
+    return [{ environmentId: primaryEnvironmentId, settings: primarySettings }];
+  }
+  return [];
+}
+
+/** True when any connected environment uses multiple or custom workspace profiles. */
+export const isWebMultiWorkspaceModeAtom = Atom.make((get) => {
+  const primaryEnvironmentId = get(primaryEnvironmentIdAtom);
+  const serverConfigs = get(environmentServerConfigsAtom);
+  const primarySettings = get(primaryServerSettingsAtom);
+  const sources = collectWorkspaceSyncSources(serverConfigs, primaryEnvironmentId, primarySettings);
+  return sources.some((source) => isMultiWorkspaceSnapshot(source.settings));
+}).pipe(Atom.withLabel("web-is-multi-workspace-mode"));
+
+export function isWebMultiWorkspaceMode(): boolean {
+  return appAtomRegistry.get(isWebMultiWorkspaceModeAtom);
+}
+
+/**
+ * Converged workspace profiles across ALL connected environments, paired with this device's
+ * local `activeWorkspaceId` selection (never synced across devices).
+ */
+export const syncedWorkspacesStateAtom = Atom.make((get) => {
+  const primaryEnvironmentId = get(primaryEnvironmentIdAtom);
+  const serverConfigs = get(environmentServerConfigsAtom);
+  const primarySettings = get(primaryServerSettingsAtom);
+  const localActiveWorkspaceId = get(activeWorkspaceIdAtom);
+  const activeMap = get(activeWorkspaceIdByEnvironmentAtom);
+
+  const sources = collectWorkspaceSyncSources(serverConfigs, primaryEnvironmentId, primarySettings);
+  const converged = resolveConvergedWorkspacesState(sources);
+  const primaryConfig =
+    primaryEnvironmentId !== null ? serverConfigs.get(primaryEnvironmentId) : undefined;
+  const preferredDefault =
+    primaryConfig?.settings.defaultWorkspaceId ??
+    (serverConfigs.size > 0
+      ? Array.from(serverConfigs.values())[0]?.settings.defaultWorkspaceId
+      : primarySettings.defaultWorkspaceId) ??
+    DEFAULT_WORKSPACE_PROFILE_ID;
+  const normalized = normalizeWorkspaceProfiles(converged.workspaces, preferredDefault);
+  const activeWorkspace = resolveActiveWorkspaceForEnvironment(
+    { workspaces: normalized.workspaces, defaultWorkspaceId: normalized.defaultWorkspaceId },
+    activeMap,
+    primaryEnvironmentId,
+    localActiveWorkspaceId,
+  );
+  return {
+    environmentId:
+      primaryEnvironmentId ??
+      (serverConfigs.size > 0 ? Array.from(serverConfigs.keys())[0]! : null),
+    hasConnectedServer: serverConfigs.size > 0 || primaryEnvironmentId !== null,
+    workspaces: normalized.workspaces,
+    workspacesUpdatedAt: converged.workspacesUpdatedAt,
+    defaultWorkspaceId: normalized.defaultWorkspaceId,
+    activeWorkspace,
+  };
+}).pipe(Atom.withLabel("web-synced-workspaces-state"));
+
+export const primaryWorkspacesStateAtom = syncedWorkspacesStateAtom;
+
+export function readActiveWorkspaceForEnvironment(
+  environmentId: EnvironmentId | null | undefined,
+): T3WorkspaceProfile {
+  const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+  const clientSettings = getClientSettings();
+  const serverConfig = environmentId
+    ? appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)
+    : undefined;
+  const defaultWorkspaceId = serverConfig?.settings.defaultWorkspaceId ?? synced.defaultWorkspaceId;
+  return resolveActiveWorkspaceForEnvironment(
+    { workspaces: synced.workspaces, defaultWorkspaceId },
+    clientSettings.activeWorkspaceIdByEnvironment,
+    environmentId ?? synced.environmentId,
+    clientSettings.activeWorkspaceId,
+  );
+}
+
+export function readPrimaryActiveWorkspace(): T3WorkspaceProfile {
+  return appAtomRegistry.get(syncedWorkspacesStateAtom).activeWorkspace;
+}
+
+/**
+ * Switches the active workspace locally on this device only (never synced to other devices).
+ */
+export function selectActiveWorkspaceForEnvironment(
+  workspaceId: T3WorkspaceProfileId,
+  environmentId?: EnvironmentId | null,
+): Promise<void> {
+  const clientSettings = getClientSettings();
+  const targetEnvId = environmentId ?? appAtomRegistry.get(primaryEnvironmentIdAtom);
+  const currentMap = clientSettings.activeWorkspaceIdByEnvironment;
+  if (
+    clientSettings.activeWorkspaceId === workspaceId &&
+    (!targetEnvId || currentMap[targetEnvId] === workspaceId)
+  ) {
+    return Promise.resolve();
+  }
+  return updateClientSettings({
+    activeWorkspaceId: workspaceId,
+    ...(targetEnvId
+      ? {
+          activeWorkspaceIdByEnvironment: {
+            ...currentMap,
+            [targetEnvId]: workspaceId,
+          },
+        }
+      : {}),
+  });
+}
+
+/** Returns every connected environment whose server config is loaded and not denied settings write. */
+export function readConnectedWritableEnvironmentIds(): ReadonlyArray<EnvironmentId> {
+  const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
+  const primaryEnvId = appAtomRegistry.get(primaryEnvironmentIdAtom);
+  const candidateIds =
+    serverConfigs.size > 0
+      ? Array.from(serverConfigs.keys())
+      : primaryEnvId !== null
+        ? [primaryEnvId]
+        : [];
+  const writable: EnvironmentId[] = [];
+  for (const environmentId of candidateIds) {
+    if (readEnvironmentScope(environmentId, AuthSettingsWriteScope)) {
+      writable.push(environmentId);
+    } else if (!readEnvironmentScopeDenied(environmentId, AuthSettingsWriteScope)) {
+      // Allow single-env test harnesses where session scope atoms are not seeded, while still
+      // skipping any environment that explicitly denied AuthSettingsWriteScope.
+      const sessionResult = appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId));
+      if (AsyncResult.isInitial(sessionResult)) {
+        writable.push(environmentId);
+      }
+    }
+  }
+  return writable;
+}
+
+/**
+ * Persists the updated workspace list (including all per-workspace views/pins/groups/deferrals)
+ * with a monotonic `workspacesUpdatedAt` timestamp to ALL connected writable environments.
+ */
+export function persistWorkspacesToConnectedEnvironments(
+  nextWorkspaces: ReadonlyArray<T3WorkspaceProfile>,
+  nowIso = new Date().toISOString(),
+): ReadonlyArray<EnvironmentId> {
+  const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+  const nextUpdatedAt = nextWorkspacesUpdatedAt(synced.workspacesUpdatedAt, nowIso);
+  const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
+  const primarySettings = appAtomRegistry.get(primaryServerSettingsAtom);
+  const targetIds = readConnectedWritableEnvironmentIds();
+  for (const environmentId of targetIds) {
+    const envSettings = serverConfigs.get(environmentId)?.settings ?? primarySettings;
+    const patch = buildWorkspaceSettingsPatchForEnvironment(
+      envSettings,
+      nextWorkspaces,
+      nextUpdatedAt,
+    );
+    void runAtomCommand(
+      appAtomRegistry,
+      serverEnvironment.updateSettings,
+      {
+        environmentId,
+        input: { patch },
+      },
+      { reportFailure: false },
+    );
+  }
+  return targetIds;
+}
+
+/**
+ * Continuously converges workspaces and per-workspace views/pins/groups/deferrals across ALL
+ * connected writable environments using `workspacesUpdatedAt` (newest wins, lagging envs catch up).
+ */
+export function startWorkspaceProfilesSync(): () => void {
+  const controller = createWorkspaceProfilesConvergenceController({
+    readEnvironments: (): ReadonlyArray<WorkspaceSyncEnvironmentTarget> => {
+      if (!isWebMultiWorkspaceMode()) return [];
+      const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
+      return Array.from(serverConfigs.entries(), ([environmentId, config]) => ({
+        environmentId,
+        writable: readEnvironmentScope(environmentId, AuthSettingsWriteScope),
+        settings: config.settings,
+      }));
+    },
+    applyWrite: async (write) => {
+      const result = await runAtomCommand(
+        appAtomRegistry,
+        serverEnvironment.updateSettings,
+        {
+          environmentId: write.environmentId,
+          input: { patch: write.patch },
+        },
+        { reportFailure: false },
+      );
+      return result._tag === "Success";
+    },
+  });
+
+  const sessionUnsubscribes = new Map<EnvironmentId, () => void>();
+  const syncSessionWatchers = () => {
+    const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
+    const activeIds = new Set(serverConfigs.keys());
+    for (const [envId, unsub] of sessionUnsubscribes) {
+      if (!activeIds.has(envId)) {
+        unsub();
+        sessionUnsubscribes.delete(envId);
+      }
+    }
+    for (const envId of activeIds) {
+      if (sessionUnsubscribes.has(envId)) continue;
+      sessionUnsubscribes.set(
+        envId,
+        appAtomRegistry.subscribe(environmentSession.sessionStateAtom(envId), () =>
+          controller.sync(),
+        ),
+      );
+    }
+    controller.sync();
+  };
+
+  const unsubscribes = [
+    appAtomRegistry.subscribe(environmentServerConfigsAtom, syncSessionWatchers),
+    appAtomRegistry.subscribe(environmentCatalog.catalogValueAtom, syncSessionWatchers),
+  ];
+  syncSessionWatchers();
+
+  return () => {
+    controller.dispose();
+    for (const unsub of unsubscribes) unsub();
+    for (const unsub of sessionUnsubscribes.values()) unsub();
+    sessionUnsubscribes.clear();
+  };
+}
+
+export function readEnvironmentWorkspaceThreadStates(
+  environmentId: EnvironmentId,
+): EnvironmentWorkspaceThreadStates {
+  return appAtomRegistry.get(workspaceProfileEnvironment.statesAtom(environmentId));
+}
+
+export function getThreadStatesForThread(
+  statesByEnvironment: ReadonlyMap<EnvironmentId, EnvironmentWorkspaceThreadStates>,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): ReadonlyArray<ThreadWorkspaceStateEntry> {
+  return (
+    statesByEnvironment.get(environmentId)?.statesByThreadId.get(threadId) ??
+    EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES.statesByThreadId.get(threadId) ??
+    []
+  );
+}
+
+export interface ThreadWorkspaceMenuEntry {
+  readonly id: T3WorkspaceProfileId;
+  readonly name: string;
+  readonly visible: boolean;
+}
+
+/**
+ * Reads the workspace visibility entries for the "Show in workspace" thread context menu.
+ * Returns an empty array when only a single workspace exists.
+ */
+export function readThreadWorkspaceMenuEntries(
+  threadRef: ScopedThreadRef,
+  archivedAt?: string | null,
+): ReadonlyArray<ThreadWorkspaceMenuEntry> {
+  const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+  const serverConfig = appAtomRegistry
+    .get(environmentServerConfigsAtom)
+    .get(threadRef.environmentId);
+  const normalized = normalizeWorkspaceProfiles(
+    synced.workspaces.length > 0
+      ? synced.workspaces
+      : (serverConfig?.settings.workspaces ?? [DEFAULT_WORKSPACE_PROFILE]),
+    serverConfig?.settings.defaultWorkspaceId ?? DEFAULT_WORKSPACE_PROFILE_ID,
+  );
+  if (normalized.workspaces.length <= 1) return [];
+  const statesForEnv = readEnvironmentWorkspaceThreadStates(threadRef.environmentId);
+  const statesForThread = statesForEnv.statesByThreadId.get(threadRef.threadId) ?? [];
+  const visibleIds = resolveThreadVisibleWorkspaceIds({
+    workspaces: normalized.workspaces,
+    defaultWorkspaceId: normalized.defaultWorkspaceId,
+    statesForThread,
+    archivedAt: archivedAt ?? null,
+  });
+  return normalized.workspaces.map((workspace) => ({
+    id: workspace.id,
+    name: workspace.name,
+    visible: visibleIds.has(workspace.id),
+  }));
+}
+
+export function setThreadWorkspaceVisibilityImperative(
+  threadRef: ScopedThreadRef,
+  workspaceId: T3WorkspaceProfileId,
+  visible: boolean,
+) {
+  return runAtomCommand(
+    appAtomRegistry,
+    workspaceProfileEnvironment.setThreadVisibility,
+    {
+      environmentId: threadRef.environmentId,
+      input: {
+        threadId: threadRef.threadId,
+        workspaceId,
+        visible,
+      },
+    },
+    { reportFailure: false },
+  );
+}
+
+// Register active workspace resolver once so all client-runtime commands carry this device's active workspaceProfileId.
+registerActiveWorkspaceIdResolver((environmentId) => {
+  const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+  const config = appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId);
+  const workspaces =
+    synced.workspaces.length > 0
+      ? synced.workspaces
+      : (config?.settings.workspaces ?? [DEFAULT_WORKSPACE_PROFILE]);
+  const defaultWorkspaceId = config?.settings.defaultWorkspaceId ?? synced.defaultWorkspaceId;
+  if (workspaces.length <= 1) {
+    return defaultWorkspaceId;
+  }
+  const clientSettings = getClientSettings();
+  const preferred =
+    clientSettings.activeWorkspaceId ??
+    clientSettings.activeWorkspaceIdByEnvironment[environmentId];
+  return resolveWorkspaceProfile(workspaces, preferred, defaultWorkspaceId).id;
+});

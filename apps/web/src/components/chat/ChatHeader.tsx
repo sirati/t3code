@@ -54,6 +54,7 @@ import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
+import { useWorkspaceProfiles } from "../../hooks/useWorkspaceProfiles";
 import { GuestShareIndicator } from "./GuestShareControls";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -116,6 +117,10 @@ export const ChatHeader = memo(function ChatHeader({
     AuthOrchestrationOperateScope,
   );
   const canShareWithGuest = useAtomValue(canShareWithGuestAtom(activeThreadEnvironmentId));
+  const { getSentFromLabel } = useWorkspaceProfiles(activeThreadEnvironmentId);
+  const sentFromLabel = isServerThread
+    ? getSentFromLabel({ environmentId: activeThreadEnvironmentId, id: activeThreadId })
+    : null;
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const updateThreadMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
@@ -453,6 +458,11 @@ export const ChatHeader = memo(function ChatHeader({
                 From <Var>{activeThreadLinkOrigin}</Var>
               </T>
             </SharedTooltipTrigger>
+          ) : null}
+          {renamingTitle === null && sentFromLabel ? (
+            <Badge variant="outline" size="sm" data-testid="thread-sent-from-indicator">
+              {sentFromLabel}
+            </Badge>
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>

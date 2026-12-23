@@ -24,7 +24,7 @@ import {
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 
 import {
-  convergedThreadViewsStateAtom,
+  effectiveThreadViewsStateAtom,
   persistThreadViewsPatch,
   selectActiveThreadView,
 } from "../state/threadViews";
@@ -32,7 +32,7 @@ import { useClientSettings } from "./useSettings";
 
 export function useThreadViews() {
   const { threadViews: persistedViews, mailboxQueueDeferrals } = useAtomValue(
-    convergedThreadViewsStateAtom,
+    effectiveThreadViewsStateAtom,
   );
   const activeThreadViewId = useClientSettings((settings) => settings.activeThreadViewId);
 

@@ -139,6 +139,7 @@ import { AdvancedSettings } from "./AdvancedSettings";
 import { PullRequestLinksOpenInAppSetting } from "./IntegrationsSettings";
 import { StorageCleanupSections } from "./StorageSettings";
 import { UpdateTrackSwitchDialog } from "./UpdateTrackSwitchDialog";
+import { WorkspaceProfilesSettingsSection } from "./WorkspaceProfilesSettingsSection";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { environmentSessionStatesAtom } from "~/state/session";
 import { useCheckProviderUpdates } from "../ProviderUpdatesAction";
@@ -1053,6 +1054,10 @@ export function GeneralSettingsPanel() {
             />
           }
         />
+      </SettingsSection>
+
+      <SettingsSection id="workspaces" title={gt`Workspaces`}>
+        <WorkspaceProfilesSettingsSection />
       </SettingsSection>
 
       <SettingsSection id="confirmations" title={gt`Confirmations`}>

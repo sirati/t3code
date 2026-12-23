@@ -56,6 +56,7 @@ import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import { ThreadTitleRegenerationOutcome } from "./threadTitle.ts";
 import { ThreadToolOverrides } from "./agentTools.ts";
+import { T3WorkspaceProfileId } from "./workspaceProfileId.ts";
 import {
   OrchestrationSearchThreadsInput,
   OrchestrationSearchThreadsResult,
@@ -3582,6 +3583,7 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.create"),
     ...OrchestrationV2CreationFields,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     commandId: CommandId,
     threadId: ThreadId,
     projectId: ProjectId,
@@ -3647,6 +3649,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.archive"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.guest-share.close"),
@@ -3663,6 +3666,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.unarchive"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.delete"),
@@ -3675,6 +3679,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.settle"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     expectedLatestRunId: Schema.optional(RunId),
     settledAt: Schema.optional(Schema.DateTimeUtc),
   }),
@@ -3690,6 +3695,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.unsettle"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     reason: Schema.Literal("user"),
     // Undo of a settle restores the Active anchor it cleared instead of moving the thread to the top.
     restoreUnsettledAt: Schema.optional(Schema.NullOr(IsoDateTime)),
@@ -3716,12 +3722,14 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.pin"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     orderKey: Schema.optional(TrimmedNonEmptyString),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unpin"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.tag.set"),
@@ -3735,6 +3743,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.group.set"),
     commandId: CommandId,
     threadId: ThreadId,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     group: Schema.NullOr(ThreadGroup),
     expectedGroup: Schema.optional(Schema.NullOr(ThreadGroup)),
   }),
@@ -3914,6 +3923,7 @@ export const OrchestrationV2Command = Schema.Union([
     notification: Schema.optional(OrchestrationV2Notification),
     /** Sends this pending guest message; the server uses the guest's text, not `text`. */
     guestMessageId: Schema.optional(GuestMessageId),
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     ...OrchestrationV2CreationFields,
     scheduledTaskId: Schema.optional(ScheduledTaskId),
     senderThreadId: Schema.optional(ThreadId),
@@ -4082,6 +4092,7 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.fork"),
     ...OrchestrationV2CreationFields,
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
     commandId: CommandId,
     sourceThreadId: ThreadId,
     targetThreadId: ThreadId,
@@ -4566,6 +4577,7 @@ export type OrchestrationV2ArchivedShellSnapshot = typeof OrchestrationV2Archive
 export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   commandId: CommandId,
   creationSource: Schema.optional(OrchestrationV2CreationSource),
+  workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
   threadId: Schema.optional(ThreadId),
   reuseExistingThread: Schema.optional(Schema.Boolean),
   projectId: ProjectId,

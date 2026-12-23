@@ -39,6 +39,7 @@ import {
   threadViewSwitcherStateAtom,
   useMobileThreadViews,
 } from "../../../state/threadViews";
+import { useMobileWorkspaces } from "../../../state/workspaceProfiles";
 import { ThreadViewPopupMenu } from "./ThreadViewPopupMenu";
 
 export function ThreadViewSwitcherHost() {
@@ -51,12 +52,16 @@ function ThreadViewSwitcherOverlay() {
   const switcherState = useAtomValue(threadViewSwitcherStateAtom);
   const projects = useProjects();
   const { views, activeView, selectView, saveView, removeView } = useMobileThreadViews();
+  const { workspaces, activeWorkspace, selectWorkspace } = useMobileWorkspaces();
 
   if (switcherState.mode === "popup") {
     return (
       <ThreadViewPopupMenu
         views={views}
         activeView={activeView}
+        workspaces={workspaces}
+        activeWorkspace={activeWorkspace}
+        onSelectWorkspace={selectWorkspace}
         anchor={switcherState.anchor}
         gestureActive={switcherState.gestureActive}
         initialPointer={switcherState.initialPointer}

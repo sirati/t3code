@@ -74,7 +74,6 @@ import {
   threadGroupPinTargets,
 } from "@t3tools/client-runtime/state/thread-groups";
 import {
-  filterSearchableThreads,
   groupProjectIdsByEnvironment,
   nextShownOrder,
   threadSearchMatchKey,
@@ -95,6 +94,8 @@ import {
 } from "@t3tools/client-runtime/environment";
 import {
   AuthOrchestrationOperateScope,
+  T3WorkspaceProfileId,
+  isListedThreadLineage,
   type ContextMenuSource,
   type MailboxQueueDeferral,
   type ScopedThreadRef,
@@ -107,6 +108,7 @@ import {
   type ThreadViewPinMode,
   type ThreadViewPinnedBehavior,
 } from "@t3tools/contracts";
+import { presentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
 
 import { ArrowUpLeftIcon, ChevronDownIcon, PlusIcon } from "lucide-react";
@@ -179,6 +181,12 @@ import {
   registerAdvanceToNextThread,
 } from "../advanceToNextThread";
 import { useThreadViews } from "../hooks/useThreadViews";
+import { useWorkspaceProfiles } from "../hooks/useWorkspaceProfiles";
+import { useArchivedThreadSnapshots } from "../lib/archivedThreadsState";
+import {
+  readThreadWorkspaceMenuEntries,
+  setThreadWorkspaceVisibilityImperative,
+} from "../state/workspaceProfiles";
 import { registerSettleAndAdvance, registerSnoozeAndAdvance } from "../settleAndAdvance";
 import { resolveThreadActionProjectRef, startNewThreadFromContext } from "../lib/chatThreadActions";
 import { readNewThreadProjectRef } from "../lib/newThreadProject";
@@ -311,6 +319,7 @@ import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
 import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { SidebarProjectScopeMenu } from "./sidebar/SidebarProjectScopeMenu";
+import { SidebarWorkspaceSwitcher } from "./sidebar/SidebarWorkspaceSwitcher";
 import { SidebarViewSwitcher } from "./sidebar/SidebarViewSwitcher";
 import {
   composerDraftHasUserContent,
@@ -1213,6 +1222,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
   const {
+    workspaces: workspaceProfiles,
+    activeWorkspace: activeWorkspaceProfile,
+    defaultWorkspaceId: defaultWorkspaceProfileId,
+    hasMultipleWorkspaces,
+    selectWorkspace: selectWorkspaceProfile,
+    isThreadVisibleInActiveWorkspace,
+    projectThreadForActiveWorkspace,
+    getThreadOriginWorkspace,
+    getSentFromLabel,
+  } = useWorkspaceProfiles();
+  const {
     views: threadViews,
     activeView: activeThreadView,
     isDefaultView: isDefaultThreadView,
@@ -1438,10 +1458,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const showRecentSearches = searchFocused && !isSearchingThreads && recentSearches.length > 0;
   const showThreadList = !isSearchingThreads && !showRecentSearches;
   const allThreads = useQuietThreadShells(isSearchingThreads);
-  const threads =
+  const archivedSearchSnapshots = useArchivedThreadSnapshots(
+    isSearchingThreads ? connectedEnvironmentIds : [],
+  );
+  const environmentFilteredThreads =
     excludedEnvironmentIds.size === 0
       ? allThreads
       : allThreads.filter((thread) => !excludedEnvironmentIds.has(thread.environmentId));
+  const projectedAllThreads = environmentFilteredThreads.map(projectThreadForActiveWorkspace);
+  const threads = projectedAllThreads.filter(isThreadVisibleInActiveWorkspace);
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
   const listedThreads =
     promotingDraftThreadKeys.length === 0
@@ -1765,12 +1790,44 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       outline.members,
       pinnedByGroup,
     );
-  // Ranked across environments as the palette ranks them, so one
-  // environment's list does not sit above another's better matches; rows
-  // lock in place once multi-environment responses settle or the user navigates.
-  const searchCandidates = isSearchingThreads
-    ? filterSearchableThreads(searchableThreads)
-    : searchableThreads;
+  // Ranked across environments like the palette; rows lock once multi-environment responses settle.
+  // Includes archived and other-workspace threads, ranked below the active workspace's own threads.
+  const searchCandidates = (() => {
+    if (!isSearchingThreads) return searchableThreads;
+    const seenKeys = new Set<string>();
+    const combined: EnvironmentThreadShell[] = [];
+    for (const thread of projectedAllThreads) {
+      if (
+        thread.handoff?.state === "departed" ||
+        thread.delegatedFrom != null ||
+        !isListedThreadLineage(thread.lineage)
+      ) {
+        continue;
+      }
+      const key = threadShellKey(thread);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      combined.push(thread);
+    }
+    for (const { environmentId, snapshot } of archivedSearchSnapshots.snapshots) {
+      if (excludedEnvironmentIds.has(environmentId)) continue;
+      for (const rawThread of snapshot.threads) {
+        const shell = projectThreadForActiveWorkspace(presentThreadShell(environmentId, rawThread));
+        if (
+          shell.handoff?.state === "departed" ||
+          shell.delegatedFrom != null ||
+          !isListedThreadLineage(shell.lineage)
+        ) {
+          continue;
+        }
+        const key = threadShellKey(shell);
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        combined.push(shell);
+      }
+    }
+    return combined;
+  })();
   const searchProjectTitleOf = (thread: EnvironmentThreadShell) => {
     const project = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
     return project && !project.isScratch ? project.title : null;
@@ -1821,15 +1878,28 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     { locked: searchHighlightKey !== null || threadSearch.isSettled },
   );
   if (messageOrder !== shownMessageOrder) setShownMessageOrder(messageOrder);
-  const { titleMatches: threadTitleResults, contentMatches: threadContentResults } =
-    searchThreadList(searchCandidates, threadSearchQuery, new Set(messageOrder.keys), undefined, {
+  const { titleMatches: rawTitleResults, contentMatches: rawContentResults } = searchThreadList(
+    searchCandidates,
+    threadSearchQuery,
+    new Set(messageOrder.keys),
+    undefined,
+    {
       projectTitleOf: searchProjectTitleOf,
       ...(searchEnvironmentLabelOf === undefined
         ? {}
         : { environmentLabelOf: searchEnvironmentLabelOf }),
       // Keep the unvirtualized sidebar search list bounded when a query matches a large project name.
       titleLimit: 50,
-    });
+    },
+  );
+  const rankByActiveWorkspace = (list: ReadonlyArray<EnvironmentThreadShell>) =>
+    list.toSorted(
+      (left, right) =>
+        Number(!isThreadVisibleInActiveWorkspace(left)) -
+        Number(!isThreadVisibleInActiveWorkspace(right)),
+    );
+  const threadTitleResults = rankByActiveWorkspace(rawTitleResults);
+  const threadContentResults = rankByActiveWorkspace(rawContentResults);
   const threadSearchResults = [...threadTitleResults, ...threadContentResults];
   // Only rows listed for their messages show one, and open find on it.
   const threadSearchMatchByKey = new Map(
@@ -3884,10 +3954,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           await handleMultiSelectContextMenu(position, source);
           return;
         }
-        // Search results also reach threads in collapsed shelves, which are not rendered rows.
+        // Search results also reach threads in collapsed shelves or other workspaces.
         const thread =
           threadByKeyRef.current.get(threadKey) ??
-          searchableThreads.find((candidate) => threadShellKey(candidate) === threadKey);
+          searchableThreads.find((candidate) => threadShellKey(candidate) === threadKey) ??
+          searchCandidates.find((candidate) => threadShellKey(candidate) === threadKey);
         if (!thread) return;
         const threadWorkspacePath =
           thread.worktreePath ??
@@ -3908,6 +3979,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           thread.environmentId,
           messages,
         );
+        const workspaceMenuEntries = readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt);
         // The menu item the user reads decides the action, also when the pop-out closes meanwhile.
         const wasPoppedOut = isThreadPoppedOut(threadRef);
         const clicked = await settlePromise(() =>
@@ -3920,6 +3992,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 ),
                 canTriage: threadTriagePermitted(threadRef.environmentId),
                 ...(canGroupThread ? { grouped: !!thread.group } : {}),
+                ...(workspaceMenuEntries.length > 1 ? { workspaces: workspaceMenuEntries } : {}),
                 branch: thread.branch ?? null,
                 isPinned,
                 isSettled,
@@ -3972,6 +4045,29 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           !checkThreadOperations([thread], isThreadTriageAction(clicked.value), messages)
         )
           return;
+        if (clicked.value?.startsWith("workspace:")) {
+          const workspaceId = T3WorkspaceProfileId.make(clicked.value.slice("workspace:".length));
+          const currentEntry = readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt).find(
+            (entry) => entry.id === workspaceId,
+          );
+          if (!currentEntry) return;
+          const result = await setThreadWorkspaceVisibilityImperative(
+            threadRef,
+            workspaceId,
+            !currentEntry.visible,
+          );
+          if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+            const error = squashAtomCommandFailure(result);
+            toastManager.add(
+              stackedThreadToast({
+                type: "error",
+                title: gt`Failed to update workspace visibility`,
+                description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
+              }),
+            );
+          }
+          return;
+        }
         if (clicked.value?.startsWith("snooze:")) {
           const preset =
             clicked.value === "snooze:custom"
@@ -4315,6 +4411,20 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               if (showRecentSearches) setSearchHighlightKey(null);
             }}
           >
+            <SidebarWorkspaceSwitcher
+              workspaces={workspaceProfiles}
+              activeWorkspace={activeWorkspaceProfile}
+              defaultWorkspaceId={defaultWorkspaceProfileId}
+              onSelectWorkspace={(workspaceId) => {
+                clearSelection();
+                void selectWorkspaceProfile(workspaceId);
+                scrollSidebarToTop(sidebarContentRef.current);
+              }}
+              onManageWorkspaces={() => {
+                if (isMobile) setOpenMobile(false);
+                void router.navigate({ to: "/settings/general" });
+              }}
+            />
             <SidebarViewSwitcher
               views={threadViews}
               activeView={activeThreadView}
@@ -4464,9 +4574,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       scopeThreadRef(thread.environmentId, thread.id),
                     );
                     const isHighlighted = activeSearchResultIndex === index;
+                    const sentFromLabel = !isThreadVisibleInActiveWorkspace(thread)
+                      ? getSentFromLabel(thread)
+                      : null;
                     return (
                       <SidebarSearchResultRow
                         isSettled={settledThreadKeys.has(threadKey)}
+                        sentFromLabel={sentFromLabel}
                         key={threadKey}
                         thread={thread}
                         project={
@@ -4733,6 +4847,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           environmentLabel={environmentLabelById.get(thread.environmentId) ?? null}
                           environmentMachine={
                             environmentMachineById.get(thread.environmentId) ?? "server"
+                          }
+                          sentFromLabel={
+                            hasMultipleWorkspaces &&
+                            getThreadOriginWorkspace(thread)?.id !== activeWorkspaceProfile.id
+                              ? getSentFromLabel(thread)
+                              : null
                           }
                           project={
                             projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null

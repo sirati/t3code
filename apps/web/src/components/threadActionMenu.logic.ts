@@ -27,6 +27,8 @@ export type ThreadActionMenuId =
   | "hide-from-view"
   | "unhide-from-view"
   | "organize"
+  | "show-in-workspace"
+  | `workspace:${string}`
   | "hand-off"
   | "share-guest"
   | "move-workspace"
@@ -103,6 +105,12 @@ export function buildDraftActionMenuItems(
   ];
 }
 
+export interface ThreadActionMenuWorkspaceEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly visible: boolean;
+}
+
 export interface ThreadActionMenuState {
   readonly canOperate: boolean;
   /** Settle, snooze and their undo stay available until the host denies the operate scope. */
@@ -116,6 +124,8 @@ export interface ThreadActionMenuState {
   readonly grouped?: boolean;
   /** The groups this thread can join. */
   readonly groups?: ReadonlyArray<ThreadGroup>;
+  /** Workspaces available on this environment and whether the thread is currently visible in each. */
+  readonly workspaces?: ReadonlyArray<ThreadActionMenuWorkspaceEntry>;
   readonly branch: string | null;
   readonly isPinned: boolean;
   readonly isSettled: boolean;
@@ -168,6 +178,7 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
   return ![
     "find",
     "organize",
+    "show-in-workspace",
     "hand-off",
     "popout",
     "new-thread-on-branch",
@@ -335,6 +346,27 @@ export function joinMenuGroups<T extends string>(
     );
 }
 
+/** Submenu listing workspaces with checkmarks for where this thread is currently shown. */
+function buildShowInWorkspaceMenuItem(
+  workspaces: ReadonlyArray<ThreadActionMenuWorkspaceEntry> | undefined,
+  resolve: MessageResolver,
+  icon?: string,
+): ContextMenuItem<ThreadActionMenuId> | null {
+  if (!workspaces || workspaces.length <= 1) return null;
+  const visibleCount = workspaces.filter((workspace) => workspace.visible).length;
+  return {
+    id: "show-in-workspace",
+    label: resolve(msg("Show in workspace")),
+    ...(icon ? { icon } : {}),
+    children: workspaces.map((workspace) => ({
+      id: `workspace:${workspace.id}` as const,
+      label: workspace.name,
+      checked: workspace.visible,
+      ...(workspace.visible && visibleCount <= 1 ? { disabled: true } : {}),
+    })),
+  };
+}
+
 /** A submenu, or its only entry shown directly so a single choice needs no extra step. */
 function submenuOrSingle(
   item: ContextMenuItem<ThreadActionMenuId>,
@@ -458,6 +490,10 @@ export function buildSidebarThreadMenuItems(
           },
         ]
       : []),
+    ...(() => {
+      const item = buildShowInWorkspaceMenuItem(state.workspaces, resolve);
+      return item ? [item] : [];
+    })(),
   ];
   const handOff: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     ...(state.canContinueElsewhere
@@ -615,6 +651,10 @@ export function buildThreadActionMenuItems(
     ...(state.grouped !== undefined
       ? buildGroupMenuItems({ grouped: state.grouped, groups: state.groups ?? [] }, resolve)
       : []),
+    ...(() => {
+      const item = buildShowInWorkspaceMenuItem(state.workspaces, resolve, "folder-tree");
+      return item ? [item] : [];
+    })(),
     {
       id: "rename",
       label: resolve(msg("Rename thread")),

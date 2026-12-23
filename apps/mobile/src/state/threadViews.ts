@@ -22,8 +22,13 @@ import {
   type ThreadViewGroupChange,
 } from "@t3tools/client-runtime/state/thread-list";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { updateWorkspaceProfileInSettings } from "@t3tools/client-runtime/state/workspace-profiles";
 import {
   DEFAULT_THREAD_VIEW_ID,
+  IsoDateTime,
+  normalizeMailboxQueueDeferrals,
+  normalizeThreadViews,
+  type MailboxQueueDeferral,
   type ScopedThreadRef,
   type ThreadGroup,
   type ThreadView,
@@ -46,6 +51,12 @@ import { appAtomRegistry } from "./atom-registry";
 import { mobilePreferencesAtom, saveMobilePreferences } from "./preferences";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { useAtomCommand } from "./use-atom-command";
+import {
+  isMobileMultiWorkspaceMode,
+  isMobileMultiWorkspaceModeAtom,
+  persistMobileWorkspacesToConnectedEnvironments,
+  syncedMobileWorkspacesStateAtom,
+} from "./workspaceProfiles";
 
 export interface ThreadViewSwitcherState {
   readonly mode: "closed" | "popup" | "editor";
@@ -148,12 +159,35 @@ export function planMobileMailboxAdvance(threadRef: ScopedThreadRef): (() => boo
 const threadViewsSync = createDefaultMobileThreadViewsSyncRuntime({
   serverConfigsAtom: environmentServerConfigsAtom,
   updateSettings: serverEnvironment.updateSettings,
+  shouldSuspendConvergence: isMobileMultiWorkspaceMode,
 });
 
 export const convergedMobileThreadViewsAtom = threadViewsSync.convergedStateAtom;
 
+export const effectiveMobileThreadViewsAtom = Atom.make((get) => {
+  if (get(isMobileMultiWorkspaceModeAtom)) {
+    const synced = get(syncedMobileWorkspacesStateAtom);
+    return {
+      threadViews: synced.activeWorkspace.threadViews,
+      mailboxQueueDeferrals: synced.activeWorkspace.mailboxQueueDeferrals,
+    };
+  }
+  const converged = get(threadViewsSync.convergedStateAtom);
+  return {
+    threadViews: converged.threadViews,
+    mailboxQueueDeferrals: converged.mailboxQueueDeferrals,
+  };
+}).pipe(Atom.withLabel("mobile:thread-views:effective"));
+
 export function installMobileThreadViewsSync(): () => void {
-  return threadViewsSync.install();
+  const stop = threadViewsSync.install();
+  const unsubMultiWorkspace = appAtomRegistry.subscribe(isMobileMultiWorkspaceModeAtom, () => {
+    threadViewsSync.syncAcrossEnvironments();
+  });
+  return () => {
+    unsubMultiWorkspace();
+    stop();
+  };
 }
 
 export function __resetMobileThreadViewsSyncForTests(): void {
@@ -163,8 +197,8 @@ export function __resetMobileThreadViewsSyncForTests(): void {
 function readPersistedMobileThreadViewsState() {
   const preferencesResult = appAtomRegistry.get(mobilePreferencesAtom);
   const preferences = AsyncResult.isSuccess(preferencesResult) ? preferencesResult.value : {};
-  const converged = appAtomRegistry.get(threadViewsSync.convergedStateAtom);
-  return { preferences, persistedViews: converged.threadViews };
+  const effective = appAtomRegistry.get(effectiveMobileThreadViewsAtom);
+  return { preferences, persistedViews: effective.threadViews };
 }
 
 export function readActiveMobileThreadView(): ThreadView {
@@ -172,8 +206,40 @@ export function readActiveMobileThreadView(): ThreadView {
   return resolveActiveThreadView(persistedViews, preferences.activeThreadViewId);
 }
 
+function persistMobileThreadViewsPatch(patch: {
+  readonly threadViews?: ReadonlyArray<ThreadView> | undefined;
+  readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+}): void {
+  if (isMobileMultiWorkspaceMode()) {
+    const synced = appAtomRegistry.get(syncedMobileWorkspacesStateAtom);
+    const nowIso = IsoDateTime.make(new Date().toISOString());
+    const updated = updateWorkspaceProfileInSettings(
+      {
+        workspaces: synced.workspaces,
+        defaultWorkspaceId: synced.defaultWorkspaceId,
+        workspacesUpdatedAt: synced.workspacesUpdatedAt,
+        threadViews: synced.activeWorkspace.threadViews,
+        mailboxQueueDeferrals: synced.activeWorkspace.mailboxQueueDeferrals,
+      },
+      synced.activeWorkspace.id,
+      {
+        ...(patch.threadViews !== undefined
+          ? { threadViews: normalizeThreadViews(patch.threadViews) }
+          : {}),
+        ...(patch.mailboxQueueDeferrals !== undefined
+          ? { mailboxQueueDeferrals: normalizeMailboxQueueDeferrals(patch.mailboxQueueDeferrals) }
+          : {}),
+        updatedAt: nowIso,
+      },
+    );
+    persistMobileWorkspacesToConnectedEnvironments(updated.workspaces, nowIso);
+    return;
+  }
+  threadViewsSync.persistPatch(patch);
+}
+
 function persistMobileThreadViewsImperative(nextViews: ReadonlyArray<ThreadView>): void {
-  threadViewsSync.persistPatch({ threadViews: nextViews });
+  persistMobileThreadViewsPatch({ threadViews: nextViews });
 }
 
 export function setMobileThreadGroupsImperative(
@@ -203,7 +269,7 @@ export function editMobileThreadGroupImperative(
 export function useMobileThreadViews() {
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
   const { threadViews: persistedViews, mailboxQueueDeferrals } = useAtomValue(
-    threadViewsSync.convergedStateAtom,
+    effectiveMobileThreadViewsAtom,
   );
   const savePreferences = useAtomCommand(saveMobilePreferences);
 
@@ -213,7 +279,7 @@ export function useMobileThreadViews() {
   const activeView = resolveActiveThreadView(persistedViews, preferences.activeThreadViewId);
 
   const persistViews = (nextViews: ReadonlyArray<ThreadView>) => {
-    threadViewsSync.persistPatch({ threadViews: nextViews });
+    persistMobileThreadViewsPatch({ threadViews: nextViews });
   };
 
   return {
@@ -300,7 +366,7 @@ export function useMobileThreadViews() {
       );
       const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
       const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
-      threadViewsSync.persistPatch({
+      persistMobileThreadViewsPatch({
         mailboxQueueDeferrals: nextDeferrals,
         ...(nextViews !== persistedViews ? { threadViews: nextViews } : {}),
       });
@@ -326,7 +392,7 @@ export function useMobileThreadViews() {
       const nextDeferrals = clearMailboxDeferral(mailboxQueueDeferrals, threadKey);
       const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
       if (nextDeferrals === mailboxQueueDeferrals && nextViews === persistedViews) return;
-      threadViewsSync.persistPatch({
+      persistMobileThreadViewsPatch({
         ...(nextDeferrals !== mailboxQueueDeferrals
           ? { mailboxQueueDeferrals: nextDeferrals }
           : {}),

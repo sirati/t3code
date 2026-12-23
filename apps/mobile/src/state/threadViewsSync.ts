@@ -21,6 +21,7 @@ const canWriteSettingsAtom = Atom.family((environmentId: EnvironmentId) =>
 export function createDefaultMobileThreadViewsSyncRuntime(input: {
   readonly serverConfigsAtom: Atom.Atom<ReadonlyMap<EnvironmentId, Pick<ServerConfig, "settings">>>;
   readonly updateSettings: typeof serverEnvironment.updateSettings;
+  readonly shouldSuspendConvergence?: () => boolean;
 }) {
   return createMobileThreadViewsSyncRuntime({
     registry: appAtomRegistry,
@@ -28,6 +29,9 @@ export function createDefaultMobileThreadViewsSyncRuntime(input: {
     preferencesAtom: mobilePreferencesAtom,
     connectionStateAtom: environmentCatalog.stateAtom,
     canWriteSettingsAtom,
+    ...(input.shouldSuspendConvergence
+      ? { shouldSuspendConvergence: input.shouldSuspendConvergence }
+      : {}),
     savePreferences: (patch) => {
       void runAtomCommand(appAtomRegistry, saveMobilePreferences, patch, { reportFailure: false });
     },

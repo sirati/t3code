@@ -53,6 +53,8 @@ export * from "./threadSearch.ts";
 export * from "./threadTags.ts";
 export * from "./threadTitle.ts";
 export * from "./threadViews.ts";
+export * from "./workspaceProfileId.ts";
+export * from "./workspaceProfiles.ts";
 export * from "./t3ProjectFile.ts";
 export * from "./editor.ts";
 export * from "./project.ts";

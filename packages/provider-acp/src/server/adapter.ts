@@ -3202,6 +3202,25 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             }),
           );
         });
+        // Baseline for outcome checks on post-settle continuations, captured before any wake arrives.
+        const postSettleOutcomeCheckBySessionId = yield* Ref.make(
+          new Map<string, AcpPromptOutcomeCheck>(),
+        );
+        const capturePostSettleOutcomeCheck = Effect.fnUntraced(function* (sessionId: string) {
+          if (
+            flavor.watchPromptOutcome === undefined ||
+            (!postSettleContinuationEnabled && !defersFinalizeForBackgroundWork)
+          ) {
+            return undefined;
+          }
+          const check = yield* flavor.watchPromptOutcome(sessionId);
+          yield* Ref.update(postSettleOutcomeCheckBySessionId, (current) => {
+            const updated = new Map(current);
+            updated.set(sessionId, check);
+            return updated;
+          });
+          return check;
+        });
         const setActiveSessionSetup = Effect.fnUntraced(function* (
           setup: AcpSessionRuntime.AcpSessionRuntimeStartResult,
         ) {
@@ -3222,6 +3241,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           agentRequests.clear();
           nativeChildren.clear();
           yield* Ref.set(activeSessionSetup, setup);
+          yield* capturePostSettleOutcomeCheck(setup.sessionId);
           yield* resetPublishedCatalogKey;
         });
         const activeSelection = yield* Ref.make<ModelSelection | null>(null);
@@ -4029,6 +4049,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* Ref.set(wakeBuffer, []);
               yield* Ref.set(wakeReports, noWakeReports);
               yield* Ref.set(continuationRequested, false);
+              yield* Ref.set(postSettleOutcomeCheckBySessionId, new Map());
               yield* Ref.set(runningBackgroundTaskIds, new Set());
               yield* Ref.set(detachedBackgroundCommands, new Map());
               yield* Ref.set(detachedUnawaitedTools, new Map());
@@ -7834,6 +7855,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             Effect.gen(function* () {
               if (yield* Ref.get(continuationClosed)) return Option.none();
               if (yield* Ref.get(stoppedRunQuarantine)) return Option.none();
+              if (yield* Ref.get(runtimeRestartRequired)) return Option.none();
               if (yield* Ref.get(continuationRequested)) {
                 // This completion piggybacks on the already-offered wake, so attach its ids to it.
                 const unassigned = yield* Ref.getAndSet(
@@ -7896,7 +7918,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             dispatchIfCurrent: (effect) =>
               continuationPermit.withPermit(
                 Effect.gen(function* () {
-                  if (yield* Ref.get(stoppedRunQuarantine)) {
+                  if (
+                    (yield* Ref.get(stoppedRunQuarantine)) ||
+                    (yield* Ref.get(runtimeRestartRequired))
+                  ) {
                     yield* clearOwner;
                     return Option.none();
                   }
@@ -8105,6 +8130,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
           const { projected: projectedDetachedUnawaitedTool, detachedAwaitedEnded } =
             yield* projectDetachedUnawaitedTool(notification, null);
+          if (yield* Ref.get(runtimeRestartRequired)) {
+            return {
+              buffered: false,
+              offerContinuation: false,
+              stopProcessing: true,
+              detachedAwaitedEnded,
+            };
+          }
           if (!acpPostSettleWakeEvidence(notification, flavor)) {
             return {
               buffered: false,
@@ -8341,7 +8374,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const waiting = yield* runRuntimeCallbackAtGeneration(
               generation,
               Effect.gen(function* () {
-                if (yield* Ref.get(stoppedRunQuarantine)) return false;
+                if (
+                  (yield* Ref.get(stoppedRunQuarantine)) ||
+                  (yield* Ref.get(runtimeRestartRequired))
+                )
+                  return false;
                 if ((yield* Ref.get(activeTurn)) !== null) return null;
                 const sessionId = yield* Ref.get(activeSessionId);
                 if (sessionId !== null) yield* offerContinuationRun(sessionId);
@@ -8508,6 +8545,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               // A reply can end before its continuation run starts; replay its end with its output.
               if (
                 update.sessionUpdate === "usage_update" &&
+                !(yield* Ref.get(runtimeRestartRequired)) &&
                 (yield* Ref.get(wakeBuffer)).length > 0
               ) {
                 yield* Ref.update(wakeBuffer, (current) => [...current, notification]);
@@ -8604,6 +8642,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             } else if (
               context === null &&
               !(yield* Ref.get(stoppedRunQuarantine)) &&
+              !(yield* Ref.get(runtimeRestartRequired)) &&
               (acpRootSessionUpdateIngestsOutput(notification) ||
                 update.sessionUpdate === "user_message" ||
                 update.sessionUpdate === "user_message_chunk" ||
@@ -8801,7 +8840,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* Ref.update(wakeBuffer, (current) => [...current, notification]);
               return;
             }
-            yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
+            yield* finalizeSettledTurn(context, context.promptSettledStatus ?? "completed");
             const wake = yield* bufferPostSettleWake(notification);
             if (wake.offerContinuation) {
               yield* offerContinuationRun(notification.sessionId);
@@ -10833,6 +10872,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             yield* reportStartupPhase(undefined);
             yield* Ref.set(activeSessionId, candidate.sessionId);
             yield* Ref.set(resumedSessionAwaitingFirstPrompt, null);
+            yield* Ref.set(postSettleOutcomeCheckBySessionId, new Map());
             yield* setActiveSessionSetup(candidate);
             yield* Ref.set(activeSelection, null);
             yield* Ref.set(activeInteractionMode, null);
@@ -11522,6 +11562,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* Ref.set(wakeBuffer, []);
               yield* Ref.set(wakeReports, noWakeReports);
               yield* Ref.set(continuationRequested, false);
+              yield* Ref.set(postSettleOutcomeCheckBySessionId, new Map());
               yield* Ref.set(runningBackgroundTaskIds, new Set());
               yield* Ref.set(detachedBackgroundCommands, new Map());
               yield* Ref.set(detachedUnawaitedTools, new Map());
@@ -11828,6 +11869,49 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
           yield* Ref.set(activeTurn, null);
           yield* reportRuntimeGone;
+          const restartRequiredAfterTurn = yield* Ref.get(runtimeRestartRequired);
+          if (restartRequiredAfterTurn) {
+            yield* Ref.update(postSettleOutcomeCheckBySessionId, (current) => {
+              if (!current.has(context.nativeThreadId)) return current;
+              const updated = new Map(current);
+              updated.delete(context.nativeThreadId);
+              return updated;
+            });
+            yield* continuationPermit.withPermit(
+              Effect.gen(function* () {
+                yield* Ref.update(continuationGeneration, (value) => value + 1);
+                yield* Ref.set(wakeBuffer, []);
+                yield* Ref.set(wakeReports, noWakeReports);
+                yield* Ref.set(continuationRequested, false);
+              }),
+            );
+          } else if (
+            flavor.watchPromptOutcome !== undefined &&
+            (postSettleContinuationEnabled || defersFinalizeForBackgroundWork)
+          ) {
+            if (settledStatus === "completed" && context.turnOutcomeCheck !== undefined) {
+              // Keep the verified pre-turn baseline: the turn just succeeded without an error
+              // step, so any error step written by an overlapping post-settle wake is still caught.
+              const completedCheck = context.turnOutcomeCheck;
+              yield* Ref.update(postSettleOutcomeCheckBySessionId, (current) => {
+                const updated = new Map(current);
+                updated.set(context.nativeThreadId, completedCheck);
+                return updated;
+              });
+            } else if (
+              !directStopQuarantine &&
+              (yield* Ref.get(activeSessionId)) === context.nativeThreadId
+            ) {
+              yield* capturePostSettleOutcomeCheck(context.nativeThreadId);
+            } else {
+              yield* Ref.update(postSettleOutcomeCheckBySessionId, (current) => {
+                if (!current.has(context.nativeThreadId)) return current;
+                const updated = new Map(current);
+                updated.delete(context.nativeThreadId);
+                return updated;
+              });
+            }
+          }
           if (settledStatus === "completed" && !directStopQuarantine) {
             yield* detachBackgroundCommands(context);
           }
@@ -11836,6 +11920,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             postSettleContinuationEnabled &&
             settledStatus === "completed" &&
             !directStopQuarantine &&
+            !restartRequiredAfterTurn &&
             (yield* Ref.get(runningBackgroundTaskIds)).size === 0 &&
             (yield* Ref.get(wakeBuffer)).some((notification) =>
               acpPostSettleContinuationOfferEvidence(notification, flavor),
@@ -11852,6 +11937,92 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* Deferred.succeed(context.completed, undefined).pipe(Effect.ignore);
         });
 
+        const checkDeferredTurnOutcome = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          if (context.finalized || context.interrupted) return undefined;
+          const checkPromptOutcome =
+            context.turnOutcomeCheck ??
+            (yield* Ref.get(postSettleOutcomeCheckBySessionId)).get(context.nativeThreadId);
+          if (checkPromptOutcome === undefined) return undefined;
+          const outcome = yield* checkPromptOutcome({ stopReason: "end_turn" }).pipe(
+            Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+            Effect.catchCause((cause) =>
+              Effect.logError("failed to check a deferred ACP turn's outcome", {
+                driver,
+                cause,
+              }).pipe(Effect.as(undefined)),
+            ),
+          );
+          return outcome === "completed" ? undefined : outcome;
+        });
+
+        const applyDeferredTurnFailure = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          hiddenFailure: Exclude<
+            Effect.Success<ReturnType<AcpPromptOutcomeCheck>>,
+            undefined | "completed"
+          >,
+        ) {
+          if (context.finalized || context.interrupted) return;
+          const resumeWith = hiddenFailure.resumeWith;
+          if (resumeWith !== undefined && steersWithPrompt && !context.outcomeResumed) {
+            context.outcomeResumed = true;
+            yield* reportProviderRetry({
+              sessionId: context.nativeThreadId,
+              failure: hiddenFailure.failure,
+            });
+            const generation = yield* Ref.get(runtimeCallbackGeneration);
+            yield* steerWithPrompt(
+              {
+                threadId: context.input.threadId,
+                runId: context.input.runId,
+                providerThread: context.input.providerThread,
+                providerTurnId: context.providerTurnId,
+                message: { ...context.input.message, text: resumeWith, attachments: [] },
+              },
+              false,
+            ).pipe(
+              Effect.catchCause(() =>
+                runRuntimeCallbackAtGeneration(
+                  generation,
+                  Effect.gen(function* () {
+                    if (context.finalized || context.interrupted) return;
+                    yield* requireRuntimeRestart;
+                    yield* terminalizeOpenForegroundTools(context, "failed");
+                    yield* finalizeTurn(context, "failed", hiddenFailure.failure, {
+                      childTurnsContinue: hasSurvivingBackgroundWork(context),
+                      threadDisposition: hiddenFailure.threadDisposition,
+                    });
+                  }),
+                ),
+              ),
+              Effect.forkIn(sessionScope),
+            );
+            return;
+          }
+          yield* requireRuntimeRestart;
+          yield* terminalizeOpenForegroundTools(context, "failed");
+          yield* finalizeTurn(context, "failed", hiddenFailure.failure, {
+            childTurnsContinue: hasSurvivingBackgroundWork(context),
+            threadDisposition: hiddenFailure.threadDisposition,
+          });
+        });
+
+        const finalizeSettledTurn = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          status: "completed" | "interrupted" | "failed" | "cancelled",
+        ) {
+          if (context.finalized) return;
+          if (status === "completed" && !context.interrupted) {
+            const hiddenFailure = yield* checkDeferredTurnOutcome(context);
+            if (context.finalized) return;
+            if (hiddenFailure !== undefined) {
+              yield* applyDeferredTurnFailure(context, hiddenFailure);
+              return;
+            }
+          }
+          yield* finalizeTurn(context, status);
+        });
+
         scheduleDeferredFinalize = Effect.fn("scheduleDeferredFinalize")(function* (context) {
           if (!defersFinalizeForBackgroundWork) return;
           if (!context.promptSettled || context.finalized || context.interrupted) return;
@@ -11861,12 +12032,32 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const replyOpen = context.replyOpen;
           const debounce = replyOpen ? ACP_OPEN_REPLY_QUIET_LIMIT : ACP_DEFERRED_FINALIZE_DEBOUNCE;
           yield* Effect.gen(function* () {
-            yield* Effect.sleep(debounce);
             const stillCurrent = () =>
               !context.finalized &&
               !context.interrupted &&
               context.backgroundFinalizeGeneration === generation &&
               !hasDeferredBackgroundWork(context);
+            if (replyOpen && flavor.watchPromptOutcome !== undefined) {
+              // Post-settle API failures (for example quota exhaustion) emit an error message and
+              // go silent with no closing usage_update. Probe after the short quiet debounce so
+              // they fail promptly instead of waiting out the full open-reply quiet limit.
+              yield* Effect.sleep(ACP_DEFERRED_FINALIZE_DEBOUNCE);
+              if (!stillCurrent()) return;
+              const earlyFailure = yield* checkDeferredTurnOutcome(context);
+              if (!stillCurrent()) return;
+              if (earlyFailure !== undefined) {
+                yield* applyDeferredTurnFailure(context, earlyFailure);
+                return;
+              }
+              const remainingMillis =
+                Duration.toMillis(ACP_OPEN_REPLY_QUIET_LIMIT) -
+                Duration.toMillis(ACP_DEFERRED_FINALIZE_DEBOUNCE);
+              if (remainingMillis > 0) {
+                yield* Effect.sleep(Duration.millis(remainingMillis));
+              }
+            } else {
+              yield* Effect.sleep(debounce);
+            }
             if (!stillCurrent()) return;
             const pendingReply =
               !replyOpen && flavor.hasPendingReply !== undefined
@@ -11880,6 +12071,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               return;
             }
             const status = context.promptSettledStatus ?? "completed";
+            if (status === "completed") {
+              const hiddenFailure = yield* checkDeferredTurnOutcome(context);
+              if (!stillCurrent()) return;
+              if (hiddenFailure !== undefined) {
+                yield* applyDeferredTurnFailure(context, hiddenFailure);
+                return;
+              }
+            }
             yield* finalizeTurn(context, status);
           }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
           yield* options.testHooks?.onDeferredFinalizeScheduled?.(debounce) ?? Effect.void;
@@ -12187,7 +12386,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     context.unawaitedToolCallIds.add(tool.toolCallId);
                     holdExpiredCommandIds.add(tool.toolCallId);
                   }
-                  yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
+                  yield* finalizeSettledTurn(context, context.promptSettledStatus ?? "completed");
                   return;
                 }
                 // Something else still holds the turn; count silence again once it clears.
@@ -12597,6 +12796,24 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* Ref.set(compactionMarkers, new Map());
           yield* Ref.set(completedCompactionIds, new Set());
           yield* Ref.set(snapshot, emptySnapshotState());
+          yield* Ref.set(postSettleOutcomeCheckBySessionId, new Map());
+          yield* continuationPermit.withPermit(
+            Effect.gen(function* () {
+              yield* Ref.update(continuationGeneration, (value) => value + 1);
+              yield* Ref.set(wakeBuffer, []);
+              yield* Ref.set(wakeReports, noWakeReports);
+              yield* Ref.set(continuationRequested, false);
+              yield* Ref.set(runningBackgroundTaskIds, new Set());
+              yield* Ref.set(detachedBackgroundCommands, new Map());
+              yield* Ref.set(detachedUnawaitedTools, new Map());
+              yield* Ref.set(detachedAwaitedToolIds, new Map());
+              yield* Ref.set(unassignedEndedDetachedAwaitedIds, new Set());
+              yield* Ref.set(activeContinuationEndedAwaitedIds, new Set());
+              yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
+              yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());
+              yield* Ref.set(suppressPostSettleMonitorPrompt, false);
+            }),
+          );
           return true;
         });
 
@@ -13321,6 +13538,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             yield* projectDeferredCarryoverTerminals(rehydratedCarryoverSubagents);
             // Retain projected terminals during wake drain so monotonic guards reject replayed spawns.
             if (isContinuationTurn) {
+              const continuationOutcomeCheck =
+                (yield* Ref.get(postSettleOutcomeCheckBySessionId)).get(requestedSessionId) ??
+                (yield* capturePostSettleOutcomeCheck(requestedSessionId));
+              context.turnOutcomeCheck = continuationOutcomeCheck;
+              context.inactivityOutcomeCheck = continuationOutcomeCheck;
               yield* Ref.set(continuationRequested, false);
               yield* Ref.update(wakeReports, ({ reports, offered }) => ({
                 reports: new Map([...reports].filter(([key]) => !offered.has(key))),
@@ -13389,7 +13611,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     yield* scheduleDeferredFinalize(context);
                   }
                 } else {
-                  yield* finalizeTurn(context, "completed");
+                  yield* finalizeSettledTurn(context, "completed");
                 }
                 return;
               }

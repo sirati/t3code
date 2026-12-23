@@ -656,6 +656,8 @@ export interface ProviderAdapterTurnInput {
   readonly providerTurnOrdinal: number;
   readonly restartContinuationOfRunId?: RunId;
   readonly resume?: true;
+  /** Reattaching in place to an active turn whose provider process survived a server restart. */
+  readonly keptHandover?: true;
   readonly attemptId: RunAttemptId;
   readonly rootNodeId: NodeId;
   readonly providerThread: OrchestrationV2ProviderThread;
@@ -912,6 +914,7 @@ export interface ProviderAdapterSessionRuntime {
   readonly resumeThread: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly threadId?: ThreadId;
+    readonly appThread?: OrchestrationV2AppThread;
     readonly modelSelection?: ModelSelection;
     readonly runtimePolicy?: ProviderAdapterRuntimePolicy;
     /** The native session is the only copy of the thread's imported history: fail when it is gone. */

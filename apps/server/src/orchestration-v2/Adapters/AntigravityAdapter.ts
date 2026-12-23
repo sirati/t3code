@@ -3,6 +3,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ModelSelection,
+  type ProviderSessionId,
   type ProviderSetupError,
   type ServerProviderModel,
 } from "@t3tools/contracts";
@@ -100,6 +101,7 @@ export type AntigravityAdapterRuntimeInput = Omit<
 > & {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly profileMcpLogFile?: string;
+  readonly session?: NonNullable<AcpAdapterRuntimeInput["session"]>;
   readonly initialModelSelection?: ModelSelection;
   readonly targetModel?: string;
 };
@@ -151,6 +153,11 @@ export interface AntigravityAdapterOptions {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  /** Picks up a session the session keeper held through a server restart. */
+  readonly keptTurn?: AcpAdapterFlavor["keptTurn"];
+  readonly isDetaching?: AcpAdapterFlavor["isDetaching"];
+  readonly releaseIdleKeptSession?: AcpAdapterFlavor["releaseIdleKeptSession"];
+  readonly isReattaching?: (providerSessionId: ProviderSessionId) => boolean;
 }
 
 /**
@@ -211,7 +218,11 @@ export function makeAntigravityAcpAdapterFlavor(
               "log",
               `acp-server-t3-${yield* options.random.uuidV4()}.log`,
             );
-      let profileMcpChecked = false;
+      const reattaching =
+        input.session !== undefined &&
+        options.isReattaching?.(input.session.providerSessionId) === true;
+      // A reattached agy process already finished its initial MCP startup before the restart.
+      let profileMcpChecked = profileDirectory === undefined || reattaching;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
       const requestedModel = input.initialModelSelection?.model;
       const targetModel =
@@ -249,7 +260,9 @@ export function makeAntigravityAcpAdapterFlavor(
       const updates = yield* Semaphore.make(1);
       const startOrder = yield* Semaphore.make(1);
       let startupActivity: Deferred.Deferred<void> | undefined;
-      let startupDone = false;
+      // A reattached agy process is already past initial prompt startup; gating its prompts
+      // behind startOrder would deadlock steers whenever an adopted turn is quiet.
+      let startupDone = reattaching;
       let cancels = 0;
       let projectUpdate: Parameters<typeof runtime.handleSessionUpdate>[0] | undefined;
       return {
@@ -370,6 +383,7 @@ export function makeAntigravityAcpAdapterFlavor(
           function* () {
             const { resumeSessionId } = input;
             if (
+              !reattaching &&
               resumeSessionId !== undefined &&
               profileDirectory !== undefined &&
               (yield* antigravitySessionBelongsToOtherWorkspace({
@@ -420,6 +434,12 @@ export function makeAntigravityAcpAdapterFlavor(
     deferMcpTools: "proxy",
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
     makeRuntime,
+    ...(options.keptTurn === undefined ? {} : { keptTurn: options.keptTurn }),
+    ...(options.isDetaching === undefined ? {} : { isDetaching: options.isDetaching }),
+    ...(options.isReattaching === undefined ? {} : { isReattaching: options.isReattaching }),
+    ...(options.releaseIdleKeptSession === undefined
+      ? {}
+      : { releaseIdleKeptSession: options.releaseIdleKeptSession }),
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
         input: text,

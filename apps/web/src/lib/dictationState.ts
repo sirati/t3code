@@ -23,3 +23,6 @@ export const dictationState = createStore<{
 }>(() => ({ sessions: [], audio: {}, move: null, cancel: null }));
 
 export const dictationTargetIdForDraft = (draftKey: string) => `draft:${draftKey}`;
+
+export const dictationTargetIdForCitation = (scope: string, citationKey: string) =>
+  `citation:${JSON.stringify([scope, citationKey])}`;

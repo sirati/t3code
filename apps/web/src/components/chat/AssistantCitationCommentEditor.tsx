@@ -1,9 +1,14 @@
 import { ASSISTANT_CITATION_MAX_COMMENT_LENGTH, type AssistantCitation } from "@t3tools/contracts";
+import {
+  formatAssistantCitationHref,
+  withAssistantCitationComment,
+} from "@t3tools/shared/assistantCitations";
 import { T, useGT, Var } from "gt-react";
 import {
   use,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
   type Ref,
@@ -12,6 +17,17 @@ import {
 import { flushSync } from "react-dom";
 
 import { useFormattingLocale } from "~/i18n/I18nProvider";
+import {
+  cancelCitationDictationPendingSend,
+  markCitationDictationDiscarded,
+  markCitationDictationSaved,
+  registerDictationCitation,
+  toggleCitationDictationPendingSend,
+  useCitationDictationState,
+  type CitationDictationTargetConfig,
+  type CitationSavedDraftTarget,
+} from "~/lib/dictationCitation";
+import { dictationTargetIdForCitation } from "~/lib/dictationState";
 import { isMacPlatform } from "~/lib/utils";
 import type { VoiceInputPersistentDraft } from "~/speech/useEnvironmentSpeechInput";
 import {
@@ -24,6 +40,8 @@ import { textDirection } from "~/textDirection";
 import { ComposerContextActionsContext } from "../composerContextActions";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { Spinner } from "../ui/spinner";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { assistantCitationCommentChanged } from "./assistantCitationCommentDismissal";
 import { ComposerDictationLevel } from "./ComposerSpeechButton";
 
@@ -33,6 +51,12 @@ export type AssistantCitationCommentEditorHandle = {
   finish: (settle: (comment: string) => void) => boolean;
   /** Cancels any active dictation when the popover itself is dismissed via Escape. */
   cancelDictation: () => void;
+  /** Cancels a pending Send that is waiting for desktop dictation to finish; returns true if one was active. */
+  cancelPendingDictationSend: () => boolean;
+  /** True while Send is waiting for active desktop dictation to finish. */
+  isWaitingForDictation: () => boolean;
+  /** Marks active desktop dictation as saved before closing so transcripts land on the saved citation. */
+  markDictationSaved: () => void;
   /** True when the comment has unsaved changes, after asking whether to discard them. */
   confirmDiscard: () => boolean;
 };
@@ -47,6 +71,7 @@ export function AssistantCitationCommentEditor({
   citation,
   inputRef,
   speechTarget,
+  dictationTarget,
   onSubmit,
   onSubmitAndSend,
   onCancel,
@@ -57,6 +82,7 @@ export function AssistantCitationCommentEditor({
   citation: AssistantCitation;
   inputRef?: RefObject<HTMLTextAreaElement | null>;
   speechTarget?: AssistantCitationSpeechTarget | undefined;
+  dictationTarget?: CitationDictationTargetConfig | undefined;
   onSubmit: (comment: string) => boolean;
   onSubmitAndSend?: (comment: string) => boolean;
   onCancel: () => void;
@@ -68,6 +94,7 @@ export function AssistantCitationCommentEditor({
   const locale = useFormattingLocale();
   const [comment, setComment] = useState(citation.comment ?? "");
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  const [sendTooltipOpen, setSendTooltipOpen] = useState(false);
   const keepEditingRef = useRef<HTMLButtonElement>(null);
   const localInputRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = inputRef ?? localInputRef;
@@ -80,6 +107,16 @@ export function AssistantCitationCommentEditor({
     };
   }, []);
   const { environmentId, projectId } = use(ComposerContextActionsContext);
+  const citationTargetId =
+    dictationTarget?.targetId ??
+    dictationTargetIdForCitation(
+      "standalone",
+      speechTarget?.ownerKey ??
+        formatAssistantCitationHref(withAssistantCitationComment(citation, "")),
+    );
+  const brokerDictation = useCitationDictationState(citationTargetId);
+  const brokerDictationActive = brokerDictation.active;
+  const pendingBrokerSend = brokerDictation.pendingSend;
   const updateComment = (text: string) => {
     setComment(text);
     onDraftChange?.(text);
@@ -99,6 +136,7 @@ export function AssistantCitationCommentEditor({
       ]),
     label: speechTarget?.label,
     persistentDraft: speechTarget?.persistentDraft,
+    disabled: brokerDictationActive,
     text: comment,
     textareaRef,
     onTextChange: updateComment,
@@ -116,6 +154,8 @@ export function AssistantCitationCommentEditor({
     return true;
   };
   const discard = () => {
+    markCitationDictationDiscarded(citationTargetId);
+    setSendTooltipOpen(false);
     speech.cancel();
     onCancel();
   };
@@ -135,7 +175,20 @@ export function AssistantCitationCommentEditor({
       });
       return true;
     },
-    cancelDictation: () => speech.cancel(),
+    cancelDictation: () => {
+      markCitationDictationDiscarded(citationTargetId);
+      setSendTooltipOpen(false);
+      speech.cancel();
+    },
+    cancelPendingDictationSend: () => {
+      setSendTooltipOpen(false);
+      return cancelCitationDictationPendingSend(citationTargetId);
+    },
+    isWaitingForDictation: () => pendingBrokerSend,
+    markDictationSaved: () => {
+      setSendTooltipOpen(false);
+      markCitationDictationSaved(citationTargetId);
+    },
     confirmDiscard,
   }));
   const commentTooLong = comment.length > ASSISTANT_CITATION_MAX_COMMENT_LENGTH;
@@ -143,7 +196,69 @@ export function AssistantCitationCommentEditor({
   const saveShortcut = "↵";
   const sendShortcut = isMacPlatform(navigator.platform) ? "⌘↵" : "Ctrl+↵";
   const canSend = onSubmitAndSend !== undefined && !commentTooLong;
+  const liveDictationCallbacksRef = useRef<{
+    getComment: () => string;
+    updateComment: (next: string) => void;
+    submitComment: (next: string) => boolean;
+    submitAndSend: (next: string) => boolean;
+    canSend: () => boolean;
+    captureSavedTarget: (() => CitationSavedDraftTarget) | undefined;
+  }>({
+    getComment: () => "",
+    updateComment: () => {},
+    submitComment: () => false,
+    submitAndSend: () => false,
+    canSend: () => false,
+    captureSavedTarget: undefined,
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed citation comment callbacks to the desktop dictation target before registering
+  useLayoutEffect(() => {
+    liveDictationCallbacksRef.current = {
+      getComment: () => comment,
+      updateComment: (next) => {
+        setConfirmingDiscard(false);
+        updateComment(next);
+      },
+      submitComment: (next) =>
+        mountedRef.current && next.length <= ASSISTANT_CITATION_MAX_COMMENT_LENGTH
+          ? onSubmit(next)
+          : false,
+      submitAndSend: (next) =>
+        mountedRef.current &&
+        onSubmitAndSend !== undefined &&
+        next.length <= ASSISTANT_CITATION_MAX_COMMENT_LENGTH
+          ? onSubmitAndSend(next)
+          : false,
+      canSend: () => onSubmitAndSend !== undefined,
+      captureSavedTarget: dictationTarget?.captureSavedTarget,
+    };
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the citation textarea with the desktop dictation target registry while mounted
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    return registerDictationCitation(
+      citationTargetId,
+      {
+        textarea,
+        getComment: () => liveDictationCallbacksRef.current.getComment(),
+        updateComment: (next) => liveDictationCallbacksRef.current.updateComment(next),
+        submitComment: (next) => liveDictationCallbacksRef.current.submitComment(next),
+        submitAndSend: (next) => liveDictationCallbacksRef.current.submitAndSend(next),
+        canSend: () => liveDictationCallbacksRef.current.canSend(),
+      },
+      () => liveDictationCallbacksRef.current.captureSavedTarget?.() ?? null,
+    );
+  }, [citationTargetId, textareaRef]);
   const submit = () => {
+    markCitationDictationSaved(citationTargetId);
+    setSendTooltipOpen(false);
+    if (brokerDictationActive) {
+      if (mountedRef.current && comment.length <= ASSISTANT_CITATION_MAX_COMMENT_LENGTH) {
+        onSubmit(comment);
+      }
+      return;
+    }
     speech.submitAfterDictation((text) => {
       if (mountedRef.current && text.length <= ASSISTANT_CITATION_MAX_COMMENT_LENGTH) {
         onSubmit(text);
@@ -151,9 +266,20 @@ export function AssistantCitationCommentEditor({
     });
   };
   const submitAndSend = () => {
+    if (onSubmitAndSend && !commentTooLong && brokerDictationActive) {
+      setSendTooltipOpen(false);
+      toggleCitationDictationPendingSend(citationTargetId);
+      return;
+    }
+    if (!onSubmitAndSend) {
+      submit();
+      return;
+    }
+    markCitationDictationSaved(citationTargetId);
+    setSendTooltipOpen(false);
     speech.submitAfterDictation((text) => {
       if (mountedRef.current && text.length <= ASSISTANT_CITATION_MAX_COMMENT_LENGTH) {
-        (onSubmitAndSend ?? onSubmit)(text);
+        onSubmitAndSend(text);
       }
     });
   };
@@ -167,8 +293,22 @@ export function AssistantCitationCommentEditor({
         if (event.key === "Escape") {
           event.preventDefault();
           if (confirmingDiscard) keepEditing();
-          else if (speech.state.phase !== "idle") speech.cancel();
+          else if (pendingBrokerSend) {
+            setSendTooltipOpen(false);
+            cancelCitationDictationPendingSend(citationTargetId);
+          } else if (speech.state.phase !== "idle") speech.cancel();
           else cancel();
+          return;
+        }
+        if (
+          !event.defaultPrevented &&
+          event.key === "Enter" &&
+          (event.metaKey || event.ctrlKey) &&
+          !event.shiftKey &&
+          !event.altKey
+        ) {
+          event.preventDefault();
+          submitAndSend();
         }
       }}
     >
@@ -287,23 +427,38 @@ export function AssistantCitationCommentEditor({
               )}
             </SharedTooltipTrigger>
             {canSend ? (
-              <SharedTooltipTrigger
-                label={gt`Save and send (${{ shortcut: sendShortcut }})`}
-                render={
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    disabled={submitDisabled}
-                    onPointerDown={(event) => event.preventDefault()}
-                    onClick={submitAndSend}
-                  />
-                }
+              <Tooltip
+                open={pendingBrokerSend || sendTooltipOpen}
+                onOpenChange={(open) => {
+                  if (!pendingBrokerSend) setSendTooltipOpen(open);
+                }}
               >
-                {gt({ context: "verb, saves the citation comment and sends the message" })`Send`}
-                <span aria-hidden="true" className="hidden text-muted-foreground sm:inline">
-                  {sendShortcut}
-                </span>
-              </SharedTooltipTrigger>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant={pendingBrokerSend ? "secondary" : "outline"}
+                      size="xs"
+                      disabled={submitDisabled}
+                      aria-pressed={pendingBrokerSend || undefined}
+                      data-citation-send=""
+                      data-waiting-for-dictation={pendingBrokerSend ? "true" : undefined}
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={submitAndSend}
+                    />
+                  }
+                >
+                  {pendingBrokerSend ? <Spinner aria-hidden size="xs" /> : null}
+                  {gt({ context: "verb, saves the citation comment and sends the message" })`Send`}
+                  <span aria-hidden="true" className="hidden text-muted-foreground sm:inline">
+                    {sendShortcut}
+                  </span>
+                </TooltipTrigger>
+                <TooltipPopup side="top" role="tooltip" instantPosition={pendingBrokerSend}>
+                  {pendingBrokerSend
+                    ? gt`Waiting for dictation to finish`
+                    : gt`Save and send (${{ shortcut: sendShortcut }})`}
+                </TooltipPopup>
+              </Tooltip>
             ) : null}
           </div>
         )}

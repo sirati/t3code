@@ -572,8 +572,8 @@ it.each(["rejected", "superseded", "cancelled", "finishing"] as const)(
   },
 );
 
-it("does not extend the session lifetime when voice updates arrive or the destination moves", async () => {
-  // router: false because this test checks resource deadlines without navigation.
+it("keeps a long dictation alive past 30 minutes while voice updates arrive, and times out only after 30 minutes of silence", async () => {
+  // router: false because this test checks watchdog timer resets without navigation.
   await using screen = await render(
     <>
       <input aria-label="first" />
@@ -599,31 +599,78 @@ it("does not extend the session lifetime when voice updates arrive or the destin
     },
   };
   first.focus();
-  await bridge.deliver({ kind: "offer", session: "deadline" });
+  await bridge.deliver({ kind: "offer", session: "long-recording" });
   await bridge.deliver({
     kind: "active",
     phase: "recording",
-    session: "deadline",
+    session: "long-recording",
     provider: "Speech",
     owned: true,
     canMove: true,
     revision: 0,
-    audio: { level: true, spectrum: false },
+    audio: { level: true, spectrum: true },
   });
-  await vi.advanceTimersByTimeAsync(29 * 60 * 1000);
-  await bridge.deliver({ kind: "audio", session: "deadline", level: 1, spectrum: null });
-  expect(await dictationState.getState().move!("deadline", second)).toBe(true);
+
+  // 90 minutes (3x the 30-minute stall threshold) with live voice-shape updates never times out.
+  for (let step = 0; step < 9; step += 1) {
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+    await bridge.deliver({
+      kind: "audio",
+      session: "long-recording",
+      level: 0.6,
+      spectrum: [0.2, 0.5, 0.8],
+    });
+    expect(original.dispose).not.toHaveBeenCalled();
+    expect(errors).not.toHaveBeenCalled();
+  }
+
+  expect(await dictationState.getState().move!("long-recording", second)).toBe(true);
   expect(original.dispose).toHaveBeenCalledOnce();
   expect(candidate.dispose).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(60 * 1000);
-  expect(candidate.dispose).toHaveBeenCalledOnce();
-  expect(dictationState.getState().sessions).toEqual([]);
-  expect(errors).toHaveBeenCalledOnce();
-  expect(bridge.acknowledge).toHaveBeenCalledWith(
-    "deadline",
-    false,
-    expect.stringContaining("30 minutes"),
-  );
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "long-recording",
+    text: "still alive after 90 minutes",
+    submit: false,
+  });
+  expect(candidate.apply).toHaveBeenCalledExactlyOnceWith("still alive after 90 minutes", false);
+  expect(bridge.acknowledge).toHaveBeenCalledWith("long-recording", true, null);
+  expect(errors).not.toHaveBeenCalled();
+
+  // If voice updates stop arriving for a full 30 minutes, the stall watchdog still cleans up.
+  const stalledTarget = { apply: vi.fn(() => true), dispose: vi.fn() };
+  unregisterFirst();
+  const unregisterStalled = registerDictationEditor(first, () => stalledTarget);
+  try {
+    first.focus();
+    await bridge.deliver({ kind: "offer", session: "stalled" });
+    await bridge.deliver({
+      kind: "active",
+      phase: "recording",
+      session: "stalled",
+      provider: "Speech",
+      owned: true,
+      canMove: true,
+      revision: 0,
+      audio: { level: true, spectrum: false },
+    });
+    await vi.advanceTimersByTimeAsync(20 * 60 * 1000);
+    await bridge.deliver({ kind: "audio", session: "stalled", level: 0.5, spectrum: null });
+    await vi.advanceTimersByTimeAsync(30 * 60 * 1000 - 1);
+    expect(stalledTarget.dispose).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stalledTarget.dispose).toHaveBeenCalledOnce();
+    expect(dictationState.getState().sessions).toEqual([]);
+    expect(errors).toHaveBeenCalledOnce();
+    expect(bridge.acknowledge).toHaveBeenCalledWith(
+      "stalled",
+      false,
+      expect.stringContaining("30 minutes"),
+    );
+  } finally {
+    unregisterStalled();
+  }
 });
 
 it("inserts into a transferred destination even if delivery arrives before its move receipt", async () => {
@@ -1122,4 +1169,487 @@ it("shows and activates the move dictation button in cite and edit cite comment 
   });
   await expect.element(comment).toHaveValue("dictated on cite refined");
   expect(bridge.acknowledge).toHaveBeenCalledWith("cite-edit", true, null);
+});
+
+function createCitationDictationFixture(options?: {
+  readonly initialPrompt?: string;
+  readonly onSend?: (prompt: string) => void;
+}) {
+  const citation = {
+    version: 1 as const,
+    environmentId: EnvironmentId.make("environment"),
+    threadId: ThreadId.make("thread"),
+    messageId: MessageId.make("source"),
+    text: "hello",
+    start: 0,
+    end: 5,
+    prefix: "",
+    suffix: "",
+  };
+  const editorRef = createRef<ComposerPromptEditorHandle>();
+  const promptRef = { current: options?.initialPrompt ?? "See " };
+
+  function Harness({
+    draftKey = "thread-a",
+    storedPrompts,
+  }: {
+    draftKey?: string;
+    storedPrompts?: Record<string, string>;
+  }) {
+    const [prompt, setPrompt] = useState(
+      storedPrompts ? (storedPrompts[draftKey] ?? "") : promptRef.current,
+    );
+    const [cursor, setCursor] = useState(prompt.length);
+    const currentPrompt = storedPrompts ? (storedPrompts[draftKey] ?? "") : prompt;
+    const writePrompt = (key: string, next: string) => {
+      if (storedPrompts) storedPrompts[key] = next;
+      if (key === draftKey) promptRef.current = next;
+      setPrompt(next);
+    };
+    const citeSelection = () => {
+      const citationText = `${serializeAssistantCitation(citation)} `;
+      const nextValue = `${currentPrompt}${citationText}`;
+      const sourceAnchor = findAssistantCitationSourceAnchor(document, citation);
+      if (!sourceAnchor) throw new Error("Citation source did not resolve");
+      editorRef.current?.requestCitationComment({
+        previousValue: currentPrompt,
+        value: nextValue,
+        citationStart: currentPrompt.length,
+        sourceAnchor,
+        insertedSpaces: { before: false, after: true },
+      });
+      writePrompt(draftKey, nextValue);
+      setCursor(nextValue.length);
+    };
+    return (
+      <div style={{ padding: 16 }}>
+        <div data-assistant-citation-viewport="">
+          <p
+            data-assistant-citation-source={citation.messageId}
+            data-assistant-citation-environment={citation.environmentId}
+            data-assistant-citation-thread={citation.threadId}
+          >
+            hello world
+          </p>
+        </div>
+        <button type="button" onClick={citeSelection}>
+          Cite
+        </button>
+        <output data-testid="prompt-output" data-prompt={currentPrompt} />
+        <div data-chat-composer-surface="" style={{ width: 320, marginTop: 180 }}>
+          <div data-dictation-composer-editor="">
+            <ComposerPromptEditorTiptap
+              draftKey={draftKey}
+              editorRef={editorRef}
+              value={currentPrompt}
+              cursor={cursor}
+              contextRecords={new Map()}
+              skills={[]}
+              disabled={false}
+              placeholder=""
+              onChange={(next, nextCursor) => {
+                writePrompt(draftKey, next);
+                setCursor(nextCursor);
+              }}
+              onCitationDraftSave={(replacedValue, savedValue, savedDraftKey) => {
+                if (storedPrompts) {
+                  if (storedPrompts[savedDraftKey] === replacedValue) {
+                    writePrompt(savedDraftKey, savedValue);
+                  }
+                } else if (replacedValue === promptRef.current) {
+                  writePrompt(draftKey, savedValue);
+                }
+              }}
+              citationVoiceDraft={
+                storedPrompts
+                  ? {
+                      ownerScope: draftKey,
+                      label: draftKey,
+                      readPrompt: () => storedPrompts[draftKey] ?? null,
+                      commitPrompt: (next) => writePrompt(draftKey, next),
+                      open: () => {},
+                    }
+                  : undefined
+              }
+              onCitationSubmitAndSend={() => {
+                const latest = editorRef.current?.readSnapshot().value ?? promptRef.current;
+                options?.onSend?.(latest);
+                writePrompt(draftKey, "");
+                setCursor(0);
+                return true;
+              }}
+              onPaste={() => {}}
+            />
+          </div>
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <span data-dictation-composer-controls="" className="flex shrink-0 items-center" />
+            <button type="button">Submit</button>
+          </div>
+        </div>
+        <div style={{ marginTop: 24 }}>
+          <input aria-label="other field" style={{ width: 240 }} />
+        </div>
+        <DictationIndicators />
+      </div>
+    );
+  }
+
+  return { citation, editorRef, promptRef, Harness };
+}
+
+async function startActiveSession(
+  bridge: ReturnType<typeof installDictationBridge>,
+  session: string,
+) {
+  await bridge.deliver({
+    kind: "offer",
+    session,
+    provider: "Speech",
+    audio: { level: true, spectrum: false },
+  });
+  await bridge.deliver({
+    kind: "active",
+    phase: "recording",
+    session,
+    provider: "Speech",
+    owned: true,
+    canMove: true,
+    revision: 0,
+    audio: { level: true, spectrum: false },
+  });
+}
+
+it("delivers dictated text into the saved citation after clicking Save in Cite and Edit-Citation dialogs", async () => {
+  const { citation, Harness } = createCitationDictationFixture();
+  await using screen = await render(<Harness />);
+  using bridge = installDictationBridge();
+  const stop = startDictationTargets();
+  using _cleanup = { [Symbol.dispose]: stop };
+
+  // Scenario 1: Cite dialog -> start dictation -> click Save -> dialog closes -> dictation completes.
+  await userEvent.click(screen.getByRole("button", { name: "Cite" }));
+  const comment = page.getByLabelText("Comment on selected text");
+  await expect.element(comment).toBeVisible();
+  await expect.element(comment).toHaveFocus();
+
+  await startActiveSession(bridge, "save-cite");
+  await userEvent.click(page.getByRole("button", { name: /^Save/ }));
+  await expect.element(comment).not.toBeInTheDocument();
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "save-cite",
+    text: "dictated after save",
+    submit: false,
+  });
+  expect(bridge.acknowledge).toHaveBeenCalledWith("save-cite", true, null);
+  await expect
+    .element(screen.getByTestId("prompt-output"))
+    .toHaveAttribute(
+      "data-prompt",
+      `See ${serializeAssistantCitation(withAssistantCitationComment(citation, "dictated after save"))} `,
+    );
+
+  // Scenario 2: Edit-Citation dialog -> start dictation -> click Save -> dialog closes -> dictation completes with spacing.
+  await userEvent.click(page.getByRole("button", { name: "Edit citation comment" }));
+  await expect.element(comment).toBeVisible();
+  await expect.element(comment).toHaveValue("dictated after save");
+  await expect.element(comment).toHaveFocus();
+
+  await startActiveSession(bridge, "save-edit");
+  await userEvent.click(page.getByRole("button", { name: /^Save/ }));
+  await expect.element(comment).not.toBeInTheDocument();
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "save-edit",
+    text: "with extra detail",
+    submit: false,
+  });
+  expect(bridge.acknowledge).toHaveBeenCalledWith("save-edit", true, null);
+  await expect
+    .element(screen.getByTestId("prompt-output"))
+    .toHaveAttribute(
+      "data-prompt",
+      `See ${serializeAssistantCitation(withAssistantCitationComment(citation, "dictated after save with extra detail"))} `,
+    );
+});
+
+it("retargets cleanly when moving dictation after Save, re-attaches when reopening Edit-Citation, and falls back if chip is deleted", async () => {
+  const { citation, Harness } = createCitationDictationFixture();
+  await using screen = await render(<Harness />);
+  using bridge = installDictationBridge();
+  const stop = startDictationTargets();
+  using _cleanup = { [Symbol.dispose]: stop };
+
+  // Scenario 3: Start dictation in Cite -> click Save -> move dictation to another field -> text goes ONLY to new field.
+  await userEvent.click(screen.getByRole("button", { name: "Cite" }));
+  const comment = page.getByLabelText("Comment on selected text");
+  await expect.element(comment).toHaveFocus();
+  await userEvent.keyboard("initial note");
+
+  await startActiveSession(bridge, "save-then-move");
+  await userEvent.click(page.getByRole("button", { name: /^Save/ }));
+  await expect.element(comment).not.toBeInTheDocument();
+
+  const moveOther = page.getByRole("button", {
+    name: "Move dictation here: other field",
+    exact: true,
+  });
+  await expect.element(moveOther).toBeVisible();
+  await userEvent.click(moveOther);
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "save-then-move",
+    text: "belongs in other field",
+    submit: false,
+  });
+  expect(bridge.acknowledge).toHaveBeenCalledWith("save-then-move", true, null);
+  const otherField = screen
+    .getByRole("textbox", { name: "other field" })
+    .element() as HTMLInputElement;
+  expect(otherField.value).toBe("belongs in other field");
+  await expect
+    .element(screen.getByTestId("prompt-output"))
+    .toHaveAttribute(
+      "data-prompt",
+      `See ${serializeAssistantCitation(withAssistantCitationComment(citation, "initial note"))} `,
+    );
+
+  // Edge case: Save while active -> re-open Edit-Citation on same chip -> seamlessly re-attaches live!
+  await userEvent.click(page.getByRole("button", { name: "Edit citation comment" }));
+  await expect.element(comment).toHaveFocus();
+  await startActiveSession(bridge, "save-then-reopen");
+  await userEvent.click(page.getByRole("button", { name: /^Save/ }));
+  await expect.element(comment).not.toBeInTheDocument();
+
+  await userEvent.click(page.getByRole("button", { name: "Edit citation comment" }));
+  await expect.element(comment).toBeVisible();
+  await expect
+    .element(page.getByRole("status", { name: "Recording: Comment on selected text", exact: true }))
+    .toBeVisible();
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "save-then-reopen",
+    text: "live again",
+    submit: false,
+  });
+  expect(bridge.acknowledge).toHaveBeenCalledWith("save-then-reopen", true, null);
+  await expect.element(comment).toHaveValue("initial note live again");
+  await userEvent.click(page.getByRole("button", { name: /^Save/ }));
+  await expect.element(comment).not.toBeInTheDocument();
+
+  // Edge case: Save while active -> delete citation chip from composer -> falls back to acknowledge(false).
+  using _errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  await userEvent.click(page.getByRole("button", { name: "Edit citation comment" }));
+  await expect.element(comment).toHaveFocus();
+  await startActiveSession(bridge, "save-then-delete");
+  await userEvent.click(page.getByRole("button", { name: /^Save/ }));
+  await expect.element(comment).not.toBeInTheDocument();
+
+  // Select all and delete the composer content including the citation chip.
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
+  await expect.element(screen.getByTestId("prompt-output")).toHaveAttribute("data-prompt", "");
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "save-then-delete",
+    text: "orphaned speech",
+    submit: false,
+  });
+  expect(bridge.acknowledge).toHaveBeenCalledWith(
+    "save-then-delete",
+    false,
+    expect.stringContaining("removed"),
+  );
+});
+
+it("updates the saved citation in the stored composer draft even after switching to another thread", async () => {
+  const { citation, Harness } = createCitationDictationFixture();
+  const storedPrompts: Record<string, string> = {
+    "thread-a": "See ",
+    "thread-b": "Other thread draft",
+  };
+  await using screen = await render(<Harness draftKey="thread-a" storedPrompts={storedPrompts} />);
+  using bridge = installDictationBridge();
+  const stop = startDictationTargets();
+  using _cleanup = { [Symbol.dispose]: stop };
+
+  await userEvent.click(screen.getByRole("button", { name: "Cite" }));
+  const comment = page.getByLabelText("Comment on selected text");
+  await expect.element(comment).toHaveFocus();
+  await userEvent.keyboard("Prefix");
+
+  await startActiveSession(bridge, "save-switch-thread");
+  await userEvent.click(page.getByRole("button", { name: /^Save/ }));
+  await expect.element(comment).not.toBeInTheDocument();
+
+  await screen.rerender(<Harness draftKey="thread-b" storedPrompts={storedPrompts} />);
+  await expect
+    .element(screen.getByTestId("prompt-output"))
+    .toHaveAttribute("data-prompt", "Other thread draft");
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "save-switch-thread",
+    text: "after thread switch",
+    submit: false,
+  });
+  expect(bridge.acknowledge).toHaveBeenCalledWith("save-switch-thread", true, null);
+  expect(storedPrompts["thread-a"]).toBe(
+    `See ${serializeAssistantCitation(withAssistantCitationComment(citation, "Prefix after thread switch"))} `,
+  );
+  expect(storedPrompts["thread-b"]).toBe("Other thread draft");
+});
+
+it("waits on Send (click and shortcut), lets clicking Send again cancel, and sends immediately when dictation finishes", async () => {
+  const sentPrompts: string[] = [];
+  const { citation, Harness } = createCitationDictationFixture({
+    onSend: (prompt) => sentPrompts.push(prompt),
+  });
+  await using screen = await render(<Harness />);
+  using bridge = installDictationBridge();
+  const stop = startDictationTargets();
+  using _cleanup = { [Symbol.dispose]: stop };
+
+  // Scenarios 4 & 5: Click Send -> waits with tooltip -> click Send again -> cancels wait, inserts without sending.
+  await userEvent.click(screen.getByRole("button", { name: "Cite" }));
+  const comment = page.getByLabelText("Comment on selected text");
+  await expect.element(comment).toHaveFocus();
+  await userEvent.keyboard("Note");
+
+  await startActiveSession(bridge, "send-toggle");
+
+  const sendButton = page.getByRole("button", { name: /^Send/ });
+  await userEvent.click(sendButton);
+
+  await expect.element(comment).toBeVisible();
+  await expect.element(sendButton).toHaveAttribute("aria-pressed", "true");
+  await expect.element(sendButton).toHaveAttribute("data-waiting-for-dictation", "true");
+  await expect.element(page.getByText("Waiting for dictation to finish")).toBeVisible();
+  expect(sentPrompts).toEqual([]);
+
+  // Click Send again -> cancels pending send, tooltip disappears, dialog stays open, dictation keeps running.
+  await userEvent.click(sendButton);
+  await expect.element(comment).toBeVisible();
+  await expect.element(sendButton).not.toHaveAttribute("aria-pressed", "true");
+  await expect.element(page.getByText("Waiting for dictation to finish")).not.toBeInTheDocument();
+  expect(sentPrompts).toEqual([]);
+
+  // Pressing Escape while waiting also cancels pending send without closing the dialog.
+  await userEvent.keyboard("{Control>}{Enter}{/Control}");
+  await expect.element(page.getByText("Waiting for dictation to finish")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByText("Waiting for dictation to finish")).not.toBeInTheDocument();
+  await expect.element(comment).toBeVisible();
+  expect(sentPrompts).toEqual([]);
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "send-toggle",
+    text: "inserted without sending",
+    submit: false,
+  });
+  expect(bridge.acknowledge).toHaveBeenCalledWith("send-toggle", true, null);
+  await expect.element(comment).toBeVisible();
+  await expect.element(comment).toHaveValue("Note inserted without sending");
+  expect(sentPrompts).toEqual([]);
+
+  // Scenario 4 & 6 via keyboard shortcut (Ctrl+Enter): waits with tooltip -> dictation finishes -> includes text & sends immediately!
+  await startActiveSession(bridge, "send-shortcut-finish");
+  await userEvent.keyboard("{Control>}{Enter}{/Control}");
+
+  await expect.element(comment).toBeVisible();
+  await expect.element(page.getByText("Waiting for dictation to finish")).toBeVisible();
+  expect(sentPrompts).toEqual([]);
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "send-shortcut-finish",
+    text: "ready to send",
+    submit: false,
+  });
+  expect(bridge.acknowledge).toHaveBeenCalledWith("send-shortcut-finish", true, null);
+  await expect.element(comment).not.toBeInTheDocument();
+  expect(sentPrompts).toEqual([
+    `See ${serializeAssistantCitation(withAssistantCitationComment(citation, "Note inserted without sending ready to send"))} `,
+  ]);
+});
+
+it("sends immediately with current text when dictation moves elsewhere while waiting, and clears waiting cleanly on cancel", async () => {
+  const sentPrompts: string[] = [];
+  const { citation, Harness } = createCitationDictationFixture({
+    onSend: (prompt) => sentPrompts.push(prompt),
+  });
+  await using screen = await render(<Harness />);
+  using bridge = installDictationBridge();
+  const stop = startDictationTargets();
+  using _cleanup = { [Symbol.dispose]: stop };
+
+  // Edge case: dictation cancelled while waiting to send -> clears waiting state without sending, keeps dialog open.
+  await userEvent.click(screen.getByRole("button", { name: "Cite" }));
+  const comment = page.getByLabelText("Comment on selected text");
+  await expect.element(comment).toHaveFocus();
+  await userEvent.keyboard("Keep me safe");
+
+  await startActiveSession(bridge, "send-then-cancel");
+  await userEvent.click(page.getByRole("button", { name: /^Send/ }));
+  await expect.element(page.getByText("Waiting for dictation to finish")).toBeVisible();
+  expect(sentPrompts).toEqual([]);
+
+  await bridge.deliver({ kind: "cancelled", session: "send-then-cancel" });
+  await expect.element(page.getByText("Waiting for dictation to finish")).not.toBeInTheDocument();
+  await expect.element(comment).toBeVisible();
+  await expect.element(comment).toHaveValue("Keep me safe");
+  expect(sentPrompts).toEqual([]);
+
+  // Edge case: dictation timeout while waiting to send also clears waiting state without sending.
+  using _errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  await startActiveSession(bridge, "send-then-timeout");
+  await userEvent.click(page.getByRole("button", { name: /^Send/ }));
+  await expect.element(page.getByText("Waiting for dictation to finish")).toBeVisible();
+  await bridge.deliver({
+    kind: "timeout",
+    session: "send-then-timeout",
+    error: "Broker session timed out",
+  });
+  await expect.element(page.getByText("Waiting for dictation to finish")).not.toBeInTheDocument();
+  await expect.element(comment).toBeVisible();
+  expect(sentPrompts).toEqual([]);
+
+  // Scenario 7: waiting to send -> user clicks "Move dictation here" on another field -> sends immediately with current text!
+  await startActiveSession(bridge, "send-then-move");
+  await userEvent.click(page.getByRole("button", { name: /^Send/ }));
+  await expect.element(page.getByText("Waiting for dictation to finish")).toBeVisible();
+  expect(sentPrompts).toEqual([]);
+
+  const moveOther = page.getByRole("button", {
+    name: "Move dictation here: other field",
+    exact: true,
+  });
+  await expect.element(moveOther).toBeVisible();
+  await userEvent.click(moveOther);
+
+  await expect.element(comment).not.toBeInTheDocument();
+  expect(sentPrompts).toEqual([
+    `See ${serializeAssistantCitation(withAssistantCitationComment(citation, "Keep me safe"))} `,
+  ]);
+  await expect
+    .element(page.getByRole("status", { name: "Recording: other field", exact: true }))
+    .toBeVisible();
+
+  await bridge.deliver({
+    kind: "transcript",
+    session: "send-then-move",
+    text: "dictated into other field",
+    submit: false,
+  });
+  expect(bridge.acknowledge).toHaveBeenCalledWith("send-then-move", true, null);
+  const otherField = screen
+    .getByRole("textbox", { name: "other field" })
+    .element() as HTMLInputElement;
+  expect(otherField.value).toBe("dictated into other field");
 });

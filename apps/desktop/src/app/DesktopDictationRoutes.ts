@@ -97,6 +97,7 @@ export class DesktopDictationRoutes {
     const route = this.sessions.get(session);
     if (!route || route.owner !== owner) return;
     if (!accept) return this.end(session);
+    this.sessions.touch(session);
     route.phase = "recording";
     this.publish(session, route);
   }
@@ -105,6 +106,7 @@ export class DesktopDictationRoutes {
     const route = this.sessions.get(session);
     if (!route || route.phase !== "recording" || !this.listeners.has(owner))
       throw new Error("This dictation has already finished or is being inserted.");
+    this.sessions.touch(session);
     route.owner = owner;
     route.revision += 1;
     this.publish(session, route);
@@ -120,6 +122,7 @@ export class DesktopDictationRoutes {
   audio(session: string, frame: { level: number | null; spectrum: number[] | null }) {
     const route = this.sessions.get(session);
     if (!route || route.phase !== "recording") return;
+    this.sessions.touch(session);
     const normalized = (value: number) =>
       Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
     this.broadcast({
@@ -136,6 +139,7 @@ export class DesktopDictationRoutes {
   processing(session: string) {
     const route = this.sessions.get(session);
     if (!route || route.phase !== "recording") return;
+    this.sessions.touch(session);
     route.phase = "processing";
     this.publish(session, route);
   }
@@ -148,6 +152,7 @@ export class DesktopDictationRoutes {
       route.owner === null
     )
       return false;
+    this.sessions.touch(session);
     route.phase = "delivering";
     this.publish(session, route);
     this.send(route.owner, { kind: "transcript", session, text, submit });

@@ -11,9 +11,16 @@ import {
   type DictationSessionView,
 } from "./dictationState";
 
+export type DictationTargetDisposeReason =
+  | "completed"
+  | "moved"
+  | "cancelled"
+  | "timeout"
+  | "teardown";
+
 export interface DictationTarget {
   apply(text: string, submit: boolean): boolean;
-  dispose(): void;
+  dispose(reason?: DictationTargetDisposeReason): void;
   failureReason?(): string | null;
 }
 
@@ -122,9 +129,15 @@ type Session = DictationSessionView & {
   owned: boolean;
   revision: number;
   moveRevision: number | null;
+  endReason: DictationTargetDisposeReason;
+  previousEndReason: DictationTargetDisposeReason;
 };
 
-function releaseTargets(entry: Session) {
+function releaseTargets(
+  entry: Session,
+  targetReason: DictationTargetDisposeReason,
+  previousReason: DictationTargetDisposeReason = targetReason,
+) {
   const target = entry.target;
   const previous = entry.previous;
   entry.target = null;
@@ -132,9 +145,9 @@ function releaseTargets(entry: Session) {
   entry.targetId = null;
   entry.previousId = null;
   try {
-    target?.dispose();
+    target?.dispose(targetReason);
   } finally {
-    if (previous !== target) previous?.dispose();
+    if (previous !== target) previous?.dispose(previousReason);
   }
 }
 
@@ -185,8 +198,12 @@ export function startDictationTargets() {
     void bridge.acknowledge(session, false, error).catch(() => {});
   };
   const sessions = new DictationSessionTargets<Session>(
-    (entry) => {
-      releaseTargets(entry);
+    (entry, timedOut) => {
+      releaseTargets(
+        entry,
+        timedOut ? "timeout" : entry.endReason,
+        timedOut ? "timeout" : entry.previousEndReason,
+      );
       publish();
     },
     (session, entry) => {
@@ -211,20 +228,23 @@ export function startDictationTargets() {
     moving: false,
     phase: "recording",
     levelSupported,
+    endReason: "cancelled",
+    previousEndReason: "cancelled",
   });
   const commitMove = async (session: string, entry: Session) => {
     try {
       const revision = await bridge.move(session);
       if (sessions.get(session) !== entry || !entry.moving) return false;
+      sessions.touch(session);
       if (entry.revision <= revision) {
         entry.revision = revision;
         entry.owned = true;
       }
-      if (!entry.owned) releaseTargets(entry);
+      if (!entry.owned) releaseTargets(entry, "cancelled", "moved");
       const previous = entry.previous;
       entry.previous = null;
       entry.previousId = null;
-      previous?.dispose();
+      previous?.dispose("moved");
       entry.moving = false;
       entry.moveRevision = null;
       publish();
@@ -232,12 +252,12 @@ export function startDictationTargets() {
     } catch (error) {
       if (sessions.get(session) !== entry || !entry.moving) return false;
       const candidate = entry.target;
-      if (!entry.owned) entry.previous?.dispose();
+      if (!entry.owned) entry.previous?.dispose("moved");
       entry.target = entry.owned ? entry.previous : null;
       entry.targetId = entry.owned ? entry.previousId : null;
       entry.previous = null;
       entry.previousId = null;
-      candidate?.dispose();
+      candidate?.dispose("cancelled");
       entry.moving = false;
       entry.moveRevision = null;
       publish();
@@ -259,6 +279,7 @@ export function startDictationTargets() {
     if (!entry || !entry.canMove || entry.moving) return Promise.resolve(false);
     const target = captureDictationElement(element);
     if (!target) return Promise.resolve(false);
+    sessions.touch(session);
     entry.previous = entry.target;
     entry.previousId = entry.targetId;
     entry.target = target;
@@ -300,6 +321,11 @@ export function startDictationTargets() {
       try {
         await bridge.respond(event.session, target !== null);
       } catch {
+        const entry = sessions.get(event.session);
+        if (entry) {
+          entry.endReason = "cancelled";
+          entry.previousEndReason = "cancelled";
+        }
         sessions.delete(event.session);
       }
     } else if (event.kind === "active") {
@@ -309,25 +335,26 @@ export function startDictationTargets() {
         sessions.set(event.session, entry);
       }
       if (event.revision < entry.revision) return;
+      sessions.touch(event.session);
       entry.revision = event.revision;
       entry.owned = event.owned;
       entry.provider = event.provider;
       entry.canMove = event.canMove;
       entry.phase = event.phase;
       entry.levelSupported = event.audio.level || event.audio.spectrum;
-      if (!event.owned && !entry.moving) releaseTargets(entry);
+      if (!event.owned && !entry.moving) releaseTargets(entry, "moved");
       if (
         entry.moving &&
         !event.canMove &&
         (!event.owned || event.revision === entry.moveRevision)
       ) {
         const candidate = entry.target;
-        if (!event.owned) entry.previous?.dispose();
+        if (!event.owned) entry.previous?.dispose("moved");
         entry.target = event.owned ? entry.previous : null;
         entry.targetId = event.owned ? entry.previousId : null;
         entry.previous = null;
         entry.previousId = null;
-        candidate?.dispose();
+        candidate?.dispose("cancelled");
         entry.moving = false;
         entry.moveRevision = null;
       }
@@ -335,6 +362,7 @@ export function startDictationTargets() {
     } else if (event.kind === "audio") {
       const entry = sessions.get(event.session);
       if (!entry || entry.phase !== "recording") return;
+      sessions.touch(event.session);
       publishAudio(event.session, event.level, event.spectrum);
     } else if (event.kind === "transcript") {
       const entry = sessions.get(event.session);
@@ -353,6 +381,10 @@ export function startDictationTargets() {
       } finally {
         if (!applied && entry)
           console.error("Dictation delivery failed", { session: event.session, error });
+        if (entry) {
+          entry.endReason = "completed";
+          entry.previousEndReason = "moved";
+        }
         sessions.delete(event.session);
         try {
           await bridge.acknowledge(event.session, applied, error);
@@ -362,12 +394,22 @@ export function startDictationTargets() {
       }
     } else {
       const entry = sessions.get(event.session);
+      const reason: DictationTargetDisposeReason =
+        event.kind === "timeout" ? "timeout" : "cancelled";
+      if (entry) {
+        entry.endReason = reason;
+        entry.previousEndReason = reason;
+      }
       sessions.delete(event.session);
       if (event.kind === "timeout" && entry?.owned) reportTimeout(event.session, event.error);
     }
   });
   return () => {
     unsubscribe();
+    for (const [, entry] of sessions) {
+      entry.endReason = "teardown";
+      entry.previousEndReason = "teardown";
+    }
     sessions.clear();
     if (dictationState.getState().move === move)
       dictationState.setState({ sessions: [], audio: {}, move: null, cancel: null });

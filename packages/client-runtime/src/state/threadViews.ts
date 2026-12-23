@@ -1,9 +1,11 @@
 import {
   DEFAULT_THREAD_VIEW,
   DEFAULT_THREAD_VIEW_ID,
+  isThreadUrgentInMailbox,
   MAILBOX_REMINDER_SNIPPET_MAX_LENGTH,
   MAILBOX_VIEW_SNOOZE_DURATION_MS,
   MAX_THREAD_VIEWS,
+  prioritizeUrgentMailboxThreads,
   THREAD_VIEW_NAME_MAX_LENGTH,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
@@ -17,6 +19,7 @@ import {
   type ThreadViewId,
   type ThreadViewMailboxSnooze,
   type ThreadViewPinMode,
+  type UrgentThreadMap,
 } from "@t3tools/contracts";
 
 import * as DateTime from "effect/DateTime";
@@ -702,8 +705,10 @@ export function isThreadInMailQueue(
   options: {
     readonly now: string;
     readonly deferral?: MailboxQueueDeferral | undefined;
+    readonly urgentThreads?: UrgentThreadMap | undefined;
   },
 ): boolean {
+  if (isThreadUrgentInMailbox(thread, options.urgentThreads)) return true;
   if (isMailboxWorkingRequeueActive(options.deferral)) return true;
   const statusInput: ThreadListRowStatusInput = {
     ...thread,
@@ -948,6 +953,7 @@ export function sortMailboxQueueThreads<
   options: {
     readonly now: string;
     readonly context?: readonly T[] | undefined;
+    readonly urgentThreads?: UrgentThreadMap | undefined;
   },
 ): T[] {
   if (threads.length < 2) return [...threads];
@@ -956,11 +962,18 @@ export function sortMailboxQueueThreads<
       ? new Map(deferrals.map((entry) => [entry.threadKey, entry]))
       : null;
   if (!deferralByKey) {
-    return sortInboxThreadsByReturn(threads, inboxReturnAt, options.context);
+    return prioritizeUrgentMailboxThreads(
+      sortInboxThreadsByReturn(threads, inboxReturnAt, options.context),
+      options.urgentThreads,
+    );
   }
   const fresh: T[] = [];
   const deferred: Array<{ readonly thread: T; readonly deferredAtMs: number }> = [];
   for (const thread of threads) {
+    if (isThreadUrgentInMailbox(thread, options.urgentThreads)) {
+      fresh.push(thread);
+      continue;
+    }
     const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
     const entry = deferralByKey.get(key);
     if (entry && isMailboxDeferralActive(thread, entry, { now: options.now })) {
@@ -971,7 +984,10 @@ export function sortMailboxQueueThreads<
   }
   const sortedFresh = sortInboxThreadsByReturn(fresh, inboxReturnAt, options.context);
   deferred.sort((left, right) => left.deferredAtMs - right.deferredAtMs);
-  return [...sortedFresh, ...deferred.map((entry) => entry.thread)];
+  return prioritizeUrgentMailboxThreads(
+    [...sortedFresh, ...deferred.map((entry) => entry.thread)],
+    options.urgentThreads,
+  );
 }
 
 /**

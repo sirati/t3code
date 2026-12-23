@@ -2,9 +2,12 @@ import {
   DEFAULT_THREAD_VIEW,
   DEFAULT_THREAD_VIEW_ID,
   EnvironmentId,
+  MessageId,
   ProjectId,
   ThreadId,
   type ThreadView,
+  type UrgentThreadMap,
+  urgentThreadMapKey,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -938,5 +941,123 @@ describe("per-view 4h mailbox snooze with empty-queue auto-return", () => {
     expect(
       resolveActiveThreadView(cleared, "inbox-a").mailboxSnoozes.map((s) => s.threadKey),
     ).toEqual([`${ENV_A}:a`]);
+  });
+
+  it("surfaces urgent threads at the top of mailbox views, overriding deferrals, per-view snoozes, and working/notSettled shelves", () => {
+    const unread = makeThread("unread", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T11:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const deferredUrgent = makeThread("deferred-urgent", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T09:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const workingUrgent = makeThread("working-urgent", {
+      runtime: { status: "running" } as EnvironmentThreadShell["runtime"],
+    });
+    const readIdleUrgent = makeThread("read-idle-urgent", {
+      lastVisitedAt: "2026-04-10T11:30:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T10:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const deferrals = deferMailboxThread([], deferredUrgent, "2026-04-10T11:30:00.000Z");
+    const viewsWithSnooze = snoozeThreadInMailboxView(
+      [makeCustomView({ id: "inbox-urgent", name: "Urgent Inbox", mode: "mailbox" })],
+      "inbox-urgent",
+      deferredUrgent,
+      "2026-04-10T11:30:00.000Z",
+    );
+    const inboxUrgent = resolveActiveThreadView(viewsWithSnooze, "inbox-urgent");
+    const urgentThreads: UrgentThreadMap = new Map([
+      [
+        urgentThreadMapKey({ environmentId: ENV_A, threadId: deferredUrgent.id }),
+        {
+          messageId: MessageId.make("t3-user-msg:1"),
+          threadId: deferredUrgent.id,
+          environmentId: ENV_A,
+          executiveSummary: "Deferred urgent",
+          urgentAt: "2026-04-10T11:50:00.000Z",
+        },
+      ],
+      [
+        urgentThreadMapKey({ environmentId: ENV_A, threadId: workingUrgent.id }),
+        {
+          messageId: MessageId.make("t3-user-msg:2"),
+          threadId: workingUrgent.id,
+          environmentId: ENV_A,
+          executiveSummary: "Working urgent",
+          urgentAt: "2026-04-10T11:55:00.000Z",
+        },
+      ],
+      [
+        urgentThreadMapKey({ environmentId: ENV_A, threadId: readIdleUrgent.id }),
+        {
+          messageId: MessageId.make("t3-user-msg:3"),
+          threadId: readIdleUrgent.id,
+          environmentId: ENV_A,
+          executiveSummary: "Read-idle urgent",
+          urgentAt: "2026-04-10T11:52:00.000Z",
+        },
+      ],
+    ]);
+
+    expect(isThreadInMailQueue(workingUrgent, { now: NOW, urgentThreads })).toBe(true);
+    expect(isThreadInMailQueue(readIdleUrgent, { now: NOW, urgentThreads })).toBe(true);
+
+    const partition = partitionThreadList({
+      threads: [unread, deferredUrgent, workingUrgent, readIdleUrgent],
+      now: NOW,
+      mailboxMode: true,
+      mailboxQueueDeferrals: deferrals,
+      mailboxSnoozes: inboxUrgent.mailboxSnoozes,
+      urgentThreads,
+    });
+
+    expect(partition.activeThreads.map((t) => t.id)).toEqual([
+      "working-urgent",
+      "read-idle-urgent",
+      "deferred-urgent",
+      "unread",
+    ]);
+    expect(partition.workingThreads).toEqual([]);
+    expect(partition.notSettledThreads).toEqual([]);
+    expect(partition.mailboxSnoozedThreads).toEqual([]);
+
+    const layout = buildThreadListItems({
+      threads: [unread, deferredUrgent, workingUrgent, readIdleUrgent],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      mailboxMode: true,
+      mailboxQueueDeferrals: deferrals,
+      mailboxSnoozes: inboxUrgent.mailboxSnoozes,
+      urgentThreads,
+    });
+    expect(layout.items.map((item) => item.thread.id)).toEqual([
+      "working-urgent",
+      "read-idle-urgent",
+      "deferred-urgent",
+      "unread",
+    ]);
+
+    // Clearing urgentThreads returns threads to their normal shelves and deferral order.
+    const clearedPartition = partitionThreadList({
+      threads: [unread, deferredUrgent, workingUrgent, readIdleUrgent],
+      now: NOW,
+      mailboxMode: true,
+      mailboxQueueDeferrals: deferrals,
+      urgentThreads: new Map(),
+    });
+    expect(clearedPartition.activeThreads.map((t) => t.id)).toEqual(["unread", "deferred-urgent"]);
+    expect(clearedPartition.workingThreads.map((t) => t.id)).toEqual(["working-urgent"]);
+    expect(clearedPartition.notSettledThreads.map((t) => t.id)).toEqual(["read-idle-urgent"]);
   });
 });

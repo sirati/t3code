@@ -41,6 +41,11 @@ import {
   type ThreadListStatus,
 } from "@t3tools/client-runtime/state/thread-status";
 import {
+  DEFAULT_NON_URGENT_AUTO_DISMISS_MS,
+  notificationQueueController,
+} from "./UrgentNotification.logic";
+import { startUrgentNotificationPortal } from "./UrgentNotification";
+import {
   createThreadNotificationGate,
   isSnoozedForNotification,
   type ThreadNotificationKind,
@@ -65,6 +70,15 @@ interface NotificationState extends ThreadNotificationObservation {
 }
 
 type ToastId = ReturnType<typeof toastManager.add>;
+
+interface OpenToastEntry {
+  readonly toastId: ToastId;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly title: string;
+  readonly body: string;
+  readonly shownAtMs: number;
+}
 
 interface WatchedEnvironment {
   unsubscribe: () => void;
@@ -91,7 +105,9 @@ export function startThreadNotifications(
     }
   >();
   const watched = new Map<EnvironmentId, WatchedEnvironment>();
+  const stopUrgentPortal = startUrgentNotificationPortal(notificationQueueController);
   let notificationSequence = 0;
+  let queuedNonUrgentSequence = 0;
   let scopedProjectKeys: ReadonlySet<string> | null = null;
   let messagesResolver: MessageResolver = mSource;
   let disposed = false;
@@ -139,17 +155,78 @@ export function startThreadNotifications(
     setNotificationBadge(pending.size);
   };
   // Toast ids by thread key, so hiding or opening a thread, or removing its environment, closes them.
-  const openToasts = new Map<string, Array<ToastId>>();
+  const openToasts = new Map<string, Array<OpenToastEntry>>();
+  const openQueuedNonUrgent = new Map<string, Array<string>>();
   const forgetToast = (key: string, toastId: ToastId) => {
-    const remaining = (openToasts.get(key) ?? []).filter((id) => id !== toastId);
+    const remaining = (openToasts.get(key) ?? []).filter((entry) => entry.toastId !== toastId);
     if (remaining.length === 0) openToasts.delete(key);
     else openToasts.set(key, remaining);
   };
+  const forgetQueuedNonUrgent = (key: string, notificationId: string) => {
+    const remaining = (openQueuedNonUrgent.get(key) ?? []).filter((id) => id !== notificationId);
+    if (remaining.length === 0) openQueuedNonUrgent.delete(key);
+    else openQueuedNonUrgent.set(key, remaining);
+  };
+  const enqueueStandardNonUrgent = (input: {
+    readonly key: string;
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly title: string;
+    readonly body: string;
+    readonly autoDismissMs?: number | undefined;
+  }) => {
+    const id = `standard:${input.key}:${(queuedNonUrgentSequence += 1)}`;
+    openQueuedNonUrgent.set(input.key, [...(openQueuedNonUrgent.get(input.key) ?? []), id]);
+    notificationQueueController.enqueueNonUrgent({
+      id,
+      kind: "standard",
+      environmentId: input.environmentId,
+      threadId: input.threadId,
+      title: input.title,
+      body: input.body,
+      autoDismissMs: input.autoDismissMs ?? DEFAULT_NON_URGENT_AUTO_DISMISS_MS,
+      onOpenThread: () => openThread(input.environmentId, input.threadId),
+      onDismiss: () => forgetQueuedNonUrgent(input.key, id),
+      onAutoDismiss: () => forgetQueuedNonUrgent(input.key, id),
+    });
+  };
+  let wasUrgentActive = notificationQueueController.getSnapshot().hasActiveUrgent;
+  const unsubscribeUrgentQueue = notificationQueueController.subscribe(() => {
+    const nowUrgentActive = notificationQueueController.getSnapshot().hasActiveUrgent;
+    const enteredUrgent = !wasUrgentActive && nowUrgentActive;
+    wasUrgentActive = nowUrgentActive;
+    if (!enteredUrgent || openToasts.size === 0) return;
+    const nowMs = Date.now();
+    const toDefer = Array.from(openToasts.entries());
+    openToasts.clear();
+    for (const [key, entries] of toDefer) {
+      for (const entry of entries) {
+        toastManager.close(entry.toastId);
+        const remainingMs = Math.max(
+          500,
+          DEFAULT_NON_URGENT_AUTO_DISMISS_MS - Math.max(0, nowMs - entry.shownAtMs),
+        );
+        enqueueStandardNonUrgent({
+          key,
+          environmentId: entry.environmentId,
+          threadId: entry.threadId,
+          title: entry.title,
+          body: entry.body,
+          autoDismissMs: remainingMs,
+        });
+      }
+    }
+  });
   const closeToasts = (shouldClose: (key: string) => boolean) => {
-    for (const [key, toastIds] of openToasts) {
+    for (const [key, entries] of openToasts) {
       if (!shouldClose(key)) continue;
-      for (const toastId of toastIds) toastManager.close(toastId);
       openToasts.delete(key);
+      for (const entry of entries) toastManager.close(entry.toastId);
+    }
+    for (const [key, ids] of openQueuedNonUrgent) {
+      if (!shouldClose(key)) continue;
+      openQueuedNonUrgent.delete(key);
+      for (const id of ids) notificationQueueController.dismissNonUrgent(id);
     }
   };
   const activeThread = () =>
@@ -247,6 +324,16 @@ export function startThreadNotifications(
         isThreadPoppedOut(threadRef))
     ) {
       const toastKey = threadKey({ environmentId, threadId: thread.id });
+      if (notificationQueueController.getSnapshot().hasActiveUrgent) {
+        enqueueStandardNonUrgent({
+          key: toastKey,
+          environmentId,
+          threadId: thread.id,
+          title,
+          body: thread.title,
+        });
+        return;
+      }
       const toastId: ToastId = toastManager.add({
         onRemove: (): void => forgetToast(toastKey, toastId),
         type: kind === "completion" ? "success" : status === "failed" ? "error" : "warning",
@@ -279,7 +366,17 @@ export function startThreadNotifications(
           },
         },
       });
-      openToasts.set(toastKey, [...(openToasts.get(toastKey) ?? []), toastId]);
+      openToasts.set(toastKey, [
+        ...(openToasts.get(toastKey) ?? []),
+        {
+          toastId,
+          environmentId,
+          threadId: thread.id,
+          title,
+          body: thread.title,
+          shownAtMs: Date.now(),
+        },
+      ]);
       return;
     }
     if (
@@ -466,6 +563,16 @@ export function startThreadNotifications(
           if (oldest !== undefined) seenForkCacheMissIds.delete(oldest);
         }
         if (!getClientSettings().inAppNotificationsEnabled) return;
+        if (notificationQueueController.getSnapshot().hasActiveUrgent) {
+          enqueueStandardNonUrgent({
+            key: threadKey({ environmentId, threadId: payload.forkThreadId }),
+            environmentId,
+            threadId: payload.forkThreadId,
+            title: payload.title,
+            body: payload.message,
+          });
+          return;
+        }
         const toastId = toastManager.add({
           type: payload.severity,
           title: payload.title,
@@ -480,21 +587,62 @@ export function startThreadNotifications(
         });
       },
     );
+    const seenUserMessageIds = new Set<string>();
+    const unsubscribeUserMessages = registry.subscribe(
+      serverEnvironment.userMessages({ environmentId, input: {} }),
+      (result) => {
+        const records = AsyncResult.getOrElse(result, () => null);
+        if (records === null || records.length === 0) return;
+        for (const record of records) {
+          if (seenUserMessageIds.has(record.messageId)) continue;
+          seenUserMessageIds.add(record.messageId);
+          if (seenUserMessageIds.size > 512) {
+            const oldest = seenUserMessageIds.values().next().value;
+            if (oldest !== undefined) seenUserMessageIds.delete(oldest);
+          }
+          if (!record.urgent && !getClientSettings().inAppNotificationsEnabled) continue;
+          if (record.urgent && hasNotificationSound(getClientSettings().notificationMode)) {
+            void playNotificationSound("input", () =>
+              hasNotificationSound(getClientSettings().notificationMode),
+            );
+          }
+          notificationQueueController.enqueueUserMessage({
+            environmentId,
+            record,
+            resolveMessage: messagesResolver,
+            onOpenThread: () => openThread(environmentId, record.threadId),
+            ...(record.urgent
+              ? {
+                  onDismiss: () => {
+                    serverEnvironment.dismissUrgentMessage(registry, {
+                      environmentId,
+                      messageId: record.messageId,
+                    });
+                  },
+                }
+              : {}),
+          });
+        }
+      },
+      { immediate: true },
+    );
     entry.unsubscribe = () => {
       unsubscribeShell();
       unsubscribeRequests();
       unsubscribeDelegated();
       unsubscribeForkCacheMiss();
+      unsubscribeUserMessages();
       entry.gate.clear();
     };
     return entry;
   };
 
   const syncEnvironments = () => {
-    const { notificationMode, inAppNotificationsEnabled } = getClientSettings();
-    const enabled = notificationMode !== "off" || inAppNotificationsEnabled;
-    if (!enabled) closeToasts(() => true);
-    const environmentIds = enabled ? registry.get(environmentSummaries.environmentIdsAtom) : [];
+    const { inAppNotificationsEnabled } = getClientSettings();
+    if (!inAppNotificationsEnabled) closeToasts(() => true);
+    // Keep watching connected environments even when desktop/completion alerts are off so
+    // urgent user messages still surface in-app.
+    const environmentIds = registry.get(environmentSummaries.environmentIdsAtom);
     const activeIds = new Set(environmentIds);
     for (const [environmentId, entry] of watched) {
       if (activeIds.has(environmentId)) continue;
@@ -509,6 +657,17 @@ export function startThreadNotifications(
   const pruneRemovedEnvironments = () => {
     const activeIds = new Set(registry.get(environmentSummaries.environmentIdsAtom));
     closeToasts((key) => !activeIds.has(parseThreadKey(key).environmentId));
+    const queueSnapshot = notificationQueueController.getSnapshot();
+    for (const item of queueSnapshot.activeUrgent) {
+      if (!activeIds.has(item.environmentId)) {
+        notificationQueueController.dismissUrgent(item.id);
+      }
+    }
+    for (const item of [...queueSnapshot.visibleNonUrgent, ...queueSnapshot.queuedNonUrgent]) {
+      if (item.environmentId !== undefined && !activeIds.has(item.environmentId)) {
+        notificationQueueController.dismissNonUrgent(item.id);
+      }
+    }
     const count = pending.size;
     for (const [tag, entry] of pending) {
       if (activeIds.has(entry.environmentId)) continue;
@@ -611,6 +770,9 @@ export function startThreadNotifications(
     for (const entry of watched.values()) entry.unsubscribe();
     watched.clear();
     stopModeListeners();
+    unsubscribeUrgentQueue();
     closeToasts(() => true);
+    notificationQueueController.clear();
+    stopUrgentPortal();
   };
 }

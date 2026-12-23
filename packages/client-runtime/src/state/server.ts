@@ -9,6 +9,7 @@ import {
 import {
   type DesktopUpdateChannel,
   type EnvironmentId,
+  type MessageId,
   type ProjectId,
   SERVER_SETTINGS_DEFAULTS_DIGEST,
   type ServerConfig,
@@ -20,9 +21,14 @@ import {
   type ServerSelfUpdateResult,
   resolveProviderInstanceEnabled,
   shouldRecommendDatabaseCompaction,
+  type ThreadId,
+  type UrgentThreadEntry,
+  type UrgentThreadMap,
+  urgentThreadMapKey,
   USAGE_CONTRACT_VERSION,
   UsageSummary,
   type UsageSummaryInput,
+  type UserMessageRecord,
   type WorkflowRunsAboutInput,
   type WorkflowRunsSnapshot,
   WS_METHODS,
@@ -99,6 +105,69 @@ export {
   type ServerConfigSubscriptionOptions,
 } from "./environmentServers.ts";
 export * as EnvironmentServers from "./environmentServers.ts";
+
+export const EMPTY_URGENT_THREADS: UrgentThreadMap = new Map();
+const EMPTY_DISMISSED_URGENT_IDS: ReadonlySet<MessageId> = new Set();
+const MAX_DISMISSED_URGENT_IDS = 1_024;
+
+export function sameUrgentThreadMaps(left: UrgentThreadMap, right: UrgentThreadMap): boolean {
+  if (left === right) return true;
+  if (left.size !== right.size) return false;
+  for (const [key, entry] of left) {
+    const other = right.get(key);
+    if (
+      other === undefined ||
+      other.messageId !== entry.messageId ||
+      other.threadId !== entry.threadId ||
+      other.environmentId !== entry.environmentId ||
+      other.executiveSummary !== entry.executiveSummary ||
+      other.urgentAt !== entry.urgentAt
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function buildEnvironmentUrgentThreadMap(
+  environmentId: EnvironmentId,
+  urgentMessages: ReadonlyArray<UserMessageRecord>,
+  dismissedMessageIds: ReadonlySet<MessageId>,
+): UrgentThreadMap {
+  if (urgentMessages.length === 0) return EMPTY_URGENT_THREADS;
+  let map: Map<string, UrgentThreadEntry> | undefined;
+  // Walk newest -> oldest so each thread keeps its latest active urgent record.
+  for (let index = urgentMessages.length - 1; index >= 0; index -= 1) {
+    const record = urgentMessages[index]!;
+    if (!record.urgent || dismissedMessageIds.has(record.messageId)) continue;
+    const key = urgentThreadMapKey({ environmentId, threadId: record.threadId });
+    if (map?.has(key)) continue;
+    map ??= new Map();
+    map.set(key, {
+      messageId: record.messageId,
+      threadId: record.threadId,
+      environmentId,
+      executiveSummary: record.content.executiveSummary,
+      urgentAt: record.deliveredAt,
+    });
+  }
+  return map ?? EMPTY_URGENT_THREADS;
+}
+
+export function mergeUrgentThreadMaps(maps: ReadonlyArray<UrgentThreadMap>): UrgentThreadMap {
+  let merged: Map<string, UrgentThreadEntry> | undefined;
+  for (const map of maps) {
+    if (map.size === 0) continue;
+    merged ??= new Map();
+    for (const [key, entry] of map) {
+      const existing = merged.get(key);
+      if (existing === undefined || entry.urgentAt > existing.urgentAt) {
+        merged.set(key, entry);
+      }
+    }
+  }
+  return merged ?? EMPTY_URGENT_THREADS;
+}
 
 function mapLifecycleResult<A, E>(
   result: AsyncResult.AsyncResult<EnvironmentServerLifecycleState, E>,
@@ -1372,6 +1441,92 @@ export function createServerEnvironmentAtoms<R, E>(
       Atom.withLabel(`environment-data:server:fork-cache-miss:${environmentId}`),
     ),
   );
+  const userMessageFamily = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) =>
+      mapLifecycleResult(get(lifecycleStateFamily(environmentId)), (state) =>
+        Option.getOrNull(state.userMessage),
+      ),
+    ).pipe(
+      Atom.withEquality(Equal.equals),
+      Atom.withLabel(`environment-data:server:user-message:${environmentId}`),
+    ),
+  );
+  const userMessagesFamily = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) =>
+      mapLifecycleResult(get(lifecycleStateFamily(environmentId)), (state) => state.userMessages),
+    ).pipe(
+      Atom.withEquality(Equal.equals),
+      Atom.withLabel(`environment-data:server:user-messages:${environmentId}`),
+    ),
+  );
+  const dismissedUrgentMessageIdsAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make<ReadonlySet<MessageId>>(EMPTY_DISMISSED_URGENT_IDS).pipe(
+      Atom.keepAlive,
+      Atom.withLabel(`environment-data:server:dismissed-urgent-messages:${environmentId}`),
+    ),
+  );
+  const urgentThreadsAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get): UrgentThreadMap => {
+      const lifecycle = AsyncResult.getOrElse(
+        get(lifecycleStateFamily(environmentId)),
+        () => EMPTY_SERVER_LIFECYCLE_STATE,
+      );
+      return buildEnvironmentUrgentThreadMap(
+        environmentId,
+        lifecycle.urgentMessages,
+        get(dismissedUrgentMessageIdsAtom(environmentId)),
+      );
+    }).pipe(
+      Atom.withEquality(sameUrgentThreadMaps),
+      Atom.withLabel(`environment-data:server:urgent-threads:${environmentId}`),
+    ),
+  );
+  const dismissUrgentMessage = (
+    registry: AtomRegistry.AtomRegistry,
+    input: { readonly environmentId: EnvironmentId; readonly messageId: MessageId },
+  ): void => {
+    const atom = dismissedUrgentMessageIdsAtom(input.environmentId);
+    const current = registry.get(atom);
+    if (current.has(input.messageId)) return;
+    const next = new Set(current);
+    next.add(input.messageId);
+    while (next.size > MAX_DISMISSED_URGENT_IDS) {
+      const oldest = next.values().next().value;
+      if (oldest === undefined) break;
+      next.delete(oldest);
+    }
+    registry.set(atom, next);
+  };
+  const dismissUrgentThread = (
+    registry: AtomRegistry.AtomRegistry,
+    input: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId },
+  ): void => {
+    const lifecycle = AsyncResult.getOrElse(
+      registry.get(lifecycleStateFamily(input.environmentId)),
+      () => EMPTY_SERVER_LIFECYCLE_STATE,
+    );
+    const matching = lifecycle.urgentMessages.filter(
+      (record) => record.urgent && record.threadId === input.threadId,
+    );
+    if (matching.length === 0) return;
+    const atom = dismissedUrgentMessageIdsAtom(input.environmentId);
+    const current = registry.get(atom);
+    let changed = false;
+    const next = new Set(current);
+    for (const record of matching) {
+      if (!next.has(record.messageId)) {
+        next.add(record.messageId);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    while (next.size > MAX_DISMISSED_URGENT_IDS) {
+      const oldest = next.values().next().value;
+      if (oldest === undefined) break;
+      next.delete(oldest);
+    }
+    registry.set(atom, next);
+  };
   const databaseStorage = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
     label: "environment-data:server:database-storage",
     tag: WS_METHODS.serverGetDatabaseStorage,
@@ -1456,6 +1611,14 @@ export function createServerEnvironmentAtoms<R, E>(
     readonly environmentId: EnvironmentId;
     readonly input: EnvironmentRpcInput<typeof WS_METHODS.subscribeServerLifecycle>;
   }) => forkCacheMissFamily(target.environmentId);
+  const userMessage = (target: {
+    readonly environmentId: EnvironmentId;
+    readonly input: EnvironmentRpcInput<typeof WS_METHODS.subscribeServerLifecycle>;
+  }) => userMessageFamily(target.environmentId);
+  const userMessages = (target: {
+    readonly environmentId: EnvironmentId;
+    readonly input: EnvironmentRpcInput<typeof WS_METHODS.subscribeServerLifecycle>;
+  }) => userMessagesFamily(target.environmentId);
   const updateSettings = createEnvironmentRpcCommand(runtime, {
     label: "environment-data:server:update-settings",
     tag: WS_METHODS.serverUpdateSettings,
@@ -1859,6 +2022,11 @@ export function createServerEnvironmentAtoms<R, E>(
     updateOutcome,
     legacyThreadMigration,
     forkCacheMiss,
+    userMessage,
+    userMessages,
+    urgentThreadsAtom,
+    dismissUrgentMessage,
+    dismissUrgentThread,
     consumeResetCredit: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:consume-reset-credit",
       tag: WS_METHODS.providerConsumeResetCredit,

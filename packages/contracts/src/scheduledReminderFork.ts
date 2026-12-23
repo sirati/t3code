@@ -107,9 +107,7 @@ export function formatScheduledReminderHumanNoticeTitle(
   return urgency === "info" ? base : `${base} [${HUMAN_NOTICE_URGENCY_TAG[urgency]}]`;
 }
 
-export function parseScheduledReminderHumanNoticeTitle(
-  title: string | null | undefined,
-): {
+export function parseScheduledReminderHumanNoticeTitle(title: string | null | undefined): {
   readonly reminderTitle: string;
   readonly urgency: ScheduledReminderHumanNoticeUrgency;
 } | null {

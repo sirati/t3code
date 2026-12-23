@@ -1,4 +1,6 @@
 import {
+  isThreadUrgentInMailbox,
+  prioritizeUrgentMailboxThreads,
   ProjectId,
   type EnvironmentId,
   type MailboxQueueDeferral,
@@ -8,6 +10,7 @@ import {
   type ThreadViewMailboxSnooze,
   type ThreadViewPinMode,
   type ThreadViewPinnedBehavior,
+  type UrgentThreadMap,
 } from "@t3tools/contracts";
 import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
 
@@ -247,6 +250,8 @@ export interface PartitionThreadListInput<T extends PartitionableThread> {
   readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
   /** Per-view temporary mailbox snoozes (held out while other unread items remain, auto-returned when queue empties or at `snoozedUntil`). */
   readonly mailboxSnoozes?: ReadonlyArray<ThreadViewMailboxSnooze> | undefined;
+  /** Active urgent user-message threads surfaced to the top of every mailbox view. */
+  readonly urgentThreads?: UrgentThreadMap | undefined;
   /** Controls whether pinned threads stay above working, drop to working while running, or are ignored. */
   readonly pinnedBehavior?: ThreadViewPinnedBehavior | undefined;
   /** Pin scope for the active view (`same_as_default`, `separate`, `inherit`, `disabled`). */
@@ -362,11 +367,15 @@ export function partitionThreadList<T extends PartitionableThread>(
       continue;
     }
     const deferral = deferralByKey?.get(key);
+    const urgentInMailbox = mailboxMode && isThreadUrgentInMailbox(thread, input.urgentThreads);
     const requeuedWorking = mailboxMode && isMailboxWorkingRequeueActive(deferral);
     const isHidden = hiddenThreadKeys?.has(key) === true;
-    const isSnoozed = !isHidden && effectiveSnoozed(thread, { now: input.now });
+    const isSnoozed = !isHidden && !urgentInMailbox && effectiveSnoozed(thread, { now: input.now });
     const isSettled =
-      !isHidden && thread.settledOverride === "settled" && queuedThreadKeys?.has(key) !== true;
+      !isHidden &&
+      !urgentInMailbox &&
+      thread.settledOverride === "settled" &&
+      queuedThreadKeys?.has(key) !== true;
     const rawPinned = isThreadPinnedWithConfig(thread.pinnedAt, key, pinConfig);
     const rawThreadIsWorking =
       !isHidden &&
@@ -381,7 +390,7 @@ export function partitionThreadList<T extends PartitionableThread>(
         : pinnedBehavior === "follow-working"
           ? rawPinned && !rawThreadIsWorking
           : rawPinned;
-    const isWorking = !isPinned && rawThreadIsWorking && !requeuedWorking;
+    const isWorking = !isPinned && rawThreadIsWorking && !requeuedWorking && !urgentInMailbox;
     const isNotSettled =
       mailboxMode &&
       !isHidden &&
@@ -389,7 +398,11 @@ export function partitionThreadList<T extends PartitionableThread>(
       !isSettled &&
       !isPinned &&
       !isWorking &&
-      !isThreadInMailQueue(thread, { now: input.now, deferral });
+      !isThreadInMailQueue(thread, {
+        now: input.now,
+        deferral,
+        urgentThreads: input.urgentThreads,
+      });
     const section = resolveThreadListSection({
       hidden: isHidden,
       snoozed: isSnoozed,
@@ -398,7 +411,7 @@ export function partitionThreadList<T extends PartitionableThread>(
       working: isWorking,
       notSettled: isNotSettled,
     });
-    if (section === "active" && mailboxSnoozeByKey) {
+    if (section === "active" && !urgentInMailbox && mailboxSnoozeByKey) {
       const viewSnooze = mailboxSnoozeByKey.get(key);
       if (viewSnooze && isMailboxViewSnoozeActive(thread, viewSnooze, { now: input.now })) {
         mailboxSnoozedEntries.push({ thread, snooze: viewSnooze });
@@ -433,12 +446,15 @@ export function partitionThreadList<T extends PartitionableThread>(
   }
   const baseSortedPinned =
     input.sortSections?.pinned(pinned) ?? sortPinnedThreadsByOrderKey(pinned);
-  const pinnedThreads = adjacentGroupMembers(
+  const orderedPinned = adjacentGroupMembers(
     pinMode === "separate" || pinMode === "inherit"
       ? orderThreadsByPreferredKeys(baseSortedPinned, input.pinnedThreadOrder)
       : baseSortedPinned,
   );
-  // Mailbox mode orders the unread mail queue strictly by return order and global deferrals.
+  const pinnedThreads = mailboxMode
+    ? prioritizeUrgentMailboxThreads(orderedPinned, input.urgentThreads)
+    : orderedPinned;
+  // Mailbox mode orders the unread mail queue strictly by urgent priority, return order, and global deferrals.
   // When the non-snoozed queue empties, mailbox-snoozed threads auto-return immediately ordered by
   // soonest snooze expiry (tie-breaking by oldest snoozed first).
   // Project folders show flat rows, so hidden groups must not change send order.
@@ -448,6 +464,7 @@ export function partitionThreadList<T extends PartitionableThread>(
       : sortMailboxQueueThreads(active, input.mailboxQueueDeferrals, input.inboxReturnAt, {
           now: input.now,
           context: visibleThreads,
+          urgentThreads: input.urgentThreads,
         })
     : input.sortActiveBySend
       ? sortWorkingThreadsBySend(active)

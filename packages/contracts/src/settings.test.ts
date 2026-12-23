@@ -25,6 +25,8 @@ import {
 const decodeClientSettings = Schema.decodeUnknownSync(ClientSettingsSchema);
 const encodeClientSettings = Schema.encodeSync(ClientSettingsSchema);
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+const decodeServerSettingsTyped = Schema.decodeSync(ServerSettings);
+const decodeServerSettingsPatchTyped = Schema.decodeSync(ServerSettingsPatch);
 const encodeProviderInstanceEnvironment = Schema.encodeSync(ProviderInstanceEnvironment);
 const decodeProviderInstanceEnvironment = Schema.decodeSync(ProviderInstanceEnvironment);
 // The environment variable shape builds released before secret references decode.
@@ -406,7 +408,7 @@ it.each(["chatgpt", "openai"])(
 
 describe("ServerSettings turnCompletionVerifier", () => {
   it("defaults turnCompletionVerifier safely", () => {
-    const decoded = Schema.decodeUnknownSync(ServerSettings)({});
+    const decoded = decodeServerSettingsTyped({});
     expect(decoded.turnCompletionVerifier).toEqual({
       enabled: false,
       maxFollowUps: 2,
@@ -415,7 +417,7 @@ describe("ServerSettings turnCompletionVerifier", () => {
   });
 
   it("decodes partial patches for turnCompletionVerifier", () => {
-    const patch = Schema.decodeUnknownSync(ServerSettingsPatch)({
+    const patch = decodeServerSettingsPatchTyped({
       turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
     });
     expect(patch).toEqual({
@@ -426,9 +428,9 @@ describe("ServerSettings turnCompletionVerifier", () => {
 
 describe("ServerSettings forkScheduledReminders", () => {
   it("defaults forkScheduledReminders to true and decodes patches", () => {
-    const decoded = Schema.decodeUnknownSync(ServerSettings)({});
+    const decoded = decodeServerSettingsTyped({});
     expect(decoded.forkScheduledReminders).toBe(true);
-    const patch = Schema.decodeUnknownSync(ServerSettingsPatch)({
+    const patch = decodeServerSettingsPatchTyped({
       forkScheduledReminders: false,
     });
     expect(patch).toEqual({ forkScheduledReminders: false });
@@ -437,9 +439,9 @@ describe("ServerSettings forkScheduledReminders", () => {
 
 describe("ServerSettings mailboxHarnessConfigs", () => {
   it("defaults mailboxHarnessConfigs to empty and decodes patches", () => {
-    const decoded = Schema.decodeUnknownSync(ServerSettings)({});
+    const decoded = decodeServerSettingsTyped({});
     expect(decoded.mailboxHarnessConfigs).toEqual({});
-    const patch = Schema.decodeUnknownSync(ServerSettingsPatch)({
+    const patch = decodeServerSettingsPatchTyped({
       mailboxHarnessConfigs: {
         claudeAgent: {
           model: "claude-opus-4-7",

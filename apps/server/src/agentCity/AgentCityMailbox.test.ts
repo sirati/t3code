@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  type AgentCityError,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   type ModelSelection,
@@ -18,7 +19,6 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -116,7 +116,7 @@ function makeMailboxTestHarness(options?: {
       readonly errorClass?: string | undefined;
       readonly errorText?: string | undefined;
     } | void,
-    unknown
+    AgentCityError
   >;
 }) {
   const shells = new Map<ThreadId, MockThreadShell>();
@@ -346,7 +346,7 @@ function makeMailboxTestHarness(options?: {
   } as unknown as ThreadLaunch.ThreadLaunchService["Service"];
 
   const projectService = {
-    getById: () => Effect.succeed(Option.none()),
+    getById: () => Effect.succeedNone,
   } as unknown as ProjectService.ProjectService["Service"];
 
   const providerRegistry = {
@@ -356,7 +356,7 @@ function makeMailboxTestHarness(options?: {
   const serverSettings = {
     getSettings: Effect.succeed({
       ...DEFAULT_SERVER_SETTINGS,
-      ...(options?.settingsPatch ?? {}),
+      ...options?.settingsPatch,
     }),
   } as unknown as ServerSettings.ServerSettingsService["Service"];
 

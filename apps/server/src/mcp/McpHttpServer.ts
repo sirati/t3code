@@ -147,6 +147,8 @@ import {
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
+import { UserMessageToolkit } from "./toolkits/userMessage/tools.ts";
+import * as UserMessageHandlers from "./toolkits/userMessage/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
@@ -1911,6 +1913,11 @@ const layerWorkflowToolkit = servedToolkitRegistration(WorkflowToolkit, Workflow
 
 export const layerMessageToolkit = servedToolkitRegistration(MessageToolkit, MessageHandlers.layer);
 
+export const layerUserMessageToolkit = servedToolkitRegistration(
+  UserMessageToolkit,
+  UserMessageHandlers.layer,
+);
+
 const layerWorktreeToolkitRegistration = servedToolkitRegistration(
   WorktreeToolkit,
   WorktreeHandlers.layer,
@@ -1970,8 +1977,6 @@ export const layerPullRequestsToolkit = servedToolkitRegistration(
 
 const layerIssuesToolkit = servedToolkitRegistration(IssuesToolkit, IssuesHandlers.layer);
 const layerSelfForkToolkit = servedToolkitRegistration(SelfForkToolkit, SelfForkHandlers.layer);
-
-const layerAgentCityToolkit = servedToolkitRegistration(AgentCityToolkit, AgentCityHandlers.layer);
 
 /** Verifier-only tools; registered outside `layerTools` so normal thread context budgets stay unchanged. */
 export const layerTurnCompletionVerifierToolkit = servedToolkitRegistration(
@@ -2057,6 +2062,7 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
+  layerUserMessageToolkit,
 );
 
 const enabledWhenFallbackClient = {

@@ -22,6 +22,7 @@ import * as Stream from "effect/Stream";
 
 import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
 import { CodexProviderCapabilities } from "../../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as EffectWorker from "../../../orchestration-v2/EffectWorker.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -104,7 +105,8 @@ const makeHarness = Effect.fn("test.makeSetProjectHarness")(function* (options?:
   yield* fileSystem.makeDirectory(repoB, { recursive: true });
 
   const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
-  const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+  const startedTurns = yield* Queue.unbounded<McpToolkitSupport.ScriptedStartedTurn>();
+  const baseAdapter = McpToolkitSupport.makeScriptedProviderAdapter({
     instanceId: codexInstanceId,
     driver: codexDriver,
     model: modelSelection.model,
@@ -112,6 +114,22 @@ const makeHarness = Effect.fn("test.makeSetProjectHarness")(function* (options?:
     capabilities: CodexProviderCapabilities,
     turns,
   });
+  const adapter = {
+    ...baseAdapter,
+    openSession: (input: Parameters<typeof baseAdapter.openSession>[0]) =>
+      baseAdapter.openSession(input).pipe(
+        Effect.map((session) => ({
+          ...session,
+          startTurn: (turn: Parameters<typeof session.startTurn>[0]) =>
+            session.startTurn(turn).pipe(
+              Effect.tap(() => {
+                const latest = turns.at(-1);
+                return latest === undefined ? Effect.void : Queue.offer(startedTurns, latest);
+              }),
+            ),
+        })),
+      ),
+  };
 
   const layerBase = McpToolkitSupport.makeMcpTestBaseLayer({
     baseDir,
@@ -180,6 +198,9 @@ const makeHarness = Effect.fn("test.makeSetProjectHarness")(function* (options?:
     Effect.provideContext(built),
   );
   const orchestrator = yield* Orchestrator.OrchestratorV2.pipe(Effect.provideContext(built));
+  const effectWorker = yield* EffectWorker.OrchestrationEffectWorkerV2.pipe(
+    Effect.provideContext(built),
+  );
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService.pipe(
     Effect.provideContext(built),
   );
@@ -294,6 +315,7 @@ const makeHarness = Effect.fn("test.makeSetProjectHarness")(function* (options?:
     managedFolders,
     threads,
     orchestrator,
+    effectWorker,
     scheduledTasks,
     orchestratorMcp,
     worktreeMcp,
@@ -301,6 +323,7 @@ const makeHarness = Effect.fn("test.makeSetProjectHarness")(function* (options?:
     callAs,
     createActiveThread,
     turns,
+    startedTurns,
     built,
   };
 });
@@ -816,20 +839,18 @@ it.live(
   "applies an approved project change via thread.workspace.move after the requesting turn completes and starts a wake turn",
   () =>
     Effect.gen(function* () {
-      const h = yield* makeHarness({ runEffectWorker: true });
+      const h = yield* makeHarness({ runEffectWorker: false });
       const threadId = ThreadId.make("thread:idle-approve-move");
       yield* h.createActiveThread({
         threadId,
         projectId: h.projectA.id,
         title: "Idle approval move",
       });
+      yield* h.effectWorker.drain();
 
       // Wait for the scripted turn to start.
-      for (let attempt = 0; attempt < 50 && h.turns.length === 0; attempt += 1) {
-        yield* Effect.sleep("20 millis");
-      }
+      const firstTurn = yield* Queue.take(h.startedTurns);
       expect(h.turns.length).toBeGreaterThanOrEqual(1);
-      const firstTurn = h.turns[0]!;
 
       const scope = h.makeScope(
         threadId,
@@ -874,17 +895,13 @@ it.live(
         failure: null,
         threadDisposition: "reusable",
       });
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const projection = yield* h.threads.getThreadProjection(threadId);
-        const unsettled = yield* h.orchestrator.hasUnsettledCheckpointCapture(threadId);
-        if (
-          projection.runs.every((run) => ThreadManagement.isTerminalRunStatus(run.status)) &&
-          !unsettled
-        ) {
-          break;
-        }
-        yield* Effect.sleep("20 millis");
-      }
+      yield* h.threads.waitForThread({
+        projectId: h.projectA.id,
+        threadId,
+        runId: firstTurn.turn.runId,
+        timeoutMs: 30_000,
+      });
+      yield* h.effectWorker.drain();
       const settledProjection = yield* h.threads.getThreadProjection(threadId);
       expect(
         settledProjection.runs.every((run) => ThreadManagement.isTerminalRunStatus(run.status)),
@@ -906,11 +923,9 @@ it.live(
       expect(shellAfter?.pendingRuntimeRequest).toBeNull();
 
       // Wake message starts a new turn on the moved thread in Project B.
-      for (let attempt = 0; attempt < 100 && h.turns.length < 2; attempt += 1) {
-        yield* Effect.sleep("20 millis");
-      }
+      yield* h.effectWorker.drain();
+      const wakeTurn = yield* Queue.take(h.startedTurns);
       expect(h.turns.length).toBeGreaterThanOrEqual(2);
-      const wakeTurn = h.turns[1]!;
       expect(wakeTurn.turn.appThread.projectId).toBe(h.projectB.id);
       expect(wakeTurn.turn.message.text).toContain("Resume work in Project B.");
       expect(wakeTurn.turn.message.text).toContain('from "Project A" to "Project B"');

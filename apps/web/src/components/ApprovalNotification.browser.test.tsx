@@ -3,11 +3,17 @@ import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, fakeTimers, render, stubGlobal } from "../../test/render";
+
+class ApprovalNetworkError extends Schema.TaggedError<ApprovalNetworkError>()(
+  "ApprovalNetworkError",
+  { message: Schema.String },
+) {}
 
 const coordinatorState = vi.hoisted(() => ({
   respondCalls: [] as Array<{ environmentId: string; input: unknown }>,
@@ -16,6 +22,7 @@ const coordinatorState = vi.hoisted(() => ({
   shells: null as unknown as { set: (id: string, value: unknown) => void },
 }));
 
+// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- startThreadNotifications reads module-level web state singletons; mirrors ThreadNotificationCoordinator.badge.browser.test.ts
 vi.mock(import("@t3tools/client-runtime/state/runtime"), async (original) => ({
   ...(await original()),
   runAtomCommand: vi.fn(
@@ -29,6 +36,7 @@ vi.mock(import("@t3tools/client-runtime/state/runtime"), async (original) => ({
     },
   ) as never,
 }));
+// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- startThreadNotifications reads module-level web state singletons; mirrors ThreadNotificationCoordinator.badge.browser.test.ts
 vi.mock(import("../state/shell"), async (original) => {
   const actual = await original();
   return {
@@ -39,6 +47,7 @@ vi.mock(import("../state/shell"), async (original) => {
     },
   };
 });
+// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- startThreadNotifications reads module-level web state singletons; mirrors ThreadNotificationCoordinator.badge.browser.test.ts
 vi.mock(import("../state/presentation"), async (original) => {
   const actual = await original();
   return {
@@ -51,6 +60,7 @@ vi.mock(import("../state/presentation"), async (original) => {
     },
   };
 });
+// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- startThreadNotifications reads module-level web state singletons; mirrors ThreadNotificationCoordinator.badge.browser.test.ts
 vi.mock(import("../state/threads"), async (original) => {
   const actual = await original();
   return {
@@ -68,6 +78,7 @@ vi.mock(import("../state/threads"), async (original) => {
     },
   };
 });
+// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- startThreadNotifications reads module-level web state singletons; mirrors ThreadNotificationCoordinator.badge.browser.test.ts
 vi.mock(import("../state/projects"), async (original) => {
   const actual = await original();
   return {
@@ -80,6 +91,7 @@ vi.mock(import("../state/projects"), async (original) => {
     },
   };
 });
+// oxlint-disable-next-line t3code/no-mock-soup-in-tests -- startThreadNotifications reads module-level web state singletons; mirrors ThreadNotificationCoordinator.badge.browser.test.ts
 vi.mock(import("../hooks/useSettings"), async (original) => ({
   ...(await original()),
   subscribeClientSettings: (() => () => {}) as never,
@@ -439,7 +451,9 @@ describe("ApprovalNotification UI", () => {
 
   it("mounts the imperative body portal automatically without ApprovalNotificationHost and reopens on failure", async () => {
     coordinatorState.respondCalls = [];
-    coordinatorState.respondResult = Exit.fail(new Error("network down")) as never;
+    coordinatorState.respondResult = Exit.fail(
+      new ApprovalNetworkError({ message: "network down" }),
+    ) as never;
     coordinatorState.navigate.mockReset();
 
     await using stack = new AsyncDisposableStack();

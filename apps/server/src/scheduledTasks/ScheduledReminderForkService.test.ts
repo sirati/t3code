@@ -14,7 +14,6 @@ import {
   ThreadId,
   TurnItemId,
   type OrchestrationV2AppThread,
-  type OrchestrationV2Command,
   type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   type ScheduledTask,
@@ -28,6 +27,10 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+
+const decodeDomainEvent = Schema.decodeEffect(OrchestrationV2DomainEvent);
+const decodeConversationMessage = Schema.decodeEffect(OrchestrationV2ConversationMessage);
+const decodeTurnItem = Schema.decodeEffect(OrchestrationV2TurnItem);
 
 import {
   buildScheduledReminderForkPrompt,
@@ -744,15 +747,15 @@ it.effect(
       // Events decode strictly against vanilla OrchestrationV2 schemas.
       expect(fake.writtenEvents).toHaveLength(2);
       for (const evt of fake.writtenEvents) {
-        yield* Schema.decodeUnknownEffect(OrchestrationV2DomainEvent)(evt);
+        yield* decodeDomainEvent(evt);
       }
       const msgEvt = fake.writtenEvents[0]!;
       const itemEvt = fake.writtenEvents[1]!;
       expect(msgEvt.type).toBe("message.updated");
       expect(itemEvt.type).toBe("turn-item.updated");
       if (msgEvt.type === "message.updated" && itemEvt.type === "turn-item.updated") {
-        yield* Schema.decodeUnknownEffect(OrchestrationV2ConversationMessage)(msgEvt.payload);
-        yield* Schema.decodeUnknownEffect(OrchestrationV2TurnItem)(itemEvt.payload);
+        yield* decodeConversationMessage(msgEvt.payload);
+        yield* decodeTurnItem(itemEvt.payload);
         expect(msgEvt.payload.role).toBe("assistant");
         expect(msgEvt.payload.scheduledTaskId).toBe(task.id);
         expect(msgEvt.payload.senderThreadId).toBe(fire3.forkThreadId);

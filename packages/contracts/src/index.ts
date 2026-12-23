@@ -91,3 +91,4 @@ export * from "./turnCompletionVerifier.ts";
 export * from "./scheduledReminderFork.ts";
 export * from "./forkCacheMonitor.ts";
 export * from "./selfFork.ts";
+export * from "./userMessage.ts";

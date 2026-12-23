@@ -2,7 +2,11 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { type M, msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { useSearchQueryHistoryStore } from "../searchQueryHistoryStore";
 import { attachSidebarTree } from "../lib/sidebarTree";
-import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  type ScopedProjectRef,
+  type UrgentThreadMap,
+} from "@t3tools/contracts";
 import {
   dropThreadContext,
   endThreadContextDrag,
@@ -197,7 +201,7 @@ import {
   readEnvironmentThreadGroupsEnabled,
 } from "../state/entities";
 import { environmentPresentations } from "../state/presentation";
-import { primaryServerKeybindingsAtom } from "../state/server";
+import { primaryServerKeybindingsAtom, urgentThreadsAtom } from "../state/server";
 import { environmentProjects, projectIconFallbacksByKeyAtom } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
@@ -477,6 +481,7 @@ interface SidebarThreadPartitionInput {
   readonly hiddenThreadKeys: ReadonlySet<string>;
   readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
   readonly mailboxSnoozes: ReadonlyArray<ThreadViewMailboxSnooze>;
+  readonly urgentThreads: UrgentThreadMap;
   readonly pinnedBehavior: ThreadViewPinnedBehavior;
   readonly pinMode: ThreadViewPinMode;
   readonly pinnedThreadKeys: ReadonlySet<string> | null;
@@ -572,6 +577,7 @@ function routeThreadOnly(
 function useSidebarThreads(input: {
   readonly activeView: ThreadView;
   readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
+  readonly urgentThreads: UrgentThreadMap;
   readonly projectScopeKey: string | null;
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   readonly serverConfigs: ReadonlySet<EnvironmentId>;
@@ -589,6 +595,7 @@ function useSidebarThreads(input: {
   const {
     activeView,
     mailboxQueueDeferrals,
+    urgentThreads,
     projectScopeKey,
     scopedProjectKeys,
     serverConfigs,
@@ -681,6 +688,7 @@ function useSidebarThreads(input: {
     hiddenThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes: activeView.mailboxSnoozes,
+    urgentThreads,
     pinnedBehavior: activeView.pinnedBehavior,
     pinMode: resolveEffectivePinMode(activeView),
     pinnedThreadKeys: threadViewPinnedKeysSet(activeView),
@@ -881,6 +889,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     hiddenThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes,
+    urgentThreads,
     pinnedBehavior,
     pinMode,
     pinnedThreadKeys,
@@ -904,6 +913,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     hiddenThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes,
+    urgentThreads,
     pinnedBehavior,
     pinMode,
     pinnedThreadKeys,
@@ -1658,6 +1668,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     },
   );
 
+  const urgentThreads = useAtomValue(urgentThreadsAtom);
+
   const {
     pinnedThreads,
     draggableThreadKeys,
@@ -1708,6 +1720,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   } = useSidebarThreads({
     activeView: activeThreadView,
     mailboxQueueDeferrals,
+    urgentThreads,
     projectScopeKey,
     scopedProjectKeys,
     serverConfigs,
@@ -2198,7 +2211,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const currentKey = scopedThreadKey(threadRef);
     const nowIso = new Date().toISOString();
     const queue = [
-      ...pinnedThreads.filter((thread) => isThreadInMailQueue(thread, { now: nowIso })),
+      ...pinnedThreads.filter((thread) =>
+        isThreadInMailQueue(thread, { now: nowIso, urgentThreads }),
+      ),
       ...activeThreads,
     ].filter((thread) => {
       const key = threadShellKey(thread);

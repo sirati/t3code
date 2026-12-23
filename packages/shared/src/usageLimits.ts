@@ -1111,6 +1111,25 @@ function antigravityQuotaFamily(id: string) {
   return id.includes("argon") ? "argon" : id.includes("carbon") ? "carbon" : "gemini";
 }
 
+export type AntigravityBudgetBucket = "gemini-argon" | "gemini-carbon" | "gemini" | "3p";
+
+export function antigravityBudgetBucketForModel(
+  model: string | null | undefined,
+): AntigravityBudgetBucket | undefined {
+  const trimmed = model?.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  const base = trimmed.slice(trimmed.lastIndexOf("/") + 1);
+  if (!/^(gemini|claude|gpt)/.test(base)) return undefined;
+  const family = antigravityQuotaFamily(base);
+  return family === "argon"
+    ? "gemini-argon"
+    : family === "carbon"
+      ? "gemini-carbon"
+      : family === "gemini"
+        ? "gemini"
+        : "3p";
+}
+
 /** Each Antigravity quota blocks only the models it meters. */
 export function antigravityWindowLimitsModel(
   window: Pick<ServerProviderUsageWindow, "id">,

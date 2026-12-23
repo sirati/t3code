@@ -29,6 +29,33 @@ describe("resolveSubagentRowPresentation", () => {
     expect(row.tone).toBe("completed");
     expect(row.statusLabel).toBe("Completed");
   });
+
+  it("renders usage_limited with limited tone and resume ETA instead of failed", () => {
+    const row = resolveSubagentRowPresentation({
+      ...base,
+      status: "usage_limited",
+      usageLimit: {
+        resumeAt: "2026-12-23T18:30:00.000Z",
+        resetsAt: "2026-12-23T18:30:00.000Z",
+        source: "cliproxy",
+        reason: "Usage limit reached.",
+        providerInstanceId: "antigravity" as never,
+        model: "gemini-4-neon",
+      },
+    });
+
+    expect(row.tone).toBe("limited");
+    expect(row.live).toBe(true);
+    expect(row.statusLabel).toMatch(/^Usage limited · Resumes /);
+
+    const noEta = resolveSubagentRowPresentation({
+      ...base,
+      status: "usage_limited",
+      usageLimit: null,
+    });
+    expect(noEta.tone).toBe("limited");
+    expect(noEta.statusLabel).toBe("Usage limited");
+  });
 });
 
 type WorkflowAgent = OrchestrationV2SubagentWorkflow["agents"][number];

@@ -38,6 +38,7 @@ import { useSubagentStop } from "./useSubagentStop";
 
 const RAIL_ICON = {
   working: "circle.inset.filled",
+  limited: "clock",
   completed: "checkmark.circle.fill",
   failed: "xmark.circle.fill",
   stopped: "circle",
@@ -117,7 +118,7 @@ export function ThreadWorkflowGroup(props: {
         >
           {rail.map((item) => {
             const count =
-              item.tone === "working" || item.tone === "failed"
+              item.tone === "working" || item.tone === "limited" || item.tone === "failed"
                 ? `${item.completedCount}/${item.members.length}`
                 : null;
             return (
@@ -132,6 +133,7 @@ export function ThreadWorkflowGroup(props: {
                         { tone: item.tone },
                         {
                           working: "working",
+                          limited: "usage limited",
                           completed: "completed",
                           failed: "failed",
                           stopped: "stopped",
@@ -142,6 +144,7 @@ export function ThreadWorkflowGroup(props: {
                         { tone: item.tone },
                         {
                           working: "working",
+                          limited: "usage limited",
                           completed: "completed",
                           failed: "failed",
                           stopped: "stopped",
@@ -215,6 +218,7 @@ function WorkflowMemberRow(props: {
       title: member.title,
       prompt: "",
       status: member.status,
+      usageLimit: member.usageLimit,
       result: null,
       childThreadId: threadId,
     },
@@ -242,7 +246,7 @@ function WorkflowMemberRow(props: {
           >
             {presentation.statusLabel}
           </Text>
-          {cached === null ? (
+          {member.status === "usage_limited" ? null : cached === null ? (
             <WorkflowElapsed timing={member} />
           ) : (
             <>

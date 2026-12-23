@@ -8111,10 +8111,14 @@
     ]
   ],
   "a70213a92747bc79": [["count"], " trabalhando"],
+  "0f2b6eaef80ed06f": [["count"], " limitados"],
   "5cd31e4a180d5252": [["count"], " concluídos"],
   "b68af0dcf56ec1c2": [["count"], " com falha"],
   "6b5f4968cdc321b8": [["count"], " parados"],
   "b0ae5317e8dcfc58": [["count"], " ociosos"],
+  "46119b67f9a0235a": ["Retoma ", ["time"]],
+  "9d9ae0f46ac61032": ["Limite de uso · Retoma ", ["time"]],
+  "7aaea3d4e704503f": "Limite de uso",
   "c9e7bc311a041f09": "Projeto",
   "d842d00ea0b81447": "Branch",
   "b92ed6e2a1ff7185": "Worktree",
@@ -8414,6 +8418,8 @@
       }
     ]
   ],
+  "67ce83f0ee22696e": "View name is required.",
+  "b3b880a0389e532e": ["A view named \"", ["name"], "\" already exists."],
   "45fefda8ed839d5d": "Não foi possível sincronizar a thread.",
   "da591440b6b0d949": "Não foi possível carregar a atividade anterior.",
   "716d2957c562c136": "O histórico de trabalho mudou. Tente carregá-lo novamente.",
@@ -11736,6 +11742,8 @@
   "52df2c66071357de": "Filtrar threads por projeto",
   "e0b74d6b4e32d3af": "Redefinir filtros de threads",
   "f046283284b14165": "Abre as configurações do ambiente",
+  "31ba305b345eb1ee": "View",
+  "ca630ba097d8cd55": "Manage views…",
   "c9490daa2b447b64": "Descartar rascunho?",
   "002002033d8524aa": ["“", ["title"], "” será removido."],
   "1abf6226cbbaa6cb": "Descartar",
@@ -12875,6 +12883,11 @@
   "0014ce0aaf1bd68a": "Somente leitura",
   "048b8a737af895ac": "Ainda não há nada nesta thread.",
   "d148218513d9950a": "Entre em uma rede em que ele esteja, como a rede Tailscale dele, e tente novamente. Você pode continuar lendo aqui.",
+  "373d42a4d7abb436": ["Requeued while working. Jump to your last message: ", ["snippet"]],
+  "07d5863b93f9803a": "Requeued while working. Jump to your last message",
+  "3a5baa23c2462401": "Requeued while working",
+  "8c537b18e725c397": ["Last sent: “", ["snippet"], "”"],
+  "9183dc4d9a51aec8": "Jump to your last message",
   "182f9f0359f6e72d": [["denial"], " Mude o modo desta thread para continuar."],
   "15fbf832826c8bb5": ["Mudar para ", ["mode"]],
   "191fbce0f977ee6b": "App",
@@ -13183,6 +13196,10 @@
   "8f9d7e25b9257659": "Tentar o áudio novamente",
   "7304ce075cc49112": "Reproduzir áudio",
   "470e06009bb38fb8": "Indisponível · toque em reproduzir para tentar novamente",
+  "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
+  "d8ed5b80fa889283": "Hide from view",
+  "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
+  "8425c287b1df9471": "Unhide from view",
   "b3aaece85b792759": "Imagem Markdown",
   "280c97ea2a4db41e": "Carregando a imagem…",
   "ed052a9db03205a9": [["appName"], ", Threads"],
@@ -13243,7 +13260,7 @@
   "7f2677966de2725a": ["Workflow ", ["label"], ", ", ["status"]],
   "f59949f88261d67a": "Recolhe o workflow",
   "b176915355b94aa1": "Abre a fase atual",
-  "c61cc5c2f6e0f609": [
+  "fb810accb7015d16": [
     "Fase ",
     ["title"],
     ", ",
@@ -13253,6 +13270,7 @@
       {
         "completed": "concluída",
         "failed": "com falha",
+        "limited": "com limite de uso",
         "other": "na fila",
         "stopped": "parada",
         "working": "em andamento"
@@ -13262,7 +13280,7 @@
     ["count"],
     " concluídas"
   ],
-  "214c1d6ba0c990d9": [
+  "46c26ef34789082c": [
     "Fase ",
     ["title"],
     ", ",
@@ -13272,6 +13290,7 @@
       {
         "completed": "concluída",
         "failed": "com falha",
+        "limited": "com limite de uso",
         "other": "na fila",
         "stopped": "parada",
         "working": "em andamento"
@@ -13374,6 +13393,32 @@
   ],
   "212c7a5ff1b4dcb4": "Recolhe as threads concluídas.",
   "09c38219cc596953": "Expande as threads concluídas.",
+  "e6998174694df4fb": "Not Settled",
+  "0403a897ad6aad35": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " not settled thread"],
+        "other": [["count"], " not settled threads"]
+      }
+    ]
+  ],
+  "70e559837b708653": "Collapses the not settled threads.",
+  "c22606b3bf9dc40b": "Expands the not settled threads.",
+  "484712e66df5b34e": "Hidden",
+  "c3ab6b10bfd4d0de": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " hidden thread"],
+        "other": [["count"], " hidden threads"]
+      }
+    ]
+  ],
+  "bdf094b13f693010": "Collapses the hidden threads.",
+  "c05ce0e4ca4a36fb": "Expands the hidden threads.",
   "e7de49df44a55333": "Descartar",
   "4eee0e126aaba815": "Dispensar notificação de despertar",
   "2901319785f41e37": ["Descartar ", ["title"]],
@@ -13724,6 +13769,26 @@
   ],
   "627b14be9aa10437": "O dispositivo não conseguiu salvar suas visualizações. Tente novamente.",
   "2e6d340986340a5d": [["list"], ", trocar de lista"],
+  "8a3b77f5ea3eb3f7": "Views",
+  "7378c92b0b068105": "New view",
+  "e01f0725d2458f6d": [["count"], " selected projects"],
+  "3245c3d5a462059a": ["Edit ", ["name"]],
+  "4b0fafe07373b407": "Edit view",
+  "b069e91a0e1220d2": "e.g. Inbox, Reviews",
+  "01b7b4768d977681": "Separate",
+  "5562b0ce6bd24a2b": "Inherit from default",
+  "05283673f2b137f4": "Same as default",
+  "e42fd25c651cf773": "Disabled",
+  "76794da30548a51e": "Mailbox",
+  "1e0661dab20da804": "Mailbox mode",
+  "f41d63f1a0c539cd": "Order by unread / waiting on you, auto-advance on send, collapse read into Not Settled.",
+  "489785512b47b86d": "Projects (empty = all projects)",
+  "90f0cca7e2165eed": "No projects available",
+  "f68dcb9719f7540b": "Pins",
+  "051c299faaea96d1": "Groups",
+  "0e664591e303e30b": "Working threads",
+  "86994e44d6b6624f": "Pinned threads",
+  "a7e2554c47b04d38": "Delete view",
   "90ad2e9842897efe": "Threads",
   "f90f0350d232b28f": "Filtrar threads",
   "f1f93588e6aae8ba": "Opções da lista de threads",
@@ -13732,6 +13797,7 @@
   "32dfb3ede9a2a65f": "Editar abas de navegação",
   "abea4309fea8f0d0": "Navegação",
   "a7d580b66c9dff55": [["product"], ", ", ["title"]],
+  "908ee0ad3ef214d4": "Long-press to switch thread views",
   "d818bb7d6e141dec": "Threads",
   "266afba0a5935799": "PRs",
   "d25bb6870d32fe56": [

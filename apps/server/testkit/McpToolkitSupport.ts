@@ -185,6 +185,7 @@ export const makeMcpTestBaseLayer = (options?: {
   readonly managedPolicy?: Parameters<typeof ManagedPolicy.layerTest>[0];
   readonly runEffectWorker?: boolean;
   readonly recoverOnStartup?: boolean;
+  readonly enableContinuations?: boolean;
   readonly databaseLayer?: ProviderReplayHarness.ProviderReplayLayerOptions["databaseLayer"];
   readonly adapterRegistry?: Layer.Layer<ProviderAdapterRegistry.ProviderAdapterRegistryV2>;
   readonly providerRegistry?: Layer.Layer<ProviderRegistry.ProviderRegistry>;
@@ -210,10 +211,14 @@ export const makeMcpTestBaseLayer = (options?: {
         : { runEffectWorker: options?.runEffectWorker ?? false }),
       ...(options?.managedPolicy !== undefined ? { managedPolicy: options.managedPolicy } : {}),
       ...(options?.settings !== undefined ? { settings: options.settings } : {}),
-      continuationRequests: Layer.succeed(
-        ProviderContinuationRequests.ProviderContinuationRequests,
-        { offer: () => Effect.void, take: Effect.never },
-      ),
+      ...(options?.enableContinuations === true
+        ? {}
+        : {
+            continuationRequests: Layer.succeed(
+              ProviderContinuationRequests.ProviderContinuationRequests,
+              { offer: () => Effect.void, take: Effect.never },
+            ),
+          }),
     },
   );
   const layerSecrets = ServerSecretStore.layer.pipe(

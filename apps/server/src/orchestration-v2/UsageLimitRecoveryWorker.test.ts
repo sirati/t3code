@@ -23,10 +23,19 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 
+import * as GitManager from "../git/GitManager.ts";
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as TerminalManager from "../terminal/Manager.ts";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
@@ -39,9 +48,11 @@ import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import {
   makeRun,
@@ -52,7 +63,7 @@ import {
 } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
-import { makeSweep } from "./UsageLimitRecoveryWorker.ts";
+import { cliproxyRouteModelFor, makeSweep } from "./UsageLimitRecoveryWorker.ts";
 
 const makeCliproxyTestLayer = (overrides: Partial<CliproxyRecovery.CliproxyRecovery["Service"]>) =>
   Layer.succeed(CliproxyRecovery.CliproxyRecovery, {
@@ -60,6 +71,13 @@ const makeCliproxyTestLayer = (overrides: Partial<CliproxyRecovery.CliproxyRecov
     watch: () => Effect.succeed("expired" as const),
     wait: () => Effect.succeed("expired" as const),
     waitForRoute: () => Effect.succeed("available" as const),
+    checkRouteAvailability: () =>
+      Effect.succeed({
+        status: "unknown" as const,
+        retryAt: null,
+        source: "cliproxy" as const,
+      }),
+    watchRouteAvailability: () => Effect.succeed("unsupported" as const),
     ...overrides,
   });
 
@@ -68,6 +86,7 @@ const makeProxySweepLayer = (input: {
   readonly onDispatch: (
     command: OrchestrationV2ServerCommand,
     sink: EventSink.EventSinkV2["Service"],
+    projections: ProjectionStore.ProjectionStoreV2["Service"],
   ) => Effect.Effect<void>;
   readonly recovery: Partial<CliproxyRecovery.CliproxyRecovery["Service"]>;
 }) => {
@@ -94,10 +113,13 @@ const makeProxySweepLayer = (input: {
     Effect.gen(function* () {
       const threads = yield* ThreadManagement.ThreadManagementService;
       const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
       return ThreadManagement.ThreadManagementService.of({
         ...threads,
         dispatch: (command) =>
-          input.onDispatch(command, sink).pipe(Effect.as({ sequence: 1, storedEvents: [] })),
+          input
+            .onDispatch(command, sink, projections)
+            .pipe(Effect.as({ sequence: 1, storedEvents: [] })),
       });
     }),
   ).pipe(Layer.provide(baseRuntime));
@@ -574,7 +596,7 @@ describe("limitRecoveryCommand arming", () => {
   });
 
   it.effect.each([
-    { cancel: "after its limit", cancelStatus: "failed", resumed: false },
+    { cancel: "after its limit", cancelStatus: "cancel_requested", resumed: false },
     { cancel: "as its limit lands", cancelStatus: "cancel_requested", resumed: false },
     { cancel: "never", cancelStatus: null, resumed: true },
   ] as const)(
@@ -812,5 +834,1170 @@ describe("limitRecoveryCommand arming", () => {
           );
         }).pipe(Effect.provide(layerTest));
       }),
+  );
+});
+
+describe("cliproxyRouteModelFor", () => {
+  it("normalizes Antigravity thought_level suffixes and strips Claude [1m]", () => {
+    assert.equal(
+      cliproxyRouteModelFor("antigravity", "gemini-4-neon", [
+        { id: "thought_level", value: "high" },
+      ]),
+      "gemini-4-neon-high",
+    );
+    assert.equal(
+      cliproxyRouteModelFor("antigravity", "gemini-4-neon-xhigh", [
+        { id: "thought_level", value: "high" },
+      ]),
+      "gemini-4-neon-xhigh",
+    );
+    assert.equal(
+      cliproxyRouteModelFor("antigravity", "claude-opus-5-5", [
+        { id: "thought_level", value: "medium" },
+      ]),
+      "claude-opus-5-5-medium",
+    );
+    assert.equal(cliproxyRouteModelFor("claude", "claude-opus-5-5[1m]"), "claude-opus-5-5");
+    assert.equal(cliproxyRouteModelFor("codex", "gpt-5.4"), "gpt-5.4");
+  });
+});
+
+describe("CLIProxyAPI pre-resume verification, SSE watch, and 15-minute proactive poll", () => {
+  const seedTimedCandidate = (input: {
+    readonly sink: EventSink.EventSinkV2["Service"];
+    readonly name: string;
+    readonly now: DateTime.Utc;
+    readonly resetAt: string | null;
+    readonly providerInstanceId?: ProviderInstanceId;
+    readonly model?: string;
+    readonly autoResume?: boolean;
+    readonly source?: "provider" | "cliproxy" | "backoff";
+  }) => {
+    const threadId = ThreadId.make(`probe:${input.name}`);
+    const runId = RunId.make(`probe:${input.name}:run`);
+    const instanceId = input.providerInstanceId ?? ProviderInstanceId.make("antigravity");
+    const thread = makeThread(threadId, input.now, {
+      providerInstanceId: instanceId,
+      modelSelection: {
+        instanceId,
+        model: input.model ?? "gemini-4-neon",
+        options: [{ id: "thought_level", value: "high" }],
+      },
+      ...(input.autoResume === false
+        ? {}
+        : {
+            limitRecovery: {
+              runId,
+              resetAt: input.resetAt,
+              ...(input.source ? { source: input.source } : {}),
+              autoResume: true,
+              requestId: CommandId.make(`probe:${input.name}:req`),
+            },
+          }),
+    });
+    const run = makeRun(threadId, runId, input.now, {
+      status: "failed",
+      completedAt: input.now,
+      providerInstanceId: instanceId,
+      modelSelection: thread.modelSelection,
+    });
+    return input.sink
+      .write({
+        events: [
+          threadCreatedEvent(`event:probe:${input.name}:thread`, thread, input.now),
+          runEvent(`event:probe:${input.name}:run`, "run.created", run, input.now),
+          turnItemUpdatedEvent(
+            `event:probe:${input.name}:error`,
+            {
+              id: TurnItemId.make(`item:probe:${input.name}:error`),
+              threadId,
+              runId,
+              nodeId: run.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "failed",
+              title: null,
+              startedAt: input.now,
+              completedAt: input.now,
+              updatedAt: input.now,
+              type: "error",
+              failure: makeProviderFailure({
+                class: "usage_limit",
+                message: "You have reached your Antigravity quota for this period.",
+                resetAt: input.resetAt,
+              }),
+            },
+            input.now,
+          ),
+        ],
+      })
+      .pipe(Effect.as({ thread, run }));
+  };
+
+  it.effect(
+    "postpones silently without dispatching a harness turn when pre-resume probe says still unavailable, resumes on available, and falls back on unknown",
+    () =>
+      Effect.gen(function* () {
+        const startMs = Date.parse("2026-12-23T12:00:00.000Z");
+        yield* TestClock.setTime(startMs);
+        const startAt = DateTime.makeUnsafe(startMs);
+        const initialReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 60_000));
+        const extendedReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 4 * 60 * 60_000));
+        const dispatches: Array<OrchestrationV2ServerCommand> = [];
+        let probeResult: CliproxyRecovery.RouteAvailabilityResult = {
+          status: "unavailable",
+          retryAt: extendedReset,
+          budgetBucket: "gemini-weekly",
+          reason: "pool_exhausted",
+          source: "cliproxy",
+        };
+        const probedModels: Array<string | undefined> = [];
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const { thread } = yield* seedTimedCandidate({
+            sink,
+            name: "verify",
+            now: startAt,
+            resetAt: initialReset,
+            source: "provider",
+          });
+          const sweep = yield* makeSweep;
+          // Advance past the optimistic 1-minute reset: pre-resume probe says unavailable until +4h.
+          yield* TestClock.adjust("1 minute");
+          yield* sweep();
+          assert.deepEqual(probedModels, ["gemini-4-neon-high"]);
+          // Zero harness turns dispatched!
+          assert.lengthOf(dispatches, 0);
+          // limitRecovery.resetAt & budgetBucket silently updated on the thread.
+          const afterPostpone = yield* projections.getThreadProjection(thread.id);
+          assert.equal(afterPostpone?.thread.limitRecovery?.resetAt, extendedReset);
+          assert.equal(afterPostpone?.thread.limitRecovery?.source, "cliproxy");
+          assert.equal(afterPostpone?.thread.limitRecovery?.budgetBucket, "gemini-weekly");
+
+          // Advance to +4h with CLIProxyAPI reporting available -> dispatches resume!
+          probeResult = {
+            status: "available",
+            retryAt: null,
+            budgetBucket: "gemini-weekly",
+            source: "cliproxy",
+          };
+          yield* TestClock.adjust("4 hours");
+          yield* sweep();
+          assert.lengthOf(dispatches, 1);
+          assert.equal(dispatches[0]?.type, "message.dispatch");
+
+          // Seed a second thread whose probe returns unknown (proxy unreachable) -> safe timer fallback!
+          const now2 = yield* DateTime.now;
+          const reset2 = DateTime.formatIso(DateTime.add(now2, { minutes: 1 }));
+          yield* seedTimedCandidate({
+            sink,
+            name: "fallback",
+            now: now2,
+            resetAt: reset2,
+            source: "provider",
+          });
+          probeResult = { status: "unknown", retryAt: null, source: "cliproxy" };
+          yield* TestClock.adjust("1 minute");
+          yield* sweep();
+          assert.lengthOf(dispatches, 2);
+          assert.equal(dispatches[1]?.type, "message.dispatch");
+        }).pipe(
+          Effect.provide(
+            makeProxySweepLayer({
+              name: "pre-resume-verify",
+              onDispatch: (command, sink) =>
+                Effect.gen(function* () {
+                  dispatches.push(command);
+                  if (command.type === "message.dispatch") {
+                    const at = yield* DateTime.now;
+                    yield* sink
+                      .write({
+                        events: [
+                          runEvent(
+                            `event:resumed:${command.threadId}:${dispatches.length}`,
+                            "run.created",
+                            makeRun(
+                              command.threadId,
+                              RunId.make(`resumed:${command.threadId}:${dispatches.length}`),
+                              at,
+                              { ordinal: 2, status: "running" },
+                            ),
+                            at,
+                          ),
+                        ],
+                      })
+                      .pipe(Effect.orDie);
+                  }
+                }),
+              recovery: {
+                checkRouteAvailability: (_sources, route) =>
+                  Effect.sync(() => {
+                    probedModels.push(route.model);
+                    return probeResult;
+                  }),
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "streams direct SSE availability updates to refresh ETA silently and resumes early on available",
+    () =>
+      Effect.gen(function* () {
+        const startMs = Date.parse("2026-12-23T12:00:00.000Z");
+        yield* TestClock.setTime(startMs);
+        const startAt = DateTime.makeUnsafe(startMs);
+        const optimisticReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 3 * 60 * 60_000));
+        const accurateReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 5 * 60 * 60_000));
+        const watchStarted = yield* Deferred.make<void>();
+        const releaseAvailable = yield* Deferred.make<void>();
+        let pushUpdate!: (update: CliproxyRecovery.RouteAvailabilityResult) => Effect.Effect<void>;
+        const resumed: Array<string> = [];
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const { thread } = yield* seedTimedCandidate({
+            sink,
+            name: "sse-direct",
+            now: startAt,
+            resetAt: optimisticReset,
+            source: "provider",
+          });
+          const sweep = yield* makeSweep;
+          yield* sweep();
+          yield* Deferred.await(watchStarted);
+          assert.lengthOf(resumed, 0);
+
+          // SSE emits a waiting event with accurate ETA -> silently updates limitRecovery without harness turn.
+          yield* pushUpdate({
+            status: "unavailable",
+            retryAt: accurateReset,
+            budgetBucket: "gemini-weekly",
+            source: "cliproxy",
+          });
+          const afterEta = yield* projections.getThreadProjection(thread.id);
+          assert.equal(afterEta?.thread.limitRecovery?.resetAt, accurateReset);
+          assert.equal(afterEta?.thread.limitRecovery?.budgetBucket, "gemini-weekly");
+          assert.lengthOf(resumed, 0);
+
+          // SSE emits available early (well before 5h) -> resumes immediately on next sweep!
+          yield* Deferred.succeed(releaseAvailable, undefined);
+          yield* Effect.yieldNow;
+          yield* sweep();
+          assert.deepEqual(resumed, [thread.id]);
+        }).pipe(
+          Effect.provide(
+            makeProxySweepLayer({
+              name: "direct-sse-watch",
+              onDispatch: (command, sink) =>
+                Effect.gen(function* () {
+                  if (command.type !== "message.dispatch") return;
+                  resumed.push(command.threadId);
+                  const at = yield* DateTime.now;
+                  yield* sink
+                    .write({
+                      events: [
+                        runEvent(
+                          `event:resumed:${command.threadId}`,
+                          "run.created",
+                          makeRun(command.threadId, RunId.make(`resumed:${command.threadId}`), at, {
+                            ordinal: 2,
+                            status: "running",
+                          }),
+                          at,
+                        ),
+                      ],
+                    })
+                    .pipe(Effect.orDie);
+                }),
+              recovery: {
+                watchRouteAvailability: (_sources, _route, onUpdate) =>
+                  Effect.gen(function* () {
+                    pushUpdate = onUpdate ?? (() => Effect.void);
+                    yield* Deferred.succeed(watchStarted, undefined);
+                    yield* Deferred.await(releaseAvailable);
+                    return "available" as const;
+                  }),
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "proactively polls CLIProxyAPI every 15 minutes deduplicated per route and wakes sibling threads without stranding",
+    () =>
+      Effect.gen(function* () {
+        const startMs = Date.parse("2026-12-23T12:00:00.000Z");
+        yield* TestClock.setTime(startMs);
+        const startAt = DateTime.makeUnsafe(startMs);
+        const farReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 6 * 60 * 60_000));
+        const updatedReset = DateTime.formatIso(DateTime.makeUnsafe(startMs + 4 * 60 * 60_000));
+        const probeCalls: Array<string> = [];
+        const resumed: Array<string> = [];
+        let pollState: "unavailable" | "available" = "unavailable";
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          // Two sibling threads on the same route (one with far reset, one with stripped agy resetAt: null).
+          const a = yield* seedTimedCandidate({
+            sink,
+            name: "poll-a",
+            now: startAt,
+            resetAt: farReset,
+            source: "provider",
+          });
+          const b = yield* seedTimedCandidate({
+            sink,
+            name: "poll-b",
+            now: startAt,
+            resetAt: null,
+            autoResume: false,
+          });
+          // Different Antigravity budget bucket (3P Claude).
+          const c = yield* seedTimedCandidate({
+            sink,
+            name: "poll-claude",
+            now: startAt,
+            resetAt: farReset,
+            model: "claude-opus-5-5",
+            source: "provider",
+          });
+          const sweep = yield* makeSweep;
+
+          // Sweep 1: probes poll-b to arm the no-reset agy thread and schedules the 15-minute poll.
+          yield* sweep();
+          const bAfterArm = yield* projections.getThreadProjection(b.thread.id);
+          assert.equal(bAfterArm?.thread.limitRecovery?.autoResume, true);
+          assert.equal(bAfterArm?.thread.limitRecovery?.resetAt, updatedReset);
+          assert.deepEqual(probeCalls, ["antigravity:gemini-4-neon-high"]);
+          assert.lengthOf(resumed, 0);
+
+          // 5 minutes later: within 15-minute poll interval -> zero extra probes.
+          yield* TestClock.adjust("5 minutes");
+          yield* sweep();
+          assert.lengthOf(probeCalls, 1);
+
+          // At 15 minutes: Gemini quota recovers while 3P Claude remains unavailable with updated ETA!
+          // Both Gemini threads share one deduplicated probe, and 3P Claude gets its own probe.
+          pollState = "available";
+          yield* TestClock.adjust("10 minutes");
+          yield* sweep();
+          assert.deepEqual(probeCalls.slice(1), [
+            "antigravity:gemini-4-neon-high",
+            "antigravity:claude-opus-5-5-high",
+          ]);
+          // First Gemini sibling resumes immediately; second waits 10s spacing without being stranded.
+          assert.deepEqual(resumed, [a.thread.id]);
+          const cAfterPoll = yield* projections.getThreadProjection(c.thread.id);
+          assert.equal(cAfterPoll?.thread.limitRecovery?.resetAt, updatedReset);
+          assert.equal(cAfterPoll?.thread.limitRecovery?.source, "cliproxy");
+          yield* TestClock.adjust("10 seconds");
+          yield* sweep();
+          assert.deepEqual(resumed, [a.thread.id, b.thread.id]);
+          // 3P Claude thread stays waiting on its separate budget!
+          assert.notInclude(resumed, c.thread.id);
+        }).pipe(
+          Effect.provide(
+            makeProxySweepLayer({
+              name: "proactive-poll-15m",
+              onDispatch: (command, sink, projections) =>
+                Effect.gen(function* () {
+                  if (command.type === "thread.metadata.update" && command.limitRecovery) {
+                    const existing = (yield* projections
+                      .getThreadProjection(command.threadId)
+                      .pipe(Effect.orDie))!;
+                    yield* sink
+                      .write({
+                        events: [
+                          {
+                            id: EventId.make(`event:arm:${command.threadId}:${command.commandId}`),
+                            type: "thread.metadata-updated",
+                            threadId: command.threadId,
+                            providerInstanceId: existing.thread.providerInstanceId,
+                            occurredAt: yield* DateTime.now,
+                            payload: {
+                              ...existing.thread,
+                              limitRecovery: {
+                                runId: command.limitRecovery.runId,
+                                resetAt: command.limitRecovery.resetAt,
+                                ...(command.limitRecovery.source
+                                  ? { source: command.limitRecovery.source }
+                                  : {}),
+                                ...(command.limitRecovery.budgetBucket !== undefined
+                                  ? { budgetBucket: command.limitRecovery.budgetBucket }
+                                  : {}),
+                                autoResume: command.limitRecovery.autoResume ?? true,
+                                requestId: command.commandId,
+                              },
+                            },
+                          },
+                        ],
+                      })
+                      .pipe(Effect.orDie);
+                    return;
+                  }
+                  if (command.type !== "message.dispatch") return;
+                  resumed.push(command.threadId);
+                  const at = yield* DateTime.now;
+                  yield* sink
+                    .write({
+                      events: [
+                        runEvent(
+                          `event:resumed:${command.threadId}`,
+                          "run.created",
+                          makeRun(command.threadId, RunId.make(`resumed:${command.threadId}`), at, {
+                            ordinal: 2,
+                            status: "running",
+                          }),
+                          at,
+                        ),
+                      ],
+                    })
+                    .pipe(Effect.orDie);
+                }),
+              recovery: {
+                checkRouteAvailability: (_sources, route) =>
+                  Effect.sync(() => {
+                    probeCalls.push(`${route.provider}:${route.model}`);
+                    if (route.model === "gemini-4-neon-high" && pollState === "available") {
+                      return {
+                        status: "available" as const,
+                        retryAt: null,
+                        budgetBucket: "gemini-weekly",
+                        source: "cliproxy" as const,
+                      };
+                    }
+                    return {
+                      status: "unavailable" as const,
+                      retryAt: updatedReset,
+                      budgetBucket:
+                        route.model === "claude-opus-5-5-high" ? "claude" : "gemini-weekly",
+                      source: "cliproxy" as const,
+                    };
+                  }),
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
+});
+
+describe("usage_limited delegated subthread lifecycle, settlement sweep, and stale-wake guard", () => {
+  it.effect(
+    "keeps usage-limited delegated subthread alive with usage_limited status + ETA, zero premature failed wake, zero settlement warnings, seamless resume, and guards stale failed wakes",
+    () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("claudeAgent");
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        const modelSelection = { instanceId, model: "claude-opus-5-5" };
+        const cwd = yield* checkpointWorkspace("usage-limited-subthread-lifecycle");
+        const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+          instanceId,
+          driver,
+          model: modelSelection.model,
+          cwd,
+          capabilities: ClaudeProviderCapabilities,
+          turns,
+        });
+        const sweeps = new Map<string, Effect.Effect<void>>();
+        const warnings: Array<string> = [];
+        const base = McpToolkitSupport.makeMcpTestBaseLayer({
+          prefix: "t3-usage-limited-lifecycle-",
+          name: "usage-limited-lifecycle",
+          adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+          settings: { autoResumeLimitedThreads: true },
+          enableContinuations: true,
+          environmentDescriptor: descriptorOf(
+            EnvironmentId.make("environment:usage-limited-lifecycle"),
+            "Usage Limited Lifecycle",
+          ),
+        });
+        const settlementStubs = Layer.mergeAll(
+          Layer.succeed(GitManager.GitManager, {
+            branchPullRequest: () => Effect.succeed(null),
+            invalidateStatus: () => Effect.void,
+          } as unknown as GitManager.GitManager["Service"]),
+          Layer.succeed(PullRequestService.PullRequestService, {
+            subscribeMerges: Effect.succeed(Stream.empty),
+            subscribeRefreshes: Effect.succeed(Stream.empty),
+          } as unknown as PullRequestService.PullRequestService["Service"]),
+          Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+            resolve: () => Effect.succeed(null),
+          } as unknown as RepositoryIdentityResolver.RepositoryIdentityResolver["Service"]),
+          Layer.succeed(TerminalManager.TerminalManager, {
+            hasActiveSubprocess: () => Effect.succeed(false),
+          } as unknown as TerminalManager.TerminalManager["Service"]),
+          Layer.succeed(ProjectSetupScriptRunner.ProjectSetupScriptRunner, {
+            runForThread: () => Effect.succeed({ status: "skipped" }),
+          } as unknown as ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]),
+          Layer.succeed(PendingSettleScripts.PendingSettleScripts, {
+            unstarted: [],
+            isQueued: () => false,
+            settle: () => Effect.void,
+          } as unknown as PendingSettleScripts.PendingSettleScripts["Service"]),
+          FileSystem.layerNoop({
+            exists: () => Effect.succeed(false),
+          }),
+          Path.layer,
+          Layer.succeed(
+            SecureRandom.SecureRandom,
+            SecureRandom.make((size) => new Uint8Array(size).fill(1)),
+          ),
+        );
+        const warningCapture = Logger.layer([
+          Logger.make((options) => {
+            if (options.logLevel === "Warn") {
+              warnings.push(String(options.message));
+            }
+          }),
+        ]);
+        const layerTest = Layer.merge(
+          OrchestratorMcpService.layer,
+          UsageLimitRecoveryWorker.layer.pipe(
+            Layer.provide(
+              Layer.succeed(Scheduler.Scheduler, {
+                register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+                  Effect.gen(function* () {
+                    const context = yield* Effect.context<R>();
+                    sweeps.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
+                  }),
+              }),
+            ),
+          ),
+        ).pipe(
+          Layer.provideMerge(settlementStubs),
+          Layer.provideMerge(base),
+          Layer.provideMerge(warningCapture),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const settlement = yield* ThreadSettlementService.make;
+          yield* settlement.start();
+
+          const parentThreadId = ThreadId.make("thread:usage-limited-parent");
+          const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+            eventSink
+              .latestSequence()
+              .pipe(
+                Effect.flatMap((afterSequence) =>
+                  orchestrator
+                    .streamDomainEventsFrom(afterSequence)
+                    .pipe(
+                      Stream.filter(predicate),
+                      Stream.take(1),
+                      Stream.runDrain,
+                      Effect.forkScoped,
+                    ),
+                ),
+              );
+          const turnRunning = () =>
+            watch(
+              (event) =>
+                event.type === "provider-turn.updated" && event.payload.status === "running",
+            );
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("ul-create-parent"),
+            threadId: parentThreadId,
+            projectId: ProjectId.make("project:usage-limited-lifecycle"),
+            title: "Parent",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const parentRunning = yield* turnRunning();
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("ul-start-parent"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("message:ul-start-parent"),
+            text: "Delegate work",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(parentRunning);
+          const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+          const parentTurn = (yield* orchestrator.getThreadProjection(parentThreadId))
+            .providerTurns[0]!;
+          const parentScripted = turns.find((entry) => entry.turn.threadId === parentThreadId)!;
+
+          const childRunning = yield* turnRunning();
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make("ul-delegate"),
+            parentThreadId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            task: "Build feature",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(childRunning);
+
+          // Complete the parent's initial turn so any terminal child wake would trigger a new parent run.
+          const now0 = yield* DateTime.now;
+          const parentCompleted = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === parentRun.id &&
+              event.payload.status === "completed",
+          );
+          yield* Effect.forEach(
+            [
+              {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: { ...parentTurn, status: "completed", completedAt: now0 },
+              },
+              {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: parentTurn.providerThreadId,
+                providerTurnId: parentTurn.id,
+                runOrdinal: parentScripted.turn.runOrdinal,
+                status: "completed",
+                failure: null,
+                threadDisposition: "reusable",
+              },
+            ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+            (event) => Queue.offer(parentScripted.events, event),
+            { discard: true },
+          );
+          yield* Fiber.join(parentCompleted);
+          yield* worker.drain();
+
+          const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+          const childThreadId = task.childThreadId!;
+          const childScripted = turns.find((entry) => entry.turn.threadId === childThreadId)!;
+          const childTurn1 = (yield* orchestrator.getThreadProjection(childThreadId))
+            .providerTurns[0]!;
+          const scope: McpInvocationScope = {
+            environmentId: EnvironmentId.make("environment:usage-limited-lifecycle"),
+            requestNamespace: "provider-session:ul",
+            thread: {
+              threadId: parentThreadId,
+              providerSessionId: "provider-session:ul",
+              providerInstanceId: instanceId,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          };
+
+          // Child Run 1 hits a usage limit with resetAt 10 minutes ahead.
+          const now1 = yield* DateTime.now;
+          const resetAt = DateTime.formatIso(DateTime.add(now1, { minutes: 10 }));
+          const childFailed = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === childScripted.turn.runId &&
+              event.payload.status === "failed",
+          );
+          yield* Effect.forEach(
+            [
+              {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: { ...childTurn1, status: "failed", completedAt: now1 },
+              },
+              {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: childTurn1.providerThreadId,
+                providerTurnId: childTurn1.id,
+                runOrdinal: childScripted.turn.runOrdinal,
+                failureItemOrdinal: 1,
+                status: "failed",
+                failure: {
+                  class: "usage_limit",
+                  message: "Claude usage limit reached.",
+                  code: null,
+                  retryable: null,
+                  resetAt,
+                },
+                threadDisposition: "reusable",
+              },
+            ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+            (event) => Queue.offer(childScripted.events, event),
+            { discard: true },
+          );
+          yield* Fiber.join(childFailed);
+          yield* worker.drain();
+          yield* sweeps.get("usage-limit-recovery")!;
+          yield* worker.drain();
+          yield* settlement.drain;
+
+          // 1. Parent did NOT receive a terminal [failed] wake!
+          const parentWhileLimited = yield* orchestrator.getThreadProjection(parentThreadId);
+          assert.lengthOf(parentWhileLimited.runs, 1);
+          assert.equal(parentWhileLimited.subagents[0]?.status, "usage_limited");
+          assert.equal(parentWhileLimited.subagents[0]?.usageLimit?.resumeAt, resetAt);
+
+          // 2. Settlement sweep logged ZERO warnings for the usage-limited delegated thread!
+          assert.deepEqual(
+            warnings.filter((message) => message.includes("automatic thread settlement skipped")),
+            [],
+          );
+
+          // 3. MCP task_status, t3_thread_read, and t3_thread_list expose usage_limited + resumeAt!
+          const taskStatus = yield* service.taskStatus(scope, task.id);
+          assert.equal(taskStatus.status, "usage_limited");
+          assert.equal(taskStatus.workState, "usage_limited");
+          assert.equal(taskStatus.usageLimit?.resumeAt, resetAt);
+          assert.equal(taskStatus.usageLimit?.model, modelSelection.model);
+
+          const threadRead = yield* service.readThread(scope, { threadId: childThreadId });
+          assert.equal(threadRead.thread.status, "usage_limited");
+          assert.equal(threadRead.thread.usageLimit?.resumeAt, resetAt);
+          assert.equal(threadRead.recentRuns[0]?.status, "usage_limited");
+          assert.equal(threadRead.recentRuns[0]?.usageLimit?.resumeAt, resetAt);
+
+          const listedLimited = yield* service.listThreads(scope, {
+            allProjects: true,
+            includeSubagents: true,
+            statuses: ["usage_limited"],
+          });
+          const listedChild = listedLimited.threads.find(
+            (entry) => entry.threadId === childThreadId,
+          );
+          assert.isDefined(listedChild);
+          assert.equal(listedChild?.status, "usage_limited");
+          assert.equal(listedChild?.usageLimit?.resumeAt, resetAt);
+
+          // 4. Advance 10 minutes: auto-resume wakes child -> transitions back to running!
+          const childRun2Started = yield* turnRunning();
+          yield* TestClock.adjust("10 minutes");
+          yield* sweeps.get("usage-limit-recovery")!;
+          yield* worker.drain();
+          yield* Fiber.join(childRun2Started);
+          yield* worker.drain();
+
+          const statusRunning = yield* service.taskStatus(scope, task.id);
+          assert.equal(statusRunning.status, "running");
+          assert.equal(statusRunning.workState, "working");
+          assert.isUndefined(statusRunning.usageLimit);
+
+          // 5. Stale-wake guard: because no failed delivery was ever armed, a stale delegatedCompletion
+          // dispatch is rejected; and even if a legacy [failed] delivery was already queued before
+          // auto-resume, Layer 3 strips the superseded task without waking the parent!
+          const staleRejected = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("ul-stale-failed-wake"),
+              threadId: parentThreadId,
+              messageId: MessageId.make("message:ul-stale-failed-wake"),
+              text: "[failed] Child run 1 hit usage limit",
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              delegatedCompletion: {
+                parentRunId: parentRun.id,
+                generation: 1,
+                taskIds: [task.id],
+              },
+              createdBy: "agent",
+              creationSource: "server",
+            })
+            .pipe(Effect.flip);
+          assert.instanceOf(staleRejected, Orchestrator.OrchestratorDispatchError);
+          assert.lengthOf((yield* orchestrator.getThreadProjection(parentThreadId)).runs, 1);
+
+          // Simulate the prod edge case: a pre-existing [failed] delivery from Run 1 arrives AFTER
+          // Run 2 already auto-resumed (`usageLimitContinuationOfRunId: run1.id`) and is running.
+          const staleMessageId = MessageId.make("message:ul-legacy-stale-failed-delivery");
+          const currentParentBeforeLegacy = yield* orchestrator.getThreadProjection(parentThreadId);
+          const staleNow = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("event:ul-legacy-stale-task"),
+                type: "subagent.updated",
+                threadId: parentThreadId,
+                runId: parentRun.id,
+                nodeId: task.id,
+                driver,
+                occurredAt: staleNow,
+                payload: {
+                  ...currentParentBeforeLegacy.subagents[0]!,
+                  status: "failed",
+                  completionDelivery: { state: "claimed", observedByRunId: null },
+                  updatedAt: staleNow,
+                },
+              },
+              {
+                id: EventId.make("event:ul-legacy-stale-delivery"),
+                type: "run.updated",
+                threadId: parentThreadId,
+                runId: parentRun.id,
+                occurredAt: staleNow,
+                payload: {
+                  ...currentParentBeforeLegacy.runs[0]!,
+                  delegatedCompletion: {
+                    disposition: "open",
+                    nextGeneration: 100,
+                    delivery: {
+                      generation: 99,
+                      messageId: staleMessageId,
+                      taskIds: [task.id],
+                    },
+                  },
+                },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("ul-legacy-stale-delivery-dispatch"),
+            threadId: parentThreadId,
+            messageId: staleMessageId,
+            text: "[failed] Child run 1 hit usage limit",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: {
+              parentRunId: parentRun.id,
+              generation: 99,
+              taskIds: [task.id],
+            },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          yield* worker.drain();
+          const parentAfterStaleGuard = yield* orchestrator.getThreadProjection(parentThreadId);
+          assert.lengthOf(parentAfterStaleGuard.runs, 1);
+          assert.isFalse(
+            parentAfterStaleGuard.messages.some((message) => message.id === staleMessageId),
+          );
+          assert.equal(parentAfterStaleGuard.subagents[0]?.status, "running");
+
+          // 6. Child Run 2 completes cleanly -> parent finally receives the [completed] wake!
+          const childScripted2 = turns.findLast((entry) => entry.turn.threadId === childThreadId)!;
+          const childTurn2 = (yield* orchestrator.getThreadProjection(
+            childThreadId,
+          )).providerTurns.at(-1)!;
+          const parentWakeCreated = yield* watch(
+            (event) => event.type === "run.created" && event.threadId === parentThreadId,
+          );
+          const parentWakeRunning = yield* turnRunning();
+          const now2 = yield* DateTime.now;
+          yield* Effect.forEach(
+            [
+              {
+                type: "turn_item.updated",
+                driver,
+                turnItem: {
+                  id: TurnItemId.make("item:child-run2-answer"),
+                  threadId: childThreadId,
+                  runId: childScripted2.turn.runId,
+                  nodeId: null,
+                  providerThreadId: childTurn2.providerThreadId,
+                  providerTurnId: childTurn2.id,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 1,
+                  status: "completed",
+                  title: null,
+                  startedAt: now2,
+                  completedAt: now2,
+                  updatedAt: now2,
+                  type: "assistant_message",
+                  messageId: MessageId.make("message:child-run2-answer"),
+                  text: "Feature implemented.",
+                  streaming: false,
+                },
+              },
+              {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: { ...childTurn2, status: "completed", completedAt: now2 },
+              },
+              {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: childTurn2.providerThreadId,
+                providerTurnId: childTurn2.id,
+                runOrdinal: childScripted2.turn.runOrdinal,
+                status: "completed",
+                failure: null,
+                threadDisposition: "reusable",
+              },
+            ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+            (event) => Queue.offer(childScripted2.events, event),
+            { discard: true },
+          );
+          yield* worker.drain();
+          yield* Fiber.join(parentWakeCreated);
+          yield* worker.drain();
+          yield* Fiber.join(parentWakeRunning);
+          yield* worker.drain();
+
+          const parentFinal = yield* orchestrator.getThreadProjection(parentThreadId);
+          assert.equal(parentFinal.subagents[0]?.status, "completed");
+          assert.isAbove(parentFinal.runs.length, 1);
+          const finalStatus = yield* service.taskStatus(scope, task.id);
+          assert.equal(finalStatus.status, "completed");
+          assert.equal(finalStatus.workState, "result_available");
+        }).pipe(Effect.provide(layerTest));
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "disarming auto-resume on a usage_limited delegated child finalizes it as failed and wakes parent",
+    () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("claudeAgent");
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        const modelSelection = { instanceId, model: "claude-opus-5-5" };
+        const cwd = yield* checkpointWorkspace("usage-limited-disarm");
+        const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+          instanceId,
+          driver,
+          model: modelSelection.model,
+          cwd,
+          capabilities: ClaudeProviderCapabilities,
+          turns,
+        });
+        const sweeps = new Map<string, Effect.Effect<void>>();
+        const base = McpToolkitSupport.makeMcpTestBaseLayer({
+          prefix: "t3-usage-limited-disarm-",
+          name: "usage-limited-disarm",
+          adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+          settings: { autoResumeLimitedThreads: true },
+          enableContinuations: true,
+          environmentDescriptor: descriptorOf(
+            EnvironmentId.make("environment:usage-limited-disarm"),
+            "Usage Limited Disarm",
+          ),
+        });
+        const layerTest = Layer.merge(
+          OrchestratorMcpService.layer,
+          UsageLimitRecoveryWorker.layer.pipe(
+            Layer.provide(
+              Layer.succeed(Scheduler.Scheduler, {
+                register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+                  Effect.gen(function* () {
+                    const context = yield* Effect.context<R>();
+                    sweeps.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
+                  }),
+              }),
+            ),
+          ),
+        ).pipe(Layer.provideMerge(base));
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const parentThreadId = ThreadId.make("thread:ul-disarm-parent");
+          const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+            eventSink
+              .latestSequence()
+              .pipe(
+                Effect.flatMap((afterSequence) =>
+                  orchestrator
+                    .streamDomainEventsFrom(afterSequence)
+                    .pipe(
+                      Stream.filter(predicate),
+                      Stream.take(1),
+                      Stream.runDrain,
+                      Effect.forkScoped,
+                    ),
+                ),
+              );
+          const turnRunning = () =>
+            watch(
+              (event) =>
+                event.type === "provider-turn.updated" && event.payload.status === "running",
+            );
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("ul-disarm-create-parent"),
+            threadId: parentThreadId,
+            projectId: ProjectId.make("project:usage-limited-disarm"),
+            title: "Parent",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const parentRunning = yield* turnRunning();
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("ul-disarm-start-parent"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("message:ul-disarm-start-parent"),
+            text: "Delegate work",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(parentRunning);
+          const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+          const parentTurn = (yield* orchestrator.getThreadProjection(parentThreadId))
+            .providerTurns[0]!;
+          const parentScripted = turns.find((entry) => entry.turn.threadId === parentThreadId)!;
+
+          const childRunning = yield* turnRunning();
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make("ul-disarm-delegate"),
+            parentThreadId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            task: "Audit logs",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(childRunning);
+
+          const now0 = yield* DateTime.now;
+          const parentCompleted = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === parentRun.id &&
+              event.payload.status === "completed",
+          );
+          yield* Effect.forEach(
+            [
+              {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: { ...parentTurn, status: "completed", completedAt: now0 },
+              },
+              {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: parentTurn.providerThreadId,
+                providerTurnId: parentTurn.id,
+                runOrdinal: parentScripted.turn.runOrdinal,
+                status: "completed",
+                failure: null,
+                threadDisposition: "reusable",
+              },
+            ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+            (event) => Queue.offer(parentScripted.events, event),
+            { discard: true },
+          );
+          yield* Fiber.join(parentCompleted);
+          yield* worker.drain();
+
+          const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+          const childThreadId = task.childThreadId!;
+          const childScripted = turns.find((entry) => entry.turn.threadId === childThreadId)!;
+          const childTurn1 = (yield* orchestrator.getThreadProjection(childThreadId))
+            .providerTurns[0]!;
+          const now1 = yield* DateTime.now;
+          const resetAt = DateTime.formatIso(DateTime.add(now1, { minutes: 10 }));
+          const childFailed = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === childScripted.turn.runId &&
+              event.payload.status === "failed",
+          );
+          yield* Effect.forEach(
+            [
+              {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: { ...childTurn1, status: "failed", completedAt: now1 },
+              },
+              {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: childTurn1.providerThreadId,
+                providerTurnId: childTurn1.id,
+                runOrdinal: childScripted.turn.runOrdinal,
+                failureItemOrdinal: 1,
+                status: "failed",
+                failure: {
+                  class: "usage_limit",
+                  message: "Claude usage limit reached.",
+                  code: null,
+                  retryable: null,
+                  resetAt,
+                },
+                threadDisposition: "reusable",
+              },
+            ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+            (event) => Queue.offer(childScripted.events, event),
+            { discard: true },
+          );
+          yield* Fiber.join(childFailed);
+          yield* worker.drain();
+          yield* sweeps.get("usage-limit-recovery")!;
+          yield* worker.drain();
+
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.status,
+            "usage_limited",
+          );
+          assert.lengthOf((yield* orchestrator.getThreadProjection(parentThreadId)).runs, 1);
+
+          // User disables auto-resume on the child thread -> transitions to failed & wakes parent!
+          const parentWakeCreated = yield* watch(
+            (event) => event.type === "run.created" && event.threadId === parentThreadId,
+          );
+          const parentWakeRunning = yield* turnRunning();
+          yield* orchestrator.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("ul-disarm-off"),
+            threadId: childThreadId,
+            limitRecovery: {
+              runId: childScripted.turn.runId,
+              resetAt,
+              autoResume: false,
+            },
+          });
+          yield* Fiber.join(parentWakeCreated);
+          yield* worker.drain();
+          yield* Fiber.join(parentWakeRunning);
+          yield* worker.drain();
+
+          const parentAfterDisarm = yield* orchestrator.getThreadProjection(parentThreadId);
+          assert.equal(parentAfterDisarm.subagents[0]?.status, "failed");
+          assert.isNull(parentAfterDisarm.subagents[0]?.usageLimit ?? null);
+          assert.isAbove(parentAfterDisarm.runs.length, 1);
+        }).pipe(Effect.provide(layerTest));
+      }).pipe(Effect.scoped),
   );
 });

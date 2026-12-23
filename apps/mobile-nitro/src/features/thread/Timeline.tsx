@@ -1885,7 +1885,12 @@ function Subagents({
             >
               {presentation.title}
             </Text>
-            <Text fontSize={12} color={theme.muted} numberOfLines={1} iosRenderer="label">
+            <Text
+              fontSize={12}
+              color={presentation.tone === "limited" ? theme.warning : theme.muted}
+              numberOfLines={1}
+              iosRenderer="label"
+            >
               {presentation.statusLabel}
             </Text>
             <SubagentStatusDot tone={presentation.tone} />

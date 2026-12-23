@@ -1,6 +1,7 @@
 import type {
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItemStatus,
+  OrchestrationV2UsageLimitInfo,
   OrchestrationProjectShell,
   ServerProvider,
   ProviderDriverKind,
@@ -10,6 +11,8 @@ import type {
 import {
   resolveSubagentMetadata,
   subagentCardPreview,
+  subagentUsageLimitResumeLabel,
+  usageLimitResumeAt,
 } from "@t3tools/client-runtime/state/subagent-display";
 import { formatSelectedEffort } from "@t3tools/client-runtime/state/thread-execution";
 import { resolveSelectableModel } from "@t3tools/shared/model";
@@ -21,14 +24,18 @@ import {
   CheckIcon,
   CircleDashedIcon,
   CircleXIcon,
+  ClockIcon,
   FolderIcon,
+  GaugeIcon,
   GitBranchIcon,
   TerminalIcon,
 } from "lucide-react";
 import { ThreadHoverCard } from "../ThreadHoverCard";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { useClientSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
+import { formatUpcomingTimestamp } from "~/timestampFormat";
 import { deriveProviderInstanceEntries, shouldShowInstanceBadge } from "../../providerInstances";
 
 export function SubagentTooltipContent(props: {
@@ -48,11 +55,13 @@ export function SubagentTooltipContent(props: {
   parentProject?: Pick<OrchestrationProjectShell, "workspaceRoot"> | undefined;
   childProject?: Pick<OrchestrationProjectShell, "id" | "title" | "workspaceRoot"> | undefined;
   status: OrchestrationV2TurnItemStatus;
+  usageLimit?: OrchestrationV2UsageLimitInfo | null | undefined;
   result?: string | null | undefined;
   progress?: string | null | undefined;
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const timestampFormat = useClientSettings((s) => s.timestampFormat);
   const childSelection =
     props.modelSelection ??
     (props.origin === "app_owned" ? props.childThread?.modelSelection : undefined);
@@ -123,14 +132,21 @@ export function SubagentTooltipContent(props: {
   const entry = entries.find((candidate) => candidate.instanceId === props.provider?.instanceId);
   const showInstanceBadge = entry !== undefined && shouldShowInstanceBadge(entry, entries);
   const working = ["running", "in_progress", "pending", "waiting"].includes(props.status);
+  const limited = props.status === "usage_limited";
   const failed = ["failed", "error"].includes(props.status);
-  const StatusIcon = working
-    ? CircleDashedIcon
-    : failed
-      ? CircleXIcon
-      : props.status === "completed"
-        ? CheckIcon
-        : CircleDashedIcon;
+  const resumeAt = limited ? usageLimitResumeAt(props.usageLimit) : null;
+  const formattedResumeAt = resumeAt
+    ? formatUpcomingTimestamp(resumeAt, timestampFormat, undefined, undefined, messages)
+    : null;
+  const StatusIcon = limited
+    ? GaugeIcon
+    : working
+      ? CircleDashedIcon
+      : failed
+        ? CircleXIcon
+        : props.status === "completed"
+          ? CheckIcon
+          : CircleDashedIcon;
   return (
     <ThreadHoverCard title={props.title}>
       <div className="flex min-w-0 items-center gap-2">
@@ -167,13 +183,15 @@ export function SubagentTooltipContent(props: {
         <span
           className={cn(
             "inline-flex items-center gap-1 rounded-sm font-medium capitalize",
-            working
-              ? "text-info"
-              : failed
-                ? "text-error"
-                : props.status === "completed"
-                  ? "text-success"
-                  : "text-muted-foreground",
+            limited
+              ? "text-warning-foreground"
+              : working
+                ? "text-info"
+                : failed
+                  ? "text-error"
+                  : props.status === "completed"
+                    ? "text-success"
+                    : "text-muted-foreground",
           )}
         >
           <StatusIcon aria-hidden className="size-3 shrink-0" />
@@ -185,18 +203,28 @@ export function SubagentTooltipContent(props: {
                 ? gt({ context: "subagent status" })`running`
                 : props.status === "waiting"
                   ? gt({ context: "subagent status" })`waiting`
-                  : props.status === "completed"
-                    ? gt({ context: "subagent status" })`completed`
-                    : props.status === "failed"
-                      ? gt({ context: "subagent status" })`failed`
-                      : props.status === "cancelled"
-                        ? gt({ context: "subagent status" })`cancelled`
-                        : props.status === "interrupted"
-                          ? gt({ context: "subagent status" })`interrupted`
-                          : (props.status as string).replaceAll("_", " ")}
+                  : props.status === "usage_limited"
+                    ? gt({ context: "subagent status" })`usage limited`
+                    : props.status === "completed"
+                      ? gt({ context: "subagent status" })`completed`
+                      : props.status === "failed"
+                        ? gt({ context: "subagent status" })`failed`
+                        : props.status === "cancelled"
+                          ? gt({ context: "subagent status" })`cancelled`
+                          : props.status === "interrupted"
+                            ? gt({ context: "subagent status" })`interrupted`
+                            : (props.status as string).replaceAll("_", " ")}
         </span>
         {props.elapsed}
       </div>
+      {formattedResumeAt !== null ? (
+        <div className="flex min-w-0 items-center gap-2 text-warning-foreground">
+          <ClockIcon aria-hidden className="size-3 shrink-0" />
+          <span className="min-w-0 truncate">
+            {subagentUsageLimitResumeLabel(formattedResumeAt, messages)}
+          </span>
+        </div>
+      ) : null}
       {metadata.map(({ label, value }, index) => {
         const Icon =
           props.childThread?.branch && !(hasProjectRow && index === 0) ? GitBranchIcon : FolderIcon;

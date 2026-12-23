@@ -61,10 +61,13 @@ function limitRecoveryScheduleState(
   >,
 ) {
   // The server refuses recovery changes while a request is pending.
+  const hasProxyRecovery =
+    Boolean(props.proxyRecoveryId) ||
+    (props.recovery?.runId === props.runId && props.recovery.source === "cliproxy");
   const canSchedule =
     !props.settled &&
     !props.requestPending &&
-    (Boolean(props.proxyRecoveryId) ||
+    (hasProxyRecovery ||
       (props.resetAt !== null && Date.parse(props.resetAt) > Date.parse(props.stoppedAt)));
   const resumes =
     canSchedule &&
@@ -123,7 +126,8 @@ function usageLimitRecoveryBannerItem(
           : resetPassed
             ? resolve(msg`Reset ${{ time: formattedTime }}`)
             : resolve(msg`Resets ${{ time: formattedTime }}`)
-        : props.proxyRecoveryId
+        : props.proxyRecoveryId ||
+            (props.recovery?.runId === runId && props.recovery.source === "cliproxy")
           ? resolve(msg("Waiting for provider availability"))
           : resolve(msg("Reset time unavailable; retry manually"));
   if (!chatGptLimit) {
@@ -187,8 +191,11 @@ function RecoveryActions({
   const resetPassed = useDeadlinePassed(resetAt === null ? null : Date.parse(resetAt));
   const snoozed =
     limitRecoveryOwnsSnooze({ runId, resetAt, recovery, snoozedUntil }) && !resetPassed;
+  const hasProxyRecovery =
+    Boolean(proxyRecoveryId) || (recovery?.runId === runId && recovery.source === "cliproxy");
+  const matchedRecovery = recovery?.runId === runId ? recovery : null;
   async function toggle(action: "resume" | "snooze") {
-    if (resetAt === null && (!proxyRecoveryId || action === "snooze")) return;
+    if (resetAt === null && (!hasProxyRecovery || action === "snooze")) return;
     if (action === "snooze" && resetAt !== null && !snoozed && Date.parse(resetAt) <= Date.now()) {
       toastManager.add({
         type: "error",
@@ -205,6 +212,10 @@ function RecoveryActions({
         runId,
         resetAt,
         ...(proxyRecoveryId ? { proxyRecoveryId } : {}),
+        ...(matchedRecovery?.source !== undefined ? { source: matchedRecovery.source } : {}),
+        ...(matchedRecovery?.budgetBucket !== undefined
+          ? { budgetBucket: matchedRecovery.budgetBucket }
+          : {}),
         ...(action === "resume" ? { autoResume: !scheduled } : { snooze: !snoozed }),
       });
     } catch (cause) {
@@ -229,7 +240,7 @@ function RecoveryActions({
             ? gt`Cancel auto-resume`
             : resetPassed
               ? gt`Resume now`
-              : proxyRecoveryId
+              : hasProxyRecovery
                 ? gt`Resume when available`
                 : gt`Resume at reset`}
       </InlineButton>

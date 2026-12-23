@@ -61,9 +61,11 @@ function UsageLimitRecoveryCardContent(props: {
   const proxyRecoveryId = thread.runtime?.proxyRecoveryId;
   const nowMs = useNowAfter(thread.snoozedUntil ? Date.parse(thread.snoozedUntil) : null);
   const resetAt = threadLimitNoticeResetAt(thread, nowMs);
+  const matchedRecovery = recovery != null && recovery.runId === runId ? recovery : null;
+  const hasProxyRecovery = Boolean(proxyRecoveryId) || matchedRecovery?.source === "cliproxy";
   const canSchedule =
     thread.settledOverride !== "settled" &&
-    (Boolean(proxyRecoveryId) ||
+    (hasProxyRecovery ||
       (resetAt !== null &&
         Date.parse(resetAt) >
           Date.parse(
@@ -94,7 +96,9 @@ function UsageLimitRecoveryCardContent(props: {
     return null;
   const resumes = canSchedule && scheduled;
   const resumesUpcoming = resumes && !displayPassed;
-  const isRetry = resetAt !== (thread.runtime.usageLimitResetAt ?? null);
+  const isRetry =
+    matchedRecovery?.source !== "cliproxy" &&
+    resetAt !== (thread.runtime.usageLimitResetAt ?? null);
   const retryPending = displayPassed && isRetry;
   const shownAt = resumesUpcoming ? displayAt : resetAt;
   const resetDate = shownAt ? formatResetDate(shownAt) : null;
@@ -127,6 +131,10 @@ function UsageLimitRecoveryCardContent(props: {
           runId,
           resetAt,
           ...(proxyRecoveryId ? { proxyRecoveryId } : {}),
+          ...(matchedRecovery?.source !== undefined ? { source: matchedRecovery.source } : {}),
+          ...(matchedRecovery?.budgetBucket !== undefined
+            ? { budgetBucket: matchedRecovery.budgetBucket }
+            : {}),
           ...(action === "resume" ? { autoResume: !scheduled } : { snooze: !snoozed }),
         },
       },
@@ -183,7 +191,7 @@ function UsageLimitRecoveryCardContent(props: {
             : resetPassed
               ? m(msg`Usage limit reached. Reset ${{ date: resetDate }}.`)
               : m(msg`Usage limit reached. Resets ${{ date: resetDate }}.`)
-          : proxyRecoveryId
+          : hasProxyRecovery
             ? m(msg("Waiting for provider availability."))
             : m(
                 msg(
@@ -241,7 +249,7 @@ function UsageLimitRecoveryCardContent(props: {
                       ? m(msg("Cancel auto-resume"))
                       : resetPassed
                         ? m(msg("Resume now"))
-                        : proxyRecoveryId
+                        : hasProxyRecovery
                           ? m(msg("Resume when available"))
                           : m(msg("Resume at reset"))
                   }

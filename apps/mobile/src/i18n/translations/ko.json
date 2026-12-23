@@ -7600,10 +7600,14 @@
     ]
   ],
   "a70213a92747bc79": [["count"], "개 작업 중"],
+  "0f2b6eaef80ed06f": [["count"], "개 한도 도달"],
   "5cd31e4a180d5252": [["count"], "개 완료"],
   "b68af0dcf56ec1c2": [["count"], "개 실패"],
   "6b5f4968cdc321b8": [["count"], "개 중지됨"],
   "b0ae5317e8dcfc58": [["count"], "개 유휴"],
+  "46119b67f9a0235a": [["time"], "에 재개"],
+  "9d9ae0f46ac61032": ["사용량 한도 · ", ["time"], "에 재개"],
+  "7aaea3d4e704503f": "사용량 한도",
   "c9e7bc311a041f09": "프로젝트",
   "d842d00ea0b81447": "브랜치",
   "b92ed6e2a1ff7185": "워크트리",
@@ -7884,6 +7888,8 @@
       }
     ]
   ],
+  "67ce83f0ee22696e": "View name is required.",
+  "b3b880a0389e532e": ["A view named \"", ["name"], "\" already exists."],
   "45fefda8ed839d5d": "스레드를 동기화할 수 없습니다.",
   "da591440b6b0d949": "이전 활동을 불러올 수 없습니다.",
   "716d2957c562c136": "작업 기록이 변경되었습니다. 다시 불러오세요.",
@@ -11059,6 +11065,8 @@
   "52df2c66071357de": "프로젝트별 스레드 필터",
   "e0b74d6b4e32d3af": "스레드 필터 재설정",
   "f046283284b14165": "환경 설정을 엽니다",
+  "31ba305b345eb1ee": "View",
+  "ca630ba097d8cd55": "Manage views…",
   "c9490daa2b447b64": "초안을 삭제할까요?",
   "002002033d8524aa": ["“", ["title"], "”이(가) 제거됩니다."],
   "1abf6226cbbaa6cb": "삭제",
@@ -12132,6 +12140,11 @@
   "0014ce0aaf1bd68a": "읽기 전용",
   "048b8a737af895ac": "이 스레드에는 아직 아무것도 없습니다.",
   "d148218513d9950a": "Tailscale 네트워크처럼 해당 머신이 연결된 네트워크에 참여한 후 다시 시도하세요. 여기에서 계속 읽을 수 있습니다.",
+  "373d42a4d7abb436": ["Requeued while working. Jump to your last message: ", ["snippet"]],
+  "07d5863b93f9803a": "Requeued while working. Jump to your last message",
+  "3a5baa23c2462401": "Requeued while working",
+  "8c537b18e725c397": ["Last sent: “", ["snippet"], "”"],
+  "9183dc4d9a51aec8": "Jump to your last message",
   "182f9f0359f6e72d": [["denial"], " 계속하려면 이 스레드의 모드를 전환하세요."],
   "15fbf832826c8bb5": [["mode"], "(으)로 전환"],
   "191fbce0f977ee6b": "앱",
@@ -12424,6 +12437,10 @@
   "8f9d7e25b9257659": "오디오 다시 시도",
   "7304ce075cc49112": "오디오 재생",
   "470e06009bb38fb8": "사용할 수 없음 · 재생을 탭하여 다시 시도",
+  "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
+  "d8ed5b80fa889283": "Hide from view",
+  "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
+  "8425c287b1df9471": "Unhide from view",
   "b3aaece85b792759": "Markdown 이미지",
   "280c97ea2a4db41e": "이미지를 불러오는 중…",
   "ed052a9db03205a9": [["appName"], ", 스레드"],
@@ -12483,7 +12500,7 @@
   "7f2677966de2725a": [["label"], " 워크플로, ", ["status"]],
   "f59949f88261d67a": "워크플로를 접습니다",
   "b176915355b94aa1": "현재 단계를 엽니다",
-  "c61cc5c2f6e0f609": [
+  "fb810accb7015d16": [
     ["title"],
     " 단계, ",
     [
@@ -12492,6 +12509,7 @@
       {
         "completed": "완료됨",
         "failed": "실패",
+        "limited": "사용량 한도",
         "other": "대기 중",
         "stopped": "중지됨",
         "working": "작업 중"
@@ -12501,7 +12519,7 @@
     ["count"],
     "개 완료"
   ],
-  "214c1d6ba0c990d9": [
+  "46c26ef34789082c": [
     ["title"],
     " 단계, ",
     [
@@ -12510,6 +12528,7 @@
       {
         "completed": "완료됨",
         "failed": "실패",
+        "limited": "사용량 한도",
         "other": "대기 중",
         "stopped": "중지됨",
         "working": "작업 중"
@@ -12605,6 +12624,32 @@
   ],
   "212c7a5ff1b4dcb4": "정리된 스레드를 접습니다.",
   "09c38219cc596953": "정리된 스레드를 펼칩니다.",
+  "e6998174694df4fb": "Not Settled",
+  "0403a897ad6aad35": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " not settled thread"],
+        "other": [["count"], " not settled threads"]
+      }
+    ]
+  ],
+  "70e559837b708653": "Collapses the not settled threads.",
+  "c22606b3bf9dc40b": "Expands the not settled threads.",
+  "484712e66df5b34e": "Hidden",
+  "c3ab6b10bfd4d0de": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " hidden thread"],
+        "other": [["count"], " hidden threads"]
+      }
+    ]
+  ],
+  "bdf094b13f693010": "Collapses the hidden threads.",
+  "c05ce0e4ca4a36fb": "Expands the hidden threads.",
   "e7de49df44a55333": "삭제",
   "4eee0e126aaba815": "깨어남 알림 닫기",
   "2901319785f41e37": [["title"], " 삭제"],
@@ -12932,6 +12977,26 @@
   ],
   "627b14be9aa10437": "기기에 보기를 저장할 수 없습니다. 다시 시도하세요.",
   "2e6d340986340a5d": [["list"], ", 목록 전환"],
+  "8a3b77f5ea3eb3f7": "Views",
+  "7378c92b0b068105": "New view",
+  "e01f0725d2458f6d": [["count"], " selected projects"],
+  "3245c3d5a462059a": ["Edit ", ["name"]],
+  "4b0fafe07373b407": "Edit view",
+  "b069e91a0e1220d2": "e.g. Inbox, Reviews",
+  "01b7b4768d977681": "Separate",
+  "5562b0ce6bd24a2b": "Inherit from default",
+  "05283673f2b137f4": "Same as default",
+  "e42fd25c651cf773": "Disabled",
+  "76794da30548a51e": "Mailbox",
+  "1e0661dab20da804": "Mailbox mode",
+  "f41d63f1a0c539cd": "Order by unread / waiting on you, auto-advance on send, collapse read into Not Settled.",
+  "489785512b47b86d": "Projects (empty = all projects)",
+  "90f0cca7e2165eed": "No projects available",
+  "f68dcb9719f7540b": "Pins",
+  "051c299faaea96d1": "Groups",
+  "0e664591e303e30b": "Working threads",
+  "86994e44d6b6624f": "Pinned threads",
+  "a7e2554c47b04d38": "Delete view",
   "90ad2e9842897efe": "스레드",
   "f90f0350d232b28f": "스레드 필터",
   "f1f93588e6aae8ba": "스레드 목록 옵션",
@@ -12940,6 +13005,7 @@
   "32dfb3ede9a2a65f": "탐색 탭 편집",
   "abea4309fea8f0d0": "탐색",
   "a7d580b66c9dff55": [["product"], ", ", ["title"]],
+  "908ee0ad3ef214d4": "Long-press to switch thread views",
   "d818bb7d6e141dec": "스레드",
   "266afba0a5935799": "PR",
   "d25bb6870d32fe56": [

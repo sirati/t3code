@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   nextWorkflowSelection,
   orderAgentsSheetRows,
+  resolveSubagentRowPresentation,
   type WorkflowRailItem,
 } from "./threadAgentsPresentation.ts";
 
@@ -20,17 +21,42 @@ describe("orderAgentsSheetRows", () => {
       { id: "run-1", status: "running" as const },
       { id: "fail-1", status: "failed" as const },
       { id: "wait-1", status: "waiting" as const },
+      { id: "limited-1", status: "usage_limited" as const },
       { id: "pend-1", status: "pending" as const },
       { id: "done-2", status: "completed" as const },
     ];
     expect(orderAgentsSheetRows(rows).map((row) => row.id)).toEqual([
       "run-1",
       "wait-1",
+      "limited-1",
       "pend-1",
       "done-1",
       "fail-1",
       "done-2",
     ]);
+  });
+});
+
+describe("resolveSubagentRowPresentation (usage_limited)", () => {
+  it("presents usage_limited with limited tone and resume ETA", () => {
+    const row = resolveSubagentRowPresentation({
+      title: "Worker",
+      prompt: "Run checks",
+      status: "usage_limited",
+      result: null,
+      childThreadId: "thread-child" as never,
+      usageLimit: {
+        resumeAt: "2026-12-23T18:30:00.000Z",
+        resetsAt: "2026-12-23T18:30:00.000Z",
+        source: "cliproxy",
+        reason: "Usage limit reached.",
+        providerInstanceId: "antigravity" as never,
+        model: "gemini-4-neon",
+      },
+    });
+    expect(row.tone).toBe("limited");
+    expect(row.live).toBe(true);
+    expect(row.statusLabel).toMatch(/^Usage limited · Resumes /);
   });
 });
 

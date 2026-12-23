@@ -3,6 +3,7 @@ import { graphemePrefix } from "@t3tools/shared/graphemes";
 import {
   CommandId,
   ProviderDriverKind,
+  type ProviderInstanceId,
   type RunId,
   idleCompactionOf,
   isProviderAvailable,
@@ -10,6 +11,7 @@ import {
   type ModelSelection,
   NodeId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+  ORCHESTRATOR_MCP_USAGE_LIMITED_TASK_NEXT,
   TurnItemId,
   type OrchestrationV2ForceStopThreadResult,
   type OrchestrationV2Run,
@@ -18,6 +20,7 @@ import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2UsageLimitInfo,
   OrchestratorMcpFailure,
   type OrchestratorMcpCapabilitiesInput,
   type OrchestratorMcpCapabilitiesResult,
@@ -71,6 +74,7 @@ import {
   scheduledTaskThreadMode,
   type ServerProvider,
   type ServerProviderModel,
+  type ServerSettings as ServerSettingsValue,
   ThreadId,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
@@ -82,7 +86,11 @@ import {
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  buildUsageLimitInfo,
+  latestRootProviderFailure,
+  runRanAfter,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveModelFavoriteSlug } from "@t3tools/shared/serverSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -747,6 +755,7 @@ function endsTaskWait(result: OrchestratorMcpDelegateTaskResult): boolean {
   return (
     result.hasPendingQuestion ||
     result.pendingApproval !== null ||
+    result.workState === "usage_limited" ||
     isTerminalTaskStatus(result.status)
   );
 }
@@ -1125,10 +1134,52 @@ function threadPullRequests(
 // Awaited background work keeps a thread live after its turn ends, as auto-settle and the sidebar treat it.
 function threadStatus(shell: OrchestrationV2ThreadShell): OrchestratorMcpThreadListItem["status"] {
   if (shell.activityRunStatus != null) return shell.activityRunStatus;
-  if (shell.status === "failed") return shell.status;
+  if (shell.status === "failed") {
+    return shell.lastErrorClass === "usage_limit" ? "usage_limited" : shell.status;
+  }
   return backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks ?? [])
     ? "waiting"
     : shell.status;
+}
+
+function resolveProviderDriver(
+  instanceId: ProviderInstanceId,
+  settings: Pick<ServerSettingsValue, "providerInstances">,
+): ProviderDriverKind | undefined {
+  const configured = settings.providerInstances[instanceId]?.driver;
+  if (configured !== undefined) return configured;
+  if (instanceId === "claudeAgent" || instanceId === "codex" || instanceId === "antigravity") {
+    return ProviderDriverKind.make(instanceId);
+  }
+  return undefined;
+}
+
+function shellUsageLimitInfo(
+  shell: OrchestrationV2ThreadShell,
+  nowMs: number,
+  settings: Pick<ServerSettingsValue, "autoResumeLimitedThreads" | "providerInstances">,
+): OrchestrationV2UsageLimitInfo | undefined {
+  if (
+    shell.activityRunStatus != null ||
+    shell.status !== "failed" ||
+    shell.lastErrorClass !== "usage_limit"
+  ) {
+    return undefined;
+  }
+  return buildUsageLimitInfo({
+    runId: shell.latestRunId,
+    resetAt: shell.usageLimitResetAt ?? null,
+    stoppedAtMs: DateTime.toEpochMillis(shell.updatedAt),
+    recovery: shell.limitRecovery ?? null,
+    snoozedUntilMs: shell.snoozedUntil != null ? DateTime.toEpochMillis(shell.snoozedUntil) : null,
+    nowMs,
+    autoResumeEnabled: settings.autoResumeLimitedThreads,
+    reason: shell.lastError,
+    providerInstanceId: shell.modelSelection.instanceId,
+    model: shell.modelSelection.model,
+    driver: resolveProviderDriver(shell.modelSelection.instanceId, settings),
+    proxyRecoveryId: shell.proxyRecoveryId ?? null,
+  });
 }
 
 const LIVE_LISTED_THREAD_STATUSES: ReadonlySet<OrchestratorMcpThreadListItem["status"]> = new Set([
@@ -1143,7 +1194,9 @@ function listItemFromShell(
   scope: McpInvocationScope,
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
+  settings: Pick<ServerSettingsValue, "autoResumeLimitedThreads" | "providerInstances">,
 ): OrchestratorMcpThreadListItem {
+  const usageLimit = shellUsageLimitInfo(shell, nowMs, settings);
   return {
     threadId: shell.id,
     projectId: shell.projectId,
@@ -1152,6 +1205,7 @@ function listItemFromShell(
     createdBy: shell.createdBy,
     creationSource: shell.creationSource,
     status: threadStatus(shell),
+    ...(usageLimit === undefined ? {} : { usageLimit }),
     latestRunId: shell.latestRunId,
     providerInstanceId: shell.modelSelection.instanceId,
     model: shell.modelSelection.model,
@@ -1213,10 +1267,12 @@ function threadDetail(
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
   firstPage: boolean,
+  settings: Pick<ServerSettingsValue, "autoResumeLimitedThreads" | "providerInstances">,
 ): OrchestratorMcpThreadDetail {
   const pendingQuestionRequestIds = liveQuestionRequestIds(projection);
   const backgroundWork = threadBackgroundWork(shell);
   const pendingBackgroundTasks = backgroundWork.pendingBackgroundTasks ?? [];
+  const usageLimit = shellUsageLimitInfo(shell, nowMs, settings);
   return {
     threadId: projection.thread.id,
     projectId: projection.thread.projectId,
@@ -1225,6 +1281,7 @@ function threadDetail(
     createdBy: projection.thread.createdBy,
     creationSource: projection.thread.creationSource,
     status: threadStatus(shell),
+    ...(usageLimit === undefined ? {} : { usageLimit }),
     latestRunId: shell.latestRunId,
     activeRunId: detailActiveRunId(shell, projection),
     providerInstanceId: projection.thread.modelSelection.instanceId,
@@ -1285,14 +1342,40 @@ function runExecutedModel(
 }
 
 function threadRun(
-  projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "providerTurns">,
   run: OrchestrationV2Run,
+  errorItems: ReadonlyArray<OrchestrationV2TurnItem>,
+  latestRunId: RunId | null,
+  nowMs: number,
+  settings: Pick<ServerSettingsValue, "autoResumeLimitedThreads" | "providerInstances">,
 ): OrchestratorMcpThreadRun {
   const executedModel = runExecutedModel(projection, run);
+  const failure = run.status === "failed" ? latestRootProviderFailure(run, errorItems) : null;
+  const usageLimit =
+    run.status === "failed" && failure?.class === "usage_limit"
+      ? buildUsageLimitInfo({
+          runId: run.id,
+          resetAt: failure.resetAt ?? null,
+          stoppedAtMs: DateTime.toEpochMillis(run.completedAt ?? run.requestedAt),
+          recovery: projection.thread.limitRecovery ?? null,
+          snoozedUntilMs:
+            projection.thread.snoozedUntil != null
+              ? DateTime.toEpochMillis(projection.thread.snoozedUntil)
+              : null,
+          nowMs,
+          autoResumeEnabled: run.id === latestRunId && settings.autoResumeLimitedThreads,
+          reason: failure.message,
+          providerInstanceId: run.modelSelection.instanceId,
+          model: run.modelSelection.model,
+          driver: resolveProviderDriver(run.modelSelection.instanceId, settings),
+          proxyRecoveryId: failure.proxyRecoveryId ?? null,
+        })
+      : undefined;
   return {
     runId: run.id,
     ordinal: run.ordinal,
-    status: run.status,
+    status: usageLimit !== undefined ? "usage_limited" : run.status,
+    ...(usageLimit === undefined ? {} : { usageLimit }),
     providerInstanceId: run.modelSelection.instanceId,
     model: run.modelSelection.model,
     ...(executedModel === null ? {} : { executedModel }),
@@ -2262,7 +2345,16 @@ const make = Effect.gen(function* () {
           : delegatedTaskAwaitsWork(followupRuns, childControls)
             ? "waiting_for_children"
             : "result_available";
+    const usageLimit =
+      task.result === null &&
+      taskWorkState === "result_available" &&
+      task.cancelledRunId === undefined
+        ? yield* threadManagement
+            .delegatedTaskUsageLimit(task.childThreadId, childRun?.delegatedTaskId)
+            .pipe(Effect.mapError(threadManagementFailure))
+        : null;
     const heldForRestart =
+      usageLimit === null &&
       task.result === null &&
       taskWorkState === "result_available" &&
       (yield* threadManagement
@@ -2271,10 +2363,16 @@ const make = Effect.gen(function* () {
     const terminalRun = latestTerminalResultRun(
       childControls,
       childRun,
-      heldForRestart ? taskResultRun : undefined,
+      usageLimit !== null || heldForRestart ? taskResultRun : undefined,
     );
     const workState =
-      task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
+      task.result !== null
+        ? "result_available"
+        : usageLimit !== null
+          ? "usage_limited"
+          : heldForRestart
+            ? "working"
+            : taskWorkState;
     const runStatus = taskStatusForRun(taskResultRun ?? childRun);
     const status =
       task.result !== null
@@ -2286,14 +2384,16 @@ const make = Effect.gen(function* () {
               ? { status: task.status }
               : childRun,
           )
-        : workState === "result_available"
-          ? // A cancelled task's finished turn settles it as interrupted.
-            task.cancelledRunId !== undefined && runStatus === "completed"
-            ? "interrupted"
-            : runStatus
-          : runStatus === "queued" || runStatus === "starting"
-            ? runStatus
-            : "running";
+        : workState === "usage_limited"
+          ? "usage_limited"
+          : workState === "result_available"
+            ? // A cancelled task's finished turn settles it as interrupted.
+              task.cancelledRunId !== undefined && runStatus === "completed"
+              ? "interrupted"
+              : runStatus
+            : runStatus === "queued" || runStatus === "starting"
+              ? runStatus
+              : "running";
     // Fetch assistant transcript records only when deriving an unstored result or a distinct follow-up summary.
     const summaryRun =
       task.result === null && isTerminalTaskStatus(status) ? taskResultRun : undefined;
@@ -2377,6 +2477,7 @@ const make = Effect.gen(function* () {
       childNodeId: task.id,
       status,
       workState,
+      ...(usageLimit === null ? {} : { usageLimit }),
       hasPendingChildRuns: hasPendingChildRuns(childControls, childRun),
       providerInstanceId: modelSelection.instanceId,
       model: modelSelection.model,
@@ -2407,9 +2508,13 @@ const make = Effect.gen(function* () {
       waitTimedOut,
     } satisfies OrchestratorMcpDelegateTaskResult;
     const response: OrchestratorMcpDelegateTaskResult =
-      endsTaskWait(result) || task.completionDelivery?.state === "disposed"
-        ? result
-        : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
+      result.workState === "usage_limited"
+        ? task.completionDelivery?.state === "disposed"
+          ? result
+          : { ...result, next: ORCHESTRATOR_MCP_USAGE_LIMITED_TASK_NEXT }
+        : endsTaskWait(result) || task.completionDelivery?.state === "disposed"
+          ? result
+          : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
     if (
       acknowledgeTerminal &&
       isTerminalTaskStatus(status) &&
@@ -2521,9 +2626,11 @@ const make = Effect.gen(function* () {
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     const status: OrchestratorMcpDelegateTaskResult["status"] =
       task.result === null
-        ? (yield* remoteDelegation.runStatus(scope, task)) === "starting"
-          ? "starting"
-          : "running"
+        ? task.status === "usage_limited"
+          ? "usage_limited"
+          : (yield* remoteDelegation.runStatus(scope, task)) === "starting"
+            ? "starting"
+            : "running"
         : task.status === "completed" ||
             task.status === "failed" ||
             task.status === "cancelled" ||
@@ -2576,7 +2683,11 @@ const make = Effect.gen(function* () {
       childRunId: null,
       childNodeId: task.id,
       status,
-      workState: terminal ? "result_available" : "working",
+      workState:
+        status === "usage_limited" ? "usage_limited" : terminal ? "result_available" : "working",
+      ...(status === "usage_limited" && task.usageLimit != null
+        ? { usageLimit: task.usageLimit }
+        : {}),
       hasPendingChildRuns: false,
       providerInstanceId: task.providerInstanceId,
       model: task.model,
@@ -3773,6 +3884,7 @@ const make = Effect.gen(function* () {
       const child = yield* loadThreadRecords(childThreadId, ["runs"]);
       if (
         current.workState !== "waiting_for_children" &&
+        current.workState !== "usage_limited" &&
         ThreadManagementService.latestActiveRun(child) === undefined &&
         !child.runs.some(
           (run) =>
@@ -4377,7 +4489,8 @@ const make = Effect.gen(function* () {
         counted = page;
       }
       const currentThreadId = parent?.thread.id ?? null;
-      const rows = page.map((shell) => listItemFromShell(scope, shell, nowMs));
+      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const rows = page.map((shell) => listItemFromShell(scope, shell, nowMs, settings));
       const kept = threadListRowsWithinBudget({ projectId, currentThreadId, total }, rows);
       // A page cut short for size resumes at the first thread left out.
       const leftOut = page.at(kept);
@@ -4540,23 +4653,41 @@ const make = Effect.gen(function* () {
               totalForkCount: listedForks.totalCount,
             }
           : {};
+      const nowMs = yield* Clock.currentTimeMillis;
+      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       const thread = threadDetail(
         scope,
         target,
         runCount,
         timeline.totalItems,
         shell,
-        yield* Clock.currentTimeMillis,
+        nowMs,
         firstPage,
+        settings,
       );
       const effectiveRunLimit = input.runLimit ?? (firstPage ? DEFAULT_THREAD_RUN_LIMIT : 0);
-      const recentRuns =
+      const recentRunRecords =
         effectiveRunLimit === 0
           ? []
           : target.runs
               .toSorted((left, right) => right.ordinal - left.ordinal)
-              .slice(0, effectiveRunLimit)
-              .map((run) => threadRun(target, run));
+              .slice(0, effectiveRunLimit);
+      const failedRecentRunIds = recentRunRecords.flatMap((run) =>
+        run.status === "failed" ? [run.id] : [],
+      );
+      const recentRunErrorItems =
+        failedRecentRunIds.length === 0
+          ? []
+          : (yield* threadManagement
+              .getThreadRecords(shell.id, ["turnItems"], {
+                turnItemTypes: ["error"],
+                turnItemStatuses: ["failed"],
+                turnItemRunIds: failedRecentRunIds,
+              })
+              .pipe(Effect.mapError(threadManagementFailure))).turnItems;
+      const recentRuns = recentRunRecords.map((run) =>
+        threadRun(target, run, recentRunErrorItems, shell.latestRunId, nowMs, settings),
+      );
       const { items, start } = timelineItemsWithinBudget(
         {
           thread,
@@ -4748,7 +4879,15 @@ const make = Effect.gen(function* () {
           ...(input.untilOutput === true ? { untilOutput: true } : {}),
         })
         .pipe(Effect.mapError(threadManagementFailure));
-      const status = result.run === null ? "idle" : runOutcome(result.run);
+      const rawStatus = result.run === null ? "idle" : runOutcome(result.run);
+      const waitUsageLimit =
+        rawStatus === "failed" && result.run !== null
+          ? yield* threadManagement
+              .delegatedTaskUsageLimit(input.threadId, result.run.delegatedTaskId)
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
+      const status: OrchestratorMcpThreadWaitResult["status"] =
+        waitUsageLimit !== null ? "usage_limited" : rawStatus;
       // A task's first run carries no task id; the child's untagged runs continue that task
       // until it has a result.
       const taskId =
@@ -4783,6 +4922,7 @@ const make = Effect.gen(function* () {
         threadId: input.threadId,
         runId: result.run?.id ?? null,
         status,
+        ...(waitUsageLimit === null ? {} : { usageLimit: waitUsageLimit }),
         ...(result.pendingQuestionRequestIds === undefined
           ? {}
           : { pendingQuestionRequestIds: result.pendingQuestionRequestIds }),

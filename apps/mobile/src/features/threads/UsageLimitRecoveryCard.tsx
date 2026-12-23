@@ -43,9 +43,11 @@ export function UsageLimitRecoveryCard({
   const proxyRecoveryId = thread.runtime?.proxyRecoveryId;
   const nowMs = useNowAfter(thread.snoozedUntil ? Date.parse(thread.snoozedUntil) : null);
   const resetAt = threadLimitNoticeResetAt(thread, nowMs);
+  const matchedRecovery = recovery != null && recovery.runId === runId ? recovery : null;
+  const hasProxyRecovery = Boolean(proxyRecoveryId) || matchedRecovery?.source === "cliproxy";
   const canSchedule =
     thread.settledOverride !== "settled" &&
-    (Boolean(proxyRecoveryId) ||
+    (hasProxyRecovery ||
       (resetAt !== null &&
         Date.parse(resetAt) >
           Date.parse(
@@ -78,7 +80,9 @@ export function UsageLimitRecoveryCard({
     return null;
   const resumes = canSchedule && scheduled;
   const resumesUpcoming = resumes && !displayPassed;
-  const isRetry = resetAt !== (thread.runtime.usageLimitResetAt ?? null);
+  const isRetry =
+    matchedRecovery?.source !== "cliproxy" &&
+    resetAt !== (thread.runtime.usageLimitResetAt ?? null);
   const retryPending = displayPassed && isRetry;
   const shownAt = resumesUpcoming ? displayAt : resetAt;
   const resetDate = shownAt
@@ -121,6 +125,10 @@ export function UsageLimitRecoveryCard({
           runId,
           resetAt,
           ...(proxyRecoveryId ? { proxyRecoveryId } : {}),
+          ...(matchedRecovery?.source !== undefined ? { source: matchedRecovery.source } : {}),
+          ...(matchedRecovery?.budgetBucket !== undefined
+            ? { budgetBucket: matchedRecovery.budgetBucket }
+            : {}),
           ...(action === "resume" ? { autoResume: !scheduled } : { snooze: !snoozed }),
         },
       },
@@ -197,7 +205,7 @@ export function UsageLimitRecoveryCard({
                     : resetPassed
                       ? gt`Usage limit reached. Reset ${{ date: resetDate }}.`
                       : gt`Usage limit reached. Resets ${{ date: resetDate }}.`
-                  : proxyRecoveryId
+                  : hasProxyRecovery
                     ? gt`Waiting for provider availability.`
                     : gt`Usage limit reached. The provider did not report a reset time. Retry manually when your limit is available.`}
         </Text>
@@ -223,7 +231,7 @@ export function UsageLimitRecoveryCard({
                       ? gt`Cancel auto-resume`
                       : resetPassed
                         ? gt`Resume now`
-                        : proxyRecoveryId
+                        : hasProxyRecovery
                           ? gt`Resume when available`
                           : gt`Resume at reset`
                   }

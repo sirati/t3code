@@ -44,6 +44,7 @@ const NO_THREAD_SHELL_ATOM = Atom.make<EnvironmentThreadShell | null>(null);
 
 const RAIL_ICON: Record<WorkflowRailTone, string> = {
   working: "circle.inset.filled",
+  limited: "clock",
   completed: "checkmark.circle.fill",
   failed: "xmark.circle.fill",
   stopped: "circle",
@@ -115,7 +116,7 @@ export function ThreadWorkflowGroup(props: {
           >
             {rail.map((item) => {
               const count =
-                item.tone === "working" || item.tone === "failed"
+                item.tone === "working" || item.tone === "limited" || item.tone === "failed"
                   ? `${item.completedCount}/${item.members.length}`
                   : null;
               const isSelected = item.key === selected;
@@ -226,6 +227,7 @@ function WorkflowMemberRow(props: {
       title: member.title,
       prompt: "",
       status: member.status,
+      usageLimit: member.usageLimit,
       result: null,
       childThreadId: threadId,
     },
@@ -249,7 +251,7 @@ function WorkflowMemberRow(props: {
           <MetaText medium color={toneColor(theme, presentation.tone)}>
             {presentation.statusLabel}
           </MetaText>
-          {member.cached ? (
+          {member.status === "usage_limited" ? null : member.cached ? (
             <>
               <MetaSeparator />
               <MetaText>{workflowMemberCachedLabel(m)}</MetaText>

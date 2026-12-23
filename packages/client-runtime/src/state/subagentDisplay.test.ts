@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  formatCompactUsageLimitEta,
   subagentCardDetail,
   subagentCardPreview,
   subagentDetailPreview,
+  subagentGroupSummary,
+  subagentUsageLimitedStatusLabel,
+  summarizeSubagentStatuses,
 } from "./subagentDisplay.js";
 
 describe("subagentDetailPreview", () => {
@@ -60,5 +64,27 @@ describe("subagent card text", () => {
     const result = "Child task ended with status completed";
     expect(subagentCardDetail(result)).toBeNull();
     expect(subagentCardPreview({ status: "completed", result })).toBeNull();
+  });
+});
+
+describe("usage-limited subagent display", () => {
+  it("treats usage_limited subagents as active rather than failed and summarizes their count", () => {
+    const summary = subagentGroupSummary([{ status: "usage_limited" }, { status: "completed" }]);
+    expect(summary.active).toBe(true);
+    expect(summary.failed).toBe(false);
+    expect(summarizeSubagentStatuses(["running", "usage_limited", "completed", "failed"])).toBe(
+      "1 working · 1 limited · 1 done · 1 failed",
+    );
+  });
+
+  it("formats compact resume ETAs and fallback status labels", () => {
+    const sameDay = formatCompactUsageLimitEta(
+      "2026-12-23T18:30:00.000Z",
+      Date.parse("2026-12-23T16:00:00.000Z"),
+      "en-US",
+    );
+    expect(sameDay).not.toBeNull();
+    expect(subagentUsageLimitedStatusLabel(sameDay)).toBe(`Usage limited · Resumes ${sameDay}`);
+    expect(subagentUsageLimitedStatusLabel(null)).toBe("Usage limited");
   });
 });

@@ -13,6 +13,7 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
+  UsageLimitSourceId,
   type AntigravitySettings,
   type ProviderInstallState,
   type ServerProvider,
@@ -59,7 +60,10 @@ import { AntigravityDriver } from "./AntigravityDriver.ts";
 import { DevShellEnvironment } from "../DevShellEnvironment.ts";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
-import { CliproxySessionAffinityLookup } from "../../usage/cliproxyApi.ts";
+import {
+  CliproxyProviderModelsFetch,
+  CliproxySessionAffinityLookup,
+} from "../../usage/cliproxyApi.ts";
 
 const hostPlatform = HostProcess.Platform.defaultValue();
 const windowsHost = hostPlatform === "win32";
@@ -1890,6 +1894,125 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
 
           yield* h.assertClosed;
         }).pipe(Effect.provide(affinityLayer));
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "merges CLIProxyAPI aggregated antigravity models on refresh and skips CLIProxyAPI for direct Google or API-key auth",
+    () =>
+      Effect.gen(function* () {
+        const fetchedUrls: Array<string> = [];
+        const mockFetch: typeof fetch = async (input, init) => {
+          const url = String(input);
+          fetchedUrls.push(url);
+          expect((init?.headers as Record<string, string> | undefined)?.Authorization).toBe(
+            "Bearer test-cliproxy-key",
+          );
+          return Response.json({
+            provider: "antigravity",
+            observed_at: "2026-12-23T16:10:00Z",
+            credentials_total: 4,
+            credentials_enabled: 4,
+            tiers: ["free-tier", "g1-pro-tier"],
+            models: [
+              {
+                id: "gemini-4-neon-high",
+                display_name: "Gemini 4 Neon (High)",
+                bucket: "gemini-weekly",
+                available: true,
+                supporting_credentials: 3,
+                available_credentials: 2,
+                tiers: ["g1-pro-tier"],
+                free_tier_supported: false,
+              },
+              {
+                id: "gemini-4-neon-xhigh",
+                display_name: "Gemini 4 Neon (Extra High)",
+                bucket: "gemini-weekly",
+                available: true,
+                supporting_credentials: 3,
+                available_credentials: 2,
+                tiers: ["g1-pro-tier"],
+                free_tier_supported: false,
+              },
+              {
+                id: "claude-opus-5-5-high",
+                display_name: "Claude Opus 5.5 (High)",
+                bucket: "3p-weekly",
+                available: true,
+                supporting_credentials: 3,
+                available_credentials: 3,
+                tiers: ["g1-pro-tier"],
+                free_tier_supported: false,
+              },
+            ],
+          });
+        };
+
+        const sourceId = UsageLimitSourceId.make("cliproxy-local");
+        const settingsService = yield* ServerSettings.ServerSettingsService;
+        yield* settingsService.updateSettings({
+          usageLimitSources: {
+            [sourceId]: {
+              kind: "cliproxy",
+              url: "http://127.0.0.1:8317",
+              managementKey: "test-cliproxy-key",
+              enabled: true,
+            },
+          },
+        });
+
+        const h = yield* makeHarness({
+          environment: [{ name: "CLOUD_CODE_URL", value: "http://127.0.0.1:8317/agy/test-inst" }],
+        }).pipe(Effect.provideService(CliproxyProviderModelsFetch, mockFetch));
+
+        yield* h.refresh();
+        const snapshot = yield* h.instance.snapshot.getSnapshot;
+        expect(fetchedUrls.length).toBeGreaterThan(0);
+        expect(
+          fetchedUrls.every(
+            (url) =>
+              url === "http://127.0.0.1:8317/v8/management/routing/providers/antigravity/models",
+          ),
+        ).toBe(true);
+        const slugs = snapshot.models.map((m) => m.slug);
+        expect(slugs).toContain("gemini-4-neon");
+        expect(slugs).toContain("claude-opus-5-5");
+        expect(slugs).not.toContain("gemini-4-neon-high");
+        expect(slugs).not.toContain("gemini-4-neon-xhigh");
+        expect(
+          snapshot.models.find((m) => m.slug === "gemini-4-neon")?.capabilities
+            ?.optionDescriptors?.[0],
+        ).toMatchObject({
+          id: "thought_level",
+          role: "reasoning",
+          currentValue: "high",
+          options: [
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra High" },
+          ],
+        });
+        yield* h.assertClosed;
+
+        // Direct Google CLOUD_CODE_URL and gemini-api-key instances must never query CLIProxyAPI models.
+        const countAfterRelay = fetchedUrls.length;
+        const directGoogle = yield* makeHarness({
+          environment: [{ name: "CLOUD_CODE_URL", value: "https://cloudcode-pa.googleapis.com" }],
+        }).pipe(Effect.provideService(CliproxyProviderModelsFetch, mockFetch));
+        yield* directGoogle.refresh();
+        expect(fetchedUrls.length).toBe(countAfterRelay);
+        yield* directGoogle.assertClosed;
+
+        const apiKeyInstance = yield* makeHarness({
+          config: { authMethod: "gemini-api-key", apiKey: "test-api-key" },
+        }).pipe(Effect.provideService(CliproxyProviderModelsFetch, mockFetch));
+        yield* apiKeyInstance.refresh();
+        expect(fetchedUrls.length).toBe(countAfterRelay);
+        yield* apiKeyInstance.assertClosed;
+
+        yield* settingsService.updateSettings({
+          usageLimitSources: { [sourceId]: null },
+        });
       }),
   );
 });

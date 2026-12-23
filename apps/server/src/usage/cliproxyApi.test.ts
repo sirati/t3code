@@ -7,11 +7,18 @@ import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 
 import {
+  CliproxyProviderModelsFetch,
   CliproxySessionAffinityFetch,
+  cliproxyEndpointMatchesSource,
+  fetchCliproxyProviderModels,
+  fetchCliproxyProviderModelsFromSettings,
+  isConfiguredCliproxyEndpoint,
   lookupCliproxySessionAffinity,
   lookupCliproxySessionAffinityFromSettings,
   makeCliproxyApi,
 } from "./cliproxyApi.ts";
+import { SecretProviderId, SecretReference } from "@t3tools/contracts";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 
 const config = {
   kind: "cliproxy",
@@ -832,4 +839,277 @@ describe("CLIProxyAPI built-in management API", () => {
       ]);
     }),
   );
+
+  it.effect(
+    "fetches aggregated per-provider models with URL normalization, secret resolution, and graceful fallback",
+    () =>
+      Effect.gen(function* () {
+        const seen: Array<{ readonly url: string; readonly auth: string | undefined }> = [];
+        const mockFetch: typeof fetch = async (input, init) => {
+          const url = String(input);
+          const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+          seen.push({ url, auth });
+          if (url.includes("/providers/antigravity/models") && url.includes("hub-ok")) {
+            return Response.json({
+              provider: "antigravity",
+              observed_at: "2026-12-23T16:10:00Z",
+              credentials_total: 6,
+              credentials_enabled: 6,
+              tiers: ["free-tier", "g1-pro-tier", "g1-ultra-tier"],
+              models: [
+                {
+                  id: "gemini-4-neon-high",
+                  display_name: "Gemini 4 Neon (High)",
+                  bucket: "gemini-weekly",
+                  available: true,
+                  retry_at: null,
+                  supporting_credentials: 5,
+                  available_credentials: 2,
+                  tiers: ["g1-pro-tier", "g1-ultra-tier"],
+                  free_tier_supported: false,
+                },
+                {
+                  id: "gemini-3.5-flash-lite",
+                  display_name: "Gemini 3.5 Flash Lite",
+                  bucket: "gemini-weekly",
+                  available: true,
+                  retry_at: null,
+                  supporting_credentials: 6,
+                  available_credentials: 6,
+                  tiers: ["free-tier", "g1-pro-tier", "g1-ultra-tier"],
+                  free_tier_supported: true,
+                },
+              ],
+            });
+          }
+          if (url.includes("hub-mismatch")) {
+            return Response.json({
+              provider: "claude",
+              models: [{ id: "claude-opus-5-6" }],
+            });
+          }
+          if (url.includes("hub-404")) return Response.json({}, { status: 404 });
+          if (url.includes("hub-503")) return Response.json({}, { status: 503 });
+          if (url.includes("hub-offline")) throw new TypeError("fetch failed");
+          return Response.json({ invalid: true }, { status: 200 });
+        };
+
+        const resolvedSecret = SecretResolver.SecretResolver.of({
+          read: (references) =>
+            Effect.succeed(
+              references.map((reference) =>
+                reference.reference === "op://Vault/CLIProxy/key"
+                  ? "resolved-secret-key"
+                  : undefined,
+              ),
+            ),
+          invalidate: () => Effect.void,
+          label: (provider) => Effect.succeed(String(provider)),
+        });
+
+        const catalog = yield* fetchCliproxyProviderModels(
+          {
+            kind: "cliproxy",
+            url: "https://hub-ok.test/cliproxy/management.html?tab=accounts",
+            managementKey: SecretReference.make({
+              provider: SecretProviderId.make("1password"),
+              reference: "op://Vault/CLIProxy/key",
+            }),
+            enabled: true,
+          },
+          "antigravity",
+          { secretResolver: resolvedSecret, fetchFn: mockFetch },
+        );
+        expect(catalog).toEqual({
+          provider: "antigravity",
+          observedAt: "2026-12-23T16:10:00Z",
+          credentialsTotal: 6,
+          credentialsEnabled: 6,
+          tiers: ["free-tier", "g1-pro-tier", "g1-ultra-tier"],
+          models: [
+            {
+              id: "gemini-4-neon-high",
+              displayName: "Gemini 4 Neon (High)",
+              bucket: "gemini-weekly",
+              available: true,
+              supportingCredentials: 5,
+              availableCredentials: 2,
+              tiers: ["g1-pro-tier", "g1-ultra-tier"],
+              freeTierSupported: false,
+            },
+            {
+              id: "gemini-3.5-flash-lite",
+              displayName: "Gemini 3.5 Flash Lite",
+              bucket: "gemini-weekly",
+              available: true,
+              supportingCredentials: 6,
+              availableCredentials: 6,
+              tiers: ["free-tier", "g1-pro-tier", "g1-ultra-tier"],
+              freeTierSupported: true,
+            },
+          ],
+        });
+        expect(seen[0]).toEqual({
+          url: "https://hub-ok.test/cliproxy/v8/management/routing/providers/antigravity/models",
+          auth: "Bearer resolved-secret-key",
+        });
+
+        // 404, 503, network failure, cross-provider mismatch, disabled, and malformed JSON return null cleanly.
+        for (const badUrl of [
+          "http://hub-404.test:8317/v0/management",
+          "http://hub-503.test:8317",
+          "http://hub-offline.test:8317",
+          "http://hub-mismatch.test:8317",
+          "http://hub-badjson.test:8317",
+        ]) {
+          expect(
+            yield* fetchCliproxyProviderModels({ url: badUrl, managementKey: "k" }, "antigravity", {
+              fetchFn: mockFetch,
+            }),
+          ).toBeNull();
+        }
+        expect(
+          yield* fetchCliproxyProviderModels(
+            {
+              kind: "cliproxy",
+              url: "https://hub-ok.test/cliproxy",
+              managementKey: "k",
+              enabled: false,
+            },
+            "antigravity",
+            { fetchFn: mockFetch },
+          ),
+        ).toBeNull();
+
+        // Settings lookup unions across enabled hubs when endpointUrl is omitted, and scopes to matching origin when set.
+        const multiFetchCalls: Array<string> = [];
+        const multiFetch: typeof fetch = async (input) => {
+          const url = String(input);
+          multiFetchCalls.push(url);
+          if (url.startsWith("http://127.0.0.1:8317/")) {
+            return Response.json({
+              provider: "antigravity",
+              credentials_total: 2,
+              credentials_enabled: 2,
+              tiers: ["g1-pro-tier"],
+              models: [
+                {
+                  id: "gemini-4-neon-high",
+                  display_name: "Gemini 4 Neon (High)",
+                  available: false,
+                  retry_at: "2026-12-23T18:00:00Z",
+                  supporting_credentials: 2,
+                  available_credentials: 0,
+                  tiers: ["g1-pro-tier"],
+                  free_tier_supported: false,
+                },
+              ],
+            });
+          }
+          return Response.json({
+            provider: "antigravity",
+            credentials_total: 1,
+            credentials_enabled: 1,
+            tiers: ["free-tier"],
+            models: [
+              {
+                id: "gemini-3.5-flash-lite",
+                display_name: "Gemini 3.5 Flash Lite",
+                available: true,
+                supporting_credentials: 1,
+                available_credentials: 1,
+                tiers: ["free-tier"],
+                free_tier_supported: true,
+              },
+            ],
+          });
+        };
+        const settings = {
+          usageLimitSources: {
+            "hub-local": {
+              kind: "cliproxy" as const,
+              url: "http://127.0.0.1:8317",
+              managementKey: "key-local",
+              enabled: true,
+            },
+            "hub-remote": {
+              kind: "cliproxy" as const,
+              url: "https://hub-remote.test:8317",
+              managementKey: "key-remote",
+              enabled: true,
+            },
+          },
+        };
+        const unioned = yield* fetchCliproxyProviderModelsFromSettings({
+          getSettings: Effect.succeed(settings),
+          provider: "antigravity",
+        }).pipe(Effect.provideService(CliproxyProviderModelsFetch, multiFetch));
+        expect(unioned?.credentialsEnabled).toBe(3);
+        expect(unioned?.models.map((m) => m.id)).toEqual([
+          "gemini-4-neon-high",
+          "gemini-3.5-flash-lite",
+        ]);
+
+        multiFetchCalls.length = 0;
+        const scoped = yield* fetchCliproxyProviderModelsFromSettings({
+          getSettings: Effect.succeed(settings),
+          provider: "antigravity",
+          endpointUrl: "http://localhost:8317/agy/inst-1",
+        }).pipe(Effect.provideService(CliproxyProviderModelsFetch, multiFetch));
+        expect(scoped?.models.map((m) => m.id)).toEqual(["gemini-4-neon-high"]);
+        expect(multiFetchCalls).toEqual([
+          "http://127.0.0.1:8317/v8/management/routing/providers/antigravity/models",
+        ]);
+      }),
+  );
+
+  it("matches configured CLIProxyAPI endpoints without false positives on local custom servers", () => {
+    expect(cliproxyEndpointMatchesSource("http://127.0.0.1:8317/v1", "http://127.0.0.1:8317")).toBe(
+      true,
+    );
+    expect(cliproxyEndpointMatchesSource("http://localhost:8317/v1", "http://127.0.0.1:8317")).toBe(
+      true,
+    );
+    expect(
+      cliproxyEndpointMatchesSource(
+        "https://tools.test/cliproxy/v1",
+        "https://tools.test/cliproxy/management.html",
+      ),
+    ).toBe(true);
+    expect(
+      cliproxyEndpointMatchesSource(
+        "https://tools.test/other/v1",
+        "https://tools.test/cliproxy/management.html",
+      ),
+    ).toBe(false);
+    expect(cliproxyEndpointMatchesSource("http://127.0.0.1:8080/v1", "http://127.0.0.1:8317")).toBe(
+      false,
+    );
+    const sources = {
+      local: {
+        kind: "cliproxy" as const,
+        url: "http://127.0.0.1:8317",
+        managementKey: "secret",
+        enabled: true,
+      },
+      disabled: {
+        kind: "cliproxy" as const,
+        url: "http://127.0.0.1:8318",
+        managementKey: "secret",
+        enabled: false,
+      },
+      otherKind: {
+        kind: "http" as const,
+        url: "http://127.0.0.1:8319",
+        managementKey: "secret",
+        enabled: true,
+      },
+    };
+    expect(isConfiguredCliproxyEndpoint("http://127.0.0.1:8317", sources)).toBe(true);
+    expect(isConfiguredCliproxyEndpoint("http://localhost:8317/v1", sources)).toBe(true);
+    expect(isConfiguredCliproxyEndpoint("http://127.0.0.1:8080/v1", sources)).toBe(false);
+    expect(isConfiguredCliproxyEndpoint("http://127.0.0.1:8318/v1", sources)).toBe(false);
+    expect(isConfiguredCliproxyEndpoint("http://127.0.0.1:8319/v1", sources)).toBe(false);
+    expect(isConfiguredCliproxyEndpoint("https://api.anthropic.com", sources)).toBe(false);
+  });
 });

@@ -51,7 +51,10 @@ import {
 } from "../../provider/codexUsageLimits.ts";
 import {
   buildCliproxyPinHeaders,
+  CLIPROXY_PROVIDER_HEADER,
   type AgentFeedbackMode,
+  type CustomModelSetting,
+  type ServerSettings as ServerSettingsContract,
   codexMcpToolApprovalKey,
   CodexSettings,
   isOrchestrationV2WorkActive,
@@ -70,6 +73,7 @@ import {
 } from "@t3tools/contracts";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { isAsyncInboxListenerCommand } from "@t3tools/shared/asyncInboxListener";
+import { readCustomModelEntries } from "@t3tools/shared/model";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { trackAgentProcess, AgentScope } from "@t3tools/shared/AgentScope";
 import {
@@ -237,6 +241,7 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import {
   CliproxySessionAffinityFetch,
   CliproxySessionAffinityLookup,
+  isConfiguredCliproxyEndpoint,
   lookupCliproxySessionAffinityFromSettings,
 } from "../../usage/cliproxyApi.ts";
 import {
@@ -2026,7 +2031,66 @@ const codexShellEnvironmentConfig = (environment: Readonly<Record<string, string
   );
 
 const CODEX_CLIPROXY_HEADER_PREFIX = "x-cliproxy-";
+const CODEX_CLIPROXY_PROVIDER_HEADER_LOWER = CLIPROXY_PROVIDER_HEADER.toLowerCase();
 const MAX_CODEX_FORK_PARENT_ENTRIES = 2_048;
+
+function hasExplicitCodexCliproxyProviderHeader(
+  existingHttpHeaders: Readonly<Record<string, string>>,
+): boolean {
+  return Object.entries(existingHttpHeaders).some(
+    ([key, value]) =>
+      key.toLowerCase() === CODEX_CLIPROXY_PROVIDER_HEADER_LOWER && value.trim().length > 0,
+  );
+}
+
+function isCodexNativeModelSlug(cleanModel: string): boolean {
+  return (
+    cleanModel.startsWith("gpt-") ||
+    cleanModel.startsWith("codex-") ||
+    cleanModel.startsWith("chatgpt-") ||
+    /^o[134](?:[-.]|$)/.test(cleanModel) ||
+    cleanModel.startsWith("openai/") ||
+    cleanModel.startsWith("codex/")
+  );
+}
+
+/**
+ * Returns `"codex"` for strict CLIProxyAPI provider isolation only when the active Codex provider
+ * points at a configured CLIProxyAPI endpoint, does not already specify a custom provider header,
+ * and is not running a custom/local third-party model.
+ */
+export function resolveCodexCliproxyProvider(options: {
+  readonly proxyProvider: CodexActiveProxyProvider | undefined;
+  readonly usageLimitSources: ServerSettingsContract["usageLimitSources"] | undefined;
+  readonly model?: string | null | undefined;
+  readonly models?: ReadonlyArray<ServerProviderModel> | undefined;
+  readonly customModels?: ReadonlyArray<CustomModelSetting> | undefined;
+}): "codex" | undefined {
+  if (options.proxyProvider === undefined) return undefined;
+  if (!isConfiguredCliproxyEndpoint(options.proxyProvider.baseUrl, options.usageLimitSources)) {
+    return undefined;
+  }
+  if (hasExplicitCodexCliproxyProviderHeader(options.proxyProvider.existingHttpHeaders)) {
+    return undefined;
+  }
+  const rawModel = options.model?.trim();
+  if (rawModel) {
+    const clean = rawModel.toLowerCase();
+    if (!isCodexNativeModelSlug(clean)) {
+      if (clean.includes("/")) return undefined;
+      if (options.models?.some((model) => model.slug.toLowerCase() === clean && model.isCustom)) {
+        return undefined;
+      }
+      const customSlugs = new Set(
+        readCustomModelEntries(options.customModels ?? []).map((entry) =>
+          entry.slug.trim().toLowerCase(),
+        ),
+      );
+      if (customSlugs.has(clean)) return undefined;
+    }
+  }
+  return "codex";
+}
 
 function setBoundedCodexMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
   map.delete(key);
@@ -2112,9 +2176,18 @@ export function mergeCodexProxyHttpHeaders(
   existingHttpHeaders: Readonly<Record<string, string>>,
   cliproxyHeaders: Readonly<Record<string, string>>,
 ): Record<string, string> {
+  const overridesProvider = Object.keys(cliproxyHeaders).some(
+    (key) => key.toLowerCase() === CODEX_CLIPROXY_PROVIDER_HEADER_LOWER,
+  );
   const merged: Record<string, string> = {};
   for (const [key, value] of Object.entries(existingHttpHeaders)) {
-    if (key.toLowerCase().startsWith(CODEX_CLIPROXY_HEADER_PREFIX)) continue;
+    const lower = key.toLowerCase();
+    if (lower.startsWith(CODEX_CLIPROXY_HEADER_PREFIX)) {
+      if (lower === CODEX_CLIPROXY_PROVIDER_HEADER_LOWER && !overridesProvider) {
+        merged[key] = value;
+      }
+      continue;
+    }
     merged[key] = value;
   }
   for (const [key, value] of Object.entries(cliproxyHeaders)) {
@@ -2129,10 +2202,12 @@ export function buildCodexCliproxyConfigOverride(input: {
   readonly proxyProvider: CodexActiveProxyProvider | undefined;
   readonly pinAccount?: string | undefined;
   readonly parentSessionId?: string | undefined;
+  readonly provider?: "codex" | undefined;
 }): Record<string, Schema.Json> {
   if (input.proxyProvider === undefined) return {};
   const cliproxyHeaders = buildCliproxyPinHeaders(input.pinAccount, {
     parentSessionId: input.parentSessionId,
+    provider: input.provider,
   });
   if (Object.keys(cliproxyHeaders).length === 0) return {};
   return {
@@ -2813,6 +2888,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const capturedCliproxyLookup = yield* CliproxySessionAffinityLookup;
   const capturedCliproxyFetch = yield* CliproxySessionAffinityFetch;
   const forkParentNativeThreadByNativeThread = new Map<string, string>();
+  const readUsageLimitSources = Effect.fn("CodexAdapter.readUsageLimitSources")(function* () {
+    return yield* serverSettings.getSettings.pipe(
+      Effect.map((settings) => settings.usageLimitSources),
+      Effect.orElseSucceed(() => undefined),
+    );
+  });
   const lookupCodexSessionAffinity = Effect.fn("CodexAdapter.lookupSessionAffinity")(function* (
     nativeThreadId: string,
     proxyBaseUrl: string,
@@ -9692,10 +9773,18 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             if (!cliproxyResolvers.has(threadId) && proxyProvider !== undefined) {
               registerCliproxyResolver(turnInput.threadId, threadId, proxyProvider);
             }
+            const usageLimitSources = yield* readUsageLimitSources();
             const turnCliproxyConfig = buildCodexCliproxyConfigOverride({
               proxyProvider,
               pinAccount: pinStore.getPinnedAccount(turnInput.threadId),
               parentSessionId: forkParentNativeThreadByNativeThread.get(threadId),
+              provider: resolveCodexCliproxyProvider({
+                proxyProvider,
+                usageLimitSources,
+                model: turnInput.modelSelection.model,
+                models,
+                customModels: adapterOptions.settings.customModels,
+              }),
             });
             const turnCliproxyKey = cliproxyOverrideKey(turnCliproxyConfig);
             const pinned = loadedConfig.get(threadId);
@@ -10248,26 +10337,33 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   Effect.flatMap((cwd) => readThreadConfig(cwd)),
                 ),
                 backgroundCompactionEnabled,
+                readUsageLimitSources(),
               ]).pipe(
-                Effect.flatMap(([mcpSession, threadConfig, backgroundCompaction]) =>
-                  resumeNativeThread(threadId, threadConfig.mcpServerNames, {
-                    excludeTurns: true,
-                    ...codexThreadRuntimeParams({
-                      backgroundCompaction,
-                      lateBackgroundCompaction: supportsCompactionThreshold,
-                      threadId: providerThread.appThreadId,
-                      mcpSession,
-                      mcpServerNames: threadConfig.mcpServerNames,
-                      cliproxyConfig: buildCodexCliproxyConfigOverride({
-                        proxyProvider: threadConfig.proxyProvider,
-                        pinAccount:
-                          providerThread.appThreadId == null
-                            ? undefined
-                            : pinStore.getPinnedAccount(providerThread.appThreadId),
-                        parentSessionId: forkParentNativeThreadByNativeThread.get(threadId),
+                Effect.flatMap(
+                  ([mcpSession, threadConfig, backgroundCompaction, usageLimitSources]) =>
+                    resumeNativeThread(threadId, threadConfig.mcpServerNames, {
+                      excludeTurns: true,
+                      ...codexThreadRuntimeParams({
+                        backgroundCompaction,
+                        lateBackgroundCompaction: supportsCompactionThreshold,
+                        threadId: providerThread.appThreadId,
+                        mcpSession,
+                        mcpServerNames: threadConfig.mcpServerNames,
+                        cliproxyConfig: buildCodexCliproxyConfigOverride({
+                          proxyProvider: threadConfig.proxyProvider,
+                          pinAccount:
+                            providerThread.appThreadId == null
+                              ? undefined
+                              : pinStore.getPinnedAccount(providerThread.appThreadId),
+                          parentSessionId: forkParentNativeThreadByNativeThread.get(threadId),
+                          provider: resolveCodexCliproxyProvider({
+                            proxyProvider: threadConfig.proxyProvider,
+                            usageLimitSources,
+                            customModels: adapterOptions.settings.customModels,
+                          }),
+                        }),
                       }),
                     }),
-                  }),
                 ),
                 Effect.andThen(request),
               ),
@@ -10545,50 +10641,60 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   readThreadConfig(threadInput.runtimePolicy.cwd, threadInput.runtimePolicy),
                   adapterOptions.models ?? Effect.succeed([]),
                   backgroundCompactionEnabled,
+                  readUsageLimitSources(),
                 ]),
               ),
-              Effect.flatMap(([mcpSession, threadConfig, models, backgroundCompaction]) => {
-                const cliproxyConfig = buildCodexCliproxyConfigOverride({
-                  proxyProvider: threadConfig.proxyProvider,
-                  pinAccount: pinStore.getPinnedAccount(threadInput.threadId),
-                });
-                return client
-                  .request("thread/start", {
-                    ...codexThreadRuntimeParams({
-                      backgroundCompaction,
-                      lateBackgroundCompaction: supportsCompactionThreshold,
-                      threadId: threadInput.threadId,
-                      mcpSession,
-                      mcpServerNames: threadConfig.mcpServerNames,
-                      modelSelection: threadInput.modelSelection,
-                      runtimePolicy: threadInput.runtimePolicy,
-                      reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
-                      cliproxyConfig,
+              Effect.flatMap(
+                ([mcpSession, threadConfig, models, backgroundCompaction, usageLimitSources]) => {
+                  const cliproxyConfig = buildCodexCliproxyConfigOverride({
+                    proxyProvider: threadConfig.proxyProvider,
+                    pinAccount: pinStore.getPinnedAccount(threadInput.threadId),
+                    provider: resolveCodexCliproxyProvider({
+                      proxyProvider: threadConfig.proxyProvider,
+                      usageLimitSources,
+                      model: threadInput.modelSelection.model,
+                      models,
+                      customModels: adapterOptions.settings.customModels,
                     }),
-                    threadSource: IdAllocator.isDelegatedTaskThread(threadInput.threadId)
-                      ? "subagent"
-                      : "user",
-                  })
-                  .pipe(
-                    Effect.tap((response) =>
-                      Effect.sync(() => {
-                        recordLoad(
-                          response.thread.id,
-                          threadConfig.mcpServerNames,
-                          backgroundCompaction,
-                          mcpSession !== undefined,
-                          cliproxyConfig,
-                          threadInput.runtimePolicy.cwd ?? undefined,
-                        );
-                        registerCliproxyResolver(
-                          threadInput.threadId,
-                          response.thread.id,
-                          threadConfig.proxyProvider,
-                        );
+                  });
+                  return client
+                    .request("thread/start", {
+                      ...codexThreadRuntimeParams({
+                        backgroundCompaction,
+                        lateBackgroundCompaction: supportsCompactionThreshold,
+                        threadId: threadInput.threadId,
+                        mcpSession,
+                        mcpServerNames: threadConfig.mcpServerNames,
+                        modelSelection: threadInput.modelSelection,
+                        runtimePolicy: threadInput.runtimePolicy,
+                        reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
+                        cliproxyConfig,
                       }),
-                    ),
-                  );
-              }),
+                      threadSource: IdAllocator.isDelegatedTaskThread(threadInput.threadId)
+                        ? "subagent"
+                        : "user",
+                    })
+                    .pipe(
+                      Effect.tap((response) =>
+                        Effect.sync(() => {
+                          recordLoad(
+                            response.thread.id,
+                            threadConfig.mcpServerNames,
+                            backgroundCompaction,
+                            mcpSession !== undefined,
+                            cliproxyConfig,
+                            threadInput.runtimePolicy.cwd ?? undefined,
+                          );
+                          registerCliproxyResolver(
+                            threadInput.threadId,
+                            response.thread.id,
+                            threadConfig.proxyProvider,
+                          );
+                        }),
+                      ),
+                    );
+                },
+              ),
               Effect.tap((response) => {
                 appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
                 return reportStartupPhase().pipe(
@@ -10634,11 +10740,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               );
               const mcpServerNames = threadConfig.mcpServerNames;
               const asyncCompaction = yield* backgroundCompactionEnabled;
+              const usageLimitSources = yield* readUsageLimitSources();
+              const models =
+                adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
               const cliproxyConfig = buildCodexCliproxyConfigOverride({
                 proxyProvider: threadConfig.proxyProvider,
                 pinAccount:
                   appThreadId == null ? undefined : pinStore.getPinnedAccount(appThreadId),
                 parentSessionId: forkParentNativeThreadByNativeThread.get(nativeThreadId),
+                provider: resolveCodexCliproxyProvider({
+                  proxyProvider: threadConfig.proxyProvider,
+                  usageLimitSources,
+                  model: threadInput.modelSelection?.model,
+                  models,
+                  customModels: adapterOptions.settings.customModels,
+                }),
               });
               const resume = resumeNativeThread(nativeThreadId, mcpServerNames, {
                 excludeTurns: true,
@@ -10654,10 +10770,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     : {
                         modelSelection: threadInput.modelSelection,
                         // A loaded thread runs at its load effort; a higher turn/start effort is ignored.
-                        reasoningEffort: codexReasoningEffort(
-                          adapterOptions.models === undefined ? [] : yield* adapterOptions.models,
-                          threadInput.modelSelection,
-                        ),
+                        reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
                       }),
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
@@ -12018,6 +12131,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 const threadConfig = yield* readThreadConfig(cwd);
                 const mcpServerNames = threadConfig.mcpServerNames;
                 const asyncCompaction = yield* backgroundCompactionEnabled;
+                const usageLimitSources = yield* readUsageLimitSources();
                 yield* resumeNativeThread(threadId, mcpServerNames, {
                   excludeTurns: true,
                   ...codexThreadRuntimeParams({
@@ -12033,6 +12147,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                           ? undefined
                           : pinStore.getPinnedAccount(threadInput.providerThread.appThreadId),
                       parentSessionId: forkParentNativeThreadByNativeThread.get(threadId),
+                      provider: resolveCodexCliproxyProvider({
+                        proxyProvider: threadConfig.proxyProvider,
+                        usageLimitSources,
+                        customModels: adapterOptions.settings.customModels,
+                      }),
                     }),
                   }),
                 });
@@ -12085,10 +12204,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               const mcpServerNames = threadConfig.mcpServerNames;
               const forkBackgroundCompaction = yield* backgroundCompactionEnabled;
               const mcpSession = yield* mcpSessions.read(threadInput.targetThreadId);
+              const usageLimitSources = yield* readUsageLimitSources();
+              const forkModels =
+                adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
               const forkCliproxyConfig = buildCodexCliproxyConfigOverride({
                 proxyProvider: threadConfig.proxyProvider,
                 pinAccount: pinStore.getPinnedAccount(threadInput.targetThreadId),
                 parentSessionId: threadId,
+                provider: resolveCodexCliproxyProvider({
+                  proxyProvider: threadConfig.proxyProvider,
+                  usageLimitSources,
+                  model: threadInput.modelSelection?.model,
+                  models: forkModels,
+                  customModels: adapterOptions.settings.customModels,
+                }),
               });
               const fork = client.request("thread/fork", {
                 threadId,
@@ -12106,7 +12235,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     : {
                         modelSelection: threadInput.modelSelection,
                         reasoningEffort: codexReasoningEffort(
-                          adapterOptions.models === undefined ? [] : yield* adapterOptions.models,
+                          forkModels,
                           threadInput.modelSelection,
                         ),
                       }),

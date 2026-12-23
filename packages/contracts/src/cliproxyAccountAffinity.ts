@@ -1,10 +1,12 @@
 export const CLIPROXY_PREFERRED_ACCOUNT_HEADER = "X-CLIProxy-Preferred-Account";
 export const CLIPROXY_PIN_ACCOUNT_HEADER = "X-CLIProxy-Pin-Account";
 export const CLIPROXY_PARENT_SESSION_ID_HEADER = "X-CLIProxy-Parent-Session-ID";
+export const CLIPROXY_PROVIDER_HEADER = "X-CLIProxy-Provider";
 export const CLIPROXY_AUTH_ID_HEADER = "X-CLIProxy-Auth-ID";
 export const ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV = "AGY_RELAY_PIN_ACCOUNT";
 
 const CLIPROXY_PIN_ACCOUNT_PATTERN = /^[A-Za-z0-9._@+:-]{1,256}$/;
+const CLIPROXY_PROVIDER_PATTERN = /^[a-z0-9._-]{1,64}$/;
 
 function isRfc2606InvalidDomain(value: string): boolean {
   const atIndex = value.lastIndexOf("@");
@@ -38,15 +40,26 @@ export function sanitizeCliproxyPinAccount(account: string | null | undefined): 
   return trimmed;
 }
 
+export function sanitizeCliproxyProvider(provider: string | null | undefined): string | undefined {
+  const trimmed = provider?.trim().toLowerCase();
+  if (!trimmed || trimmed === "." || trimmed === "..") {
+    return undefined;
+  }
+  return CLIPROXY_PROVIDER_PATTERN.test(trimmed) ? trimmed : undefined;
+}
+
 export function buildCliproxyPinHeaders(
   pinAccount: string | null | undefined,
   options?: {
     readonly parentSessionId?: string | null | undefined;
+    readonly provider?: string | null | undefined;
   },
 ): Record<string, string> {
+  const safeProvider = sanitizeCliproxyProvider(options?.provider);
   const safeAccount = sanitizeCliproxyPinAccount(pinAccount);
   const safeParentSessionId = sanitizeCliproxySessionId(options?.parentSessionId);
   return {
+    ...(safeProvider === undefined ? {} : { [CLIPROXY_PROVIDER_HEADER]: safeProvider }),
     ...(safeAccount === undefined ? {} : { [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: safeAccount }),
     ...(safeParentSessionId === undefined
       ? {}

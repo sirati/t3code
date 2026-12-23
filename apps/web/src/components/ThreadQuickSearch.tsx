@@ -2,8 +2,11 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { presentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  resolveEffectivePinMode,
   threadViewHiddenKeysSet,
+  threadViewPinnedKeysSet,
   threadViewProjectKeysSet,
+  threadViewUnpinnedKeysSet,
 } from "@t3tools/client-runtime/state/thread-list";
 import { threadSearchSubject } from "@t3tools/client-runtime/state/thread-search";
 import { splitSearchText, type SearchRange } from "@t3tools/shared/paletteSearch";
@@ -116,6 +119,7 @@ export function ThreadQuickSearch(props: ThreadQuickSearchProps) {
             threadRef: { environmentId, threadId: shell.id },
             projectKey,
             archived: true,
+            lastInteractionAt: shell.latestRun?.completedAt ?? shell.updatedAt,
             title: shell.title,
             description: projectTitle ? `${projectTitle} · ${gt`Archived`}` : gt`Archived`,
             descriptionBelow: true,
@@ -164,6 +168,9 @@ export function ThreadQuickSearch(props: ThreadQuickSearchProps) {
       viewContext: {
         projectKeys: threadViewProjectKeysSet(activeView),
         hiddenThreadKeys: threadViewHiddenKeysSet(activeView),
+        pinMode: resolveEffectivePinMode(activeView),
+        pinnedThreadKeys: threadViewPinnedKeysSet(activeView),
+        unpinnedThreadKeys: threadViewUnpinnedKeysSet(activeView),
       },
       query: deferredQuery,
       activeThreadValue,

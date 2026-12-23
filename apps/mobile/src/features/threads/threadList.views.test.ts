@@ -1,6 +1,6 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { deferMailboxThread } from "@t3tools/client-runtime/state/thread-list";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { buildThreadListItems, buildThreadListRowItems, isThreadListRowItem } from "./threadList";
@@ -42,6 +42,13 @@ function makeShell(
     pendingGuestMessageCount: 0,
     hasActionableProposedPlan: false,
     interactionMode: "default",
+    modelSelection: {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5",
+    },
+    pullRequests: [],
+    linkedPullRequest: null,
+    branchPullRequest: null,
     group: null,
     handoff: null,
     lineage: {
@@ -177,5 +184,116 @@ describe("mobile threadList views, mailbox Not Settled, and Hidden shelves", () 
     });
     expect(requeuedLayout.workingCount).toBe(0);
     expect(requeuedLayout.items.map((item) => item.thread.id)).toEqual(["unread", "working-a"]);
+  });
+
+  it("isolates mobile pinned threads across separate, inherit, same_as_default, and disabled pinModes", () => {
+    const tDefaultPinned = makeShell("default-pinned", {
+      pinnedAt: "2026-04-10T08:00:00.000Z",
+    });
+    const tViewPinned = makeShell("view-pinned");
+    const tOther = makeShell("other");
+
+    // separate: ignores global pinnedAt, pins only view's pinnedThreadKeys in order.
+    const separateLayout = buildThreadListItems({
+      threads: [tDefaultPinned, tViewPinned, tOther],
+      environmentId: null,
+      projectRefs: null,
+      searchQuery: "",
+      now: NOW,
+      pinMode: "separate",
+      pinnedThreadKeys: new Set([`${ENV}:view-pinned`]),
+      pinnedThreadOrder: [`${ENV}:view-pinned`],
+    });
+    expect(separateLayout.items.map((item) => [item.thread.id, item.pinned])).toEqual([
+      ["view-pinned", true],
+      ["default-pinned", false],
+      ["other", false],
+    ]);
+
+    // inherit: inherits default-pinned unless in unpinnedThreadKeys, plus view-pinned.
+    const inheritLayout = buildThreadListItems({
+      threads: [tDefaultPinned, tViewPinned, tOther],
+      environmentId: null,
+      projectRefs: null,
+      searchQuery: "",
+      now: NOW,
+      pinMode: "inherit",
+      pinnedThreadKeys: new Set([`${ENV}:view-pinned`]),
+      unpinnedThreadKeys: new Set([`${ENV}:default-pinned`]),
+      pinnedThreadOrder: [`${ENV}:view-pinned`],
+    });
+    expect(inheritLayout.items.map((item) => [item.thread.id, item.pinned])).toEqual([
+      ["view-pinned", true],
+      ["default-pinned", false],
+      ["other", false],
+    ]);
+
+    // disabled: never pins anything.
+    const disabledLayout = buildThreadListItems({
+      threads: [tDefaultPinned, tViewPinned, tOther],
+      environmentId: null,
+      projectRefs: null,
+      searchQuery: "",
+      now: NOW,
+      pinMode: "disabled",
+      pinnedThreadKeys: new Set([`${ENV}:view-pinned`]),
+    });
+    expect(disabledLayout.items.every((item) => item.pinned === false)).toBe(true);
+  });
+
+  it("applies mobile groupMode disabled, separate, same_as_default, and inherit", () => {
+    const defaultGroup = { id: "g-default", name: "Default Group" };
+    const localGroup = { id: "g-local", name: "Local Group" };
+    const t1 = makeShell("t-1", { group: defaultGroup });
+    const t2 = makeShell("t-2", { group: defaultGroup });
+    const t3 = makeShell("t-3");
+
+    const disabledLayout = buildThreadListItems({
+      threads: [t1, t2, t3],
+      environmentId: null,
+      projectRefs: null,
+      searchQuery: "",
+      now: NOW,
+      groupMode: "disabled",
+    });
+    expect(disabledLayout.groupHeadings ?? []).toEqual([]);
+    expect(disabledLayout.items.every((item) => item.thread.group === null)).toBe(true);
+
+    const separateLayout = buildThreadListItems({
+      threads: [t1, t2, t3],
+      environmentId: null,
+      projectRefs: null,
+      searchQuery: "",
+      now: NOW,
+      groupMode: "separate",
+      viewThreadGroups: [
+        { threadKey: `${ENV}:t-2`, group: localGroup },
+        { threadKey: `${ENV}:t-3`, group: localGroup },
+      ],
+    });
+    expect(separateLayout.groupHeadings?.map((entry) => entry.heading.group.name)).toEqual([
+      "Local Group",
+    ]);
+    expect(separateLayout.items.find((item) => item.thread.id === "t-1")?.thread.group).toBeNull();
+
+    const inheritLayout = buildThreadListItems({
+      threads: [t1, t2, t3],
+      environmentId: null,
+      projectRefs: null,
+      searchQuery: "",
+      now: NOW,
+      groupMode: "inherit",
+      viewThreadGroups: [{ threadKey: `${ENV}:t-3`, group: localGroup }],
+      ungroupedThreadKeys: [`${ENV}:t-1`],
+    });
+    expect(
+      inheritLayout.items.map((item) => [item.thread.id, item.thread.group?.id ?? null]),
+    ).toContainEqual(["t-1", null]);
+    expect(
+      inheritLayout.items.map((item) => [item.thread.id, item.thread.group?.id ?? null]),
+    ).toContainEqual(["t-2", "g-default"]);
+    expect(
+      inheritLayout.items.map((item) => [item.thread.id, item.thread.group?.id ?? null]),
+    ).toContainEqual(["t-3", "g-local"]);
   });
 });

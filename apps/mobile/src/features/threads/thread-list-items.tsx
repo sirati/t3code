@@ -817,6 +817,8 @@ export const ThreadListGroupHeader = memo(function ThreadListGroupHeader(props: 
   readonly sharedWakeLabelText: string | undefined;
   /** Every machine under the heading lets this connection change its threads. */
   readonly canEdit: boolean;
+  /** False when the active view disables pinning. */
+  readonly showPin?: boolean;
   /** Every machine under the heading supports pinning and lets this connection change threads. */
   readonly canPin: boolean;
   /** Every machine under the heading supports settling and lets this connection triage. */
@@ -853,7 +855,7 @@ export const ThreadListGroupHeader = memo(function ThreadListGroupHeader(props: 
   const snoozed = heading.section === "snoozed";
   const pinned = heading.section === "pinned";
   const menuActions: MenuAction[] = [
-    ...(threadGroupPinnable(heading.section)
+    ...(props.showPin !== false && threadGroupPinnable(heading.section)
       ? [
           {
             id: GROUP_MENU_ACTION_IDS.pin,
@@ -1476,6 +1478,8 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   readonly hasQueuedMessages?: boolean;
   readonly snoozed?: boolean;
   readonly pinned?: boolean;
+  /** Effective pin state in the active view (defaults to `thread.pinnedAt != null`). */
+  readonly isPinnedInView?: boolean;
   readonly wokeAt: string | null;
   readonly snoozeWakeLabelText?: string;
   readonly timeLabel: string;
@@ -1856,11 +1860,12 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
           : [],
     [gt, props.canMoveDown, props.canMoveUp, props.pinningSupported, props.reorderSupported],
   );
+  const isPinnedInView = props.isPinnedInView ?? thread.pinnedAt != null;
   const pinMenuItems = useMemo<MenuAction[]>(
     () =>
       props.pinningSupported
         ? [
-            thread.pinnedAt != null
+            isPinnedInView
               ? {
                   id: "unpin",
                   title: gt({ context: "verb, thread action" })`Unpin`,
@@ -1869,7 +1874,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
               : { id: "pin", title: gt({ context: "verb, thread action" })`Pin`, image: "pin" },
           ]
         : [],
-    [gt, props.pinningSupported, thread.pinnedAt],
+    [gt, props.pinningSupported, isPinnedInView],
   );
   const autoSettleMenuItems = useMemo<MenuAction[]>(
     () =>
@@ -2312,6 +2317,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     thread,
     canOperateThread,
     props.pinningSupported,
+    isPinnedInView,
   );
   function swipeButton(id: typeof buttons.primary) {
     if (id === null) return null;
@@ -2910,7 +2916,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
           }}
           primaryAction={primaryAction}
           secondaryAction={secondaryAction}
-          resetKey={`${thread.environmentId}:${thread.id}:${variant}:${snoozedRow}:${thread.settledAt}:${thread.unsettledAt}:${thread.snoozedUntil}:${thread.pinnedAt}:${buttons.primary}:${buttons.secondary}`}
+          resetKey={`${thread.environmentId}:${thread.id}:${variant}:${snoozedRow}:${thread.settledAt}:${thread.unsettledAt}:${thread.snoozedUntil}:${isPinnedInView}:${buttons.primary}:${buttons.secondary}`}
           simultaneousWith={props.simultaneousSwipeGesture}
           threadTitle={thread.title}
         >

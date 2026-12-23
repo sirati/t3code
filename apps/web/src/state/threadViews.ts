@@ -5,16 +5,28 @@ import {
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
   type MailboxQueueDeferral,
+  type ThreadGroup,
   type ThreadView,
 } from "@t3tools/contracts";
 import {
   clearMailboxDeferral,
+  clearMailboxViewSnooze,
   deferMailboxThread,
+  editThreadGroupInView,
+  reorderPinnedThreadsInView,
   resolveActiveThreadView,
   resolveThreadViews,
+  setThreadGroupsInView,
+  setThreadPinnedInView,
+  setThreadsHiddenInView,
+  setThreadsPinnedInView,
+  snoozeThreadInMailboxView,
   type DeferMailboxThreadOptions,
   type MailQueueThread,
+  type ThreadViewGroupChange,
 } from "@t3tools/client-runtime/state/thread-list";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
@@ -159,6 +171,92 @@ export function selectActiveThreadView(viewId: string): Promise<void> {
   return updateClientSettings({ activeThreadViewId: viewId || DEFAULT_THREAD_VIEW_ID });
 }
 
+function persistThreadViewsImperative(next: ReadonlyArray<ThreadView>): void {
+  const normalized = normalizeThreadViews(next);
+  const primaryEnvironmentId = appAtomRegistry.get(primaryEnvironmentIdAtom);
+  if (primaryEnvironmentId !== null) {
+    void runAtomCommand(
+      appAtomRegistry,
+      serverEnvironment.updateSettings,
+      {
+        environmentId: primaryEnvironmentId,
+        input: { patch: { threadViews: normalized } },
+      },
+      { reportFailure: false },
+    );
+    return;
+  }
+  writeLocalThreadViewsFallback({
+    ...getLocalThreadViewsFallbackSnapshot(),
+    threadViews: normalized,
+  });
+}
+
+export function setThreadsHiddenInViewImperative(
+  viewId: string,
+  threadKeys: ReadonlyArray<string>,
+  hidden: boolean,
+): void {
+  const current = readPersistedThreadViews();
+  const next = setThreadsHiddenInView(current, viewId, threadKeys, hidden);
+  if (next === current) return;
+  persistThreadViewsImperative(next);
+}
+
+export function setThreadPinnedInViewImperative(
+  viewId: string,
+  threadKey: string,
+  pinned: boolean,
+): void {
+  const current = readPersistedThreadViews();
+  const next = setThreadPinnedInView(current, viewId, threadKey, pinned);
+  if (next === current) return;
+  persistThreadViewsImperative(next);
+}
+
+export function setThreadsPinnedInViewImperative(
+  viewId: string,
+  threadKeys: ReadonlyArray<string>,
+  pinned: boolean,
+): void {
+  const current = readPersistedThreadViews();
+  const next = setThreadsPinnedInView(current, viewId, threadKeys, pinned);
+  if (next === current) return;
+  persistThreadViewsImperative(next);
+}
+
+export function reorderPinnedThreadsInViewImperative(
+  viewId: string,
+  orderedPinnedKeys: ReadonlyArray<string>,
+): void {
+  const current = readPersistedThreadViews();
+  const next = reorderPinnedThreadsInView(current, viewId, orderedPinnedKeys);
+  if (next === current) return;
+  persistThreadViewsImperative(next);
+}
+
+export function setThreadGroupsInViewImperative(
+  viewId: string,
+  changes: ReadonlyArray<ThreadViewGroupChange>,
+): void {
+  const current = readPersistedThreadViews();
+  const next = setThreadGroupsInView(current, viewId, changes);
+  if (next === current) return;
+  persistThreadViewsImperative(next);
+}
+
+export function editThreadGroupInViewImperative(
+  viewId: string,
+  groupId: string,
+  nextGroup: ThreadGroup | null,
+  loadedThreads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">>,
+): void {
+  const current = readPersistedThreadViews();
+  const next = editThreadGroupInView(current, viewId, groupId, nextGroup, loadedThreads);
+  if (next === current) return;
+  persistThreadViewsImperative(next);
+}
+
 function persistMailboxDeferralsImperative(next: ReadonlyArray<MailboxQueueDeferral>): void {
   const normalized = normalizeMailboxQueueDeferrals(next);
   const primaryEnvironmentId = appAtomRegistry.get(primaryEnvironmentIdAtom);
@@ -180,11 +278,32 @@ function persistMailboxDeferralsImperative(next: ReadonlyArray<MailboxQueueDefer
   });
 }
 
+export function clearMailboxViewSnoozeImperative(threadKey: string, viewId?: string): void {
+  const current = readPersistedThreadViews();
+  const next = clearMailboxViewSnooze(current, threadKey, viewId);
+  if (next === current) return;
+  persistThreadViewsImperative(next);
+}
+
+export function snoozeThreadInMailboxViewImperative(
+  viewId: string,
+  thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
+  snoozedAt = new Date().toISOString(),
+  durationMs?: number,
+): void {
+  const current = readPersistedThreadViews();
+  const next = snoozeThreadInMailboxView(current, viewId, thread, snoozedAt, durationMs);
+  if (next === current) return;
+  persistThreadViewsImperative(next);
+}
+
 export function clearMailboxDeferralImperative(threadKey: string): void {
   const current = readMailboxQueueDeferrals();
   const next = clearMailboxDeferral(current, threadKey);
-  if (next === current) return;
-  persistMailboxDeferralsImperative(next);
+  if (next !== current) {
+    persistMailboxDeferralsImperative(next);
+  }
+  clearMailboxViewSnoozeImperative(threadKey);
 }
 
 export function deferMailboxThreadImperative(
@@ -194,6 +313,9 @@ export function deferMailboxThreadImperative(
 ): void {
   const next = deferMailboxThread(readMailboxQueueDeferrals(), thread, deferredAt, options);
   persistMailboxDeferralsImperative(next);
+  clearMailboxViewSnoozeImperative(
+    scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+  );
 }
 
 export function __resetLocalThreadViewsFallbackForTests(): void {

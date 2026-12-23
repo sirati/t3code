@@ -13,6 +13,7 @@ import { buildThreadActionItems, type CommandPaletteActionItem } from "./Command
 import {
   buildQuickThreadSearchGroups,
   buildQuickThreadSearchViewItems,
+  isStaleSettledQuickSearchThread,
 } from "./ThreadQuickSearch.logic";
 
 const LOCAL_ENVIRONMENT_ID = EnvironmentId.make("environment-local");
@@ -227,6 +228,13 @@ describe("buildQuickThreadSearchGroups", () => {
       mode: "mailbox",
       projectKeys: [`${LOCAL_ENVIRONMENT_ID}:${PROJECT_ID}`],
       hiddenThreadKeys: [],
+      pinMode: "separate",
+      pinnedThreadKeys: [],
+      unpinnedThreadKeys: [],
+      groupMode: "separate",
+      threadGroups: [],
+      ungroupedThreadKeys: [],
+      mailboxSnoozes: [],
       workingVisibility: "shelf",
       pinnedBehavior: "follow-working",
     };
@@ -261,5 +269,132 @@ describe("buildQuickThreadSearchGroups", () => {
       await firstItem.run();
     }
     expect(onSelectView).toHaveBeenCalledWith("view-inbox");
+  });
+
+  it("scores pinned threads using the active view pinMode instead of global pinnedAt", () => {
+    const defaultPinned = makeThread({
+      id: ThreadId.make("default-pinned"),
+      title: "Deploy pipeline",
+      pinnedAt: "2026-03-09T00:00:00.000Z",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+    });
+    const viewPinned = makeThread({
+      id: ThreadId.make("view-pinned"),
+      title: "Deploy pipeline",
+      pinnedAt: null,
+      updatedAt: "2026-03-01T00:00:00.000Z",
+    });
+    const items = makeItems([defaultPinned, viewPinned]);
+    const { groups } = buildQuickThreadSearchGroups({
+      threadItems: items,
+      threadMessageItems: [],
+      viewContext: {
+        projectKeys: null,
+        hiddenThreadKeys: new Set(),
+        pinMode: "separate",
+        pinnedThreadKeys: new Set([`${LOCAL_ENVIRONMENT_ID}:view-pinned`]),
+      },
+      query: "Deploy pipeline",
+      now: Date.parse("2026-03-11T00:00:00.000Z"),
+    });
+    expect(groups[0]?.items.map((item) => item.threadRef?.threadId)).toEqual([
+      "view-pinned",
+      "default-pinned",
+    ]);
+  });
+
+  it("marks settled threads older than 1 week as staleSettled while keeping recent settled and old active threads normal", () => {
+    const now = Date.parse("2026-03-20T12:00:00.000Z");
+    const staleSettledByUpdatedAt = makeThread({
+      id: ThreadId.make("stale-settled-updated"),
+      title: "Release notes archive",
+      settledOverride: "settled",
+      updatedAt: "2026-03-10T12:00:00.000Z", // 10 days old
+      latestRun: null,
+    });
+    const staleSettledByRun = makeThread({
+      id: ThreadId.make("stale-settled-run"),
+      title: "Release notes old run",
+      settledOverride: "settled",
+      updatedAt: "2026-03-19T12:00:00.000Z", // updatedAt touched recently, but last run completed 9 days ago
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-03-11T12:00:00.000Z",
+      } as Thread["latestRun"],
+    });
+    const recentSettledByRun = makeThread({
+      id: ThreadId.make("recent-settled-run"),
+      title: "Release notes recent run",
+      settledOverride: "settled",
+      updatedAt: "2026-03-01T12:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-03-16T12:00:00.000Z", // 4 days ago (< 7d)
+      } as Thread["latestRun"],
+    });
+    const recentSettledByUpdatedAt = makeThread({
+      id: ThreadId.make("recent-settled-updated"),
+      title: "Release notes recent",
+      settledOverride: "settled",
+      updatedAt: "2026-03-14T12:00:00.000Z", // 6 days ago (< 7d)
+      latestRun: null,
+    });
+    const oldActive = makeThread({
+      id: ThreadId.make("old-active"),
+      title: "Release notes active",
+      settledOverride: null,
+      updatedAt: "2026-03-01T12:00:00.000Z", // 19 days old, NOT settled
+      latestRun: null,
+    });
+
+    const items = makeItems([
+      staleSettledByUpdatedAt,
+      staleSettledByRun,
+      recentSettledByRun,
+      recentSettledByUpdatedAt,
+      oldActive,
+    ]);
+
+    expect(isStaleSettledQuickSearchThread(items[0]!, now)).toBe(true);
+    expect(isStaleSettledQuickSearchThread(items[1]!, now)).toBe(true);
+    expect(isStaleSettledQuickSearchThread(items[2]!, now)).toBe(false);
+    expect(isStaleSettledQuickSearchThread(items[3]!, now)).toBe(false);
+    expect(isStaleSettledQuickSearchThread(items[4]!, now)).toBe(false);
+
+    // Non-empty query marks stale settled rows on threads-search results.
+    const queryResult = buildQuickThreadSearchGroups({
+      threadItems: items,
+      threadMessageItems: [],
+      query: "Release notes",
+      now,
+    });
+    const byId = new Map(
+      (queryResult.groups[0]?.items ?? []).map((item) => [
+        item.threadRef?.threadId,
+        item.staleSettled === true,
+      ]),
+    );
+    expect(byId.get(ThreadId.make("stale-settled-updated"))).toBe(true);
+    expect(byId.get(ThreadId.make("stale-settled-run"))).toBe(true);
+    expect(byId.get(ThreadId.make("recent-settled-run"))).toBe(false);
+    expect(byId.get(ThreadId.make("recent-settled-updated"))).toBe(false);
+    expect(byId.get(ThreadId.make("old-active"))).toBe(false);
+
+    // Empty query recent list also marks >7d settled rows.
+    const emptyResult = buildQuickThreadSearchGroups({
+      threadItems: items,
+      threadMessageItems: [],
+      query: "",
+      now,
+    });
+    const emptyById = new Map(
+      (emptyResult.groups[0]?.items ?? []).map((item) => [
+        item.threadRef?.threadId,
+        item.staleSettled === true,
+      ]),
+    );
+    expect(emptyById.get(ThreadId.make("stale-settled-updated"))).toBe(true);
+    expect(emptyById.get(ThreadId.make("recent-settled-updated"))).toBe(false);
+    expect(emptyById.get(ThreadId.make("old-active"))).toBe(false);
   });
 });

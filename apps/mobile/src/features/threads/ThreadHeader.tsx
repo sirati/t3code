@@ -4,10 +4,14 @@ import { useState } from "react";
 import { View } from "react-native";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
+  isThreadPinnedInView,
+  isViewPinningEnabled,
   threadTitleSnoozes,
   threadTitleActions,
   threadTitleDeadline,
+  usesDefaultViewPins,
 } from "@t3tools/client-runtime/state/thread-list";
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { AuthOrchestrationOperateScope, EnvironmentId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
@@ -15,6 +19,7 @@ import { AsyncResult } from "effect/reactivity";
 import * as Dialog from "../../components/ui/Dialog";
 import { serverEnvironment } from "../../state/server";
 import { shellEnvironment } from "../../state/shell";
+import { useMobileThreadViews } from "../../state/threadViews";
 import {
   readEnvironmentScope,
   useEnvironmentScope,
@@ -66,23 +71,51 @@ export function ThreadHeader(props: {
   const denied = useEnvironmentScopeDenied(environmentId, AuthOrchestrationOperateScope);
   const thread = !denied && serverConfig ? props.thread : undefined;
   const triage = useThreadListActions();
+  const { activeView: activeThreadView, setThreadPinned } = useMobileThreadViews();
+  const activeViewPinningEnabled = isViewPinningEnabled(activeThreadView);
+  const activeViewUsesDefaultPins = usesDefaultViewPins(activeThreadView);
   const [customFor, setCustomFor] = useState<string | null>(null);
   const listNow = useThreadListNow(thread ? [thread] : []);
   const gateNow = useNowAfter(threadTitleDeadline(thread ?? null));
   const now = new Date(Math.max(Date.parse(listNow), gateNow)).toISOString();
-  const menu = thread && threadTitleActions(thread, now);
+  const threadKey = thread ? `${thread.environmentId}:${thread.id}` : null;
+  const isPinnedInView =
+    thread && threadKey !== null
+      ? isThreadPinnedInView(activeThreadView, threadKey, thread.pinnedAt)
+      : false;
+  const menu =
+    thread &&
+    threadTitleActions(thread, now, {
+      isPinned: isPinnedInView,
+      pinningEnabled: activeViewPinningEnabled,
+    });
   const snoozeKey = thread && menu?.snooze ? `${environmentId}:${thread.id}` : null;
   if (customFor !== null && customFor !== snoozeKey) setCustomFor(null);
   const titleMenu: AppBarMenuItem[] = [];
   if (thread && menu && serverConfig) {
     const pin = menu.pin;
-    titleMenu.push({
-      id: pin,
-      ...(pin === "pinThread"
-        ? { title: gt({ context: "verb, thread action" })`Pin`, icon: "pin" }
-        : { title: gt({ context: "verb, thread action" })`Unpin`, icon: "pin.slash" }),
-      onPress: () => void triage[pin](thread),
-    });
+    if (pin !== null) {
+      titleMenu.push({
+        id: pin,
+        ...(pin === "pinThread"
+          ? { title: gt({ context: "verb, thread action" })`Pin`, icon: "pin" }
+          : { title: gt({ context: "verb, thread action" })`Unpin`, icon: "pin.slash" }),
+        onPress: () => {
+          if (!activeViewUsesDefaultPins && threadKey !== null) {
+            if (pin === "pinThread") {
+              if (thread.settledOverride === "settled") {
+                void triage.unsettleThread(thread);
+              } else if (effectiveSnoozed(thread, { now })) {
+                void triage.unsnoozeThread(thread);
+              }
+            }
+            setThreadPinned(activeThreadView.id, threadKey, pin === "pinThread");
+            return;
+          }
+          void triage[pin](thread);
+        },
+      });
+    }
     if (snoozeKey) {
       const date = new Date(now);
       const choices = threadTitleSnoozes(date, serverConfig.settings.snoozePresets, m);

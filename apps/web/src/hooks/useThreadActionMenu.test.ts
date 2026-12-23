@@ -1,5 +1,6 @@
 import {
   AuthOrchestrationOperateScope,
+  DEFAULT_THREAD_VIEW,
   EnvironmentId,
   ThreadId,
   type ContextMenuItem,
@@ -85,6 +86,10 @@ vi.mock("../state/threadWorkspace", () => ({
 vi.mock("../state/threadHandoff", () => ({
   openThreadHandoffDialog: () => {},
   readCanMoveThreads: () => false,
+}));
+vi.mock("../state/threadViews", () => ({
+  readActiveThreadView: () => DEFAULT_THREAD_VIEW,
+  setThreadPinnedInViewImperative: vi.fn(),
 }));
 vi.mock("../state/environments", () => ({ usePrimaryEnvironmentId: () => "primary" }));
 vi.mock("../state/threads", () => ({ threadEnvironment: { updateMetadata: "metadata" } }));

@@ -17,6 +17,7 @@ import * as shelfHooks from "../state/olderSettledShelf";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_THREAD_VIEW_ID,
   EnvironmentId,
   IssueTrackerKind,
   ProjectId,
@@ -24,7 +25,9 @@ import {
   SourceControlProviderKind,
   RunId,
   ThreadId,
+  type ContextMenuItem,
   type ScopedThreadRef,
+  type ThreadView,
 } from "@t3tools/contracts";
 import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
@@ -39,7 +42,11 @@ import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { makeThreadFixture } from "../test-fixtures";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useNowMinute } from "../hooks/useNowMinute";
-import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
+import {
+  __setClientSettingsForTests,
+  getClientSettings,
+  persistClientSettingsPatch,
+} from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { I18nProvider } from "../i18n/I18nProvider";
 import {
@@ -51,6 +58,12 @@ import {
 } from "../state/entities";
 import { projectFaviconUrlAtom } from "../state/assets";
 import { useEnvironmentIdentities } from "../state/environments";
+import { readLocalApi } from "../localApi";
+import {
+  __resetLocalThreadViewsFallbackForTests,
+  readActiveThreadView,
+  writeLocalThreadViewsFallback,
+} from "../state/threadViews";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
@@ -1704,5 +1717,328 @@ describe("sidebar thread project name", () => {
     await expect
       .element(screen.getByRole("button", { name: "Thread 0, storefront" }))
       .toBeInTheDocument();
+  });
+});
+
+describe("sidebar custom views: pinMode, groupMode, and bulk hide", () => {
+  function customView(
+    overrides: Partial<ThreadView> & Pick<ThreadView, "id" | "name">,
+  ): ThreadView {
+    return {
+      mode: "standard",
+      projectKeys: [],
+      hiddenThreadKeys: [],
+      pinMode: "separate",
+      pinnedThreadKeys: [],
+      unpinnedThreadKeys: [],
+      groupMode: "separate",
+      threadGroups: [],
+      ungroupedThreadKeys: [],
+      mailboxSnoozes: [],
+      workingVisibility: "inherit",
+      pinnedBehavior: "top",
+      ...overrides,
+    };
+  }
+
+  it("isolates pins in separate, supports sticky unpin in inherit, and hides pins in disabled without mutating global pinnedAt", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => {
+      __setClientSettingsForTests(previousSettings);
+      __resetLocalThreadViewsFallbackForTests();
+      vi.mocked(useProjects).mockReset();
+      vi.mocked(useQuietThreadShells).mockReset();
+      vi.mocked(useServerConfigEnvironmentIds).mockReset();
+      vi.mocked(readEnvironmentServerConfigLoaded).mockReset();
+      vi.mocked(useOrchestrationCommand).mockReset();
+      vi.mocked(readLocalApi).mockReset();
+      vi.mocked(useThreadRouteTarget).mockReset();
+    });
+
+    const proj = project("views-pin");
+    const tDefaultPinned = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("t-default-pinned"),
+      title: "Default Pinned",
+      pinnedAt: "2026-04-01T00:00:00.000Z",
+      createdAt: "2026-04-01T00:00:00.000Z",
+      updatedAt: "2026-04-01T00:00:00.000Z",
+    });
+    const tLocal = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("t-local"),
+      title: "Local Thread",
+      pinnedAt: null,
+      createdAt: "2026-04-02T00:00:00.000Z",
+      updatedAt: "2026-04-02T00:00:00.000Z",
+    });
+    const separateView = customView({ id: "view-sep", name: "Separate", pinMode: "separate" });
+    const inheritView = customView({ id: "view-inh", name: "Inherit", pinMode: "inherit" });
+    const disabledView = customView({ id: "view-dis", name: "Disabled", pinMode: "disabled" });
+    writeLocalThreadViewsFallback({
+      threadViews: [separateView, inheritView, disabledView],
+      mailboxQueueDeferrals: [],
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      activeThreadViewId: "view-sep",
+      sidebarWorkingShelfEnabled: false,
+    });
+
+    const serverCmd = vi.fn().mockResolvedValue(AsyncResult.success(undefined));
+    let nextMenuChoice: string | null = null;
+    let lastMenuItems: ReadonlyArray<ContextMenuItem<string>> = [];
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([tDefaultPinned, tLocal]);
+    vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([proj.environmentId]));
+    vi.mocked(readEnvironmentServerConfigLoaded).mockReturnValue(true);
+    vi.mocked(useOrchestrationCommand).mockReturnValue(serverCmd);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(readLocalApi).mockReturnValue({
+      contextMenu: {
+        show: vi.fn(async (items: ReadonlyArray<ContextMenuItem<string>>) => {
+          lastMenuItems = items;
+          return nextMenuChoice;
+        }),
+        close: vi.fn(async () => undefined),
+      },
+      dialogs: { confirm: vi.fn(async () => true) },
+    } as unknown as ReturnType<typeof readLocalApi>);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+
+    const localKey = scopedThreadKey(scopeThreadRef(tLocal.environmentId, tLocal.id));
+    const defaultPinnedKey = scopedThreadKey(
+      scopeThreadRef(tDefaultPinned.environmentId, tDefaultPinned.id),
+    );
+    await expect.element(screen.getByText("Local Thread")).toBeVisible();
+
+    // In `separate` view, global pinnedAt is ignored: right-clicking Default Pinned offers "pin" (not "unpin").
+    nextMenuChoice = null;
+    const defaultPinnedRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${defaultPinnedKey}"]`,
+    )!;
+    defaultPinnedRow.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    );
+    await expect.poll(() => lastMenuItems.some((item) => item.id === "pin")).toBe(true);
+    expect(lastMenuItems.some((item) => item.id === "unpin")).toBe(false);
+
+    // Pinning Local Thread in `separate` updates ONLY view-sep without calling any server command.
+    nextMenuChoice = "pin";
+    const localRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${localKey}"]`,
+    )!;
+    localRow.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    await expect.poll(() => readActiveThreadView().pinnedThreadKeys).toEqual([localKey]);
+    expect(serverCmd).not.toHaveBeenCalled();
+
+    // Switch to `inherit` view: Default Pinned is inherited as pinned, and unpinning records sticky unpinnedThreadKeys.
+    await act(async () => {
+      await persistClientSettingsPatch({ activeThreadViewId: "view-inh" }, async () => undefined);
+    });
+    nextMenuChoice = "unpin";
+    const inheritPinnedRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${defaultPinnedKey}"]`,
+    )!;
+    inheritPinnedRow.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    );
+    await expect.poll(() => readActiveThreadView().unpinnedThreadKeys).toEqual([defaultPinnedKey]);
+    expect(serverCmd).not.toHaveBeenCalled();
+
+    // Switch to `disabled` view: context menu omits both pin and unpin completely.
+    await act(async () => {
+      await persistClientSettingsPatch({ activeThreadViewId: "view-dis" }, async () => undefined);
+    });
+    lastMenuItems = [];
+    nextMenuChoice = null;
+    const disabledRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${defaultPinnedKey}"]`,
+    )!;
+    disabledRow.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    await expect.poll(() => lastMenuItems.length).toBeGreaterThan(0);
+    expect(lastMenuItems.some((item) => item.id === "pin" || item.id === "unpin")).toBe(false);
+
+    // Switching back to Default view keeps Default's original pin untouched.
+    await act(async () => {
+      await persistClientSettingsPatch(
+        { activeThreadViewId: DEFAULT_THREAD_VIEW_ID },
+        async () => undefined,
+      );
+    });
+    lastMenuItems = [];
+    const defaultViewRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${defaultPinnedKey}"]`,
+    )!;
+    defaultViewRow.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    );
+    await expect.poll(() => lastMenuItems.some((item) => item.id === "unpin")).toBe(true);
+  });
+
+  it("flattens groups in groupMode disabled and renders isolated groups in groupMode separate", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => {
+      __setClientSettingsForTests(previousSettings);
+      __resetLocalThreadViewsFallbackForTests();
+      vi.mocked(useProjects).mockReset();
+      vi.mocked(useQuietThreadShells).mockReset();
+      vi.mocked(useServerConfigEnvironmentIds).mockReset();
+      vi.mocked(useThreadRouteTarget).mockReset();
+    });
+
+    const proj = project("views-group");
+    const globalGroup = { id: "g-global", name: "Global Group" };
+    const t1 = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("g-1"),
+      title: "Group Thread 1",
+      group: globalGroup,
+    });
+    const t2 = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("g-2"),
+      title: "Group Thread 2",
+      group: globalGroup,
+    });
+    const t2Key = scopedThreadKey(scopeThreadRef(t2.environmentId, t2.id));
+    const disabledGroupView = customView({
+      id: "view-grp-disabled",
+      name: "No Groups",
+      groupMode: "disabled",
+    });
+    const separateGroupView = customView({
+      id: "view-grp-separate",
+      name: "Local Groups",
+      groupMode: "separate",
+      threadGroups: [{ threadKey: t2Key, group: { id: "g-view", name: "View Only Group" } }],
+    });
+    writeLocalThreadViewsFallback({
+      threadViews: [disabledGroupView, separateGroupView],
+      mailboxQueueDeferrals: [],
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      activeThreadViewId: "view-grp-disabled",
+      sidebarWorkingShelfEnabled: false,
+    });
+
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([t1, t2]);
+    vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([proj.environmentId]));
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+
+    await expect.element(screen.getByText("Group Thread 1")).toBeVisible();
+    // groupMode: "disabled" flattens all groups.
+    expect(screen.container.querySelectorAll('button[data-sidebar-row^="group:"]').length).toBe(0);
+
+    // Switch to groupMode: "separate": global group is ignored and View Only Group renders.
+    await act(async () => {
+      await persistClientSettingsPatch(
+        { activeThreadViewId: "view-grp-separate" },
+        async () => undefined,
+      );
+    });
+    await expect
+      .poll(() => screen.container.querySelector('button[data-sidebar-row="group:active:g-view"]'))
+      .not.toBeNull();
+    expect(
+      screen.container.querySelector('button[data-sidebar-row="group:active:g-global"]'),
+    ).toBeNull();
+  });
+
+  it("exposes multi-select bulk Hide from view and hides all selected threads atomically", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const selection = useThreadSelectionStore.getState();
+    selection.clearSelection();
+    stack.defer(() => {
+      selection.clearSelection();
+      __setClientSettingsForTests(previousSettings);
+      __resetLocalThreadViewsFallbackForTests();
+      vi.mocked(useProjects).mockReset();
+      vi.mocked(useQuietThreadShells).mockReset();
+      vi.mocked(useServerConfigEnvironmentIds).mockReset();
+      vi.mocked(readLocalApi).mockReset();
+      vi.mocked(useThreadRouteTarget).mockReset();
+    });
+
+    const proj = project("views-bulk");
+    const threads = [0, 1, 2].map((index) => threadShell(proj.id, index));
+    const keys = threads.map((thread) =>
+      scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+    );
+    const bulkView = customView({ id: "view-bulk", name: "Bulk View", pinMode: "separate" });
+    writeLocalThreadViewsFallback({
+      threadViews: [bulkView],
+      mailboxQueueDeferrals: [],
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      activeThreadViewId: "view-bulk",
+      sidebarWorkingShelfEnabled: false,
+    });
+
+    let lastMenuItems: ReadonlyArray<ContextMenuItem<string>> = [];
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue(threads);
+    vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([proj.environmentId]));
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(readLocalApi).mockReturnValue({
+      contextMenu: {
+        show: vi.fn(async (items: ReadonlyArray<ContextMenuItem<string>>) => {
+          lastMenuItems = items;
+          return "hide-from-view";
+        }),
+        close: vi.fn(async () => undefined),
+      },
+      dialogs: { confirm: vi.fn(async () => true) },
+    } as unknown as ReturnType<typeof readLocalApi>);
+
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex w-64 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+
+    await expect.element(screen.getByText("Thread 0")).toBeVisible();
+    await act(() => {
+      useThreadSelectionStore.setState({
+        selectedThreadKeys: new Set([keys[0]!, keys[1]!]),
+        anchorThreadKey: keys[0]!,
+      });
+    });
+
+    const row0 = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${keys[0]}"]`)!;
+    row0.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+
+    await expect.poll(() => readActiveThreadView().hiddenThreadKeys).toEqual([keys[0], keys[1]]);
+    expect(lastMenuItems.some((item) => item.id === "hide-from-view")).toBe(true);
+    expect(lastMenuItems.some((item) => item.id === "pin")).toBe(true);
+    expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
+    await expect.element(screen.getByText("Hidden")).toBeVisible();
   });
 });

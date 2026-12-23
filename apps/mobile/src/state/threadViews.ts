@@ -1,15 +1,27 @@
 import { useAtomValue } from "@effect/atom-react";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   clearMailboxDeferral,
+  clearMailboxViewSnooze,
   deferMailboxThread,
   deleteThreadView,
+  editThreadGroupInView,
+  reorderPinnedThreadsInView,
   resolveActiveThreadView,
   resolveThreadViews,
+  setThreadGroupsInView,
   setThreadHiddenInView,
+  setThreadPinnedInView,
+  setThreadsHiddenInView,
+  setThreadsPinnedInView,
+  snoozeThreadInMailboxView,
   upsertThreadView,
   type DeferMailboxThreadOptions,
   type MailQueueThread,
+  type ThreadViewGroupChange,
 } from "@t3tools/client-runtime/state/thread-list";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   DEFAULT_THREAD_VIEW_ID,
   normalizeMailboxQueueDeferrals,
@@ -17,6 +29,7 @@ import {
   type EnvironmentId,
   type MailboxQueueDeferral,
   type ScopedThreadRef,
+  type ThreadGroup,
   type ThreadView,
 } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -87,6 +100,66 @@ function selectPrimarySettingsTarget(
   return fallback;
 }
 
+function readPersistedMobileThreadViewsState() {
+  const preferencesResult = appAtomRegistry.get(mobilePreferencesAtom);
+  const preferences = AsyncResult.isSuccess(preferencesResult) ? preferencesResult.value : {};
+  const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
+  const serverTarget = selectPrimarySettingsTarget(serverConfigs);
+  const persistedViews = serverTarget?.threadViews ?? preferences.localThreadViews ?? [];
+  return { preferences, serverTarget, persistedViews };
+}
+
+export function readActiveMobileThreadView(): ThreadView {
+  const { preferences, persistedViews } = readPersistedMobileThreadViewsState();
+  return resolveActiveThreadView(persistedViews, preferences.activeThreadViewId);
+}
+
+function persistMobileThreadViewsImperative(nextViews: ReadonlyArray<ThreadView>): void {
+  const normalized = normalizeThreadViews(nextViews);
+  const { serverTarget } = readPersistedMobileThreadViewsState();
+  void runAtomCommand(
+    appAtomRegistry,
+    saveMobilePreferences,
+    { localThreadViews: normalized },
+    { reportFailure: false },
+  );
+  if (serverTarget) {
+    void runAtomCommand(
+      appAtomRegistry,
+      serverEnvironment.updateSettings,
+      {
+        environmentId: serverTarget.environmentId,
+        input: { patch: { threadViews: normalized } },
+      },
+      { reportFailure: false },
+    );
+  }
+}
+
+export function setMobileThreadGroupsImperative(
+  viewId: string,
+  changes: ReadonlyArray<ThreadViewGroupChange>,
+): void {
+  const { persistedViews } = readPersistedMobileThreadViewsState();
+  const next = setThreadGroupsInView(persistedViews, viewId, changes);
+  if (next !== persistedViews) {
+    persistMobileThreadViewsImperative(next);
+  }
+}
+
+export function editMobileThreadGroupImperative(
+  viewId: string,
+  groupId: string,
+  nextGroup: ThreadGroup | null,
+  loadedThreads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">>,
+): void {
+  const { persistedViews } = readPersistedMobileThreadViewsState();
+  const next = editThreadGroupInView(persistedViews, viewId, groupId, nextGroup, loadedThreads);
+  if (next !== persistedViews) {
+    persistMobileThreadViewsImperative(next);
+  }
+}
+
 export function useMobileThreadViews() {
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
   const serverConfigs = useAtomValue(environmentServerConfigsAtom);
@@ -154,17 +227,78 @@ export function useMobileThreadViews() {
         persistViews(next);
       }
     },
+    setThreadsHidden: (viewId: string, threadKeys: ReadonlyArray<string>, hidden: boolean) => {
+      const next = setThreadsHiddenInView(persistedViews, viewId, threadKeys, hidden);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
+    setThreadPinned: (viewId: string, threadKey: string, pinned: boolean) => {
+      const next = setThreadPinnedInView(persistedViews, viewId, threadKey, pinned);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
+    setThreadsPinned: (viewId: string, threadKeys: ReadonlyArray<string>, pinned: boolean) => {
+      const next = setThreadsPinnedInView(persistedViews, viewId, threadKeys, pinned);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
+    reorderViewPinnedThreads: (viewId: string, orderedPinnedKeys: ReadonlyArray<string>) => {
+      const next = reorderPinnedThreadsInView(persistedViews, viewId, orderedPinnedKeys);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
+    setThreadGroups: (viewId: string, changes: ReadonlyArray<ThreadViewGroupChange>) => {
+      const next = setThreadGroupsInView(persistedViews, viewId, changes);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
+    editThreadGroup: (
+      viewId: string,
+      groupId: string,
+      nextGroup: ThreadGroup | null,
+      loadedThreads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">>,
+    ) => {
+      const next = editThreadGroupInView(persistedViews, viewId, groupId, nextGroup, loadedThreads);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
     deferThreadInMailbox: (
       thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
       deferredAt = new Date().toISOString(),
       options?: DeferMailboxThreadOptions,
     ) => {
       persistDeferrals(deferMailboxThread(mailboxQueueDeferrals, thread, deferredAt, options));
+      const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
+      if (nextViews !== persistedViews) {
+        persistViews(nextViews);
+      }
+    },
+    snoozeThreadInMailbox: (
+      viewId: string,
+      thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
+      snoozedAt = new Date().toISOString(),
+      durationMs?: number,
+    ) => {
+      const next = snoozeThreadInMailboxView(persistedViews, viewId, thread, snoozedAt, durationMs);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
     },
     clearThreadDeferral: (threadKey: string) => {
       const next = clearMailboxDeferral(mailboxQueueDeferrals, threadKey);
       if (next !== mailboxQueueDeferrals) {
         persistDeferrals(next);
+      }
+      const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
+      if (nextViews !== persistedViews) {
+        persistViews(nextViews);
       }
     },
   };

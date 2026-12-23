@@ -89,7 +89,6 @@ import {
   ThreadViews,
   type ThreadView,
 } from "./threadViews.ts";
-
 export const QuicRedundancyMode = Schema.Literals(["auto", "1", "2", "3", "off"]);
 export type QuicRedundancyMode = typeof QuicRedundancyMode.Type;
 

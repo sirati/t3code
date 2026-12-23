@@ -5,7 +5,13 @@ import {
   useSetThreadGroups,
 } from "../components/ThreadGroupDialog";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import {
+  isThreadPinnedInView,
+  isViewPinningEnabled,
+  resolveThreadGroupInView,
+  usesDefaultViewPins,
+} from "@t3tools/client-runtime/state/thread-list";
 import { requestCustomSnooze } from "../components/customSnoozeDialogStore";
 import { openGuestShareDialog } from "../components/chat/guestShareDialogState";
 import {
@@ -54,6 +60,7 @@ import {
 } from "../state/entities";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { readLocalApi } from "../localApi";
+import { readActiveThreadView, setThreadPinnedInViewImperative } from "../state/threadViews";
 import { settleAndAdvance, snoozeAndAdvance } from "../settleAndAdvance";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import {
@@ -136,16 +143,21 @@ export function useThreadActionMenu(input: {
     const thread = readThreadShell(threadRef);
     if (!thread) return null;
     const now = new Date();
+    const activeView = readActiveThreadView();
+    const threadKey = scopedThreadKey(threadRef);
+    const pinningEnabled = isViewPinningEnabled(activeView);
+    const usesDefaultPins = usesDefaultViewPins(activeView);
     const configLoaded = readEnvironmentServerConfigLoaded(threadRef.environmentId);
     const supports = {
       settlement: configLoaded,
       autoSettleOptOut: readEnvironmentSupportsAutoSettleOptOut(threadRef.environmentId),
       snooze: configLoaded,
-      pinning: configLoaded,
+      pinning: pinningEnabled && (usesDefaultPins ? configLoaded : true),
       titleRegeneration: configLoaded,
     };
     const isRegeneratingTitle = thread.titleRegeneration != null;
     const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId, m);
+    const effectiveGroup = resolveThreadGroupInView(activeView, threadKey, thread.group);
     const groups = joinableGroups([thread]);
     // The menu item the user reads decides the action, also when the pop-out closes meanwhile.
     const wasPoppedOut = isThreadPoppedOut(threadRef);
@@ -158,9 +170,9 @@ export function useThreadActionMenu(input: {
         canPopout: threadPopoutsSupported && (threadPopoutWindowsEnabled || wasPoppedOut),
         isPoppedOut: wasPoppedOut,
         canRename: onStartRename !== undefined,
-        ...(groups ? { grouped: !!thread.group, groups } : {}),
+        ...(groups ? { grouped: effectiveGroup !== null, groups } : {}),
         branch: thread.branch ?? null,
-        isPinned: thread.pinnedAt != null,
+        isPinned: isThreadPinnedInView(activeView, threadKey, thread.pinnedAt),
         isSettled: supports.settlement && thread.settledOverride === "settled",
         autoSettleEnabled: thread.autoSettleDisabledAt == null,
         isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
@@ -298,10 +310,30 @@ export function useThreadActionMenu(input: {
         case "unsnooze":
           await reportFailure(m(msg("Failed to wake thread")), () => unsnoozeThread(threadRef));
           return;
-        case "pin":
+        case "pin": {
+          const currentView = readActiveThreadView();
+          if (!isViewPinningEnabled(currentView)) return;
+          if (!usesDefaultViewPins(currentView)) {
+            if (thread.settledOverride === "settled") {
+              await reportFailure(m(msg("Failed to un-settle thread")), () =>
+                unsettleThread(threadRef),
+              );
+            } else if (effectiveSnoozed(thread, { now: new Date().toISOString() })) {
+              await reportFailure(m(msg("Failed to wake thread")), () => unsnoozeThread(threadRef));
+            }
+            setThreadPinnedInViewImperative(currentView.id, threadKey, true);
+            return;
+          }
           await reportFailure(m(msg("Failed to pin thread")), () => pinThread(threadRef));
           return;
+        }
         case "unpin": {
+          const currentView = readActiveThreadView();
+          if (!isViewPinningEnabled(currentView)) return;
+          if (!usesDefaultViewPins(currentView)) {
+            setThreadPinnedInViewImperative(currentView.id, threadKey, false);
+            return;
+          }
           await reportFailure(m(msg("Failed to unpin thread")), () =>
             confirmAndUnpinThread(threadRef),
           );

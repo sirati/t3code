@@ -186,7 +186,8 @@ import type { ComposerThreadTarget } from "../../composerDraftStore";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import type { SessionPhase } from "../../types";
 import type { DraftSessionState } from "../../composerDraftStore";
-import { draftSendGroup } from "../../lib/draftThreadGroup";
+import { draftSendGroup, draftViewLocalGroup } from "../../lib/draftThreadGroup";
+import { setThreadGroupsInViewImperative } from "../../state/threadViews";
 import type { ComposerHandleRef } from "../../composerHandleContext";
 import type { useLogicalProjectEnvironments } from "../../hooks/useLogicalProjectEnvironments";
 import type { useDraftEnvironmentRouting } from "./useDraftEnvironmentRouting";
@@ -1851,6 +1852,7 @@ export function useComposerSend(input: ComposerSendInput) {
     let turnStartSucceeded = false;
     if (failure === null && turnAttachmentsResult._tag === "Success") {
       const sendGroup = draftSendGroup(draftThread?.group, environmentId);
+      const viewLocalGroup = isLocalDraftThread ? draftViewLocalGroup(draftThread?.group) : null;
       const bootstrap =
         isLocalDraftThread || prepareWorktree
           ? {
@@ -1967,6 +1969,14 @@ export function useComposerSend(input: ComposerSendInput) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
+        if (viewLocalGroup !== null) {
+          setThreadGroupsInViewImperative(viewLocalGroup.viewId, [
+            {
+              threadKey: scopedThreadKey(scopeThreadRef(environmentId, threadIdForSend)),
+              group: viewLocalGroup.group,
+            },
+          ]);
+        }
         if (isSkillReloadCommand(trimmed)) {
           void refreshProviders({
             environmentId,

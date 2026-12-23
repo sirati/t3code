@@ -135,6 +135,8 @@ export interface BulkThreadActionsPlan {
   readonly unsnooze: ReadonlyArray<EnvironmentThreadShell>;
   readonly pin: ReadonlyArray<EnvironmentThreadShell>;
   readonly unpin: ReadonlyArray<EnvironmentThreadShell>;
+  readonly hide: ReadonlyArray<EnvironmentThreadShell>;
+  readonly unhide: ReadonlyArray<EnvironmentThreadShell>;
   readonly regenerateTitle: ReadonlyArray<EnvironmentThreadShell>;
   readonly markUnread: ReadonlyArray<EnvironmentThreadShell>;
   readonly archive: ReadonlyArray<EnvironmentThreadShell>;
@@ -171,6 +173,10 @@ export function resolveBulkThreadActions(input: {
   readonly canOperateEnvironment: (environmentId: EnvironmentId) => boolean;
   readonly isTriageAllowed: (environmentId: EnvironmentId) => boolean;
   readonly queuedThreadKeys?: ReadonlySet<string>;
+  readonly pinningEnabled?: boolean;
+  readonly useViewLocalPins?: boolean;
+  readonly isThreadPinned?: (thread: EnvironmentThreadShell) => boolean;
+  readonly isThreadHidden?: (thread: EnvironmentThreadShell) => boolean;
 }): BulkThreadActionsPlan {
   const settle: EnvironmentThreadShell[] = [];
   const unsettle: EnvironmentThreadShell[] = [];
@@ -178,10 +184,16 @@ export function resolveBulkThreadActions(input: {
   const unsnooze: EnvironmentThreadShell[] = [];
   const pin: EnvironmentThreadShell[] = [];
   const unpin: EnvironmentThreadShell[] = [];
+  const hide: EnvironmentThreadShell[] = [];
+  const unhide: EnvironmentThreadShell[] = [];
   const regenerateTitle: EnvironmentThreadShell[] = [];
   const markUnread: EnvironmentThreadShell[] = [];
   const archive: EnvironmentThreadShell[] = [];
   const deleteTargets: EnvironmentThreadShell[] = [];
+
+  const pinningEnabled = input.pinningEnabled !== false;
+  const checkPinned =
+    input.isThreadPinned ?? ((thread: EnvironmentThreadShell) => thread.pinnedAt != null);
 
   for (const thread of input.threads) {
     const envId = thread.environmentId;
@@ -190,7 +202,9 @@ export function resolveBulkThreadActions(input: {
     const canTriage = canOperate || input.isTriageAllowed(envId);
     const settlementSupported = input.settlementEnvironmentIds.has(envId);
     const snoozeSupported = input.snoozeEnvironmentIds.has(envId);
-    const pinningSupported = input.pinningEnvironmentIds.has(envId);
+    const pinningSupported = input.useViewLocalPins
+      ? pinningEnabled
+      : pinningEnabled && canOperate && input.pinningEnvironmentIds.has(envId);
     const titleRegenSupported = input.titleRegenerationEnvironmentIds.has(envId);
     const isSnoozed = snoozeSupported && effectiveSnoozed(thread, { now: input.now });
 
@@ -205,9 +219,13 @@ export function resolveBulkThreadActions(input: {
       if (isSnoozed) unsnooze.push(thread);
       if (canSnooze(thread, { now: input.now })) snooze.push(thread);
     }
-    if (canOperate && pinningSupported) {
-      if (thread.pinnedAt != null) unpin.push(thread);
+    if (pinningSupported) {
+      if (checkPinned(thread)) unpin.push(thread);
       else pin.push(thread);
+    }
+    if (input.isThreadHidden) {
+      if (input.isThreadHidden(thread)) unhide.push(thread);
+      else hide.push(thread);
     }
     if (canOperate && titleRegenSupported && thread.titleRegeneration == null) {
       regenerateTitle.push(thread);
@@ -246,6 +264,8 @@ export function resolveBulkThreadActions(input: {
     unsnooze,
     pin,
     unpin,
+    hide,
+    unhide,
     regenerateTitle,
     markUnread,
     archive,

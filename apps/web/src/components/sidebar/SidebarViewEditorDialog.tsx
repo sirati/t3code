@@ -2,7 +2,9 @@ import {
   DEFAULT_THREAD_VIEW_ID,
   THREAD_VIEW_NAME_MAX_LENGTH,
   type ThreadView,
+  type ThreadViewGroupMode,
   type ThreadViewMode,
+  type ThreadViewPinMode,
   type ThreadViewPinnedBehavior,
   type ThreadViewWorkingVisibility,
 } from "@t3tools/contracts";
@@ -73,6 +75,10 @@ export function SidebarViewEditorDialog(props: SidebarViewEditorDialogProps) {
   const [pinnedBehavior, setPinnedBehavior] = useState<ThreadViewPinnedBehavior>(
     editingView?.pinnedBehavior ?? "top",
   );
+  const [pinMode, setPinMode] = useState<ThreadViewPinMode>(editingView?.pinMode ?? "separate");
+  const [groupMode, setGroupMode] = useState<ThreadViewGroupMode>(
+    editingView?.groupMode ?? "separate",
+  );
   const [submitted, setSubmitted] = useState(false);
 
   const nameError = threadViewNameError(name, existingViews, editingView?.id ?? null);
@@ -103,6 +109,13 @@ export function SidebarViewEditorDialog(props: SidebarViewEditorDialogProps) {
       mode,
       projectKeys: [...selectedProjectKeys],
       hiddenThreadKeys: editingView?.hiddenThreadKeys ?? [],
+      pinMode,
+      pinnedThreadKeys: editingView?.pinnedThreadKeys ?? [],
+      unpinnedThreadKeys: editingView?.unpinnedThreadKeys ?? [],
+      groupMode,
+      threadGroups: editingView?.threadGroups ?? [],
+      ungroupedThreadKeys: editingView?.ungroupedThreadKeys ?? [],
+      mailboxSnoozes: editingView?.mailboxSnoozes ?? [],
       workingVisibility:
         mode === "mailbox" && workingVisibility === "inline" ? "shelf" : workingVisibility,
       pinnedBehavior,
@@ -229,6 +242,52 @@ export function SidebarViewEditorDialog(props: SidebarViewEditorDialogProps) {
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1">
                   <label
+                    htmlFor="thread-view-pin-mode-select"
+                    className="text-xs font-medium text-foreground"
+                  >
+                    <T>Pins</T>
+                  </label>
+                  <select
+                    id="thread-view-pin-mode-select"
+                    value={pinMode}
+                    onChange={(event) => setPinMode(event.currentTarget.value as ThreadViewPinMode)}
+                    className={cn(
+                      "h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                    )}
+                  >
+                    <option value="separate">{gt`Separate`}</option>
+                    <option value="inherit">{gt`Inherit from default`}</option>
+                    <option value="same_as_default">{gt`Same as default`}</option>
+                    <option value="disabled">{gt`Disabled`}</option>
+                  </select>
+                </div>
+
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor="thread-view-group-mode-select"
+                    className="text-xs font-medium text-foreground"
+                  >
+                    <T>Groups</T>
+                  </label>
+                  <select
+                    id="thread-view-group-mode-select"
+                    value={groupMode}
+                    onChange={(event) =>
+                      setGroupMode(event.currentTarget.value as ThreadViewGroupMode)
+                    }
+                    className={cn(
+                      "h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                    )}
+                  >
+                    <option value="separate">{gt`Separate`}</option>
+                    <option value="inherit">{gt`Inherit from default`}</option>
+                    <option value="same_as_default">{gt`Same as default`}</option>
+                    <option value="disabled">{gt`Disabled`}</option>
+                  </select>
+                </div>
+
+                <div className="flex flex-col gap-1">
+                  <label
                     htmlFor="thread-view-working-select"
                     className="text-xs font-medium text-foreground"
                   >
@@ -258,18 +317,22 @@ export function SidebarViewEditorDialog(props: SidebarViewEditorDialogProps) {
                 <div className="flex flex-col gap-1">
                   <label
                     htmlFor="thread-view-pinned-select"
-                    className="text-xs font-medium text-foreground"
+                    className={cn(
+                      "text-xs font-medium text-foreground",
+                      pinMode === "disabled" && "opacity-50",
+                    )}
                   >
                     <T>Pinned threads</T>
                   </label>
                   <select
                     id="thread-view-pinned-select"
                     value={pinnedBehavior}
+                    disabled={pinMode === "disabled"}
                     onChange={(event) =>
                       setPinnedBehavior(event.currentTarget.value as ThreadViewPinnedBehavior)
                     }
                     className={cn(
-                      "h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      "h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
                     )}
                   >
                     <option value="top">{gt`Always at top`}</option>

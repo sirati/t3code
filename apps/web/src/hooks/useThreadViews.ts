@@ -4,19 +4,31 @@ import {
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
   type MailboxQueueDeferral,
+  type ThreadGroup,
   type ThreadView,
 } from "@t3tools/contracts";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
   clearMailboxDeferral,
+  clearMailboxViewSnooze,
   deferMailboxThread,
   deleteThreadView,
+  editThreadGroupInView,
+  reorderPinnedThreadsInView,
   resolveActiveThreadView,
   resolveThreadViews,
+  setThreadGroupsInView,
   setThreadHiddenInView,
+  setThreadPinnedInView,
+  setThreadsHiddenInView,
+  setThreadsPinnedInView,
+  snoozeThreadInMailboxView,
   upsertThreadView,
   type DeferMailboxThreadOptions,
   type MailQueueThread,
+  type ThreadViewGroupChange,
 } from "@t3tools/client-runtime/state/thread-list";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { useSyncExternalStore } from "react";
 
 import { usePrimaryEnvironment } from "../state/environments";
@@ -101,17 +113,78 @@ export function useThreadViews() {
         persistViews(next);
       }
     },
+    setThreadsHidden: (viewId: string, threadKeys: ReadonlyArray<string>, hidden: boolean) => {
+      const next = setThreadsHiddenInView(persistedViews, viewId, threadKeys, hidden);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
+    setThreadPinned: (viewId: string, threadKey: string, pinned: boolean) => {
+      const next = setThreadPinnedInView(persistedViews, viewId, threadKey, pinned);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
+    setThreadsPinned: (viewId: string, threadKeys: ReadonlyArray<string>, pinned: boolean) => {
+      const next = setThreadsPinnedInView(persistedViews, viewId, threadKeys, pinned);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
+    reorderViewPinnedThreads: (viewId: string, orderedPinnedKeys: ReadonlyArray<string>) => {
+      const next = reorderPinnedThreadsInView(persistedViews, viewId, orderedPinnedKeys);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
+    setThreadGroups: (viewId: string, changes: ReadonlyArray<ThreadViewGroupChange>) => {
+      const next = setThreadGroupsInView(persistedViews, viewId, changes);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
+    editThreadGroup: (
+      viewId: string,
+      groupId: string,
+      nextGroup: ThreadGroup | null,
+      loadedThreads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">>,
+    ) => {
+      const next = editThreadGroupInView(persistedViews, viewId, groupId, nextGroup, loadedThreads);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
+    },
     deferThreadInMailbox: (
       thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
       deferredAt = new Date().toISOString(),
       options?: DeferMailboxThreadOptions,
     ) => {
       persistDeferrals(deferMailboxThread(mailboxQueueDeferrals, thread, deferredAt, options));
+      const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
+      if (nextViews !== persistedViews) {
+        persistViews(nextViews);
+      }
+    },
+    snoozeThreadInMailbox: (
+      viewId: string,
+      thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
+      snoozedAt = new Date().toISOString(),
+      durationMs?: number,
+    ) => {
+      const next = snoozeThreadInMailboxView(persistedViews, viewId, thread, snoozedAt, durationMs);
+      if (next !== persistedViews) {
+        persistViews(next);
+      }
     },
     clearThreadDeferral: (threadKey: string) => {
       const next = clearMailboxDeferral(mailboxQueueDeferrals, threadKey);
       if (next !== mailboxQueueDeferrals) {
         persistDeferrals(next);
+      }
+      const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
+      if (nextViews !== persistedViews) {
+        persistViews(nextViews);
       }
     },
   };

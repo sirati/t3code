@@ -3,6 +3,10 @@ import {
   type EnvironmentId,
   type MailboxQueueDeferral,
   type ThreadId,
+  type ThreadViewGroupAssignment,
+  type ThreadViewGroupMode,
+  type ThreadViewMailboxSnooze,
+  type ThreadViewPinMode,
   type ThreadViewPinnedBehavior,
 } from "@t3tools/contracts";
 import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
@@ -31,8 +35,14 @@ import {
   type SettledThreadTimestampInput,
 } from "./threadSort.ts";
 import {
+  createThreadViewGroupLookup,
+  isMailboxViewSnoozeActive,
   isMailboxWorkingRequeueActive,
   isThreadInMailQueue,
+  isThreadPinnedWithConfig,
+  orderThreadsByPreferredKeys,
+  projectThreadsWithGroupLookup,
+  resolvePartitionPinMode,
   sortMailboxQueueThreads,
 } from "./threadViews.ts";
 
@@ -235,8 +245,24 @@ export interface PartitionThreadListInput<T extends PartitionableThread> {
   readonly hiddenThreadKeys?: ReadonlySet<string> | null | undefined;
   /** Global mailbox deferrals pushing deferred threads to the back of every mailbox queue. */
   readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+  /** Per-view temporary mailbox snoozes (held out while other unread items remain, auto-returned when queue empties or at `snoozedUntil`). */
+  readonly mailboxSnoozes?: ReadonlyArray<ThreadViewMailboxSnooze> | undefined;
   /** Controls whether pinned threads stay above working, drop to working while running, or are ignored. */
   readonly pinnedBehavior?: ThreadViewPinnedBehavior | undefined;
+  /** Pin scope for the active view (`same_as_default`, `separate`, `inherit`, `disabled`). */
+  readonly pinMode?: ThreadViewPinMode | undefined;
+  /** Per-view pinned thread keys (`${environmentId}:${threadId}`). When set without `pinMode`, implies `separate`. */
+  readonly pinnedThreadKeys?: ReadonlySet<string> | null | undefined;
+  /** Per-view sticky unpinned thread keys (`${environmentId}:${threadId}`) for `inherit` pinMode. */
+  readonly unpinnedThreadKeys?: ReadonlySet<string> | undefined;
+  /** Ordered per-view pinned thread keys (`separate` / `inherit`). */
+  readonly pinnedThreadOrder?: ReadonlyArray<string> | undefined;
+  /** Group scope for the active view (`same_as_default`, `separate`, `inherit`, `disabled`). */
+  readonly groupMode?: ThreadViewGroupMode | undefined;
+  /** Per-view group assignments (`separate` / `inherit`). */
+  readonly viewThreadGroups?: ReadonlyArray<ThreadViewGroupAssignment> | undefined;
+  /** Per-view sticky ungrouped thread keys (`inherit`). */
+  readonly ungroupedThreadKeys?: ReadonlyArray<string> | ReadonlySet<string> | undefined;
   /** Boring mode: sort active threads by user's latest message instead of order key. */
   readonly sortActiveBySend?: boolean | undefined;
   readonly isWorking?: ((thread: T) => boolean) | undefined;
@@ -257,6 +283,8 @@ export interface ThreadListPartition<T> {
   readonly activeThreads: readonly T[];
   readonly workingThreads: readonly T[];
   readonly notSettledThreads: readonly T[];
+  /** Threads temporarily snoozed inside the active mailbox view while other unread items remain. */
+  readonly mailboxSnoozedThreads: readonly T[];
   readonly snoozedThreads: readonly T[];
   readonly settledThreads: readonly T[];
   readonly hiddenThreads: readonly T[];
@@ -267,14 +295,32 @@ export interface ThreadListPartition<T> {
 export function partitionThreadList<T extends PartitionableThread>(
   input: PartitionThreadListInput<T>,
 ): ThreadListPartition<T> {
-  const visibleThreads = filterVisibleThreadListThreads(input.threads, {
+  const rawVisibleThreads = filterVisibleThreadListThreads(input.threads, {
     environmentId: input.environmentId,
     scopedProjectKeys: input.scopedProjectKeys,
     delegatedUnderParent: input.delegatedUnderParent,
   });
+  const visibleThreads =
+    input.groupMode && input.groupMode !== "same_as_default"
+      ? projectThreadsWithGroupLookup(
+          rawVisibleThreads,
+          createThreadViewGroupLookup({
+            groupMode: input.groupMode,
+            threadGroups: input.viewThreadGroups,
+            ungroupedThreadKeys: input.ungroupedThreadKeys,
+          }),
+        )
+      : rawVisibleThreads;
   const mailboxMode = input.mailboxMode === true;
   const workingShelfEnabled = mailboxMode || input.workingShelfEnabled === true;
   const pinnedBehavior: ThreadViewPinnedBehavior = input.pinnedBehavior ?? "top";
+  const pinMode = resolvePartitionPinMode(input);
+  const pinConfig = {
+    pinMode,
+    pinnedThreadKeys: input.pinnedThreadKeys,
+    unpinnedThreadKeys: input.unpinnedThreadKeys,
+    pinnedThreadOrder: input.pinnedThreadOrder,
+  };
   const hiddenThreadKeys = input.hiddenThreadKeys?.size ? input.hiddenThreadKeys : undefined;
   const checkWorking = input.isWorking ?? isThreadWorking;
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
@@ -282,8 +328,16 @@ export function partitionThreadList<T extends PartitionableThread>(
     mailboxMode && input.mailboxQueueDeferrals && input.mailboxQueueDeferrals.length > 0
       ? new Map(input.mailboxQueueDeferrals.map((entry) => [entry.threadKey, entry]))
       : undefined;
+  const mailboxSnoozeByKey =
+    mailboxMode && input.mailboxSnoozes && input.mailboxSnoozes.length > 0
+      ? new Map(input.mailboxSnoozes.map((entry) => [entry.threadKey, entry]))
+      : undefined;
   const pinned: T[] = [];
   const active: T[] = [];
+  const mailboxSnoozedEntries: Array<{
+    readonly thread: T;
+    readonly snooze: ThreadViewMailboxSnooze;
+  }> = [];
   const working: T[] = [];
   const notSettled: T[] = [];
   const snoozed: T[] = [];
@@ -313,7 +367,7 @@ export function partitionThreadList<T extends PartitionableThread>(
     const isSnoozed = !isHidden && effectiveSnoozed(thread, { now: input.now });
     const isSettled =
       !isHidden && thread.settledOverride === "settled" && queuedThreadKeys?.has(key) !== true;
-    const rawPinned = thread.pinnedAt != null;
+    const rawPinned = isThreadPinnedWithConfig(thread.pinnedAt, key, pinConfig);
     const rawThreadIsWorking =
       !isHidden &&
       !isSnoozed &&
@@ -322,7 +376,7 @@ export function partitionThreadList<T extends PartitionableThread>(
       (mailboxMode || !thread.group) &&
       checkWorking(thread);
     const isPinned =
-      pinnedBehavior === "ignore"
+      pinMode === "disabled" || pinnedBehavior === "ignore"
         ? false
         : pinnedBehavior === "follow-working"
           ? rawPinned && !rawThreadIsWorking
@@ -344,22 +398,57 @@ export function partitionThreadList<T extends PartitionableThread>(
       working: isWorking,
       notSettled: isNotSettled,
     });
+    if (section === "active" && mailboxSnoozeByKey) {
+      const viewSnooze = mailboxSnoozeByKey.get(key);
+      if (viewSnooze && isMailboxViewSnoozeActive(thread, viewSnooze, { now: input.now })) {
+        mailboxSnoozedEntries.push({ thread, snooze: viewSnooze });
+        continue;
+      }
+    }
     pushToSection(section, thread, pinned, active, working, notSettled, snoozed, settled, hidden);
   }
 
-  if (pinnedBehavior !== "ignore" && !mailboxMode) {
+  if (mailboxSnoozedEntries.length > 1) {
+    mailboxSnoozedEntries.sort((left, right) => {
+      const leftUntil = Date.parse(left.snooze.snoozedUntil) || 0;
+      const rightUntil = Date.parse(right.snooze.snoozedUntil) || 0;
+      if (leftUntil !== rightUntil) return leftUntil - rightUntil;
+      const leftAt = Date.parse(left.snooze.snoozedAt) || 0;
+      const rightAt = Date.parse(right.snooze.snoozedAt) || 0;
+      return leftAt - rightAt;
+    });
+  }
+  const autoReturnMailboxSnoozed =
+    mailboxMode && active.length === 0 && mailboxSnoozedEntries.length > 0;
+  const heldMailboxSnoozedThreads: readonly T[] =
+    !autoReturnMailboxSnoozed && mailboxSnoozedEntries.length > 0
+      ? mailboxSnoozedEntries.map((entry) => entry.thread)
+      : EMPTY_THREADS;
+  for (const thread of heldMailboxSnoozedThreads) {
+    notSettled.push(thread);
+  }
+
+  if (pinMode !== "disabled" && pinnedBehavior !== "ignore" && !mailboxMode) {
     placePinnedGroups(pinned, active);
   }
+  const baseSortedPinned =
+    input.sortSections?.pinned(pinned) ?? sortPinnedThreadsByOrderKey(pinned);
   const pinnedThreads = adjacentGroupMembers(
-    input.sortSections?.pinned(pinned) ?? sortPinnedThreadsByOrderKey(pinned),
+    pinMode === "separate" || pinMode === "inherit"
+      ? orderThreadsByPreferredKeys(baseSortedPinned, input.pinnedThreadOrder)
+      : baseSortedPinned,
   );
   // Mailbox mode orders the unread mail queue strictly by return order and global deferrals.
+  // When the non-snoozed queue empties, mailbox-snoozed threads auto-return immediately ordered by
+  // soonest snooze expiry (tie-breaking by oldest snoozed first).
   // Project folders show flat rows, so hidden groups must not change send order.
   const activeThreads = mailboxMode
-    ? sortMailboxQueueThreads(active, input.mailboxQueueDeferrals, input.inboxReturnAt, {
-        now: input.now,
-        context: visibleThreads,
-      })
+    ? autoReturnMailboxSnoozed
+      ? mailboxSnoozedEntries.map((entry) => entry.thread)
+      : sortMailboxQueueThreads(active, input.mailboxQueueDeferrals, input.inboxReturnAt, {
+          now: input.now,
+          context: visibleThreads,
+        })
     : input.sortActiveBySend
       ? sortWorkingThreadsBySend(active)
       : adjacentGroupMembers(
@@ -386,8 +475,18 @@ export function partitionThreadList<T extends PartitionableThread>(
       ? EMPTY_THREADS
       : sortActiveThreadsByOrderKey(hidden, undefined, visibleThreads);
   // Read before grouping: listing groups first can put a later wake on the first row.
-  const nextSnoozeWakeAt =
+  const earliestThreadSnoozeWakeAt =
     snoozedByWake.find((thread) => thread.snoozedUntil != null)?.snoozedUntil ?? null;
+  const earliestMailboxSnoozeWakeAt =
+    !autoReturnMailboxSnoozed && mailboxSnoozedEntries.length > 0
+      ? (mailboxSnoozedEntries[0]?.snooze.snoozedUntil ?? null)
+      : null;
+  const nextSnoozeWakeAt =
+    earliestThreadSnoozeWakeAt !== null && earliestMailboxSnoozeWakeAt !== null
+      ? Date.parse(earliestMailboxSnoozeWakeAt) < Date.parse(earliestThreadSnoozeWakeAt)
+        ? earliestMailboxSnoozeWakeAt
+        : earliestThreadSnoozeWakeAt
+      : (earliestThreadSnoozeWakeAt ?? earliestMailboxSnoozeWakeAt);
 
   return {
     visibleThreads,
@@ -395,6 +494,7 @@ export function partitionThreadList<T extends PartitionableThread>(
     activeThreads,
     workingThreads,
     notSettledThreads,
+    mailboxSnoozedThreads: heldMailboxSnoozedThreads,
     snoozedThreads,
     settledThreads,
     hiddenThreads,
@@ -589,12 +689,13 @@ export function searchThreadList<
   threads: readonly T[],
   query: string,
   contentMatchKeys: ReadonlySet<string> = EMPTY_KEYS,
-  // oxlint-disable-next-line effecttsgo/global-date -- Search recency uses wall-clock time outside an Effect runtime.
-  now = Date.now(),
+  now?: number,
   searchOptions?: ThreadListSearchOptions<T>,
 ): { readonly titleMatches: T[]; readonly contentMatches: T[] } {
   const normalizedQuery = foldSearchQuery(query);
   if (normalizedQuery.length === 0) return { titleMatches: [], contentMatches: [] };
+  // oxlint-disable-next-line effecttsgo/global-date -- Search recency uses wall-clock time outside an Effect runtime.
+  const effectiveNow = now ?? Date.now();
   const rankedTitles = rankSearchItems(threads, (thread, options) =>
     scoreThreadSearch(
       normalizedQuery,
@@ -603,7 +704,7 @@ export function searchThreadList<
         searchOptions?.projectTitleOf?.(thread) ?? null,
         searchOptions?.environmentLabelOf?.(thread),
       ),
-      now,
+      effectiveNow,
       {
         ...options,
         picks: false,

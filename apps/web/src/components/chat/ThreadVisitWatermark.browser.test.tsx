@@ -126,6 +126,13 @@ it("suppresses visits in mailbox mode and handles live settings, fallback, and f
     mode: "mailbox",
     projectKeys: [],
     hiddenThreadKeys: [],
+    pinMode: "separate",
+    pinnedThreadKeys: [],
+    unpinnedThreadKeys: [],
+    groupMode: "separate",
+    threadGroups: [],
+    ungroupedThreadKeys: [],
+    mailboxSnoozes: [],
     workingVisibility: "shelf",
     pinnedBehavior: "follow-working",
   };

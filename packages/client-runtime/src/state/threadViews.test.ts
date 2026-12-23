@@ -13,21 +13,39 @@ import {
   buildThreadListItems,
   buildThreadListRowItems,
   clearMailboxDeferral,
+  clearMailboxViewSnooze,
   createThreadViewId,
   deferMailboxThread,
   deleteThreadView,
+  editThreadGroupInView,
   findMailboxWorkingRequeueReminder,
   isMailboxDeferralActive,
+  isMailboxViewSnoozeActive,
   isThreadInMailQueue,
+  isThreadPinnedInView,
+  MAILBOX_VIEW_SNOOZE_DURATION_MS,
   partitionThreadList,
+  projectThreadsForViewGroups,
+  reorderPinnedThreadsInView,
   resolveActiveThreadView,
+  resolveEffectiveGroupMode,
+  resolveEffectivePinMode,
   resolveEffectiveWorkingVisibility,
   resolveNextMailboxThread,
+  resolveThreadGroupInView,
   resolveThreadViews,
+  setThreadGroupsInView,
   setThreadHiddenInView,
+  setThreadPinnedInView,
+  setThreadsHiddenInView,
+  setThreadsPinnedInView,
+  snoozeThreadInMailboxView,
   threadViewNameError,
+  threadViewPinnedKeysSet,
+  threadViewUnpinnedKeysSet,
   upsertThreadView,
 } from "./threadList.ts";
+import { resolveBulkThreadActions } from "./threadSelection.ts";
 
 const ENV_A = EnvironmentId.make("env-a");
 const PROJECT_A = ProjectId.make("project-a");
@@ -91,6 +109,13 @@ describe("thread view CRUD & helpers", () => {
       mode: "mailbox",
       projectKeys: [`${ENV_A}:${PROJECT_A}`],
       hiddenThreadKeys: [],
+      pinMode: "separate",
+      pinnedThreadKeys: [],
+      unpinnedThreadKeys: [],
+      groupMode: "separate",
+      threadGroups: [],
+      ungroupedThreadKeys: [],
+      mailboxSnoozes: [],
       workingVisibility: "shelf",
       pinnedBehavior: "follow-working",
     };
@@ -504,5 +529,414 @@ describe("mailbox queue partitioning, deferrals, pinnedBehavior, and hidden shel
     expect(resolveNextMailboxThread([a, b, c], `${ENV_A}:c`)?.id).toBe("a");
     expect(resolveNextMailboxThread([a], `${ENV_A}:a`)).toBeNull();
     expect(resolveNextMailboxThread([], `${ENV_A}:a`)).toBeNull();
+  });
+});
+
+function makeCustomView(
+  overrides: Partial<ThreadView> & Pick<ThreadView, "id" | "name">,
+): ThreadView {
+  return {
+    mode: "standard",
+    projectKeys: [],
+    hiddenThreadKeys: [],
+    pinMode: "separate",
+    pinnedThreadKeys: [],
+    unpinnedThreadKeys: [],
+    groupMode: "separate",
+    threadGroups: [],
+    ungroupedThreadKeys: [],
+    mailboxSnoozes: [],
+    workingVisibility: "inherit",
+    pinnedBehavior: "top",
+    ...overrides,
+  };
+}
+
+describe("per-view pinMode (separate, same_as_default, inherit, disabled)", () => {
+  it("isolates pins in separate mode across Default, View A, and View B, supports ordering and follow-working", () => {
+    const tDefaultPinned = makeThread("default-pinned", {
+      pinnedAt: "2026-04-10T08:00:00.000Z",
+    });
+    const t1 = makeThread("t-1");
+    const t2 = makeThread("t-2");
+    const tWorking = makeThread("t-working", {
+      runtime: { status: "running" } as EnvironmentThreadShell["runtime"],
+    });
+
+    const viewA = makeCustomView({ id: "view-a", name: "View A", pinMode: "separate" });
+    const viewB = makeCustomView({ id: "view-b", name: "View B", pinMode: "separate" });
+    let views: ReadonlyArray<ThreadView> = [viewA, viewB];
+
+    // Pin t1, t2, tWorking in View A only.
+    views = setThreadPinnedInView(views, "view-a", `${ENV_A}:t-1`, true);
+    views = setThreadPinnedInView(views, "view-a", `${ENV_A}:t-2`, true);
+    views = setThreadPinnedInView(views, "view-a", `${ENV_A}:t-working`, true);
+    // Reorder View A pins explicitly: t-1 before t-2 before t-working.
+    views = reorderPinnedThreadsInView(views, "view-a", [
+      `${ENV_A}:t-1`,
+      `${ENV_A}:t-2`,
+      `${ENV_A}:t-working`,
+    ]);
+
+    const resolvedA = resolveActiveThreadView(views, "view-a");
+    const resolvedB = resolveActiveThreadView(views, "view-b");
+    const resolvedDefault = resolveActiveThreadView(views, DEFAULT_THREAD_VIEW_ID);
+
+    // Default-pinned thread is NOT pinned in View A; View A pins do NOT leak to Default or View B.
+    expect(
+      isThreadPinnedInView(resolvedA, `${ENV_A}:default-pinned`, tDefaultPinned.pinnedAt),
+    ).toBe(false);
+    expect(isThreadPinnedInView(resolvedA, `${ENV_A}:t-1`, null)).toBe(true);
+    expect(isThreadPinnedInView(resolvedB, `${ENV_A}:t-1`, null)).toBe(false);
+    expect(isThreadPinnedInView(resolvedDefault, `${ENV_A}:t-1`, null)).toBe(false);
+    expect(
+      isThreadPinnedInView(resolvedDefault, `${ENV_A}:default-pinned`, tDefaultPinned.pinnedAt),
+    ).toBe(true);
+
+    const partitionA = partitionThreadList({
+      threads: [tDefaultPinned, t1, t2, tWorking],
+      now: NOW,
+      workingShelfEnabled: true,
+      pinnedBehavior: "top",
+      pinMode: resolveEffectivePinMode(resolvedA),
+      pinnedThreadKeys: threadViewPinnedKeysSet(resolvedA),
+      unpinnedThreadKeys: threadViewUnpinnedKeysSet(resolvedA),
+      pinnedThreadOrder: resolvedA.pinnedThreadKeys,
+    });
+    expect(partitionA.pinnedThreads.map((t) => t.id)).toEqual(["t-1", "t-2", "t-working"]);
+    expect(partitionA.activeThreads.map((t) => t.id)).toEqual(["default-pinned"]);
+
+    // pinnedBehavior: "follow-working" drops working per-view pinned thread to Working shelf.
+    const followPartition = partitionThreadList({
+      threads: [tDefaultPinned, t1, t2, tWorking],
+      now: NOW,
+      workingShelfEnabled: true,
+      pinnedBehavior: "follow-working",
+      pinMode: resolveEffectivePinMode(resolvedA),
+      pinnedThreadKeys: threadViewPinnedKeysSet(resolvedA),
+      unpinnedThreadKeys: threadViewUnpinnedKeysSet(resolvedA),
+      pinnedThreadOrder: resolvedA.pinnedThreadKeys,
+    });
+    expect(followPartition.pinnedThreads.map((t) => t.id)).toEqual(["t-1", "t-2"]);
+    expect(followPartition.workingThreads.map((t) => t.id)).toEqual(["t-working"]);
+
+    // Unpinning in View A leaves Default and View B untouched.
+    views = setThreadPinnedInView(views, "view-a", `${ENV_A}:t-2`, false);
+    const updatedA = resolveActiveThreadView(views, "view-a");
+    expect(updatedA.pinnedThreadKeys).toEqual([`${ENV_A}:t-1`, `${ENV_A}:t-working`]);
+    expect(resolveActiveThreadView(views, "view-b").pinnedThreadKeys).toEqual([]);
+  });
+
+  it("supports same_as_default, disabled, and inherit (with sticky explicit unpin surviving Default unpin+re-pin)", () => {
+    const tDefault1 = makeThread("default-1", { pinnedAt: "2026-04-10T08:00:00.000Z" });
+    const tDefault2 = makeThread("default-2", { pinnedAt: "2026-04-10T08:30:00.000Z" });
+    const tLocal = makeThread("local-only");
+
+    const sameView = makeCustomView({ id: "same", name: "Same", pinMode: "same_as_default" });
+    const disabledView = makeCustomView({
+      id: "disabled",
+      name: "Disabled",
+      pinMode: "disabled",
+      pinnedThreadKeys: [`${ENV_A}:local-only`],
+    });
+    const inheritView = makeCustomView({ id: "inherit", name: "Inherit", pinMode: "inherit" });
+    let views: ReadonlyArray<ThreadView> = [sameView, disabledView, inheritView];
+
+    // same_as_default matches Default exactly.
+    const samePartition = partitionThreadList({
+      threads: [tDefault1, tLocal],
+      now: NOW,
+      pinMode: "same_as_default",
+      pinnedThreadKeys: threadViewPinnedKeysSet(sameView),
+    });
+    expect(samePartition.pinnedThreads.map((t) => t.id)).toEqual(["default-1"]);
+
+    // disabled disables pinning completely even when thread.pinnedAt or pinnedThreadKeys is set.
+    const disabledPartition = partitionThreadList({
+      threads: [tDefault1, tLocal],
+      now: NOW,
+      pinMode: "disabled",
+      pinnedThreadKeys: threadViewPinnedKeysSet(disabledView),
+    });
+    expect(disabledPartition.pinnedThreads).toEqual([]);
+    expect(disabledPartition.activeThreads.map((t) => t.id)).toContain("default-1");
+
+    // inherit starts with Default pins (including newly pinned Default threads added later).
+    let resolvedInherit = resolveActiveThreadView(views, "inherit");
+    expect(isThreadPinnedInView(resolvedInherit, `${ENV_A}:default-1`, tDefault1.pinnedAt)).toBe(
+      true,
+    );
+    expect(isThreadPinnedInView(resolvedInherit, `${ENV_A}:default-2`, tDefault2.pinnedAt)).toBe(
+      true,
+    );
+
+    // Explicitly unpinning default-1 in inherit records sticky unpinnedThreadKeys without touching Default.
+    views = setThreadPinnedInView(views, "inherit", `${ENV_A}:default-1`, false);
+    // Explicitly pinning local-only in inherit adds it to pinnedThreadKeys without touching Default.
+    views = setThreadPinnedInView(views, "inherit", `${ENV_A}:local-only`, true);
+    resolvedInherit = resolveActiveThreadView(views, "inherit");
+    expect(resolvedInherit.unpinnedThreadKeys).toEqual([`${ENV_A}:default-1`]);
+    expect(resolvedInherit.pinnedThreadKeys).toEqual([`${ENV_A}:local-only`]);
+
+    // Even if Default later unpins and re-pins default-1 with a brand new timestamp, inherit keeps it unpinned!
+    const tDefault1Repinned = makeThread("default-1", {
+      pinnedAt: "2026-04-10T11:55:00.000Z",
+    });
+    const tDefault3New = makeThread("default-3", {
+      pinnedAt: "2026-04-10T11:59:00.000Z",
+    });
+    const inheritPartition = partitionThreadList({
+      threads: [tDefault1Repinned, tDefault2, tDefault3New, tLocal],
+      now: NOW,
+      pinMode: "inherit",
+      pinnedThreadKeys: threadViewPinnedKeysSet(resolvedInherit),
+      unpinnedThreadKeys: threadViewUnpinnedKeysSet(resolvedInherit),
+      pinnedThreadOrder: resolvedInherit.pinnedThreadKeys,
+    });
+    // local-only (explicit), default-2 (inherited, older pinnedAt), default-3 (newly pinned in Default) are pinned;
+    // default-1 stays unpinned due to sticky unpinnedThreadKeys!
+    expect(inheritPartition.pinnedThreads.map((t) => t.id)).toEqual([
+      "local-only",
+      "default-2",
+      "default-3",
+    ]);
+    expect(inheritPartition.activeThreads.map((t) => t.id)).toEqual(["default-1"]);
+
+    // Explicitly re-pinning default-1 inside inherit clears the sticky unpin.
+    views = setThreadsPinnedInView(views, "inherit", [`${ENV_A}:default-1`], true);
+    resolvedInherit = resolveActiveThreadView(views, "inherit");
+    expect(resolvedInherit.unpinnedThreadKeys).toEqual([]);
+    expect(isThreadPinnedInView(resolvedInherit, `${ENV_A}:default-1`, null)).toBe(true);
+  });
+});
+
+describe("per-view groupMode (disabled, separate, same_as_default, inherit)", () => {
+  const defaultGroup = { id: "grp-default", name: "Default Group" };
+  const renamedDefaultGroup = { id: "grp-default-2", name: "Re-added Default Group" };
+  const viewGroup = { id: "grp-view", name: "View Local Group" };
+
+  it("flattens groups completely in disabled mode and isolates groups in separate mode", () => {
+    const t1 = makeThread("t-1", { group: defaultGroup });
+    const t2 = makeThread("t-2", { group: defaultGroup });
+    const t3 = makeThread("t-3");
+
+    const disabledView = makeCustomView({
+      id: "no-groups",
+      name: "Flat",
+      groupMode: "disabled",
+    });
+    const disabledLayout = buildThreadListItems({
+      threads: [t1, t2, t3],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      groupMode: resolveEffectiveGroupMode(disabledView),
+    });
+    expect(disabledLayout.groupHeadings ?? []).toEqual([]);
+    expect(disabledLayout.items.every((item) => item.thread.group === null)).toBe(true);
+
+    // separate mode ignores vanilla thread.group and stores its own view-local groups.
+    let views: ReadonlyArray<ThreadView> = [
+      makeCustomView({ id: "sep", name: "Separate", groupMode: "separate" }),
+    ];
+    views = setThreadGroupsInView(views, "sep", [
+      { threadKey: `${ENV_A}:t-2`, group: viewGroup },
+      { threadKey: `${ENV_A}:t-3`, group: viewGroup },
+    ]);
+    const sepView = resolveActiveThreadView(views, "sep");
+    const projected = projectThreadsForViewGroups([t1, t2, t3], sepView);
+    expect(projected.map((t) => t.group?.id ?? null)).toEqual([null, "grp-view", "grp-view"]);
+    // Vanilla shells were not mutated.
+    expect(t1.group?.id).toBe("grp-default");
+    expect(t3.group).toBeNull();
+
+    // Renaming the view-local group updates only the view.
+    const renamedViewGroup = { id: "grp-view", name: "Renamed Local" };
+    views = editThreadGroupInView(views, "sep", "grp-view", renamedViewGroup, [t1, t2, t3]);
+    const sepRenamed = resolveActiveThreadView(views, "sep");
+    expect(resolveThreadGroupInView(sepRenamed, `${ENV_A}:t-2`, t2.group)?.name).toBe(
+      "Renamed Local",
+    );
+    expect(t2.group?.name).toBe("Default Group");
+  });
+
+  it("inherits Default groups in inherit mode with sticky explicit ungroup and non-mutating overrides", () => {
+    const t2 = makeThread("t-2", { group: defaultGroup });
+
+    let views: ReadonlyArray<ThreadView> = [
+      makeCustomView({ id: "inh", name: "Inherit", groupMode: "inherit" }),
+    ];
+
+    // Explicitly ungroup t-1 in this view, and override t-2 into viewGroup.
+    views = setThreadGroupsInView(views, "inh", [
+      { threadKey: `${ENV_A}:t-1`, group: null },
+      { threadKey: `${ENV_A}:t-2`, group: viewGroup },
+    ]);
+    const inhView = resolveActiveThreadView(views, "inh");
+    expect(inhView.ungroupedThreadKeys).toEqual([`${ENV_A}:t-1`]);
+
+    // Even if Default later changes/re-adds t-1's group AND adds a new group on t-3:
+    const t1RegroupedInDefault = makeThread("t-1", { group: renamedDefaultGroup });
+    const t3NewlyGroupedInDefault = makeThread("t-3", { group: defaultGroup });
+    const projected = projectThreadsForViewGroups(
+      [t1RegroupedInDefault, t2, t3NewlyGroupedInDefault],
+      inhView,
+    );
+    // t-1 stays ungrouped (sticky), t-2 keeps view override, t-3 inherits new Default group!
+    expect(projected.map((t) => t.group?.id ?? null)).toEqual([null, "grp-view", "grp-default"]);
+
+    // Explicitly assigning t-1 to a group in inherit clears its sticky ungroup.
+    views = setThreadGroupsInView(views, "inh", [{ threadKey: `${ENV_A}:t-1`, group: viewGroup }]);
+    const inhRegrouped = resolveActiveThreadView(views, "inh");
+    expect(inhRegrouped.ungroupedThreadKeys).toEqual([]);
+    expect(resolveThreadGroupInView(inhRegrouped, `${ENV_A}:t-1`, null)?.id).toBe("grp-view");
+  });
+});
+
+describe("bulk hide/unhide and bulk action resolution", () => {
+  it("hides and unhides multiple threads atomically and resolves bulk pin/hide plans", () => {
+    const view = makeCustomView({ id: "bulk", name: "Bulk", pinMode: "separate" });
+    const keys = [`${ENV_A}:t-1`, `${ENV_A}:t-2`, `${ENV_A}:t-3`];
+    const hiddenViews = setThreadsHiddenInView([view], "bulk", keys, true);
+    expect(resolveActiveThreadView(hiddenViews, "bulk").hiddenThreadKeys).toEqual(keys);
+
+    const partiallyUnhidden = setThreadsHiddenInView(
+      hiddenViews,
+      "bulk",
+      [keys[0]!, keys[2]!],
+      false,
+    );
+    expect(resolveActiveThreadView(partiallyUnhidden, "bulk").hiddenThreadKeys).toEqual([keys[1]]);
+
+    const threads = [
+      makeThread("t-1", { pinnedAt: "2026-04-10T08:00:00.000Z" }),
+      makeThread("t-2"),
+    ];
+    const disabledPinPlan = resolveBulkThreadActions({
+      threads,
+      now: NOW,
+      settlementEnvironmentIds: new Set([ENV_A]),
+      snoozeEnvironmentIds: new Set([ENV_A]),
+      pinningEnvironmentIds: new Set([ENV_A]),
+      titleRegenerationEnvironmentIds: new Set([ENV_A]),
+      canOperateEnvironment: () => true,
+      isTriageAllowed: () => true,
+      pinningEnabled: false,
+      isThreadHidden: (t) => t.id === "t-2",
+    });
+    expect(disabledPinPlan.pin).toEqual([]);
+    expect(disabledPinPlan.unpin).toEqual([]);
+    expect(disabledPinPlan.hide.map((t) => t.id)).toEqual(["t-1"]);
+    expect(disabledPinPlan.unhide.map((t) => t.id)).toEqual(["t-2"]);
+  });
+});
+
+describe("per-view 4h mailbox snooze with empty-queue auto-return", () => {
+  it("holds snoozed threads out while queue is non-empty, auto-returns immediately when queue empties, and wakes after 4h", () => {
+    const tA = makeThread("a", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T10:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const tB = makeThread("b", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T10:05:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const tC = makeThread("c", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T10:10:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+
+    let views: ReadonlyArray<ThreadView> = [
+      makeCustomView({ id: "inbox-a", name: "Inbox A", mode: "mailbox" }),
+      makeCustomView({ id: "inbox-b", name: "Inbox B", mode: "mailbox" }),
+    ];
+
+    // Snooze C at 12:00 (expires 16:00) and A at 12:30 (expires 16:30) in Inbox A only.
+    views = snoozeThreadInMailboxView(views, "inbox-a", tC, "2026-04-10T12:00:00.000Z");
+    views = snoozeThreadInMailboxView(views, "inbox-a", tA, "2026-04-10T12:30:00.000Z");
+
+    const inboxA = resolveActiveThreadView(views, "inbox-a");
+    const inboxB = resolveActiveThreadView(views, "inbox-b");
+    expect(MAILBOX_VIEW_SNOOZE_DURATION_MS).toBe(4 * 60 * 60 * 1000);
+    expect(inboxA.mailboxSnoozes).toHaveLength(2);
+    expect(inboxA.mailboxSnoozes[0]?.snoozedUntil).toBe("2026-04-10T16:00:00.000Z");
+    expect(inboxB.mailboxSnoozes).toEqual([]);
+
+    // While B is still unread in Inbox A, A and C stay out of activeThreads (and Inbox B is unaffected).
+    const at1300 = "2026-04-10T13:00:00.000Z";
+    const nonEmptyA = partitionThreadList({
+      threads: [tA, tB, tC],
+      now: at1300,
+      mailboxMode: true,
+      mailboxSnoozes: inboxA.mailboxSnoozes,
+    });
+    expect(nonEmptyA.activeThreads.map((t) => t.id)).toEqual(["b"]);
+    expect(nonEmptyA.mailboxSnoozedThreads.map((t) => t.id)).toEqual(["c", "a"]);
+    expect(nonEmptyA.nextSnoozeWakeAt).toBe("2026-04-10T16:00:00.000Z");
+
+    const unaffectedB = partitionThreadList({
+      threads: [tA, tB, tC],
+      now: at1300,
+      mailboxMode: true,
+      mailboxSnoozes: inboxB.mailboxSnoozes,
+    });
+    expect(unaffectedB.activeThreads.map((t) => t.id)).toHaveLength(3);
+
+    // The instant the last regular unread item B leaves the queue (marked read), C and A auto-return
+    // immediately ordered by soonest snooze expiry / oldest snoozed first!
+    const tBRead = makeThread("b", {
+      lastVisitedAt: "2026-04-10T13:05:00.000Z",
+      latestRun: tB.latestRun,
+    });
+    const emptyQueueReturn = partitionThreadList({
+      threads: [tA, tBRead, tC],
+      now: "2026-04-10T13:06:00.000Z",
+      mailboxMode: true,
+      mailboxSnoozes: inboxA.mailboxSnoozes,
+    });
+    expect(emptyQueueReturn.activeThreads.map((t) => t.id)).toEqual(["c", "a"]);
+    expect(emptyQueueReturn.mailboxSnoozedThreads).toEqual([]);
+
+    // After 4 hours elapse (16:00), C returns normally even though B is still unread, while A (16:30) stays snoozed.
+    const after4hForC = partitionThreadList({
+      threads: [tA, tB, tC],
+      now: "2026-04-10T16:00:00.000Z",
+      mailboxMode: true,
+      mailboxSnoozes: inboxA.mailboxSnoozes,
+    });
+    expect(after4hForC.activeThreads.map((t) => t.id).sort()).toEqual(["b", "c"]);
+    expect(after4hForC.mailboxSnoozedThreads.map((t) => t.id)).toEqual(["a"]);
+    expect(after4hForC.nextSnoozeWakeAt).toBe("2026-04-10T16:30:00.000Z");
+
+    // A newer run completion after snoozedAt invalidates the snooze before 4 hours elapse.
+    const tANewCompletion = makeThread("a", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T13:15:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    expect(
+      isMailboxViewSnoozeActive(
+        tANewCompletion,
+        inboxA.mailboxSnoozes.find((s) => s.threadKey === `${ENV_A}:a`),
+        { now: "2026-04-10T13:20:00.000Z" },
+      ),
+    ).toBe(false);
+
+    // Clearing snooze removes it across views (used on send or Cmd+Enter mark-read).
+    const cleared = clearMailboxViewSnooze(views, `${ENV_A}:c`);
+    expect(
+      resolveActiveThreadView(cleared, "inbox-a").mailboxSnoozes.map((s) => s.threadKey),
+    ).toEqual([`${ENV_A}:a`]);
   });
 });

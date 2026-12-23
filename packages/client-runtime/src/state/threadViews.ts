@@ -2,16 +2,24 @@ import {
   DEFAULT_THREAD_VIEW,
   DEFAULT_THREAD_VIEW_ID,
   MAILBOX_REMINDER_SNIPPET_MAX_LENGTH,
+  MAILBOX_VIEW_SNOOZE_DURATION_MS,
   MAX_THREAD_VIEWS,
   THREAD_VIEW_NAME_MAX_LENGTH,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
+  sameThreadGroup,
   sanitizeMailboxAnchorSnippet,
   type MailboxQueueDeferral,
+  type ThreadGroup,
   type ThreadView,
+  type ThreadViewGroupAssignment,
+  type ThreadViewGroupMode,
   type ThreadViewId,
+  type ThreadViewMailboxSnooze,
+  type ThreadViewPinMode,
 } from "@t3tools/contracts";
 
+import * as DateTime from "effect/DateTime";
 import { mSource, msg, type M } from "gt-i18n";
 
 import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
@@ -29,6 +37,7 @@ export {
   DEFAULT_THREAD_VIEW,
   DEFAULT_THREAD_VIEW_ID,
   MAILBOX_REMINDER_SNIPPET_MAX_LENGTH,
+  MAILBOX_VIEW_SNOOZE_DURATION_MS,
   MAX_THREAD_VIEWS,
   THREAD_VIEW_NAME_MAX_LENGTH,
   normalizeMailboxQueueDeferrals,
@@ -36,7 +45,11 @@ export {
   sanitizeMailboxAnchorSnippet,
   type MailboxQueueDeferral,
   type ThreadView,
+  type ThreadViewGroupAssignment,
+  type ThreadViewGroupMode,
   type ThreadViewId,
+  type ThreadViewMailboxSnooze,
+  type ThreadViewPinMode,
 };
 
 export type MailQueueThread = Pick<
@@ -101,6 +114,262 @@ export function threadViewHiddenKeysSet(view: ThreadView): ReadonlySet<string> {
 
 export function isThreadHiddenInView(view: ThreadView, threadKey: string): boolean {
   return view.hiddenThreadKeys.includes(threadKey);
+}
+
+export function resolveEffectivePinMode(view: ThreadView): ThreadViewPinMode {
+  return view.id === DEFAULT_THREAD_VIEW_ID ? "same_as_default" : view.pinMode;
+}
+
+export function isViewPinningEnabled(view: ThreadView): boolean {
+  return resolveEffectivePinMode(view) !== "disabled";
+}
+
+export function usesDefaultViewPins(view: ThreadView): boolean {
+  return resolveEffectivePinMode(view) === "same_as_default";
+}
+
+/**
+ * Returns `null` when a view uses global Default view pins (`DEFAULT_THREAD_VIEW_ID` or
+ * `pinMode: "same_as_default"`), an empty set when `pinMode: "disabled"`, or the view's own
+ * `pinnedThreadKeys` set for `separate` / `inherit` views.
+ */
+export function threadViewPinnedKeysSet(view: ThreadView): ReadonlySet<string> | null {
+  const mode = resolveEffectivePinMode(view);
+  if (mode === "same_as_default") return null;
+  if (mode === "disabled") return EMPTY_STRING_SET;
+  return new Set(view.pinnedThreadKeys);
+}
+
+export function threadViewUnpinnedKeysSet(view: ThreadView): ReadonlySet<string> {
+  return resolveEffectivePinMode(view) === "inherit" && view.unpinnedThreadKeys.length > 0
+    ? new Set(view.unpinnedThreadKeys)
+    : EMPTY_STRING_SET;
+}
+
+export interface ThreadListPinConfig {
+  readonly pinMode?: ThreadViewPinMode | undefined;
+  readonly pinnedThreadKeys?: ReadonlySet<string> | null | undefined;
+  readonly unpinnedThreadKeys?: ReadonlySet<string> | undefined;
+  readonly pinnedThreadOrder?: ReadonlyArray<string> | undefined;
+}
+
+export function resolvePartitionPinMode(config: ThreadListPinConfig): ThreadViewPinMode {
+  if (config.pinMode !== undefined) return config.pinMode;
+  return config.pinnedThreadKeys != null ? "separate" : "same_as_default";
+}
+
+export function isThreadPinnedWithConfig(
+  threadPinnedAt: string | null | undefined,
+  threadKey: string,
+  config: ThreadListPinConfig,
+): boolean {
+  const mode = resolvePartitionPinMode(config);
+  switch (mode) {
+    case "disabled":
+      return false;
+    case "same_as_default":
+      return threadPinnedAt != null;
+    case "separate":
+      return config.pinnedThreadKeys?.has(threadKey) === true;
+    case "inherit":
+      return (
+        config.unpinnedThreadKeys?.has(threadKey) !== true &&
+        (config.pinnedThreadKeys?.has(threadKey) === true || threadPinnedAt != null)
+      );
+  }
+}
+
+export function isThreadPinnedInView(
+  view: ThreadView,
+  threadKey: string,
+  threadPinnedAt: string | null | undefined,
+): boolean {
+  const mode = resolveEffectivePinMode(view);
+  switch (mode) {
+    case "disabled":
+      return false;
+    case "same_as_default":
+      return threadPinnedAt != null;
+    case "separate":
+      return view.pinnedThreadKeys.includes(threadKey);
+    case "inherit":
+      if (view.unpinnedThreadKeys.includes(threadKey)) return false;
+      if (view.pinnedThreadKeys.includes(threadKey)) return true;
+      return threadPinnedAt != null;
+  }
+}
+
+export function orderThreadsByPreferredKeys<
+  T extends Pick<EnvironmentThreadShell, "environmentId" | "id">,
+>(threads: readonly T[], orderedKeys: ReadonlyArray<string> | undefined): readonly T[] {
+  if (!orderedKeys || orderedKeys.length === 0 || threads.length < 2) return threads;
+  const byKey = new Map<string, T>();
+  for (const thread of threads) {
+    byKey.set(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)), thread);
+  }
+  const ordered: T[] = [];
+  const emitted = new Set<string>();
+  for (const key of orderedKeys) {
+    if (emitted.has(key)) continue;
+    const thread = byKey.get(key);
+    if (!thread) continue;
+    emitted.add(key);
+    ordered.push(thread);
+  }
+  if (ordered.length === 0) return threads;
+  for (const thread of threads) {
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    if (!emitted.has(key)) {
+      ordered.push(thread);
+    }
+  }
+  return ordered;
+}
+
+export function resolveEffectiveGroupMode(view: ThreadView): ThreadViewGroupMode {
+  return view.id === DEFAULT_THREAD_VIEW_ID ? "same_as_default" : view.groupMode;
+}
+
+export function isViewGroupingEnabled(view: ThreadView): boolean {
+  return resolveEffectiveGroupMode(view) !== "disabled";
+}
+
+export function usesDefaultViewGroups(view: ThreadView): boolean {
+  return resolveEffectiveGroupMode(view) === "same_as_default";
+}
+
+export interface ThreadViewGroupLookup {
+  readonly mode: ThreadViewGroupMode;
+  readonly groupByThreadKey: ReadonlyMap<string, ThreadGroup>;
+  readonly ungroupedKeys: ReadonlySet<string>;
+}
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_GROUP_MAP: ReadonlyMap<string, ThreadGroup> = new Map();
+
+export function createThreadViewGroupLookup(input: {
+  readonly groupMode: ThreadViewGroupMode;
+  readonly threadGroups?: ReadonlyArray<ThreadViewGroupAssignment> | undefined;
+  readonly ungroupedThreadKeys?: ReadonlyArray<string> | ReadonlySet<string> | undefined;
+}): ThreadViewGroupLookup {
+  const mode = input.groupMode;
+  if (mode === "disabled" || mode === "same_as_default") {
+    return { mode, groupByThreadKey: EMPTY_GROUP_MAP, ungroupedKeys: EMPTY_STRING_SET };
+  }
+  const groupByThreadKey =
+    input.threadGroups && input.threadGroups.length > 0
+      ? new Map(input.threadGroups.map((entry) => [entry.threadKey, entry.group] as const))
+      : EMPTY_GROUP_MAP;
+  const ungroupedKeys: ReadonlySet<string> =
+    mode === "inherit" && input.ungroupedThreadKeys
+      ? "has" in input.ungroupedThreadKeys
+        ? input.ungroupedThreadKeys
+        : input.ungroupedThreadKeys.length > 0
+          ? new Set(input.ungroupedThreadKeys)
+          : EMPTY_STRING_SET
+      : EMPTY_STRING_SET;
+  return { mode, groupByThreadKey, ungroupedKeys };
+}
+
+export function resolveThreadGroupWithLookup(
+  lookup: ThreadViewGroupLookup,
+  threadKey: string,
+  defaultGroup: ThreadGroup | null | undefined,
+): ThreadGroup | null {
+  switch (lookup.mode) {
+    case "disabled":
+      return null;
+    case "same_as_default":
+      return defaultGroup ?? null;
+    case "separate":
+      return lookup.groupByThreadKey.get(threadKey) ?? null;
+    case "inherit":
+      if (lookup.ungroupedKeys.has(threadKey)) return null;
+      return lookup.groupByThreadKey.get(threadKey) ?? defaultGroup ?? null;
+  }
+}
+
+export function resolveThreadGroupInView(
+  view: ThreadView,
+  threadKey: string,
+  defaultGroup: ThreadGroup | null | undefined,
+  lookup?: ThreadViewGroupLookup,
+): ThreadGroup | null {
+  const effectiveLookup =
+    lookup ??
+    createThreadViewGroupLookup({
+      groupMode: resolveEffectiveGroupMode(view),
+      threadGroups: view.threadGroups,
+      ungroupedThreadKeys: view.ungroupedThreadKeys,
+    });
+  return resolveThreadGroupWithLookup(effectiveLookup, threadKey, defaultGroup);
+}
+
+const projectedGroupThreadCache = new WeakMap<object, Map<string, unknown>>();
+
+function groupCacheKey(group: ThreadGroup | null): string {
+  if (group === null) return "__null__";
+  const icon = group.icon;
+  const iconPart =
+    icon === undefined
+      ? ""
+      : icon.kind === "emoji"
+        ? `emoji:${icon.emoji}`
+        : `${icon.kind}:${icon.kind === "lucide" ? icon.name : icon.text}:${icon.color}`;
+  return `${group.id}\u0000${group.name}\u0000${iconPart}`;
+}
+
+export function projectThreadsWithGroupLookup<
+  T extends Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">,
+>(threads: readonly T[], lookup: ThreadViewGroupLookup): readonly T[] {
+  if (lookup.mode === "same_as_default" || threads.length === 0) return threads;
+  let changed = false;
+  const out = new Array<T>(threads.length);
+  for (let index = 0; index < threads.length; index += 1) {
+    const thread = threads[index]!;
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    const nextGroup = resolveThreadGroupWithLookup(lookup, key, thread.group);
+    if (
+      sameThreadGroup(thread.group, nextGroup) &&
+      (thread.group ?? null) === (nextGroup ?? null)
+    ) {
+      out[index] = thread;
+      continue;
+    }
+    changed = true;
+    const cacheKey = groupCacheKey(nextGroup);
+    let perThread = projectedGroupThreadCache.get(thread);
+    const cached = perThread?.get(cacheKey) as T | undefined;
+    if (cached !== undefined) {
+      out[index] = cached;
+      continue;
+    }
+    const projected = { ...thread, group: nextGroup };
+    if (perThread === undefined) {
+      perThread = new Map();
+      projectedGroupThreadCache.set(thread, perThread);
+    } else if (perThread.size >= 8) {
+      perThread.clear();
+    }
+    perThread.set(cacheKey, projected);
+    out[index] = projected;
+  }
+  return changed ? out : threads;
+}
+
+export function projectThreadsForViewGroups<
+  T extends Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">,
+>(threads: readonly T[], view: ThreadView): readonly T[] {
+  const mode = resolveEffectiveGroupMode(view);
+  if (mode === "same_as_default") return threads;
+  return projectThreadsWithGroupLookup(
+    threads,
+    createThreadViewGroupLookup({
+      groupMode: mode,
+      threadGroups: view.threadGroups,
+      ungroupedThreadKeys: view.ungroupedThreadKeys,
+    }),
+  );
 }
 
 export function sanitizeThreadViewName(raw: string): string {
@@ -172,22 +441,196 @@ export function deleteThreadView(
   return normalizeThreadViews(persistedViews.filter((view) => view.id !== viewId));
 }
 
+export function setThreadsHiddenInView(
+  persistedViews: ReadonlyArray<ThreadView>,
+  viewId: string,
+  threadKeys: ReadonlyArray<string>,
+  hidden: boolean,
+): ReadonlyArray<ThreadView> {
+  if (threadKeys.length === 0) return persistedViews;
+  const current = resolveActiveThreadView(persistedViews, viewId);
+  const uniqueKeys = [...new Set(threadKeys)];
+  const targetSet = new Set(uniqueKeys);
+  const hiddenThreadKeys = hidden
+    ? [
+        ...current.hiddenThreadKeys,
+        ...uniqueKeys.filter((key) => !current.hiddenThreadKeys.includes(key)),
+      ]
+    : current.hiddenThreadKeys.filter((key) => !targetSet.has(key));
+  if (hiddenThreadKeys.length === current.hiddenThreadKeys.length) return persistedViews;
+  return upsertThreadView(persistedViews, {
+    ...current,
+    hiddenThreadKeys,
+  });
+}
+
 export function setThreadHiddenInView(
   persistedViews: ReadonlyArray<ThreadView>,
   viewId: string,
   threadKey: string,
   hidden: boolean,
 ): ReadonlyArray<ThreadView> {
+  return setThreadsHiddenInView(persistedViews, viewId, [threadKey], hidden);
+}
+
+export function setThreadsPinnedInView(
+  persistedViews: ReadonlyArray<ThreadView>,
+  viewId: string,
+  threadKeys: ReadonlyArray<string>,
+  pinned: boolean,
+): ReadonlyArray<ThreadView> {
+  if (threadKeys.length === 0) return persistedViews;
   const current = resolveActiveThreadView(persistedViews, viewId);
-  const alreadyHidden = current.hiddenThreadKeys.includes(threadKey);
-  if (alreadyHidden === hidden) return persistedViews;
-  const hiddenThreadKeys = hidden
-    ? [...current.hiddenThreadKeys, threadKey]
-    : current.hiddenThreadKeys.filter((key) => key !== threadKey);
+  const mode = resolveEffectivePinMode(current);
+  if (mode !== "separate" && mode !== "inherit") return persistedViews;
+  const uniqueKeys = [...new Set(threadKeys)];
+  const targetSet = new Set(uniqueKeys);
+  if (pinned) {
+    const newlyPinned = uniqueKeys.filter((key) => !current.pinnedThreadKeys.includes(key));
+    const nextPinned =
+      newlyPinned.length === 0
+        ? current.pinnedThreadKeys
+        : [...newlyPinned, ...current.pinnedThreadKeys];
+    const nextUnpinned = current.unpinnedThreadKeys.filter((key) => !targetSet.has(key));
+    if (newlyPinned.length === 0 && nextUnpinned.length === current.unpinnedThreadKeys.length) {
+      return persistedViews;
+    }
+    return upsertThreadView(persistedViews, {
+      ...current,
+      pinnedThreadKeys: nextPinned,
+      unpinnedThreadKeys: nextUnpinned,
+    });
+  }
+  const nextPinned = current.pinnedThreadKeys.filter((key) => !targetSet.has(key));
+  const nextUnpinned =
+    mode === "inherit"
+      ? [
+          ...current.unpinnedThreadKeys,
+          ...uniqueKeys.filter((key) => !current.unpinnedThreadKeys.includes(key)),
+        ]
+      : current.unpinnedThreadKeys;
+  if (
+    nextPinned.length === current.pinnedThreadKeys.length &&
+    nextUnpinned.length === current.unpinnedThreadKeys.length
+  ) {
+    return persistedViews;
+  }
   return upsertThreadView(persistedViews, {
     ...current,
-    hiddenThreadKeys,
+    pinnedThreadKeys: nextPinned,
+    unpinnedThreadKeys: nextUnpinned,
   });
+}
+
+export function setThreadPinnedInView(
+  persistedViews: ReadonlyArray<ThreadView>,
+  viewId: string,
+  threadKey: string,
+  pinned: boolean,
+): ReadonlyArray<ThreadView> {
+  return setThreadsPinnedInView(persistedViews, viewId, [threadKey], pinned);
+}
+
+export function reorderPinnedThreadsInView(
+  persistedViews: ReadonlyArray<ThreadView>,
+  viewId: string,
+  orderedPinnedKeys: ReadonlyArray<string>,
+): ReadonlyArray<ThreadView> {
+  const current = resolveActiveThreadView(persistedViews, viewId);
+  const mode = resolveEffectivePinMode(current);
+  if (mode !== "separate" && mode !== "inherit") return persistedViews;
+  const dedupedOrder = [...new Set(orderedPinnedKeys)];
+  const orderedSet = new Set(dedupedOrder);
+  const remaining = current.pinnedThreadKeys.filter((key) => !orderedSet.has(key));
+  const nextPinned = [...dedupedOrder, ...remaining];
+  const nextUnpinned = current.unpinnedThreadKeys.filter((key) => !orderedSet.has(key));
+  const orderUnchanged =
+    nextPinned.length === current.pinnedThreadKeys.length &&
+    nextPinned.every((key, index) => key === current.pinnedThreadKeys[index]);
+  if (orderUnchanged && nextUnpinned.length === current.unpinnedThreadKeys.length) {
+    return persistedViews;
+  }
+  return upsertThreadView(persistedViews, {
+    ...current,
+    pinnedThreadKeys: nextPinned,
+    unpinnedThreadKeys: nextUnpinned,
+  });
+}
+
+export interface ThreadViewGroupChange {
+  readonly threadKey: string;
+  readonly group: ThreadGroup | null;
+}
+
+export function setThreadGroupsInView(
+  persistedViews: ReadonlyArray<ThreadView>,
+  viewId: string,
+  changes: ReadonlyArray<ThreadViewGroupChange>,
+): ReadonlyArray<ThreadView> {
+  if (changes.length === 0) return persistedViews;
+  const current = resolveActiveThreadView(persistedViews, viewId);
+  const mode = resolveEffectiveGroupMode(current);
+  if (mode !== "separate" && mode !== "inherit") return persistedViews;
+  const groupMap = new Map(
+    current.threadGroups.map((entry) => [entry.threadKey, entry.group] as const),
+  );
+  const ungrouped = new Set(current.ungroupedThreadKeys);
+  let changed = false;
+  for (const { threadKey, group } of changes) {
+    if (group === null) {
+      if (groupMap.delete(threadKey)) changed = true;
+      if (mode === "inherit" && !ungrouped.has(threadKey)) {
+        ungrouped.add(threadKey);
+        changed = true;
+      }
+    } else {
+      const existing = groupMap.get(threadKey);
+      if (existing === undefined || !sameThreadGroup(existing, group)) {
+        groupMap.set(threadKey, group);
+        changed = true;
+      }
+      if (ungrouped.delete(threadKey)) changed = true;
+    }
+  }
+  if (!changed) return persistedViews;
+  return upsertThreadView(persistedViews, {
+    ...current,
+    threadGroups: [...groupMap.entries()].map(([threadKey, group]) => ({ threadKey, group })),
+    ungroupedThreadKeys: [...ungrouped],
+  });
+}
+
+export function editThreadGroupInView(
+  persistedViews: ReadonlyArray<ThreadView>,
+  viewId: string,
+  groupId: string,
+  nextGroup: ThreadGroup | null,
+  loadedThreads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">>,
+): ReadonlyArray<ThreadView> {
+  const current = resolveActiveThreadView(persistedViews, viewId);
+  const mode = resolveEffectiveGroupMode(current);
+  if (mode !== "separate" && mode !== "inherit") return persistedViews;
+  const targetKeys = new Set<string>();
+  for (const entry of current.threadGroups) {
+    if (entry.group.id === groupId) targetKeys.add(entry.threadKey);
+  }
+  const lookup = createThreadViewGroupLookup({
+    groupMode: mode,
+    threadGroups: current.threadGroups,
+    ungroupedThreadKeys: current.ungroupedThreadKeys,
+  });
+  for (const thread of loadedThreads) {
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    if (resolveThreadGroupWithLookup(lookup, key, thread.group)?.id === groupId) {
+      targetKeys.add(key);
+    }
+  }
+  if (targetKeys.size === 0) return persistedViews;
+  return setThreadGroupsInView(
+    persistedViews,
+    viewId,
+    [...targetKeys].map((threadKey) => ({ threadKey, group: nextGroup })),
+  );
 }
 
 export function resolveEffectiveWorkingVisibility(
@@ -360,6 +803,120 @@ export function clearMailboxDeferral(
 ): ReadonlyArray<MailboxQueueDeferral> {
   const next = deferrals.filter((entry) => entry.threadKey !== threadKey);
   return next.length === deferrals.length ? deferrals : next;
+}
+
+/**
+ * A per-view mailbox snooze stays active until `snoozedUntil` elapses OR a newer run completion,
+ * attention request, or global snooze wake occurs after `snoozedAt`.
+ */
+export function isMailboxViewSnoozeActive(
+  thread: Pick<
+    MailQueueThread,
+    | "hasPendingApprovals"
+    | "hasPendingUserInput"
+    | "latestRun"
+    | "pendingGuestMessageCount"
+    | "pendingSubagentRequest"
+    | "pendingUserInputAt"
+    | "snoozedAt"
+    | "snoozedUntil"
+    | "unsettledAt"
+    | "settledOverride"
+  >,
+  snooze: ThreadViewMailboxSnooze | undefined,
+  options: { readonly now: string },
+): boolean {
+  if (!snooze) return false;
+  const nowMs = Date.parse(options.now);
+  const snoozedAtMs = Date.parse(snooze.snoozedAt);
+  const snoozedUntilMs = Date.parse(snooze.snoozedUntil);
+  if (Number.isNaN(nowMs) || Number.isNaN(snoozedAtMs) || Number.isNaN(snoozedUntilMs)) {
+    return false;
+  }
+  if (nowMs >= snoozedUntilMs) {
+    return false;
+  }
+
+  const completedAt = thread.latestRun?.completedAt ?? null;
+  if (completedAt !== null && completedAt !== snooze.runCompletedAt) {
+    const completedAtMs = Date.parse(completedAt);
+    if (!Number.isNaN(completedAtMs) && completedAtMs > snoozedAtMs) {
+      return false;
+    }
+  }
+
+  if (thread.pendingUserInputAt) {
+    const pendingAtMs = Date.parse(thread.pendingUserInputAt);
+    if (!Number.isNaN(pendingAtMs) && pendingAtMs > snoozedAtMs) {
+      return false;
+    }
+  }
+
+  const wokeAt = threadWokeAt(thread, options);
+  if (wokeAt !== null) {
+    const wokeAtMs = Date.parse(wokeAt);
+    if (!Number.isNaN(wokeAtMs) && wokeAtMs > snoozedAtMs) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Records a temporary per-view mailbox snooze (default 4 hours) for `thread` in `viewId`.
+ */
+export function snoozeThreadInMailboxView(
+  persistedViews: ReadonlyArray<ThreadView>,
+  viewId: string,
+  thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
+  snoozedAt: string,
+  durationMs = MAILBOX_VIEW_SNOOZE_DURATION_MS,
+): ReadonlyArray<ThreadView> {
+  if (viewId === DEFAULT_THREAD_VIEW_ID) return persistedViews;
+  const normalized = normalizeThreadViews(persistedViews);
+  const target = normalized.find((view) => view.id === viewId);
+  if (!target) return persistedViews;
+  const snoozedAtMs = Date.parse(snoozedAt);
+  if (Number.isNaN(snoozedAtMs)) return persistedViews;
+  const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+  const entry: ThreadViewMailboxSnooze = {
+    threadKey,
+    snoozedAt,
+    snoozedUntil: DateTime.formatIso(DateTime.makeUnsafe(snoozedAtMs + durationMs)),
+    runCompletedAt: thread.latestRun?.completedAt ?? null,
+  };
+  const nextSnoozes = [
+    ...target.mailboxSnoozes.filter((existing) => existing.threadKey !== threadKey),
+    entry,
+  ];
+  return normalizeThreadViews(
+    normalized.map((view) =>
+      view.id === viewId ? { ...view, mailboxSnoozes: nextSnoozes } : view,
+    ),
+  );
+}
+
+/**
+ * Clears temporary mailbox snoozes for `threadKey` in `viewId`, or across all views when `viewId`
+ * is omitted (for example when sending a message or marking a thread read).
+ */
+export function clearMailboxViewSnooze(
+  persistedViews: ReadonlyArray<ThreadView>,
+  threadKey: string,
+  viewId?: string,
+): ReadonlyArray<ThreadView> {
+  let changed = false;
+  const next = persistedViews.map((view) => {
+    if (viewId !== undefined && view.id !== viewId) return view;
+    if (!view.mailboxSnoozes.some((entry) => entry.threadKey === threadKey)) return view;
+    changed = true;
+    return {
+      ...view,
+      mailboxSnoozes: view.mailboxSnoozes.filter((entry) => entry.threadKey !== threadKey),
+    };
+  });
+  return changed ? normalizeThreadViews(next) : persistedViews;
 }
 
 /**

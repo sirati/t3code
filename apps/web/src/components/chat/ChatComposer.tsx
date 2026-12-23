@@ -867,7 +867,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     supportsQuestionAttachments,
   });
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const { isMailboxMode, deferThreadInMailbox, clearThreadDeferral } = useThreadViews();
+  const {
+    activeView,
+    isMailboxMode,
+    deferThreadInMailbox,
+    snoozeThreadInMailbox,
+    clearThreadDeferral,
+  } = useThreadViews();
   const markThreadVisited = useMarkThreadVisited();
   const composerDraftTargetKey = composerTargetKey(composerDraftTarget);
   const {
@@ -3397,6 +3403,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     advanceMailboxFromComposer();
   };
 
+  const handleMailboxSnooze4h = () => {
+    const shell = readThreadShell(routeThreadRef);
+    snoozeThreadInMailbox(activeView.id, {
+      environmentId: routeThreadRef.environmentId,
+      id: routeThreadRef.threadId,
+      latestRun: shell?.latestRun ?? activeThread?.latestRun ?? null,
+    });
+    advanceMailboxFromComposer();
+  };
   const onComposerCommandKey = (key: string, event: KeyboardEvent, isTaskItem?: boolean) => {
     if (key === "Escape" && composerSendHeld && !event.isComposing) {
       cancelHeldSend();
@@ -3452,6 +3467,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       isMac: isMacPlatform(navigator.platform),
       onMailboxDefer: handleMailboxDefer,
       onMailboxMarkRead: handleMailboxMarkRead,
+      onMailboxSnooze: handleMailboxSnooze4h,
     })(key, event, isTaskItem);
   };
 

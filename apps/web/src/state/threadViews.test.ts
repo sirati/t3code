@@ -19,10 +19,16 @@ import {
   activeThreadViewIsMailboxAtom,
   clearMailboxDeferralImperative,
   deferMailboxThreadImperative,
+  editThreadGroupInViewImperative,
   isActiveThreadViewMailboxMode,
   readActiveThreadView,
   readMailboxQueueDeferrals,
   readResolvedThreadViews,
+  reorderPinnedThreadsInViewImperative,
+  setThreadGroupsInViewImperative,
+  setThreadPinnedInViewImperative,
+  setThreadsHiddenInViewImperative,
+  snoozeThreadInMailboxViewImperative,
   writeLocalThreadViewsFallback,
 } from "./threadViews";
 
@@ -40,6 +46,13 @@ describe("web threadViews state helpers", () => {
       mode: "mailbox",
       projectKeys: [],
       hiddenThreadKeys: [],
+      pinMode: "separate",
+      pinnedThreadKeys: [],
+      unpinnedThreadKeys: [],
+      groupMode: "separate",
+      threadGroups: [],
+      ungroupedThreadKeys: [],
+      mailboxSnoozes: [],
       workingVisibility: "shelf",
       pinnedBehavior: "follow-working",
     };
@@ -99,6 +112,39 @@ describe("web threadViews state helpers", () => {
 
     clearMailboxDeferralImperative("env-1:t-1");
     expect(readMailboxQueueDeferrals()).toEqual([]);
+
+    snoozeThreadInMailboxViewImperative(
+      "view-inbox",
+      { environmentId: envId, id: threadId, latestRun: null },
+      "2026-04-10T12:00:00.000Z",
+    );
+    expect(readActiveThreadView().mailboxSnoozes).toEqual([
+      {
+        threadKey: "env-1:t-1",
+        snoozedAt: "2026-04-10T12:00:00.000Z",
+        snoozedUntil: "2026-04-10T16:00:00.000Z",
+        runCompletedAt: null,
+      },
+    ]);
+    // Clearing deferral on send/mark-read also clears per-view mailbox snoozes.
+    clearMailboxDeferralImperative("env-1:t-1");
+    expect(readActiveThreadView().mailboxSnoozes).toEqual([]);
+
+    setThreadPinnedInViewImperative("view-inbox", "env-1:t-1", true);
+    setThreadPinnedInViewImperative("view-inbox", "env-1:t-2", true);
+    reorderPinnedThreadsInViewImperative("view-inbox", ["env-1:t-1", "env-1:t-2"]);
+    expect(readActiveThreadView().pinnedThreadKeys).toEqual(["env-1:t-1", "env-1:t-2"]);
+
+    setThreadGroupsInViewImperative("view-inbox", [
+      { threadKey: "env-1:t-1", group: { id: "g1", name: "Alpha" } },
+    ]);
+    editThreadGroupInViewImperative("view-inbox", "g1", { id: "g1", name: "Beta" }, []);
+    expect(readActiveThreadView().threadGroups).toEqual([
+      { threadKey: "env-1:t-1", group: { id: "g1", name: "Beta" } },
+    ]);
+
+    setThreadsHiddenInViewImperative("view-inbox", ["env-1:t-1", "env-1:t-2"], true);
+    expect(readActiveThreadView().hiddenThreadKeys).toEqual(["env-1:t-1", "env-1:t-2"]);
   });
 
   it("updates observed activeThreadViewIsMailboxAtom across hydration, client settings, and fallback writes without looping", async () => {
@@ -118,6 +164,13 @@ describe("web threadViews state helpers", () => {
       mode: "mailbox",
       projectKeys: [],
       hiddenThreadKeys: [],
+      pinMode: "separate",
+      pinnedThreadKeys: [],
+      unpinnedThreadKeys: [],
+      groupMode: "separate",
+      threadGroups: [],
+      ungroupedThreadKeys: [],
+      mailboxSnoozes: [],
       workingVisibility: "shelf",
       pinnedBehavior: "follow-working",
     };

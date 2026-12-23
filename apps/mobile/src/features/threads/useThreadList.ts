@@ -187,7 +187,15 @@ export function useThreadList(input: {
   readonly mailboxMode?: boolean;
   readonly hiddenThreadKeys?: ReadonlySet<string> | null;
   readonly mailboxQueueDeferrals?: LayoutInput["mailboxQueueDeferrals"];
+  readonly mailboxSnoozes?: LayoutInput["mailboxSnoozes"];
   readonly pinnedBehavior?: LayoutInput["pinnedBehavior"];
+  readonly pinMode?: LayoutInput["pinMode"];
+  readonly pinnedThreadKeys?: LayoutInput["pinnedThreadKeys"];
+  readonly unpinnedThreadKeys?: LayoutInput["unpinnedThreadKeys"];
+  readonly pinnedThreadOrder?: LayoutInput["pinnedThreadOrder"];
+  readonly groupMode?: LayoutInput["groupMode"];
+  readonly viewThreadGroups?: LayoutInput["viewThreadGroups"];
+  readonly ungroupedThreadKeys?: LayoutInput["ungroupedThreadKeys"];
   readonly notSettledShelfExpanded?: boolean;
   readonly hiddenShelfExpanded?: boolean;
   readonly projectFolders?: ThreadListProjectFolders | null;
@@ -200,8 +208,14 @@ export function useThreadList(input: {
   const { threads, workingShelfEnabled, projectFolders = null } = input;
   const activeReorderDisabled = workingShelfEnabled || projectFolders !== null;
   const layoutTime = useMemo(
-    () => threadListLayoutTime({ threads, now: input.now, searchQuery: input.searchQuery }),
-    [threads, input.now, input.searchQuery],
+    () =>
+      threadListLayoutTime({
+        threads,
+        mailboxSnoozes: input.mailboxMode ? input.mailboxSnoozes : undefined,
+        now: input.now,
+        searchQuery: input.searchQuery,
+      }),
+    [threads, input.mailboxMode, input.mailboxSnoozes, input.now, input.searchQuery],
   );
   // A thread can stop working when the threads change, or when its exit grace expires.
   const inboxVersion = useSyncExternalStore(
@@ -222,6 +236,13 @@ export function useThreadList(input: {
         pendingOrder: input.pendingOrder,
         now: layoutTime,
         queuedThreadKeys: input.queuedThreadKeys,
+        pinMode: input.pinMode,
+        pinnedThreadKeys: input.pinnedThreadKeys,
+        unpinnedThreadKeys: input.unpinnedThreadKeys,
+        pinnedThreadOrder: input.pinnedThreadOrder,
+        groupMode: input.groupMode,
+        viewThreadGroups: input.viewThreadGroups,
+        ungroupedThreadKeys: input.ungroupedThreadKeys,
       }),
       active: activeReorderDisabled
         ? []
@@ -231,9 +252,29 @@ export function useThreadList(input: {
             pendingOrder: input.pendingOrder,
             now: layoutTime,
             queuedThreadKeys: input.queuedThreadKeys,
+            pinMode: input.pinMode,
+            pinnedThreadKeys: input.pinnedThreadKeys,
+            unpinnedThreadKeys: input.unpinnedThreadKeys,
+            pinnedThreadOrder: input.pinnedThreadOrder,
+            groupMode: input.groupMode,
+            viewThreadGroups: input.viewThreadGroups,
+            ungroupedThreadKeys: input.ungroupedThreadKeys,
           }),
     }),
-    [threads, input.pendingOrder, layoutTime, input.queuedThreadKeys, activeReorderDisabled],
+    [
+      threads,
+      input.pendingOrder,
+      layoutTime,
+      input.queuedThreadKeys,
+      input.pinMode,
+      input.pinnedThreadKeys,
+      input.unpinnedThreadKeys,
+      input.pinnedThreadOrder,
+      input.groupMode,
+      input.viewThreadGroups,
+      input.ungroupedThreadKeys,
+      activeReorderDisabled,
+    ],
   );
   const pinnedReorderMask =
     input.pendingOrder != null
@@ -316,7 +357,15 @@ export function useThreadList(input: {
         mailboxMode: input.mailboxMode,
         hiddenThreadKeys: input.hiddenThreadKeys,
         mailboxQueueDeferrals: input.mailboxQueueDeferrals,
+        mailboxSnoozes: input.mailboxSnoozes,
         pinnedBehavior: input.pinnedBehavior,
+        pinMode: input.pinMode,
+        pinnedThreadKeys: input.pinnedThreadKeys,
+        unpinnedThreadKeys: input.unpinnedThreadKeys,
+        pinnedThreadOrder: input.pinnedThreadOrder,
+        groupMode: input.groupMode,
+        viewThreadGroups: input.viewThreadGroups,
+        ungroupedThreadKeys: input.ungroupedThreadKeys,
         notSettledShelfExpanded: input.notSettledShelfExpanded,
         hiddenShelfExpanded: input.hiddenShelfExpanded,
         projectFolders,
@@ -357,7 +406,15 @@ export function useThreadList(input: {
       input.mailboxMode,
       input.hiddenThreadKeys,
       input.mailboxQueueDeferrals,
+      input.mailboxSnoozes,
       input.pinnedBehavior,
+      input.pinMode,
+      input.pinnedThreadKeys,
+      input.unpinnedThreadKeys,
+      input.pinnedThreadOrder,
+      input.groupMode,
+      input.viewThreadGroups,
+      input.ungroupedThreadKeys,
       input.notSettledShelfExpanded,
       input.hiddenShelfExpanded,
       projectFolders,

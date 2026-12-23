@@ -2,12 +2,23 @@ import { createListedThreadGroupsCache } from "@t3tools/client-runtime/state/thr
 import {
   isThreadHiddenInView,
   isThreadInMailQueue,
+  isThreadPinnedInView,
+  isViewGroupingEnabled,
+  isViewPinningEnabled,
+  projectThreadsForViewGroups,
+  resolveEffectiveGroupMode,
+  resolveEffectivePinMode,
   resolveEffectiveWorkingVisibility,
   resolveNextMailboxThread,
   threadGroupHeadingPermissions,
   threadViewHiddenKeysSet,
+  threadViewPinnedKeysSet,
   threadViewProjectKeysSet,
+  threadViewUnpinnedKeysSet,
+  usesDefaultViewGroups,
+  usesDefaultViewPins,
 } from "@t3tools/client-runtime/state/thread-list";
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { registerMobileMailboxAdvance, useMobileThreadViews } from "../../state/threadViews";
 import { useStableCallback } from "../../lib/useStableCallback";
 import { useGT, useMessages } from "gt-react-native";
@@ -513,7 +524,24 @@ export function HomeScreen(props: HomeScreenProps) {
     isMailboxMode: isMailboxViewMode,
     mailboxQueueDeferrals,
     setThreadHidden: setThreadHiddenInView,
+    setThreadsHidden: setThreadsHiddenInView,
+    setThreadPinned: setThreadPinnedInView,
+    setThreadsPinned: setThreadsPinnedInView,
   } = useMobileThreadViews();
+  const activeViewPinMode = resolveEffectivePinMode(activeThreadView);
+  const activeViewPinningEnabled = isViewPinningEnabled(activeThreadView);
+  const activeViewUsesDefaultPins = usesDefaultViewPins(activeThreadView);
+  const activeViewGroupMode = resolveEffectiveGroupMode(activeThreadView);
+  const activeViewGroupingEnabled = isViewGroupingEnabled(activeThreadView);
+  const activeViewUsesDefaultGroups = usesDefaultViewGroups(activeThreadView);
+  const pinnedThreadKeys = useMemo(
+    () => threadViewPinnedKeysSet(activeThreadView),
+    [activeThreadView],
+  );
+  const unpinnedThreadKeys = useMemo(
+    () => threadViewUnpinnedKeysSet(activeThreadView),
+    [activeThreadView],
+  );
   const effectiveWorkingVisibility = resolveEffectiveWorkingVisibility(
     activeThreadView,
     globalWorkingShelfEnabled,
@@ -541,7 +569,13 @@ export function HomeScreen(props: HomeScreenProps) {
   const effectiveProjectRefs =
     viewProjectRefs ?? (scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs);
   const [readListedThreadGroups] = useState(createListedThreadGroupsCache);
-  const listedThreadGroups = readListedThreadGroups(props.threads);
+  const viewProjectedThreads = useMemo(
+    () => projectThreadsForViewGroups(props.threads, activeThreadView),
+    [props.threads, activeThreadView],
+  );
+  const listedThreadGroups = activeViewGroupingEnabled
+    ? readListedThreadGroups(viewProjectedThreads)
+    : [];
   const {
     projectFolders,
     scopeByKey: folderScopeByKey,
@@ -609,7 +643,15 @@ export function HomeScreen(props: HomeScreenProps) {
     mailboxMode: isMailboxViewMode,
     hiddenThreadKeys,
     mailboxQueueDeferrals,
+    mailboxSnoozes: activeThreadView.mailboxSnoozes,
     pinnedBehavior: activeThreadView.pinnedBehavior,
+    pinMode: activeViewPinMode,
+    pinnedThreadKeys,
+    unpinnedThreadKeys,
+    pinnedThreadOrder: activeThreadView.pinnedThreadKeys,
+    groupMode: activeViewGroupMode,
+    viewThreadGroups: activeThreadView.threadGroups,
+    ungroupedThreadKeys: activeThreadView.ungroupedThreadKeys,
     notSettledShelfExpanded,
     hiddenShelfExpanded,
     projectFolders,
@@ -677,6 +719,78 @@ export function HomeScreen(props: HomeScreenProps) {
   useEffect(() => {
     onHasSelectableThreadsChange?.(hasVisibleThreads);
   }, [hasVisibleThreads, onHasSelectableThreadsChange]);
+  const viewPinThread = useStableCallback(async (thread: EnvironmentThreadShell) => {
+    if (!activeViewPinningEnabled) return false;
+    if (!activeViewUsesDefaultPins) {
+      if (thread.settledOverride === "settled") {
+        void handleUnsettleThread(thread);
+      } else if (effectiveSnoozed(thread, { now })) {
+        void handleUnsnoozeThread(thread);
+      }
+      setThreadPinnedInView(
+        activeThreadView.id,
+        scopedThreadKey(thread.environmentId, thread.id),
+        true,
+      );
+      return true;
+    }
+    return handlePinThread(thread);
+  });
+  const viewUnpinThread = useStableCallback(async (thread: EnvironmentThreadShell) => {
+    if (!activeViewPinningEnabled) return false;
+    if (!activeViewUsesDefaultPins) {
+      setThreadPinnedInView(
+        activeThreadView.id,
+        scopedThreadKey(thread.environmentId, thread.id),
+        false,
+      );
+      return true;
+    }
+    return handleUnpinThread(thread);
+  });
+  const viewBulkActions = useMemo(
+    () =>
+      activeViewUsesDefaultPins
+        ? props.bulkActions
+        : {
+            ...props.bulkActions,
+            pinThreads: async (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+              if (!activeViewPinningEnabled || targets.length === 0) return 0;
+              for (const thread of targets) {
+                if (thread.settledOverride === "settled") {
+                  void handleUnsettleThread(thread);
+                } else if (effectiveSnoozed(thread, { now })) {
+                  void handleUnsnoozeThread(thread);
+                }
+              }
+              setThreadsPinnedInView(
+                activeThreadView.id,
+                targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+                true,
+              );
+              return targets.length;
+            },
+            unpinThreads: async (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+              if (!activeViewPinningEnabled || targets.length === 0) return 0;
+              setThreadsPinnedInView(
+                activeThreadView.id,
+                targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+                false,
+              );
+              return targets.length;
+            },
+          },
+    [
+      activeViewPinningEnabled,
+      activeViewUsesDefaultPins,
+      activeThreadView.id,
+      handleUnsnoozeThread,
+      handleUnsettleThread,
+      now,
+      props.bulkActions,
+      setThreadsPinnedInView,
+    ],
+  );
   const {
     selectionMode,
     selectedThreadKeys,
@@ -694,7 +808,31 @@ export function HomeScreen(props: HomeScreenProps) {
     rowPermissionsByEnvironmentId,
     resolvedSnoozePresets,
     queuedThreadKeys,
-    actions: props.bulkActions,
+    actions: viewBulkActions,
+    pinningEnabled: activeViewPinningEnabled,
+    useViewLocalPins: !activeViewUsesDefaultPins,
+    isThreadPinned: (thread) =>
+      isThreadPinnedInView(
+        activeThreadView,
+        scopedThreadKey(thread.environmentId, thread.id),
+        thread.pinnedAt,
+      ),
+    isThreadHidden: (thread) =>
+      isThreadHiddenInView(activeThreadView, scopedThreadKey(thread.environmentId, thread.id)),
+    onHideThreads: (targets) => {
+      setThreadsHiddenInView(
+        activeThreadView.id,
+        targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+        true,
+      );
+    },
+    onUnhideThreads: (targets) => {
+      setThreadsHiddenInView(
+        activeThreadView.id,
+        targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+        false,
+      );
+    },
     onBeforeEnterSelection: () => openSwipeableRef.current?.close(),
   });
   const homeListItems = insertThreadListShelfSpacer(threadListItems);
@@ -804,24 +942,31 @@ export function HomeScreen(props: HomeScreenProps) {
       );
     }
     if (item.type === "list-group") {
+      const headingPermissions = threadGroupHeadingPermissions({
+        heading: item.heading,
+        canOperate: (id) => rowPermissionsByEnvironmentId.get(id)?.canOperateThread === true,
+        canTriage: (id) => {
+          const permissions = rowPermissionsByEnvironmentId.get(id);
+          return permissions?.canOperateThread === true || permissions?.triageOnly === true;
+        },
+        pinningEnvironmentIds,
+        settlementEnvironmentIds,
+        snoozeEnvironmentIds,
+      });
       return (
         <ThreadListGroupHeader
           heading={item.heading}
           sharedWakeLabelText={item.sharedWakeLabelText}
-          {...threadGroupHeadingPermissions({
-            heading: item.heading,
-            canOperate: (id) => rowPermissionsByEnvironmentId.get(id)?.canOperateThread === true,
-            canTriage: (id) => {
-              const permissions = rowPermissionsByEnvironmentId.get(id);
-              return permissions?.canOperateThread === true || permissions?.triageOnly === true;
-            },
-            pinningEnvironmentIds,
-            settlementEnvironmentIds,
-            snoozeEnvironmentIds,
-          })}
+          {...headingPermissions}
+          canEdit={activeViewUsesDefaultGroups ? headingPermissions.canEdit : true}
+          showPin={activeViewPinningEnabled}
+          canPin={
+            activeViewPinningEnabled &&
+            (activeViewUsesDefaultPins ? headingPermissions.canPin : true)
+          }
           snoozePresets={resolvedSnoozePresets.get(item.heading.environmentIds[0]!)}
           snoozePresetSettings={snoozePresetsByEnvironmentId.get(item.heading.environmentIds[0]!)}
-          actions={props.bulkActions}
+          actions={viewBulkActions}
           onToggle={toggleThreadGroup}
           pane={sidebarSurface ? "sidebar" : "screen"}
         />
@@ -918,11 +1063,15 @@ export function HomeScreen(props: HomeScreenProps) {
         outline={item.item.outline}
         groupEnd={item.item.groupEnd}
         groupActive={item.item.groupActive}
-        canGroupThreads={rowPermissions.canGroupThreads}
+        canGroupThreads={
+          activeViewGroupingEnabled &&
+          (activeViewUsesDefaultGroups ? rowPermissions.canGroupThreads : true)
+        }
         threadGroups={listedThreadGroups}
         hasQueuedMessages={item.hasQueuedMessages}
         snoozed={item.item.snoozed}
         pinned={item.item.pinned}
+        isPinnedInView={isThreadPinnedInView(activeThreadView, threadKey, thread.pinnedAt)}
         wokeAt={item.item.wokeAt}
         snoozePresetMinute={snoozePresetMinute}
         resolvedSnoozePresets={resolvedSnoozePresets.get(thread.environmentId)}
@@ -967,7 +1116,10 @@ export function HomeScreen(props: HomeScreenProps) {
         onSettleThread={handleSettleThread}
         snoozeSupported={snoozeEnvironmentIds.has(thread.environmentId)}
         snoozePresets={snoozePresetsByEnvironmentId.get(thread.environmentId)}
-        pinningSupported={pinningEnvironmentIds.has(thread.environmentId)}
+        pinningSupported={
+          activeViewPinningEnabled &&
+          (activeViewUsesDefaultPins ? pinningEnvironmentIds.has(thread.environmentId) : true)
+        }
         autoSettleOptOutSupported={autoSettleOptOutEnvironmentIds.has(thread.environmentId)}
         reorderSupported={item.reorderSupported}
         canMoveUp={item.canMoveUp}
@@ -975,8 +1127,8 @@ export function HomeScreen(props: HomeScreenProps) {
         onSnoozeThread={handleSnoozeThread}
         onUnsnoozeThread={handleUnsnoozeThread}
         onUnsettleThread={handleUnsettleThread}
-        onPinThread={handlePinThread}
-        onUnpinThread={handleUnpinThread}
+        onPinThread={viewPinThread}
+        onUnpinThread={viewUnpinThread}
         isHiddenInView={isThreadHiddenInView(activeThreadView, threadKey)}
         onToggleHideFromView={(targetThread, hidden) => {
           setThreadHiddenInView(
@@ -998,6 +1150,7 @@ export function HomeScreen(props: HomeScreenProps) {
 
   // extraData changes invalidate every visible row; keep reorder support on items and the snooze minute in rows to limit updates.
   const extraData = {
+    activeThreadView,
     listedThreadGroups,
     snoozeMenuLocale,
     activeNewTask,

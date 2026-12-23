@@ -79,6 +79,71 @@ describe("resolveMailboxEmptyComposerAction", () => {
     ).toBeNull();
   });
 
+  it("maps Shift+Cmd+Enter on macOS and Shift+Ctrl+Enter on non-macOS to snooze-4h", () => {
+    const base = {
+      key: "Enter",
+      mailboxMode: true,
+      routeKind: "server" as const,
+      isLiteralPendingAnswer: false,
+      menuIsActive: false,
+      isComposerEmpty: true,
+    };
+
+    expect(
+      resolveMailboxEmptyComposerAction({
+        ...base,
+        event: makeEnterEvent({ shiftKey: true, metaKey: true }),
+        isMac: true,
+      }),
+    ).toBe("snooze-4h");
+
+    expect(
+      resolveMailboxEmptyComposerAction({
+        ...base,
+        event: makeEnterEvent({ shiftKey: true, ctrlKey: true }),
+        isMac: false,
+      }),
+    ).toBe("snooze-4h");
+
+    // Cross-platform mismatch, extra modifiers, and non-empty composers do not trigger snooze-4h.
+    expect(
+      resolveMailboxEmptyComposerAction({
+        ...base,
+        event: makeEnterEvent({ shiftKey: true, ctrlKey: true }),
+        isMac: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveMailboxEmptyComposerAction({
+        ...base,
+        event: makeEnterEvent({ shiftKey: true, metaKey: true }),
+        isMac: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveMailboxEmptyComposerAction({
+        ...base,
+        event: makeEnterEvent({ shiftKey: true, metaKey: true, ctrlKey: true }),
+        isMac: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveMailboxEmptyComposerAction({
+        ...base,
+        event: makeEnterEvent({ shiftKey: true, metaKey: true, altKey: true }),
+        isMac: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveMailboxEmptyComposerAction({
+        ...base,
+        isComposerEmpty: false,
+        event: makeEnterEvent({ shiftKey: true, metaKey: true }),
+        isMac: true,
+      }),
+    ).toBeNull();
+  });
+
   it("returns null outside mailbox mode, on non-empty composers, drafts, menus, or shifted Enter", () => {
     const base = {
       key: "Enter",

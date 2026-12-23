@@ -31,13 +31,9 @@ import type { Dispatch, RefObject, SetStateAction } from "react";
 const continueListForEnter = (value: string, start: number, end: number) =>
   start === end ? listContinuationForEnter(value, start) : null;
 
-export type MailboxEmptyComposerAction = "defer" | "mark-read";
+export type MailboxEmptyComposerAction = "defer" | "mark-read" | "snooze-4h";
 
-/**
- * Mailbox empty-composer keyboard shortcuts:
- * - Enter: keep thread unread and move it to the back of the mail queue across all views.
- * - Cmd+Enter (macOS) / Ctrl+Enter (non-macOS): mark thread read and remove it from the queue.
- */
+/** Empty-composer mailbox keys: Enter defers, Cmd/Ctrl+Enter marks read, Shift+Cmd/Ctrl+Enter snoozes 4h. */
 export function resolveMailboxEmptyComposerAction(input: {
   readonly key: string;
   readonly event: Pick<
@@ -61,18 +57,20 @@ export function resolveMailboxEmptyComposerAction(input: {
     input.event.isComposing ||
     input.event.keyCode === 229 ||
     input.event.repeat ||
-    input.event.shiftKey ||
     input.event.altKey
   ) {
     return null;
   }
+  const hasPrimaryModifier = input.isMac
+    ? input.event.metaKey && !input.event.ctrlKey
+    : input.event.ctrlKey && !input.event.metaKey;
+  if (input.event.shiftKey) {
+    return hasPrimaryModifier ? "snooze-4h" : null;
+  }
   if (!input.event.metaKey && !input.event.ctrlKey) {
     return "defer";
   }
-  const isMarkReadModifier = input.isMac
-    ? input.event.metaKey && !input.event.ctrlKey
-    : input.event.ctrlKey && !input.event.metaKey;
-  return isMarkReadModifier ? "mark-read" : null;
+  return hasPrimaryModifier ? "mark-read" : null;
 }
 
 /**
@@ -143,6 +141,7 @@ export function composerCommandKeyHandler(input: {
   readonly isMac?: boolean;
   readonly onMailboxDefer?: () => void;
   readonly onMailboxMarkRead?: () => void;
+  readonly onMailboxSnooze?: () => void;
 }) {
   const {
     keybindings,
@@ -185,6 +184,7 @@ export function composerCommandKeyHandler(input: {
     isMac = false,
     onMailboxDefer,
     onMailboxMarkRead,
+    onMailboxSnooze,
   } = input;
 
   // The composer persists across threads. A recall from thread A must not
@@ -388,6 +388,10 @@ export function composerCommandKeyHandler(input: {
     }
     if (mailboxAction === "mark-read" && onMailboxMarkRead) {
       onMailboxMarkRead();
+      return true;
+    }
+    if (mailboxAction === "snooze-4h" && onMailboxSnooze) {
+      onMailboxSnooze();
       return true;
     }
     if (submissionIntent) {

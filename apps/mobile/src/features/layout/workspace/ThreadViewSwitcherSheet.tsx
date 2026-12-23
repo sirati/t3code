@@ -8,7 +8,9 @@ import {
   DEFAULT_THREAD_VIEW_ID,
   THREAD_VIEW_NAME_MAX_LENGTH,
   type ThreadView,
+  type ThreadViewGroupMode,
   type ThreadViewMode,
+  type ThreadViewPinMode,
   type ThreadViewPinnedBehavior,
   type ThreadViewWorkingVisibility,
 } from "@t3tools/contracts";
@@ -195,6 +197,12 @@ function MobileViewEditor(props: {
   const [pinnedBehavior, setPinnedBehavior] = useState<ThreadViewPinnedBehavior>(
     props.initialView?.pinnedBehavior ?? "top",
   );
+  const [pinMode, setPinMode] = useState<ThreadViewPinMode>(
+    props.initialView?.pinMode ?? "separate",
+  );
+  const [groupMode, setGroupMode] = useState<ThreadViewGroupMode>(
+    props.initialView?.groupMode ?? "separate",
+  );
   const [submitted, setSubmitted] = useState(false);
 
   const error = threadViewNameError(name, props.existingViews, props.initialView?.id ?? null);
@@ -211,6 +219,13 @@ function MobileViewEditor(props: {
       mode,
       projectKeys: [...selectedProjects],
       hiddenThreadKeys: props.initialView?.hiddenThreadKeys ?? [],
+      pinMode,
+      pinnedThreadKeys: props.initialView?.pinnedThreadKeys ?? [],
+      unpinnedThreadKeys: props.initialView?.unpinnedThreadKeys ?? [],
+      groupMode,
+      threadGroups: props.initialView?.threadGroups ?? [],
+      ungroupedThreadKeys: props.initialView?.ungroupedThreadKeys ?? [],
+      mailboxSnoozes: props.initialView?.mailboxSnoozes ?? [],
       workingVisibility:
         mode === "mailbox" && workingVisibility === "inline" ? "shelf" : workingVisibility,
       pinnedBehavior,
@@ -305,6 +320,64 @@ function MobileViewEditor(props: {
 
         <View className="gap-1.5">
           <Text className="text-xs font-t3-medium text-foreground-muted">
+            <T>Pins</T>
+          </Text>
+          <View className="flex-row flex-wrap gap-2">
+            {(
+              [
+                ["separate", gt`Separate`],
+                ["inherit", gt`Inherit from default`],
+                ["same_as_default", gt`Same as default`],
+                ["disabled", gt`Disabled`],
+              ] as ReadonlyArray<readonly [ThreadViewPinMode, string]>
+            ).map(([option, label]) => (
+              <Pressable
+                key={option}
+                onPress={() => setPinMode(option)}
+                className={cn(
+                  "rounded-lg border px-3 py-1.5",
+                  pinMode === option
+                    ? "border-primary bg-primary/15"
+                    : "border-border-subtle bg-card",
+                )}
+              >
+                <Text className="text-xs font-t3-medium text-foreground">{label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+
+        <View className="gap-1.5">
+          <Text className="text-xs font-t3-medium text-foreground-muted">
+            <T>Groups</T>
+          </Text>
+          <View className="flex-row flex-wrap gap-2">
+            {(
+              [
+                ["separate", gt`Separate`],
+                ["inherit", gt`Inherit from default`],
+                ["same_as_default", gt`Same as default`],
+                ["disabled", gt`Disabled`],
+              ] as ReadonlyArray<readonly [ThreadViewGroupMode, string]>
+            ).map(([option, label]) => (
+              <Pressable
+                key={option}
+                onPress={() => setGroupMode(option)}
+                className={cn(
+                  "rounded-lg border px-3 py-1.5",
+                  groupMode === option
+                    ? "border-primary bg-primary/15"
+                    : "border-border-subtle bg-card",
+                )}
+              >
+                <Text className="text-xs font-t3-medium text-foreground">{label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+
+        <View className="gap-1.5">
+          <Text className="text-xs font-t3-medium text-foreground-muted">
             <T>Working threads</T>
           </Text>
           <View className="flex-row flex-wrap gap-2">
@@ -334,29 +407,31 @@ function MobileViewEditor(props: {
           </View>
         </View>
 
-        <View className="gap-1.5">
-          <Text className="text-xs font-t3-medium text-foreground-muted">
-            <T>Pinned threads</T>
-          </Text>
-          <View className="flex-row flex-wrap gap-2">
-            {(["top", "follow-working", "ignore"] as ReadonlyArray<ThreadViewPinnedBehavior>).map(
-              (option) => (
-                <Pressable
-                  key={option}
-                  onPress={() => setPinnedBehavior(option)}
-                  className={cn(
-                    "rounded-lg border px-3 py-1.5",
-                    pinnedBehavior === option
-                      ? "border-primary bg-primary/15"
-                      : "border-border-subtle bg-card",
-                  )}
-                >
-                  <Text className="text-xs font-t3-medium text-foreground">{option}</Text>
-                </Pressable>
-              ),
-            )}
+        {pinMode !== "disabled" ? (
+          <View className="gap-1.5">
+            <Text className="text-xs font-t3-medium text-foreground-muted">
+              <T>Pinned threads</T>
+            </Text>
+            <View className="flex-row flex-wrap gap-2">
+              {(["top", "follow-working", "ignore"] as ReadonlyArray<ThreadViewPinnedBehavior>).map(
+                (option) => (
+                  <Pressable
+                    key={option}
+                    onPress={() => setPinnedBehavior(option)}
+                    className={cn(
+                      "rounded-lg border px-3 py-1.5",
+                      pinnedBehavior === option
+                        ? "border-primary bg-primary/15"
+                        : "border-border-subtle bg-card",
+                    )}
+                  >
+                    <Text className="text-xs font-t3-medium text-foreground">{option}</Text>
+                  </Pressable>
+                ),
+              )}
+            </View>
           </View>
-        </View>
+        ) : null}
 
         {props.onDelete ? (
           <Pressable

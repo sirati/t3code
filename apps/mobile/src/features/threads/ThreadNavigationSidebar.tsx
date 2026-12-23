@@ -1,5 +1,25 @@
 import { createListedThreadGroupsCache } from "@t3tools/client-runtime/state/thread-groups";
-import { threadGroupHeadingPermissions } from "@t3tools/client-runtime/state/thread-list";
+import {
+  isThreadHiddenInView,
+  isThreadPinnedInView,
+  isViewGroupingEnabled,
+  isViewPinningEnabled,
+  projectThreadsForViewGroups,
+  resolveEffectiveGroupMode,
+  resolveEffectivePinMode,
+  resolveEffectiveWorkingVisibility,
+  threadGroupHeadingPermissions,
+  threadViewHiddenKeysSet,
+  threadViewPinnedKeysSet,
+  threadViewProjectKeysSet,
+  threadViewUnpinnedKeysSet,
+  usesDefaultViewGroups,
+  usesDefaultViewPins,
+} from "@t3tools/client-runtime/state/thread-list";
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { useMobileThreadViews } from "../../state/threadViews";
+import { useStableCallback } from "../../lib/useStableCallback";
 import { useGT, useMessages } from "gt-react-native";
 import { useActiveNewTask } from "../../state/active-new-task";
 import { ThreadUndoNotice } from "../home/ThreadUndoNotice";
@@ -87,6 +107,8 @@ import { useThreadRowLayout, useThreadSwipes } from "./thread-row-layout";
 import {
   renderThreadListProjectFolderRow,
   ThreadListGroupHeader,
+  ThreadListHiddenShelfHeader,
+  ThreadListNotSettledShelfHeader,
   ThreadListPendingRow,
   ThreadListRow,
   ThreadListSettledShelfHeader,
@@ -325,8 +347,10 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     loaded: shelfPreferencesLoaded,
     settledShelfExpanded,
     snoozedShelfExpanded,
-    workingShelfEnabled,
+    workingShelfEnabled: globalWorkingShelfEnabled,
     workingShelfExpanded,
+    notSettledShelfExpanded,
+    hiddenShelfExpanded,
     boringSidebarEnabled,
     collapsedProjectFolderKeys,
     toggledGroupKeys,
@@ -334,10 +358,66 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
+    toggleNotSettledShelf,
+    toggleHiddenShelf,
     toggleProjectFolder,
   } = useThreadListShelfPreferences();
+  const {
+    activeView: activeThreadView,
+    isDefaultView: isDefaultThreadView,
+    isMailboxMode: isMailboxViewMode,
+    mailboxQueueDeferrals,
+    setThreadHidden: setThreadHiddenInView,
+    setThreadsHidden: setThreadsHiddenInView,
+    setThreadPinned: setThreadPinnedInView,
+    setThreadsPinned: setThreadsPinnedInView,
+  } = useMobileThreadViews();
+  const activeViewPinMode = resolveEffectivePinMode(activeThreadView);
+  const activeViewPinningEnabled = isViewPinningEnabled(activeThreadView);
+  const activeViewUsesDefaultPins = usesDefaultViewPins(activeThreadView);
+  const activeViewGroupMode = resolveEffectiveGroupMode(activeThreadView);
+  const activeViewGroupingEnabled = isViewGroupingEnabled(activeThreadView);
+  const activeViewUsesDefaultGroups = usesDefaultViewGroups(activeThreadView);
+  const pinnedThreadKeys = useMemo(
+    () => threadViewPinnedKeysSet(activeThreadView),
+    [activeThreadView],
+  );
+  const unpinnedThreadKeys = useMemo(
+    () => threadViewUnpinnedKeysSet(activeThreadView),
+    [activeThreadView],
+  );
+  const hiddenThreadKeys = useMemo(
+    () => threadViewHiddenKeysSet(activeThreadView),
+    [activeThreadView],
+  );
+  const effectiveWorkingVisibility = resolveEffectiveWorkingVisibility(
+    activeThreadView,
+    globalWorkingShelfEnabled,
+  );
+  const workingShelfEnabled = isMailboxViewMode || effectiveWorkingVisibility !== "inline";
+  const hideWorkingShelf = effectiveWorkingVisibility === "hidden";
+  const viewProjectRefs = useMemo(() => {
+    const keys = !isDefaultThreadView ? threadViewProjectKeysSet(activeThreadView) : null;
+    if (keys === null) return null;
+    return [...keys].flatMap((entry) => {
+      const separator = entry.indexOf(":");
+      if (separator <= 0 || separator >= entry.length - 1) return [];
+      return [
+        {
+          environmentId: EnvironmentId.make(entry.slice(0, separator)),
+          projectId: ProjectId.make(entry.slice(separator + 1)),
+        },
+      ];
+    });
+  }, [activeThreadView, isDefaultThreadView]);
   const [readListedThreadGroups] = useState(createListedThreadGroupsCache);
-  const listedThreadGroups = readListedThreadGroups(launchingThreads);
+  const viewProjectedThreads = useMemo(
+    () => projectThreadsForViewGroups(launchingThreads, activeThreadView),
+    [launchingThreads, activeThreadView],
+  );
+  const listedThreadGroups = activeViewGroupingEnabled
+    ? readListedThreadGroups(viewProjectedThreads)
+    : [];
   const {
     projectFolders,
     scopeByKey: folderScopeByKey,
@@ -345,7 +425,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     toggleShowAll: toggleProjectFolderShowAll,
     resolveNewThreadProject,
   } = useThreadListProjectFolders({
-    enabled: boringSidebarEnabled,
+    enabled: boringSidebarEnabled && !isMailboxViewMode,
     projectScopes,
     threads: launchingThreads,
     filterScope: selectedProjectScope,
@@ -383,7 +463,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     threads: launchingThreads,
     pendingTasks,
     environmentId: options.selectedEnvironmentId,
-    projectRefs: selectedProjectScope === null ? null : selectedProjectScope.projectRefs,
+    projectRefs:
+      viewProjectRefs ?? (selectedProjectScope === null ? null : selectedProjectScope.projectRefs),
     searchQuery: props.searchQuery,
     searchMatches: threadSearchMatchByKey,
     projectTitleByKey: searchProjectTitleByKey,
@@ -400,12 +481,99 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     shelfPreferencesLoaded,
     workingShelfEnabled,
     workingShelfExpanded,
+    hideWorkingShelf,
+    mailboxMode: isMailboxViewMode,
+    hiddenThreadKeys,
+    mailboxQueueDeferrals,
+    mailboxSnoozes: activeThreadView.mailboxSnoozes,
+    pinnedBehavior: activeThreadView.pinnedBehavior,
+    pinMode: activeViewPinMode,
+    pinnedThreadKeys,
+    unpinnedThreadKeys,
+    pinnedThreadOrder: activeThreadView.pinnedThreadKeys,
+    groupMode: activeViewGroupMode,
+    viewThreadGroups: activeThreadView.threadGroups,
+    ungroupedThreadKeys: activeThreadView.ungroupedThreadKeys,
+    notSettledShelfExpanded,
+    hiddenShelfExpanded,
     projectFolders,
     snoozedShelfExpanded,
     settledShelfExpanded,
     selectedThreadKey,
     toggledGroupKeys,
   });
+  const viewPinThread = useStableCallback(async (thread: EnvironmentThreadShell) => {
+    if (!activeViewPinningEnabled) return false;
+    if (!activeViewUsesDefaultPins) {
+      if (thread.settledOverride === "settled") {
+        void unsettleThread(thread);
+      } else if (effectiveSnoozed(thread, { now })) {
+        void unsnoozeThread(thread);
+      }
+      setThreadPinnedInView(
+        activeThreadView.id,
+        scopedThreadKey(thread.environmentId, thread.id),
+        true,
+      );
+      return true;
+    }
+    return pinThread(thread);
+  });
+  const viewUnpinThread = useStableCallback(async (thread: EnvironmentThreadShell) => {
+    if (!activeViewPinningEnabled) return false;
+    if (!activeViewUsesDefaultPins) {
+      setThreadPinnedInView(
+        activeThreadView.id,
+        scopedThreadKey(thread.environmentId, thread.id),
+        false,
+      );
+      return true;
+    }
+    return unpinThread(thread);
+  });
+  const viewBulkActions = useMemo(
+    () =>
+      activeViewUsesDefaultPins
+        ? threadListActions
+        : {
+            ...threadListActions,
+            pinThreads: async (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+              if (!activeViewPinningEnabled || targets.length === 0) return 0;
+              for (const thread of targets) {
+                if (thread.settledOverride === "settled") {
+                  void unsettleThread(thread);
+                } else if (effectiveSnoozed(thread, { now })) {
+                  void unsnoozeThread(thread);
+                }
+              }
+              setThreadsPinnedInView(
+                activeThreadView.id,
+                targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+                true,
+              );
+              return targets.length;
+            },
+            unpinThreads: async (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+              if (!activeViewPinningEnabled || targets.length === 0) return 0;
+              setThreadsPinnedInView(
+                activeThreadView.id,
+                targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+                false,
+              );
+              return targets.length;
+            },
+          },
+    [
+      activeViewPinningEnabled,
+      activeViewUsesDefaultPins,
+      activeThreadView.id,
+      now,
+      setThreadsPinnedInView,
+      threadListActions,
+      unsnoozeThread,
+      unsettleThread,
+    ],
+  );
   const visibleThreads = threadListItems.flatMap((item) =>
     item.type === "list-thread" ? [item.item.thread] : [],
   );
@@ -420,7 +588,31 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       rowPermissionsByEnvironmentId,
       resolvedSnoozePresets,
       queuedThreadKeys,
-      actions: threadListActions,
+      actions: viewBulkActions,
+      pinningEnabled: activeViewPinningEnabled,
+      useViewLocalPins: !activeViewUsesDefaultPins,
+      isThreadPinned: (thread) =>
+        isThreadPinnedInView(
+          activeThreadView,
+          scopedThreadKey(thread.environmentId, thread.id),
+          thread.pinnedAt,
+        ),
+      isThreadHidden: (thread) =>
+        isThreadHiddenInView(activeThreadView, scopedThreadKey(thread.environmentId, thread.id)),
+      onHideThreads: (targets) => {
+        setThreadsHiddenInView(
+          activeThreadView.id,
+          targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+          true,
+        );
+      },
+      onUnhideThreads: (targets) => {
+        setThreadsHiddenInView(
+          activeThreadView.id,
+          targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+          false,
+        );
+      },
       onBeforeEnterSelection: () => openSwipeableRef.current?.close(),
     });
   const baseListItems: readonly Exclude<SidebarListItem, ThreadListShelfSpacerItem>[] =
@@ -514,6 +706,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   });
   // Recycle equality needs project/search data for titles and favicons; keep reorder support on items and the snooze minute in rows to limit updates.
   const listExtraData = {
+    activeThreadView,
     snoozeMenuLocale,
     activeNewTask,
     selectedThreadKey: selectedThreadKey ?? "",
@@ -612,11 +805,15 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             outline={item.item.outline}
             groupEnd={item.item.groupEnd}
             groupActive={item.item.groupActive}
-            canGroupThreads={rowPermissions.canGroupThreads}
+            canGroupThreads={
+              activeViewGroupingEnabled &&
+              (activeViewUsesDefaultGroups ? rowPermissions.canGroupThreads : true)
+            }
             threadGroups={listedThreadGroups}
             hasQueuedMessages={item.hasQueuedMessages}
             snoozed={item.item.snoozed}
             pinned={item.item.pinned}
+            isPinnedInView={isThreadPinnedInView(activeThreadView, threadKey, thread.pinnedAt)}
             wokeAt={item.item.wokeAt}
             snoozePresetMinute={snoozePresetMinute}
             resolvedSnoozePresets={resolvedSnoozePresets.get(thread.environmentId)}
@@ -667,7 +864,10 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             onSettleThread={settleThread}
             snoozeSupported={snoozeEnvironmentIds.has(thread.environmentId)}
             snoozePresets={snoozePresetsByEnvironmentId.get(thread.environmentId)}
-            pinningSupported={pinningEnvironmentIds.has(thread.environmentId)}
+            pinningSupported={
+              activeViewPinningEnabled &&
+              (activeViewUsesDefaultPins ? pinningEnvironmentIds.has(thread.environmentId) : true)
+            }
             autoSettleOptOutSupported={autoSettleOptOutEnvironmentIds.has(thread.environmentId)}
             reorderSupported={item.reorderSupported}
             canMoveUp={item.canMoveUp}
@@ -675,8 +875,16 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             onSnoozeThread={snoozeThread}
             onUnsnoozeThread={unsnoozeThread}
             onUnsettleThread={unsettleThread}
-            onPinThread={pinThread}
-            onUnpinThread={unpinThread}
+            onPinThread={viewPinThread}
+            onUnpinThread={viewUnpinThread}
+            isHiddenInView={isThreadHiddenInView(activeThreadView, threadKey)}
+            onToggleHideFromView={(targetThread, hidden) => {
+              setThreadHiddenInView(
+                activeThreadView.id,
+                scopedThreadKey(targetThread.environmentId, targetThread.id),
+                hidden,
+              );
+            }}
             onSetThreadAutoSettle={setThreadAutoSettle}
             onMoveThread={moveThread}
             onSwipeableClose={handleSwipeableClose}
@@ -685,29 +893,37 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           />
         );
       }
-      case "list-group":
+      case "list-group": {
+        const headingPermissions = threadGroupHeadingPermissions({
+          heading: item.heading,
+          canOperate: (id) => rowPermissionsByEnvironmentId.get(id)?.canOperateThread === true,
+          canTriage: (id) => {
+            const permissions = rowPermissionsByEnvironmentId.get(id);
+            return permissions?.canOperateThread === true || permissions?.triageOnly === true;
+          },
+          pinningEnvironmentIds,
+          settlementEnvironmentIds,
+          snoozeEnvironmentIds,
+        });
         return (
           <ThreadListGroupHeader
             heading={item.heading}
             sharedWakeLabelText={item.sharedWakeLabelText}
-            {...threadGroupHeadingPermissions({
-              heading: item.heading,
-              canOperate: (id) => rowPermissionsByEnvironmentId.get(id)?.canOperateThread === true,
-              canTriage: (id) => {
-                const permissions = rowPermissionsByEnvironmentId.get(id);
-                return permissions?.canOperateThread === true || permissions?.triageOnly === true;
-              },
-              pinningEnvironmentIds,
-              settlementEnvironmentIds,
-              snoozeEnvironmentIds,
-            })}
+            {...headingPermissions}
+            canEdit={activeViewUsesDefaultGroups ? headingPermissions.canEdit : true}
+            showPin={activeViewPinningEnabled}
+            canPin={
+              activeViewPinningEnabled &&
+              (activeViewUsesDefaultPins ? headingPermissions.canPin : true)
+            }
             snoozePresets={resolvedSnoozePresets.get(item.heading.environmentIds[0]!)}
             snoozePresetSettings={snoozePresetsByEnvironmentId.get(item.heading.environmentIds[0]!)}
-            actions={threadListActions}
+            actions={viewBulkActions}
             onToggle={toggleThreadGroup}
             pane="sidebar"
           />
         );
+      }
       case "list-project-folder":
       case "list-project-folder-more":
         return renderThreadListProjectFolderRow({
@@ -733,6 +949,16 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             pane="sidebar"
           />
         );
+      case "list-not-settled-shelf":
+        return (
+          <ThreadListNotSettledShelfHeader
+            count={item.count}
+            disabled={item.disabled}
+            expanded={item.expanded}
+            onToggle={toggleNotSettledShelf}
+            pane="sidebar"
+          />
+        );
       case "list-snoozed-shelf":
         return (
           <ThreadListSnoozedShelfHeader
@@ -750,6 +976,16 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             disabled={item.disabled}
             expanded={item.expanded}
             onToggle={toggleSettledShelf}
+            pane="sidebar"
+          />
+        );
+      case "list-hidden-shelf":
+        return (
+          <ThreadListHiddenShelfHeader
+            count={item.count}
+            disabled={item.disabled}
+            expanded={item.expanded}
+            onToggle={toggleHiddenShelf}
             pane="sidebar"
           />
         );

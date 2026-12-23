@@ -6,7 +6,8 @@ import {
   threadRecentUse,
   type SearchRange,
 } from "@t3tools/shared/paletteSearch";
-import type { ThreadView } from "@t3tools/contracts";
+import type { ThreadView, ThreadViewPinMode } from "@t3tools/contracts";
+import { isThreadPinnedWithConfig } from "@t3tools/client-runtime/state/thread-list";
 import { mSource, msg } from "gt-react";
 import type { ReactNode } from "react";
 import type { MessageResolver } from "../i18n/messages";
@@ -14,6 +15,7 @@ import type { CommandPaletteActionItem, CommandPaletteGroup } from "./CommandPal
 
 const QUICK_THREAD_SEARCH_RECENT_LIMIT = 20;
 const QUICK_THREAD_SEARCH_TITLE_LIMIT = 50;
+export const QUICK_THREAD_SEARCH_STALE_SETTLED_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const QUICK_THREAD_SEARCH_PENALTIES = {
   outsideViewProject: 2_000,
@@ -25,6 +27,9 @@ export const QUICK_THREAD_SEARCH_PENALTIES = {
 export interface QuickThreadSearchViewContext {
   readonly projectKeys: ReadonlySet<string> | null;
   readonly hiddenThreadKeys: ReadonlySet<string>;
+  readonly pinMode?: ThreadViewPinMode | undefined;
+  readonly pinnedThreadKeys?: ReadonlySet<string> | null | undefined;
+  readonly unpinnedThreadKeys?: ReadonlySet<string> | undefined;
   readonly settledThreadKeys?: ReadonlySet<string>;
   readonly archivedThreadKeys?: ReadonlySet<string>;
 }
@@ -69,6 +74,41 @@ function threadKeyForItem(item: CommandPaletteActionItem): string {
     return `${item.threadRef.environmentId}:${item.threadRef.threadId}`;
   }
   return item.value.startsWith("thread:") ? item.value.slice("thread:".length) : item.value;
+}
+
+/**
+ * Returns true when a thread result is settled and its last interaction
+ * (`latestRun?.completedAt ?? updatedAt`) is older than 1 week (7 days) relative to `now`.
+ */
+export function isStaleSettledQuickSearchThread(
+  item: CommandPaletteActionItem,
+  now: number,
+  viewContext?: QuickThreadSearchViewContext,
+): boolean {
+  const isSettled =
+    item.threadSearch?.settled === true ||
+    (viewContext?.settledThreadKeys?.has(threadKeyForItem(item)) ?? false);
+  if (!isSettled) return false;
+  const lastInteractionMs =
+    item.lastInteractionAt !== undefined
+      ? item.lastInteractionAt === null
+        ? Number.NaN
+        : Date.parse(item.lastInteractionAt)
+      : (item.threadSearch?.activityAt ?? Number.NaN);
+  if (!Number.isFinite(lastInteractionMs)) return false;
+  return now - lastInteractionMs > QUICK_THREAD_SEARCH_STALE_SETTLED_MS;
+}
+
+function withQuickSearchDimming(
+  item: CommandPaletteActionItem,
+  now: number,
+  viewContext: QuickThreadSearchViewContext | undefined,
+): CommandPaletteActionItem {
+  const staleSettled = isStaleSettledQuickSearchThread(item, now, viewContext);
+  if (staleSettled) {
+    return item.staleSettled ? item : { ...item, staleSettled: true };
+  }
+  return item.staleSettled ? { ...item, staleSettled: false } : item;
 }
 
 function classifyThreadForView(
@@ -126,6 +166,7 @@ export function buildQuickThreadSearchGroups(
   const titleRangesByValue = new Map<string, ReadonlyArray<SearchRange>>();
   const viewItems = input.viewItems ?? [];
   const viewContext = input.viewContext;
+  const now = input.now ?? Date.now();
 
   if (normalizedQuery.length === 0) {
     const nonArchivedCandidates = input.threadItems.filter((item) => {
@@ -153,7 +194,8 @@ export function buildQuickThreadSearchGroups(
             (left.threadSearch ? threadRecentUse(left.threadSearch) : 0)
         );
       })
-      .slice(0, QUICK_THREAD_SEARCH_RECENT_LIMIT);
+      .slice(0, QUICK_THREAD_SEARCH_RECENT_LIMIT)
+      .map((item) => withQuickSearchDimming(item, now, viewContext));
 
     const groups: CommandPaletteGroup[] = [];
     if (recent.length > 0) {
@@ -174,7 +216,6 @@ export function buildQuickThreadSearchGroups(
     return { groups, titleRangesByValue };
   }
 
-  const now = input.now ?? Date.now();
   const matchedViews =
     viewItems.length === 0
       ? []
@@ -200,7 +241,20 @@ export function buildQuickThreadSearchGroups(
 
   const ranked = rankSearchItems(input.threadItems, (item, options) => {
     if (!item.threadSearch) return null;
-    const base = scoreThreadSearch(normalizedQuery, item.threadSearch, now, options);
+    const subject =
+      viewContext && viewContext.pinMode !== undefined && viewContext.pinMode !== "same_as_default"
+        ? (() => {
+            const pinnedInView = isThreadPinnedWithConfig(
+              item.threadSearch.pinned ? "pinned" : null,
+              threadKeyForItem(item),
+              viewContext,
+            );
+            return pinnedInView === item.threadSearch.pinned
+              ? item.threadSearch
+              : { ...item.threadSearch, pinned: pinnedInView };
+          })()
+        : item.threadSearch;
+    const base = scoreThreadSearch(normalizedQuery, subject, now, options);
     if (!base) return null;
     const classification = classifyThreadForView(item, viewContext);
     return {
@@ -229,12 +283,13 @@ export function buildQuickThreadSearchGroups(
     if (threadMatches.length >= QUICK_THREAD_SEARCH_TITLE_LIMIT) {
       break;
     }
+    const decoratedItem = withQuickSearchDimming(item, now, viewContext);
     if (match.ranges.length > 0) {
-      titleRangesByValue.set(item.value, match.ranges);
-      threadMatches.push(item);
+      titleRangesByValue.set(decoratedItem.value, match.ranges);
+      threadMatches.push(decoratedItem);
     } else {
       const matchHint = match.explain?.();
-      threadMatches.push(matchHint ? { ...item, matchHint } : item);
+      threadMatches.push(matchHint ? { ...decoratedItem, matchHint } : decoratedItem);
     }
   }
 
@@ -248,7 +303,8 @@ export function buildQuickThreadSearchGroups(
         Number(leftStatus.isPenalized) - Number(rightStatus.isPenalized) ||
         Number(leftStatus.outsideViewProject) - Number(rightStatus.outsideViewProject)
       );
-    });
+    })
+    .map((item) => withQuickSearchDimming(item, now, viewContext));
 
   const groups: CommandPaletteGroup[] = [];
   if (matchedViews.length > 0) {

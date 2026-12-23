@@ -17,6 +17,10 @@ import type {
   ProjectId,
   ScopedProjectRef,
   ThreadGroup,
+  ThreadViewGroupAssignment,
+  ThreadViewGroupMode,
+  ThreadViewMailboxSnooze,
+  ThreadViewPinMode,
   ThreadViewPinnedBehavior,
 } from "@t3tools/contracts";
 import {
@@ -64,6 +68,13 @@ import {
   threadWokeAt,
   type SnoozePreset,
 } from "./threadSettled.ts";
+import {
+  createThreadViewGroupLookup,
+  isThreadPinnedWithConfig,
+  orderThreadsByPreferredKeys,
+  projectThreadsWithGroupLookup,
+  resolvePartitionPinMode,
+} from "./threadViews.ts";
 import { resolveSettledThreadTimestamp, resolveThreadActivityTimestamp } from "./threadSort.ts";
 import {
   hasUnseenCompletion,
@@ -128,7 +139,14 @@ export function threadTitleDeadline(thread: EnvironmentThreadShell | null) {
   return grace === null ? null : grace + 1;
 }
 
-export function threadTitleActions(thread: EnvironmentThreadShell, now: string) {
+export function threadTitleActions(
+  thread: EnvironmentThreadShell,
+  now: string,
+  options?: {
+    readonly isPinned?: boolean;
+    readonly pinningEnabled?: boolean;
+  },
+) {
   if (
     thread.archivedAt !== null ||
     !isListedThreadLineage(thread.lineage) ||
@@ -139,8 +157,9 @@ export function threadTitleActions(thread: EnvironmentThreadShell, now: string) 
 
   const snoozed = effectiveSnoozed(thread, { now });
   if (snoozed && threadLimitRecoveryOwnsSnooze(thread, Date.parse(now))) return null;
+  const pinned = options?.isPinned ?? thread.pinnedAt != null;
   return {
-    pin: thread.pinnedAt == null ? "pinThread" : "unpinThread",
+    pin: options?.pinningEnabled === false ? null : pinned ? "unpinThread" : "pinThread",
     primary: snoozed
       ? "unsnoozeThread"
       : thread.settledOverride === "settled"
@@ -275,13 +294,14 @@ export function resolveThreadSwipeButtons(
   thread: Pick<EnvironmentThreadShell, "pinnedAt" | "latestRun" | "runtime" | "source">,
   canOperate: boolean,
   pinningSupported: boolean,
+  isPinned = thread.pinnedAt != null,
 ) {
   if (defaults.primary === "unsnooze" || hasDefaultThreadSwipes(preferences)) return defaults;
   function resolve(id: ThreadSwipePreferences["full"]) {
     if (id === "settle") return defaults.primary;
     if (id === "snooze") return defaults.secondary;
     if (!canOperate) return null;
-    if (id === "pin") return pinningSupported ? (thread.pinnedAt == null ? "pin" : "unpin") : null;
+    if (id === "pin") return pinningSupported ? (isPinned ? "unpin" : "pin") : null;
     if (id === "mark-unread" && !canMarkThreadUnread(thread)) return null;
     return id;
   }
@@ -441,26 +461,51 @@ export function getThreadListOrderedSection(input: {
   readonly now: string;
   readonly delegatedUnderParent?: ReadonlySet<string>;
   readonly queuedThreadKeys?: ReadonlySet<string>;
+  readonly pinMode?: ThreadViewPinMode;
+  readonly pinnedThreadKeys?: ReadonlySet<string> | null;
+  readonly unpinnedThreadKeys?: ReadonlySet<string>;
+  readonly pinnedThreadOrder?: ReadonlyArray<string>;
+  readonly groupMode?: ThreadViewGroupMode;
+  readonly viewThreadGroups?: ReadonlyArray<ThreadViewGroupAssignment>;
+  readonly ungroupedThreadKeys?: ReadonlySet<string>;
 }): EnvironmentThreadShell[] {
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
-  const visible = filterVisibleThreadListThreads(input.threads, {
+  const rawVisible = filterVisibleThreadListThreads(input.threads, {
     delegatedUnderParent: input.delegatedUnderParent,
   });
+  const visible =
+    input.groupMode && input.groupMode !== "same_as_default"
+      ? projectThreadsWithGroupLookup(
+          rawVisible,
+          createThreadViewGroupLookup({
+            groupMode: input.groupMode,
+            threadGroups: input.viewThreadGroups,
+            ungroupedThreadKeys: input.ungroupedThreadKeys,
+          }),
+        )
+      : rawVisible;
+  const pinMode = resolvePartitionPinMode(input);
   const threads = visible.filter((thread) => {
+    const key = `${thread.environmentId}:${thread.id}`;
     const snoozed = effectiveSnoozed(thread, { now: input.now });
-    const settled =
-      thread.settledOverride === "settled" &&
-      queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`) !== true;
+    const settled = thread.settledOverride === "settled" && queuedThreadKeys?.has(key) !== true;
     return (
-      resolveThreadListSection({ snoozed, settled, pinned: thread.pinnedAt != null }) ===
-      input.section
+      resolveThreadListSection({
+        snoozed,
+        settled,
+        pinned: isThreadPinnedWithConfig(thread.pinnedAt, key, input),
+      }) === input.section
     );
   });
   sortSectionsReusingLast ??= createMemoizedSectionThreadSorters<EnvironmentThreadShell>();
-  const ordered =
+  const baseOrdered =
     input.section === "pinned"
       ? sortSectionsReusingLast.pinned(threads)
       : sortSectionsReusingLast.active(threads, visible);
+  const ordered =
+    input.section === "pinned" && (pinMode === "separate" || pinMode === "inherit")
+      ? orderThreadsByPreferredKeys(baseOrdered, input.pinnedThreadOrder)
+      : baseOrdered;
   const pending =
     input.pendingOrder?.section === input.section
       ? reconcilePendingThreadOrder(input.pendingOrder, ordered)
@@ -660,6 +705,7 @@ export function resolveThreadGroupHeadingAction(input: {
   /** Every loaded thread shell. */
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly now: string;
+  readonly isPinned?: (thread: EnvironmentThreadShell) => boolean;
 }): ThreadGroupHeadingActionPlan {
   const { heading, action } = input;
   const byKey = new Map<string, EnvironmentThreadShell>(
@@ -678,7 +724,7 @@ export function resolveThreadGroupHeadingAction(input: {
         threads: threadGroupPinTargets(
           { section: heading.section, groupId: heading.group.id },
           members,
-          pinnedThreadsByGroup(input.threads),
+          pinnedThreadsByGroup(input.threads, input.isPinned),
         ),
       };
     case "settle":
@@ -1337,7 +1383,15 @@ export function buildThreadListItems(input: {
   readonly mailboxMode?: boolean;
   readonly hiddenThreadKeys?: ReadonlySet<string> | null;
   readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
+  readonly mailboxSnoozes?: ReadonlyArray<ThreadViewMailboxSnooze>;
   readonly pinnedBehavior?: ThreadViewPinnedBehavior;
+  readonly pinMode?: ThreadViewPinMode;
+  readonly pinnedThreadKeys?: ReadonlySet<string> | null;
+  readonly unpinnedThreadKeys?: ReadonlySet<string>;
+  readonly pinnedThreadOrder?: ReadonlyArray<string>;
+  readonly groupMode?: ThreadViewGroupMode;
+  readonly viewThreadGroups?: ReadonlyArray<ThreadViewGroupAssignment>;
+  readonly ungroupedThreadKeys?: ReadonlySet<string>;
   readonly notSettledShelfExpanded?: boolean;
   readonly hiddenShelfExpanded?: boolean;
   readonly projectFolders?: ThreadListProjectFolders | null;
@@ -1374,8 +1428,19 @@ export function buildThreadListItems(input: {
     (input.mailboxMode === true || input.workingShelfEnabled === true) && projectFolders === null;
   sortSettledThreadsReusingLast ??= createMemoizedSettledThreadSorter<EnvironmentThreadShell>();
   sortSectionsReusingLast ??= createMemoizedSectionThreadSorters<EnvironmentThreadShell>();
+  const effectiveThreads =
+    input.groupMode && input.groupMode !== "same_as_default"
+      ? projectThreadsWithGroupLookup(
+          input.threads,
+          createThreadViewGroupLookup({
+            groupMode: input.groupMode,
+            threadGroups: input.viewThreadGroups,
+            ungroupedThreadKeys: input.ungroupedThreadKeys,
+          }),
+        )
+      : input.threads;
   const partition = partitionThreadList({
-    threads: input.threads,
+    threads: effectiveThreads,
     now,
     environmentId: input.environmentId,
     scopedProjectKeys,
@@ -1385,7 +1450,12 @@ export function buildThreadListItems(input: {
     mailboxMode: input.mailboxMode,
     hiddenThreadKeys: input.hiddenThreadKeys,
     mailboxQueueDeferrals: input.mailboxQueueDeferrals,
+    mailboxSnoozes: input.mailboxSnoozes,
     pinnedBehavior: input.pinnedBehavior,
+    pinMode: input.pinMode,
+    pinnedThreadKeys: input.pinnedThreadKeys,
+    unpinnedThreadKeys: input.unpinnedThreadKeys,
+    pinnedThreadOrder: input.pinnedThreadOrder,
     sortActiveBySend: projectFolders !== null,
     isWorking: input.isWorking,
     inboxReturnAt: input.inboxReturnAt,
@@ -1490,7 +1560,7 @@ export function buildThreadListItems(input: {
 
   const items: ThreadListItem[] = [];
   const groupHeadings: ThreadListGroupHeadingPlacement[] = [];
-  const groupIcons = threadGroupIcons(input.threads);
+  const groupIcons = threadGroupIcons(effectiveThreads);
   const push = (
     section: ThreadListSection,
     listed: ReadonlyArray<EnvironmentThreadShell>,
@@ -1512,6 +1582,7 @@ export function buildThreadListItems(input: {
           });
     groupHeadings.push(...grouped.headings);
     for (const thread of grouped.threads) {
+      const threadKey = `${thread.environmentId}:${thread.id}`;
       items.push({
         thread,
         outline: grouped.outlines?.get(thread),
@@ -1519,7 +1590,7 @@ export function buildThreadListItems(input: {
         ...(thread.group && grouped.activeIds?.has(thread.group.id) ? { groupActive: true } : {}),
         ...shape,
         // A pinned group brings its unpinned members into Pinned.
-        pinned: shape.pinned && thread.pinnedAt != null,
+        pinned: shape.pinned && isThreadPinnedWithConfig(thread.pinnedAt, threadKey, input),
         wokeAt: shape.variant !== "slim" ? resolveThreadListWokeAt(thread, { now }) : null,
         isLast: false,
       });

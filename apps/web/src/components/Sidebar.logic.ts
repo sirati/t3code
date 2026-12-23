@@ -150,6 +150,7 @@ export function setFileDragActive(setActive: (active: boolean) => void, active: 
  */
 export function useSnoozeWakeClock(
   threads: ReadonlyArray<{ readonly snoozedUntil?: string | null | undefined }>,
+  extraWakeTimes?: ReadonlyArray<string | null | undefined>,
 ): number {
   const [clockMs, setClockMs] = React.useState(() => Date.now());
   const wakeTimes: number[] = [];
@@ -159,6 +160,14 @@ export function useSnoozeWakeClock(
     if (!(wakeAt > clockMs)) continue;
     wakeTimes.push(wakeAt);
     if (nextWakeAt === null || wakeAt < nextWakeAt) nextWakeAt = wakeAt;
+  }
+  if (extraWakeTimes) {
+    for (const iso of extraWakeTimes) {
+      const wakeAt = iso == null ? Number.NaN : Date.parse(iso);
+      if (!(wakeAt > clockMs)) continue;
+      wakeTimes.push(wakeAt);
+      if (nextWakeAt === null || wakeAt < nextWakeAt) nextWakeAt = wakeAt;
+    }
   }
   const woke = useDeadlinePassed(nextWakeAt);
   // Advancing to the latest wake that has passed skips every wake that elapsed
@@ -885,6 +894,16 @@ export function buildBulkTitleRegenerationContextMenuItem(
   };
 }
 
+export function buildBulkPinContextMenuItem(
+  input: {
+    unpinnedCount: number;
+  },
+  m: M,
+): ContextMenuItem<"pin"> | null {
+  if (input.unpinnedCount === 0) return null;
+  return { id: "pin", label: m(msg`Pin (${{ count: input.unpinnedCount }})`) };
+}
+
 export function buildBulkUnpinContextMenuItem(
   input: {
     pinnedCount: number;
@@ -893,6 +912,33 @@ export function buildBulkUnpinContextMenuItem(
 ): ContextMenuItem<"unpin"> | null {
   if (input.pinnedCount === 0) return null;
   return { id: "unpin", label: m(msg`Unpin (${{ count: input.pinnedCount }})`) };
+}
+
+export function buildBulkHideFromViewContextMenuItems(
+  input: {
+    unhiddenCount: number;
+    hiddenCount: number;
+  },
+  m: M,
+): ReadonlyArray<ContextMenuItem<"hide-from-view" | "unhide-from-view">> {
+  return [
+    ...(input.unhiddenCount > 0
+      ? [
+          {
+            id: "hide-from-view" as const,
+            label: m(msg`Hide from view (${{ count: input.unhiddenCount }})`),
+          },
+        ]
+      : []),
+    ...(input.hiddenCount > 0
+      ? [
+          {
+            id: "unhide-from-view" as const,
+            label: m(msg`Unhide from view (${{ count: input.hiddenCount }})`),
+          },
+        ]
+      : []),
+  ];
 }
 
 export interface ThreadStatusPill {

@@ -19,7 +19,12 @@ import {
   usageLimitContinuationChain,
   usageLimitRecoveryResetAt,
 } from "@t3tools/shared/orchestrationV2ThreadError";
-import { isListedThreadLineage, sameThreadGroup, threadIssueKeysEqual } from "@t3tools/contracts";
+import {
+  isListedThreadLineage,
+  isTurnCompletionVerifierThreadId,
+  sameThreadGroup,
+  threadIssueKeysEqual,
+} from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -45,6 +50,8 @@ import {
   type OrchestrationV2InternalCommand,
   type OrchestrationV2LimitRecoveryUpdate,
   type OrchestrationV2Notification,
+  type OrchestrationV2PlanArtifact,
+  type OrchestrationV2PlanStep,
   type OrchestrationV2ServerCommand,
   type ThreadPullRequestLink,
   type ThreadPullRequestWatch,
@@ -79,6 +86,8 @@ import {
   repositoryRewindCheckpoint,
   parseGoalCommand,
   orchestrationV2RunWorkStartedAt,
+  type PlanId,
+  ProviderDriverKind,
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderInteractionMode,
@@ -87,7 +96,6 @@ import {
   resolveProjectProviderInstanceEnabled,
   type ProviderSessionId,
   type ProviderThreadId,
-  type ProviderDriverKind,
   RunId,
   RUN_STOPPED_BY_USER_REASON,
   RuntimeMode,
@@ -553,6 +561,23 @@ export interface OrchestratorV2Shape {
     readonly requestedAt: DateTime.Utc;
     readonly requestedSequence: number;
   }) => Effect.Effect<"settled" | "superseded", OrchestratorV2Error>;
+  /** Replace or update a thread's active `todo_list` plan artifact on its latest run. */
+  readonly updateThreadTaskList: (input: {
+    readonly threadId: ThreadId;
+    readonly steps: ReadonlyArray<{
+      readonly id?: string | undefined;
+      readonly text: string;
+      readonly status: OrchestrationV2PlanStep["status"];
+    }>;
+    readonly explanation?: string | undefined;
+  }) => Effect.Effect<
+    {
+      readonly planId: PlanId;
+      readonly steps: ReadonlyArray<OrchestrationV2PlanStep>;
+      readonly status: "active" | "completed";
+    },
+    OrchestratorV2Error
+  >;
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
   ) => Stream.Stream<OrchestrationV2SearchThreadResult, OrchestratorV2Error>;
@@ -10755,8 +10780,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
     // The framing note goes in even when the parent has no activity after the fork point.
+    // Turn-completion verifier forks supply their own prompts and must not get side-chat Q&A framing.
     const sideChatContextHandoff =
-      !sideChatFork || pendingForkTransfer === undefined || sourceProjection === null
+      !sideChatFork ||
+      pendingForkTransfer === undefined ||
+      sourceProjection === null ||
+      isTurnCompletionVerifierThreadId(command.threadId)
         ? null
         : yield* contextHandoffService
             .prepareSideChatContext({
@@ -20769,6 +20798,132 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             expectedLatestRunId: input.expectedLatestRunId,
           });
           return "settled" as const;
+        }),
+      );
+    }),
+    updateThreadTaskList: Effect.fn("OrchestratorV2.updateThreadTaskList")(function (input) {
+      return threadDispatch.withLock(
+        input.threadId,
+        Effect.gen(function* () {
+          const mapError = (cause: unknown) =>
+            new OrchestratorProjectionError({ threadId: input.threadId, cause });
+          const records = yield* projectionStore
+            .getThreadRecords(input.threadId, ["runs", "plans", "providerThreads"])
+            .pipe(Effect.mapError(mapError));
+          if (records.thread.deletedAt !== null) {
+            return yield* new OrchestratorDispatchError({
+              commandId: CommandId.make(`system:task-list:${input.threadId}`),
+              commandType: "thread.task_list.update",
+              cause: `Thread ${input.threadId} was deleted.`,
+            });
+          }
+          const nonRolledBack = records.runs.filter((run) => run.status !== "rolled_back");
+          const latestRun = latestExecutedRun(nonRolledBack) ?? nonRolledBack.at(-1) ?? null;
+          if (latestRun === null) {
+            return yield* new OrchestratorDispatchError({
+              commandId: CommandId.make(`system:task-list:${input.threadId}`),
+              commandType: "thread.task_list.update",
+              cause: `Thread ${input.threadId} has no run to attach a task list to.`,
+            });
+          }
+          const usedStepIds = new Set<string>();
+          const normalizedSteps: Array<OrchestrationV2PlanStep> = [];
+          for (let index = 0; index < input.steps.length; index += 1) {
+            const rawStep = input.steps[index]!;
+            const text = rawStep.text.trim();
+            if (text.length === 0) continue;
+            let stepId = rawStep.id?.trim() || `step-${index + 1}`;
+            while (usedStepIds.has(stepId)) {
+              stepId = `${stepId}-${index + 1}`;
+            }
+            usedStepIds.add(stepId);
+            normalizedSteps.push({
+              id: stepId,
+              text,
+              status: rawStep.status,
+            });
+          }
+          if (normalizedSteps.length === 0) {
+            return yield* new OrchestratorDispatchError({
+              commandId: CommandId.make(`system:task-list:${input.threadId}`),
+              commandType: "thread.task_list.update",
+              cause: "Task list requires at least one non-empty step.",
+            });
+          }
+          const activeTodoLists = records.plans.filter(
+            (plan): plan is Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }> =>
+              plan.kind === "todo_list" && plan.status !== "superseded",
+          );
+          const existingForRun = activeTodoLists.findLast((plan) => plan.runId === latestRun.id);
+          const nodeId = existingForRun?.nodeId ?? latestRun.rootNodeId;
+          if (nodeId === null) {
+            return yield* new OrchestratorDispatchError({
+              commandId: CommandId.make(`system:task-list:${input.threadId}`),
+              commandType: "thread.task_list.update",
+              cause: `Thread ${input.threadId} run ${latestRun.id} has no root node to attach a task list to.`,
+            });
+          }
+          const driver =
+            records.providerThreads.find((pt) => pt.id === latestRun.providerThreadId)?.driver ??
+            records.providerThreads.at(-1)?.driver ??
+            (yield* providerAdapters.get(latestRun.providerInstanceId).pipe(
+              Effect.map((adapter) => adapter.driver),
+              Effect.orElseSucceed(() => ProviderDriverKind.make("codex")),
+            ));
+          const planId =
+            existingForRun?.id ??
+            (yield* idAllocator.allocate
+              .plan({
+                threadId: input.threadId,
+                runId: latestRun.id,
+                driver,
+              })
+              .pipe(Effect.mapError(mapError)));
+          const now = yield* DateTime.now;
+          const nextStatus: "active" | "completed" = normalizedSteps.every(
+            (step) => step.status === "completed",
+          )
+            ? "completed"
+            : "active";
+          const nextPlan: Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }> = {
+            id: planId,
+            threadId: input.threadId,
+            runId: latestRun.id,
+            nodeId,
+            kind: "todo_list",
+            status: nextStatus,
+            steps: normalizedSteps,
+            ...(input.explanation === undefined ? {} : { explanation: input.explanation }),
+            reportedByRunId: latestRun.id,
+          };
+          const eventsToWrite: Array<Omit<OrchestrationV2DomainEvent, "id">> = [];
+          for (const previous of activeTodoLists) {
+            if (previous.id === planId) continue;
+            eventsToWrite.push({
+              type: "plan.updated",
+              threadId: input.threadId,
+              ...(previous.runId === null ? {} : { runId: previous.runId }),
+              nodeId: previous.nodeId,
+              providerInstanceId: latestRun.providerInstanceId,
+              occurredAt: now,
+              payload: { ...previous, status: "superseded" },
+            });
+          }
+          eventsToWrite.push({
+            type: "plan.updated",
+            threadId: input.threadId,
+            runId: latestRun.id,
+            nodeId: nextPlan.nodeId,
+            providerInstanceId: latestRun.providerInstanceId,
+            occurredAt: now,
+            payload: nextPlan,
+          });
+          yield* writeSystemEvents(eventsToWrite).pipe(Effect.mapError(mapError));
+          return {
+            planId,
+            steps: normalizedSteps,
+            status: nextStatus,
+          };
         }),
       );
     }),

@@ -403,3 +403,23 @@ it.each(["chatgpt", "openai"])(
     expect(settings.speechCorrectionWord).toBe("correct");
   },
 );
+
+describe("ServerSettings turnCompletionVerifier", () => {
+  it("defaults turnCompletionVerifier safely", () => {
+    const decoded = Schema.decodeUnknownSync(ServerSettings)({});
+    expect(decoded.turnCompletionVerifier).toEqual({
+      enabled: false,
+      maxFollowUps: 2,
+      maxContinuationsPerUserTurn: 5,
+    });
+  });
+
+  it("decodes partial patches for turnCompletionVerifier", () => {
+    const patch = Schema.decodeUnknownSync(ServerSettingsPatch)({
+      turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
+    });
+    expect(patch).toEqual({
+      turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
+    });
+  });
+});

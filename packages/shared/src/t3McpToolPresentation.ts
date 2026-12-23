@@ -472,6 +472,15 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Import", "Importing", "Imported", "a thread from another environment"],
     "thread-create",
   ),
+  t3_verifier_done: tool(["Confirm", "Confirming", "Confirmed", "turn completion"], "thread-read"),
+  t3_verifier_update_task_list: tool(
+    ["Update", "Updating", "Updated", "parent thread task list"],
+    "thread-update",
+  ),
+  t3_verifier_message_parent: tool(
+    ["Send", "Sending", "Sent", "follow-up to parent thread"],
+    "thread-send",
+  ),
   t3_project_list: tool(["List", "Listing", "Listed", "projects"], "project-list"),
   t3_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),
   t3_project_create: tool(["Register", "Registering", "Registered", "a project"], "project-create"),

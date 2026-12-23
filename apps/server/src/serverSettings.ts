@@ -22,6 +22,8 @@ import {
   type ManagedPolicySummary,
   globalIdleCompaction,
   isSecretReference,
+  normalizeMailboxQueueDeferrals,
+  normalizeThreadViews,
   type SecretReference,
   withIdleCompaction,
 } from "@t3tools/contracts";
@@ -162,6 +164,11 @@ const normalizeServerSettings = (
   encodeServerSettings(settings).pipe(
     Effect.flatMap(decodeServerSettings),
     Effect.map(normalizeProviderInstances),
+    Effect.map((next) => ({
+      ...next,
+      threadViews: normalizeThreadViews(next.threadViews),
+      mailboxQueueDeferrals: normalizeMailboxQueueDeferrals(next.mailboxQueueDeferrals),
+    })),
     Effect.map((next) => withIdleCompaction(next, globalIdleCompaction(next))),
     Effect.map((next) => ({ ...next, ...deriveLegacyProjectOverrides(next) })),
     Effect.mapError(

@@ -1,5 +1,8 @@
 import { useGT, useMessages } from "gt-react-native";
+import { Pressable } from "react-native";
+import { SymbolView } from "../../../components/ui/AppSymbol";
 import { useActiveNewTask } from "../../../state/active-new-task";
+import { openThreadViewSwitcher } from "../../../state/threadViews";
 import { selectedNavigationTab, visibleNavigationTabs } from "./navigation-tab-order";
 import { Toolbar } from "../../../components/ui/Toolbar";
 import { useControlTheme } from "../../../components/ui/useControlTheme";
@@ -33,22 +36,47 @@ export function WorkspaceTabToolbarButtons() {
   const selectedTint = useControlTheme().colors["--color-primary"];
   return (
     <>
-      {visibleNavigationTabs(order, hidden).map((tab) => (
-        <Toolbar.Button
-          key={tab}
-          identifier={`workspace-tab-${tab}`}
-          accessibilityLabel={m(WORKSPACE_TAB_LABELS[tab])}
-          icon={
-            tab === "pullRequests"
-              ? { type: "image", source: PULL_REQUEST_ICON, tinted: true }
-              : tab === "issues"
-                ? { type: "image", source: ISSUE_ICON, tinted: true }
-                : NAVIGATION_TAB_ICONS[tab]
-          }
-          tintColor={selected === tab ? selectedTint : undefined}
-          onPress={() => selectTab(tab)}
-        />
-      ))}
+      {visibleNavigationTabs(order, hidden).map((tab) =>
+        tab === "threads" ? (
+          <Toolbar.Custom key={tab}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={m(WORKSPACE_TAB_LABELS[tab])}
+              accessibilityHint={gt`Long-press to switch thread views`}
+              onPress={() => selectTab(tab)}
+              onLongPress={openThreadViewSwitcher}
+              delayLongPress={350}
+              style={{
+                minWidth: 36,
+                minHeight: 36,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <SymbolView
+                name={NAVIGATION_TAB_ICONS[tab]}
+                size={20}
+                tintColor={selected === tab ? selectedTint : undefined}
+              />
+            </Pressable>
+          </Toolbar.Custom>
+        ) : (
+          <Toolbar.Button
+            key={tab}
+            identifier={`workspace-tab-${tab}`}
+            accessibilityLabel={m(WORKSPACE_TAB_LABELS[tab])}
+            icon={
+              tab === "pullRequests"
+                ? { type: "image", source: PULL_REQUEST_ICON, tinted: true }
+                : tab === "issues"
+                  ? { type: "image", source: ISSUE_ICON, tinted: true }
+                  : NAVIGATION_TAB_ICONS[tab]
+            }
+            tintColor={selected === tab ? selectedTint : undefined}
+            onPress={() => selectTab(tab)}
+          />
+        ),
+      )}
       <Toolbar.Button
         identifier="workspace-tab-settings"
         accessibilityLabel={gt`Settings`}

@@ -31,6 +31,50 @@ import type { Dispatch, RefObject, SetStateAction } from "react";
 const continueListForEnter = (value: string, start: number, end: number) =>
   start === end ? listContinuationForEnter(value, start) : null;
 
+export type MailboxEmptyComposerAction = "defer" | "mark-read";
+
+/**
+ * Mailbox empty-composer keyboard shortcuts:
+ * - Enter: keep thread unread and move it to the back of the mail queue across all views.
+ * - Cmd+Enter (macOS) / Ctrl+Enter (non-macOS): mark thread read and remove it from the queue.
+ */
+export function resolveMailboxEmptyComposerAction(input: {
+  readonly key: string;
+  readonly event: Pick<
+    KeyboardEvent,
+    "metaKey" | "ctrlKey" | "shiftKey" | "altKey" | "isComposing" | "keyCode" | "repeat"
+  >;
+  readonly mailboxMode: boolean;
+  readonly routeKind: ChatComposerProps["routeKind"];
+  readonly isLiteralPendingAnswer: boolean;
+  readonly menuIsActive: boolean;
+  readonly isComposerEmpty: boolean;
+  readonly isMac: boolean;
+}): MailboxEmptyComposerAction | null {
+  if (
+    !input.mailboxMode ||
+    input.routeKind === "draft" ||
+    input.isLiteralPendingAnswer ||
+    input.menuIsActive ||
+    !input.isComposerEmpty ||
+    input.key !== "Enter" ||
+    input.event.isComposing ||
+    input.event.keyCode === 229 ||
+    input.event.repeat ||
+    input.event.shiftKey ||
+    input.event.altKey
+  ) {
+    return null;
+  }
+  if (!input.event.metaKey && !input.event.ctrlKey) {
+    return "defer";
+  }
+  const isMarkReadModifier = input.isMac
+    ? input.event.metaKey && !input.event.ctrlKey
+    : input.event.ctrlKey && !input.event.metaKey;
+  return isMarkReadModifier ? "mark-read" : null;
+}
+
 /**
  * The composer's key handling inside the editor: send shortcuts, the slash/mention menu,
  * prompt history on ArrowUp/ArrowDown, plan-mode toggle, accepting prompt suggestions, and list continuation.
@@ -94,6 +138,11 @@ export function composerCommandKeyHandler(input: {
   /** Predicted next prompt that Tab or ArrowRight fills into an empty composer; Escape dismisses it. */
   readonly promptSuggestion: string | null;
   readonly dismissPromptSuggestion: () => void;
+  readonly mailboxMode?: boolean;
+  readonly isComposerEmpty?: boolean;
+  readonly isMac?: boolean;
+  readonly onMailboxDefer?: () => void;
+  readonly onMailboxMarkRead?: () => void;
 }) {
   const {
     keybindings,
@@ -131,6 +180,11 @@ export function composerCommandKeyHandler(input: {
     submitComposer,
     promptSuggestion,
     dismissPromptSuggestion,
+    mailboxMode = false,
+    isComposerEmpty = false,
+    isMac = false,
+    onMailboxDefer,
+    onMailboxMarkRead,
   } = input;
 
   // The composer persists across threads. A recall from thread A must not
@@ -317,6 +371,24 @@ export function composerCommandKeyHandler(input: {
     }
     if ((key === "ArrowUp" || key === "ArrowDown") && submissionIntent === null) {
       return navigatePromptHistory(key === "ArrowUp" ? "backward" : "forward", event);
+    }
+    const mailboxAction = resolveMailboxEmptyComposerAction({
+      key,
+      event,
+      mailboxMode,
+      routeKind,
+      isLiteralPendingAnswer,
+      menuIsActive,
+      isComposerEmpty,
+      isMac,
+    });
+    if (mailboxAction === "defer" && onMailboxDefer) {
+      onMailboxDefer();
+      return true;
+    }
+    if (mailboxAction === "mark-read" && onMailboxMarkRead) {
+      onMailboxMarkRead();
+      return true;
     }
     if (submissionIntent) {
       submitComposer(

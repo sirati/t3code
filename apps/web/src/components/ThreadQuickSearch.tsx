@@ -1,19 +1,34 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { presentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  threadViewHiddenKeysSet,
+  threadViewProjectKeysSet,
+} from "@t3tools/client-runtime/state/thread-list";
+import { threadSearchSubject } from "@t3tools/client-runtime/state/thread-search";
 import { splitSearchText, type SearchRange } from "@t3tools/shared/paletteSearch";
 import type { LegendListRef } from "@legendapp/list/react";
 import { useAtomValue } from "@effect/atom-react";
+import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
+import { ArchiveIcon, InboxIcon, LayersIcon } from "lucide-react";
 import { useDeferredValue, useRef, useState, type KeyboardEvent } from "react";
 
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { useThreadViews } from "../hooks/useThreadViews";
+import { useArchivedThreadSnapshots } from "../lib/archivedThreadsState";
+import { useConnectedEnvironmentIds } from "../state/environments";
 import { primaryServerKeybindingsAtom } from "../state/server";
+import { buildThreadRouteParams } from "../threadRoutes";
 import {
   buildCommandPaletteRows,
   findHighlightedCommandPaletteItem,
+  ITEM_ICON_CLASS,
   type CommandPaletteActionItem,
   type CommandPaletteSubmenuItem,
 } from "./CommandPalette.logic";
 import { CommandPaletteContent } from "./CommandPaletteContent";
+import { useProjectLookups } from "./CommandPaletteLookups";
 import {
   CommandPaletteVirtualizedResults,
   scrollCommandPaletteRowIntoView,
@@ -22,7 +37,10 @@ import {
   CommandPaletteThreadQueryContext,
   useCommandPaletteThreadItems,
 } from "./CommandPaletteThreadItems";
-import { buildQuickThreadSearchGroups } from "./ThreadQuickSearch.logic";
+import {
+  buildQuickThreadSearchGroups,
+  buildQuickThreadSearchViewItems,
+} from "./ThreadQuickSearch.logic";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 
 interface ThreadQuickSearchProps {
@@ -55,7 +73,15 @@ export function ThreadQuickSearch(props: ThreadQuickSearchProps) {
   const [interactedSearchQuery, setInteractedSearchQuery] = useState<string | null>(null);
   const resultListRef = useRef<LegendListRef | null>(null);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const navigate = useNavigate();
   const { activeThread } = useHandleNewThread();
+  const { views, activeView, selectView } = useThreadViews();
+  const connectedEnvironmentIds = useConnectedEnvironmentIds();
+  const { projectByKey } = useProjectLookups();
+  const isSearchingQuery = deferredQuery.trim().length > 0;
+  const archivedSnapshots = useArchivedThreadSnapshots(
+    isSearchingQuery ? connectedEnvironmentIds : [],
+  );
 
   const [previousQuery, setPreviousQuery] = useState(deferredQuery);
   if (previousQuery !== deferredQuery) {
@@ -77,10 +103,68 @@ export function ThreadQuickSearch(props: ThreadQuickSearchProps) {
     ? `thread:${activeThread.environmentId}:${activeThread.id}`
     : null;
 
+  const archivedThreadItems: CommandPaletteActionItem[] = isSearchingQuery
+    ? archivedSnapshots.snapshots.flatMap(({ environmentId, snapshot }) =>
+        snapshot.threads.map((rawThread): CommandPaletteActionItem => {
+          const shell = presentThreadShell(environmentId, rawThread);
+          const projectKey = `${environmentId}:${shell.projectId}`;
+          const project = projectByKey.get(projectKey);
+          const projectTitle = project?.isScratch ? null : (project?.title ?? null);
+          return {
+            kind: "action",
+            value: `thread:${environmentId}:${shell.id}`,
+            threadRef: { environmentId, threadId: shell.id },
+            projectKey,
+            archived: true,
+            title: shell.title,
+            description: projectTitle ? `${projectTitle} · ${gt`Archived`}` : gt`Archived`,
+            descriptionBelow: true,
+            searchTerms: [shell.title],
+            threadSearch: threadSearchSubject(shell, projectTitle, null),
+            icon: <ArchiveIcon className={ITEM_ICON_CLASS} />,
+            run: async () => {
+              await navigate({
+                to: "/$environmentId/$threadId",
+                params: buildThreadRouteParams(scopeThreadRef(environmentId, shell.id)),
+              });
+            },
+          };
+        }),
+      )
+    : [];
+
+  const liveValues = new Set(threadItems.map((item) => item.value));
+  const combinedThreadItems =
+    archivedThreadItems.length === 0
+      ? threadItems
+      : [...threadItems, ...archivedThreadItems.filter((item) => !liveValues.has(item.value))];
+
+  const viewItems = buildQuickThreadSearchViewItems(
+    {
+      views,
+      activeViewId: activeView.id,
+      renderIcon: (view) =>
+        view.mode === "mailbox" ? (
+          <InboxIcon className={ITEM_ICON_CLASS} />
+        ) : (
+          <LayersIcon className={ITEM_ICON_CLASS} />
+        ),
+      onSelectView: (viewId) => {
+        selectView(viewId);
+      },
+    },
+    messages,
+  );
+
   const { groups: rawGroups, titleRangesByValue } = buildQuickThreadSearchGroups(
     {
-      threadItems,
+      threadItems: combinedThreadItems,
       threadMessageItems,
+      viewItems,
+      viewContext: {
+        projectKeys: threadViewProjectKeysSet(activeView),
+        hiddenThreadKeys: threadViewHiddenKeysSet(activeView),
+      },
       query: deferredQuery,
       activeThreadValue,
       now,
@@ -89,7 +173,7 @@ export function ThreadQuickSearch(props: ThreadQuickSearchProps) {
   );
 
   const displayedGroups = rawGroups.map((group) => {
-    if (group.value !== "threads-search") return group;
+    if (group.value !== "threads-search" && group.value !== "views") return group;
     return {
       ...group,
       items: group.items.map((item) => {

@@ -55,6 +55,7 @@ import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspace
 import { WorkspaceListEmptyDetail } from "../layout/workspace/WorkspaceListEmptyDetail";
 import { WorkspaceListHeader } from "../layout/workspace/WorkspaceListHeader";
 import { buildHomeListFilterMenuItems, homeListFilterEnvironments } from "./home-list-filter-menu";
+import { openThreadViewSwitcher, useMobileThreadViews } from "../../state/threadViews";
 
 export function HomeRouteScreen() {
   const gt = useGT();
@@ -135,6 +136,12 @@ export function HomeRouteScreen() {
     regenerateThreadTitle,
     unsettleThread,
   } = threadListActions;
+  const {
+    views: threadViews,
+    activeView: activeThreadView,
+    isDefaultView: isDefaultThreadView,
+    selectView: selectThreadView,
+  } = useMobileThreadViews();
   const pendingTasks = usePendingNewTasks();
   const { openPendingTask, confirmDeletePendingTask } =
     usePendingTaskListActions(selectThreadRoute);
@@ -217,11 +224,20 @@ export function HomeRouteScreen() {
           accessibilityLabel: gt`Search threads`,
         }}
         filter={{
-          customized: selectedEnvironmentId !== null || selectedProjectKey !== null,
+          customized:
+            selectedEnvironmentId !== null || selectedProjectKey !== null || !isDefaultThreadView,
           items: buildHomeListFilterMenuItems(
             {
               environments,
               projects: projectFilterOptions,
+              views: threadViews.map((view) => ({
+                id: view.id,
+                name: view.name,
+                mailbox: view.mode === "mailbox",
+              })),
+              activeViewId: activeThreadView.id,
+              onSelectView: selectThreadView,
+              onManageViews: openThreadViewSwitcher,
               selectedEnvironmentId,
               selectedProjectKey,
               onEnvironmentChange: setSelectedEnvironmentId,

@@ -415,6 +415,16 @@ import { ComposerControlsBar } from "./ComposerControlsBar";
 import { composerCommandKeyHandler } from "./composerCommandKey";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
+import { useThreadViews } from "../../hooks/useThreadViews";
+import { useMarkThreadVisited } from "../../hooks/useThreadActions";
+import { planAdvanceToNextMailboxThread } from "../../advanceToNextThread";
+import { useUiStateStore } from "../../uiStateStore";
+import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import { environmentThreadDetails } from "../../state/threads";
+import {
+  findLastUserMessageAnchor,
+  type MailboxUserMessageAnchor,
+} from "./MailboxWorkingReminderBanner";
 
 function consumePasteAsTextShortcut(deadline: { current: number }): boolean {
   const armed = Date.now() <= deadline.current;
@@ -535,6 +545,7 @@ export interface ChatComposerProps {
   activeThread: Thread | undefined;
   activeThreadRuns: ReadonlyArray<OrchestrationV2Run>;
   readPromptHistory: () => ComposerPromptHistory;
+  readLastUserMessageForMailbox?: (() => MailboxUserMessageAnchor | null) | undefined;
   forceExpandedOnMobile: boolean;
   projectSelectionRequired: boolean;
 
@@ -854,6 +865,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     supportsQuestionAttachments,
   });
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const { isMailboxMode, deferThreadInMailbox, clearThreadDeferral } = useThreadViews();
+  const markThreadVisited = useMarkThreadVisited();
   const composerDraftTargetKey = composerTargetKey(composerDraftTarget);
   const {
     heldRequestIds,
@@ -3307,6 +3320,63 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       composerEditorRef.current?.isCaretOnVisualEdge(edge) === true,
   );
 
+  const isComposerEmptyForMailbox =
+    promptRef.current.trim().length === 0 &&
+    composerImagesRef.current.length === 0 &&
+    composerFilesRef.current.length === 0 &&
+    composerTerminalContextsRef.current.length === 0 &&
+    composerPreviewAnnotations.length === 0 &&
+    composerReviewComments.length === 0 &&
+    (editingQueuedAttachments?.length ?? 0) === 0;
+
+  const advanceMailboxFromComposer = () => {
+    const advance = planAdvanceToNextMailboxThread(routeThreadRef);
+    if (advance) {
+      advance();
+      return;
+    }
+    void navigate({ to: "/" });
+  };
+
+  const handleMailboxDefer = () => {
+    const shell = readThreadShell(routeThreadRef);
+    const threadIsWorking =
+      phase === "running" || phase === "connecting" || (shell !== null && isThreadWorking(shell));
+    const lastUserMessage = threadIsWorking
+      ? (props.readLastUserMessageForMailbox?.() ??
+        findLastUserMessageAnchor({
+          visibleTurnItems: appAtomRegistry.get(
+            environmentThreadDetails.quietVisibleTurnItemsAtom(routeThreadRef),
+          ),
+        }))
+      : null;
+    deferThreadInMailbox(
+      {
+        environmentId: routeThreadRef.environmentId,
+        id: routeThreadRef.threadId,
+        latestRun: shell?.latestRun ?? activeThread?.latestRun ?? null,
+      },
+      undefined,
+      threadIsWorking
+        ? {
+            requeuedWhileWorking: true,
+            anchorMessageId: lastUserMessage?.id ?? null,
+            anchorMessageText: lastUserMessage?.text ?? null,
+          }
+        : undefined,
+    );
+    advanceMailboxFromComposer();
+  };
+
+  const handleMailboxMarkRead = () => {
+    const nowIso = new Date().toISOString();
+    const threadKey = scopedThreadKey(routeThreadRef);
+    markThreadVisited(routeThreadRef, nowIso);
+    useUiStateStore.getState().markThreadVisited(threadKey, nowIso);
+    clearThreadDeferral(threadKey);
+    advanceMailboxFromComposer();
+  };
+
   const onComposerCommandKey = (key: string, event: KeyboardEvent, isTaskItem?: boolean) => {
     if (key === "Escape" && composerSendHeld && !event.isComposing) {
       cancelHeldSend();
@@ -3357,6 +3427,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }),
       promptSuggestion: offeredPromptSuggestion,
       dismissPromptSuggestion,
+      mailboxMode: isMailboxMode,
+      isComposerEmpty: isComposerEmptyForMailbox,
+      isMac: isMacPlatform(navigator.platform),
+      onMailboxDefer: handleMailboxDefer,
+      onMailboxMarkRead: handleMailboxMarkRead,
     })(key, event, isTaskItem);
   };
 

@@ -12201,6 +12201,28 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 threadInput.runtimePolicy?.cwd,
                 threadInput.runtimePolicy,
               );
+              if (
+                threadConfig.proxyProvider !== undefined &&
+                pinStore.getPinnedAccount(threadInput.targetThreadId) === undefined
+              ) {
+                const sourceAppThreadId = threadInput.sourceProviderThread.appThreadId;
+                const inheritedAccount =
+                  (sourceAppThreadId === null
+                    ? undefined
+                    : yield* pinStore
+                        .resolveBoundAccount(sourceAppThreadId)
+                        .pipe(Effect.orElseSucceed(() => undefined))) ??
+                  sanitizeAntigravityRelayPinAccount(
+                    threadInput.sourceProviderThread.nativeMetadata?.cliproxyServingAccountId,
+                  ) ??
+                  (sourceAppThreadId === null
+                    ? undefined
+                    : pinStore.getPinnedAccount(sourceAppThreadId)) ??
+                  (yield* lookupCodexSessionAffinity(threadId, threadConfig.proxyProvider.baseUrl));
+                if (inheritedAccount !== undefined) {
+                  pinStore.pinThreadAccount(threadInput.targetThreadId, inheritedAccount);
+                }
+              }
               const mcpServerNames = threadConfig.mcpServerNames;
               const forkBackgroundCompaction = yield* backgroundCompactionEnabled;
               const mcpSession = yield* mcpSessions.read(threadInput.targetThreadId);

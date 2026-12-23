@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Synchronous deterministic UUIDv5 derivation for Antigravity relay instance affinity.
+import * as NodeCrypto from "node:crypto";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's symlink has no type argument, and Windows needs a junction to link without elevation.
 import * as NodeFSP from "node:fs/promises";
 
@@ -94,6 +96,27 @@ export function sanitizeAntigravityRelayInstance(
     return undefined;
   }
   return ANTIGRAVITY_RELAY_INSTANCE_PATTERN.test(trimmed) ? trimmed : undefined;
+}
+
+const ANTIGRAVITY_RELAY_INSTANCE_NAMESPACE = new Uint8Array([
+  0x3b, 0x9c, 0x4e, 0x1a, 0x72, 0xd8, 0x45, 0x0f, 0x9e, 0x63, 0xa1, 0x4c, 0x87, 0x2b, 0x5d, 0x19,
+]);
+
+/** Derives a deterministic UUIDv5 relay instance ID for a resumed Antigravity session without persisted metadata. */
+export function deriveAntigravityRelayInstanceId(
+  sessionId: string | null | undefined,
+): string | undefined {
+  const safeSessionId = sanitizeCliproxySessionId(sessionId);
+  if (safeSessionId === undefined) return undefined;
+  const hash = NodeCrypto.createHash("sha1")
+    .update(ANTIGRAVITY_RELAY_INSTANCE_NAMESPACE)
+    .update(safeSessionId, "utf8")
+    .digest();
+  const bytes = Uint8Array.from(hash.subarray(0, 16));
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Hex.encode(bytes);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 export function sanitizeAntigravityRelayPinAccount(

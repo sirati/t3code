@@ -1426,6 +1426,10 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   claudeDeliveredAppContext: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /** Whether this native session has already received the async terminal inbox instruction. */
   asyncInboxPromptInjected: Schema.optional(Schema.Literal(true)),
+  /** Stable CLIProxyAPI relay instance ID bound to this native session (Antigravity `/agy/<instance>`). */
+  cliproxyRelayInstanceId: Schema.optional(TrimmedNonEmptyString),
+  /** Last known CLIProxyAPI serving account ID for soft account affinity across respawns and forks. */
+  cliproxyServingAccountId: Schema.optional(TrimmedNonEmptyString),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;

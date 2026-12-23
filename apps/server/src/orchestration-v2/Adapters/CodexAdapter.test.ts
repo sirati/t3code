@@ -8936,4 +8936,129 @@ describe("CodexAdapter CLIProxy soft-account affinity", () => {
         );
       }).pipe(Effect.provide(layerAdapterTest)),
   );
+
+  it.effect(
+    "inherits parent serving account automatically on unpinned proxy thread/fork and skips direct OpenAI forks",
+    () =>
+      Effect.gen(function* () {
+        const pinStore = makeCliproxyAccountPinStore();
+        const forkThreadId = ThreadId.make("thread-codex-unpinned-fork");
+        const affinityCalls: Array<{
+          readonly sessionId: string;
+          readonly provider: string;
+          readonly endpointUrl?: string | undefined;
+        }> = [];
+        const affinityLayer = Layer.mergeAll(
+          Layer.succeed(CliproxyAccountPinStore, pinStore),
+          Layer.succeed(CliproxySessionAffinityLookup, {
+            lookupSessionAffinity: (input) => {
+              affinityCalls.push(input);
+              return Effect.succeed(`auth-inherited-${input.sessionId}`);
+            },
+          }),
+        );
+
+        // Notice: forkThreadId is NOT pre-pinned in pinStore.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* openCodexHarness({
+              scenario: "codex-cliproxy-unpinned-fork",
+              client: {
+                onRequest: (method, _params, _ctrl, fallback) =>
+                  method === "config/read"
+                    ? Effect.succeed({
+                        config: {
+                          model_provider: "cliproxy",
+                          model_providers: {
+                            cliproxy: {
+                              base_url: "http://127.0.0.1:8317/v1",
+                              http_headers: { "X-Org-Header": "preserve-me" },
+                            },
+                          },
+                        },
+                        origins: {},
+                      })
+                    : fallback(),
+              },
+            });
+            const sourceProviderThread = h.thread!.currentProviderThread();
+            const sourceNativeId = sourceProviderThread.nativeThreadRef?.nativeId;
+            assert.isString(sourceNativeId);
+            if (typeof sourceNativeId !== "string") return;
+
+            const forked = yield* h.harness.session.forkThread({
+              sourceProviderThread,
+              targetThreadId: forkThreadId,
+            });
+            const expectedAccount = `auth-inherited-${sourceNativeId}`;
+            assert.equal(pinStore.getPinnedAccount(forkThreadId), expectedAccount);
+            const forkReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/fork");
+            const forkConfig = (forkReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.deepEqual(forkConfig?.["model_providers.cliproxy.http_headers"], {
+              "X-Org-Header": "preserve-me",
+              [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: expectedAccount,
+              [CLIPROXY_PARENT_SESSION_ID_HEADER]: sourceNativeId,
+            });
+
+            yield* h.harness.session.resumeThread({
+              threadId: forkThreadId,
+              providerThread: forked,
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            });
+            const resumeReq = h.controller
+              .requests()
+              .findLast((request) => request.method === "thread/resume");
+            const resumeConfig = (
+              resumeReq?.params as { readonly config?: Record<string, unknown> }
+            )?.config;
+            assert.deepEqual(resumeConfig?.["model_providers.cliproxy.http_headers"], {
+              "X-Org-Header": "preserve-me",
+              [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: expectedAccount,
+              [CLIPROXY_PARENT_SESSION_ID_HEADER]: sourceNativeId,
+            });
+          }).pipe(Effect.provide(affinityLayer)),
+        );
+        assert.isAtLeast(affinityCalls.length, 1);
+
+        // Native OpenAI fork does not resolve affinity or inject CLIProxy headers.
+        const callsBeforeDirect = affinityCalls.length;
+        const directForkThreadId = ThreadId.make("thread-codex-direct-fork");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* openCodexHarness({
+              scenario: "codex-direct-unpinned-fork",
+              client: {
+                onRequest: (method, _params, _ctrl, fallback) =>
+                  method === "config/read"
+                    ? Effect.succeed({
+                        config: {
+                          model_provider: "openai",
+                          openai_base_url: "https://api.openai.com/v1",
+                        },
+                        origins: {},
+                      })
+                    : fallback(),
+              },
+            });
+            const sourceProviderThread = h.thread!.currentProviderThread();
+            yield* h.harness.session.forkThread({
+              sourceProviderThread,
+              targetThreadId: directForkThreadId,
+            });
+            assert.isUndefined(pinStore.getPinnedAccount(directForkThreadId));
+            const forkReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/fork");
+            const forkConfig = (forkReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.isUndefined(forkConfig?.["model_providers.openai.http_headers"]);
+            assert.equal(affinityCalls.length, callsBeforeDirect);
+          }).pipe(Effect.provide(affinityLayer)),
+        );
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
 });

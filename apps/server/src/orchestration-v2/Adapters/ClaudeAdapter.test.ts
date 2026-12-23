@@ -12285,5 +12285,132 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
           );
         }).pipe(Effect.provide(layerAdapterTest)),
     );
+
+    it.effect(
+      "inherits parent serving account automatically on unpinned proxy forks and skips direct Anthropic forks",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-claude-unpinned-parent");
+          const forkThreadId = ThreadId.make("thread-claude-unpinned-fork");
+          const seenForkEnvs: Array<string | undefined> = [];
+          const affinityCalls: Array<{
+            readonly sessionId: string;
+            readonly provider: string;
+            readonly endpointUrl?: string | undefined;
+          }> = [];
+          const affinityLayer = Layer.mergeAll(
+            Layer.succeed(CliproxyAccountPinStore, pinStore),
+            Layer.succeed(CliproxySessionAffinityLookup, {
+              lookupSessionAffinity: (input) => {
+                affinityCalls.push(input);
+                return Effect.succeed(
+                  input.sessionId === NATIVE_SESSION ? "auth-claude-inherited-9" : undefined,
+                );
+              },
+            }),
+          );
+
+          // Notice: forkThreadId is NOT pre-pinned in pinStore (mirrors t3_thread_transfer fork after restart).
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId,
+                environment: {
+                  ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
+                  ANTHROPIC_CUSTOM_HEADERS: "X-Custom-Header: keep-me",
+                },
+                query: {
+                  onForkSession: (input) => {
+                    seenForkEnvs.push(input.environment?.ANTHROPIC_CUSTOM_HEADERS);
+                    return Effect.succeed({
+                      sessionId: "33333333-3333-4333-8333-333333333333",
+                    });
+                  },
+                },
+              });
+              yield* h.startTurn("hello parent");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("parent reply"),
+                F.result({ result: "parent reply" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+
+              const forkedProviderThread = yield* h.runtime.forkThread({
+                sourceProviderThread: h.providerThread,
+                targetThreadId: forkThreadId,
+              });
+              assert.equal(pinStore.getPinnedAccount(forkThreadId), "auth-claude-inherited-9");
+              assert.deepEqual(seenForkEnvs, [
+                [
+                  "X-Custom-Header: keep-me",
+                  `${CLIPROXY_PREFERRED_ACCOUNT_HEADER}: auth-claude-inherited-9`,
+                  `${CLIPROXY_PARENT_SESSION_ID_HEADER}: ${NATIVE_SESSION}`,
+                ].join("\n"),
+              ]);
+
+              yield* h.startTurn("fork turn 1", {
+                appThread: { id: forkThreadId },
+                providerThread: forkedProviderThread,
+              });
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("fork reply"),
+                F.result({ result: "fork reply" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+              assert.equal(
+                h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS,
+                [
+                  "X-Custom-Header: keep-me",
+                  `${CLIPROXY_PREFERRED_ACCOUNT_HEADER}: auth-claude-inherited-9`,
+                  `${CLIPROXY_PARENT_SESSION_ID_HEADER}: ${NATIVE_SESSION}`,
+                ].join("\n"),
+              );
+            }).pipe(Effect.provide(affinityLayer)),
+          );
+          assert.isAtLeast(affinityCalls.length, 1);
+
+          // Direct Anthropic fork never queries CLIProxy affinity or injects headers.
+          const callsBeforeDirect = affinityCalls.length;
+          const directParentId = ThreadId.make("thread-claude-direct-fork-parent");
+          const directForkId = ThreadId.make("thread-claude-direct-fork-child");
+          const directForkEnvs: Array<string | undefined> = [];
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId: directParentId,
+                environment: {
+                  ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+                  ANTHROPIC_CUSTOM_HEADERS: "X-Custom-Header: direct-only",
+                },
+                query: {
+                  onForkSession: (input) => {
+                    directForkEnvs.push(input.environment?.ANTHROPIC_CUSTOM_HEADERS);
+                    return Effect.succeed({
+                      sessionId: "44444444-4444-4444-8444-444444444444",
+                    });
+                  },
+                },
+              });
+              yield* h.startTurn("direct parent");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("ok"),
+                F.result({ result: "ok" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+              yield* h.runtime.forkThread({
+                sourceProviderThread: h.providerThread,
+                targetThreadId: directForkId,
+              });
+              assert.isUndefined(pinStore.getPinnedAccount(directForkId));
+              assert.deepEqual(directForkEnvs, ["X-Custom-Header: direct-only"]);
+              assert.equal(affinityCalls.length, callsBeforeDirect);
+            }).pipe(Effect.provide(affinityLayer)),
+          );
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
   });
 });

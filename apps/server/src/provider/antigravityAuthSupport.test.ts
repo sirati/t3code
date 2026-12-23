@@ -30,6 +30,7 @@ import {
   CLIPROXY_AUTH_ID_HEADER,
   CLIPROXY_PARENT_SESSION_ID_HEADER,
   CLIPROXY_PREFERRED_ACCOUNT_HEADER,
+  deriveAntigravityRelayInstanceId,
   extractAntigravityRelayAccountFromLog,
   extractAntigravityRelayAccountFromStatus,
   extractAntigravityRelayUrlFromLog,
@@ -41,6 +42,7 @@ import {
   parseAntigravityOAuthTokenFile,
   prepareAntigravityProfile,
   probeAntigravityRelayStatusAccount,
+  sanitizeAntigravityRelayInstance,
   sanitizeAntigravityRelayTargetModel,
   sanitizeCliproxyPinAccount,
 } from "./antigravityAuthSupport.ts";
@@ -550,6 +552,20 @@ it.layer(NodeServices.layer)("Antigravity zero-upstream relay /status probe", (i
         expect(seenRequests.some((req) => req.path.includes("userinfo"))).toBe(false);
       }),
   );
+
+  it("derives deterministic valid relay instance UUIDs from native session IDs", () => {
+    const first = deriveAntigravityRelayInstanceId("cascade-session-42");
+    const second = deriveAntigravityRelayInstanceId("cascade-session-42");
+    const other = deriveAntigravityRelayInstanceId("cascade-session-99");
+    expect(first).toBeDefined();
+    expect(first).toBe(second);
+    expect(first).not.toBe(other);
+    expect(sanitizeAntigravityRelayInstance(first)).toBe(first);
+    expect(first).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(deriveAntigravityRelayInstanceId("")).toBeUndefined();
+    expect(deriveAntigravityRelayInstanceId("   ")).toBeUndefined();
+    expect(deriveAntigravityRelayInstanceId("../escape")).toBeUndefined();
+  });
 });
 
 describe("Antigravity authorization URL", () => {

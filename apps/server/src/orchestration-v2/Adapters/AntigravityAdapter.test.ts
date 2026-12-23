@@ -11,6 +11,7 @@ import {
   EnvironmentId,
   MessageId,
   type ModelSelection,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2TurnItem,
   ProjectId,
   ProviderDriverKind,
@@ -69,6 +70,7 @@ import { normalizeAntigravitySessionUpdate } from "../../provider/acp/Antigravit
 import {
   ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
   CliproxyAccountPinStore,
+  deriveAntigravityRelayInstanceId,
   makeCliproxyAccountPinStore,
 } from "../../provider/antigravityAuthSupport.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
@@ -376,6 +378,7 @@ interface OpenAgyOptions {
   readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
   readonly modelSelection?: ModelSelection;
   readonly initialNativeThreadId?: string;
+  readonly initialNativeMetadata?: OrchestrationV2ProviderThread["nativeMetadata"];
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
   readonly onSessionEvent?: AntigravityAdapterOptions["onSessionEvent"];
   readonly resolveRelayAccount?: AntigravityAdapterOptions["resolveRelayAccount"];
@@ -506,6 +509,9 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
     ...(options.runtimePolicy ? { runtimePolicy: options.runtimePolicy } : {}),
     ...(options.initialNativeThreadId
       ? { initialNativeThreadId: options.initialNativeThreadId }
+      : {}),
+    ...(options.initialNativeMetadata !== undefined
+      ? { initialNativeMetadata: options.initialNativeMetadata }
       : {}),
   });
   const thread = options.ensureThread === false ? undefined : yield* harness.ensureThread();
@@ -4477,6 +4483,294 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
           const countBefore = seenLookups.length;
           yield* pinStore.resolveBoundAccount(threadId);
           assert.equal(seenLookups.length, countBefore);
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "persists and reuses stable relayInstance and serving account across non-keeper respawns while isolating fresh sessions and forks",
+      () =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make("thread-agy-relay-persist");
+          const forkThreadId = ThreadId.make("thread-agy-relay-fork");
+          const directForkThreadId = ThreadId.make("thread-agy-relay-direct-fork");
+          const freshThreadId = ThreadId.make("thread-agy-relay-fresh");
+          const persistedSessionId = "cascade-persist-1";
+          const legacySessionId = "cascade-legacy-9";
+
+          // 1. Initial turn persists cliproxyRelayInstanceId + cliproxyServingAccountId on providerThread.nativeMetadata.
+          let firstRelayInstance: string | undefined;
+          let persistedMetadata: OrchestrationV2ProviderThread["nativeMetadata"] = null;
+          const initialPinStore = makeCliproxyAccountPinStore();
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const spawns: Array<{
+                readonly relayInstance?: string | undefined;
+                readonly pinAccount?: string | undefined;
+              }> = [];
+              const agy = yield* openAgyHarness({
+                threadId,
+                resolveRelayAccount: () => Effect.succeed("auth-serving-1@example.com"),
+                runtime: (_index, runtimeInput) => {
+                  spawns.push({
+                    relayInstance: runtimeInput.relayInstance,
+                    pinAccount: runtimeInput.pinAccount,
+                  });
+                  return { sessionId: persistedSessionId };
+                },
+              });
+              yield* agy.thread.turn("turn 1");
+              firstRelayInstance = spawns[0]?.relayInstance;
+              assert.isString(firstRelayInstance);
+              assert.isUndefined(spawns[0]?.pinAccount);
+              persistedMetadata = agy.thread.currentProviderThread().nativeMetadata;
+              assert.equal(persistedMetadata?.cliproxyRelayInstanceId, firstRelayInstance);
+              assert.equal(
+                persistedMetadata?.cliproxyServingAccountId,
+                "auth-serving-1@example.com",
+              );
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, initialPinStore)),
+          );
+
+          // 2. Respawn with a fresh empty CliproxyAccountPinStore (simulating T3 server restart / non-keeper respawn):
+          // reuses persisted relayInstance AND passes soft /account/<lastServingAccount> affinity,
+          // then updates cliproxyServingAccountId if CLIProxyAPI fails over to another account.
+          let updatedMetadata: OrchestrationV2ProviderThread["nativeMetadata"] = null;
+          let resumedProviderThread: OrchestrationV2ProviderThread | undefined;
+          const restartedPinStore = makeCliproxyAccountPinStore();
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const spawns: Array<{
+                readonly relayInstance?: string | undefined;
+                readonly pinAccount?: string | undefined;
+              }> = [];
+              const agy = yield* openAgyHarness({
+                threadId,
+                initialNativeThreadId: persistedSessionId,
+                initialNativeMetadata: persistedMetadata,
+                resolveRelayAccount: () => Effect.succeed("auth-failover-2@example.com"),
+                runtime: (_index, runtimeInput) => {
+                  spawns.push({
+                    relayInstance: runtimeInput.relayInstance,
+                    pinAccount: runtimeInput.pinAccount,
+                  });
+                  return {
+                    sessionId: persistedSessionId,
+                    initializeResult: agyInit(undefined, {
+                      agentCapabilities: {
+                        loadSession: true,
+                        sessionCapabilities: { resume: {}, fork: {} },
+                        promptCapabilities: { image: true, audio: false, embeddedContext: true },
+                      },
+                    }),
+                    onResumeSession: (id) => Effect.succeed(agyStartResult(id)),
+                    onForkSession: () => Effect.succeed(agyStartResult("cascade-direct-fork-1")),
+                  };
+                },
+              });
+              yield* agy.thread.turn("turn 2 after restart");
+              assert.deepEqual(spawns, [
+                {
+                  relayInstance: firstRelayInstance,
+                  pinAccount: "auth-serving-1@example.com",
+                },
+              ]);
+              resumedProviderThread = agy.thread.currentProviderThread();
+              updatedMetadata = resumedProviderThread.nativeMetadata;
+              assert.equal(updatedMetadata?.cliproxyRelayInstanceId, firstRelayInstance);
+              assert.equal(
+                updatedMetadata?.cliproxyServingAccountId,
+                "auth-failover-2@example.com",
+              );
+
+              // Direct fork on the parent's live session gets a distinct relayInstance while retaining soft account affinity.
+              const directFork = yield* agy.harness.session.forkThread({
+                sourceProviderThread: resumedProviderThread,
+                targetThreadId: directForkThreadId,
+              });
+              assert.equal(
+                directFork.nativeMetadata?.cliproxyRelayInstanceId,
+                deriveAntigravityRelayInstanceId("cascade-direct-fork-1"),
+              );
+              assert.notEqual(
+                directFork.nativeMetadata?.cliproxyRelayInstanceId,
+                firstRelayInstance,
+              );
+              assert.equal(
+                directFork.nativeMetadata?.cliproxyServingAccountId,
+                "auth-failover-2@example.com",
+              );
+              assert.equal(
+                restartedPinStore.getPinnedAccount(directForkThreadId),
+                "auth-failover-2@example.com",
+              );
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, restartedPinStore)),
+          );
+
+          // 3. Legacy session resume without persisted metadata derives a deterministic relayInstance and probes serving account pre-spawn.
+          const expectedLegacyRelay = deriveAntigravityRelayInstanceId(legacySessionId);
+          assert.isString(expectedLegacyRelay);
+          for (const attempt of [1, 2]) {
+            const legacyPinStore = makeCliproxyAccountPinStore();
+            const legacySpawns: Array<{
+              readonly relayInstance?: string | undefined;
+              readonly pinAccount?: string | undefined;
+            }> = [];
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const agy = yield* openAgyHarness({
+                  threadId: ThreadId.make(`thread-agy-legacy-${attempt}`),
+                  initialNativeThreadId: legacySessionId,
+                  resolveRelayAccount: (lookup) =>
+                    Effect.succeed(
+                      lookup.relayInstance === expectedLegacyRelay &&
+                        lookup.acpSessionId === legacySessionId
+                        ? "auth-legacy-probed@example.com"
+                        : undefined,
+                    ),
+                  runtime: (_index, runtimeInput) => {
+                    legacySpawns.push({
+                      relayInstance: runtimeInput.relayInstance,
+                      pinAccount: runtimeInput.pinAccount,
+                    });
+                    return {
+                      sessionId: legacySessionId,
+                      onResumeSession: (id) => Effect.succeed(agyStartResult(id)),
+                    };
+                  },
+                });
+                yield* agy.thread.turn(`legacy respawn ${attempt}`);
+                assert.deepEqual(legacySpawns, [
+                  {
+                    relayInstance: expectedLegacyRelay,
+                    pinAccount: "auth-legacy-probed@example.com",
+                  },
+                ]);
+              }).pipe(Effect.provideService(CliproxyAccountPinStore, legacyPinStore)),
+            );
+          }
+
+          // 4. Fresh session and dedicated-session native fork get brand-new relayInstance IDs (never parent's),
+          // while the fork still spawns with soft parent account affinity.
+          const forkPinStore = makeCliproxyAccountPinStore();
+          forkPinStore.pinThreadAccount(forkThreadId, "auth-failover-2@example.com");
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const forkSpawns: Array<{
+                readonly relayInstance?: string | undefined;
+                readonly pinAccount?: string | undefined;
+              }> = [];
+              const forkHarness = yield* openAgyHarness({
+                threadId: forkThreadId,
+                ensureThread: false,
+                runtime: (_index, runtimeInput) => {
+                  forkSpawns.push({
+                    relayInstance: runtimeInput.relayInstance,
+                    pinAccount: runtimeInput.pinAccount,
+                  });
+                  return {
+                    sessionId: "cascade-dedicated-fork-2",
+                    initializeResult: agyInit(undefined, {
+                      agentCapabilities: {
+                        loadSession: true,
+                        sessionCapabilities: { resume: {}, fork: {} },
+                        promptCapabilities: { image: true, audio: false, embeddedContext: true },
+                      },
+                    }),
+                    onForkSession: () => Effect.succeed(agyStartResult("cascade-dedicated-fork-2")),
+                  };
+                },
+              });
+              const forked = yield* forkHarness.harness.session.forkThread({
+                sourceProviderThread: resumedProviderThread!,
+                targetThreadId: forkThreadId,
+              });
+              assert.equal(forkSpawns.length, 1);
+              assert.isString(forkSpawns[0]?.relayInstance);
+              assert.notEqual(forkSpawns[0]?.relayInstance, firstRelayInstance);
+              assert.equal(forkSpawns[0]?.pinAccount, "auth-failover-2@example.com");
+              assert.equal(
+                forked.nativeMetadata?.cliproxyRelayInstanceId,
+                forkSpawns[0]?.relayInstance,
+              );
+              assert.equal(
+                forked.nativeMetadata?.cliproxyServingAccountId,
+                "auth-failover-2@example.com",
+              );
+
+              const freshSpawns: Array<string | undefined> = [];
+              yield* openAgyHarness({
+                threadId: freshThreadId,
+                runtime: (_index, runtimeInput) => {
+                  freshSpawns.push(runtimeInput.relayInstance);
+                  return { sessionId: "cascade-fresh-3" };
+                },
+              });
+              assert.isString(freshSpawns[0]);
+              assert.notEqual(freshSpawns[0], firstRelayInstance);
+              assert.notEqual(freshSpawns[0], forkSpawns[0]?.relayInstance);
+              assert.notEqual(freshSpawns[0], expectedLegacyRelay);
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, forkPinStore)),
+          );
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "reuses relayInstance and serving account when recycling the runtime after Stop",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-agy-relay-stop-recycle");
+          const spawns: Array<{
+            readonly relayInstance?: string | undefined;
+            readonly pinAccount?: string | undefined;
+          }> = [];
+          const promptStarted = yield* Deferred.make<void>();
+          const promptCancelled = yield* Deferred.make<void>();
+          let promptCount = 0;
+
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const agy = yield* openAgyHarness({
+                threadId,
+                resolveRelayAccount: () => Effect.succeed("auth-stay-1@example.com"),
+                runtime: (_index, runtimeInput) => {
+                  spawns.push({
+                    relayInstance: runtimeInput.relayInstance,
+                    pinAccount: runtimeInput.pinAccount,
+                  });
+                  return {
+                    sessionId: SESSION_ID,
+                    onResumeSession: (id) => Effect.succeed(agyStartResult(id)),
+                    onCancel: () =>
+                      Deferred.succeed(promptCancelled, undefined).pipe(Effect.asVoid),
+                    onPrompt: Effect.fn("relayStopRecycle.onPrompt")(function* () {
+                      promptCount += 1;
+                      if (promptCount === 2) {
+                        yield* Deferred.succeed(promptStarted, undefined);
+                        yield* Deferred.await(promptCancelled);
+                        return { stopReason: "cancelled" as const };
+                      }
+                      return END_TURN;
+                    }),
+                  };
+                },
+              });
+
+              // Turn 1 settles and records serving account.
+              yield* agy.thread.turn("turn 1");
+              // Turn 2 is interrupted with runtime restart requested, then Turn 3 respawns agy.
+              const turn2 = yield* agy.thread.startTurn("turn 2");
+              yield* Deferred.await(promptStarted);
+              yield* turn2.interrupt({ requestRuntimeRestart: true });
+              assert.equal((yield* turn2.awaitTerminal()).status, "interrupted");
+              assert.equal((yield* agy.thread.turn("turn 3")).terminal.status, "completed");
+
+              assert.equal(spawns.length, 2);
+              assert.isString(spawns[0]?.relayInstance);
+              assert.equal(spawns[1]?.relayInstance, spawns[0]?.relayInstance);
+              assert.equal(spawns[1]?.pinAccount, "auth-stay-1@example.com");
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, pinStore)),
+          );
         }).pipe(Effect.provide(layerSession)),
     );
   });

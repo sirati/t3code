@@ -3,6 +3,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ModelSelection,
+  type OrchestrationV2ProviderThreadNativeMetadata,
   type ProviderSessionId,
   type ProviderSetupError,
   type ServerProviderModel,
@@ -82,8 +83,12 @@ import {
 } from "../../provider/acp/AntigravityPromptFailure.ts";
 import {
   CliproxyAccountPinStore,
+  deriveAntigravityRelayInstanceId,
   extractAntigravityRelayAccountFromLog,
   isAntigravitySignInRequiredError,
+  sanitizeAntigravityRelayInstance,
+  sanitizeAntigravityRelayPinAccount,
+  type CliproxyAccountPinStoreShape,
 } from "../../provider/antigravityAuthSupport.ts";
 import {
   makeAcpAdapter,
@@ -235,6 +240,16 @@ export function makeAntigravityAcpAdapterFlavor(
 ): AcpAdapterFlavor {
   const { profileDirectory } = options;
   let sessionHasAsyncInboxSystemPrompt = false;
+  interface ActiveAntigravityRelayRuntime {
+    readonly relayInstance: string;
+    readonly pinStore: CliproxyAccountPinStoreShape;
+    readonly resolveAccount: () => Effect.Effect<string | undefined>;
+    acpSessionId: string | undefined;
+    ownerSessionId: string | undefined;
+    lastProbedAccount: string | undefined;
+    accountProbeDirty: boolean;
+  }
+  const relayRuntimes = new Map<ProviderSessionId, ActiveAntigravityRelayRuntime>();
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
@@ -265,12 +280,54 @@ export function makeAntigravityAcpAdapterFlavor(
           : requestedModel === ANTIGRAVITY_DEFAULT_MODEL || requestedModel === "default"
             ? yield* options.defaultModel
             : requestedModel;
-      const relayInstance = yield* options.random.uuidV4();
-      let acpSessionId: string | undefined = input.resumeSessionId;
+      const resumedRelayInstance =
+        input.resumeSessionId === undefined
+          ? undefined
+          : (sanitizeAntigravityRelayInstance(
+              input.resumeNativeMetadata?.cliproxyRelayInstanceId,
+            ) ?? deriveAntigravityRelayInstanceId(input.resumeSessionId));
+      const relayInstance = resumedRelayInstance ?? (yield* options.random.uuidV4());
       const scopedThreadId = yield* AgentScopeThreadId;
       const pinStore = yield* CliproxyAccountPinStore;
-      const pinAccount =
-        scopedThreadId === undefined ? undefined : pinStore.getPinnedAccount(scopedThreadId);
+      const persistedServingAccount =
+        input.resumeSessionId === undefined
+          ? undefined
+          : sanitizeAntigravityRelayPinAccount(
+              input.resumeNativeMetadata?.cliproxyServingAccountId,
+            );
+      let pinAccount =
+        input.resumeSessionId === undefined
+          ? scopedThreadId === undefined
+            ? undefined
+            : pinStore.getPinnedAccount(scopedThreadId)
+          : ((scopedThreadId === undefined
+              ? undefined
+              : pinStore.getBoundAccount(scopedThreadId)) ??
+            persistedServingAccount ??
+            (scopedThreadId === undefined ? undefined : pinStore.getPinnedAccount(scopedThreadId)));
+      if (
+        pinAccount === undefined &&
+        !reattaching &&
+        input.resumeSessionId !== undefined &&
+        options.resolveRelayAccount !== undefined
+      ) {
+        const discoveredAccount = sanitizeAntigravityRelayPinAccount(
+          yield* options
+            .resolveRelayAccount({
+              threadId: scopedThreadId,
+              relayInstance,
+              acpSessionId: input.resumeSessionId,
+              processEnvironment: input.processEnvironment,
+            })
+            .pipe(Effect.orElseSucceed(() => undefined)),
+        );
+        if (discoveredAccount !== undefined) {
+          pinAccount = discoveredAccount;
+          if (scopedThreadId !== undefined) {
+            pinStore.recordBoundAccount(scopedThreadId, discoveredAccount);
+          }
+        }
+      }
       const readLogAccount = Effect.suspend(() =>
         profileMcpLogFile === undefined
           ? Effect.undefined
@@ -279,22 +336,55 @@ export function makeAntigravityAcpAdapterFlavor(
               Effect.orElseSucceed(() => undefined),
             ),
       );
+      const resolveAccount = Effect.fn("AntigravityAdapter.resolveRelayAccount")(function* () {
+        const fromRelay =
+          options.resolveRelayAccount === undefined
+            ? undefined
+            : yield* options
+                .resolveRelayAccount({
+                  threadId: scopedThreadId,
+                  relayInstance,
+                  acpSessionId: runtimeState.acpSessionId,
+                  profileMcpLogFile,
+                  processEnvironment: input.processEnvironment,
+                })
+                .pipe(Effect.orElseSucceed(() => undefined));
+        const safeFromRelay = sanitizeAntigravityRelayPinAccount(fromRelay);
+        if (safeFromRelay !== undefined) return safeFromRelay;
+        return yield* readLogAccount;
+      });
+      const runtimeState: ActiveAntigravityRelayRuntime = {
+        relayInstance,
+        pinStore,
+        resolveAccount,
+        acpSessionId: input.resumeSessionId,
+        ownerSessionId: input.resumeSessionId,
+        lastProbedAccount: undefined,
+        accountProbeDirty: true,
+      };
+      const providerSessionId = input.session?.providerSessionId;
+      if (providerSessionId !== undefined) {
+        relayRuntimes.set(providerSessionId, runtimeState);
+        yield* Scope.addFinalizer(
+          scope,
+          Effect.sync(() => {
+            if (relayRuntimes.get(providerSessionId) === runtimeState) {
+              relayRuntimes.delete(providerSessionId);
+            }
+          }),
+        );
+      }
       if (scopedThreadId !== undefined) {
         const resolver = Effect.gen(function* () {
-          const fromRelay =
-            options.resolveRelayAccount === undefined
-              ? undefined
-              : yield* options
-                  .resolveRelayAccount({
-                    threadId: scopedThreadId,
-                    relayInstance,
-                    acpSessionId,
-                    profileMcpLogFile,
-                    processEnvironment: input.processEnvironment,
-                  })
-                  .pipe(Effect.orElseSucceed(() => undefined));
-          if (fromRelay !== undefined) return fromRelay;
-          return yield* readLogAccount;
+          if (!runtimeState.accountProbeDirty && runtimeState.lastProbedAccount !== undefined) {
+            return runtimeState.lastProbedAccount;
+          }
+          const resolved = yield* runtimeState.resolveAccount();
+          if (resolved !== undefined) {
+            runtimeState.lastProbedAccount = resolved;
+            runtimeState.accountProbeDirty = false;
+          }
+          return resolved;
         });
         pinStore.registerAccountResolver(scopedThreadId, resolver);
         yield* Scope.addFinalizer(
@@ -385,6 +475,7 @@ export function makeAntigravityAcpAdapterFlavor(
           promptOptions?: Parameters<typeof runtime.prompt>[1],
         ) {
           if (startupDone || profileDirectory === undefined || profileMcpLogFile === undefined) {
+            runtimeState.accountProbeDirty = true;
             reads.reset();
             return yield* prompt(payload, promptOptions);
           }
@@ -418,6 +509,7 @@ export function makeAntigravityAcpAdapterFlavor(
                 }
                 profileMcpChecked = true;
               }
+              runtimeState.accountProbeDirty = true;
               reads.reset();
               const first = startupDone ? undefined : yield* Deferred.make<void>();
               startupActivity = first;
@@ -499,7 +591,10 @@ export function makeAntigravityAcpAdapterFlavor(
           },
           Effect.tap((started) =>
             Effect.sync(() => {
-              acpSessionId = started.sessionId;
+              runtimeState.acpSessionId = started.sessionId;
+              if (runtimeState.ownerSessionId === undefined) {
+                runtimeState.ownerSessionId = started.sessionId;
+              }
             }).pipe(
               Effect.andThen(
                 options.onSessionStarted?.(started, input.cwd, {
@@ -592,6 +687,86 @@ export function makeAntigravityAcpAdapterFlavor(
     sessionCarriesAsyncInbox: (initializeResult) =>
       sessionHasAsyncInboxSystemPrompt && antigravityAppendsSystemPrompt(initializeResult),
     makeRuntime,
+    resolveSessionNativeMetadata: Effect.fn("AntigravityAdapter.resolveSessionNativeMetadata")(
+      function* ({
+        providerSessionId,
+        sessionId,
+        threadId,
+        current,
+        afterTurn,
+        sourceSessionId,
+        sourceNativeMetadata,
+      }) {
+        const runtimeState = relayRuntimes.get(providerSessionId);
+        if (runtimeState !== undefined) {
+          runtimeState.acpSessionId = sessionId;
+        }
+        const pinStore = runtimeState?.pinStore ?? (yield* CliproxyAccountPinStore);
+        if (
+          afterTurn === true &&
+          runtimeState !== undefined &&
+          (runtimeState.accountProbeDirty || runtimeState.lastProbedAccount === undefined)
+        ) {
+          const probed = yield* runtimeState
+            .resolveAccount()
+            .pipe(Effect.orElseSucceed(() => undefined));
+          if (probed !== undefined) {
+            runtimeState.lastProbedAccount = probed;
+            runtimeState.accountProbeDirty = false;
+            if (threadId !== null) {
+              pinStore.recordBoundAccount(threadId, probed);
+            }
+          }
+        }
+        const sourceRelayInstanceId = sanitizeAntigravityRelayInstance(
+          sourceNativeMetadata?.cliproxyRelayInstanceId,
+        );
+        let cliproxyRelayInstanceId: string | undefined;
+        if (sourceSessionId !== undefined) {
+          const runtimeRelay =
+            runtimeState !== undefined &&
+            runtimeState.ownerSessionId !== sourceSessionId &&
+            runtimeState.relayInstance !== sourceRelayInstanceId
+              ? runtimeState.relayInstance
+              : undefined;
+          if (runtimeRelay !== undefined && runtimeState !== undefined) {
+            runtimeState.ownerSessionId = sessionId;
+          }
+          cliproxyRelayInstanceId = runtimeRelay ?? deriveAntigravityRelayInstanceId(sessionId);
+        } else {
+          if (runtimeState !== undefined && runtimeState.ownerSessionId === undefined) {
+            runtimeState.ownerSessionId = sessionId;
+          }
+          cliproxyRelayInstanceId =
+            runtimeState?.relayInstance ??
+            sanitizeAntigravityRelayInstance(current?.cliproxyRelayInstanceId) ??
+            deriveAntigravityRelayInstanceId(sessionId);
+        }
+        const cliproxyServingAccountId =
+          runtimeState?.lastProbedAccount ??
+          (threadId === null ? undefined : pinStore.getBoundAccount(threadId)) ??
+          sanitizeAntigravityRelayPinAccount(current?.cliproxyServingAccountId) ??
+          (threadId === null ? undefined : pinStore.getPinnedAccount(threadId)) ??
+          (sourceSessionId !== undefined
+            ? sanitizeAntigravityRelayPinAccount(sourceNativeMetadata?.cliproxyServingAccountId)
+            : undefined);
+        if (
+          sourceSessionId !== undefined &&
+          threadId !== null &&
+          cliproxyServingAccountId !== undefined &&
+          pinStore.getPinnedAccount(threadId) === undefined
+        ) {
+          pinStore.pinThreadAccount(threadId, cliproxyServingAccountId);
+        }
+        if (cliproxyRelayInstanceId === undefined && cliproxyServingAccountId === undefined) {
+          return undefined;
+        }
+        return {
+          ...(cliproxyRelayInstanceId === undefined ? {} : { cliproxyRelayInstanceId }),
+          ...(cliproxyServingAccountId === undefined ? {} : { cliproxyServingAccountId }),
+        } satisfies Partial<OrchestrationV2ProviderThreadNativeMetadata>;
+      },
+    ),
     ...(options.keptTurn === undefined ? {} : { keptTurn: options.keptTurn }),
     ...(options.isDetaching === undefined ? {} : { isDetaching: options.isDetaching }),
     ...(options.isReattaching === undefined ? {} : { isReattaching: options.isReattaching }),

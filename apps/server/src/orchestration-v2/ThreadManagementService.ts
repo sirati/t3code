@@ -13,6 +13,7 @@ import {
   canonicalJsonDigest,
   type ChatAttachment,
   CommandId,
+  EventId,
   isCompactionCommandMessage,
   isDelegatedAppThread,
   isListedThreadLineage,
@@ -53,12 +54,15 @@ import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2Pend
 import { latestUnheldRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -71,7 +75,28 @@ import * as Stream from "effect/Stream";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
+import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import {
+  buildPendingProjectChangeApprovalEvents,
+  buildResolvedProjectChangeApprovalEvents,
+  isApprovedDecision,
+  isProjectChangeApprovalRequestId,
+  projectChangeApprovalNodeId,
+  projectChangeApprovalRequestId,
+  projectChangeApprovalTurnItemId,
+  projectChangeApprovedWakeText,
+  projectChangeDeclinedWakeText,
+  projectChangeFailedWakeText,
+  ThreadProjectChangeError,
+  validateThreadEligibleForProjectChange,
+  type PendingProjectChangeApproval,
+  type ThreadManagementRequestProjectChangeApprovalInput,
+  type ThreadManagementRequestProjectChangeApprovalResult,
+  type ThreadManagementSetProjectInput,
+  type ThreadManagementSetProjectResult,
+} from "./ThreadProjectChange.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -622,6 +647,21 @@ export interface ThreadManagementServiceShape {
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
+  readonly setThreadProject: (
+    input: ThreadManagementSetProjectInput,
+  ) => Effect.Effect<ThreadManagementSetProjectResult, ThreadProjectChangeError>;
+  readonly requestProjectChangeApproval: (
+    input: ThreadManagementRequestProjectChangeApprovalInput,
+  ) => Effect.Effect<ThreadManagementRequestProjectChangeApprovalResult, ThreadProjectChangeError>;
+  readonly respondToProjectChangeApproval: (
+    command: Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }>,
+  ) => Effect.Effect<
+    Orchestrator.OrchestratorV2DispatchResult,
+    Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
+  >;
+  readonly getPendingProjectChangeApproval: (
+    requestId: RuntimeRequestId,
+  ) => Effect.Effect<PendingProjectChangeApproval | undefined>;
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
   readonly cancelDelegatedTask: Orchestrator.OrchestratorV2["Service"]["cancelDelegatedTask"];
@@ -714,6 +754,17 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const defaultEventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
+  const defaultProjectionStore = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const defaultFileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const defaultRandom = yield* Effect.serviceOption(SecureRandom.SecureRandom);
+  const projectChangeLocks = yield* KeyedLock.make<ThreadId>();
+  const pendingProjectChangeApprovals = new Map<RuntimeRequestId, PendingProjectChangeApproval>();
+  const projectChangeResponseReceipts = new Map<
+    CommandId,
+    Orchestrator.OrchestratorV2DispatchResult
+  >();
+  let projectChangeRequestCounter = 0;
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -925,6 +976,12 @@ const make = Effect.gen(function* () {
   };
 
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
+    if (
+      command.type === "runtime-request.respond" &&
+      isProjectChangeApprovalRequestId(command.requestId)
+    ) {
+      return respondToProjectChangeApproval(command);
+    }
     const result = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
@@ -2364,6 +2421,948 @@ const make = Effect.gen(function* () {
   const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = (input) =>
     stopDelegatedTasksInner(input, new Set<ThreadId>());
 
+  const resolveEventSink = Effect.map(Effect.serviceOption(EventSink.EventSinkV2), (current) =>
+    Option.orElse(current, () => defaultEventSink),
+  );
+  const resolveProjectionStore = Effect.map(
+    Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+    (current) => Option.orElse(current, () => defaultProjectionStore),
+  );
+  const resolveFileSystem = Effect.map(Effect.serviceOption(FileSystem.FileSystem), (current) =>
+    Option.orElse(current, () => defaultFileSystem),
+  );
+  const nextProjectChangeKey = Effect.gen(function* () {
+    const random = Option.orElse(
+      yield* Effect.serviceOption(SecureRandom.SecureRandom),
+      () => defaultRandom,
+    );
+    if (Option.isSome(random)) {
+      const uuid = yield* random.value.uuidV4().pipe(Effect.orElseSucceed(() => ""));
+      if (uuid.length > 0) return uuid;
+    }
+    const nowMs = yield* Clock.currentTimeMillis;
+    return `${nowMs}-${(projectChangeRequestCounter += 1)}`;
+  });
+
+  const scheduleStaleSessionDetachAfterRun = (input: {
+    readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
+    readonly runId: RunId;
+    readonly staleSessionIds: ReadonlyArray<ProviderSessionId>;
+  }) => {
+    if (input.staleSessionIds.length === 0) return Effect.void;
+    const staleIds = new Set(input.staleSessionIds);
+    return Effect.gen(function* () {
+      let settled = false;
+      for (let attempt = 0; attempt < 24 && !settled; attempt += 1) {
+        const result = yield* waitForThread({
+          projectId: input.projectId,
+          threadId: input.threadId,
+          runId: input.runId,
+          timeoutMs: 3_600_000,
+        });
+        settled = !result.timedOut;
+      }
+      if (!settled) return;
+      const projection = yield* orchestrator.getThreadRecords(input.threadId, [
+        "runs",
+        "providerSessions",
+      ]);
+      if (projection.runs.some(isActiveRun)) return;
+      for (const session of projection.providerSessions) {
+        if (
+          !staleIds.has(session.id) ||
+          session.status === "stopped" ||
+          session.status === "error"
+        ) {
+          continue;
+        }
+        yield* orchestrator
+          .dispatch({
+            type: "provider-session.detach",
+            commandId: CommandId.make(`project-change-detach:${input.runId}:${session.id}`),
+            threadId: input.threadId,
+            providerSessionId: session.id,
+            reason: "Project changed.",
+          })
+          .pipe(Effect.ignoreCause({ log: true }));
+      }
+    }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(layerScope), Effect.asVoid);
+  };
+
+  const setThreadProjectUnlocked = Effect.fn("ThreadManagementService.setThreadProjectUnlocked")(
+    function* (
+      input: ThreadManagementSetProjectInput,
+    ): Effect.fn.Return<ThreadManagementSetProjectResult, ThreadProjectChangeError> {
+      yield* ensureLegacyTranscript(input.threadId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ThreadProjectChangeError({
+              code: "orchestration_error",
+              reason: "Could not load the thread transcript.",
+              cause,
+            }),
+        ),
+      );
+      const projection = yield* orchestrator
+        .getThreadRecords(input.threadId, ["runs", "runtimeRequests", "providerSessions"], {
+          turnItemTypes: [],
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ThreadProjectChangeError({
+                code:
+                  cause._tag === "OrchestratorProjectionError"
+                    ? "thread_not_found"
+                    : "orchestration_error",
+                reason:
+                  cause._tag === "OrchestratorProjectionError"
+                    ? "The thread was not found."
+                    : "Could not read the thread.",
+                cause,
+              }),
+          ),
+        );
+      const thread = projection.thread;
+      const ineligible = validateThreadEligibleForProjectChange(thread);
+      if (ineligible !== null) {
+        return yield* new ThreadProjectChangeError({
+          code: thread.deletedAt !== null ? "thread_not_found" : "invalid_request",
+          reason: ineligible,
+        });
+      }
+      if (thread.projectId === input.targetProjectId) {
+        return {
+          threadId: thread.id,
+          previousProjectId: thread.projectId,
+          projectId: thread.projectId,
+          projectTitle: input.targetProjectTitle,
+          cwd: thread.worktreePath ?? input.targetWorkspaceRoot,
+          worktreePath: thread.worktreePath,
+          changed: false,
+          sessionReattachPending: false,
+        };
+      }
+      if (thread.projectId !== input.expectedProjectId) {
+        return yield* new ThreadProjectChangeError({
+          code: "invalid_request",
+          reason: "The thread's project changed before this move could be applied. Try again.",
+        });
+      }
+      if (
+        input.expectedWorktreePath !== undefined &&
+        thread.worktreePath !== input.expectedWorktreePath
+      ) {
+        return yield* new ThreadProjectChangeError({
+          code: "invalid_request",
+          reason: "The thread's workspace changed before this move could be applied. Try again.",
+        });
+      }
+      const fileSystem = yield* resolveFileSystem;
+      if (Option.isSome(fileSystem)) {
+        const directoryExists = yield* fileSystem.value.stat(input.targetWorkspaceRoot).pipe(
+          Effect.map((stat) => stat.type === "Directory"),
+          Effect.orElseSucceed(() => false),
+        );
+        if (!directoryExists) {
+          return yield* new ThreadProjectChangeError({
+            code: "invalid_request",
+            reason: `The destination directory is unavailable: ${input.targetWorkspaceRoot}`,
+          });
+        }
+      }
+
+      const blocker = yield* orchestrator.getWorkspaceMoveBlocker(projection).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ThreadProjectChangeError({
+              code: "orchestration_error",
+              reason: "Could not check whether the thread can move projects.",
+              cause,
+            }),
+        ),
+      );
+      if (blocker === null) {
+        yield* orchestrator
+          .dispatch({
+            type: "thread.workspace.move",
+            commandId: input.commandId,
+            threadId: input.threadId,
+            projectId: input.targetProjectId,
+            worktreePath: null,
+            expectedProjectId: thread.projectId,
+            expectedWorktreePath: thread.worktreePath,
+          })
+          .pipe(
+            Effect.mapError((cause) => {
+              const detail =
+                cause._tag === "OrchestratorDispatchError" && typeof cause.cause === "string"
+                  ? cause.cause
+                  : "Could not move the thread to the target project.";
+              return new ThreadProjectChangeError({
+                code:
+                  cause._tag === "OrchestratorDispatchError" && typeof cause.cause === "string"
+                    ? "invalid_request"
+                    : "orchestration_error",
+                reason: detail,
+                cause,
+              });
+            }),
+          );
+        if (input.onMoved !== undefined) {
+          yield* input.onMoved().pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Thread project move post-hook failed", {
+                threadId: input.threadId,
+                projectId: input.targetProjectId,
+                cause,
+              }),
+            ),
+          );
+        }
+        if (input.continuationPrompt !== undefined) {
+          const messageId = MessageId.make(`message:${input.commandId}:continuation`);
+          yield* dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${input.commandId}:continuation`),
+            threadId: input.threadId,
+            messageId,
+            text: input.continuationPrompt,
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Thread project move continuation failed", {
+                threadId: input.threadId,
+                projectId: input.targetProjectId,
+                cause,
+              }),
+            ),
+          );
+        }
+        return {
+          threadId: thread.id,
+          previousProjectId: thread.projectId,
+          projectId: input.targetProjectId,
+          projectTitle: input.targetProjectTitle,
+          cwd: input.targetWorkspaceRoot,
+          worktreePath: null,
+          changed: true,
+          sessionReattachPending: false,
+        };
+      }
+
+      if (blocker === "checkpoint-capture") {
+        return yield* new ThreadProjectChangeError({
+          code: "invalid_request",
+          reason: "This thread is still saving a checkpoint. Try again after it finishes.",
+        });
+      }
+      const allowActiveRunId = input.allowActiveRunId ?? null;
+      if (allowActiveRunId === null) {
+        return yield* new ThreadProjectChangeError({
+          code: "invalid_request",
+          reason: "Finish or stop the thread's current work before moving it.",
+        });
+      }
+      const pendingRequests = projection.runtimeRequests.filter(
+        (request) => request.status === "pending",
+      );
+      if (pendingRequests.length > 0) {
+        return yield* new ThreadProjectChangeError({
+          code: "invalid_request",
+          reason: "Resolve the thread's pending requests before moving it to another project.",
+        });
+      }
+      const unfinishedRuns = projection.runs.filter((run) => !isTerminalRunStatus(run.status));
+      if (
+        unfinishedRuns.length !== 1 ||
+        unfinishedRuns[0]!.id !== allowActiveRunId ||
+        !isActiveRun(unfinishedRuns[0]!)
+      ) {
+        return yield* new ThreadProjectChangeError({
+          code: "invalid_request",
+          reason:
+            "Another run is active or queued on this thread. Finish or stop it before moving.",
+        });
+      }
+      const unsettledCapture = yield* orchestrator
+        .hasUnsettledCheckpointCapture(input.threadId)
+        .pipe(Effect.orElseSucceed(() => false));
+      if (unsettledCapture) {
+        return yield* new ThreadProjectChangeError({
+          code: "invalid_request",
+          reason: "This thread is still saving a checkpoint. Try again after it finishes.",
+        });
+      }
+
+      const eventSink = yield* resolveEventSink;
+      if (Option.isNone(eventSink)) {
+        return yield* new ThreadProjectChangeError({
+          code: "orchestration_error",
+          reason: "Event sink is unavailable to update the thread's project mid-turn.",
+        });
+      }
+      const liveSessionIds = projection.providerSessions
+        .filter((session) => session.status !== "stopped" && session.status !== "error")
+        .map((session) => session.id);
+
+      yield* threadDispatch.withLock(
+        input.threadId,
+        Effect.gen(function* () {
+          const latest = yield* orchestrator.getThreadRecords(input.threadId, []).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ThreadProjectChangeError({
+                  code: "orchestration_error",
+                  reason: "Could not re-read the thread before updating its project.",
+                  cause,
+                }),
+            ),
+          );
+          const current = latest.thread;
+          if (current.projectId !== input.expectedProjectId) {
+            return yield* new ThreadProjectChangeError({
+              code: "invalid_request",
+              reason: "The thread's project changed before this move could be applied. Try again.",
+            });
+          }
+          if (
+            input.expectedWorktreePath !== undefined &&
+            current.worktreePath !== input.expectedWorktreePath
+          ) {
+            return yield* new ThreadProjectChangeError({
+              code: "invalid_request",
+              reason:
+                "The thread's workspace changed before this move could be applied. Try again.",
+            });
+          }
+          const now = yield* DateTime.now;
+          yield* eventSink.value
+            .write({
+              commandId: input.commandId,
+              events: [
+                {
+                  id: EventId.make(`event:${input.commandId}:thread-project-move`),
+                  type: "thread.metadata-updated",
+                  threadId: input.threadId,
+                  providerInstanceId: current.providerInstanceId,
+                  occurredAt: now,
+                  payload: {
+                    ...current,
+                    projectId: input.targetProjectId,
+                    worktreePath: null,
+                    branch: null,
+                    branchPullRequest: null,
+                    updatedAt: now,
+                  },
+                },
+              ],
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ThreadProjectChangeError({
+                    code: "orchestration_error",
+                    reason: "Could not record the thread's project change.",
+                    cause,
+                  }),
+              ),
+            );
+        }),
+      );
+
+      if (input.onMoved !== undefined) {
+        yield* input.onMoved().pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Thread project move post-hook failed", {
+              threadId: input.threadId,
+              projectId: input.targetProjectId,
+              cause,
+            }),
+          ),
+        );
+      }
+
+      if (input.continuationPrompt !== undefined || input.detachLiveSessionsImmediately === true) {
+        for (const providerSessionId of liveSessionIds) {
+          yield* orchestrator
+            .dispatch({
+              type: "provider-session.detach",
+              commandId: CommandId.make(`${input.commandId}:detach:${providerSessionId}`),
+              threadId: input.threadId,
+              providerSessionId,
+              reason: "Project changed.",
+            })
+            .pipe(Effect.ignoreCause({ log: true }));
+        }
+        if (input.continuationPrompt !== undefined) {
+          yield* dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${input.commandId}:continuation`),
+            threadId: input.threadId,
+            messageId: MessageId.make(`message:${input.commandId}:continuation`),
+            text: input.continuationPrompt,
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Thread project move continuation failed", {
+                threadId: input.threadId,
+                projectId: input.targetProjectId,
+                cause,
+              }),
+            ),
+          );
+        }
+        return {
+          threadId: thread.id,
+          previousProjectId: thread.projectId,
+          projectId: input.targetProjectId,
+          projectTitle: input.targetProjectTitle,
+          cwd: input.targetWorkspaceRoot,
+          worktreePath: null,
+          changed: true,
+          sessionReattachPending: false,
+        };
+      }
+
+      yield* scheduleStaleSessionDetachAfterRun({
+        threadId: input.threadId,
+        projectId: input.targetProjectId,
+        runId: allowActiveRunId,
+        staleSessionIds: liveSessionIds,
+      });
+      return {
+        threadId: thread.id,
+        previousProjectId: thread.projectId,
+        projectId: input.targetProjectId,
+        projectTitle: input.targetProjectTitle,
+        cwd: input.targetWorkspaceRoot,
+        worktreePath: null,
+        changed: true,
+        sessionReattachPending: liveSessionIds.length > 0,
+      };
+    },
+  );
+
+  const setThreadProject: ThreadManagementServiceShape["setThreadProject"] = (input) =>
+    projectChangeLocks.withLock(input.threadId, setThreadProjectUnlocked(input));
+
+  const requestProjectChangeApproval: ThreadManagementServiceShape["requestProjectChangeApproval"] =
+    Effect.fn("ThreadManagementService.requestProjectChangeApproval")(
+      function* (input) {
+        const existingByKey =
+          input.clientRequestId === undefined
+            ? undefined
+            : pendingProjectChangeApprovals.get(
+                projectChangeApprovalRequestId(
+                  input.threadId,
+                  input.requestNamespace,
+                  input.clientRequestId,
+                ),
+              );
+        if (existingByKey !== undefined) {
+          if (existingByKey.status === "pending") {
+            return {
+              status: "awaiting_user_approval" as const,
+              requestId: existingByKey.requestId,
+              threadId: existingByKey.threadId,
+              previousProjectId: existingByKey.fromProjectId,
+              previousProjectTitle: existingByKey.fromProjectTitle,
+              projectId: existingByKey.toProjectId,
+              projectTitle: existingByKey.toProjectTitle,
+              message: `Waiting for user approval to move this thread from "${existingByKey.fromProjectTitle}" to "${existingByKey.toProjectTitle}". You will be notified once the user allows or disallows this request.`,
+            };
+          }
+          if (existingByKey.status === "approved") {
+            return {
+              status: "changed" as const,
+              threadId: existingByKey.threadId,
+              previousProjectId: existingByKey.fromProjectId,
+              projectId: existingByKey.toProjectId,
+              projectTitle: existingByKey.toProjectTitle,
+              cwd: existingByKey.toWorkspaceRoot,
+              worktreePath: null,
+              changed: true,
+              note: `User approved moving this thread to "${existingByKey.toProjectTitle}" (${existingByKey.toWorkspaceRoot}).`,
+            };
+          }
+          return {
+            status: "declined" as const,
+            requestId: existingByKey.requestId,
+            threadId: existingByKey.threadId,
+            previousProjectId: existingByKey.fromProjectId,
+            projectId: existingByKey.toProjectId,
+            projectTitle: existingByKey.toProjectTitle,
+            message:
+              existingByKey.failureReason ??
+              `The user disallowed moving this thread from "${existingByKey.fromProjectTitle}" to "${existingByKey.toProjectTitle}".`,
+          };
+        }
+
+        for (const candidate of pendingProjectChangeApprovals.values()) {
+          if (
+            candidate.status === "pending" &&
+            candidate.threadId === input.threadId &&
+            candidate.toProjectId === input.toProjectId
+          ) {
+            return {
+              status: "awaiting_user_approval" as const,
+              requestId: candidate.requestId,
+              threadId: candidate.threadId,
+              previousProjectId: candidate.fromProjectId,
+              previousProjectTitle: candidate.fromProjectTitle,
+              projectId: candidate.toProjectId,
+              projectTitle: candidate.toProjectTitle,
+              message: `Waiting for user approval to move this thread from "${candidate.fromProjectTitle}" to "${candidate.toProjectTitle}". You will be notified once the user allows or disallows this request.`,
+            };
+          }
+        }
+
+        const projection = yield* orchestrator
+          .getThreadRecords(input.threadId, ["runs", "turnItems"], { turnItemTypes: [] })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ThreadProjectChangeError({
+                  code:
+                    cause._tag === "OrchestratorProjectionError"
+                      ? "thread_not_found"
+                      : "orchestration_error",
+                  reason:
+                    cause._tag === "OrchestratorProjectionError"
+                      ? "The thread was not found."
+                      : "Could not read the thread.",
+                  cause,
+                }),
+            ),
+          );
+        const ineligible = validateThreadEligibleForProjectChange(projection.thread);
+        if (ineligible !== null) {
+          return yield* new ThreadProjectChangeError({
+            code: projection.thread.deletedAt !== null ? "thread_not_found" : "invalid_request",
+            reason: ineligible,
+          });
+        }
+
+        const eventSink = yield* resolveEventSink;
+        if (Option.isNone(eventSink)) {
+          return yield* new ThreadProjectChangeError({
+            code: "orchestration_error",
+            reason: "Event sink is unavailable to create a project-change approval request.",
+          });
+        }
+        const key = input.clientRequestId ?? (yield* nextProjectChangeKey);
+        const requestId = projectChangeApprovalRequestId(
+          input.threadId,
+          input.requestNamespace,
+          key,
+        );
+        const nodeId = projectChangeApprovalNodeId(requestId);
+        const turnItemId = projectChangeApprovalTurnItemId(requestId);
+        const activeRun =
+          (input.activeRunId === null
+            ? undefined
+            : projection.runs.find((run) => run.id === input.activeRunId)) ??
+          latestActiveRun(projection);
+        const runId = activeRun?.id ?? input.activeRunId;
+        const parentNodeId = activeRun?.rootNodeId ?? null;
+        const rootNodeId = activeRun?.rootNodeId ?? nodeId;
+        const projectionStore = yield* resolveProjectionStore;
+        const ordinal = Option.isSome(projectionStore)
+          ? yield* projectionStore.value
+              .getNextTurnItemOrdinal(input.threadId)
+              .pipe(Effect.orElseSucceed(() => projection.turnItems.length + 1))
+          : projection.turnItems.reduce((max, item) => Math.max(max, item.ordinal), 0) + 1;
+        const now = yield* DateTime.now;
+        const events = buildPendingProjectChangeApprovalEvents({
+          requestId,
+          nodeId,
+          turnItemId,
+          thread: projection.thread,
+          runId,
+          parentNodeId,
+          rootNodeId,
+          providerSessionId: input.providerSessionId,
+          fromProjectTitle: input.fromProjectTitle,
+          toProjectTitle: input.toProjectTitle,
+          reason: input.reason,
+          ordinal,
+          now,
+        });
+
+        yield* threadDispatch.withLock(
+          input.threadId,
+          eventSink.value.write({ events }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ThreadProjectChangeError({
+                  code: "orchestration_error",
+                  reason: "Could not record the project-change approval request.",
+                  cause,
+                }),
+            ),
+          ),
+        );
+
+        pendingProjectChangeApprovals.set(requestId, {
+          requestId,
+          threadId: input.threadId,
+          nodeId,
+          turnItemId,
+          runId,
+          providerSessionId: input.providerSessionId,
+          fromProjectId: input.fromProjectId,
+          fromProjectTitle: input.fromProjectTitle,
+          expectedWorktreePath: input.expectedWorktreePath,
+          toProjectId: input.toProjectId,
+          toProjectTitle: input.toProjectTitle,
+          toWorkspaceRoot: input.toWorkspaceRoot,
+          reason: input.reason,
+          continuationPrompt: input.continuationPrompt,
+          validateTarget: input.validateTarget,
+          onApproved: input.onApproved,
+          status: "pending",
+        });
+
+        return {
+          status: "awaiting_user_approval" as const,
+          requestId,
+          threadId: input.threadId,
+          previousProjectId: input.fromProjectId,
+          previousProjectTitle: input.fromProjectTitle,
+          projectId: input.toProjectId,
+          projectTitle: input.toProjectTitle,
+          message: `Waiting for user approval to move this thread from "${input.fromProjectTitle}" to "${input.toProjectTitle}". You will be notified once the user allows or disallows this request.`,
+        };
+      },
+      (effect, input) => projectChangeLocks.withLock(input.threadId, effect),
+    );
+
+  const respondToProjectChangeApproval: ThreadManagementServiceShape["respondToProjectChangeApproval"] =
+    Effect.fn("ThreadManagementService.respondToProjectChangeApproval")(
+      function* (command) {
+        const replayed = projectChangeResponseReceipts.get(command.commandId);
+        if (replayed !== undefined) {
+          return { ...replayed, replayed: true as const };
+        }
+        const reject = (cause: string) =>
+          new Orchestrator.OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause,
+          });
+        const projection = yield* orchestrator.getThreadRecords(command.threadId, [
+          "runs",
+          "runtimeRequests",
+          "nodes",
+          "turnItems",
+        ]);
+        const runtimeRequest = projection.runtimeRequests.find(
+          (candidate) => candidate.id === command.requestId,
+        );
+        if (runtimeRequest === undefined) {
+          return yield* reject(`Runtime request ${command.requestId} was not found.`);
+        }
+        if (runtimeRequest.status !== "pending") {
+          return yield* reject(`Runtime request ${command.requestId} is ${runtimeRequest.status}.`);
+        }
+        const eventSink = yield* resolveEventSink;
+        if (Option.isNone(eventSink)) {
+          return yield* reject("Event sink is unavailable to resolve project-change approval.");
+        }
+        const node = projection.nodes.find((candidate) => candidate.id === runtimeRequest.nodeId);
+        const turnItem = projection.turnItems.find(
+          (candidate) =>
+            candidate.type === "approval_request" && candidate.requestId === command.requestId,
+        );
+        const pending = pendingProjectChangeApprovals.get(command.requestId);
+        const now = yield* DateTime.now;
+        if (pending === undefined || pending.threadId !== command.threadId) {
+          const expiredEvents = buildResolvedProjectChangeApprovalEvents({
+            requestId: command.requestId,
+            thread: projection.thread,
+            runtimeRequest,
+            node,
+            turnItem,
+            decision: "cancel",
+            status: "expired",
+            nodeStatus: "cancelled",
+            now,
+          });
+          yield* threadDispatch.withLock(
+            command.threadId,
+            eventSink.value.write({ commandId: command.commandId, events: expiredEvents }).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new Orchestrator.OrchestratorDispatchError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                    cause,
+                  }),
+              ),
+            ),
+          );
+          return yield* reject(
+            `Project change approval request ${command.requestId} is no longer active. Ask the agent to request the move again.`,
+          );
+        }
+
+        const approved = isApprovedDecision(command.decision);
+        if (!approved) {
+          const declinedEvents = buildResolvedProjectChangeApprovalEvents({
+            requestId: command.requestId,
+            thread: projection.thread,
+            runtimeRequest,
+            node,
+            turnItem,
+            decision: command.decision ?? "decline",
+            feedback: command.feedback,
+            status: "resolved",
+            nodeStatus: "cancelled",
+            now,
+          });
+          const storedEvents = yield* threadDispatch.withLock(
+            command.threadId,
+            eventSink.value.write({ commandId: command.commandId, events: declinedEvents }).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new Orchestrator.OrchestratorDispatchError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                    cause,
+                  }),
+              ),
+            ),
+          );
+          pendingProjectChangeApprovals.set(command.requestId, {
+            ...pending,
+            status: "declined",
+          });
+          yield* dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`project-change-wake:${command.requestId}:declined`),
+            threadId: command.threadId,
+            messageId: MessageId.make(`message:project-change-wake:${command.requestId}:declined`),
+            text: projectChangeDeclinedWakeText({
+              fromProjectTitle: pending.fromProjectTitle,
+              toProjectTitle: pending.toProjectTitle,
+              feedback: command.feedback,
+            }),
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            notification: {
+              source: { kind: "system" },
+              outcome: "cancelled",
+              summary: `Declined moving thread to "${pending.toProjectTitle}"`,
+            },
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to deliver project-change denial wake", {
+                threadId: command.threadId,
+                requestId: command.requestId,
+                cause,
+              }),
+            ),
+          );
+          const sequence =
+            storedEvents.at(-1)?.sequence ??
+            (yield* orchestrator.getThreadEventSequence(command.threadId));
+          const result: Orchestrator.OrchestratorV2DispatchResult = { sequence, storedEvents };
+          projectChangeResponseReceipts.set(command.commandId, result);
+          return result;
+        }
+
+        const validated = yield* Effect.result(pending.validateTarget());
+        if (validated._tag === "Failure") {
+          const reason = validated.failure.message;
+          const cancelledEvents = buildResolvedProjectChangeApprovalEvents({
+            requestId: command.requestId,
+            thread: projection.thread,
+            runtimeRequest,
+            node,
+            turnItem,
+            decision: "cancel",
+            status: "resolved",
+            nodeStatus: "cancelled",
+            now,
+          });
+          yield* threadDispatch.withLock(
+            command.threadId,
+            eventSink.value.write({ commandId: command.commandId, events: cancelledEvents }).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new Orchestrator.OrchestratorDispatchError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                    cause,
+                  }),
+              ),
+            ),
+          );
+          pendingProjectChangeApprovals.set(command.requestId, {
+            ...pending,
+            status: "failed",
+            failureReason: reason,
+          });
+          yield* dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`project-change-wake:${command.requestId}:failed`),
+            threadId: command.threadId,
+            messageId: MessageId.make(`message:project-change-wake:${command.requestId}:failed`),
+            text: projectChangeFailedWakeText({
+              fromProjectTitle: pending.fromProjectTitle,
+              toProjectTitle: pending.toProjectTitle,
+              reason,
+            }),
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            notification: {
+              source: { kind: "system" },
+              outcome: "failed",
+              summary: `Could not move thread to "${pending.toProjectTitle}"`,
+            },
+          }).pipe(Effect.ignoreCause({ log: true }));
+          return yield* reject(reason);
+        }
+
+        const unsettledCapture = yield* orchestrator
+          .hasUnsettledCheckpointCapture(command.threadId)
+          .pipe(Effect.orElseSucceed(() => false));
+        if (unsettledCapture) {
+          return yield* reject(
+            "This thread is still saving a checkpoint. Try again after it finishes.",
+          );
+        }
+
+        const approvedEvents = buildResolvedProjectChangeApprovalEvents({
+          requestId: command.requestId,
+          thread: projection.thread,
+          runtimeRequest,
+          node,
+          turnItem,
+          decision: command.decision ?? "accept",
+          status: "resolved",
+          nodeStatus: "completed",
+          now,
+        });
+        const storedEvents = yield* threadDispatch.withLock(
+          command.threadId,
+          eventSink.value.write({ commandId: command.commandId, events: approvedEvents }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new Orchestrator.OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause,
+                }),
+            ),
+          ),
+        );
+
+        const moveResult = yield* Effect.result(
+          setThreadProjectUnlocked({
+            commandId: CommandId.make(`${command.commandId}:project-move`),
+            threadId: command.threadId,
+            expectedProjectId: pending.fromProjectId,
+            targetProjectId: validated.success.projectId,
+            targetProjectTitle: validated.success.projectTitle,
+            targetWorkspaceRoot: validated.success.workspaceRoot,
+            allowActiveRunId: latestActiveRun(projection)?.id ?? null,
+            detachLiveSessionsImmediately: true,
+            onMoved: pending.onApproved,
+          }),
+        );
+        if (moveResult._tag === "Failure") {
+          const reason = moveResult.failure.message;
+          pendingProjectChangeApprovals.set(command.requestId, {
+            ...pending,
+            status: "failed",
+            failureReason: reason,
+          });
+          yield* dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`project-change-wake:${command.requestId}:failed`),
+            threadId: command.threadId,
+            messageId: MessageId.make(`message:project-change-wake:${command.requestId}:failed`),
+            text: projectChangeFailedWakeText({
+              fromProjectTitle: pending.fromProjectTitle,
+              toProjectTitle: validated.success.projectTitle,
+              reason,
+            }),
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            notification: {
+              source: { kind: "system" },
+              outcome: "failed",
+              summary: `Could not move thread to "${validated.success.projectTitle}"`,
+            },
+          }).pipe(Effect.ignoreCause({ log: true }));
+          return yield* reject(reason);
+        }
+
+        pendingProjectChangeApprovals.set(command.requestId, {
+          ...pending,
+          toProjectTitle: validated.success.projectTitle,
+          toWorkspaceRoot: validated.success.workspaceRoot,
+          status: "approved",
+        });
+
+        yield* dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`project-change-wake:${command.requestId}:approved`),
+          threadId: command.threadId,
+          messageId: MessageId.make(`message:project-change-wake:${command.requestId}:approved`),
+          text: projectChangeApprovedWakeText({
+            fromProjectTitle: pending.fromProjectTitle,
+            toProjectTitle: validated.success.projectTitle,
+            toWorkspaceRoot: validated.success.workspaceRoot,
+            continuationPrompt: pending.continuationPrompt,
+          }),
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+          notification: {
+            source: { kind: "system" },
+            outcome: "completed",
+            summary: `Moved thread to "${validated.success.projectTitle}"`,
+          },
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to deliver project-change approval wake", {
+              threadId: command.threadId,
+              requestId: command.requestId,
+              cause,
+            }),
+          ),
+        );
+
+        const sequence =
+          storedEvents.at(-1)?.sequence ??
+          (yield* orchestrator.getThreadEventSequence(command.threadId));
+        const result: Orchestrator.OrchestratorV2DispatchResult = { sequence, storedEvents };
+        projectChangeResponseReceipts.set(command.commandId, result);
+        return result;
+      },
+      (effect, command) => projectChangeLocks.withLock(command.threadId, effect),
+    );
+
+  const getPendingProjectChangeApproval: ThreadManagementServiceShape["getPendingProjectChangeApproval"] =
+    (requestId) => Effect.sync(() => pendingProjectChangeApprovals.get(requestId));
+
   return ThreadManagementService.of({
     ensureLegacyTranscript,
     searchThreadStream: (input) =>
@@ -2487,6 +3486,10 @@ const make = Effect.gen(function* () {
     settleThread,
     interruptThread,
     stopDelegatedTasks,
+    setThreadProject,
+    requestProjectChangeApproval,
+    respondToProjectChangeApproval,
+    getPendingProjectChangeApproval,
     stopWorkflow,
     forceStopThread,
     awaitBackgroundTasks,

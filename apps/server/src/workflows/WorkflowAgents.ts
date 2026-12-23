@@ -1,4 +1,6 @@
 import type {
+  BusyForkPolicy,
+  BusyForkStrategy,
   ModelSelection,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
   ProviderInteractionMode,
@@ -130,6 +132,8 @@ export class WorkflowAgents extends Context.Service<
       readonly askSourceToListPreserved?: boolean | undefined;
       readonly sideChat?: boolean | undefined;
       readonly model?: AgentModel | undefined;
+      readonly busyForkStrategy?: BusyForkStrategy | undefined;
+      readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
     }) => Effect.Effect<
       {
         readonly threadId: string;
@@ -151,6 +155,8 @@ export class WorkflowAgents extends Context.Service<
       readonly reflectionPrompt?: string | undefined;
       readonly title?: string | undefined;
       readonly model?: AgentModel | undefined;
+      readonly busyForkStrategy?: BusyForkStrategy | undefined;
+      readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
     }) => Effect.Effect<
       {
         readonly baseThreadId: string;
@@ -168,6 +174,8 @@ export class WorkflowAgents extends Context.Service<
       readonly subject?: string | undefined;
       readonly body: string;
       readonly bypassTriage?: boolean | undefined;
+      readonly busyForkStrategy?: BusyForkStrategy | undefined;
+      readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
     }) => Effect.Effect<
       {
         readonly messageId: string;

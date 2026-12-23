@@ -1,9 +1,12 @@
 import {
-  ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT,
-  ANTIGRAVITY_YIELD_TO_FORK_PROMPT,
+  type BusyForkPolicy,
+  type BusyForkStrategy,
   CommandId,
+  DEFAULT_BUSY_FORK_POLICY,
   latestProviderTurnForAttempt,
   MessageId,
+  RESUME_AFTER_FORK_PROMPT,
+  YIELD_TO_FORK_PROMPT,
   type CachePreservingForkContinueSkipReason,
   type ModelSelection,
   type OrchestrationV2AppThread,
@@ -18,6 +21,7 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ServerCommand,
+  type OrchestrationV2TurnItem,
   type ProviderDriverKind,
   type ProviderInstanceId,
   type RunId,
@@ -39,17 +43,18 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Hex from "effect/encoding/Hex";
 
 import {
+  computeActiveTurnAgeMs,
   decideBusyForkExecutionRoute,
   detectMainThreadOverride,
+  estimateActiveTurnNewTokens,
+  resolveBusyForkPolicy,
+  resolveCanForkWhileSourceRunning,
 } from "../agentCity/CachePreservingForkService.ts";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-import {
-  canForkBusySourceNatively,
-  isActiveRun,
-  isNativeMaintenanceCommand,
-} from "./CommandPolicy.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { isActiveRun, isNativeMaintenanceCommand } from "./CommandPolicy.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -71,6 +76,7 @@ export interface SideChatCacheForkConfig {
   readonly nativeBindTimeoutMs: number;
   readonly steerRetryDelayMs: number;
   readonly maxSteerStartRetries: number;
+  readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
 }
 
 export const DEFAULT_SIDE_CHAT_CACHE_FORK_CONFIG: SideChatCacheForkConfig = {
@@ -157,22 +163,50 @@ export interface SideChatCacheForkEvaluationInput {
   readonly sourceAttempts: ReadonlyArray<OrchestrationV2RunAttempt>;
   readonly sourceProviderSessions: ReadonlyArray<OrchestrationV2ProviderSession>;
   readonly sourceMessages?:
-    | ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "id" | "text" | "attachments">>
+    | ReadonlyArray<
+        Pick<OrchestrationV2ConversationMessage, "id" | "text" | "attachments"> & {
+          readonly runId?: RunId | null | undefined;
+        }
+      >
     | undefined;
+  readonly sourceTurnItems?: ReadonlyArray<OrchestrationV2TurnItem> | undefined;
   readonly sourceRuntimeRequests?:
     | ReadonlyArray<Pick<OrchestrationV2RuntimeRequest, "status">>
     | undefined;
   readonly sourceDriver?: ProviderDriverKind | null | undefined;
   readonly fallbackCapabilities?: OrchestrationV2ProviderCapabilities | undefined;
+  readonly busyForkStrategy?: BusyForkStrategy | undefined;
+  readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
+  readonly nowMs?: number | undefined;
+  readonly activeTurnAgeMs?: number | undefined;
+  readonly estimatedNewTokens?: number | undefined;
+  readonly allowPortableFallback?: boolean | undefined;
 }
 
 export type SideChatCacheForkStrategy =
   | "passthrough"
   | "direct_affinity_only"
   | "settling_parent_reanchor"
+  | "yield_fork_continue"
+  | "yield_fork_override_detected"
+  | "yield_fallback"
   | "antigravity_yield_fork_continue"
   | "antigravity_yield_fork_override_detected"
   | "antigravity_yield_fallback";
+
+function sideChatYieldStrategy(
+  driver: ProviderDriverKind | string | null,
+  outcome: "continue" | "override" | "fallback",
+): SideChatCacheForkStrategy {
+  if (driver === ANTIGRAVITY_DRIVER) {
+    if (outcome === "continue") return "antigravity_yield_fork_continue";
+    if (outcome === "override") return "antigravity_yield_fork_override_detected";
+    return "antigravity_yield_fallback";
+  }
+  if (outcome === "continue") return "yield_fork_continue";
+  if (outcome === "override") return "yield_fork_override_detected";
+  return "yield_fallback";
+}
 
 export interface SideChatCacheForkDispatchOutcome {
   readonly dispatch: Orchestrator.OrchestratorV2DispatchResult;
@@ -437,15 +471,40 @@ export function evaluateSideChatCacheForkNeed(
   const sourceProviderTurn =
     sourceRun === null ? undefined : providerTurnForRun(sourceRecords, sourceRun);
   const latestDone = latestForkableRun(input.sourceRuns);
-  const route = decideBusyForkExecutionRoute({
+  const effectiveCapabilitiesForRoute =
+    negotiatedCapabilities ?? (driver === ANTIGRAVITY_DRIVER ? undefined : effectiveCapabilities);
+  const canForkWhileSourceRunning = resolveCanForkWhileSourceRunning({
     driver,
-    capabilities:
-      negotiatedCapabilities ?? (driver === ANTIGRAVITY_DRIVER ? undefined : effectiveCapabilities),
+    capabilities: effectiveCapabilitiesForRoute,
     hasNativeTurnBoundary: sourceProviderTurn?.nativeTurnRef != null,
     hasForkableSourceRun: latestDone !== undefined,
   });
+  const activeTurnAgeMs =
+    input.activeTurnAgeMs ??
+    (input.nowMs === undefined ? 0 : computeActiveTurnAgeMs(activeRun, input.nowMs));
+  const estimatedNewTokens =
+    input.estimatedNewTokens ??
+    estimateActiveTurnNewTokens(
+      {
+        runs: input.sourceRuns,
+        providerTurns: input.sourceProviderTurns,
+        messages: input.sourceMessages,
+        turnItems: input.sourceTurnItems,
+      },
+      activeRun,
+    );
+  const route = decideBusyForkExecutionRoute({
+    providerDriver: driver,
+    canForkWhileSourceRunning,
+    sourceBusy: true,
+    strategy: input.busyForkStrategy,
+    policy: input.busyForkPolicy,
+    activeTurnAgeMs,
+    estimatedNewTokens,
+    allowPortableFallback: input.allowPortableFallback,
+  });
 
-  if (route === "direct_native") {
+  if (route === "direct_busy") {
     if (driver === ANTIGRAVITY_DRIVER) {
       return {
         action: "direct_affinity_only",
@@ -459,28 +518,16 @@ export function evaluateSideChatCacheForkNeed(
     return { action: "passthrough", reason: "busy_native_supported" };
   }
 
-  if (route !== "antigravity_yield_workaround") {
+  if (route !== "yield_then_fork") {
     return { action: "passthrough", reason: "busy_non_yieldable_driver" };
   }
 
-  const sourceRunsAfterFork = input.sourceRuns.filter(
-    (candidate) => sourceRun === null || candidate.ordinal > sourceRun.ordinal,
-  );
-  const sourceBusy = sourceRunsAfterFork.some(isActiveRun);
   if (
-    sourceRun !== null &&
-    !sourceBusy &&
-    effectiveCapabilities !== undefined &&
-    canForkBusySourceNatively(effectiveCapabilities, sourceProviderTurn?.nativeTurnRef != null)
+    negotiatedCapabilities !== undefined &&
+    !negotiatedCapabilities.turns.supportsActiveSteering &&
+    driver !== ANTIGRAVITY_DRIVER
   ) {
-    return {
-      action: "direct_affinity_only",
-      sourceThreadId: pendingForkTransfer.sourceThreadId,
-      pendingForkTransfer,
-      driver,
-      sourceWasBusy: true,
-      reanchorRun: null,
-    };
+    return { action: "passthrough", reason: "busy_non_yieldable_driver" };
   }
 
   if (activeRun.status === "waiting") {
@@ -546,6 +593,7 @@ const make = Effect.gen(function* () {
   const configOverride = yield* SideChatCacheForkConfigOverride;
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const forkCacheMonitor = yield* Effect.serviceOption(ForkCacheMonitor.ForkCacheMonitor);
+  const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const yieldLocks = yield* KeyedLock.make<ThreadId>();
   let fallbackTokenSequence = 0;
 
@@ -619,6 +667,7 @@ const make = Effect.gen(function* () {
         "providerTurns",
         "providerSessions",
         "messages",
+        "turnItems",
         "runtimeRequests",
       ])
       .pipe(Effect.orElseSucceed(() => null));
@@ -1050,7 +1099,7 @@ const make = Effect.gen(function* () {
           commandId: continueCommandId,
           threadId: params.sourceThreadId,
           messageId: continueMessageId,
-          text: ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT,
+          text: RESUME_AFTER_FORK_PROMPT,
           attachments: [],
           dispatchMode: { type: "queue_after_active" },
           explicitQueue: true,
@@ -1060,7 +1109,7 @@ const make = Effect.gen(function* () {
       );
       if (Exit.isFailure(sendExit)) {
         yield* Effect.logWarning(
-          "Failed to send post-side-chat-fork continue to yielded Antigravity thread",
+          "Failed to send post-side-chat-fork continue to yielded parent thread",
           {
             sourceThreadId: params.sourceThreadId,
             yieldedRunId: params.yieldedRun.id,
@@ -1219,6 +1268,18 @@ const make = Effect.gen(function* () {
             activeProviderThread?.driver,
           );
 
+    const settingsPolicy = Option.isSome(serverSettings)
+      ? yield* serverSettings.value.getSettings.pipe(
+          Effect.map((current) => current.busyForkPolicy),
+          Effect.orElseSucceed(() => DEFAULT_BUSY_FORK_POLICY),
+        )
+      : DEFAULT_BUSY_FORK_POLICY;
+    const effectiveBusyForkPolicy = resolveBusyForkPolicy(
+      settingsPolicy,
+      configOverride?.busyForkPolicy,
+    );
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+
     const need = evaluateSideChatCacheForkNeed({
       thread: targetRecords.thread,
       targetRuns: targetRecords.runs,
@@ -1235,8 +1296,11 @@ const make = Effect.gen(function* () {
       sourceAttempts: sourceRecords?.attempts ?? [],
       sourceProviderSessions: sourceRecords?.providerSessions ?? [],
       sourceMessages: sourceRecords?.messages ?? [],
+      sourceTurnItems: sourceRecords?.turnItems ?? [],
       sourceRuntimeRequests: sourceRecords?.runtimeRequests ?? [],
       sourceDriver,
+      busyForkPolicy: effectiveBusyForkPolicy,
+      nowMs,
     });
     return { need, sourceRecords };
   });
@@ -1411,7 +1475,7 @@ const make = Effect.gen(function* () {
             };
           }
 
-          // `yield_and_fork`: temporary Antigravity-only mid-turn workaround matching CachePreservingForkService.
+          // `yield_and_fork`: gently yields the active parent turn so the side chat forks natively at T = now.
           const baselineUserMessageIds = new Set<string>(
             (sourceRecords?.messages ?? [])
               .filter((message) => message.role === "user")
@@ -1441,7 +1505,7 @@ const make = Effect.gen(function* () {
               });
               return {
                 dispatch: applied.dispatch,
-                strategy: "antigravity_yield_fallback" as const,
+                strategy: sideChatYieldStrategy(need.driver, "fallback"),
                 skipReason: null,
                 sourceThreadId: need.sourceThreadId,
                 preferredAccount: applied.preferredAccount,
@@ -1556,7 +1620,7 @@ const make = Effect.gen(function* () {
                   commandId: steerCommandId,
                   threadId: need.sourceThreadId,
                   messageId: yieldMessageId,
-                  text: ANTIGRAVITY_YIELD_TO_FORK_PROMPT,
+                  text: YIELD_TO_FORK_PROMPT,
                   attachments: [],
                   modelSelection: steerable.modelSelection,
                   dispatchMode: {
@@ -1625,10 +1689,11 @@ const make = Effect.gen(function* () {
                 };
               }
               yield* Effect.logWarning(
-                "Could not steer busy Antigravity parent for side chat fork; falling back to normal dispatch",
+                "Could not steer busy parent for side chat fork; falling back to normal dispatch",
                 {
                   sourceThreadId: need.sourceThreadId,
                   targetThreadId: command.threadId,
+                  driver: need.driver,
                   activeRunId: steerable.id,
                   cause: steerExit.cause,
                 },
@@ -1657,7 +1722,7 @@ const make = Effect.gen(function* () {
             });
             return {
               dispatch: applied.dispatch,
-              strategy: "antigravity_yield_fallback" as const,
+              strategy: sideChatYieldStrategy(need.driver, "fallback"),
               skipReason: null,
               sourceThreadId: need.sourceThreadId,
               preferredAccount: applied.preferredAccount,
@@ -1686,10 +1751,11 @@ const make = Effect.gen(function* () {
 
           if (!yieldedCleanly) {
             yield* Effect.logWarning(
-              "Parent Antigravity turn did not yield cleanly for side chat; falling back to normal dispatch",
+              "Parent turn did not yield cleanly for side chat; falling back to normal dispatch",
               {
                 sourceThreadId: need.sourceThreadId,
                 targetThreadId: command.threadId,
+                driver: need.driver,
                 activeRunId: yieldedTargetRun.id,
                 timedOut: waited.timedOut,
                 deleted: waited.deleted,
@@ -1711,7 +1777,7 @@ const make = Effect.gen(function* () {
             });
             return {
               dispatch: applied.dispatch,
-              strategy: "antigravity_yield_fallback" as const,
+              strategy: sideChatYieldStrategy(need.driver, "fallback"),
               skipReason: null,
               sourceThreadId: need.sourceThreadId,
               preferredAccount: applied.preferredAccount,
@@ -1798,9 +1864,10 @@ const make = Effect.gen(function* () {
 
             yield* ensureResumeIfStillNeeded;
 
-            const strategy: SideChatCacheForkStrategy = resumeResult.resumedMainThread
-              ? "antigravity_yield_fork_continue"
-              : "antigravity_yield_fork_override_detected";
+            const strategy = sideChatYieldStrategy(
+              need.driver,
+              resumeResult.resumedMainThread ? "continue" : "override",
+            );
 
             return {
               dispatch: applied.dispatch,

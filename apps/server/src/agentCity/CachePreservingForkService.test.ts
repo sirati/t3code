@@ -1,7 +1,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  type BusyForkPolicy,
   ContextTransferId,
+  DEFAULT_SERVER_SETTINGS,
   EventId,
   MessageId,
   NodeId,
@@ -13,6 +15,7 @@ import {
   ProviderTurnId,
   RunAttemptId,
   RunId,
+  TurnItemId,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ProviderCapabilities,
@@ -20,6 +23,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
@@ -32,6 +36,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 class TestThreadStubError extends Schema.TaggedError<TestThreadStubError>()("TestThreadStubError", {
   message: Schema.String,
@@ -46,6 +51,11 @@ import {
   ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT,
   ANTIGRAVITY_YIELD_TO_FORK_PROMPT,
   CachePreservingForkError,
+  DEFAULT_BUSY_FORK_MAX_AGE_MS,
+  DEFAULT_BUSY_FORK_MAX_NEW_TOKENS,
+  DEFAULT_BUSY_FORK_POLICY,
+  RESUME_AFTER_FORK_PROMPT,
+  YIELD_TO_FORK_PROMPT,
 } from "../../../../packages/contracts/src/forkCacheMonitor.ts";
 import { ClaudeProviderCapabilities } from "../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -57,6 +67,7 @@ import {
   makeCliproxyAccountPinStore,
 } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as CachePreservingForkService from "./CachePreservingForkService.ts";
 import * as ForkCacheMonitor from "./ForkCacheMonitor.ts";
 
@@ -70,6 +81,7 @@ interface MutableThreadRecord {
   providerTurns: Array<OrchestrationV2ProviderTurn>;
   providerSessions: Array<OrchestrationV2ProviderSession>;
   messages: Array<OrchestrationV2ConversationMessage>;
+  turnItems: Array<OrchestrationV2TurnItem>;
 }
 
 interface RecordedEvent {
@@ -92,6 +104,11 @@ function makeHarness(options: {
   ) => Effect.Effect<{ readonly run: OrchestrationV2Run | null; readonly timedOut: boolean }>;
   readonly failForkDispatch?: boolean;
   readonly includeMonitor?: boolean;
+  readonly activeRunStartedAt?: DateTime.Utc;
+  readonly completedTurnTokenUsage?: OrchestrationV2ProviderTurn["tokenUsage"];
+  readonly activeTurnTokenUsage?: OrchestrationV2ProviderTurn["tokenUsage"];
+  readonly activeTurnItems?: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly busyForkPolicySettings?: Partial<BusyForkPolicy>;
 }) {
   const driver = ProviderDriverKind.make(options.driver);
   const instanceId = ProviderInstanceId.make(options.driver);
@@ -131,6 +148,7 @@ function makeHarness(options: {
     completedAt: NOW,
   };
 
+  const activeRunStartedAt = options.activeRunStartedAt ?? NOW;
   const activeRun: OrchestrationV2Run = {
     id: activeRunId,
     threadId: sourceThreadId,
@@ -145,8 +163,8 @@ function makeHarness(options: {
     queuePosition: null,
     checkpointId: null,
     contextHandoffId: null,
-    requestedAt: NOW,
-    startedAt: NOW,
+    requestedAt: activeRunStartedAt,
+    startedAt: activeRunStartedAt,
     completedAt: null,
   };
 
@@ -162,6 +180,9 @@ function makeHarness(options: {
       status: "completed",
       startedAt: NOW,
       completedAt: NOW,
+      ...(options.completedTurnTokenUsage === undefined
+        ? {}
+        : { tokenUsage: options.completedTurnTokenUsage }),
       turnTokenUsage: {
         usageScope: "main_agent",
         usageStatus: "complete",
@@ -181,8 +202,11 @@ function makeHarness(options: {
             nativeTurnRef: { driver, nativeId: "native-turn-2", strength: "strong" as const },
             ordinal: 2,
             status: "running" as const,
-            startedAt: NOW,
+            startedAt: activeRunStartedAt,
             completedAt: null,
+            ...(options.activeTurnTokenUsage === undefined
+              ? {}
+              : { tokenUsage: options.activeTurnTokenUsage }),
           },
         ]
       : []),
@@ -301,6 +325,7 @@ function makeHarness(options: {
       },
     ],
     messages,
+    turnItems: [...(options.activeTurnItems ?? [])],
   };
 
   const recordsByThread = new Map<ThreadId, MutableThreadRecord>([[sourceThreadId, sourceRecord]]);
@@ -322,6 +347,7 @@ function makeHarness(options: {
         providerTurns: [...record.providerTurns],
         providerSessions: [...record.providerSessions],
         messages: [...record.messages],
+        turnItems: [...record.turnItems],
       });
     },
     dispatch: (command: Record<string, unknown>) =>
@@ -348,6 +374,7 @@ function makeHarness(options: {
             },
             runs: [],
             messages: [],
+            turnItems: [],
           });
           return {
             sequence: timeline.length,
@@ -507,11 +534,25 @@ function makeHarness(options: {
           notifications: Stream.empty,
         });
 
+  const settingsLayer =
+    options.busyForkPolicySettings === undefined
+      ? Layer.empty
+      : Layer.succeed(ServerSettings.ServerSettingsService, {
+          getSettings: Effect.succeed({
+            ...DEFAULT_SERVER_SETTINGS,
+            busyForkPolicy: {
+              ...DEFAULT_BUSY_FORK_POLICY,
+              ...options.busyForkPolicySettings,
+            },
+          }),
+        } as unknown as ServerSettings.ServerSettingsService["Service"]);
+
   const deps = Layer.mergeAll(
     Layer.succeed(ThreadManagement.ThreadManagementService, threadMgmt),
     Layer.succeed(ProviderRegistry.ProviderRegistry, providerRegistry),
     Layer.succeed(CliproxyAccountPinStore, pinStore),
     monitorStubLayer,
+    settingsLayer,
     Layer.succeed(Orchestrator.OrchestratorV2, {} as Orchestrator.OrchestratorV2["Service"]),
     NodeCrypto.layer,
   );
@@ -531,40 +572,138 @@ function makeHarness(options: {
 }
 
 describe("CachePreservingForkService", () => {
-  it("decideBusyForkExecutionRoute routes Codex/Claude directly and Antigravity through temporary yield workaround", () => {
+  it("decideBusyForkExecutionRoute enforces all strategies and freshness thresholds across Antigravity, Claude, and Codex", () => {
+    const policy = {
+      maxNewTokensForDirectFork: DEFAULT_BUSY_FORK_MAX_NEW_TOKENS,
+      maxActiveTurnAgeMsForDirectFork: DEFAULT_BUSY_FORK_MAX_AGE_MS,
+    };
+
+    // Idle thread always takes direct_idle regardless of strategy or provider.
+    for (const driver of ["antigravity", "claudeAgent", "codex"] as const) {
+      for (const strategy of ["auto", "yield_current_turn", "last_completed_turn"] as const) {
+        expect(
+          CachePreservingForkService.decideBusyForkExecutionRoute({
+            providerDriver: driver,
+            canForkWhileSourceRunning: driver !== "antigravity",
+            sourceBusy: false,
+            strategy,
+            policy,
+            activeTurnAgeMs: 6 * 60 * 60 * 1000,
+            estimatedNewTokens: 50_000,
+          }),
+        ).toBe("direct_idle");
+      }
+    }
+
+    // Claude / Codex "auto" with < 4k tokens AND < 20m -> direct_busy (instant N-1)
+    for (const driver of ["claudeAgent", "codex"] as const) {
+      expect(
+        CachePreservingForkService.decideBusyForkExecutionRoute({
+          providerDriver: driver,
+          canForkWhileSourceRunning: true,
+          sourceBusy: true,
+          strategy: "auto",
+          policy,
+          activeTurnAgeMs: 19 * 60 * 1000,
+          estimatedNewTokens: 3_999,
+        }),
+      ).toBe("direct_busy");
+
+      // >= 4k tokens even at 1m -> yield_then_fork
+      expect(
+        CachePreservingForkService.decideBusyForkExecutionRoute({
+          providerDriver: driver,
+          canForkWhileSourceRunning: true,
+          sourceBusy: true,
+          strategy: "auto",
+          policy,
+          activeTurnAgeMs: 60 * 1000,
+          estimatedNewTokens: 4_000,
+        }),
+      ).toBe("yield_then_fork");
+
+      // >= 20m age even with < 4k tokens -> yield_then_fork
+      expect(
+        CachePreservingForkService.decideBusyForkExecutionRoute({
+          providerDriver: driver,
+          canForkWhileSourceRunning: true,
+          sourceBusy: true,
+          strategy: "auto",
+          policy,
+          activeTurnAgeMs: 20 * 60 * 1000,
+          estimatedNewTokens: 250,
+        }),
+      ).toBe("yield_then_fork");
+
+      // Explicit yield_current_turn -> yield_then_fork even on brand-new turn
+      expect(
+        CachePreservingForkService.decideBusyForkExecutionRoute({
+          providerDriver: driver,
+          canForkWhileSourceRunning: true,
+          sourceBusy: true,
+          strategy: "yield_current_turn",
+          policy,
+          activeTurnAgeMs: 0,
+          estimatedNewTokens: 0,
+        }),
+      ).toBe("yield_then_fork");
+
+      // Explicit last_completed_turn -> direct_busy even on 6-hour heavy turn
+      expect(
+        CachePreservingForkService.decideBusyForkExecutionRoute({
+          providerDriver: driver,
+          canForkWhileSourceRunning: true,
+          sourceBusy: true,
+          strategy: "last_completed_turn",
+          policy,
+          activeTurnAgeMs: 6 * 60 * 60 * 1000,
+          estimatedNewTokens: 80_000,
+        }),
+      ).toBe("direct_busy");
+    }
+
+    // Antigravity (canForkWhileSourceRunning: false)
     expect(
       CachePreservingForkService.decideBusyForkExecutionRoute({
-        driver: "codex",
-        capabilities: CodexProviderCapabilities,
-        hasNativeTurnBoundary: true,
-        hasForkableSourceRun: true,
+        providerDriver: "antigravity",
+        canForkWhileSourceRunning: false,
+        sourceBusy: true,
+        strategy: "auto",
+        policy,
+        activeTurnAgeMs: 5_000,
+        estimatedNewTokens: 100,
       }),
-    ).toBe("direct_native");
+    ).toBe("yield_then_fork");
+
+    // Antigravity explicit last_completed_turn preserves cache by default unless portable fallback is opted in
+    expect(
+      CachePreservingForkService.decideBusyForkExecutionRoute({
+        providerDriver: "antigravity",
+        canForkWhileSourceRunning: false,
+        sourceBusy: true,
+        strategy: "last_completed_turn",
+        policy,
+        activeTurnAgeMs: 5_000,
+        estimatedNewTokens: 100,
+      }),
+    ).toBe("yield_then_fork");
 
     expect(
       CachePreservingForkService.decideBusyForkExecutionRoute({
-        driver: "claudeAgent",
-        capabilities: ClaudeProviderCapabilities,
-        hasNativeTurnBoundary: false,
-        hasForkableSourceRun: true,
+        providerDriver: "antigravity",
+        canForkWhileSourceRunning: false,
+        sourceBusy: true,
+        strategy: "last_completed_turn",
+        policy,
+        activeTurnAgeMs: 5_000,
+        estimatedNewTokens: 100,
+        allowPortableFallback: true,
       }),
-    ).toBe("direct_native");
+    ).toBe("direct_busy_portable_fallback");
 
+    // Future Antigravity with mid-turn fork support resolves to direct_busy when under thresholds
     expect(
-      CachePreservingForkService.decideBusyForkExecutionRoute({
-        driver: "antigravity",
-        capabilities: {
-          ...AntigravityProviderCapabilities,
-          threads: { ...AntigravityProviderCapabilities.threads, canForkThread: true },
-        },
-        hasNativeTurnBoundary: true,
-        hasForkableSourceRun: true,
-      }),
-    ).toBe("antigravity_yield_workaround");
-
-    // Once Antigravity/ACP advertises mid-turn native fork capabilities, direct_native wins automatically.
-    expect(
-      CachePreservingForkService.decideBusyForkExecutionRoute({
+      CachePreservingForkService.resolveCanForkWhileSourceRunning({
         driver: "antigravity",
         capabilities: {
           ...AntigravityProviderCapabilities,
@@ -578,7 +717,148 @@ describe("CachePreservingForkService", () => {
         hasNativeTurnBoundary: true,
         hasForkableSourceRun: true,
       }),
-    ).toBe("direct_native");
+    ).toBe(true);
+    expect(
+      CachePreservingForkService.resolveCanForkWhileSourceRunning({
+        driver: "codex",
+        capabilities: CodexProviderCapabilities,
+        hasNativeTurnBoundary: true,
+        hasForkableSourceRun: true,
+      }),
+    ).toBe(true);
+    expect(
+      CachePreservingForkService.resolveCanForkWhileSourceRunning({
+        driver: "claudeAgent",
+        capabilities: ClaudeProviderCapabilities,
+        hasNativeTurnBoundary: false,
+        hasForkableSourceRun: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("estimateActiveTurnNewTokens uses live providerTurn tokenUsage delta and falls back to turn-item text length", () => {
+    const threadId = ThreadId.make("thread:est");
+    const ptId = ProviderThreadId.make("pt:est");
+    const run1: OrchestrationV2Run = {
+      id: RunId.make("run:1"),
+      threadId,
+      ordinal: 1,
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: ptId,
+      modelSelection: { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus" },
+      status: "completed",
+      userMessageId: MessageId.make("msg:1"),
+      rootNodeId: NodeId.make("node:1"),
+      activeAttemptId: RunAttemptId.make("att:1"),
+      queuePosition: null,
+      checkpointId: null,
+      contextHandoffId: null,
+      requestedAt: NOW,
+      startedAt: NOW,
+      completedAt: NOW,
+    };
+    const run2: OrchestrationV2Run = {
+      ...run1,
+      id: RunId.make("run:2"),
+      ordinal: 2,
+      status: "running",
+      userMessageId: MessageId.make("msg:2"),
+      rootNodeId: NodeId.make("node:2"),
+      activeAttemptId: RunAttemptId.make("att:2"),
+      completedAt: null,
+    };
+
+    // Case 1: Live tokenUsage delta against prior completed run
+    const liveDelta = CachePreservingForkService.estimateActiveTurnNewTokens(
+      {
+        runs: [run1, run2],
+        providerTurns: [
+          {
+            runAttemptId: RunAttemptId.make("att:1"),
+            ordinal: 1,
+            tokenUsage: { usedTokens: 20_000, updatedAt: "2026-12-23T10:20:00.000Z" },
+          },
+          {
+            runAttemptId: RunAttemptId.make("att:2"),
+            ordinal: 2,
+            tokenUsage: { usedTokens: 26_500, updatedAt: "2026-12-23T10:21:00.000Z" },
+          },
+        ],
+      },
+      run2,
+    );
+    expect(liveDelta).toBe(6_500);
+
+    // Case 2: Turn-item + non-duplicate message fallback (Math.ceil(chars / 4))
+    const baseItem = {
+      threadId,
+      runId: run2.id,
+      nodeId: NodeId.make("node:2"),
+      providerThreadId: ptId,
+      providerTurnId: ProviderTurnId.make("pturn:2"),
+      nativeItemRef: null,
+      parentItemId: null,
+      status: "completed" as const,
+      title: null,
+      startedAt: NOW,
+      completedAt: NOW,
+      updatedAt: NOW,
+    };
+    const assistantMsgId = MessageId.make("msg:assistant-2");
+    const turnItems: Array<OrchestrationV2TurnItem> = [
+      {
+        ...baseItem,
+        id: TurnItemId.make("item:1"),
+        ordinal: 1,
+        type: "assistant_message",
+        messageId: assistantMsgId,
+        text: "a".repeat(400),
+        streaming: false,
+      },
+      {
+        ...baseItem,
+        id: TurnItemId.make("item:2"),
+        ordinal: 2,
+        type: "reasoning",
+        text: "b".repeat(800),
+        streaming: false,
+      },
+      {
+        ...baseItem,
+        id: TurnItemId.make("item:3"),
+        ordinal: 3,
+        type: "command_execution",
+        input: "c".repeat(100),
+        output: "d".repeat(1_500),
+      },
+      {
+        ...baseItem,
+        id: TurnItemId.make("item:4"),
+        ordinal: 4,
+        type: "dynamic_tool",
+        toolName: null,
+        input: "e".repeat(200),
+        output: "f".repeat(1_000),
+      },
+    ];
+    const fallbackEstimate = CachePreservingForkService.estimateActiveTurnNewTokens(
+      {
+        runs: [run1, run2],
+        providerTurns: [],
+        turnItems,
+        messages: [
+          // Duplicate of item:1 -> must NOT be double-counted
+          { id: assistantMsgId, runId: run2.id, text: "a".repeat(400) },
+          // Unique user prompt -> IS counted
+          { id: MessageId.make("msg:2"), runId: run2.id, text: "u".repeat(40) },
+          // Prior run message -> ignored
+          { id: MessageId.make("msg:1"), runId: run1.id, text: "z".repeat(4_000) },
+        ],
+      },
+      run2,
+    );
+    // Total chars = 400 + 800 + 100 + 1500 + 200 + 1000 + 40 = 4040 -> 1010 tokens
+    expect(fallbackEstimate).toBe(Math.ceil(4_040 / 4));
   });
 
   it.effect(
@@ -1020,6 +1300,134 @@ describe("CachePreservingForkService", () => {
         expect(harness.pinStore.getPinnedAccount(result.targetThreadId)).toBe(
           "acct-inherited@example.com",
         );
+      }),
+  );
+
+  it.effect(
+    "executes yield-then-fork on busy Claude and Codex threads when auto policy token or age thresholds trigger, and respects explicit strategy overrides",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(NOW));
+
+        // 1. Busy Claude & Codex over >= 4k live token delta (even at 1m age) -> yield_fork_continue
+        const oneMinuteAgo = DateTime.makeUnsafe("2026-12-23T10:19:00.000Z");
+        for (const driver of ["claudeAgent", "codex"] as const) {
+          const harness = makeHarness({
+            driver,
+            busy: true,
+            activeRunStartedAt: oneMinuteAgo,
+            completedTurnTokenUsage: { usedTokens: 20_000, updatedAt: "2026-12-23T10:18:00.000Z" },
+            activeTurnTokenUsage: { usedTokens: 24_500, updatedAt: "2026-12-23T10:19:30.000Z" },
+          });
+          const result = yield* Effect.flatMap(
+            CachePreservingForkService.CachePreservingForkService,
+            (svc) =>
+              svc.forkPreservingCache({
+                threadId: harness.sourceThreadId,
+                forkKind: "fork",
+                initialPrompt: "Inspect latest mid-turn progress.",
+              }),
+          ).pipe(Effect.provide(harness.layer));
+
+          expect(result.strategy).toBe("yield_fork_continue");
+          expect(result.yieldedRunId).toBe(harness.activeRunId);
+          expect(result.resumedMainThread).toBe(true);
+          expect(harness.timeline[0]?.detail).toMatchObject({
+            threadId: harness.sourceThreadId,
+            mode: "steer",
+            text: YIELD_TO_FORK_PROMPT,
+          });
+          expect(harness.timeline[2]?.detail).toMatchObject({
+            type: "thread.fork",
+            sourcePoint: { type: "run", runId: harness.activeRunId },
+          });
+          expect(harness.timeline[4]?.detail).toMatchObject({
+            threadId: harness.sourceThreadId,
+            mode: "queue",
+            text: RESUME_AFTER_FORK_PROMPT,
+          });
+        }
+
+        // 2. Busy Claude turn running for 25 minutes (< 4k tokens) -> auto triggers yield_fork_continue
+        const twentyFiveMinutesAgo = DateTime.makeUnsafe("2026-12-23T09:55:00.000Z");
+        const oldClaudeHarness = makeHarness({
+          driver: "claudeAgent",
+          busy: true,
+          activeRunStartedAt: twentyFiveMinutesAgo,
+        });
+        const oldClaudeResult = yield* Effect.flatMap(
+          CachePreservingForkService.CachePreservingForkService,
+          (svc) =>
+            svc.forkPreservingCache({
+              threadId: oldClaudeHarness.sourceThreadId,
+              forkKind: "escalate",
+            }),
+        ).pipe(Effect.provide(oldClaudeHarness.layer));
+        expect(oldClaudeResult.strategy).toBe("yield_fork_continue");
+        expect(oldClaudeResult.yieldedRunId).toBe(oldClaudeHarness.activeRunId);
+
+        // 3. Same 6-hour Codex turn with explicit busyForkStrategy: "last_completed_turn" -> instant busy_native_direct
+        const sixHoursAgo = DateTime.makeUnsafe("2026-12-23T04:20:00.000Z");
+        const sixHourCodexHarness = makeHarness({
+          driver: "codex",
+          busy: true,
+          activeRunStartedAt: sixHoursAgo,
+          completedTurnTokenUsage: { usedTokens: 10_000, updatedAt: "2026-12-23T04:19:00.000Z" },
+          activeTurnTokenUsage: { usedTokens: 60_000, updatedAt: "2026-12-23T10:19:00.000Z" },
+        });
+        const sixHourCodexResult = yield* Effect.flatMap(
+          CachePreservingForkService.CachePreservingForkService,
+          (svc) =>
+            svc.forkPreservingCache({
+              threadId: sixHourCodexHarness.sourceThreadId,
+              busyForkStrategy: "last_completed_turn",
+            }),
+        ).pipe(Effect.provide(sixHourCodexHarness.layer));
+        expect(sixHourCodexResult.strategy).toBe("busy_native_direct");
+        expect(sixHourCodexResult.yieldedRunId).toBeNull();
+        expect(
+          sixHourCodexHarness.timeline.filter(
+            (e) => e.kind === "send" && e.detail.threadId === sixHourCodexHarness.sourceThreadId,
+          ),
+        ).toHaveLength(0);
+
+        // 4. ServerSettings.busyForkPolicy defaultStrategy: "yield_current_turn" triggers yield on fresh Claude turn
+        const settingsYieldHarness = makeHarness({
+          driver: "claudeAgent",
+          busy: true,
+          busyForkPolicySettings: { defaultStrategy: "yield_current_turn" },
+        });
+        const settingsYieldResult = yield* Effect.flatMap(
+          CachePreservingForkService.CachePreservingForkService,
+          (svc) =>
+            svc.forkPreservingCache({
+              threadId: settingsYieldHarness.sourceThreadId,
+            }),
+        ).pipe(Effect.provide(settingsYieldHarness.layer));
+        expect(settingsYieldResult.strategy).toBe("yield_fork_continue");
+        expect(settingsYieldResult.resumedMainThread).toBe(true);
+
+        // 5. Antigravity explicit last_completed_turn + allowPortableFallback: true -> busy_portable_fallback (no yield)
+        const agyPortableHarness = makeHarness({
+          driver: "antigravity",
+          busy: true,
+        });
+        const agyPortableResult = yield* Effect.flatMap(
+          CachePreservingForkService.CachePreservingForkService,
+          (svc) =>
+            svc.forkPreservingCache({
+              threadId: agyPortableHarness.sourceThreadId,
+              busyForkStrategy: "last_completed_turn",
+              allowPortableFallback: true,
+            }),
+        ).pipe(Effect.provide(agyPortableHarness.layer));
+        expect(agyPortableResult.strategy).toBe("busy_portable_fallback");
+        expect(agyPortableResult.yieldedRunId).toBeNull();
+        expect(
+          agyPortableHarness.timeline.filter(
+            (e) => e.kind === "send" && e.detail.threadId === agyPortableHarness.sourceThreadId,
+          ),
+        ).toHaveLength(0);
       }),
   );
 });

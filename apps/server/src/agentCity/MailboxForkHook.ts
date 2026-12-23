@@ -1,4 +1,10 @@
-import type { AgentCityError, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import type {
+  AgentCityError,
+  BusyForkPolicy,
+  BusyForkStrategy,
+  OrchestrationV2ThreadShell,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 
@@ -9,6 +15,8 @@ export interface BusyThreadForkInput {
   readonly sideChat?: boolean;
   readonly purpose: "mailbox_escalation";
   readonly pinnedAccount?: string | undefined;
+  readonly busyForkStrategy?: BusyForkStrategy | undefined;
+  readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
 }
 
 export interface BusyThreadForkResult {

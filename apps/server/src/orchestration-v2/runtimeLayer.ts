@@ -1,4 +1,8 @@
-import { AgentCityError, TrimmedNonEmptyString } from "@t3tools/contracts";
+import {
+  AgentCityError,
+  type BusyForkPolicyPatch,
+  TrimmedNonEmptyString,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -331,35 +335,58 @@ const layerCachePreservingForkProvided = CachePreservingForkService.layer.pipe(
 );
 const layerMailboxBusyThreadForkHook = Layer.effect(
   AgentCityService.MailboxBusyThreadForkHook,
-  Effect.map(
-    CachePreservingForkService.CachePreservingForkService,
-    (cacheFork) => (input) =>
-      cacheFork
-        .forkPreservingCache({
-          threadId: input.sourceThreadId,
-          targetThreadId: input.targetThreadId,
-          forkKind: "escalate",
-          title: TrimmedNonEmptyString.make(input.title),
-          ...(input.sideChat === undefined ? {} : { sideChat: input.sideChat }),
-          sourcePoint: { type: "latest_stable" },
-          createdBy: "system",
-          creationSource: "server",
-          fallbackOnYieldTimeout: true,
-        })
-        .pipe(
-          Effect.map((result) => ({
-            targetThreadId: result.targetThreadId,
-            usedCachePreservingFork: result.strategy !== "antigravity_yield_timeout_fallback",
-          })),
-          Effect.mapError(
-            (error) =>
-              new AgentCityError({
-                code: "fork_failed",
-                message: `Could not fork busy thread ${input.sourceThreadId} for mailbox escalation: ${error.message}`,
-              }),
-          ),
+  Effect.map(CachePreservingForkService.CachePreservingForkService, (cacheFork) => (input) => {
+    const busyForkPolicy: BusyForkPolicyPatch | undefined =
+      input.busyForkPolicy === undefined
+        ? undefined
+        : {
+            ...(input.busyForkPolicy.defaultStrategy === undefined
+              ? {}
+              : { defaultStrategy: input.busyForkPolicy.defaultStrategy }),
+            ...(input.busyForkPolicy.maxNewTokensForDirectFork === undefined
+              ? {}
+              : { maxNewTokensForDirectFork: input.busyForkPolicy.maxNewTokensForDirectFork }),
+            ...(input.busyForkPolicy.maxActiveTurnAgeMsForDirectFork === undefined
+              ? {}
+              : {
+                  maxActiveTurnAgeMsForDirectFork:
+                    input.busyForkPolicy.maxActiveTurnAgeMsForDirectFork,
+                }),
+          };
+    return cacheFork
+      .forkPreservingCache({
+        threadId: input.sourceThreadId,
+        targetThreadId: input.targetThreadId,
+        forkKind: "escalate",
+        title: TrimmedNonEmptyString.make(input.title),
+        ...(input.sideChat === undefined ? {} : { sideChat: input.sideChat }),
+        ...(input.busyForkStrategy === undefined
+          ? {}
+          : { busyForkStrategy: input.busyForkStrategy }),
+        ...(busyForkPolicy === undefined || Object.keys(busyForkPolicy).length === 0
+          ? {}
+          : { busyForkPolicy }),
+        createdBy: "system",
+        creationSource: "server",
+        fallbackOnYieldTimeout: true,
+      })
+      .pipe(
+        Effect.map((result) => ({
+          targetThreadId: result.targetThreadId,
+          usedCachePreservingFork:
+            result.strategy !== "antigravity_yield_timeout_fallback" &&
+            result.strategy !== "yield_timeout_fallback" &&
+            result.strategy !== "busy_portable_fallback",
+        })),
+        Effect.mapError(
+          (error) =>
+            new AgentCityError({
+              code: "fork_failed",
+              message: `Could not fork busy thread ${input.sourceThreadId} for mailbox escalation: ${error.message}`,
+            }),
         ),
-  ),
+      );
+  }),
 ).pipe(Layer.provide(layerCachePreservingForkProvided));
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
   Layer.provide(layerProjectService),
@@ -385,7 +412,7 @@ const layerThreadImportProvided = ThreadImportService.layer.pipe(
   Layer.provide(Layer.merge(layerEventSink, layerThreadManagementProvided)),
 );
 const layerThreadCompactProvided = ThreadCompactService.layer.pipe(
-  Layer.provide(layerThreadManagementProvided),
+  Layer.provide(Layer.merge(layerThreadManagementProvided, layerCachePreservingForkProvided)),
 );
 const layerAsyncInboxProvided = AsyncInboxService.layer.pipe(
   Layer.provide(Layer.mergeAll(layerOrchestratorProvided, layerThreadManagementProvided)),

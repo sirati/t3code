@@ -824,3 +824,37 @@ describe("resolveReviewGuideModelSelection", () => {
     ).toBe(openCode);
   });
 });
+
+describe("busyForkPolicy serverSettings patching", () => {
+  it("merges partial busyForkPolicy patches while preserving sibling fields", () => {
+    const withStrategy = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      busyForkPolicy: { defaultStrategy: "yield_current_turn" },
+    });
+    expect(withStrategy.busyForkPolicy).toEqual({
+      defaultStrategy: "yield_current_turn",
+      maxNewTokensForDirectFork: 4_000,
+      maxActiveTurnAgeMsForDirectFork: 20 * 60 * 1000,
+    });
+
+    const withThresholds = applyServerSettingsPatch(withStrategy, {
+      busyForkPolicy: { maxNewTokensForDirectFork: 10_000 },
+    });
+    expect(withThresholds.busyForkPolicy).toEqual({
+      defaultStrategy: "yield_current_turn",
+      maxNewTokensForDirectFork: 10_000,
+      maxActiveTurnAgeMsForDirectFork: 20 * 60 * 1000,
+    });
+
+    const backToAuto = applyServerSettingsPatch(withThresholds, {
+      busyForkPolicy: {
+        defaultStrategy: "auto",
+        maxActiveTurnAgeMsForDirectFork: 15 * 60 * 1000,
+      },
+    });
+    expect(backToAuto.busyForkPolicy).toEqual({
+      defaultStrategy: "auto",
+      maxNewTokensForDirectFork: 10_000,
+      maxActiveTurnAgeMsForDirectFork: 15 * 60 * 1000,
+    });
+  });
+});

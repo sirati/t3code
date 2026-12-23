@@ -17,6 +17,7 @@ import {
   type ThreadForkHandoffInput,
   type ThreadForkHandoffResult,
   ThreadId,
+  TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -27,6 +28,7 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Hex from "effect/encoding/Hex";
@@ -38,6 +40,7 @@ import {
   DEFAULT_FORK_COMPACT_INSTRUCTIONS,
   DEFAULT_FORK_LOOP_REFLECTION_PROMPT,
 } from "./AgentCityPresets.ts";
+import * as CachePreservingForkService from "./CachePreservingForkService.ts";
 
 const TURN_WAIT_TIMEOUT_MS = Duration.toMillis(Duration.minutes(15));
 const COMPACT_WAIT_TIMEOUT_MS = Duration.toMillis(Duration.minutes(10));
@@ -100,6 +103,9 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const providers = yield* ProviderRegistry.ProviderRegistry;
   const random = yield* SecureRandom.SecureRandom;
+  const cachePreservingFork = yield* Effect.serviceOption(
+    CachePreservingForkService.CachePreservingForkService,
+  );
 
   const nextToken = (prefix: string) =>
     random.randomBytes(8).pipe(Effect.map((bytes) => `${prefix}:${Hex.encode(bytes)}`));
@@ -324,28 +330,49 @@ const make = Effect.gen(function* () {
     const title =
       input.title ??
       (input.role ? `[${input.role}] ${sourceShell.title}` : `${sourceShell.title} fork`);
+    const trimmedTitle = title.trim();
 
-    const forkDispatch = yield* threads
-      .dispatch({
-        type: "thread.fork",
-        commandId,
-        sourceThreadId: input.sourceThreadId,
-        targetThreadId,
-        sourcePoint: { type: "latest_stable" },
-        title,
-        ...(input.sideChat ? { sideChat: true } : {}),
-        createdBy: "system",
-        creationSource: "server",
-      })
-      .pipe(Effect.mapError(mapError("fork_failed", "Could not fork thread")));
+    let transferId: ContextTransferId;
+    if (Option.isSome(cachePreservingFork)) {
+      const forkResult = yield* cachePreservingFork.value
+        .forkPreservingCache({
+          threadId: input.sourceThreadId,
+          targetThreadId,
+          forkKind: input.sideChat ? "side_chat" : "fork",
+          ...(trimmedTitle.length > 0 ? { title: TrimmedNonEmptyString.make(trimmedTitle) } : {}),
+          ...(input.sideChat ? { sideChat: true } : {}),
+          ...(input.busyForkStrategy === undefined
+            ? {}
+            : { busyForkStrategy: input.busyForkStrategy }),
+          ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
+          createdBy: "system",
+          creationSource: "server",
+        })
+        .pipe(Effect.mapError(mapError("fork_failed", "Could not fork thread")));
+      transferId = forkResult.transferId;
+    } else {
+      const forkDispatch = yield* threads
+        .dispatch({
+          type: "thread.fork",
+          commandId,
+          sourceThreadId: input.sourceThreadId,
+          targetThreadId,
+          sourcePoint: { type: "latest_stable" },
+          title,
+          ...(input.sideChat ? { sideChat: true } : {}),
+          createdBy: "system",
+          creationSource: "server",
+        })
+        .pipe(Effect.mapError(mapError("fork_failed", "Could not fork thread")));
 
-    const transferEvent = forkDispatch.storedEvents.find(
-      (stored) => stored.event.type === "context-transfer.created",
-    );
-    const transferId =
-      transferEvent?.event.type === "context-transfer.created"
-        ? transferEvent.event.payload.id
-        : ContextTransferId.make(`${commandId}:transfer`);
+      const transferEvent = forkDispatch.storedEvents.find(
+        (stored) => stored.event.type === "context-transfer.created",
+      );
+      transferId =
+        transferEvent?.event.type === "context-transfer.created"
+          ? transferEvent.event.payload.id
+          : ContextTransferId.make(`${commandId}:transfer`);
+    }
 
     yield* maybeConfigureModel(
       targetThreadId,
@@ -414,18 +441,39 @@ const make = Effect.gen(function* () {
     // 1. Fork the base thread so execution history never pollutes the base context.
     const forkCommandId = CommandId.make(yield* nextToken("agent-city:fork-loop"));
     const forkThreadId = ThreadId.make(`${forkCommandId}:fork`);
-    yield* threads
-      .dispatch({
-        type: "thread.fork",
-        commandId: forkCommandId,
-        sourceThreadId: input.baseThreadId,
-        targetThreadId: forkThreadId,
-        sourcePoint: { type: "latest_stable" },
-        title: input.title ?? `${baseShell.title} (run)`,
-        createdBy: "system",
-        creationSource: "server",
-      })
-      .pipe(Effect.mapError(mapError("fork_failed", "Could not fork base thread for loop run")));
+    const loopTitle = input.title ?? `${baseShell.title} (run)`;
+    const trimmedLoopTitle = loopTitle.trim();
+    if (Option.isSome(cachePreservingFork)) {
+      yield* cachePreservingFork.value
+        .forkPreservingCache({
+          threadId: input.baseThreadId,
+          targetThreadId: forkThreadId,
+          forkKind: "compact_loop",
+          ...(trimmedLoopTitle.length > 0
+            ? { title: TrimmedNonEmptyString.make(trimmedLoopTitle) }
+            : {}),
+          ...(input.busyForkStrategy === undefined
+            ? {}
+            : { busyForkStrategy: input.busyForkStrategy }),
+          ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
+          createdBy: "system",
+          creationSource: "server",
+        })
+        .pipe(Effect.mapError(mapError("fork_failed", "Could not fork base thread for loop run")));
+    } else {
+      yield* threads
+        .dispatch({
+          type: "thread.fork",
+          commandId: forkCommandId,
+          sourceThreadId: input.baseThreadId,
+          targetThreadId: forkThreadId,
+          sourcePoint: { type: "latest_stable" },
+          title: loopTitle,
+          createdBy: "system",
+          creationSource: "server",
+        })
+        .pipe(Effect.mapError(mapError("fork_failed", "Could not fork base thread for loop run")));
+    }
 
     yield* maybeConfigureModel(forkThreadId, baseShell.providerInstanceId, input.modelSelection);
 

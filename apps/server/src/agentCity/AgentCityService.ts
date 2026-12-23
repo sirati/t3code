@@ -9,6 +9,8 @@ import {
   type AgentCitySummary,
   type AgentCityWorker,
   type AgentMailbox,
+  type BusyForkPolicy,
+  type BusyForkStrategy,
   CommandId,
   type EnvironmentId,
   IsoDateTime,
@@ -256,6 +258,8 @@ export interface ExecuteMailboxTriageInput {
   readonly unclearInstructionRef?: string | undefined;
   readonly reason?: string | undefined;
   readonly environmentId?: EnvironmentId | undefined;
+  readonly busyForkStrategy?: BusyForkStrategy | undefined;
+  readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
 }
 
 interface ActiveTriageSession {
@@ -272,6 +276,8 @@ interface ActiveTriageSession {
   readonly attemptedSteer: boolean;
   readonly isReAudit: boolean;
   readonly environmentId: EnvironmentId | null;
+  readonly busyForkStrategy?: BusyForkStrategy | undefined;
+  readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
   summarySubmitted: string | null;
   decisionResult: MailboxTriageActionResult | null;
   selfClarified: boolean;
@@ -1064,6 +1070,8 @@ const make = Effect.gen(function* () {
       let escalationThreadId = candidateForkId;
       let usedCachePreservingFork = false;
 
+      const escalationBusyForkStrategy = input.busyForkStrategy ?? session?.busyForkStrategy;
+      const escalationBusyForkPolicy = input.busyForkPolicy ?? session?.busyForkPolicy;
       if (ownerBusy && busyForkHook !== undefined) {
         const hookResult = yield* busyForkHook({
           sourceThreadId: ownerThreadId,
@@ -1072,6 +1080,12 @@ const make = Effect.gen(function* () {
           sideChat: true,
           purpose: "mailbox_escalation",
           pinnedAccount,
+          ...(escalationBusyForkStrategy === undefined
+            ? {}
+            : { busyForkStrategy: escalationBusyForkStrategy }),
+          ...(escalationBusyForkPolicy === undefined
+            ? {}
+            : { busyForkPolicy: escalationBusyForkPolicy }),
         });
         escalationThreadId = hookResult.targetThreadId;
         usedCachePreservingFork = hookResult.usedCachePreservingFork;
@@ -1308,6 +1322,8 @@ const make = Effect.gen(function* () {
       readonly fromLabel: string;
       readonly isReAudit?: boolean | undefined;
       readonly environmentId?: EnvironmentId | null | undefined;
+      readonly busyForkStrategy?: BusyForkStrategy | undefined;
+      readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
     }): Effect.fn.Return<
       {
         readonly message: MailboxMessage;
@@ -1442,6 +1458,10 @@ const make = Effect.gen(function* () {
           attemptedSteer: input.message.attemptedSteer === true,
           isReAudit: input.isReAudit === true,
           environmentId: yield* resolveEnvironmentId(input.environmentId),
+          ...(input.busyForkStrategy === undefined
+            ? {}
+            : { busyForkStrategy: input.busyForkStrategy }),
+          ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
           summarySubmitted: input.isReAudit ? null : (input.message.compactSummary ?? null),
           decisionResult: null,
           selfClarified: false,
@@ -2319,6 +2339,10 @@ const make = Effect.gen(function* () {
         ownerShell: recipientShell,
         fromLabel,
         environmentId: options?.environmentId,
+        ...(input.busyForkStrategy === undefined
+          ? {}
+          : { busyForkStrategy: input.busyForkStrategy }),
+        ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
       });
       return {
         message: triaged.message,
@@ -2358,6 +2382,10 @@ const make = Effect.gen(function* () {
             taskPrompt: triagePrompt,
             title: TrimmedNonEmptyString.make(`[Postbox Triage] ${messageId.slice(0, 8)}`),
             ...(city?.triageModelSelection ? { modelSelection: city.triageModelSelection } : {}),
+            ...(input.busyForkStrategy === undefined
+              ? {}
+              : { busyForkStrategy: input.busyForkStrategy }),
+            ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
           })
           .pipe(Effect.option);
 

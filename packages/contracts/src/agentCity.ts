@@ -10,6 +10,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { BusyForkPolicyPatch, BusyForkStrategy } from "./forkCacheMonitor.ts";
 import { ProviderOptionSelections } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
@@ -266,6 +267,8 @@ export const ThreadForkHandoffInput = Schema.Struct({
   askSourceToListPreserved: Schema.optionalKey(Schema.Boolean),
   sideChat: Schema.optionalKey(Schema.Boolean),
   modelSelection: Schema.optionalKey(ModelSelection),
+  busyForkStrategy: Schema.optionalKey(BusyForkStrategy),
+  busyForkPolicy: Schema.optionalKey(BusyForkPolicyPatch),
 });
 export type ThreadForkHandoffInput = typeof ThreadForkHandoffInput.Type;
 
@@ -355,6 +358,8 @@ export const MailboxSendInput = Schema.Struct({
   attemptedSteer: Schema.optionalKey(Schema.Boolean),
   bypassTriage: Schema.optionalKey(Schema.Boolean),
   compactSummary: Schema.optionalKey(Schema.String),
+  busyForkStrategy: Schema.optionalKey(BusyForkStrategy),
+  busyForkPolicy: Schema.optionalKey(BusyForkPolicyPatch),
 });
 export type MailboxSendInput = typeof MailboxSendInput.Type;
 
@@ -502,6 +507,8 @@ export const ForkLoopRunInput = Schema.Struct({
   reflectionPrompt: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(TrimmedNonEmptyString),
   modelSelection: Schema.optionalKey(ModelSelection),
+  busyForkStrategy: Schema.optionalKey(BusyForkStrategy),
+  busyForkPolicy: Schema.optionalKey(BusyForkPolicyPatch),
 });
 export type ForkLoopRunInput = typeof ForkLoopRunInput.Type;
 

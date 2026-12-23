@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Tests run the native status fixture on a loopback HTTP server and sqlite step logs.
 import * as NodeHttp from "node:http";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -1081,6 +1082,163 @@ describe("AntigravityAdapter profile MCP wait", () => {
       assert.isTrue(yield* Deferred.isDone(steerDispatched));
       assert.deepEqual(yield* Fiber.join(first), { stopReason: "cancelled" });
       assert.deepEqual(sent, ["A"]);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "does not block steers behind startOrder on a reattached kept session while the adopted prompt is quiet",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const random = yield* SecureRandom.SecureRandom;
+        const profileDirectory = yield* fileSystem.makeTempDirectoryScoped();
+        const providerSessionId = ProviderSessionId.make("provider-session:reattach-steer");
+        const sent: Array<string> = [];
+        const adoptedEntered = yield* Deferred.make<void>();
+        const finishAdopted = yield* Deferred.make<void>();
+        const inner = {
+          prompt: (payload: { prompt: ReadonlyArray<{ text?: string }> }) =>
+            Effect.gen(function* () {
+              const text = payload.prompt[0]?.text ?? "";
+              sent.push(text);
+              if (text === "adopted") {
+                yield* Deferred.succeed(adoptedEntered, undefined);
+                yield* Deferred.await(finishAdopted);
+              }
+              return END_TURN;
+            }),
+          cancel: Effect.void,
+          handleSessionUpdate: () => Effect.void,
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+        const flavor = makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("antigravity-reattach-steer-test"),
+          random,
+          fileSystem,
+          path,
+          host: undefined as never,
+          selfInvocation: undefined as never,
+          makeRuntime: () => Effect.succeed(inner),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+          profileDirectory,
+          isReattaching: (sid) => sid === providerSessionId,
+        });
+        const runtime = yield* flavor.makeRuntime({
+          cwd: profileDirectory,
+          mcpServers: [],
+          session: { providerSessionId, activity: Effect.undefined },
+        } as unknown as Parameters<typeof flavor.makeRuntime>[0]);
+        yield* runtime.handleSessionUpdate(() => Effect.void);
+
+        const adopted = yield* Effect.forkChild(
+          runtime.prompt({ prompt: [{ type: "text", text: "adopted" }] }),
+          { startImmediately: true },
+        );
+        yield* Deferred.await(adoptedEntered);
+        // No session update arrives after reattach; a steer must still reach agy immediately.
+        const steerResult = yield* runtime.prompt({ prompt: [{ type: "text", text: "steer" }] });
+        assert.deepEqual(steerResult, END_TURN);
+        assert.deepEqual(sent, ["adopted", "steer"]);
+
+        yield* Deferred.succeed(finishAdopted, undefined);
+        yield* Fiber.join(adopted);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("skips the workspace-mismatch resume guard when reattaching a live kept session", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const random = yield* SecureRandom.SecureRandom;
+      const root = yield* fileSystem.makeTempDirectoryScoped();
+      const profileDirectory = path.join(root, "profile");
+      const originalWorkspace = path.join(root, "original-repo");
+      const worktreeWorkspace = path.join(root, "worktree");
+      yield* fileSystem.makeDirectory(originalWorkspace, { recursive: true });
+      yield* fileSystem.makeDirectory(worktreeWorkspace, { recursive: true });
+      const conversationsDir = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fileSystem.makeDirectory(conversationsDir, { recursive: true });
+      const resumeSessionId = "11111111-2222-4333-8444-555555555555";
+      const varint = (value: number): number[] => {
+        const bytes: number[] = [];
+        while (value >= 0x80) {
+          bytes.push((value & 0x7f) | 0x80);
+          value = Math.floor(value / 0x80);
+        }
+        return [...bytes, value];
+      };
+      const protoField = (field: number, value: string | Uint8Array) => {
+        const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+        return [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
+      };
+      const uri = NodeURL.pathToFileURL(originalWorkspace).href;
+      const blob = Uint8Array.from([
+        ...protoField(1, Uint8Array.from(protoField(1, uri))),
+        ...protoField(6, resumeSessionId),
+        ...protoField(7, uri),
+      ]);
+      const db = new NodeSqlite.DatabaseSync(path.join(conversationsDir, `${resumeSessionId}.db`));
+      try {
+        db.exec("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)");
+        db.prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)").run(
+          "main",
+          blob,
+        );
+      } finally {
+        db.close();
+      }
+
+      const providerSessionId = ProviderSessionId.make("provider-session:reattach-workspace");
+      let startCalls = 0;
+      const inner = {
+        start: () =>
+          Effect.sync(() => {
+            startCalls += 1;
+            return {
+              sessionId: resumeSessionId,
+              initializeResult: defaultAcpInitializeResult,
+              sessionSetupResult: { sessionId: resumeSessionId },
+            };
+          }),
+      } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+
+      const makeFlavor = (reattaching: boolean) =>
+        makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("antigravity-reattach-ws-test"),
+          random,
+          fileSystem,
+          path,
+          host: undefined as never,
+          selfInvocation: undefined as never,
+          makeRuntime: () => Effect.succeed(inner),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+          profileDirectory,
+          isReattaching: () => reattaching,
+        });
+
+      // Fresh cold resume in a moved worktree still rejects so the adapter starts fresh.
+      const coldRuntime = yield* makeFlavor(false).makeRuntime({
+        cwd: worktreeWorkspace,
+        resumeSessionId,
+        mcpServers: [],
+        session: { providerSessionId, activity: Effect.undefined },
+      } as unknown as Parameters<AcpAdapterFlavor["makeRuntime"]>[0]);
+      const coldExit = yield* Effect.exit(coldRuntime.start());
+      assert.isTrue(Exit.isFailure(coldExit));
+      assert.strictEqual(startCalls, 0);
+
+      // Live reattachment skips the workspace check and attaches in place.
+      const keptRuntime = yield* makeFlavor(true).makeRuntime({
+        cwd: worktreeWorkspace,
+        resumeSessionId,
+        mcpServers: [],
+        session: { providerSessionId, activity: Effect.undefined },
+      } as unknown as Parameters<AcpAdapterFlavor["makeRuntime"]>[0]);
+      const started = yield* keptRuntime.start();
+      assert.strictEqual(started.sessionId, resumeSessionId);
+      assert.strictEqual(startCalls, 1);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });

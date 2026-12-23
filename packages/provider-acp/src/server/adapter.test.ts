@@ -43,6 +43,7 @@ import {
   acpUnnamedTextEndsInsideCode,
   makeAcpAdapter,
   type AcpAdapterFlavor,
+  type AcpSessionActivity,
 } from "./adapter.ts";
 import {
   makeFakeAcpRuntime,
@@ -190,6 +191,7 @@ const openAcpTestSession = Effect.fn("adapter.test.openAcpTestSession")(function
   });
   const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
   let controller!: FakeAcpRuntimeController;
+  let capturedActivity: Effect.Effect<AcpSessionActivity | undefined> | undefined;
 
   const adapter = yield* makeAcpAdapter({
     instanceId,
@@ -215,6 +217,7 @@ const openAcpTestSession = Effect.fn("adapter.test.openAcpTestSession")(function
       unsettledReplyVerifyGrace: "10 seconds",
       makeRuntime: (runtimeInput) =>
         Effect.gen(function* () {
+          capturedActivity = runtimeInput.session?.activity;
           const fake = yield* makeFakeAcpRuntime({
             sessionId,
             ...options.runtime,
@@ -304,6 +307,7 @@ const openAcpTestSession = Effect.fn("adapter.test.openAcpTestSession")(function
     text: string,
     turnOptions: {
       readonly continuation?: boolean;
+      readonly keptHandover?: boolean;
       readonly providerThread?: OrchestrationV2ProviderThread;
     } = {},
   ) =>
@@ -335,6 +339,7 @@ const openAcpTestSession = Effect.fn("adapter.test.openAcpTestSession")(function
         attemptId,
         rootNodeId,
         providerThread: latestPt,
+        ...(turnOptions.keptHandover === true ? { keptHandover: true } : {}),
         message: {
           messageId: MessageId.make(`msg-${ordinal}`),
           text,
@@ -385,6 +390,9 @@ const openAcpTestSession = Effect.fn("adapter.test.openAcpTestSession")(function
     },
     get controller() {
       return controller;
+    },
+    get activity() {
+      return capturedActivity;
     },
     events,
     offers,
@@ -608,6 +616,79 @@ describe("makeAcpAdapter background wait & deferred finalize regressions", () =>
         yield* Effect.yieldNow;
         assert.deepEqual(h.latestPendingBackgroundTasks(), []);
         yield* Deferred.succeed(promptHold, undefined);
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
+
+  it.effect(
+    "restores persisted awaited detached commands on session-keeper idle reattach and preserves them across check-in turns",
+    () =>
+      Effect.gen(function* () {
+        const persistedTask: OrchestrationV2PendingBackgroundTask = {
+          taskId: "call_reattached_gpu",
+          kind: "command",
+          description: "gpu-run kept-job.py",
+          awaited: true,
+        };
+        let reattaching = true;
+        const h = yield* openAcpTestSession({
+          flavor: {
+            isReattaching: () => reattaching,
+            releaseIdleKeptSession: () => {
+              reattaching = false;
+              return {};
+            },
+            watchPromptOutcome: () =>
+              Effect.succeed((_result, opts) =>
+                Effect.succeed(opts?.retired === true ? "completed" : undefined),
+              ),
+          },
+          runtime: {
+            onPrompt: (_payload, _opts, ctrl) =>
+              ctrl
+                .emitSessionUpdate(textChunk("Still compiling on GPU."))
+                .pipe(Effect.andThen(ctrl.emitSessionUpdate(USAGE_UPDATE)), Effect.as(END_TURN)),
+          },
+        });
+
+        yield* h.session.resumeThread({
+          providerThread: {
+            ...h.providerThread,
+            pendingBackgroundTasks: [persistedTask],
+          },
+          appThread: h.appThread,
+          modelSelection: h.modelSelection,
+          runtimePolicy: h.runtimePolicy,
+        });
+
+        assert.isTrue(yield* h.session.hasPendingBackgroundWork!);
+        const activity = yield* h.activity!;
+        assert.equal(activity?.busy, true);
+        assert.equal(activity?.continueRun, false);
+
+        // A follow-up check-in turn while the kept command still runs must NOT strip awaited: true.
+        yield* h.startTurn("status?", {
+          providerThread: {
+            ...h.providerThread,
+            pendingBackgroundTasks: [persistedTask],
+          },
+        });
+        assert.equal((yield* h.waitForTerminals(1))?.status, "completed");
+        assert.deepEqual(h.latestPendingBackgroundTasks(), [persistedTask]);
+
+        // When the kept command finishes while idle, it clears and offers a continuation wake.
+        yield* h.controller.emitSessionUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_reattached_gpu",
+          status: "completed",
+        });
+        assert.lengthOf(h.offers, 1);
+        yield* h.offers[0]!.dispatchIfCurrent!(Effect.void);
+        yield* h.startTurn("wake", { continuation: true });
+        yield* h.controller.emitSessionUpdate(textChunk("Kept GPU job finished."));
+        yield* h.controller.emitSessionUpdate(USAGE_UPDATE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* h.waitForTerminals(2))?.status, "completed");
+        assert.deepEqual(h.latestPendingBackgroundTasks(), []);
       }).pipe(Effect.provide(acpAdapterTestLayer)),
   );
 });

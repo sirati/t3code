@@ -67,7 +67,7 @@ function readLocalFallbackFromStorage(): LocalThreadViewsFallback {
 let localFallbackSnapshot: LocalThreadViewsFallback = readLocalFallbackFromStorage();
 
 function emitFallbackChange(): void {
-  for (const listener of fallbackListeners) listener();
+  for (const listener of Array.from(fallbackListeners)) listener();
 }
 
 export function subscribeLocalThreadViewsFallback(listener: () => void): () => void {
@@ -128,20 +128,30 @@ export function readMailboxQueueDeferrals(): ReadonlyArray<MailboxQueueDeferral>
   return localFallbackSnapshot.mailboxQueueDeferrals;
 }
 
+const activeThreadViewIdAtom = Atom.make((get) => {
+  get.addFinalizer(
+    subscribeClientSettings(() => get.setSelf(getClientSettings().activeThreadViewId)),
+  );
+  return getClientSettings().activeThreadViewId;
+}).pipe(Atom.withLabel("web-active-thread-view-id"));
+
+const localThreadViewsFallbackAtom = Atom.make((get) => {
+  get.addFinalizer(
+    subscribeLocalThreadViewsFallback(() =>
+      get.setSelf(getLocalThreadViewsFallbackSnapshot().threadViews),
+    ),
+  );
+  return getLocalThreadViewsFallbackSnapshot().threadViews;
+}).pipe(Atom.withLabel("web-local-thread-views-fallback"));
+
 /** Reactive atom tracking whether the active view is currently in mailbox mode. */
 export const activeThreadViewIsMailboxAtom = Atom.make((get) => {
   const primaryEnvironmentId = get(primaryEnvironmentIdAtom);
-  const serverSettings = get(primaryServerSettingsAtom);
-  get.addFinalizer(subscribeClientSettings(() => get.refreshSelf()));
-  get.addFinalizer(subscribeLocalThreadViewsFallback(() => get.refreshSelf()));
   const persistedViews =
     primaryEnvironmentId !== null
-      ? serverSettings.threadViews
-      : getLocalThreadViewsFallbackSnapshot().threadViews;
-  const activeView = resolveActiveThreadView(
-    persistedViews,
-    getClientSettings().activeThreadViewId,
-  );
+      ? get(primaryServerSettingsAtom).threadViews
+      : get(localThreadViewsFallbackAtom);
+  const activeView = resolveActiveThreadView(persistedViews, get(activeThreadViewIdAtom));
   return activeView.mode === "mailbox";
 }).pipe(Atom.withLabel("web-active-thread-view-is-mailbox"));
 

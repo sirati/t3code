@@ -3,16 +3,20 @@ import {
   DEFAULT_THREAD_VIEW_ID,
   EnvironmentId,
   ThreadId,
+  type ClientSettings,
   type ThreadView,
 } from "@t3tools/contracts";
-import { afterEach, describe, expect, it } from "vite-plus/test";
-
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   __resetClientSettingsPersistenceForTests,
   __setClientSettingsForTests,
+  ensureClientSettingsHydrated,
+  persistClientSettingsPatch,
 } from "../hooks/useSettings";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   __resetLocalThreadViewsFallbackForTests,
+  activeThreadViewIsMailboxAtom,
   clearMailboxDeferralImperative,
   deferMailboxThreadImperative,
   isActiveThreadViewMailboxMode,
@@ -23,6 +27,7 @@ import {
 } from "./threadViews";
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   __resetLocalThreadViewsFallbackForTests();
   __resetClientSettingsPersistenceForTests();
 });
@@ -94,5 +99,59 @@ describe("web threadViews state helpers", () => {
 
     clearMailboxDeferralImperative("env-1:t-1");
     expect(readMailboxQueueDeferrals()).toEqual([]);
+  });
+
+  it("updates observed activeThreadViewIsMailboxAtom across hydration, client settings, and fallback writes without looping", async () => {
+    let finishHydration!: (settings: ClientSettings) => void;
+    const desktopBridge = {
+      getClientSettings: () =>
+        new Promise<ClientSettings | null>((resolve) => {
+          finishHydration = resolve;
+        }),
+      setClientSettings: async () => undefined,
+    };
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { desktopBridge }));
+
+    const inbox: ThreadView = {
+      id: "view-inbox",
+      name: "Inbox",
+      mode: "mailbox",
+      projectKeys: [],
+      hiddenThreadKeys: [],
+      workingVisibility: "shelf",
+      pinnedBehavior: "follow-working",
+    };
+
+    const observed: boolean[] = [];
+    const unsubscribe = appAtomRegistry.subscribe(
+      activeThreadViewIsMailboxAtom,
+      (value) => observed.push(value),
+      { immediate: true },
+    );
+
+    try {
+      expect(observed).toEqual([false]);
+
+      // Async hydration completing while the atom is observed previously spun forever inside
+      // clientSettingsListeners iteration when activeThreadViewIsMailboxAtom refreshed itself.
+      finishHydration({ ...DEFAULT_CLIENT_SETTINGS, wordWrap: false });
+      await ensureClientSettingsHydrated();
+      expect(observed).toEqual([false]);
+
+      writeLocalThreadViewsFallback({ threadViews: [inbox], mailboxQueueDeferrals: [] });
+      expect(observed).toEqual([false]);
+
+      await persistClientSettingsPatch({ activeThreadViewId: "view-inbox" });
+      expect(observed).toEqual([false, true]);
+
+      // Unrelated client settings writes keep the mailbox value steady without re-emitting.
+      await persistClientSettingsPatch({ wordWrap: true });
+      expect(observed).toEqual([false, true]);
+
+      await persistClientSettingsPatch({ activeThreadViewId: DEFAULT_THREAD_VIEW_ID });
+      expect(observed).toEqual([false, true, false]);
+    } finally {
+      unsubscribe();
+    }
   });
 });

@@ -1,10 +1,26 @@
-import { EnvironmentId, type ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_THREAD_VIEW_ID,
+  EnvironmentId,
+  type ScopedThreadRef,
+  ThreadId,
+  type ThreadView,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
 import { fakeTimers, render } from "../../../test/render";
+import {
+  __resetClientSettingsPersistenceForTests,
+  __setClientSettingsForTests,
+  persistClientSettingsPatch,
+} from "../../hooks/useSettings";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
+import {
+  __resetLocalThreadViewsFallbackForTests,
+  writeLocalThreadViewsFallback,
+} from "../../state/threadViews";
 
 const mocks = vi.hoisted(() => ({
   visitRun: vi.fn(),
@@ -96,4 +112,65 @@ it("does not mark a run that finishes in a background window as seen", async () 
   window.dispatchEvent(new Event("focus"));
 
   expect(visitedThreadIds()).toEqual(["c", "c"]);
+});
+
+it("suppresses visits in mailbox mode and handles live settings, fallback, and focus updates without looping", async () => {
+  mocks.visitRun.mockReset();
+  mocks.visitRun.mockReturnValue(Effect.void);
+  const threadM: ScopedThreadRef = { environmentId: ENVIRONMENT, threadId: ThreadId.make("m") };
+  setShell(threadM, "2026-01-02T00:00:00.000Z");
+
+  const inboxView: ThreadView = {
+    id: "view-inbox",
+    name: "Inbox",
+    mode: "mailbox",
+    projectKeys: [],
+    hiddenThreadKeys: [],
+    workingVisibility: "shelf",
+    pinnedBehavior: "follow-working",
+  };
+  let focused = true;
+  let visibility: DocumentVisibilityState = "visible";
+  using _focus = vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
+  using _visibility = vi
+    .spyOn(document, "visibilityState", "get")
+    .mockImplementation(() => visibility);
+
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    activeThreadViewId: "view-inbox",
+  });
+  writeLocalThreadViewsFallback({ threadViews: [inboxView], mailboxQueueDeferrals: [] });
+
+  try {
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <ThreadVisitWatermark threadRef={threadM} />
+      </AppAtomRegistryProvider>,
+    );
+    expect(visitedThreadIds()).toEqual([]);
+
+    // Settings writes, local fallback updates, and focus transitions while mounted must not spin.
+    await persistClientSettingsPatch({ wordWrap: false }, async () => undefined);
+    writeLocalThreadViewsFallback({ threadViews: [inboxView], mailboxQueueDeferrals: [] });
+    focused = false;
+    visibility = "hidden";
+    window.dispatchEvent(new Event("blur"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    focused = true;
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("focus"));
+    expect(visitedThreadIds()).toEqual([]);
+
+    // Leaving mailbox mode resumes automatic visit tracking immediately.
+    await persistClientSettingsPatch(
+      { activeThreadViewId: DEFAULT_THREAD_VIEW_ID },
+      async () => undefined,
+    );
+    expect(visitedThreadIds()).toEqual(["m"]);
+  } finally {
+    __resetLocalThreadViewsFallbackForTests();
+    __resetClientSettingsPersistenceForTests();
+  }
 });

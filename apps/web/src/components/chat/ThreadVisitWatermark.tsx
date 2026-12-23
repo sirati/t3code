@@ -46,6 +46,10 @@ function threadVisitTrackerFor(view: Window) {
     const activity = getDocumentActivity(view);
     return activity.visible && activity.focused;
   };
+  const documentViewedAtom = Atom.make((get) => {
+    get.addFinalizer(subscribeDocumentActivity(() => get.setSelf(isViewed()), view));
+    return isViewed();
+  }).pipe(Atom.withLabel("document-activity-viewed"));
   const tracker = createThreadVisitTracker({
     threadOpens,
     threadShellAtom: (ref) => wakeAwareVisitShell(threadKey(ref)),
@@ -54,10 +58,9 @@ function threadVisitTrackerFor(view: Window) {
     markLocalVisit: (ref, visitedAt) =>
       useUiStateStore.getState().markThreadVisited(scopedThreadKey(ref), visitedAt),
     viewingAtom: Atom.make((get) => {
-      get.addFinalizer(subscribeDocumentActivity(() => get.refreshSelf(), view));
       // Mailbox mode keeps threads unread on open until the user acts (sends or marks read).
       if (get(activeThreadViewIsMailboxAtom)) return false;
-      return isViewed();
+      return get(documentViewedAtom);
     }).pipe(Atom.withLabel("document-viewed")),
   });
   threadVisitTrackers.set(view, tracker);

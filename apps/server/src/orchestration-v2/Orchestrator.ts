@@ -7219,6 +7219,46 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
+    if (workspaceSessionsDetach) {
+      const oldProject = yield* projects
+        .get(thread.projectId)
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      const newProject =
+        updatedThread.projectId === thread.projectId
+          ? oldProject
+          : yield* projects
+              .get(updatedThread.projectId)
+              .pipe(Effect.orElseSucceed(() => Option.none()));
+      const toCwd = updatedThread.worktreePath ?? Option.getOrUndefined(newProject)?.workspaceRoot;
+      let fromCwd = thread.worktreePath ?? Option.getOrUndefined(oldProject)?.workspaceRoot;
+      // Project directory repair updates the project root before moving threads; recover the old cwd from the session.
+      if ((fromCwd === undefined || fromCwd === toCwd) && toCwd !== undefined) {
+        const previousSessionCwd = (providerContext?.providerSessions ?? []).findLast(
+          (session) =>
+            !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
+            session.cwd !== toCwd,
+        )?.cwd;
+        if (previousSessionCwd !== undefined) {
+          fromCwd = previousSessionCwd;
+        }
+      }
+      if (fromCwd !== undefined && toCwd !== undefined && fromCwd !== toCwd) {
+        const { providerThreads } = yield* projectionStore
+          .getThreadRecords(command.threadId, ["providerThreads"])
+          .pipe(Effect.orElseSucceed(() => ({ providerThreads: [] })));
+        const migrationEffects = EffectOutbox.makeWorkspaceMigrationEffects({
+          commandId: command.commandId,
+          threadId: command.threadId,
+          providerThreads,
+          fromCwd,
+          toCwd,
+        });
+        if (migrationEffects.length > 0) {
+          yield* Ref.update(effects, (existing) => [...existing, ...migrationEffects]);
+        }
+      }
+    }
+
     if (command.type === "thread.archive") {
       yield* Ref.update(effects, (existing) => [
         ...existing,

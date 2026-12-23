@@ -313,6 +313,12 @@ export interface ProviderSessionManagerV2Shape {
     readonly revokeMcpCredential?: boolean;
     readonly handoffProviderThread?: OrchestrationV2ProviderThread;
   }) => Effect.Effect<void, ProviderSessionManagerV2Error>;
+  readonly migrateSessionWorkspace: (input: {
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly nativeThreadId: string;
+    readonly fromCwd: string;
+    readonly toCwd: string;
+  }) => Effect.Effect<void>;
   /**
    * Holds the session busy for the run's turn while `effect` runs, so a start still waiting on
    * its checkpoint baseline is not released as idle.
@@ -4376,6 +4382,35 @@ export const layerWithOptions = (
             loadedProviderThreadKeyByThread.delete(input.threadId);
             return new Map(current).set(key, { ...entry, loadedProviderThreadKeyByThread });
           }),
+        migrateSessionWorkspace: Effect.fn("ProviderSessionManagerV2.migrateSessionWorkspace")(
+          function* (input) {
+            if (input.fromCwd === input.toCwd) return;
+            const adapter = Option.getOrUndefined(
+              yield* registry.get(input.providerInstanceId).pipe(Effect.option),
+            );
+            if (adapter?.migrateSessionWorkspace === undefined) return;
+            yield* adapter
+              .migrateSessionWorkspace({
+                nativeThreadId: input.nativeThreadId,
+                fromCwd: input.fromCwd,
+                toCwd: input.toCwd,
+              })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning(
+                    "orchestration-v2.provider-session.workspace-migration-failed",
+                    {
+                      providerInstanceId: input.providerInstanceId,
+                      nativeThreadId: input.nativeThreadId,
+                      fromCwd: input.fromCwd,
+                      toCwd: input.toCwd,
+                      cause,
+                    },
+                  ),
+                ),
+              );
+          },
+        ),
         // Stored suggestions can outlive a deleted thread, so check the thread before serving one.
         subscribePromptSuggestion: (threadId) =>
           SubscriptionRef.changes(promptSuggestionStore).pipe(

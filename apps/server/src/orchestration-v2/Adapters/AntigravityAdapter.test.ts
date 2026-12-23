@@ -3488,6 +3488,79 @@ describe("AntigravityAdapter workspace change", () => {
       assert.deepEqual(yield* openAfterMove("new"), [NATIVE_SESSION_ID]);
     }).pipe(Effect.provide(layerSession)),
   );
+
+  it.effect("resumes the same native session after migrateSessionWorkspace rebinds its DB", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* makeAgyProfile("t3-agy-migrate-adapter-");
+      const fromCwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-agy-from-" });
+      const toCwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-agy-to-" });
+      const realFrom = yield* fileSystem.realPath(fromCwd);
+      const fromUri = NodeURL.pathToFileURL(realFrom).href;
+      const varint = (value: number): number[] => {
+        const bytes: number[] = [];
+        while (value >= 0x80) {
+          bytes.push((value & 0x7f) | 0x80);
+          value = Math.floor(value / 0x80);
+        }
+        return [...bytes, value];
+      };
+      const protoField = (field: number, value: string | Uint8Array) => {
+        const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+        return [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
+      };
+      const dbPath = path.join(
+        profile.dir,
+        "antigravity-acp",
+        "conversations",
+        `${NATIVE_SESSION_ID}.db`,
+      );
+      const db = new NodeSqlite.DatabaseSync(dbPath);
+      try {
+        db.exec("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)");
+        db.prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES (?, ?)").run(
+          "main",
+          Uint8Array.from([
+            ...protoField(1, Uint8Array.from(protoField(1, fromUri))),
+            ...protoField(6, NATIVE_SESSION_ID),
+            ...protoField(7, fromUri),
+          ]),
+        );
+      } finally {
+        db.close();
+      }
+
+      const selfInvocation = yield* resolveSelfInvocation();
+      const adapter = yield* makeAntigravityAdapter({
+        instanceId: ProviderInstanceId.make("antigravity-migrate-test"),
+        selfInvocation,
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+        models: Effect.succeed([]),
+        profileDirectory: profile.dir,
+        makeRuntime: () => Effect.die("unused"),
+      });
+      yield* adapter.migrateSessionWorkspace!({
+        nativeThreadId: NATIVE_SESSION_ID,
+        fromCwd,
+        toCwd,
+      });
+
+      const resumeSessionIds: Array<string | undefined> = [];
+      yield* openAgyHarness({
+        profileDirectory: profile.dir,
+        cwd: toCwd,
+        initialNativeThreadId: NATIVE_SESSION_ID,
+        ensureThread: false,
+        runtime: (_index, input) => {
+          resumeSessionIds.push(input.resumeSessionId);
+          return {};
+        },
+      });
+      assert.deepEqual(resumeSessionIds, [NATIVE_SESSION_ID]);
+    }).pipe(Effect.provide(layerSession)),
+  );
 });
 
 describe("AntigravityAdapter session system prompt", () => {

@@ -8576,4 +8576,73 @@ describe("CodexAdapter CLIProxy soft-account affinity", () => {
         );
       }).pipe(Effect.provide(layerAdapterTest)),
   );
+
+  it.effect(
+    "unsubscribes and re-resumes with the new cwd when a Codex thread moves workspaces without creating a fresh thread",
+    () =>
+      Effect.gen(function* () {
+        const fromCwd = "/workspace/from-project";
+        const toCwd = "/workspace/to-project";
+        const thirdCwd = "/workspace/third-project";
+        const h = yield* openCodexHarness({
+          scenario: "codex-workspace-move",
+          runtimePolicy: { ...CODEX_TEST_RUNTIME_POLICY, cwd: fromCwd },
+        });
+        yield* h.thread.turn("First turn in old project");
+        const providerThread = h.thread.currentProviderThread();
+        const nativeId = providerThread.nativeThreadRef?.nativeId;
+        assert.isString(nativeId);
+        if (typeof nativeId !== "string") return;
+
+        // Resuming the already-loaded thread in a new cwd must unsubscribe first so app-server rebinds cwd.
+        const countBeforeResume = h.controller.requests().length;
+        const resumed = yield* h.harness.session.resumeThread({
+          threadId: h.thread.appThread.id,
+          providerThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: { ...CODEX_TEST_RUNTIME_POLICY, cwd: toCwd },
+        });
+        assert.equal(resumed.nativeThreadRef?.nativeId, nativeId);
+
+        const afterResume = h.controller.requests().slice(countBeforeResume);
+        const unsubscribeIdx = afterResume.findIndex(
+          (request) => request.method === "thread/unsubscribe",
+        );
+        const resumeIdx = afterResume.findIndex((request) => request.method === "thread/resume");
+        assert.isAtLeast(unsubscribeIdx, 0);
+        assert.isAbove(resumeIdx, unsubscribeIdx);
+        assert.deepEqual(afterResume[unsubscribeIdx]?.params, { threadId: nativeId });
+        assert.equal(
+          (afterResume[resumeIdx]?.params as { readonly cwd?: string } | undefined)?.cwd,
+          toCwd,
+        );
+        assert.isUndefined(afterResume.find((request) => request.method === "thread/start"));
+
+        // Direct turn start with another cwd change reloads via unsubscribe -> resume(cwd: thirdCwd).
+        const countBeforeTurn = h.controller.requests().length;
+        yield* h.thread.turn("Second turn in third project", {
+          runtimePolicy: { ...CODEX_TEST_RUNTIME_POLICY, cwd: thirdCwd },
+        });
+        const afterTurn = h.controller.requests().slice(countBeforeTurn);
+        const reloadUnsubIdx = afterTurn.findIndex(
+          (request) => request.method === "thread/unsubscribe",
+        );
+        const reloadResumeIdx = afterTurn.findIndex(
+          (request) => request.method === "thread/resume",
+        );
+        const turnStartIdx = afterTurn.findIndex((request) => request.method === "turn/start");
+        assert.isAtLeast(reloadUnsubIdx, 0);
+        assert.isAbove(reloadResumeIdx, reloadUnsubIdx);
+        assert.isAbove(turnStartIdx, reloadResumeIdx);
+        assert.equal(
+          (afterTurn[reloadResumeIdx]?.params as { readonly cwd?: string } | undefined)?.cwd,
+          thirdCwd,
+        );
+        assert.equal(
+          (afterTurn[turnStartIdx]?.params as { readonly threadId?: string } | undefined)?.threadId,
+          nativeId,
+        );
+        assert.isUndefined(afterTurn.find((request) => request.method === "thread/start"));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
 });

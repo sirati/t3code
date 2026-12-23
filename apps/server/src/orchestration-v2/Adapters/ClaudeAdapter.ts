@@ -259,6 +259,7 @@ import {
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
 } from "../../provider/Drivers/ClaudeHome.ts";
+import { migrateClaudeSessionWorkspace } from "../../provider/Drivers/ClaudeSessionFiles.ts";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
   resolveClaudeCatalogContextWindowTokens,
@@ -7367,6 +7368,35 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return Effect.succeed(
         skills !== undefined && planClaudeSkillDispatch(text, skills) !== undefined,
       );
+    }),
+    migrateSessionWorkspace: Effect.fn("ClaudeAdapter.migrateSessionWorkspace")(function* ({
+      nativeThreadId,
+      fromCwd,
+      toCwd,
+    }) {
+      if (adapterOptions.environment.CLAUDE_CODE_PROJECT_DIR_NAME?.trim()) {
+        return;
+      }
+      const configuredDir = adapterOptions.environment.CLAUDE_CONFIG_DIR?.trim() ?? "";
+      const claudeConfigDir =
+        adapterOptions.settings.homePath.trim().length > 0
+          ? homePath
+          : configuredDir.length > 0
+            ? path.resolve(fromCwd, configuredDir)
+            : homePath;
+      const migrated = yield* migrateClaudeSessionWorkspace({
+        claudeConfigDir,
+        sessionId: nativeThreadId,
+        fromCwd,
+        toCwd,
+        platform: hostPlatform,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+      if (migrated) {
+        missingNativeThreads.delete(nativeThreadId);
+      }
     }),
     openSession: Effect.fn("ClaudeAdapter.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterOpenSessionInput) {

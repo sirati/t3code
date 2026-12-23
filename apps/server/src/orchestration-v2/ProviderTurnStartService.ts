@@ -1788,6 +1788,39 @@ export const layer: Layer.Layer<
               sourceOrdinalWithinScope,
             });
       const brokenNativeThread = providerThread.status === "error";
+      const canonicalWorkspaceKey = Effect.fnUntraced(function* (target: string) {
+        const resolved = yield* fileSystem
+          .realPath(target)
+          .pipe(Effect.orElseSucceed(() => path.resolve(target)));
+        return path.sep === "\\" ? resolved.toLowerCase() : resolved;
+      });
+      // A deferred mid-run project move can be overtaken by a queued run or server restart
+      // before post-run detach fires; detach and migrate the stale single-thread session first.
+      const staleSingleThreadSession =
+        existingSessionProjection !== undefined &&
+        !existingSessionProjection.capabilities.sessions
+          .supportsMultipleProviderThreadsPerSession &&
+        resolvedRuntimePolicy.cwd !== null &&
+        existingSessionProjection.cwd !== resolvedRuntimePolicy.cwd &&
+        (yield* canonicalWorkspaceKey(existingSessionProjection.cwd)) !==
+          (yield* canonicalWorkspaceKey(resolvedRuntimePolicy.cwd));
+      if (staleSingleThreadSession) {
+        yield* providerSessions
+          .detach({
+            providerSessionId,
+            threadId: projection.thread.id,
+            detail: "Workspace changed.",
+          })
+          .pipe(Effect.ignoreCause({ log: true }));
+        if (providerThread.nativeThreadRef?.nativeId != null && !brokenNativeThread) {
+          yield* providerSessions.migrateSessionWorkspace({
+            providerInstanceId: providerThread.providerInstanceId,
+            nativeThreadId: providerThread.nativeThreadRef.nativeId,
+            fromCwd: existingSessionProjection.cwd,
+            toCwd: resolvedRuntimePolicy.cwd,
+          });
+        }
+      }
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
         brokenNativeThread &&
@@ -1806,7 +1839,7 @@ export const layer: Layer.Layer<
           modelSelection: run.modelSelection,
           runtimePolicy: resolvedRuntimePolicy,
           expectedDriver: providerThread.nativeThreadRef?.driver ?? providerThread.driver,
-          ...(existingSessionProjection === undefined
+          ...(existingSessionProjection === undefined || staleSingleThreadSession
             ? {}
             : { resumeFromSession: existingSessionProjection }),
           ...(providerThread.nativeThreadRef?.nativeId == null || brokenNativeThread

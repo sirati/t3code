@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/global-timers -- Shelf placement timers run in web and native clients, outside an Effect runtime.
+import { isPassiveBackgroundTask } from "@t3tools/shared/asyncInboxListener";
 import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./models.ts";
 import {
   activeOrderKeyAt,
@@ -19,7 +20,9 @@ type WorkingThreadInput = Pick<
   | "latestRun"
   | "runtime"
   | "remoteWorking"
->;
+> & {
+  readonly pendingBackgroundTasks?: EnvironmentThreadShell["pendingBackgroundTasks"] | undefined;
+};
 
 export function isThreadWorking(thread: WorkingThreadInput): boolean {
   if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
@@ -32,6 +35,16 @@ export function isThreadRunWorking(thread: WorkingThreadInput): boolean {
   if (thread.pendingSubagentRequest != null) return false;
   if (thread.remoteWorking) return true;
   if (!threadRuntimeIsActive(thread.runtime) && thread.runtime?.status !== "idle") return false;
+  if (thread.runtime?.status === "idle") {
+    const tasks = thread.pendingBackgroundTasks;
+    if (
+      tasks !== undefined &&
+      tasks.length > 0 &&
+      tasks.every((task) => isPassiveBackgroundTask(task))
+    ) {
+      return false;
+    }
+  }
   const run = thread.latestRun;
   const runSettled =
     run !== null &&

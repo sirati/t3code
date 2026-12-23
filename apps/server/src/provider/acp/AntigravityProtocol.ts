@@ -3,6 +3,7 @@ import type {
   ProviderUserInputAnswers,
   UserInputQuestion,
 } from "@t3tools/contracts";
+import { isPassiveBackgroundTask } from "@t3tools/shared/asyncInboxListener";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
@@ -78,9 +79,24 @@ export function antigravityToolOutlivesPrompt(toolCall: AcpToolCallState): boole
   return antigravityCommandOutlivesPrompt(toolCall);
 }
 
+function isPassiveAntigravityCommand(toolCall: AcpToolCallState): boolean {
+  const rawInput = toolCall.data.rawInput;
+  const rawCommand = Predicate.isObject(rawInput)
+    ? [rawInput.command, rawInput.CommandLine, rawInput.command_line, rawInput.commandLine].find(
+        (value): value is string => typeof value === "string",
+      )
+    : undefined;
+  return isPassiveBackgroundTask({
+    command: toolCall.command ?? toolCall.approvalCommand ?? rawCommand,
+    detail: toolCall.detail,
+    title: toolCall.title,
+  });
+}
+
 /** A non-daemon command the agent awaits; unlike a schedule, it reports progress while it runs. */
 export function antigravityCommandOutlivesPrompt(toolCall: AcpToolCallState): boolean {
   if (toolCall.title !== undefined && ANTIGRAVITY_SCHEDULE_TITLES.has(toolCall.title)) return false;
+  if (isPassiveAntigravityCommand(toolCall)) return false;
   const input = toolCall.data.rawInput;
   return toolCall.kind === "execute" && !(Predicate.isObject(input) && input.IsDaemon === true);
 }

@@ -13,6 +13,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -20,6 +21,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { T3_CODE_ASYNC_INBOX_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
@@ -208,17 +211,27 @@ const extractAntigravitySubagentUpdate: NonNullable<AcpAdapterFlavor["extractSub
   };
 };
 
+export function buildAntigravitySessionSystemPromptAppend(input?: {
+  readonly asyncInboxAvailable?: boolean;
+}): string {
+  return input?.asyncInboxAvailable === true
+    ? `${PULL_REQUEST_LINKING_INSTRUCTIONS}\n\n<async_inbox>\n${T3_CODE_ASYNC_INBOX_INSTRUCTIONS}\n</async_inbox>`
+    : PULL_REQUEST_LINKING_INSTRUCTIONS;
+}
+
 interface AntigravityFlavorServices {
   readonly random: SecureRandom.SecureRandom["Service"];
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly host: ProviderHost.ProviderHost["Service"];
+  readonly mcpSessions?: McpProviderSessions.McpProviderSessions["Service"] | undefined;
 }
 
 export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterOptions & AntigravityFlavorServices,
 ): AcpAdapterFlavor {
   const { profileDirectory } = options;
+  let sessionHasAsyncInboxSystemPrompt = false;
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
@@ -294,6 +307,9 @@ export function makeAntigravityAcpAdapterFlavor(
           }),
         );
       }
+      const asyncInboxAvailable =
+        options.mcpSessions === undefined ? false : yield* options.mcpSessions.isAsyncInboxActive;
+      sessionHasAsyncInboxSystemPrompt = asyncInboxAvailable;
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
@@ -304,7 +320,9 @@ export function makeAntigravityAcpAdapterFlavor(
             ...(pinAccount === undefined ? {} : { pinAccount }),
             relayInstance,
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend: buildAntigravitySessionSystemPromptAppend({
+              asyncInboxAvailable,
+            }),
             eagerMcpServers: ["t3-code"],
           }),
         )
@@ -503,6 +521,8 @@ export function makeAntigravityAcpAdapterFlavor(
     // Antigravity freezes its toolbox per turn, so optional T3 tools run through `tool_call`.
     deferMcpTools: "proxy",
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
+    sessionCarriesAsyncInbox: (initializeResult) =>
+      sessionHasAsyncInboxSystemPrompt && antigravityAppendsSystemPrompt(initializeResult),
     makeRuntime,
     ...(options.keptTurn === undefined ? {} : { keptTurn: options.keptTurn }),
     ...(options.isDetaching === undefined ? {} : { isDetaching: options.isDetaching }),
@@ -666,6 +686,9 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
     fileSystem: yield* FileSystem.FileSystem,
     path: yield* Path.Path,
     host: yield* ProviderHost.ProviderHost,
+    mcpSessions: Option.getOrUndefined(
+      yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions),
+    ),
   };
   return yield* makeAcpAdapter({
     instanceId: options.instanceId,

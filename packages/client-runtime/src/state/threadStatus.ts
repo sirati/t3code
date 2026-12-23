@@ -1,3 +1,4 @@
+import { isPassiveBackgroundTask } from "@t3tools/shared/asyncInboxListener";
 import { resolveThreadConnectionStatus, type EnvironmentThreadShell } from "./models.ts";
 import { hasUnseenRunFailure } from "./threadSettled.ts";
 
@@ -64,7 +65,9 @@ export function waitsOnlyOnUserAction(
   return (
     thread.pendingSubagentRequest !== "user_input" &&
     thread.source?.pendingRuntimeRequest?.kind !== "user_input" &&
-    (thread.pendingBackgroundTasks ?? []).some((task) => task.needsUserAction === true)
+    (thread.pendingBackgroundTasks ?? []).some(
+      (task) => !isPassiveBackgroundTask(task) && task.needsUserAction === true,
+    )
   );
 }
 
@@ -100,7 +103,14 @@ export function resolveThreadListStatus(thread: ThreadListStatusInput): ThreadLi
     return "working";
   }
   if (thread.runtime?.status === "idle") {
-    return "waiting";
+    const tasks = thread.pendingBackgroundTasks;
+    const onlyPassiveBackgroundTasks =
+      tasks !== undefined &&
+      tasks.length > 0 &&
+      tasks.every((task) => isPassiveBackgroundTask(task));
+    if (!onlyPassiveBackgroundTasks) {
+      return "waiting";
+    }
   }
   if (thread.remoteWorking) return "working";
   if (thread.runtime?.status === "failed") {

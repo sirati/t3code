@@ -20,6 +20,7 @@ import {
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { T3_CODE_ASYNC_INBOX_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -689,6 +690,265 @@ describe("makeAcpAdapter background wait & deferred finalize regressions", () =>
         yield* TestClock.adjust("3 seconds");
         assert.equal((yield* h.waitForTerminals(2))?.status, "completed");
         assert.deepEqual(h.latestPendingBackgroundTasks(), []);
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
+
+  it.effect(
+    "excludes a running passive async inbox listener from pendingBackgroundTasks and finishes directly as completed",
+    () =>
+      Effect.gen(function* () {
+        const listenerCommand =
+          "curl -sS --no-buffer 'http://127.0.0.1:4321/api/internal/async-inbox/wait?threadId=thread%3Aacp-passive&inbox_listener_id=inbx_acp001&token=secret-tok'";
+
+        // 1. Settled prompt while the passive async inbox listener is still in_progress:
+        //    must finish directly as completed with zero pendingBackgroundTasks and zero pending work.
+        const settled = yield* openAcpTestSession({
+          runtime: {
+            onPrompt: (_payload, _opts, ctrl) =>
+              Effect.gen(function* () {
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_passive_settled",
+                  kind: "execute",
+                  title: "Async inbox listener",
+                  status: "in_progress",
+                  rawInput: { command: listenerCommand, WaitMsBeforeAsync: 500 },
+                });
+                yield* ctrl.emitSessionUpdate(textChunk("Done with turn work."));
+                yield* ctrl.emitSessionUpdate(USAGE_UPDATE);
+                return END_TURN;
+              }),
+          },
+        });
+        yield* settled.startTurn("do work while passively listening (settled)");
+        const settledTerminal = yield* settled.waitForTerminals(1);
+        assert.equal(settledTerminal?.status, "completed");
+        assert.deepEqual(settled.latestPendingBackgroundTasks() ?? [], []);
+        assert.isFalse(yield* settled.session.hasPendingBackgroundWork!);
+        assert.isUndefined(yield* settled.activity!);
+
+        // 2. Unsettled silent prompt held open while passive listener waits:
+        //    retires directly to completed with zero awaited tasks, and drops to idle once the
+        //    listener exits on turn_ended and the prompt wire settles.
+        const promptHold = yield* Deferred.make<void>();
+        const h = yield* openAcpTestSession({
+          flavor: {
+            watchPromptOutcome: () =>
+              Effect.succeed((_result, opts) =>
+                Effect.succeed(opts?.retired === true ? "completed" : undefined),
+              ),
+          },
+          runtime: {
+            onPrompt: (_payload, _opts, ctrl) =>
+              Effect.gen(function* () {
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_passive_inbox",
+                  kind: "execute",
+                  title: "Async inbox listener",
+                  status: "in_progress",
+                  rawInput: { command: listenerCommand, WaitMsBeforeAsync: 500 },
+                });
+                yield* ctrl.emitSessionUpdate(textChunk("Done with turn work."));
+                yield* ctrl.emitSessionUpdate(USAGE_UPDATE);
+                yield* Deferred.await(promptHold);
+                return END_TURN;
+              }),
+          },
+        });
+
+        yield* h.startTurn("do work while passively listening");
+        yield* TestClock.adjust("11 seconds");
+
+        const terminal = yield* h.waitForTerminals(1);
+        assert.equal(terminal?.status, "completed");
+        assert.deepEqual(h.latestPendingBackgroundTasks() ?? [], []);
+        // Once AsyncInboxService closes the open wait with turn_ended, the wire settles.
+        yield* Deferred.succeed(promptHold, undefined);
+        yield* TestClock.adjust("50 millis");
+        assert.isFalse(yield* h.session.hasPendingBackgroundWork!);
+        assert.isUndefined(yield* h.activity!);
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
+
+  it.effect(
+    "injects async inbox prompt instructions on ACP only when active and not already carried by session system prompt",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const seenPrompts: string[] = [];
+        const extractPromptText = (payload: {
+          readonly prompt: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+        }) =>
+          payload.prompt.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("\n");
+
+        const bindT3Mcp = (h: {
+          readonly appThread: { readonly id: ThreadId };
+          readonly providerThread: OrchestrationV2ProviderThread;
+        }) =>
+          mcpSessions.set({
+            environmentId: EnvironmentId.make("env-test"),
+            threadId: h.appThread.id,
+            providerSessionId: h.providerThread.providerSessionId ?? "session-test",
+            providerInstanceId: h.providerThread.providerInstanceId,
+            endpoint: "http://127.0.0.1:3773/mcp",
+            authorizationHeader: "Bearer test",
+            browserToolsAvailable: false,
+          });
+
+        // 1. Inactive -> omitted
+        yield* mcpSessions.setAsyncInboxActive(false);
+        const hInactive = yield* openAcpTestSession({
+          runtime: {
+            onPrompt: (payload, _opts, ctrl) =>
+              Effect.gen(function* () {
+                seenPrompts.push(extractPromptText(payload));
+                yield* ctrl.emitSessionUpdate(textChunk("ok"));
+                return END_TURN;
+              }),
+          },
+        });
+        yield* bindT3Mcp(hInactive);
+        yield* hInactive.startTurn("hello inactive");
+        assert.equal((yield* hInactive.waitForTerminals(1))?.status, "completed");
+
+        // 2. Active & session does not carry it -> included in ACP prompt instructions
+        yield* mcpSessions.setAsyncInboxActive(true);
+        const hActive = yield* openAcpTestSession({
+          runtime: {
+            onPrompt: (payload, _opts, ctrl) =>
+              Effect.gen(function* () {
+                seenPrompts.push(extractPromptText(payload));
+                yield* ctrl.emitSessionUpdate(textChunk("ok"));
+                return END_TURN;
+              }),
+          },
+        });
+        yield* bindT3Mcp(hActive);
+        yield* hActive.startTurn("hello active");
+        assert.equal((yield* hActive.waitForTerminals(1))?.status, "completed");
+
+        // 3. Active & flavor already carries it in session system prompt -> not duplicated
+        const hCarried = yield* openAcpTestSession({
+          flavor: { sessionCarriesAsyncInbox: () => true },
+          runtime: {
+            onPrompt: (payload, _opts, ctrl) =>
+              Effect.gen(function* () {
+                seenPrompts.push(extractPromptText(payload));
+                yield* ctrl.emitSessionUpdate(textChunk("ok"));
+                return END_TURN;
+              }),
+          },
+        });
+        yield* bindT3Mcp(hCarried);
+        yield* hCarried.startTurn("hello carried");
+        assert.equal((yield* hCarried.waitForTerminals(1))?.status, "completed");
+
+        expect(seenPrompts).toHaveLength(3);
+        expect(seenPrompts[0]).not.toContain(T3_CODE_ASYNC_INBOX_INSTRUCTIONS);
+        expect(seenPrompts[1]).toContain(T3_CODE_ASYNC_INBOX_INSTRUCTIONS);
+        expect(seenPrompts[2]).not.toContain(T3_CODE_ASYNC_INBOX_INSTRUCTIONS);
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
+
+  it.effect(
+    "tracks only real awaited background commands when a passive async inbox listener runs alongside them",
+    () =>
+      Effect.gen(function* () {
+        const listenerCommand =
+          "curl -sS --no-buffer 'http://127.0.0.1:4321/api/internal/async-inbox/wait?threadId=thread%3Aacp-mixed&inbox_listener_id=inbx_acp002&token=secret-tok'";
+        const promptHold = yield* Deferred.make<void>();
+        const h = yield* openAcpTestSession({
+          flavor: {
+            watchPromptOutcome: () =>
+              Effect.succeed((_result, opts) =>
+                Effect.succeed(opts?.retired === true ? "completed" : undefined),
+              ),
+          },
+          runtime: {
+            onPrompt: (_payload, _opts, ctrl) =>
+              Effect.gen(function* () {
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_passive_inbox",
+                  kind: "execute",
+                  title: "Async inbox listener",
+                  status: "in_progress",
+                  rawInput: { command: listenerCommand, WaitMsBeforeAsync: 500 },
+                });
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_real_build",
+                  kind: "execute",
+                  title: "cargo build --release",
+                  status: "in_progress",
+                  rawInput: { command: "cargo build --release", WaitMsBeforeAsync: 5000 },
+                });
+                yield* ctrl.emitSessionUpdate(textChunk("Build running in background."));
+                yield* ctrl.emitSessionUpdate(USAGE_UPDATE);
+                yield* Deferred.await(promptHold);
+                return END_TURN;
+              }),
+          },
+        });
+
+        yield* h.startTurn("start build and inbox listener");
+        yield* TestClock.adjust("11 seconds");
+
+        assert.equal((yield* h.waitForTerminals(1))?.status, "completed");
+        assert.deepEqual(h.latestPendingBackgroundTasks(), [
+          {
+            taskId: "call_real_build",
+            kind: "command",
+            description: "cargo build --release",
+            awaited: true,
+          },
+        ]);
+        yield* Deferred.succeed(promptHold, undefined);
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
+
+  it.effect(
+    "does not restore persisted passive async inbox listener tasks on session-keeper idle reattach",
+    () =>
+      Effect.gen(function* () {
+        const listenerCommand =
+          "curl -sS --no-buffer 'http://127.0.0.1:4321/api/internal/async-inbox/wait?threadId=thread%3Aacp-reattach&inbox_listener_id=inbx_acp003&token=secret-tok'";
+        const persistedPassive: OrchestrationV2PendingBackgroundTask = {
+          taskId: "call_stale_passive",
+          kind: "command",
+          command: listenerCommand,
+          description: listenerCommand,
+          awaited: true,
+        };
+        let reattaching = true;
+        const h = yield* openAcpTestSession({
+          flavor: {
+            isReattaching: () => reattaching,
+            releaseIdleKeptSession: () => {
+              reattaching = false;
+              return {};
+            },
+          },
+          runtime: {
+            onPrompt: (_payload, _opts, ctrl) =>
+              ctrl
+                .emitSessionUpdate(textChunk("OK"))
+                .pipe(Effect.andThen(ctrl.emitSessionUpdate(USAGE_UPDATE)), Effect.as(END_TURN)),
+          },
+        });
+
+        yield* h.session.resumeThread({
+          providerThread: {
+            ...h.providerThread,
+            pendingBackgroundTasks: [persistedPassive],
+          },
+          appThread: h.appThread,
+          modelSelection: h.modelSelection,
+          runtimePolicy: h.runtimePolicy,
+        });
+
+        assert.isFalse(yield* h.session.hasPendingBackgroundWork!);
       }).pipe(Effect.provide(acpAdapterTestLayer)),
   );
 });

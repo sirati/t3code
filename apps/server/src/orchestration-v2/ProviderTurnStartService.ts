@@ -102,8 +102,11 @@ import {
 } from "./ContextHandoffDelivery.ts";
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import { canSuggestPrompt } from "@t3tools/provider-core/server/promptSuggestion";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { T3_CODE_ASYNC_INBOX_TURN_CONTEXT } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as AsyncInboxService from "../agentCity/AsyncInboxService.ts";
 import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -469,6 +472,55 @@ export interface ProviderTurnStartServiceV2Shape {
   }) => Effect.Effect<void, ProviderTurnStartError | ProviderTurnStartRunStateMissingError>;
 }
 
+export interface AsyncInboxPromptInjectionDecision {
+  readonly injectInlineHint: boolean;
+  readonly markInjected: boolean;
+}
+
+/**
+ * Decides whether a turn on `loadedProviderThread` needs the one-time inline async inbox hint.
+ * Brand-new native sessions already receive it in their system prompt (so we only mark them
+ * injected); pre-existing native sessions started without the system prompt receive it once on
+ * their first non-slash-command turn.
+ */
+export function resolveAsyncInboxPromptInjection(input: {
+  readonly asyncInboxActive: boolean;
+  readonly slashCommand: boolean;
+  readonly sameNativeThread: boolean;
+  readonly priorNativeThreadId: string | null | undefined;
+  readonly priorAsyncInboxInjected: boolean;
+  readonly loadedAsyncInboxInjected: boolean;
+  readonly resumeFellBack: boolean;
+  readonly nativeForkSourceHadAsyncInboxPrompt?: boolean | undefined;
+}): AsyncInboxPromptInjectionDecision {
+  if (!input.asyncInboxActive) {
+    return { injectInlineHint: false, markInjected: false };
+  }
+  const alreadyInjected =
+    input.loadedAsyncInboxInjected || (input.sameNativeThread && input.priorAsyncInboxInjected);
+  if (alreadyInjected) {
+    return { injectInlineHint: false, markInjected: false };
+  }
+  if (input.slashCommand) {
+    return { injectInlineHint: false, markInjected: false };
+  }
+  if (input.nativeForkSourceHadAsyncInboxPrompt !== undefined) {
+    return {
+      injectInlineHint: !input.nativeForkSourceHadAsyncInboxPrompt,
+      markInjected: true,
+    };
+  }
+  const resumedExistingNativeSession =
+    !input.resumeFellBack &&
+    input.sameNativeThread &&
+    input.priorNativeThreadId !== null &&
+    input.priorNativeThreadId !== undefined;
+  return {
+    injectInlineHint: resumedExistingNativeSession,
+    markInjected: true,
+  };
+}
+
 export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2,
   ProviderTurnStartServiceV2Shape
@@ -519,6 +571,20 @@ export const layer: Layer.Layer<
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const mcpProviderSessionsOpt = yield* Effect.serviceOption(
+      McpProviderSessions.McpProviderSessions,
+    );
+    const asyncInboxServiceOpt = yield* Effect.serviceOption(AsyncInboxService.AsyncInboxService);
+    const isAsyncInboxActive = Effect.gen(function* () {
+      if (Option.isSome(asyncInboxServiceOpt)) return true;
+      if (providerSessions.isAsyncInboxActive !== undefined) {
+        if (yield* providerSessions.isAsyncInboxActive) return true;
+      }
+      if (Option.isSome(mcpProviderSessionsOpt)) {
+        return yield* mcpProviderSessionsOpt.value.isAsyncInboxActive;
+      }
+      return false;
+    });
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const worktreeRestore = yield* ThreadWorktreeRestore;
@@ -2446,6 +2512,7 @@ export const layer: Layer.Layer<
         session.hasPendingBackgroundWorkForThread?.(thread, { includeSubagents: true }) ??
         session.hasPendingBackgroundWork ??
         Effect.succeed(false);
+      let nativeForkSourceHadAsyncInboxPrompt: boolean | undefined;
       const loadProviderThread = Effect.gen(function* () {
         if (nativeForkTransfer !== undefined) {
           let sourceProjection = yield* projectionStore.getThreadRecords(
@@ -2517,7 +2584,11 @@ export const layer: Layer.Layer<
                 ...(sourceMessage === undefined ? {} : { message: sourceMessage }),
               }),
             );
-            if (forked._tag === "Success") return forked.success;
+            if (forked._tag === "Success") {
+              nativeForkSourceHadAsyncInboxPrompt =
+                sourceProviderThread.nativeMetadata?.asyncInboxPromptInjected === true;
+              return forked.success;
+            }
             if (input.willRetry === true) return yield* forked.failure;
             if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
             // Retries are spent (e.g. the source's native session is gone): start fresh with portable history.
@@ -3053,12 +3124,28 @@ export const layer: Layer.Layer<
             (hasFullSummary || isForkHistoryOfRewoundRun(handoff)) && !deliveredToTarget(handoff),
         );
       };
+      const asyncInboxActive = yield* isAsyncInboxActive;
+      const asyncInboxPrompt = resolveAsyncInboxPromptInjection({
+        asyncInboxActive,
+        slashCommand,
+        sameNativeThread,
+        priorNativeThreadId: providerThread.nativeThreadRef?.nativeId,
+        priorAsyncInboxInjected: providerThread.nativeMetadata?.asyncInboxPromptInjected === true,
+        loadedAsyncInboxInjected:
+          loadedProviderThread.nativeMetadata?.asyncInboxPromptInjected === true,
+        resumeFellBack,
+        nativeForkSourceHadAsyncInboxPrompt,
+      });
+      const asyncInboxInlineContext = asyncInboxPrompt.injectInlineHint
+        ? T3_CODE_ASYNC_INBOX_TURN_CONTEXT
+        : "";
       const carriesPendingContext =
         effectiveHandoffs.length > 0 ||
         retryHandoff.handoffs.length > 0 ||
         pendingAttachments(retryHandoff).length > 0 ||
         sideChatHandoffForThread(loadedProviderThread) !== undefined ||
         turnContext !== "" ||
+        asyncInboxInlineContext !== "" ||
         noteContinuation;
       // Pending context turns the resume into a prompted turn, which needs no native resume.
       if (
@@ -3077,8 +3164,16 @@ export const layer: Layer.Layer<
         });
         return;
       }
+      const runningNativeMetadata = asyncInboxPrompt.markInjected
+        ? {
+            ...(loadedProviderThread.nativeMetadata ??
+              (sameNativeThread ? providerThread.nativeMetadata : null)),
+            asyncInboxPromptInjected: true as const,
+          }
+        : loadedProviderThread.nativeMetadata;
       const runningProviderThread: OrchestrationV2ProviderThread = {
         ...loadedProviderThread,
+        ...(runningNativeMetadata === undefined ? {} : { nativeMetadata: runningNativeMetadata }),
         contextUsage: handoffUsage,
         id: providerThread.id,
         driver: session.driver,
@@ -3303,6 +3398,7 @@ export const layer: Layer.Layer<
         budget,
         deliveredItemIds,
         retryHandoff,
+        asyncInboxInlineContext,
       };
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
@@ -3356,7 +3452,12 @@ export const layer: Layer.Layer<
             ),
             ...(pendingSideChatHandoff === undefined ? [] : [pendingSideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, turnContext]
+          const context = [
+            delivery.context,
+            sideChatContext,
+            turnContext,
+            compact || slashCommand ? "" : deliveryTarget.asyncInboxInlineContext,
+          ]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -3398,6 +3499,34 @@ export const layer: Layer.Layer<
                     ? {}
                     : { inlineContextLength: text.length - userText.length }),
                 });
+          const revertUnacceptedAsyncInboxMarker =
+            deliveryTarget.asyncInboxInlineContext !== "" && asyncInboxPrompt.markInjected
+              ? Effect.gen(function* () {
+                  const { asyncInboxPromptInjected: _unaccepted, ...restNativeMetadata } =
+                    targetThread.nativeMetadata ?? {};
+                  const revertedAt = yield* DateTime.now;
+                  yield* eventSink.write({
+                    events: [
+                      {
+                        id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+                        type: "provider-thread.updated",
+                        threadId: projection.thread.id,
+                        driver: session.driver,
+                        providerInstanceId: run.providerInstanceId,
+                        occurredAt: revertedAt,
+                        payload: {
+                          ...targetThread,
+                          nativeMetadata:
+                            Object.keys(restNativeMetadata).length === 0
+                              ? null
+                              : restNativeMetadata,
+                          updatedAt: revertedAt,
+                        },
+                      },
+                    ],
+                  });
+                })
+              : Effect.void;
           yield* operation.pipe(
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.
             Effect.tapError((error) =>
@@ -3408,6 +3537,7 @@ export const layer: Layer.Layer<
                       ...(redeliveredSideChatHandoff === undefined
                         ? []
                         : [persistHandoff(redeliveredSideChatHandoff)]),
+                      ...(refusedBeforePrompt(error) ? [revertUnacceptedAsyncInboxMarker] : []),
                     ],
                     { discard: true },
                   ).pipe(
@@ -3514,11 +3644,18 @@ export const layer: Layer.Layer<
             return undefined;
           const freshContext = handoffContextForThread(replacement);
           const { nativeMetadata: _lostMetadata, ...running } = runningProviderThread;
+          const recoveredNativeMetadata =
+            asyncInboxActive && !slashCommand
+              ? {
+                  ...replacement.nativeMetadata,
+                  asyncInboxPromptInjected: true as const,
+                }
+              : replacement.nativeMetadata;
           const recoveredThread: OrchestrationV2ProviderThread = {
             ...running,
-            ...(replacement.nativeMetadata === undefined
+            ...(recoveredNativeMetadata === undefined
               ? {}
-              : { nativeMetadata: replacement.nativeMetadata }),
+              : { nativeMetadata: recoveredNativeMetadata }),
             nativeThreadRef: replacement.nativeThreadRef,
             nativeConversationHeadRef: replacement.nativeConversationHeadRef,
             contextUsage: freshContext.handoffUsage,
@@ -3571,6 +3708,7 @@ export const layer: Layer.Layer<
             budget: freshContext.budget,
             deliveredItemIds: freshContext.deliveredItemIds,
             retryHandoff: yield* prepareRetryHandoff(freshContext),
+            asyncInboxInlineContext: "",
           };
           yield* startWithHandoffs({ ...turnInput, providerThread: recoveredThread });
           return recoveredThread;

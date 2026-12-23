@@ -10,6 +10,11 @@ import {
   type RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import {
+  ASYNC_INBOX_LISTENER_ID_PARAM,
+  ASYNC_INBOX_WAIT_PATH,
+} from "@t3tools/shared/asyncInboxListener";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -40,8 +45,7 @@ import {
   makeMailboxInboxBroker,
 } from "./MailboxInboxBroker.ts";
 
-export const ASYNC_INBOX_WAIT_PATH = "/api/internal/async-inbox/wait";
-export const ASYNC_INBOX_LISTENER_ID_PARAM = "inbox_listener_id";
+export { ASYNC_INBOX_LISTENER_ID_PARAM, ASYNC_INBOX_WAIT_PATH };
 
 const MAX_ENDED_TOKEN_HINTS = 512;
 const MAX_TOKENS_PER_RUN = 16;
@@ -488,12 +492,20 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestratorOpt = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
+  const mcpProviderSessionsOpt = yield* Effect.serviceOption(
+    McpProviderSessions.McpProviderSessions,
+  );
   const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const layerHttpServerOpt = yield* Effect.serviceOption(HttpServer.HttpServer);
   const inboxConfigOverride = yield* MailboxInboxConfigOverride;
   const baseUrlOverride = yield* AsyncInboxBaseUrlOverride;
 
   const broker = makeMailboxInboxBroker(scope, inboxConfigOverride);
+
+  if (Option.isSome(mcpProviderSessionsOpt)) {
+    yield* mcpProviderSessionsOpt.value.setAsyncInboxActive(true);
+    yield* Effect.addFinalizer(() => mcpProviderSessionsOpt.value.setAsyncInboxActive(false));
+  }
 
   const sessionsByTokenHash = new Map<string, ListenerSession>();
   const sessionsByListenerId = new Map<string, ListenerSession>();

@@ -11919,5 +11919,72 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
           );
         }).pipe(Effect.provide(layerAdapterTest)),
     );
+
+    it.effect(
+      "excludes passive async inbox listener background shells from pendingBackgroundTasks and awaited state",
+      () =>
+        Effect.gen(function* () {
+          const listenerCommand =
+            "curl -sS --no-buffer 'http://127.0.0.1:4321/api/internal/async-inbox/wait?threadId=thread%3Aclaude-passive&inbox_listener_id=inbx_claude01&token=secret-tok'";
+          const h = yield* makeClaudeHarness({
+            threadId: ThreadId.make("thread-claude-passive-inbox"),
+          });
+
+          yield* h.startTurn("do work while listening passively");
+          yield* h.claude.emitAll([
+            F.init(),
+            F.assistantToolUse({
+              id: "toolu_passive_inbox",
+              name: "Bash",
+              input: {
+                command: listenerCommand,
+                description: "Passive inbox listener",
+                run_in_background: true,
+              },
+            }),
+            F.taskStarted({
+              taskId: "passive-inbox-task",
+              toolUseId: "toolu_passive_inbox",
+              description: "Passive inbox listener",
+              isBackgrounded: true,
+              taskType: "local_bash",
+            }),
+            // Even when background_tasks_changed omits the raw command and only lists the generic description,
+            // the remembered passive task/tool id keeps it excluded from pendingBackgroundTasks.
+            F.bgTasksChanged([
+              {
+                task_id: "passive-inbox-task",
+                task_type: "local_bash",
+                description: "Passive inbox listener",
+              },
+            ]),
+            F.assistantText("Completed task cleanly."),
+            F.result({ result: "Completed task cleanly." }),
+          ]);
+
+          const terminal = yield* h.awaitTerminal(1);
+          assert.equal(terminal.status, "completed");
+          assert.deepEqual(h.publishedRoster(), []);
+
+          // Even if the agent mistakenly tries to await the passive listener via t3_background_wait, it is ignored.
+          const waitResult = yield* h.runtime.awaitBackgroundTasks!({
+            providerThread: h.providerThread,
+            taskIds: ["passive-inbox-task"],
+            awaited: true,
+          });
+          assert.deepEqual(waitResult.matched, []);
+          assert.deepEqual(h.publishedRoster(), []);
+
+          // When curl exits with {"status":"turn_ended"} after run completion, task_notification must not re-add it.
+          yield* h.claude.emitAndWait(
+            F.taskNotification({
+              taskId: "passive-inbox-task",
+              status: "completed",
+              summary: '{"status":"turn_ended"}',
+            }),
+          );
+          assert.deepEqual(h.publishedRoster(), []);
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
   });
 });

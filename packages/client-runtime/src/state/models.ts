@@ -1,3 +1,4 @@
+import { filterActiveBackgroundTasks } from "@t3tools/shared/asyncInboxListener";
 import {
   backgroundWorkHoldsCompletion,
   backgroundWorkNeedsUserAction,
@@ -354,11 +355,12 @@ export function presentThreadShell(
               : nullableIso(thread.latestRunCompletedAt),
           assistantMessageId: null,
         } satisfies ThreadRunSummary);
-  const runtime = shellRuntime(thread);
-  const waitsOnUserAction = backgroundWorkNeedsUserAction(thread.pendingBackgroundTasks ?? []);
+  const activeBackgroundTasks = filterActiveBackgroundTasks(thread.pendingBackgroundTasks ?? []);
+  const runtime = shellRuntime({ ...thread, pendingBackgroundTasks: activeBackgroundTasks });
+  const waitsOnUserAction = backgroundWorkNeedsUserAction(activeBackgroundTasks);
   // The newest of an open question and every marked wait, so a snooze outlasts unrelated runs
   // and any fresh ask wakes it. ISO stamps from the projection, so the newest sorts last.
-  const pendingUserInputAt = (thread.pendingBackgroundTasks ?? []).reduce<string | null>(
+  const pendingUserInputAt = activeBackgroundTasks.reduce<string | null>(
     (newest, task) =>
       task.needsUserAction === true &&
       task.needsUserActionAt !== undefined &&
@@ -417,10 +419,10 @@ export function presentThreadShell(
     pendingSubagentRequest,
     pendingGuestMessageCount: thread.pendingGuestMessageCount ?? 0,
     hasActionableProposedPlan: thread.hasActionableProposedPlan,
-    pendingBackgroundTasks: thread.pendingBackgroundTasks ?? [],
+    pendingBackgroundTasks: activeBackgroundTasks,
     runningSubagentCount:
       thread.runningSubagentCount ??
-      (thread.pendingBackgroundTasks ?? []).filter((task) => task.kind === "subagent").length,
+      activeBackgroundTasks.filter((task) => task.kind === "subagent").length,
     providerInstanceHistory: thread.providerInstanceHistory ?? [],
     goal: thread.goal ?? null,
     itemCount: thread.itemCount,

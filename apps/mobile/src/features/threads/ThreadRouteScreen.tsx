@@ -1,4 +1,5 @@
 import * as Dialog from "../../components/ui/Dialog";
+import { filterActiveBackgroundTasks } from "@t3tools/shared/asyncInboxListener";
 import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
 import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
@@ -1528,7 +1529,7 @@ function ThreadRouteContent(
     !syncError;
   const sideChats = useSideChats(selectedThreadDetailRef);
   const pendingSideChats = sideChats.filter(resolveThreadRequest);
-  const tasks = selectedThread?.pendingBackgroundTasks ?? [];
+  const tasks = filterActiveBackgroundTasks(selectedThread?.pendingBackgroundTasks ?? []);
   const canShowActivity =
     contentPresentation.kind === "ready" && !threadHandoffClosesComposer(selectedThread?.handoff);
   // Work waiting on the user always shows its own line; the toggle is for the rest.

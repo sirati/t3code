@@ -90,6 +90,12 @@ export function useThreadListSelection(input: {
   readonly resolvedSnoozePresets: ReadonlyMap<EnvironmentId, ReadonlyArray<SnoozePreset>>;
   readonly queuedThreadKeys: ReadonlySet<string>;
   readonly actions: BulkThreadListHandlers;
+  readonly pinningEnabled?: boolean;
+  readonly useViewLocalPins?: boolean;
+  readonly isThreadPinned?: (thread: EnvironmentThreadShell) => boolean;
+  readonly isThreadHidden?: (thread: EnvironmentThreadShell) => boolean;
+  readonly onHideThreads?: (threads: ReadonlyArray<EnvironmentThreadShell>) => void;
+  readonly onUnhideThreads?: (threads: ReadonlyArray<EnvironmentThreadShell>) => void;
   readonly onBeforeEnterSelection?: () => void;
 }): {
   readonly selectionMode: boolean;
@@ -141,6 +147,10 @@ export function useThreadListSelection(input: {
       return permissions.canOperateThread || permissions.triageOnly;
     },
     queuedThreadKeys: input.queuedThreadKeys,
+    ...(input.pinningEnabled !== undefined ? { pinningEnabled: input.pinningEnabled } : {}),
+    ...(input.useViewLocalPins !== undefined ? { useViewLocalPins: input.useViewLocalPins } : {}),
+    ...(input.isThreadPinned !== undefined ? { isThreadPinned: input.isThreadPinned } : {}),
+    ...(input.isThreadHidden !== undefined ? { isThreadHidden: input.isThreadHidden } : {}),
   });
 
   const cancelSelection = useStableCallback(() => {
@@ -245,6 +255,16 @@ export function useThreadListSelection(input: {
     cancelSelection();
     void input.actions.markThreadsUnread(plan.markUnread);
   };
+  const handleHide = () => {
+    if (deleting || plan.hide.length === 0 || !input.onHideThreads) return;
+    cancelSelection();
+    input.onHideThreads(plan.hide);
+  };
+  const handleUnhide = () => {
+    if (deleting || plan.unhide.length === 0 || !input.onUnhideThreads) return;
+    cancelSelection();
+    input.onUnhideThreads(plan.unhide);
+  };
   const handleArchive = () => {
     if (deleting || plan.archive.length === 0) return;
     cancelSelection();
@@ -275,6 +295,8 @@ export function useThreadListSelection(input: {
       onUnpin={handleUnpin}
       onRegenerateTitles={handleRegenerateTitles}
       onMarkUnread={handleMarkUnread}
+      onHide={input.onHideThreads ? handleHide : undefined}
+      onUnhide={input.onUnhideThreads ? handleUnhide : undefined}
       onArchive={handleArchive}
       onDelete={handleDelete}
     />
@@ -317,6 +339,8 @@ function ThreadListSelectionBar(props: {
   readonly onUnpin: () => void;
   readonly onRegenerateTitles: () => void;
   readonly onMarkUnread: () => void;
+  readonly onHide?: (() => void) | undefined;
+  readonly onUnhide?: (() => void) | undefined;
   readonly onArchive: () => void;
   readonly onDelete: () => void;
 }) {
@@ -390,6 +414,12 @@ function ThreadListSelectionBar(props: {
   const markUnreadLabel = isSubset(plan.markUnread.length)
     ? gt`Mark unread (${{ count: plan.markUnread.length }})`
     : gt`Mark unread`;
+  const hideLabel = isSubset(plan.hide.length)
+    ? gt`Hide from view (${{ count: plan.hide.length }})`
+    : gt`Hide from view`;
+  const unhideLabel = isSubset(plan.unhide.length)
+    ? gt`Unhide from view (${{ count: plan.unhide.length }})`
+    : gt`Unhide from view`;
   const deleteLabel = isSubset(plan.delete.length)
     ? gt`Delete (${{ count: plan.delete.length }})`
     : gt({ context: "verb, thread action" })`Delete`;
@@ -450,6 +480,12 @@ function ThreadListSelectionBar(props: {
     ...(plan.markUnread.length > 0
       ? [{ id: "mark-unread", title: markUnreadLabel, image: "envelope.badge" }]
       : []),
+    ...(props.onHide && plan.hide.length > 0
+      ? [{ id: "hide-from-view", title: hideLabel, image: "eye.slash" }]
+      : []),
+    ...(props.onUnhide && plan.unhide.length > 0
+      ? [{ id: "unhide-from-view", title: unhideLabel, image: "eye" }]
+      : []),
     ...(plan.primaryAction !== "archive" && plan.archive.length > 0
       ? [{ id: "archive", title: archiveLabel, image: "archivebox" }]
       : []),
@@ -477,6 +513,8 @@ function ThreadListSelectionBar(props: {
     else if (event === "unpin") props.onUnpin();
     else if (event === "regenerate-title") props.onRegenerateTitles();
     else if (event === "mark-unread") props.onMarkUnread();
+    else if (event === "hide-from-view") props.onHide?.();
+    else if (event === "unhide-from-view") props.onUnhide?.();
     else if (event === "archive") props.onArchive();
     else if (event === "delete") props.onDelete();
     else if (event.startsWith("snooze:")) handleSnoozeEvent(event);

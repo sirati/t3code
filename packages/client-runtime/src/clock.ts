@@ -28,7 +28,7 @@ function makeTickStore<A>(read: () => A, periodMs: number): ClockStore<A> {
         const next = read();
         if (next !== value) {
           value = next;
-          for (const listener of listeners) listener();
+          for (const listener of Array.from(listeners)) listener();
         }
         // Listeners may unsubscribe (stopping the clock) or resubscribe (arming
         // a fresh timer) while notified; only continue a clock nobody re-armed.
@@ -196,7 +196,7 @@ function passDeadline(entry: DeadlineEntry) {
   clearTimeout(entry.timer);
   entry.timer = undefined;
   entry.passed = true;
-  for (const listener of entry.listeners) listener();
+  for (const listener of Array.from(entry.listeners)) listener();
 }
 
 function armDeadline(entry: DeadlineEntry, deadlineMs: number) {

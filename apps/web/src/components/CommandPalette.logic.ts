@@ -237,6 +237,14 @@ export interface CommandPaletteItem {
   /** Thread rows rank by this, with use history, instead of by `searchTerms`. */
   readonly threadSearch?: ThreadSearchSubject;
   readonly threadRef?: ScopedThreadRef;
+  /** Canonical `${environmentId}:${projectId}` key for view-scoped ranking. */
+  readonly projectKey?: string;
+  /** True for archived thread search entries (heavily penalized in quick search). */
+  readonly archived?: boolean;
+  /** ISO timestamp of the thread's last interaction (`latestRun?.completedAt ?? updatedAt`). */
+  readonly lastInteractionAt?: string | null;
+  /** True when the thread is settled and older than 1 week since its last interaction (renders dimmed in quick search). */
+  readonly staleSettled?: boolean;
   /** Shown in place of the description when the match is not in the title. */
   readonly matchHint?: SearchMatchHint;
   readonly icon: ReactNode;
@@ -533,6 +541,9 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
         kind: "action" as const,
         value: `thread:${thread.environmentId}:${thread.id}`,
         threadRef: { environmentId: thread.environmentId, threadId: thread.id },
+        projectKey: `${thread.environmentId}:${thread.projectId}`,
+        ...(thread.archivedAt !== null ? { archived: true } : {}),
+        lastInteractionAt: thread.latestRun?.completedAt ?? thread.updatedAt,
         searchTerms: [thread.title],
         // The shell itself keys the subject cache, so a copy would rebuild it every time.
         threadSearch: threadSearchSubject(

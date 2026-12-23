@@ -150,6 +150,7 @@ export function setFileDragActive(setActive: (active: boolean) => void, active: 
  */
 export function useSnoozeWakeClock(
   threads: ReadonlyArray<{ readonly snoozedUntil?: string | null | undefined }>,
+  extraWakeTimes?: ReadonlyArray<string | null | undefined>,
 ): number {
   const [clockMs, setClockMs] = React.useState(() => Date.now());
   const wakeTimes: number[] = [];
@@ -159,6 +160,14 @@ export function useSnoozeWakeClock(
     if (!(wakeAt > clockMs)) continue;
     wakeTimes.push(wakeAt);
     if (nextWakeAt === null || wakeAt < nextWakeAt) nextWakeAt = wakeAt;
+  }
+  if (extraWakeTimes) {
+    for (const iso of extraWakeTimes) {
+      const wakeAt = iso == null ? Number.NaN : Date.parse(iso);
+      if (!(wakeAt > clockMs)) continue;
+      wakeTimes.push(wakeAt);
+      if (nextWakeAt === null || wakeAt < nextWakeAt) nextWakeAt = wakeAt;
+    }
   }
   const woke = useDeadlinePassed(nextWakeAt);
   // Advancing to the latest wake that has passed skips every wake that elapsed
@@ -217,8 +226,10 @@ export type SidebarListMarker =
   | "settled-placeholder"
   | "pinned-divider"
   | "working-header"
+  | "not-settled-header"
   | "snoozed-header"
-  | "settled-header";
+  | "settled-header"
+  | "hidden-header";
 
 export function sidebarMarkerId(marker: SidebarListMarker): string {
   return `${SIDEBAR_MARKER_PREFIX}${marker}`;
@@ -255,8 +266,10 @@ function sectionAtSidebarSlot(items: readonly SidebarListItem[], index: number):
     if (item.kind !== "marker") continue;
     if (item.marker === "pinned-divider") section = "active";
     else if (item.marker === "working-header") section = "working";
+    else if (item.marker === "not-settled-header") section = "notSettled";
     else if (item.marker === "snoozed-header") section = "snoozed";
     else if (item.marker === "settled-header") section = "settled";
+    else if (item.marker === "hidden-header") section = "hidden";
   }
   return section;
 }
@@ -329,7 +342,14 @@ export function resolveSidebarDropTarget(
   }
   const moved = [...rest.slice(0, at), ...block, ...rest.slice(at)];
   const section = sectionAtSidebarSlot(moved, at);
-  if (section === "working" || section === "snoozed") return null;
+  if (
+    section === "working" ||
+    section === "notSettled" ||
+    section === "snoozed" ||
+    section === "hidden"
+  ) {
+    return null;
+  }
   if (active.kind === "group" && (section !== active.section || section === "settled")) return null;
   const pinnedOrder: string[] = [];
   const activeOrder: string[] = [];
@@ -342,8 +362,10 @@ export function resolveSidebarDropTarget(
       if (item.marker === "pinned-divider") currentSection = "active";
       else if (
         item.marker === "working-header" ||
+        item.marker === "not-settled-header" ||
         item.marker === "snoozed-header" ||
-        item.marker === "settled-header"
+        item.marker === "settled-header" ||
+        item.marker === "hidden-header"
       )
         break;
       continue;
@@ -468,7 +490,16 @@ export function resolveSidebarDropVerb(
   from: SidebarSection,
   to: SidebarSection | null,
 ): SidebarDropVerb | null {
-  if (to === null || to === from || to === "working" || to === "snoozed") return null;
+  if (
+    to === null ||
+    to === from ||
+    to === "working" ||
+    to === "notSettled" ||
+    to === "snoozed" ||
+    to === "hidden"
+  ) {
+    return null;
+  }
   if (to === "pinned") return "pin";
   if (to === "settled") return "settle";
   if (from === "pinned") return "unpin";
@@ -863,6 +894,16 @@ export function buildBulkTitleRegenerationContextMenuItem(
   };
 }
 
+export function buildBulkPinContextMenuItem(
+  input: {
+    unpinnedCount: number;
+  },
+  m: M,
+): ContextMenuItem<"pin"> | null {
+  if (input.unpinnedCount === 0) return null;
+  return { id: "pin", label: m(msg`Pin (${{ count: input.unpinnedCount }})`) };
+}
+
 export function buildBulkUnpinContextMenuItem(
   input: {
     pinnedCount: number;
@@ -871,6 +912,33 @@ export function buildBulkUnpinContextMenuItem(
 ): ContextMenuItem<"unpin"> | null {
   if (input.pinnedCount === 0) return null;
   return { id: "unpin", label: m(msg`Unpin (${{ count: input.pinnedCount }})`) };
+}
+
+export function buildBulkHideFromViewContextMenuItems(
+  input: {
+    unhiddenCount: number;
+    hiddenCount: number;
+  },
+  m: M,
+): ReadonlyArray<ContextMenuItem<"hide-from-view" | "unhide-from-view">> {
+  return [
+    ...(input.unhiddenCount > 0
+      ? [
+          {
+            id: "hide-from-view" as const,
+            label: m(msg`Hide from view (${{ count: input.unhiddenCount }})`),
+          },
+        ]
+      : []),
+    ...(input.hiddenCount > 0
+      ? [
+          {
+            id: "unhide-from-view" as const,
+            label: m(msg`Unhide from view (${{ count: input.hiddenCount }})`),
+          },
+        ]
+      : []),
+  ];
 }
 
 export interface ThreadStatusPill {

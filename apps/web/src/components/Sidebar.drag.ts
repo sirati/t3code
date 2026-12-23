@@ -27,8 +27,10 @@ type Layout = Parameters<SortingStrategy>[0];
 const isShelfHeader = (item: SidebarListItem | undefined) =>
   item?.kind === "marker" &&
   (item.marker === "working-header" ||
+    item.marker === "not-settled-header" ||
     item.marker === "snoozed-header" ||
-    item.marker === "settled-header");
+    item.marker === "settled-header" ||
+    item.marker === "hidden-header");
 
 const endsSection = (item: SidebarListItem) =>
   item.kind === "marker" && (item.marker === "pinned-divider" || isShelfHeader(item));
@@ -154,7 +156,11 @@ export function createSidebarCollisionDetection(
       // The divider itself is a slot on the far side of the source.
       const firstActive = divider + (source.section === "pinned" ? 0 : 1);
       const from = section === "pinned" ? 0 : firstActive;
-      const fromShelf = source.section === "settled" || source.section === "snoozed";
+      const fromShelf =
+        source.section === "settled" ||
+        source.section === "snoozed" ||
+        source.section === "notSettled" ||
+        source.section === "hidden";
       const to = section === "pinned" ? firstActive : shelf + (fromShelf ? 1 : 0);
       if (section === "pinned" || (shelfTop !== undefined && pointer.y < shelfTop)) {
         const y = collisionRect.top + collisionRect.height / 2;
@@ -212,8 +218,10 @@ export function createSidebarSortingStrategy(input: {
       pinned: [],
       active: [],
       working: [],
+      notSettled: [],
       snoozed: [],
       settled: [],
+      hidden: [],
     };
     let cardHeight = input.cardHeight;
     let slimHeight = input.slimHeight;
@@ -300,6 +308,10 @@ export function createSidebarSortingStrategy(input: {
       marker("working-header");
       projected.push(...groups.working);
     }
+    if (items.some((item) => item.kind === "marker" && item.marker === "not-settled-header")) {
+      marker("not-settled-header");
+      projected.push(...groups.notSettled);
+    }
     if (
       groups.snoozed.length > 0 ||
       ((active.section !== "snoozed" || (input.snoozedThreadCount ?? 0) > 1) &&
@@ -310,6 +322,10 @@ export function createSidebarSortingStrategy(input: {
     }
     marker("settled-header");
     section("settled");
+    if (items.some((item) => item.kind === "marker" && item.marker === "hidden-header")) {
+      marker("hidden-header");
+      projected.push(...groups.hidden);
+    }
     const heights = projected.map((item) => {
       const index = indices.get(sidebarListItemId(item));
       const rect = index === undefined ? undefined : rects[index];

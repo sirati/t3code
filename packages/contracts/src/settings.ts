@@ -1,3 +1,10 @@
+import {
+  DEFAULT_WORKSPACE_PROFILE,
+  DEFAULT_WORKSPACE_PROFILE_ID,
+  T3WorkspaceProfileId,
+  T3WorkspaceProfiles,
+  type T3WorkspaceProfile,
+} from "./workspaceProfiles.ts";
 import { ReadAloudPreference } from "./readAloud.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
@@ -635,6 +642,13 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   activeThreadViewId: ThreadViewId.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_THREAD_VIEW_ID)),
+  ),
+  /** Device-local active workspace selection (never synced across devices). */
+  activeWorkspaceId: Schema.NullOr(T3WorkspaceProfileId).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  activeWorkspaceIdByEnvironment: Schema.Record(TrimmedNonEmptyString, T3WorkspaceProfileId).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
   ),
   timestampFormat: TimestampFormat.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_TIMESTAMP_FORMAT)),
@@ -1793,6 +1807,18 @@ export const ServerSettings = Schema.Struct({
   mailboxQueueDeferrals: MailboxQueueDeferrals.pipe(
     Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<MailboxQueueDeferral>)),
   ),
+  /** Workspace profiles for this environment. Single-workspace setups default to `[DEFAULT_WORKSPACE_PROFILE]`. */
+  workspaces: T3WorkspaceProfiles.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed([DEFAULT_WORKSPACE_PROFILE] as ReadonlyArray<T3WorkspaceProfile>),
+    ),
+  ),
+  /** Workspace profile assigned to this environment (used as fallback and for vanilla clients). */
+  defaultWorkspaceId: T3WorkspaceProfileId.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_WORKSPACE_PROFILE_ID)),
+  ),
+  /** Monotonic ISO timestamp of the latest synced workspace / per-workspace views update. */
+  workspacesUpdatedAt: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2521,6 +2547,9 @@ export const ServerSettingsPatch = Schema.Struct({
   disabledSkills: Schema.optionalKey(DisabledSkills),
   threadViews: Schema.optionalKey(ThreadViews),
   mailboxQueueDeferrals: Schema.optionalKey(MailboxQueueDeferrals),
+  workspaces: Schema.optionalKey(T3WorkspaceProfiles),
+  defaultWorkspaceId: Schema.optionalKey(T3WorkspaceProfileId),
+  workspacesUpdatedAt: Schema.optionalKey(Schema.String),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

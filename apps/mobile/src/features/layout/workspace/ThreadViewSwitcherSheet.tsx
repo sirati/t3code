@@ -29,6 +29,7 @@ import {
   threadViewSwitcherOpenAtom,
   useMobileThreadViews,
 } from "../../../state/threadViews";
+import { useMobileWorkspaces } from "../../../state/workspaceProfiles";
 
 export function ThreadViewSwitcherHost() {
   const open = useAtomValue(threadViewSwitcherOpenAtom);
@@ -40,6 +41,7 @@ function ThreadViewSwitcherModal() {
   const gt = useGT();
   const projects = useProjects();
   const { views, activeView, selectView, saveView, removeView } = useMobileThreadViews();
+  const { workspaces, activeWorkspace, selectWorkspace } = useMobileWorkspaces();
   const [editingView, setEditingView] = useState<ThreadView | "new" | null>(null);
 
   return (
@@ -87,6 +89,44 @@ function ThreadViewSwitcherModal() {
                 ]}
               />
               <ScrollView className="flex-1" contentContainerClassName="gap-1.5 px-4 py-3">
+                {workspaces.length > 1 ? (
+                  <View className="mb-2 gap-1.5">
+                    <Text className="px-1 text-xs font-medium text-foreground-muted">
+                      <T>Workspaces</T>
+                    </Text>
+                    <View className="flex-row flex-wrap gap-1.5">
+                      {workspaces.map((workspace) => {
+                        const isSelected = workspace.id === activeWorkspace.id;
+                        return (
+                          <Pressable
+                            key={workspace.id}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: isSelected }}
+                            onPress={() => {
+                              selectWorkspace(workspace.id);
+                              closeThreadViewSwitcher();
+                            }}
+                            className={cn(
+                              "rounded-full border px-3 py-1.5",
+                              isSelected
+                                ? "border-primary/40 bg-primary/15"
+                                : "border-border-subtle bg-card",
+                            )}
+                          >
+                            <Text
+                              className={cn(
+                                "text-xs font-medium",
+                                isSelected ? "text-primary" : "text-foreground",
+                              )}
+                            >
+                              {workspace.name}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
                 {views.map((view) => {
                   const selected = view.id === activeView.id;
                   const isCustom = view.id !== DEFAULT_THREAD_VIEW_ID;

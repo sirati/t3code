@@ -1,5 +1,4 @@
 import { useAtomValue } from "@effect/atom-react";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   clearMailboxDeferral,
@@ -22,11 +21,12 @@ import {
   type ThreadViewGroupChange,
 } from "@t3tools/client-runtime/state/thread-list";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { updateWorkspaceProfileInSettings } from "@t3tools/client-runtime/state/workspace-profiles";
 import {
   DEFAULT_THREAD_VIEW_ID,
+  IsoDateTime,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
-  type EnvironmentId,
   type MailboxQueueDeferral,
   type ScopedThreadRef,
   type ThreadGroup,
@@ -36,8 +36,11 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "./atom-registry";
 import { mobilePreferencesAtom, saveMobilePreferences } from "./preferences";
-import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { useAtomCommand } from "./use-atom-command";
+import {
+  persistMobileWorkspacesToConnectedEnvironments,
+  syncedMobileWorkspacesStateAtom,
+} from "./workspaceProfiles";
 
 export const threadViewSwitcherOpenAtom = Atom.make(false).pipe(
   Atom.keepAlive,
@@ -66,47 +69,12 @@ export function planMobileMailboxAdvance(threadRef: ScopedThreadRef): (() => boo
   return registeredMobileMailboxPlanner?.(threadRef) ?? null;
 }
 
-function selectPrimarySettingsTarget(
-  configs: ReadonlyMap<
-    EnvironmentId,
-    {
-      readonly settings: {
-        readonly threadViews: ReadonlyArray<ThreadView>;
-        readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
-      };
-    }
-  >,
-): {
-  readonly environmentId: EnvironmentId;
-  readonly threadViews: ReadonlyArray<ThreadView>;
-  readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
-} | null {
-  let fallback: {
-    readonly environmentId: EnvironmentId;
-    readonly threadViews: ReadonlyArray<ThreadView>;
-    readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
-  } | null = null;
-  for (const [environmentId, config] of configs) {
-    const candidate = {
-      environmentId,
-      threadViews: config.settings.threadViews,
-      mailboxQueueDeferrals: config.settings.mailboxQueueDeferrals,
-    };
-    if (candidate.threadViews.length > 0 || candidate.mailboxQueueDeferrals.length > 0) {
-      return candidate;
-    }
-    fallback ??= candidate;
-  }
-  return fallback;
-}
-
 function readPersistedMobileThreadViewsState() {
   const preferencesResult = appAtomRegistry.get(mobilePreferencesAtom);
   const preferences = AsyncResult.isSuccess(preferencesResult) ? preferencesResult.value : {};
-  const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
-  const serverTarget = selectPrimarySettingsTarget(serverConfigs);
-  const persistedViews = serverTarget?.threadViews ?? preferences.localThreadViews ?? [];
-  return { preferences, serverTarget, persistedViews };
+  const synced = appAtomRegistry.get(syncedMobileWorkspacesStateAtom);
+  const persistedViews = synced.activeWorkspace.threadViews;
+  return { preferences, synced, persistedViews };
 }
 
 export function readActiveMobileThreadView(): ThreadView {
@@ -116,24 +84,20 @@ export function readActiveMobileThreadView(): ThreadView {
 
 function persistMobileThreadViewsImperative(nextViews: ReadonlyArray<ThreadView>): void {
   const normalized = normalizeThreadViews(nextViews);
-  const { serverTarget } = readPersistedMobileThreadViewsState();
-  void runAtomCommand(
-    appAtomRegistry,
-    saveMobilePreferences,
-    { localThreadViews: normalized },
-    { reportFailure: false },
+  const { synced } = readPersistedMobileThreadViewsState();
+  const nowIso = IsoDateTime.make(new Date().toISOString());
+  const updated = updateWorkspaceProfileInSettings(
+    {
+      workspaces: synced.workspaces,
+      defaultWorkspaceId: synced.defaultWorkspaceId,
+      workspacesUpdatedAt: synced.workspacesUpdatedAt,
+      threadViews: synced.activeWorkspace.threadViews,
+      mailboxQueueDeferrals: synced.activeWorkspace.mailboxQueueDeferrals,
+    },
+    synced.activeWorkspace.id,
+    { threadViews: normalized, updatedAt: nowIso },
   );
-  if (serverTarget) {
-    void runAtomCommand(
-      appAtomRegistry,
-      serverEnvironment.updateSettings,
-      {
-        environmentId: serverTarget.environmentId,
-        input: { patch: { threadViews: normalized } },
-      },
-      { reportFailure: false },
-    );
-  }
+  persistMobileWorkspacesToConnectedEnvironments(updated.workspaces, nowIso);
 }
 
 export function setMobileThreadGroupsImperative(
@@ -162,39 +126,49 @@ export function editMobileThreadGroupImperative(
 
 export function useMobileThreadViews() {
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
-  const serverConfigs = useAtomValue(environmentServerConfigsAtom);
+  const syncedWorkspaces = useAtomValue(syncedMobileWorkspacesStateAtom);
   const savePreferences = useAtomCommand(saveMobilePreferences);
-  const updateServerSettings = useAtomCommand(serverEnvironment.updateSettings);
 
   const preferences = AsyncResult.isSuccess(preferencesResult) ? preferencesResult.value : {};
-  const serverTarget = selectPrimarySettingsTarget(serverConfigs);
-  const persistedViews = serverTarget?.threadViews ?? preferences.localThreadViews ?? [];
-  const mailboxQueueDeferrals =
-    serverTarget?.mailboxQueueDeferrals ?? preferences.localMailboxQueueDeferrals ?? [];
+  const activeWorkspace = syncedWorkspaces.activeWorkspace;
+  const persistedViews = activeWorkspace.threadViews;
+  const mailboxQueueDeferrals = activeWorkspace.mailboxQueueDeferrals;
 
   const views = resolveThreadViews(persistedViews);
   const activeView = resolveActiveThreadView(persistedViews, preferences.activeThreadViewId);
 
   const persistViews = (nextViews: ReadonlyArray<ThreadView>) => {
     const normalized = normalizeThreadViews(nextViews);
-    void savePreferences({ localThreadViews: normalized });
-    if (serverTarget) {
-      void updateServerSettings({
-        environmentId: serverTarget.environmentId,
-        input: { patch: { threadViews: normalized } },
-      });
-    }
+    const nowIso = IsoDateTime.make(new Date().toISOString());
+    const updated = updateWorkspaceProfileInSettings(
+      {
+        workspaces: syncedWorkspaces.workspaces,
+        defaultWorkspaceId: syncedWorkspaces.defaultWorkspaceId,
+        workspacesUpdatedAt: syncedWorkspaces.workspacesUpdatedAt,
+        threadViews: activeWorkspace.threadViews,
+        mailboxQueueDeferrals: activeWorkspace.mailboxQueueDeferrals,
+      },
+      activeWorkspace.id,
+      { threadViews: normalized, updatedAt: nowIso },
+    );
+    persistMobileWorkspacesToConnectedEnvironments(updated.workspaces, nowIso);
   };
 
   const persistDeferrals = (nextDeferrals: ReadonlyArray<MailboxQueueDeferral>) => {
     const normalized = normalizeMailboxQueueDeferrals(nextDeferrals);
-    void savePreferences({ localMailboxQueueDeferrals: normalized });
-    if (serverTarget) {
-      void updateServerSettings({
-        environmentId: serverTarget.environmentId,
-        input: { patch: { mailboxQueueDeferrals: normalized } },
-      });
-    }
+    const nowIso = IsoDateTime.make(new Date().toISOString());
+    const updated = updateWorkspaceProfileInSettings(
+      {
+        workspaces: syncedWorkspaces.workspaces,
+        defaultWorkspaceId: syncedWorkspaces.defaultWorkspaceId,
+        workspacesUpdatedAt: syncedWorkspaces.workspacesUpdatedAt,
+        threadViews: activeWorkspace.threadViews,
+        mailboxQueueDeferrals: activeWorkspace.mailboxQueueDeferrals,
+      },
+      activeWorkspace.id,
+      { mailboxQueueDeferrals: normalized, updatedAt: nowIso },
+    );
+    persistMobileWorkspacesToConnectedEnvironments(updated.workspaces, nowIso);
   };
 
   return {

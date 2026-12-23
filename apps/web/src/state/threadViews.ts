@@ -1,5 +1,6 @@
 import {
   DEFAULT_THREAD_VIEW_ID,
+  IsoDateTime,
   MailboxQueueDeferrals,
   ThreadViews,
   normalizeMailboxQueueDeferrals,
@@ -27,7 +28,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-list";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { updateWorkspaceProfileInSettings } from "@t3tools/client-runtime/state/workspace-profiles";
 import { Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
 
@@ -37,8 +38,10 @@ import {
   subscribeClientSettings,
   updateClientSettings,
 } from "../hooks/useSettings";
-import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
-import { primaryServerSettingsAtom, serverEnvironment } from "./server";
+import {
+  persistWorkspacesToConnectedEnvironments,
+  syncedWorkspacesStateAtom,
+} from "./workspaceProfiles";
 
 const LOCAL_THREAD_VIEWS_STORAGE_KEY = "t3code:thread-views-local:v1";
 
@@ -110,9 +113,9 @@ export function writeLocalThreadViewsFallback(next: LocalThreadViewsFallback): v
 }
 
 export function readPersistedThreadViews(): ReadonlyArray<ThreadView> {
-  const primaryEnvironmentId = appAtomRegistry.get(primaryEnvironmentIdAtom);
-  if (primaryEnvironmentId !== null) {
-    return appAtomRegistry.get(primaryServerSettingsAtom).threadViews;
+  const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+  if (synced.hasConnectedServer) {
+    return synced.activeWorkspace.threadViews;
   }
   return localFallbackSnapshot.threadViews;
 }
@@ -133,9 +136,9 @@ export function isActiveThreadViewMailboxMode(): boolean {
 }
 
 export function readMailboxQueueDeferrals(): ReadonlyArray<MailboxQueueDeferral> {
-  const primaryEnvironmentId = appAtomRegistry.get(primaryEnvironmentIdAtom);
-  if (primaryEnvironmentId !== null) {
-    return appAtomRegistry.get(primaryServerSettingsAtom).mailboxQueueDeferrals;
+  const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+  if (synced.hasConnectedServer) {
+    return synced.activeWorkspace.mailboxQueueDeferrals;
   }
   return localFallbackSnapshot.mailboxQueueDeferrals;
 }
@@ -158,11 +161,10 @@ const localThreadViewsFallbackAtom = Atom.make((get) => {
 
 /** Reactive atom tracking whether the active view is currently in mailbox mode. */
 export const activeThreadViewIsMailboxAtom = Atom.make((get) => {
-  const primaryEnvironmentId = get(primaryEnvironmentIdAtom);
-  const persistedViews =
-    primaryEnvironmentId !== null
-      ? get(primaryServerSettingsAtom).threadViews
-      : get(localThreadViewsFallbackAtom);
+  const synced = get(syncedWorkspacesStateAtom);
+  const persistedViews = synced.hasConnectedServer
+    ? synced.activeWorkspace.threadViews
+    : get(localThreadViewsFallbackAtom);
   const activeView = resolveActiveThreadView(persistedViews, get(activeThreadViewIdAtom));
   return activeView.mode === "mailbox";
 }).pipe(Atom.withLabel("web-active-thread-view-is-mailbox"));
@@ -173,17 +175,21 @@ export function selectActiveThreadView(viewId: string): Promise<void> {
 
 function persistThreadViewsImperative(next: ReadonlyArray<ThreadView>): void {
   const normalized = normalizeThreadViews(next);
-  const primaryEnvironmentId = appAtomRegistry.get(primaryEnvironmentIdAtom);
-  if (primaryEnvironmentId !== null) {
-    void runAtomCommand(
-      appAtomRegistry,
-      serverEnvironment.updateSettings,
+  const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+  if (synced.hasConnectedServer) {
+    const nowIso = IsoDateTime.make(new Date().toISOString());
+    const updated = updateWorkspaceProfileInSettings(
       {
-        environmentId: primaryEnvironmentId,
-        input: { patch: { threadViews: normalized } },
+        workspaces: synced.workspaces,
+        defaultWorkspaceId: synced.defaultWorkspaceId,
+        workspacesUpdatedAt: synced.workspacesUpdatedAt,
+        threadViews: synced.activeWorkspace.threadViews,
+        mailboxQueueDeferrals: synced.activeWorkspace.mailboxQueueDeferrals,
       },
-      { reportFailure: false },
+      synced.activeWorkspace.id,
+      { threadViews: normalized, updatedAt: nowIso },
     );
+    persistWorkspacesToConnectedEnvironments(updated.workspaces, nowIso);
     return;
   }
   writeLocalThreadViewsFallback({
@@ -259,17 +265,21 @@ export function editThreadGroupInViewImperative(
 
 function persistMailboxDeferralsImperative(next: ReadonlyArray<MailboxQueueDeferral>): void {
   const normalized = normalizeMailboxQueueDeferrals(next);
-  const primaryEnvironmentId = appAtomRegistry.get(primaryEnvironmentIdAtom);
-  if (primaryEnvironmentId !== null) {
-    void runAtomCommand(
-      appAtomRegistry,
-      serverEnvironment.updateSettings,
+  const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+  if (synced.hasConnectedServer) {
+    const nowIso = IsoDateTime.make(new Date().toISOString());
+    const updated = updateWorkspaceProfileInSettings(
       {
-        environmentId: primaryEnvironmentId,
-        input: { patch: { mailboxQueueDeferrals: normalized } },
+        workspaces: synced.workspaces,
+        defaultWorkspaceId: synced.defaultWorkspaceId,
+        workspacesUpdatedAt: synced.workspacesUpdatedAt,
+        threadViews: synced.activeWorkspace.threadViews,
+        mailboxQueueDeferrals: synced.activeWorkspace.mailboxQueueDeferrals,
       },
-      { reportFailure: false },
+      synced.activeWorkspace.id,
+      { mailboxQueueDeferrals: normalized, updatedAt: nowIso },
     );
+    persistWorkspacesToConnectedEnvironments(updated.workspaces, nowIso);
     return;
   }
   writeLocalThreadViewsFallback({

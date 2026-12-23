@@ -28,9 +28,12 @@ import {
   type ProviderInstanceId,
   PullRequestMergeMethod,
   type SidebarProjectGroupingMode,
+  T3WorkspaceProfile,
+  T3WorkspaceProfileId,
   ThreadView,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
+  normalizeWorkspaceProfiles,
 } from "@t3tools/contracts";
 import { ToolCallVisibility } from "@t3tools/contracts/settings";
 import type { AndroidNavigationStyle } from "../lib/androidNavigationStyle";
@@ -138,6 +141,8 @@ const ThreadProject = Schema.Struct({
 const isThreadProject = Schema.is(ThreadProject);
 const isThreadView = Schema.is(ThreadView);
 const isMailboxQueueDeferral = Schema.is(MailboxQueueDeferral);
+const isWorkspaceProfile = Schema.is(T3WorkspaceProfile);
+const isWorkspaceProfileId = Schema.is(T3WorkspaceProfileId);
 
 export interface Preferences {
   readonly readAloud?: ReadAloudSettings;
@@ -219,6 +224,10 @@ export interface Preferences {
   readonly threadListNotSettledShelfExpanded?: boolean;
   readonly threadListHiddenShelfExpanded?: boolean;
   readonly activeThreadViewId?: string;
+  /** Device-local active workspace selection (never synced across devices). */
+  readonly activeWorkspaceId?: T3WorkspaceProfileId;
+  readonly localWorkspaces?: ReadonlyArray<T3WorkspaceProfile>;
+  readonly localWorkspacesUpdatedAt?: string;
   readonly localThreadViews?: ReadonlyArray<ThreadView>;
   readonly localMailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
   readonly threadListCollapsedProjectFolders?: readonly string[];
@@ -338,6 +347,9 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     threadListNotSettledShelfExpanded?: boolean;
     threadListHiddenShelfExpanded?: boolean;
     activeThreadViewId?: string;
+    activeWorkspaceId?: T3WorkspaceProfileId;
+    localWorkspaces?: ReadonlyArray<T3WorkspaceProfile>;
+    localWorkspacesUpdatedAt?: string;
     localThreadViews?: ReadonlyArray<ThreadView>;
     localMailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
     threadListCollapsedProjectFolders?: readonly string[];
@@ -590,6 +602,18 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     preferences.activeThreadViewId = parsed.activeThreadViewId.trim();
   } else if (parsed.activeThreadViewId === DEFAULT_THREAD_VIEW_ID) {
     preferences.activeThreadViewId = DEFAULT_THREAD_VIEW_ID;
+  }
+  if (isWorkspaceProfileId(parsed.activeWorkspaceId)) {
+    preferences.activeWorkspaceId = parsed.activeWorkspaceId;
+  }
+  if (Array.isArray(parsed.localWorkspaces)) {
+    const validWorkspaces = parsed.localWorkspaces.filter(isWorkspaceProfile);
+    if (validWorkspaces.length > 0) {
+      preferences.localWorkspaces = normalizeWorkspaceProfiles(validWorkspaces).workspaces;
+    }
+  }
+  if (typeof parsed.localWorkspacesUpdatedAt === "string") {
+    preferences.localWorkspacesUpdatedAt = parsed.localWorkspacesUpdatedAt;
   }
   if (Array.isArray(parsed.localThreadViews)) {
     preferences.localThreadViews = normalizeThreadViews(

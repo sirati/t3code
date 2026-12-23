@@ -824,3 +824,47 @@ describe("resolveReviewGuideModelSelection", () => {
     ).toBe(openCode);
   });
 });
+
+describe("applyServerSettingsPatch workspaces convergence", () => {
+  it("ignores stale workspaces patches when workspacesUpdatedAt is older than server state", () => {
+    const newer = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      workspaces: [
+        {
+          id: "personal",
+          name: "Personal",
+          createdAt: "2026-04-01T00:00:00.000Z",
+          updatedAt: "2026-04-15T12:05:00.000Z",
+          threadViews: [],
+          mailboxQueueDeferrals: [],
+        },
+        {
+          id: "work",
+          name: "Work",
+          createdAt: "2026-04-01T00:00:00.000Z",
+          updatedAt: "2026-04-15T12:05:00.000Z",
+          threadViews: [],
+          mailboxQueueDeferrals: [],
+        },
+      ],
+      defaultWorkspaceId: "personal",
+      workspacesUpdatedAt: "2026-04-15T12:05:00.000Z",
+    });
+    expect(newer.workspaces.map((ws) => ws.id)).toEqual(["personal", "work"]);
+    expect(newer.workspacesUpdatedAt).toBe("2026-04-15T12:05:00.000Z");
+
+    const staleAttempt = applyServerSettingsPatch(newer, {
+      workspaces: [
+        {
+          id: "default",
+          name: "Default",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          threadViews: [],
+          mailboxQueueDeferrals: [],
+        },
+      ],
+      workspacesUpdatedAt: "2026-04-15T12:00:00.000Z",
+    });
+    expect(staleAttempt.workspaces.map((ws) => ws.id)).toEqual(["personal", "work"]);
+    expect(staleAttempt.workspacesUpdatedAt).toBe("2026-04-15T12:05:00.000Z");
+  });
+});

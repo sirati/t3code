@@ -91,6 +91,10 @@ vi.mock("../state/threadViews", () => ({
   readActiveThreadView: () => DEFAULT_THREAD_VIEW,
   setThreadPinnedInViewImperative: vi.fn(),
 }));
+vi.mock("../state/workspaceProfiles", () => ({
+  readThreadWorkspaceMenuEntries: () => [],
+  setThreadWorkspaceVisibilityImperative: vi.fn(async () => AsyncResult.success(undefined)),
+}));
 vi.mock("../state/environments", () => ({ usePrimaryEnvironmentId: () => "primary" }));
 vi.mock("../state/threads", () => ({ threadEnvironment: { updateMetadata: "metadata" } }));
 vi.mock("../state/use-atom-command", () => ({

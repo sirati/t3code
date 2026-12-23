@@ -596,6 +596,10 @@
       "types": "./src/state/threadList.ts",
       "default": "./src/state/threadList.ts"
     },
+    "./state/workspace-profiles": {
+      "types": "./src/state/workspaceProfiles.ts",
+      "default": "./src/state/workspaceProfiles.ts"
+    },
     "./state/thread-selection": {
       "types": "./src/state/threadSelection.ts",
       "default": "./src/state/threadSelection.ts"

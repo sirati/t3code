@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   DEFAULT_THREAD_VIEW_ID,
+  IsoDateTime,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
   type MailboxQueueDeferral,
@@ -29,22 +30,23 @@ import {
   type ThreadViewGroupChange,
 } from "@t3tools/client-runtime/state/thread-list";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { updateWorkspaceProfileInSettings } from "@t3tools/client-runtime/state/workspace-profiles";
 import { useSyncExternalStore } from "react";
 
-import { usePrimaryEnvironment } from "../state/environments";
-import { primaryServerSettingsAtom } from "../state/server";
+import {
+  persistWorkspacesToConnectedEnvironments,
+  syncedWorkspacesStateAtom,
+} from "../state/workspaceProfiles";
 import {
   getLocalThreadViewsFallbackSnapshot,
   selectActiveThreadView,
   subscribeLocalThreadViewsFallback,
   writeLocalThreadViewsFallback,
 } from "../state/threadViews";
-import { useClientSettings, useUpdatePrimarySettings } from "./useSettings";
+import { useClientSettings } from "./useSettings";
 
 export function useThreadViews() {
-  const primaryEnvironment = usePrimaryEnvironment();
-  const primaryServerSettings = useAtomValue(primaryServerSettingsAtom);
-  const updatePrimarySettings = useUpdatePrimarySettings();
+  const syncedWorkspaces = useAtomValue(syncedWorkspacesStateAtom);
   const activeThreadViewId = useClientSettings((settings) => settings.activeThreadViewId);
   const localFallback = useSyncExternalStore(
     subscribeLocalThreadViewsFallback,
@@ -52,12 +54,13 @@ export function useThreadViews() {
     getLocalThreadViewsFallbackSnapshot,
   );
 
-  const hasPrimaryServer = primaryEnvironment !== null;
-  const persistedViews = hasPrimaryServer
-    ? primaryServerSettings.threadViews
+  const hasConnectedServer = syncedWorkspaces.hasConnectedServer;
+  const activeWorkspace = syncedWorkspaces.activeWorkspace;
+  const persistedViews = hasConnectedServer
+    ? activeWorkspace.threadViews
     : localFallback.threadViews;
-  const mailboxQueueDeferrals = hasPrimaryServer
-    ? primaryServerSettings.mailboxQueueDeferrals
+  const mailboxQueueDeferrals = hasConnectedServer
+    ? activeWorkspace.mailboxQueueDeferrals
     : localFallback.mailboxQueueDeferrals;
 
   const views = resolveThreadViews(persistedViews);
@@ -65,8 +68,20 @@ export function useThreadViews() {
 
   const persistViews = (nextViews: ReadonlyArray<ThreadView>) => {
     const normalized = normalizeThreadViews(nextViews);
-    if (hasPrimaryServer) {
-      updatePrimarySettings({ threadViews: normalized });
+    if (hasConnectedServer) {
+      const nowIso = IsoDateTime.make(new Date().toISOString());
+      const updated = updateWorkspaceProfileInSettings(
+        {
+          workspaces: syncedWorkspaces.workspaces,
+          defaultWorkspaceId: syncedWorkspaces.defaultWorkspaceId,
+          workspacesUpdatedAt: syncedWorkspaces.workspacesUpdatedAt,
+          threadViews: activeWorkspace.threadViews,
+          mailboxQueueDeferrals: activeWorkspace.mailboxQueueDeferrals,
+        },
+        activeWorkspace.id,
+        { threadViews: normalized, updatedAt: nowIso },
+      );
+      persistWorkspacesToConnectedEnvironments(updated.workspaces, nowIso);
     } else {
       writeLocalThreadViewsFallback({
         ...getLocalThreadViewsFallbackSnapshot(),
@@ -77,8 +92,20 @@ export function useThreadViews() {
 
   const persistDeferrals = (nextDeferrals: ReadonlyArray<MailboxQueueDeferral>) => {
     const normalized = normalizeMailboxQueueDeferrals(nextDeferrals);
-    if (hasPrimaryServer) {
-      updatePrimarySettings({ mailboxQueueDeferrals: normalized });
+    if (hasConnectedServer) {
+      const nowIso = IsoDateTime.make(new Date().toISOString());
+      const updated = updateWorkspaceProfileInSettings(
+        {
+          workspaces: syncedWorkspaces.workspaces,
+          defaultWorkspaceId: syncedWorkspaces.defaultWorkspaceId,
+          workspacesUpdatedAt: syncedWorkspaces.workspacesUpdatedAt,
+          threadViews: activeWorkspace.threadViews,
+          mailboxQueueDeferrals: activeWorkspace.mailboxQueueDeferrals,
+        },
+        activeWorkspace.id,
+        { mailboxQueueDeferrals: normalized, updatedAt: nowIso },
+      );
+      persistWorkspacesToConnectedEnvironments(updated.workspaces, nowIso);
     } else {
       writeLocalThreadViewsFallback({
         ...getLocalThreadViewsFallbackSnapshot(),

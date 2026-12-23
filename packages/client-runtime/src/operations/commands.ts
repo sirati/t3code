@@ -31,9 +31,11 @@ import {
   type ThreadId,
   type ThreadToolOverrides,
   type ThreadEnvMode,
+  type T3WorkspaceProfileId,
   type UploadChatAttachment,
   type GuestMessageId,
 } from "@t3tools/contracts";
+import { resolveCommandWorkspaceProfileId } from "../state/workspaceProfiles.ts";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -60,6 +62,7 @@ interface CommandMetadata {
   readonly commandId?: CommandId;
   readonly createdAt?: string;
   readonly creationSource?: OrchestrationV2CreationSource;
+  readonly workspaceProfileId?: T3WorkspaceProfileId;
 }
 
 export interface CreateProjectInput extends CommandMetadata {
@@ -365,13 +368,43 @@ export function withCommandDispatch<A, E, R, D>(
   });
 }
 
+const WORKSPACE_SCOPED_COMMAND_TYPES = new Set<OrchestrationV2Command["type"]>([
+  "thread.create",
+  "thread.fork",
+  "thread.archive",
+  "thread.unarchive",
+  "thread.settle",
+  "thread.unsettle",
+  "thread.pin",
+  "thread.unpin",
+  "thread.group.set",
+  "message.dispatch",
+]);
+
+const withResolvedWorkspaceProfileId = (
+  command: OrchestrationV2Command,
+  environmentId: EnvironmentSupervisor.EnvironmentSupervisor["Service"]["target"]["environmentId"],
+): OrchestrationV2Command => {
+  if (!WORKSPACE_SCOPED_COMMAND_TYPES.has(command.type)) return command;
+  const existingId = "workspaceProfileId" in command ? command.workspaceProfileId : undefined;
+  const workspaceProfileId = resolveCommandWorkspaceProfileId(environmentId, existingId);
+  if (workspaceProfileId === undefined || workspaceProfileId === existingId) return command;
+  return { ...command, workspaceProfileId } as OrchestrationV2Command;
+};
+
 const dispatch = Effect.fnUntraced(function* (command: OrchestrationV2Command) {
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  const resolvedCommand = withResolvedWorkspaceProfileId(command, supervisor.target.environmentId);
   const observe = yield* CommandDispatchObserver;
   if (observe === undefined)
-    return yield* request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
+    return yield* request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, resolvedCommand);
   const session = yield* currentSession();
   observe(session);
-  return yield* requestInSession(session, ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
+  return yield* requestInSession(
+    session,
+    ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+    resolvedCommand,
+  );
 });
 
 // The socket can close after the server accepted the frame but before it answered.
@@ -637,7 +670,20 @@ function simpleThreadCommand(
   input: ThreadCommandInput,
 ) {
   return allocateCommandId(input).pipe(
-    Effect.flatMap((commandId) => dispatch({ type, commandId, threadId: input.threadId })),
+    Effect.flatMap((commandId) =>
+      dispatch(
+        type === "thread.guest-share.close"
+          ? { type, commandId, threadId: input.threadId }
+          : {
+              type,
+              commandId,
+              threadId: input.threadId,
+              ...(input.workspaceProfileId === undefined
+                ? {}
+                : { workspaceProfileId: input.workspaceProfileId }),
+            },
+      ),
+    ),
   );
 }
 
@@ -717,6 +763,9 @@ export const pinThread = Effect.fn("EnvironmentCommands.pinThread")(function* (
     type: "thread.pin",
     commandId,
     threadId: input.threadId,
+    ...(input.workspaceProfileId === undefined
+      ? {}
+      : { workspaceProfileId: input.workspaceProfileId }),
     ...(input.orderKey === undefined ? {} : { orderKey: input.orderKey }),
   });
 });
@@ -771,6 +820,9 @@ export const unsettleThread = Effect.fn("EnvironmentCommands.unsettleThread")(fu
     type: "thread.unsettle",
     commandId: yield* allocateCommandId(input),
     threadId: input.threadId,
+    ...(input.workspaceProfileId === undefined
+      ? {}
+      : { workspaceProfileId: input.workspaceProfileId }),
     reason: input.reason,
     ...(input.restoreUnsettledAt === undefined
       ? {}
@@ -902,6 +954,9 @@ export const setThreadGroup = Effect.fn("EnvironmentCommands.setThreadGroup")(fu
     type: "thread.group.set",
     commandId: yield* allocateCommandId(input),
     threadId: input.threadId,
+    ...(input.workspaceProfileId === undefined
+      ? {}
+      : { workspaceProfileId: input.workspaceProfileId }),
     group: input.group,
     ...(input.expectedGroup === undefined ? {} : { expectedGroup: input.expectedGroup }),
   });
@@ -967,9 +1022,15 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
                 ? {}
                 : { branch: bootstrap.branch }),
             };
+    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    const launchWorkspaceId = resolveCommandWorkspaceProfileId(
+      supervisor.target.environmentId,
+      input.workspaceProfileId,
+    );
     const launch = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
       commandId,
       creationSource: input.creationSource ?? "web",
+      ...(launchWorkspaceId === undefined ? {} : { workspaceProfileId: launchWorkspaceId }),
       threadId: input.threadId,
       ...(bootstrap === undefined ? { reuseExistingThread: true } : {}),
       projectId: thread.projectId,
@@ -1269,6 +1330,9 @@ export const forkThreadFromRun = Effect.fn("EnvironmentCommands.forkThreadFromRu
     commandId: yield* allocateCommandId(input),
     createdBy: "user",
     creationSource: input.creationSource ?? "web",
+    ...(input.workspaceProfileId === undefined
+      ? {}
+      : { workspaceProfileId: input.workspaceProfileId }),
     sourceThreadId: input.sourceThreadId,
     targetThreadId: input.targetThreadId,
     sourcePoint: { type: "run", runId: input.runId },
@@ -1289,6 +1353,9 @@ export const forkSideChat = Effect.fn("EnvironmentCommands.forkSideChat")(functi
       commandId: yield* allocateCommandId(input),
       createdBy: "user",
       creationSource: input.creationSource ?? "web",
+      ...(input.workspaceProfileId === undefined
+        ? {}
+        : { workspaceProfileId: input.workspaceProfileId }),
       sourceThreadId: input.sourceThreadId,
       targetThreadId: input.targetThreadId,
       sourcePoint: { type: "latest_stable" },
@@ -1306,6 +1373,9 @@ export const mergeThreadBack = Effect.fn("EnvironmentCommands.mergeThreadBack")(
     commandId: yield* allocateCommandId(input),
     createdBy: "user",
     creationSource: input.creationSource ?? "web",
+    ...(input.workspaceProfileId === undefined
+      ? {}
+      : { workspaceProfileId: input.workspaceProfileId }),
     sourceThreadId: input.sourceThreadId,
     targetThreadId: input.targetThreadId,
     sourcePoint: { type: "run", runId: input.runId },

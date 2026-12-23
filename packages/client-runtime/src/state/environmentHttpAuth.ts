@@ -3,6 +3,8 @@ import { translatableMessage } from "../errors/translatable.ts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import {
+  CLIENT_CAPABILITIES_HEADER,
+  WORKSPACE_PROFILES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
 } from "@t3tools/contracts";
@@ -34,10 +36,12 @@ export function withOrchestrationProtocolHeader(
   headers: EnvironmentHttpAuthHeaders,
 ): EnvironmentHttpAuthHeaders & {
   readonly [ORCHESTRATION_PROTOCOL_HEADER]: typeof ORCHESTRATION_PROTOCOL_VERSION_TEXT;
+  readonly [CLIENT_CAPABILITIES_HEADER]: typeof WORKSPACE_PROFILES_CAPABILITY;
 } {
   return {
     ...headers,
     [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+    [CLIENT_CAPABILITIES_HEADER]: WORKSPACE_PROFILES_CAPABILITY,
   };
 }
 

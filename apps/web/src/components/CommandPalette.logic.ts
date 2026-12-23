@@ -241,6 +241,10 @@ export interface CommandPaletteItem {
   readonly projectKey?: string;
   /** True for archived thread search entries (heavily penalized in quick search). */
   readonly archived?: boolean;
+  /** True when the thread belongs to another workspace (ranked below active workspace threads). */
+  readonly otherWorkspace?: boolean;
+  /** Compact origin indicator (strictly `"Sent from <Name>"`, never including "workspace"). */
+  readonly sentFromLabel?: string | null;
   /** ISO timestamp of the thread's last interaction (`latestRun?.completedAt ?? updatedAt`). */
   readonly lastInteractionAt?: string | null;
   /** True when the thread is settled and older than 1 week since its last interaction (renders dimmed in quick search). */

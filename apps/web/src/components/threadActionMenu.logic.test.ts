@@ -114,4 +114,60 @@ describe("buildSidebarThreadMenuItems", () => {
       "delete",
     ]);
   });
+
+  it("nests 'Show in workspace' inside Organize when organize actions exist and marks visible workspaces checked", () => {
+    const items = buildSidebarThreadMenuItems({
+      ...baseState,
+      grouped: false,
+      canMoveWorkspace: true,
+      confirmsDelete: false,
+      workspaces: [
+        { id: "personal", name: "Personal", visible: true },
+        { id: "work", name: "Work", visible: false },
+      ],
+    });
+    const organize = items.find((item) => item.id === "organize");
+    expect(organize).toBeDefined();
+    const showInWorkspace = organize?.children?.find((child) => child.id === "show-in-workspace");
+    expect(showInWorkspace?.label).toBe("Show in workspace");
+    expect(showInWorkspace?.children).toEqual([
+      { id: "workspace:personal", label: "Personal", checked: true, disabled: true },
+      { id: "workspace:work", label: "Work", checked: false },
+    ]);
+  });
+
+  it("exposes 'Show in workspace' directly when Organize has no other actions and allows unchecking when visible in multiple workspaces", () => {
+    const items = buildSidebarThreadMenuItems({
+      ...baseState,
+      confirmsDelete: false,
+      workspaces: [
+        { id: "personal", name: "Personal", visible: true },
+        { id: "work", name: "Work", visible: true },
+      ],
+    });
+    expect(items.find((item) => item.id === "organize")).toBeUndefined();
+    const showInWorkspace = items.find((item) => item.id === "show-in-workspace");
+    expect(showInWorkspace?.label).toBe("Show in workspace");
+    expect(showInWorkspace?.children).toEqual([
+      { id: "workspace:personal", label: "Personal", checked: true },
+      { id: "workspace:work", label: "Work", checked: true },
+    ]);
+  });
+
+  it("includes 'Show in workspace' in the header thread action menu when multiple workspaces exist", () => {
+    const items = buildThreadActionMenuItems({
+      ...baseState,
+      workspaces: [
+        { id: "personal", name: "Personal", visible: true },
+        { id: "work", name: "Work", visible: false },
+      ],
+    });
+    const showInWorkspace = items.find((item) => item.id === "show-in-workspace");
+    expect(showInWorkspace?.label).toBe("Show in workspace");
+    expect(showInWorkspace?.icon).toBe("folder-tree");
+    expect(showInWorkspace?.children).toEqual([
+      { id: "workspace:personal", label: "Personal", checked: true, disabled: true },
+      { id: "workspace:work", label: "Work", checked: false },
+    ]);
+  });
 });

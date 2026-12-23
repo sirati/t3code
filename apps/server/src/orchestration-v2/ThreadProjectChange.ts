@@ -102,6 +102,7 @@ export interface ThreadManagementSetProjectInput {
   readonly threadId: ThreadId;
   readonly expectedProjectId: ProjectId;
   readonly expectedWorktreePath?: string | null | undefined;
+  readonly expectedWorkspaceRoot?: string | undefined;
   readonly targetProjectId: ProjectId;
   readonly targetProjectTitle: string;
   readonly targetWorkspaceRoot: string;
@@ -130,6 +131,7 @@ export interface ThreadManagementRequestProjectChangeApprovalInput {
   readonly activeRunId: RunId | null;
   readonly fromProjectId: ProjectId;
   readonly fromProjectTitle: string;
+  readonly fromWorkspaceRoot?: string | undefined;
   readonly expectedWorktreePath: string | null;
   readonly toProjectId: ProjectId;
   readonly toProjectTitle: string;
@@ -184,6 +186,7 @@ export interface PendingProjectChangeApproval {
   readonly providerSessionId: ProviderSessionId;
   readonly fromProjectId: ProjectId;
   readonly fromProjectTitle: string;
+  readonly fromWorkspaceRoot?: string | undefined;
   readonly expectedWorktreePath: string | null;
   readonly toProjectId: ProjectId;
   readonly toProjectTitle: string;

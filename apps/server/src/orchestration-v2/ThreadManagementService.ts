@@ -33,6 +33,7 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2CreationSource,
   type OrchestrationV2LinkedSender,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2ThreadProjection,
@@ -75,6 +76,7 @@ import * as Stream from "effect/Stream";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -2452,13 +2454,44 @@ const make = Effect.gen(function* () {
     return `${nowMs}-${(projectChangeRequestCounter += 1)}`;
   });
 
+  const enqueueWorkspaceMigration = Effect.fn("ThreadManagementService.enqueueWorkspaceMigration")(
+    function* (input: {
+      readonly commandId: CommandId;
+      readonly threadId: ThreadId;
+      readonly providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>;
+      readonly fromCwd: string | undefined;
+      readonly toCwd: string;
+    }) {
+      const migrationEffects = EffectOutbox.makeWorkspaceMigrationEffects(input);
+      if (migrationEffects.length === 0) return;
+      const eventSink = yield* resolveEventSink;
+      if (Option.isSome(eventSink)) {
+        yield* eventSink.value
+          .writeWithEffects({ events: [], effects: migrationEffects })
+          .pipe(Effect.ignoreCause({ log: true }));
+        return;
+      }
+      yield* Effect.forEach(
+        migrationEffects,
+        (effect) =>
+          effect.request.type === "provider-session.migrate-workspace"
+            ? sessions.migrateSessionWorkspace(effect.request)
+            : Effect.void,
+        { concurrency: 1, discard: true },
+      );
+    },
+  );
+
   const scheduleStaleSessionDetachAfterRun = (input: {
     readonly threadId: ThreadId;
     readonly projectId: ProjectId;
     readonly runId: RunId;
     readonly staleSessionIds: ReadonlyArray<ProviderSessionId>;
+    readonly fromCwd: string | undefined;
+    readonly toCwd: string;
   }) => {
-    if (input.staleSessionIds.length === 0) return Effect.void;
+    const needsMigration = input.fromCwd !== undefined && input.fromCwd !== input.toCwd;
+    if (input.staleSessionIds.length === 0 && !needsMigration) return Effect.void;
     const staleIds = new Set(input.staleSessionIds);
     return Effect.gen(function* () {
       let settled = false;
@@ -2475,11 +2508,22 @@ const make = Effect.gen(function* () {
       const projection = yield* orchestrator.getThreadRecords(input.threadId, [
         "runs",
         "providerSessions",
+        "providerThreads",
       ]);
       if (projection.runs.some(isActiveRun)) return;
+      const effectiveFromCwd =
+        input.fromCwd ??
+        projection.providerSessions.findLast(
+          (session) =>
+            !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
+            session.cwd !== input.toCwd,
+        )?.cwd;
       for (const session of projection.providerSessions) {
+        const isStaleSingleThreadSession =
+          !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
+          session.cwd !== input.toCwd;
         if (
-          !staleIds.has(session.id) ||
+          (!staleIds.has(session.id) && !isStaleSingleThreadSession) ||
           session.status === "stopped" ||
           session.status === "error"
         ) {
@@ -2495,6 +2539,13 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.ignoreCause({ log: true }));
       }
+      yield* enqueueWorkspaceMigration({
+        commandId: CommandId.make(`project-change-migrate:${input.runId}`),
+        threadId: input.threadId,
+        providerThreads: projection.providerThreads,
+        fromCwd: effectiveFromCwd,
+        toCwd: input.toCwd,
+      });
     }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(layerScope), Effect.asVoid);
   };
 
@@ -2513,9 +2564,13 @@ const make = Effect.gen(function* () {
         ),
       );
       const projection = yield* orchestrator
-        .getThreadRecords(input.threadId, ["runs", "runtimeRequests", "providerSessions"], {
-          turnItemTypes: [],
-        })
+        .getThreadRecords(
+          input.threadId,
+          ["runs", "runtimeRequests", "providerSessions", "providerThreads"],
+          {
+            turnItemTypes: [],
+          },
+        )
         .pipe(
           Effect.mapError(
             (cause) =>
@@ -2717,6 +2772,14 @@ const make = Effect.gen(function* () {
       const liveSessionIds = projection.providerSessions
         .filter((session) => session.status !== "stopped" && session.status !== "error")
         .map((session) => session.id);
+      const fromCwd =
+        thread.worktreePath ??
+        input.expectedWorkspaceRoot ??
+        projection.providerSessions.findLast(
+          (session) =>
+            !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
+            session.cwd !== input.targetWorkspaceRoot,
+        )?.cwd;
 
       yield* threadDispatch.withLock(
         input.threadId,
@@ -2807,6 +2870,19 @@ const make = Effect.gen(function* () {
             })
             .pipe(Effect.ignoreCause({ log: true }));
         }
+        const latestProviderThreads = yield* orchestrator
+          .getThreadRecords(input.threadId, ["providerThreads"])
+          .pipe(
+            Effect.map((records) => records.providerThreads),
+            Effect.orElseSucceed(() => projection.providerThreads),
+          );
+        yield* enqueueWorkspaceMigration({
+          commandId: input.commandId,
+          threadId: input.threadId,
+          providerThreads: latestProviderThreads,
+          fromCwd,
+          toCwd: input.targetWorkspaceRoot,
+        });
         if (input.continuationPrompt !== undefined) {
           yield* dispatch({
             type: "message.dispatch",
@@ -2845,6 +2921,8 @@ const make = Effect.gen(function* () {
         projectId: input.targetProjectId,
         runId: allowActiveRunId,
         staleSessionIds: liveSessionIds,
+        fromCwd,
+        toCwd: input.targetWorkspaceRoot,
       });
       return {
         threadId: thread.id,
@@ -3028,6 +3106,9 @@ const make = Effect.gen(function* () {
           providerSessionId: input.providerSessionId,
           fromProjectId: input.fromProjectId,
           fromProjectTitle: input.fromProjectTitle,
+          ...(input.fromWorkspaceRoot === undefined
+            ? {}
+            : { fromWorkspaceRoot: input.fromWorkspaceRoot }),
           expectedWorktreePath: input.expectedWorktreePath,
           toProjectId: input.toProjectId,
           toProjectTitle: input.toProjectTitle,
@@ -3283,6 +3364,9 @@ const make = Effect.gen(function* () {
             commandId: CommandId.make(`${command.commandId}:project-move`),
             threadId: command.threadId,
             expectedProjectId: pending.fromProjectId,
+            ...(pending.fromWorkspaceRoot === undefined
+              ? {}
+              : { expectedWorkspaceRoot: pending.fromWorkspaceRoot }),
             targetProjectId: validated.success.projectId,
             targetProjectTitle: validated.success.projectTitle,
             targetWorkspaceRoot: validated.success.workspaceRoot,

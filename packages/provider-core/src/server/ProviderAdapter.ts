@@ -1126,5 +1126,16 @@ export class ProviderAdapter extends Context.Service<
     readonly openSession: (
       input: ProviderAdapterOpenSessionInput,
     ) => Effect.Effect<ProviderAdapterSessionRuntime, ProviderAdapterError, Scope.Scope>;
+    /**
+     * Rebinds persisted native session metadata/files from `fromCwd` to `toCwd` after a
+     * thread moves projects or workspaces, so the next resume keeps the native session and
+     * prompt cache without a context handoff. Call only after any live process using the
+     * session has detached.
+     */
+    readonly migrateSessionWorkspace?: (input: {
+      readonly nativeThreadId: string;
+      readonly fromCwd: string;
+      readonly toCwd: string;
+    }) => Effect.Effect<void, ProviderAdapterError>;
   }
 >()("@t3tools/provider-core/server/ProviderAdapter") {}

@@ -817,6 +817,8 @@ export interface AcpAdapterFlavor {
   readonly supportsCompaction?: boolean;
   /** Sends `/compact` as a prompt, only to sessions whose advertised commands include `compact`. */
   readonly compactViaAdvertisedCommand?: boolean;
+  /** Rebinds persisted native session files from `fromCwd` to `toCwd` after a workspace move. */
+  readonly migrateSessionWorkspace?: ProviderAdapter.ProviderAdapter["Service"]["migrateSessionWorkspace"];
   /**
    * Native steering: `send` queues a message into the running turn and returns the
    * agent's id for it, which `injectedSteerId` reads from the update that delivers it.
@@ -2987,6 +2989,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
     planSelectionTransition: Effect.fn("AcpAdapter.planSelectionTransition")(function (input) {
       return Effect.succeed(acpSelectionTransition(input));
     }),
+    ...(flavor.migrateSessionWorkspace === undefined
+      ? {}
+      : { migrateSessionWorkspace: flavor.migrateSessionWorkspace }),
     openSession: Effect.fn("AcpAdapter.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterOpenSessionInput) {
         // The workspace's own variables, such as the GitHub login for its repository, reach every

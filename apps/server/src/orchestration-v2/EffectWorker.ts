@@ -246,6 +246,13 @@ export const layerExecutor: Layer.Layer<
               ),
             );
           }
+          case "provider-session.migrate-workspace":
+            return providerSessions.migrateSessionWorkspace({
+              providerInstanceId: effect.request.providerInstanceId,
+              nativeThreadId: effect.request.nativeThreadId,
+              fromCwd: effect.request.fromCwd,
+              toCwd: effect.request.toCwd,
+            });
           case "provider-session.apply-model-selection":
             return providerTurnControl
               .applyModelSelection({

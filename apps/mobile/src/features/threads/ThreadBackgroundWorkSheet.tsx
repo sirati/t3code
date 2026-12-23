@@ -10,6 +10,7 @@ import {
 import { pullRequestAuthorPriority } from "@t3tools/client-runtime/thread-pull-requests";
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
 import type { EnvironmentId, ThreadId, ThreadPullRequestLink } from "@t3tools/contracts";
+import { filterActiveBackgroundTasks } from "@t3tools/shared/asyncInboxListener";
 import {
   isPullRequestWatchTask,
   pullRequestWatchTaskId,
@@ -63,7 +64,7 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
   const threadRef = scopeThreadRef(target.environmentId, target.threadId);
   const thread = useAtomValue(environmentThreadShells.threadShellAtom(threadRef));
   const detail = useAtomValue(environmentThreadDetails.threadAtom(threadRef));
-  const pendingTasks = thread?.pendingBackgroundTasks ?? [];
+  const pendingTasks = filterActiveBackgroundTasks(thread?.pendingBackgroundTasks ?? []);
   const turnItems = detail?.projection.turnItems ?? [];
   const presentation = presentPendingBackgroundWork(pendingTasks, m);
   const requests = useChildThreadInputs(threadRef);

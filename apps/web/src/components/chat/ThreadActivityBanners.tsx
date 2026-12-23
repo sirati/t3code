@@ -19,6 +19,7 @@ import {
   type RunStopPresentation,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { childThreadInputsTitle } from "@t3tools/client-runtime/state/threads";
+import { filterActiveBackgroundTasks } from "@t3tools/shared/asyncInboxListener";
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
 import * as DateTime from "effect/DateTime";
 import { mSource, msg, T, Var } from "gt-react";
@@ -237,8 +238,9 @@ export function backgroundWorkNowItems(
   input: BackgroundWorkNowInput,
   resolve: MessageResolver = mSource,
 ): { readonly userAction: ThreadNowItem | null; readonly background: ThreadNowItem | null } {
-  const forUser = input.tasks.filter((task) => task.needsUserAction === true);
-  const background = input.tasks.filter((task) => task.needsUserAction !== true);
+  const activeTasks = filterActiveBackgroundTasks(input.tasks);
+  const forUser = activeTasks.filter((task) => task.needsUserAction === true);
+  const background = activeTasks.filter((task) => task.needsUserAction !== true);
   return {
     // One Stop interrupts the whole run, so it goes on one line only.
     userAction: backgroundWorkNowItem(

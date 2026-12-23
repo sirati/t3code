@@ -1,6 +1,17 @@
-import { EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2PendingBackgroundTask,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { presentThreadShell, shellRuntime } from "./models.ts";
+import { presentPendingBackgroundWork } from "./threadExecution.ts";
 import {
   createInboxReturnTracker,
   isThreadWorking,
@@ -261,5 +272,107 @@ describe("resolveThreadListStatus", () => {
         runtime: { ...runtime, status: "idle" as const, lastError: "persisted" },
       }),
     ).toBe("waiting");
+  });
+
+  it("never marks a thread as waiting or working for a passive async inbox listener task", () => {
+    const listenerCommand =
+      "curl -sS --no-buffer 'http://127.0.0.1:4321/api/internal/async-inbox/wait?threadId=thread%3Aui&inbox_listener_id=inbx_ui123&token=secret'";
+    const passiveTask: OrchestrationV2PendingBackgroundTask = {
+      taskId: "bg-passive-listener",
+      kind: "command",
+      command: listenerCommand,
+      description: listenerCommand,
+      awaited: true,
+    };
+    const realTask: OrchestrationV2PendingBackgroundTask = {
+      taskId: "bg-real-job",
+      kind: "command",
+      command: "pnpm test",
+      description: "pnpm test",
+      awaited: true,
+    };
+
+    const now = DateTime.makeUnsafe("2026-12-23T12:00:00.000Z");
+    const baseShell = {
+      id: ThreadId.make("thread:ui"),
+      projectId: ProjectId.make("project:ui"),
+      title: "UI Passive Test",
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-4-neon",
+      },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      pullRequests: [],
+      lineage: {
+        parentThreadId: null,
+        relationshipToParent: null,
+        rootThreadId: ThreadId.make("thread:ui"),
+      },
+      forkedFrom: null,
+      activeProviderThreadId: null,
+      latestRunId: RunId.make("run:ui-1"),
+      latestRunRequestedAt: now,
+      latestRunStartedAt: now,
+      latestRunCompletedAt: now,
+      activeRunId: null,
+      activityRunStatus: null,
+      status: "completed",
+      pendingRuntimeRequest: null,
+      latestVisibleMessage: null,
+      latestUserMessageAt: now,
+      hasActionableProposedPlan: false,
+      pendingBackgroundTasks: [passiveTask],
+      itemCount: 1,
+      visibleItemCount: 1,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      snoozedUntil: null,
+      snoozedAt: null,
+      pinnedAt: null,
+      pinOrderKey: null,
+      activeOrderKey: null,
+      deletedAt: null,
+    } as unknown as OrchestrationV2ThreadShell;
+
+    // 1. Shell with ONLY passive listener behaves identically to Done (ready), never Waiting.
+    expect(shellRuntime(baseShell)?.status).toBe("completed");
+    const presentedPassive = presentThreadShell(environmentId, baseShell);
+    expect(presentedPassive.pendingBackgroundTasks).toEqual([]);
+    expect(resolveThreadListStatus(presentedPassive)).toBe("ready");
+    expect(isThreadWorking(presentedPassive)).toBe(false);
+    expect(presentPendingBackgroundWork([passiveTask])).toBeNull();
+
+    // 2. Direct idle runtime + only passive listener task still resolves as ready, never waiting.
+    expect(
+      resolveThreadListStatus({
+        ...idle,
+        runtime: { ...runtime, status: "idle" as const },
+        pendingBackgroundTasks: [passiveTask],
+      }),
+    ).toBe("ready");
+    expect(
+      isThreadWorking({
+        ...thread("passive-only", false),
+        runtime: { ...runtime, status: "idle" as const },
+        pendingBackgroundTasks: [passiveTask],
+      }),
+    ).toBe(false);
+
+    // 3. Shell with a real awaited command alongside passive listener keeps Waiting for the real job only.
+    const presentedWithReal = presentThreadShell(environmentId, {
+      ...baseShell,
+      pendingBackgroundTasks: [passiveTask, realTask],
+    });
+    expect(presentedWithReal.pendingBackgroundTasks).toEqual([realTask]);
+    expect(resolveThreadListStatus(presentedWithReal)).toBe("waiting");
+    expect(isThreadWorking(presentedWithReal)).toBe(true);
+    expect(presentPendingBackgroundWork([passiveTask, realTask])?.items).toHaveLength(1);
   });
 });

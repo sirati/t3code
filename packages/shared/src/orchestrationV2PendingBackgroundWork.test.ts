@@ -600,6 +600,41 @@ describe("deriveRunningSubagentCount", () => {
     expect(deriveRunningSubagentCount(input)).toBe(1);
   });
 
+  it("excludes passive async inbox listener commands from pending work and completion holding", () => {
+    const listenerCommand =
+      "curl -sS --no-buffer 'http://127.0.0.1:3773/api/internal/async-inbox/wait?threadId=thread%3A1&inbox_listener_id=inbx_abc123&token=secret'";
+    const passiveTask = {
+      taskId: "listener-task-1",
+      kind: "command" as const,
+      command: listenerCommand,
+      description: listenerCommand,
+      awaited: true as const,
+      needsUserAction: true as const,
+    };
+
+    expect(backgroundWorkHoldsCompletion([passiveTask])).toBe(false);
+    expect(
+      derivePendingBackgroundWork({
+        latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
+        providerThreads: [
+          {
+            id: "pt-1" as never,
+            pendingBackgroundTasks: [passiveTask],
+          },
+        ],
+        turnItems: [
+          {
+            id: "cmd-passive",
+            type: "command_execution",
+            status: "running",
+            title: "Async inbox wait",
+            input: listenerCommand,
+          },
+        ],
+      }),
+    ).toEqual([]);
+  });
+
   it("returns 0 when the latest run is rolled back and skips items from rolled-back runs", () => {
     expect(
       deriveRunningSubagentCount({

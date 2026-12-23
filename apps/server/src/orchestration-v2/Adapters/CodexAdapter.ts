@@ -69,6 +69,7 @@ import {
   type TurnItemId,
 } from "@t3tools/contracts";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
+import { isAsyncInboxListenerCommand } from "@t3tools/shared/asyncInboxListener";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { trackAgentProcess, AgentScope } from "@t3tools/shared/AgentScope";
 import {
@@ -1013,6 +1014,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
     readonly homeWidgetsAvailable?: boolean;
+    readonly asyncInboxAvailable?: boolean;
     readonly subscriptionSharing?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
     /** Set only for a model that offers Cyber Access; custom models never do. */
@@ -1059,6 +1061,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
               device: input.deviceToolsAvailable ?? false,
               nativeSubagents: input.subscriptionSharing !== true,
               homeWidgets: input.homeWidgetsAvailable === true,
+              asyncInbox: input.asyncInboxAvailable === true,
             },
           )
         : undefined;
@@ -3849,7 +3852,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           /* Provider events include streaming deltas; avoid a span for each update. */
           Effect.fnUntraced(function* (nativeTurnId: string) {
             const commands = (yield* Ref.get(runningCommandItemsByTurn)).get(nativeTurnId);
-            if (commands !== undefined && commands.size > 0) {
+            if (
+              commands !== undefined &&
+              [...commands.values()].some((item) => !isAsyncInboxListenerCommand(item.command))
+            ) {
               return true;
             }
             const tools = (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId);
@@ -9587,6 +9593,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
                 (flags) => flags.homeWidgets,
               ),
+              asyncInboxAvailable: yield* mcpSessions.isAsyncInboxActive,
               subscriptionSharing: adapterOptions.resolveRuntime !== undefined,
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
@@ -10218,7 +10225,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
         const pendingBackgroundWork = Effect.gen(function* () {
           for (const items of (yield* Ref.get(runningCommandItemsByTurn)).values()) {
-            if (items.size > 0) {
+            if ([...items.values()].some((item) => !isAsyncInboxListenerCommand(item.command))) {
               return true;
             }
           }

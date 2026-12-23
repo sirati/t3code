@@ -30,6 +30,7 @@ import {
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
+import { filterActiveBackgroundTasks } from "@t3tools/shared/asyncInboxListener";
 import {
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
@@ -942,7 +943,7 @@ export function deriveThreadPendingBackgroundTasks(
 ) {
   // The shell tracks work outside the history window but suppresses the roster during a live run.
   if (shell !== null && shell.runtime?.activeRunId == null && shell.runtime?.status !== "queued") {
-    return shell.pendingBackgroundTasks;
+    return filterActiveBackgroundTasks(shell.pendingBackgroundTasks);
   }
   if (projection === null) return [];
   const sessionError =
@@ -960,31 +961,34 @@ export function deriveThreadPendingBackgroundTasks(
   const latestRun =
     usageLimitRunPresentedAsLatest(projection.runs, projection.turnItems, sessionError) ??
     latestUnheldRun(projection.runs.filter((run) => !liveRunIds.has(run.id)));
-  return derivePendingBackgroundWork({
-    latestRun,
-    providerThreads: projection.providerThreads.map((thread) => ({
-      ...thread,
-      pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter(
-        (task) => !foregroundTaskIds.has(task.taskId),
+  return filterActiveBackgroundTasks(
+    derivePendingBackgroundWork({
+      latestRun,
+      providerThreads: projection.providerThreads.map((thread) => ({
+        ...thread,
+        pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter(
+          (task) => !foregroundTaskIds.has(task.taskId),
+        ),
+      })),
+      turnItems: projection.turnItems.filter(
+        (item) => item.runId === null || !liveRunIds.has(item.runId),
       ),
-    })),
-    turnItems: projection.turnItems.filter(
-      (item) => item.runId === null || !liveRunIds.has(item.runId),
-    ),
-    activeProviderThreadId: projection.thread.activeProviderThreadId,
-    hasActiveRun: false,
-    runs: projection.runs,
-    pullRequests: projection.thread.pullRequests,
-  });
+      activeProviderThreadId: projection.thread.activeProviderThreadId,
+      hasActiveRun: false,
+      runs: projection.runs,
+      pullRequests: projection.thread.pullRequests,
+    }),
+  );
 }
 
 export function presentPendingBackgroundWork(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
   resolve: M = mSource,
 ): PendingBackgroundWorkPresentation | null {
-  if (tasks.length === 0) return null;
-  const waiting = backgroundWorkHoldsCompletion(tasks);
-  const items = tasks
+  const activeTasks = filterActiveBackgroundTasks(tasks);
+  if (activeTasks.length === 0) return null;
+  const waiting = backgroundWorkHoldsCompletion(activeTasks);
+  const items = activeTasks
     .map((task): PendingBackgroundWorkItem => {
       const description = task.description?.trim();
       const label =

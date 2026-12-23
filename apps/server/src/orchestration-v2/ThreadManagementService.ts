@@ -97,6 +97,7 @@ import {
   type ThreadManagementSetProjectInput,
   type ThreadManagementSetProjectResult,
 } from "./ThreadProjectChange.ts";
+import * as SideChatCacheForkService from "./SideChatCacheForkService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -765,6 +766,9 @@ const make = Effect.gen(function* () {
     Orchestrator.OrchestratorV2DispatchResult
   >();
   let projectChangeRequestCounter = 0;
+  const sideChatCacheFork = yield* Effect.serviceOption(
+    SideChatCacheForkService.SideChatCacheForkService,
+  );
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -984,7 +988,11 @@ const make = Effect.gen(function* () {
     }
     const result = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
-      Effect.andThen(orchestrator.dispatch(command)),
+      Effect.andThen(
+        command.type === "message.dispatch" && Option.isSome(sideChatCacheFork)
+          ? sideChatCacheFork.value.dispatchMessage(command, () => orchestrator.dispatch(command))
+          : orchestrator.dispatch(command),
+      ),
     );
     if (!observe || command.type !== "thread.visit" || !command.opened) return result;
     return result.pipe(

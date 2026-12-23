@@ -25,7 +25,7 @@ import type {
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
-import type { AtomRegistry } from "effect/reactivity";
+import { AsyncResult, type AtomRegistry } from "effect/reactivity";
 import {
   CircleAlertIcon,
   CircleCheckIcon,
@@ -36,6 +36,7 @@ import {
 import { getClientSettings, subscribeClientSettings } from "../hooks/useSettings";
 import { isWindowsPlatform } from "../lib/utils";
 import { environmentSummaries } from "../state/presentation";
+import { serverEnvironment } from "../state/server";
 import { environmentShell } from "../state/shell";
 import {
   childThreadApprovalsAtom,
@@ -664,10 +665,37 @@ export function startThreadNotifications(
       environmentThreadShells.delegatedUnderParentAtom,
       reobserve,
     );
+    const seenForkCacheMissIds = new Set<string>();
+    const unsubscribeForkCacheMiss = registry.subscribe(
+      serverEnvironment.forkCacheMiss({ environmentId, input: {} }),
+      (result) => {
+        const payload = AsyncResult.getOrElse(result, () => null);
+        if (payload === null || seenForkCacheMissIds.has(payload.recordId)) return;
+        seenForkCacheMissIds.add(payload.recordId);
+        if (seenForkCacheMissIds.size > 256) {
+          const oldest = seenForkCacheMissIds.values().next().value;
+          if (oldest !== undefined) seenForkCacheMissIds.delete(oldest);
+        }
+        if (!getClientSettings().inAppNotificationsEnabled) return;
+        const toastId = toastManager.add({
+          type: payload.severity,
+          title: payload.title,
+          description: payload.message,
+          actionProps: {
+            children: messagesResolver(msg("Open fork")),
+            onClick: () => {
+              toastManager.close(toastId);
+              openThread(environmentId, payload.forkThreadId);
+            },
+          },
+        });
+      },
+    );
     entry.unsubscribe = () => {
       unsubscribeShell();
       unsubscribeRequests();
       unsubscribeDelegated();
+      unsubscribeForkCacheMiss();
       entry.gate.clear();
     };
     return entry;

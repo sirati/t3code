@@ -11,6 +11,7 @@ import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReact
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as SelfForkService from "./orchestration-v2/SelfForkService.ts";
+import * as ForkCacheMonitor from "./agentCity/ForkCacheMonitor.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
 // Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
@@ -861,6 +862,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.effectDiscard(
     Effect.gen(function* () {
       const service = yield* SelfForkService.SelfForkService;
+      yield* service.start();
+    }),
+  ),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const service = yield* ForkCacheMonitor.ForkCacheMonitor;
       yield* service.start();
     }),
   ),

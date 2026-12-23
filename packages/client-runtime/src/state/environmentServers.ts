@@ -1,5 +1,6 @@
 import {
   type EnvironmentId,
+  type ForkCacheMissNotificationPayload,
   isProviderWorkspaceSnapshotPending,
   ProviderInstanceId,
   type ServerConfig,
@@ -7,6 +8,7 @@ import {
   type ServerConfigStreamEvent,
   type ServerLifecycleLegacyThreadMigrationPayload,
   type ServerLifecycleReadyPayload,
+  type ServerLifecycleStreamEvent,
   type ServerLifecycleWelcomePayload,
   type ServerSelfUpdateOutcome,
   type ServerProviderWorkspaceSnapshot,
@@ -332,6 +334,7 @@ export interface EnvironmentServerWelcomeState {
 export interface EnvironmentServerLifecycleState extends EnvironmentServerWelcomeState {
   readonly updateOutcome: Option.Option<ServerSelfUpdateOutcome>;
   readonly legacyThreadMigration: Option.Option<ServerLifecycleLegacyThreadMigrationPayload>;
+  readonly forkCacheMiss: Option.Option<ForkCacheMissNotificationPayload>;
 }
 
 export const EMPTY_SERVER_LIFECYCLE_STATE: EnvironmentServerLifecycleState = {
@@ -340,13 +343,14 @@ export const EMPTY_SERVER_LIFECYCLE_STATE: EnvironmentServerLifecycleState = {
   welcome: null,
   updateOutcome: Option.none(),
   legacyThreadMigration: Option.none(),
+  forkCacheMiss: Option.none(),
 };
 
 function applyServerLifecycleEvent(
   current: EnvironmentServerLifecycleState,
   session: RpcSession,
   event: {
-    readonly type: "welcome" | "ready" | "legacyThreadMigration";
+    readonly type: ServerLifecycleStreamEvent["type"];
     readonly payload: unknown;
   },
 ): EnvironmentServerLifecycleState {
@@ -373,6 +377,11 @@ function applyServerLifecycleEvent(
         legacyThreadMigration: Option.some(
           event.payload as ServerLifecycleLegacyThreadMigrationPayload,
         ),
+      };
+    case "forkCacheMiss":
+      return {
+        ...current,
+        forkCacheMiss: Option.some(event.payload as ForkCacheMissNotificationPayload),
       };
   }
 }

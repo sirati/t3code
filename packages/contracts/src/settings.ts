@@ -86,6 +86,7 @@ import {
 import {
   DEFAULT_THREAD_VIEW_ID,
   MailboxQueueDeferrals,
+  SyncedSettingUpdatedAt,
   type MailboxQueueDeferral,
   ThreadViewId,
   ThreadViews,
@@ -1827,9 +1828,17 @@ export const ServerSettings = Schema.Struct({
   threadViews: ThreadViews.pipe(
     Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<ThreadView>)),
   ),
+  /** Monotonic ISO timestamp of the last `threadViews` update for cross-environment sync. */
+  threadViewsUpdatedAt: Schema.NullOr(SyncedSettingUpdatedAt).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
   /** Mailbox queue deferrals shared across views and synced across clients. */
   mailboxQueueDeferrals: MailboxQueueDeferrals.pipe(
     Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<MailboxQueueDeferral>)),
+  ),
+  /** Monotonic ISO timestamp of the last `mailboxQueueDeferrals` update for cross-environment sync. */
+  mailboxQueueDeferralsUpdatedAt: Schema.NullOr(SyncedSettingUpdatedAt).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   /** Automatic turn-completion verifier fork settings; disabled by default. */
   turnCompletionVerifier: TurnCompletionVerifierSettings.pipe(
@@ -2572,7 +2581,9 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   disabledSkills: Schema.optionalKey(DisabledSkills),
   threadViews: Schema.optionalKey(ThreadViews),
+  threadViewsUpdatedAt: Schema.optionalKey(Schema.NullOr(SyncedSettingUpdatedAt)),
   mailboxQueueDeferrals: Schema.optionalKey(MailboxQueueDeferrals),
+  mailboxQueueDeferralsUpdatedAt: Schema.optionalKey(Schema.NullOr(SyncedSettingUpdatedAt)),
   turnCompletionVerifier: Schema.optionalKey(
     Schema.Struct({
       enabled: Schema.optionalKey(Schema.Boolean),

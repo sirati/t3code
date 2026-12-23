@@ -2622,3 +2622,95 @@ it.effect("publishes edits made before the restored settings watch is registered
     }).pipe(Effect.provide(settingsLayer));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it.effect(
+  "persists, broadcasts, auto-stamps legacy updates, and guards stale threadViews/deferrals revisions",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const inboxView = {
+        id: "view-inbox",
+        name: "Inbox",
+        mode: "mailbox" as const,
+        projectKeys: [],
+        hiddenThreadKeys: [],
+        workingVisibility: "shelf" as const,
+        pinnedBehavior: "follow-working" as const,
+        pinMode: "separate" as const,
+        pinnedThreadKeys: [],
+        unpinnedThreadKeys: [],
+        groupMode: "separate" as const,
+        threadGroups: [],
+        ungroupedThreadKeys: [],
+        mailboxSnoozes: [],
+      };
+      const deferral = {
+        threadKey: "env-1:t-1",
+        deferredAt: "2026-12-23T10:00:00.000Z",
+        runCompletedAt: null,
+        requeuedWhileWorking: false,
+        anchorMessageId: null,
+        anchorMessageSnippet: null,
+      };
+
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        // Legacy settings.json without *UpdatedAt fields loads cleanly with null defaults.
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({ threadViews: [inboxView] }),
+        );
+        yield* service.start;
+        const initial = yield* service.getSettings;
+        assert.deepStrictEqual(initial.threadViews, [inboxView]);
+        assert.equal(initial.threadViewsUpdatedAt, null);
+        assert.equal(initial.mailboxQueueDeferralsUpdatedAt, null);
+
+        const changes = yield* service.subscribeChanges;
+
+        // Explicit revision timestamps persist to disk and broadcast over subscribeChanges.
+        const updated = yield* service.updateSettings({
+          threadViews: [inboxView],
+          threadViewsUpdatedAt: "2026-12-23T12:00:00.000Z",
+          mailboxQueueDeferrals: [deferral],
+          mailboxQueueDeferralsUpdatedAt: "2026-12-23T12:00:01.000Z",
+        });
+        assert.equal(updated.threadViewsUpdatedAt, "2026-12-23T12:00:00.000Z");
+        assert.equal(updated.mailboxQueueDeferralsUpdatedAt, "2026-12-23T12:00:01.000Z");
+        const broadcast = Option.getOrThrow(yield* changes.pipe(Stream.runHead));
+        assert.equal(broadcast.threadViewsUpdatedAt, "2026-12-23T12:00:00.000Z");
+        assert.equal(broadcast.mailboxQueueDeferralsUpdatedAt, "2026-12-23T12:00:01.000Z");
+
+        const persistedRaw = JSON.parse(yield* fs.readFileString(config.settingsPath)) as {
+          threadViewsUpdatedAt?: string | null;
+          mailboxQueueDeferralsUpdatedAt?: string | null;
+        };
+        assert.equal(persistedRaw.threadViewsUpdatedAt, "2026-12-23T12:00:00.000Z");
+        assert.equal(persistedRaw.mailboxQueueDeferralsUpdatedAt, "2026-12-23T12:00:01.000Z");
+
+        // Stale out-of-order patches cannot overwrite newer revisions.
+        const afterStale = yield* service.updateSettings({
+          threadViews: [],
+          threadViewsUpdatedAt: "2026-12-23T11:59:59.000Z",
+          mailboxQueueDeferrals: [],
+          mailboxQueueDeferralsUpdatedAt: "2026-12-23T11:59:59.000Z",
+        });
+        assert.deepStrictEqual(afterStale.threadViews, [inboxView]);
+        assert.equal(afterStale.threadViewsUpdatedAt, "2026-12-23T12:00:00.000Z");
+        assert.deepStrictEqual(afterStale.mailboxQueueDeferrals, [deferral]);
+        assert.equal(afterStale.mailboxQueueDeferralsUpdatedAt, "2026-12-23T12:00:01.000Z");
+
+        // A legacy client deleting views without sending threadViewsUpdatedAt stamps a newer monotonic timestamp.
+        const afterLegacyDelete = yield* service.updateSettings({
+          threadViews: [],
+        });
+        assert.deepStrictEqual(afterLegacyDelete.threadViews, []);
+        assert.equal(
+          Date.parse(afterLegacyDelete.threadViewsUpdatedAt ?? "") >
+            Date.parse("2026-12-23T12:00:00.000Z"),
+          true,
+        );
+      }).pipe(Effect.provide(layerServerSettings()));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);

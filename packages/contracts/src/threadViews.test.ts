@@ -6,6 +6,10 @@ import {
   ClientSettingsSchema,
   ServerSettings,
   ServerSettingsPatch,
+  applyServerSettingsWirePatch,
+  decodeSparseServerSettings,
+  diffServerSettingsWire,
+  encodeSparseServerSettings,
 } from "./settings.ts";
 import {
   DEFAULT_THREAD_VIEW,
@@ -25,12 +29,16 @@ const decodeDeferral = Schema.decodeUnknownSync(MailboxQueueDeferral);
 describe("threadViews contracts", () => {
   it("keeps vanilla defaults on ServerSettings and ClientSettings", () => {
     expect(DEFAULT_SERVER_SETTINGS.threadViews).toEqual([]);
+    expect(DEFAULT_SERVER_SETTINGS.threadViewsUpdatedAt).toBeNull();
     expect(DEFAULT_SERVER_SETTINGS.mailboxQueueDeferrals).toEqual([]);
+    expect(DEFAULT_SERVER_SETTINGS.mailboxQueueDeferralsUpdatedAt).toBeNull();
     expect(DEFAULT_CLIENT_SETTINGS.activeThreadViewId).toBe(DEFAULT_THREAD_VIEW_ID);
 
     const decodedServer = decodeServerSettings({});
     expect(decodedServer.threadViews).toEqual([]);
+    expect(decodedServer.threadViewsUpdatedAt).toBeNull();
     expect(decodedServer.mailboxQueueDeferrals).toEqual([]);
+    expect(decodedServer.mailboxQueueDeferralsUpdatedAt).toBeNull();
 
     const decodedClient = decodeClientSettings({});
     expect(decodedClient.activeThreadViewId).toBe(DEFAULT_THREAD_VIEW_ID);
@@ -86,10 +94,31 @@ describe("threadViews contracts", () => {
 
     const patch = decodeServerSettingsPatch({
       threadViews: [view],
+      threadViewsUpdatedAt: "2026-12-23T15:00:00.000Z",
       mailboxQueueDeferrals: [deferral, workingReminder],
+      mailboxQueueDeferralsUpdatedAt: "2026-12-23T15:00:01.000Z",
     });
     expect(patch.threadViews).toEqual([view]);
+    expect(patch.threadViewsUpdatedAt).toBe("2026-12-23T15:00:00.000Z");
     expect(patch.mailboxQueueDeferrals).toEqual([deferral, workingReminder]);
+    expect(patch.mailboxQueueDeferralsUpdatedAt).toBe("2026-12-23T15:00:01.000Z");
+
+    const updatedSettings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      threadViews: [view],
+      threadViewsUpdatedAt: "2026-12-23T15:00:00.000Z",
+      mailboxQueueDeferrals: [deferral, workingReminder],
+      mailboxQueueDeferralsUpdatedAt: "2026-12-23T15:00:01.000Z",
+    };
+    const sparse = encodeSparseServerSettings(updatedSettings);
+    expect(sparse.threadViewsUpdatedAt).toBe("2026-12-23T15:00:00.000Z");
+    expect(sparse.mailboxQueueDeferralsUpdatedAt).toBe("2026-12-23T15:00:01.000Z");
+    expect(decodeSparseServerSettings(sparse)).toEqual(updatedSettings);
+
+    const wirePatch = diffServerSettingsWire(DEFAULT_SERVER_SETTINGS, updatedSettings);
+    expect(applyServerSettingsWirePatch(DEFAULT_SERVER_SETTINGS, wirePatch)).toEqual(
+      updatedSettings,
+    );
   });
 
   it("normalizes default view overrides and deduplicates ids, keys, and deferrals", () => {

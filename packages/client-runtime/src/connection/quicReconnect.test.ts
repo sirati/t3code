@@ -5,9 +5,11 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -21,7 +23,11 @@ import {
 } from "./catalog.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import * as ConnectionDriver from "./driver.ts";
-import { BearerConnectionTarget, ConnectionBlockedError } from "./model.ts";
+import {
+  BearerConnectionTarget,
+  ConnectionBlockedError,
+  ConnectionTransientError,
+} from "./model.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import * as RpcSession from "../rpc/session.ts";
@@ -83,7 +89,8 @@ const unsupportedInTest = (feature: string) =>
 function makeTestLayers(input: {
   readonly httpClient: HttpClient.HttpClient;
   readonly quicGateway: QuicGatewayService;
-  readonly onAuthorize?: (httpBaseUrl: string) => void;
+  readonly onAuthorize?: (httpBaseUrl: string, tunneled?: boolean) => void;
+  readonly failAuthorizeFor?: (httpBaseUrl: string) => ConnectionTransientError | undefined;
 }) {
   const remembered: Array<{ readonly url: string; readonly keepsItsHost: boolean }> = [];
   const credentials = new Map([["conn-1", new BearerConnectionCredential({ token: "tok" })]]);
@@ -91,16 +98,20 @@ function makeTestLayers(input: {
 
   const remoteAuth = RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization.of({
     authorizeBearer: (args) =>
-      Effect.sync(() => {
-        input.onAuthorize?.(args.httpBaseUrl);
-        return {
+      Effect.suspend(() => {
+        input.onAuthorize?.(args.httpBaseUrl, args.tunneled);
+        const failure = input.failAuthorizeFor?.(args.httpBaseUrl);
+        if (failure !== undefined) {
+          return Effect.fail(failure);
+        }
+        return Effect.succeed({
           environmentId: ENVIRONMENT_ID,
           label: "Papa",
           httpBaseUrl: args.httpBaseUrl,
           socketUrl: `${args.wsBaseUrl}/ws`,
           descriptor: DESCRIPTOR,
           httpAuthorization: { _tag: "Bearer", token: args.bearerToken },
-        };
+        });
       }),
     rememberCheckedDescriptor: (url, _descriptor, keepsItsHost) =>
       Effect.sync(() => {
@@ -189,12 +200,14 @@ function makeTestLayers(input: {
 }
 
 describe("parallel QUIC + HTTP reconnect", () => {
-  it.effect("connects over pinned QUIC immediately even when direct HTTPS stalls", () =>
+  it.effect("connects over pinned QUIC immediately without hitting dead/stalled direct HTTPS", () =>
     Effect.gen(function* () {
-      const authorizedUrls: Array<string> = [];
+      const authorizedCalls: Array<{ readonly url: string; readonly tunneled?: boolean }> = [];
+      const remoteHttpRequests: Array<string> = [];
       const httpClient = HttpClient.make((req) => {
         if (req.url.startsWith(REMOTE_HTTP)) {
-          // Simulate a stalled HTTPS path that never completes within the test window.
+          remoteHttpRequests.push(req.url);
+          // Simulate a blackholed HTTPS path that never completes within the test window.
           return Effect.never;
         }
         return Effect.succeed(
@@ -218,7 +231,8 @@ describe("parallel QUIC + HTTP reconnect", () => {
             }),
           resolve: () => Effect.succeedNone,
         },
-        onAuthorize: (url) => authorizedUrls.push(url),
+        onAuthorize: (url, tunneled) =>
+          authorizedCalls.push({ url, ...(tunneled === undefined ? {} : { tunneled }) }),
       });
 
       const { preflight, prepared } = yield* Effect.gen(function* () {
@@ -234,12 +248,221 @@ describe("parallel QUIC + HTTP reconnect", () => {
 
       expect(preflight).toBe("ready");
       expect(prepared.httpBaseUrl).toBe(QUIC_LOCAL_HTTP);
-      expect(authorizedUrls).toEqual([QUIC_LOCAL_HTTP, QUIC_LOCAL_HTTP]);
+      expect(authorizedCalls).toEqual([
+        { url: QUIC_LOCAL_HTTP, tunneled: true },
+        { url: QUIC_LOCAL_HTTP, tunneled: true },
+      ]);
+      // Fast pinned QUIC must win the head-start without ever opening a TCP probe.
+      expect(remoteHttpRequests).toEqual([]);
       expect(remembered.some((entry) => entry.url === QUIC_LOCAL_HTTP && entry.keepsItsHost)).toBe(
         true,
       );
     }),
   );
+
+  it.effect(
+    "connects over slower WAN pinned QUIC when direct TCP fails fast with ECONNREFUSED",
+    () =>
+      Effect.gen(function* () {
+        const authorizedUrls: Array<string> = [];
+        const httpClient = HttpClient.make((req) => {
+          if (req.url.startsWith(REMOTE_HTTP)) {
+            return Effect.fail(
+              new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({
+                  request: req,
+                  cause: new Error("ECONNREFUSED"),
+                }),
+              }),
+            );
+          }
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              req,
+              new Response(encodeDescriptor(DESCRIPTOR), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+            ),
+          );
+        });
+
+        const { layer } = makeTestLayers({
+          httpClient,
+          quicGateway: {
+            resolvePinned: () =>
+              Effect.sleep("220 millis").pipe(
+                Effect.as(
+                  Option.some({
+                    httpBaseUrl: QUIC_LOCAL_HTTP,
+                    wsBaseUrl: QUIC_LOCAL_WS,
+                  }),
+                ),
+              ),
+            resolve: () => Effect.succeedNone,
+          },
+          onAuthorize: (url) => authorizedUrls.push(url),
+        });
+
+        const fiber = yield* Effect.forkChild(
+          Effect.gen(function* () {
+            const driver = yield* ConnectionDriver.ConnectionDriver;
+            const resolver = yield* ConnectionResolver.ConnectionResolver;
+            const preflight = yield* driver.preflight(ENTRY, {
+              target: ENTRY.target,
+              profile: ENTRY.profile,
+            });
+            const prepared = yield* resolver.prepare(ENTRY);
+            return { preflight, prepared };
+          }).pipe(Effect.provide(layer)),
+        );
+
+        // Advance TestClock past both the 100ms head-start and the 220ms WAN QUIC dial (3 calls:
+        // preflight checkRoute, preflight prepare, and resolver.prepare).
+        yield* TestClock.adjust("1 second");
+        const { preflight, prepared } = yield* Fiber.join(fiber);
+
+        expect(preflight).toBe("ready");
+        expect(prepared.httpBaseUrl).toBe(QUIC_LOCAL_HTTP);
+        expect(authorizedUrls).toEqual([QUIC_LOCAL_HTTP, QUIC_LOCAL_HTTP]);
+      }),
+  );
+
+  it.effect(
+    "preserves QUIC transient error without retrying dead TCP when TCP already failed",
+    () =>
+      Effect.gen(function* () {
+        const authorizedUrls: Array<string> = [];
+        let remoteAttempts = 0;
+        const httpClient = HttpClient.make((req) => {
+          if (req.url.startsWith(REMOTE_HTTP)) {
+            remoteAttempts += 1;
+            return Effect.fail(
+              new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({
+                  request: req,
+                  cause: new Error("ECONNREFUSED"),
+                }),
+              }),
+            );
+          }
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              req,
+              new Response(encodeDescriptor(DESCRIPTOR), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+            ),
+          );
+        });
+
+        const quicError = new ConnectionTransientError({
+          reason: "remote-unavailable",
+          detail: "QUIC session transiently interrupted",
+        });
+
+        const { layer } = makeTestLayers({
+          httpClient,
+          quicGateway: {
+            resolvePinned: () =>
+              Effect.sleep("200 millis").pipe(
+                Effect.as(
+                  Option.some({
+                    httpBaseUrl: QUIC_LOCAL_HTTP,
+                    wsBaseUrl: QUIC_LOCAL_WS,
+                  }),
+                ),
+              ),
+            resolve: () => Effect.succeedNone,
+          },
+          onAuthorize: (url) => authorizedUrls.push(url),
+          failAuthorizeFor: (url) => (url === QUIC_LOCAL_HTTP ? quicError : undefined),
+        });
+
+        const fiber = yield* Effect.forkChild(
+          Effect.gen(function* () {
+            const resolver = yield* ConnectionResolver.ConnectionResolver;
+            return yield* resolver.prepare(ENTRY).pipe(Effect.flip);
+          }).pipe(Effect.provide(layer)),
+        );
+
+        yield* TestClock.adjust("500 millis");
+        const error = yield* Fiber.join(fiber);
+
+        expect(error).toBe(quicError);
+        // Must NOT have called authorizeBearer on dead REMOTE_HTTP after TCP already failed.
+        expect(authorizedUrls).toEqual([QUIC_LOCAL_HTTP]);
+        expect(remoteAttempts).toBe(1);
+      }),
+  );
+
+  it.effect("checkHost keeps descriptor cache for QUIC loopback connections", () =>
+    Effect.gen(function* () {
+      const requestedUrls: Array<string> = [];
+      const httpClient = HttpClient.make((req) => {
+        requestedUrls.push(req.url);
+        if (req.url.startsWith(QUIC_LOCAL_HTTP)) {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              req,
+              new Response(encodeDescriptor(DESCRIPTOR), {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+            ),
+          );
+        }
+        return Effect.never;
+      });
+
+      const { layer, remembered } = makeTestLayers({
+        httpClient,
+        quicGateway: {
+          resolvePinned: () => Effect.succeedNone,
+          resolve: () => Effect.succeedNone,
+        },
+      });
+
+      const check = yield* Effect.gen(function* () {
+        const driver = yield* ConnectionDriver.ConnectionDriver;
+        return yield* driver.checkHost({
+          environmentId: ENVIRONMENT_ID,
+          label: "Papa",
+          httpBaseUrl: QUIC_LOCAL_HTTP,
+          socketUrl: `${QUIC_LOCAL_WS}/ws`,
+          httpAuthorization: { _tag: "Bearer", token: "tok" },
+          target: ENTRY.target,
+        });
+      }).pipe(Effect.provide(layer));
+
+      expect(check).toBe("answered");
+      expect(requestedUrls).toEqual([`${QUIC_LOCAL_HTTP}/.well-known/t3/environment`]);
+      expect(remembered).toEqual([{ url: QUIC_LOCAL_HTTP, keepsItsHost: true }]);
+    }),
+  );
+
+  it("does not apply the 3-second LAN timeout to a tunneled QUIC loopback endpoint", () => {
+    expect(
+      RemoteEnvironmentAuthorization.directEndpointDescriptorTimeoutMs({
+        httpBaseUrl: QUIC_LOCAL_HTTP,
+        connectionMethod: "direct",
+        tunneled: true,
+      }),
+    ).toBeUndefined();
+    expect(
+      RemoteEnvironmentAuthorization.directEndpointDescriptorTimeoutMs({
+        httpBaseUrl: QUIC_LOCAL_HTTP,
+        connectionMethod: "direct",
+      }),
+    ).toBe(3_000);
+    expect(
+      RemoteEnvironmentAuthorization.directEndpointDescriptorTimeoutMs({
+        httpBaseUrl: REMOTE_HTTP,
+        connectionMethod: "direct",
+      }),
+    ).toBeUndefined();
+  });
 
   it.effect("falls back to direct HTTPS in parallel when pinned QUIC fails", () =>
     Effect.gen(function* () {

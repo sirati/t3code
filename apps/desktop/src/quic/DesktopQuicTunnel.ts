@@ -25,6 +25,7 @@ import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 
 const QUIC_ADDON_PATH_ENV = "T3CODE_QUIC_ADDON_PATH";
 const FAILED_PROBE_COOLDOWN_MS = 3_000;
+const DIRECT_FALLBACK_CONNECT_TIMEOUT_MS = 5_000;
 
 const decodeEnsureResultJson = Schema.decodeEffect(
   Schema.fromJsonString(DesktopQuicTunnelEnsureResultSchema),
@@ -38,9 +39,13 @@ const decodeUnknownJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unkno
 const HEADER_DELIMITER = Buffer.from("\r\n\r\n");
 const MAX_FORWARDER_HEAD_BYTES = 64 * 1024;
 
-interface DirectOriginForwarder {
+export interface DirectOriginForwarder {
   readonly addr: string;
   readonly close: () => void;
+}
+
+export interface DirectOriginForwarderOptions {
+  readonly connectTimeoutMs?: number;
 }
 
 function rewriteForwardedHttpHead(headText: string, hostHeader: string): string {
@@ -56,8 +61,9 @@ function rewriteForwardedHttpHead(headText: string, hostHeader: string): string 
   return rewritten;
 }
 
-function startDirectOriginForwarder(
+export function startDirectOriginForwarder(
   originHttpBaseUrl: string,
+  options?: DirectOriginForwarderOptions,
 ): Promise<DirectOriginForwarder | null> {
   const parsed = URL.parse(originHttpBaseUrl);
   if (!parsed || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
@@ -70,6 +76,10 @@ function startDirectOriginForwarder(
   if (!host || !Number.isInteger(port) || port <= 0) {
     return Promise.resolve(null);
   }
+  const connectTimeoutMs = Math.max(
+    100,
+    options?.connectTimeoutMs ?? DIRECT_FALLBACK_CONNECT_TIMEOUT_MS,
+  );
 
   return new Promise((resolve) => {
     const server = NodeNet.createServer((clientSock) => {
@@ -98,21 +108,38 @@ function startDirectOriginForwarder(
           "latin1",
         );
 
-        const upstream: NodeNet.Socket = isHttps
-          ? NodeTls.connect({ host, port, servername: host })
-          : NodeNet.connect({ host, port });
+        let upstream: NodeNet.Socket;
+        try {
+          upstream = isHttps
+            ? NodeTls.connect({
+                host,
+                port,
+                ...(NodeNet.isIP(host) === 0 ? { servername: host } : {}),
+              })
+            : NodeNet.connect({ host, port });
+        } catch {
+          if (!clientSock.destroyed) clientSock.destroy();
+          return;
+        }
         upstream.setNoDelay(true);
 
         const closeBoth = () => {
+          upstream.setTimeout(0);
           if (!clientSock.destroyed) clientSock.destroy();
           if (!upstream.destroyed) upstream.destroy();
         };
+        upstream.setTimeout(connectTimeoutMs, closeBoth);
+        upstream.once(isHttps ? "secureConnect" : "connect", () => {
+          upstream.setTimeout(0);
+        });
         upstream.on("error", closeBoth);
         clientSock.on("error", closeBoth);
         upstream.on("close", () => {
+          upstream.setTimeout(0);
           if (!clientSock.destroyed) clientSock.end();
         });
         clientSock.on("close", () => {
+          upstream.setTimeout(0);
           if (!upstream.destroyed) upstream.end();
         });
 
@@ -239,7 +266,7 @@ export class DesktopQuicTunnel extends Context.Service<
   }
 >()("@t3tools/desktop/quic/DesktopQuicTunnel") {}
 
-interface NativeQuicTunnelManager {
+export interface NativeQuicTunnelManager {
   ensureTunnel(requestJson: string): Promise<string>;
   getTunnelStatuses(): Promise<string>;
   migrateTunnels(): void;
@@ -323,7 +350,10 @@ function tunnelKey(input: DesktopQuicTunnelEnsureInput): string {
   return `${input.remoteHost.toLowerCase()}:${input.quicPort}:${input.fingerprintSha256.toLowerCase()}`;
 }
 
-const make = Effect.gen(function* () {
+export const makeDesktopQuicTunnel = Effect.fn("DesktopQuicTunnel.make")(function* (options?: {
+  readonly loadManager?: () => NativeQuicTunnelManager | undefined;
+  readonly directForwarderConnectTimeoutMs?: number;
+}) {
   const env = yield* HostProcess.Environment;
   const platform = yield* HostProcess.Platform;
   const arch = yield* HostProcess.Architecture;
@@ -334,7 +364,9 @@ const make = Effect.gen(function* () {
   const ensureNativeManager = (): NativeQuicTunnelManager | undefined => {
     if (!loadAttempted) {
       loadAttempted = true;
-      manager = loadNativeManager(env, platform, arch);
+      manager = options?.loadManager
+        ? options.loadManager()
+        : loadNativeManager(env, platform, arch);
     }
     return manager;
   };
@@ -352,7 +384,13 @@ const make = Effect.gen(function* () {
     const existing = directForwarders.get(trimmed);
     if (existing) return existing.addr;
     const created = yield* Effect.tryPromise({
-      try: () => startDirectOriginForwarder(trimmed),
+      try: () =>
+        startDirectOriginForwarder(
+          trimmed,
+          options?.directForwarderConnectTimeoutMs !== undefined
+            ? { connectTimeoutMs: options.directForwarderConnectTimeoutMs }
+            : undefined,
+        ),
       catch: () => null,
     }).pipe(Effect.orElseSucceed(() => null));
     if (!created) return undefined;
@@ -518,4 +556,4 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(DesktopQuicTunnel, make);
+export const layer = Layer.effect(DesktopQuicTunnel, makeDesktopQuicTunnel());

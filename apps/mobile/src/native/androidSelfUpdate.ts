@@ -1,7 +1,11 @@
 import { requireOptionalNativeModule } from "expo";
+import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 
+import { resolveUpdateTransportBaseUrlWithDeps } from "./androidSelfUpdateTransport";
 import { ensureMobileQuicTunnel, isMobileQuicAvailable } from "./quicTunnel";
+
+const QUIC_CERT_PINS_STORAGE_KEY = "t3code.quic.pins.v1";
 
 export interface AndroidSelfUpdateConfig {
   readonly enabled: boolean;
@@ -175,52 +179,13 @@ async function resolveUpdateTransportBaseUrl(originHost: string): Promise<{
   readonly baseUrl: string;
   readonly viaQuic: boolean;
 }> {
-  const existingLocal = nativeUpdater?.getQuicLocalBaseUrl(originHost);
-  if (existingLocal) {
-    return { baseUrl: existingLocal.replace(/\/+$/, ""), viaQuic: true };
-  }
-
-  if (isMobileQuicAvailable()) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3_000);
-      const res = await fetch(`https://${originHost}/.well-known/t3/environment`, {
-        signal: controller.signal,
-      }).finally(() => clearTimeout(timer));
-      if (res.ok) {
-        const descriptor = (await res.json()) as {
-          readonly capabilities?: {
-            readonly quicTransport?: {
-              readonly port: number;
-              readonly fingerprintSha256: string;
-              readonly alpn: string;
-            };
-          };
-        };
-        const quic = descriptor.capabilities?.quicTransport;
-        if (quic && typeof quic.port === "number" && typeof quic.fingerprintSha256 === "string") {
-          const tunnel = await ensureMobileQuicTunnel({
-            remoteHost: originHost,
-            quicPort: quic.port,
-            fingerprintSha256: quic.fingerprintSha256,
-            alpn: quic.alpn,
-            redundancyMode: "auto",
-            prefetchPaths: ["/.well-known/t3/environment", "/api/mobile/android/update"],
-          });
-          if (tunnel) {
-            return {
-              baseUrl: tunnel.localHttpBaseUrl.replace(/\/+$/, ""),
-              viaQuic: true,
-            };
-          }
-        }
-      }
-    } catch {
-      // Fall back to direct HTTPS on the whitelisted host.
-    }
-  }
-
-  return { baseUrl: `https://${originHost}`, viaQuic: false };
+  return resolveUpdateTransportBaseUrlWithDeps(originHost, {
+    getExistingQuicLocalBaseUrl: (host) => nativeUpdater?.getQuicLocalBaseUrl(host),
+    isQuicAvailable: isMobileQuicAvailable,
+    ensureQuicTunnel: ensureMobileQuicTunnel,
+    readPersistedPinsJson: () => SecureStore.getItemAsync(QUIC_CERT_PINS_STORAGE_KEY),
+    fetchFn: fetch,
+  });
 }
 
 export interface CheckedAndroidUpdate {

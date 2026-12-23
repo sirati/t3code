@@ -17,6 +17,7 @@
 //!   direct-from-disk `FileBulkSender` upload (zero intermediate loopback HTTP copies).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -1184,17 +1185,51 @@ pub async fn server_write_reconnect_prefetch_resp(
     let _ = send.finish();
 }
 
+/// Active client QUIC session handed to `handle_client_tcp_v2` (and returned on stale-session refresh).
+pub struct QuicClientSession {
+    pub conn: quinn::Connection,
+    pub is_v2: bool,
+    pub bulk: Option<Arc<BulkPlane>>,
+    pub video_router: Option<Arc<PreviewVideoRouter>>,
+}
+
+/// One-shot callback used when `conn.open_bi()` fails on a freshly accepted loopback socket
+/// (e.g. `current_conn` closed just after `GetSession` returned it) so we re-dial QUIC over UDP
+/// before ever considering the direct TCP fallback.
+pub type SessionRefreshFn = Box<
+    dyn FnOnce(usize) -> Pin<Box<dyn Future<Output = Option<QuicClientSession>> + Send>> + Send,
+>;
+
+async fn open_bi_or_refresh(
+    conn: &mut quinn::Connection,
+    bulk_plane: &mut Option<Arc<BulkPlane>>,
+    video_router: &mut Option<Arc<PreviewVideoRouter>>,
+    refresh: &mut Option<SessionRefreshFn>,
+) -> Option<(quinn::SendStream, quinn::RecvStream, bool)> {
+    if let Ok((send, recv)) = conn.open_bi().await {
+        return Some((send, recv, true));
+    }
+    let stale_id = conn.stable_id();
+    let refreshed = refresh.take()?(stale_id).await?;
+    *conn = refreshed.conn;
+    *bulk_plane = refreshed.bulk;
+    *video_router = refreshed.video_router;
+    let (send, recv) = conn.open_bi().await.ok()?;
+    Some((send, recv, refreshed.is_v2))
+}
+
 /// Handle an incoming local loopback TCP connection on the **client** side with semantic routing.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_client_tcp_v2(
-    conn: quinn::Connection,
-    bulk_plane: Option<Arc<BulkPlane>>,
+    mut conn: quinn::Connection,
+    mut bulk_plane: Option<Arc<BulkPlane>>,
     semantic_metrics: Arc<SemanticMetricsAtomic>,
-    video_router: Option<Arc<PreviewVideoRouter>>,
+    mut video_router: Option<Arc<PreviewVideoRouter>>,
     video_metrics: Arc<PreviewVideoMetricsAtomic>,
     disabled_classes: Arc<DisabledClassesAtomic>,
     direct_fallback_addr: Option<SocketAddr>,
     prefetch_cache: Option<Arc<ReconnectPrefetchCache>>,
+    mut refresh_session: Option<SessionRefreshFn>,
     tcp: TcpStream,
 ) {
     let _ = tcp.set_nodelay(true);
@@ -1209,15 +1244,23 @@ pub async fn handle_client_tcp_v2(
     };
 
     if !is_http_request_prefix(&first_chunk) {
-        if let Ok((mut send, recv)) = conn.open_bi().await {
+        if let Some((mut send, recv, is_v2)) = open_bi_or_refresh(
+            &mut conn,
+            &mut bulk_plane,
+            &mut video_router,
+            &mut refresh_session,
+        )
+        .await
+        {
             let class = TransportClass::Control;
             semantic_metrics.record_stream(class);
             meter.set_class(class);
             let _ = send.set_priority(class.quic_stream_priority());
-            if send
-                .write_all(&[STREAM_KIND_RAW_TCP, class.to_wire_byte()])
-                .await
-                .is_err()
+            if is_v2
+                && send
+                    .write_all(&[STREAM_KIND_RAW_TCP, class.to_wire_byte()])
+                    .await
+                    .is_err()
             {
                 return;
             }
@@ -1235,15 +1278,23 @@ pub async fn handle_client_tcp_v2(
     };
 
     let Some(first_parsed) = parse_http_head(first_raw.clone(), true) else {
-        if let Ok((mut send, recv)) = conn.open_bi().await {
+        if let Some((mut send, recv, is_v2)) = open_bi_or_refresh(
+            &mut conn,
+            &mut bulk_plane,
+            &mut video_router,
+            &mut refresh_session,
+        )
+        .await
+        {
             let class = TransportClass::Control;
             semantic_metrics.record_stream(class);
             meter.set_class(class);
             let _ = send.set_priority(class.quic_stream_priority());
-            if send
-                .write_all(&[STREAM_KIND_RAW_TCP, class.to_wire_byte()])
-                .await
-                .is_err()
+            if is_v2
+                && send
+                    .write_all(&[STREAM_KIND_RAW_TCP, class.to_wire_byte()])
+                    .await
+                    .is_err()
             {
                 return;
             }
@@ -1319,7 +1370,8 @@ pub async fn handle_client_tcp_v2(
             && first_parsed.is_upgrade
             && first_class == TransportClass::RealtimeMedia
             && conn.max_datagram_size().is_some()
-            && let Some(router) = video_router
+            && conn.close_reason().is_none()
+            && let Some(router) = video_router.clone()
         {
             semantic_metrics.record_stream(first_class);
             meter.set_class(first_class);
@@ -1334,14 +1386,22 @@ pub async fn handle_client_tcp_v2(
             .await;
             return;
         }
-        if let Ok((mut send, recv)) = conn.open_bi().await {
+        if let Some((mut send, recv, is_v2)) = open_bi_or_refresh(
+            &mut conn,
+            &mut bulk_plane,
+            &mut video_router,
+            &mut refresh_session,
+        )
+        .await
+        {
             semantic_metrics.record_stream(first_class);
             meter.set_class(first_class);
             let _ = send.set_priority(first_class.quic_stream_priority());
-            if send
-                .write_all(&[STREAM_KIND_RAW_TCP, first_class.to_wire_byte()])
-                .await
-                .is_err()
+            if is_v2
+                && send
+                    .write_all(&[STREAM_KIND_RAW_TCP, first_class.to_wire_byte()])
+                    .await
+                    .is_err()
             {
                 return;
             }
@@ -1357,7 +1417,14 @@ pub async fn handle_client_tcp_v2(
         return;
     }
 
-    let Ok((mut send, mut recv)) = conn.open_bi().await else {
+    let Some((mut send, mut recv, is_v2)) = open_bi_or_refresh(
+        &mut conn,
+        &mut bulk_plane,
+        &mut video_router,
+        &mut refresh_session,
+    )
+    .await
+    else {
         if let Some(fallback_addr) = direct_fallback_addr {
             semantic_metrics.record_direct_fallback();
             bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter)
@@ -1365,6 +1432,15 @@ pub async fn handle_client_tcp_v2(
         }
         return;
     };
+    if !is_v2 {
+        semantic_metrics.record_stream(first_class);
+        meter.set_class(first_class);
+        if send.write_all(&first_parsed.raw).await.is_err() {
+            return;
+        }
+        bridge_buffered_and_quic(reader, tcp_w, send, recv).await;
+        return;
+    }
     let _ = send.set_priority(first_class.quic_stream_priority());
     if send.write_all(&[STREAM_KIND_HTTP_BULK]).await.is_err() {
         return;

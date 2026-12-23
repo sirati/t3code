@@ -1,5 +1,6 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -339,6 +340,13 @@ const preflightRoute = (
     ),
   );
 
+const QUIC_PIN_HEAD_START_MS = 100;
+
+function isLoopbackHttpBaseUrl(httpBaseUrl: string): boolean {
+  const parsed = URL.parse(httpBaseUrl);
+  return parsed !== null && isLocalLoopbackHost(parsed.hostname);
+}
+
 /** @public */
 export const make = Effect.gen(function* () {
   const resolver = yield* ConnectionResolver.ConnectionResolver;
@@ -398,9 +406,10 @@ export const make = Effect.gen(function* () {
     }
 
     const wsBaseUrl = route.profile.value.wsBaseUrl;
-    // Race pinned QUIC (0-RTT + Flight-1 descriptor prefetch) in parallel with direct HTTPS so
-    // reconnects never insist on HTTP completing first when a QUIC pin is already established.
-    const httpFiber = yield* Effect.forkChild(fetchRouteDescriptor(httpBaseUrl));
+    // Try pinned QUIC (already-live tunnel or 0-RTT + Flight-1 descriptor prefetch) with a short
+    // head-start so an active/fast QUIC tunnel never fires unnecessary TCP probes when TCP is dead.
+    // If no pin exists, `resolvePinned` returns None immediately and HTTPS starts with zero delay;
+    // if pinned QUIC takes longer than the head-start, direct HTTPS runs in parallel as fallback.
     const quicFiber = yield* Effect.forkChild(
       Effect.gen(function* () {
         const tunneled = yield* resolvePinned({ httpBaseUrl, wsBaseUrl });
@@ -414,6 +423,32 @@ export const make = Effect.gen(function* () {
         return { tunneled, descriptor };
       }),
     );
+
+    const headStart = yield* Fiber.join(quicFiber).pipe(
+      Effect.map((res) => ({ _tag: "Quic" as const, ...res })),
+      Effect.timeoutOrElse({
+        duration: QUIC_PIN_HEAD_START_MS,
+        orElse: () => Effect.succeed({ _tag: "HeadStartExpired" as const }),
+      }),
+    );
+
+    if (headStart._tag === "Quic") {
+      if (
+        Option.isSome(headStart.tunneled) &&
+        Option.exists(headStart.descriptor, (value) => value.environmentId === environmentId)
+      ) {
+        yield* remote.rememberCheckedDescriptor(
+          headStart.tunneled.value.httpBaseUrl,
+          headStart.descriptor,
+          true,
+        );
+        yield* remote.rememberCheckedDescriptor(httpBaseUrl, headStart.descriptor, keepsItsHost);
+        return "answered" as const;
+      }
+      return yield* checkDescriptor(httpBaseUrl, environmentId, keepsItsHost);
+    }
+
+    const httpFiber = yield* Effect.forkChild(fetchRouteDescriptor(httpBaseUrl));
 
     const first = yield* Effect.raceFirst(
       Fiber.join(quicFiber).pipe(Effect.map((res) => ({ _tag: "Quic" as const, ...res }))),
@@ -470,7 +505,7 @@ export const make = Effect.gen(function* () {
     checkDescriptor(
       prepared.httpBaseUrl,
       prepared.environmentId,
-      prepared.httpBaseUrl.startsWith("https:"),
+      prepared.httpBaseUrl.startsWith("https:") || isLoopbackHttpBaseUrl(prepared.httpBaseUrl),
     ).pipe(
       Effect.withSpan("ConnectionDriver.checkHost", {
         attributes: { "connection.target.kind": prepared.target._tag },

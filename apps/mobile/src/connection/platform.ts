@@ -1,8 +1,5 @@
-import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
 import type { QuicTransportCapability } from "@t3tools/contracts";
-import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { ClientCapabilities, PlatformConnectionSource } from "@t3tools/client-runtime/platform";
-import { FetchHttpClient } from "effect/http";
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
@@ -33,6 +30,7 @@ import {
   isMobileQuicAvailable,
   migrateMobileQuicTunnels,
 } from "../native/quicTunnel";
+import { createMobileQuicTunnelGateway } from "./quicGateway";
 import * as EnvironmentOwnedDataCleanup from "./environment-owned-data-cleanup";
 import { createMobileNetworkState } from "./network-state";
 import * as ConnectionStorage from "./storage";
@@ -180,167 +178,18 @@ const layerCapabilities = Layer.effectContext(
       ),
       Context.add(
         ClientCapabilities.QuicTunnelGateway,
-        (() => {
-          const savedPins = new Map<string, QuicTransportCapability>();
-          let hydrated = false;
-          const mobilePrefetchPaths =
-            Platform.OS === "android"
-              ? ["/.well-known/t3/environment", "/api/mobile/android/update"]
-              : ["/.well-known/t3/environment"];
-          const hydratePins = Effect.gen(function* () {
-            if (hydrated) return;
-            hydrated = true;
-            const loaded = yield* storage.loadQuicCertificatePins.pipe(
-              Effect.orElseSucceed(() => ({}) as Readonly<Record<string, QuicTransportCapability>>),
-            );
-            for (const [key, value] of Object.entries(loaded)) {
-              savedPins.set(key, value);
-            }
-          });
-          const persistPins = () =>
-            storage
-              .saveQuicCertificatePins(Object.fromEntries(savedPins.entries()))
-              .pipe(Effect.ignore);
-          const loadDialContext = Effect.fn("mobile.connectionPlatform.quic.loadDialContext")(
-            function* (httpBaseUrl: string) {
-              if (!isMobileQuicAvailable()) {
-                return null;
-              }
-              const parsed = URL.parse(httpBaseUrl);
-              const remoteHost = parsed?.hostname ?? "";
-              if (!remoteHost || isLocalLoopbackHost(remoteHost)) {
-                return null;
-              }
-              const prefs = yield* preferencesStore.load.pipe(
-                Effect.orElseSucceed(() => ({}) as MobilePreferences.Preferences),
-              );
-              if (prefs.quicTransportEnabled === false) {
-                return null;
-              }
-              const redundancyMode = prefs.quicTransportRedundancy ?? "auto";
-              const disabledClasses = prefs.quicTransportDisabledClasses ?? [];
-              const dial = (cap: QuicTransportCapability) =>
-                Effect.tryPromise({
-                  try: () =>
-                    ensureMobileQuicTunnel({
-                      remoteHost,
-                      quicPort: cap.port,
-                      fingerprintSha256: cap.fingerprintSha256,
-                      alpn: cap.alpn,
-                      redundancyMode,
-                      disabledClasses,
-                      prefetchPaths: mobilePrefetchPaths,
-                    }),
-                  catch: () => null,
-                }).pipe(Effect.orElseSucceed(() => null));
-              return { dial };
-            },
-          );
-          const refreshPinInBackground = (httpBaseUrl: string, saved: QuicTransportCapability) =>
-            fetchRemoteEnvironmentDescriptor({
-              httpBaseUrl,
-              timeoutMs: 5_000,
-            }).pipe(
-              Effect.provide(FetchHttpClient.layer),
-              Effect.flatMap((fresh) => {
-                const advertised = fresh.capabilities.quicTransport;
-                if (advertised === undefined) {
-                  return savedPins.delete(httpBaseUrl) ? persistPins() : Effect.void;
-                }
-                if (
-                  advertised.port === saved.port &&
-                  advertised.fingerprintSha256 === saved.fingerprintSha256 &&
-                  advertised.alpn === saved.alpn
-                ) {
-                  return Effect.void;
-                }
-                savedPins.set(httpBaseUrl, advertised);
-                return persistPins();
-              }),
-              Effect.ignore,
-              Effect.forkDetach,
-            );
-          return {
-            resolvePinned: Effect.fn("mobile.connectionPlatform.quic.resolvePinned")(
-              function* (input: { readonly httpBaseUrl: string; readonly wsBaseUrl: string }) {
-                const ctx = yield* loadDialContext(input.httpBaseUrl);
-                if (ctx === null) {
-                  return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
-                }
-                yield* hydratePins;
-                const saved = savedPins.get(input.httpBaseUrl);
-                if (saved === undefined) {
-                  return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
-                }
-                const direct = yield* ctx.dial(saved);
-                if (direct === null) {
-                  return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
-                }
-                yield* refreshPinInBackground(input.httpBaseUrl, saved);
-                return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
-                  httpBaseUrl: direct.localHttpBaseUrl,
-                  wsBaseUrl: direct.localWsBaseUrl,
-                });
-              },
-            ),
-            resolve: Effect.fn("mobile.connectionPlatform.quic.resolve")(function* (input: {
-              readonly httpBaseUrl: string;
-              readonly wsBaseUrl: string;
-            }) {
-              const ctx = yield* loadDialContext(input.httpBaseUrl);
-              if (ctx === null) {
-                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
-              }
-              yield* hydratePins;
-              const saved = savedPins.get(input.httpBaseUrl);
-              if (saved !== undefined) {
-                const direct = yield* ctx.dial(saved);
-                if (direct !== null) {
-                  // Refresh the stored pin over HTTPS in the background so a pin saved while
-                  // the server only spoke t3-quic/1 (or before a port/cert change) gets updated.
-                  yield* refreshPinInBackground(input.httpBaseUrl, saved);
-                  return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
-                    httpBaseUrl: direct.localHttpBaseUrl,
-                    wsBaseUrl: direct.localWsBaseUrl,
-                  });
-                }
-              }
-
-              const descriptor = yield* fetchRemoteEnvironmentDescriptor({
-                httpBaseUrl: input.httpBaseUrl,
-                timeoutMs: 2_500,
-              }).pipe(Effect.provide(FetchHttpClient.layer), Effect.option);
-              if (Option.isNone(descriptor)) {
-                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
-              }
-              const advertised = descriptor.value.capabilities.quicTransport;
-              if (advertised === undefined) {
-                if (savedPins.delete(input.httpBaseUrl)) {
-                  yield* persistPins();
-                }
-                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
-              }
-              savedPins.set(input.httpBaseUrl, advertised);
-              yield* persistPins();
-              if (
-                saved !== undefined &&
-                saved.port === advertised.port &&
-                saved.fingerprintSha256 === advertised.fingerprintSha256 &&
-                saved.alpn === advertised.alpn
-              ) {
-                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
-              }
-              const ensured = yield* ctx.dial(advertised);
-              if (ensured === null) {
-                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
-              }
-              return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
-                httpBaseUrl: ensured.localHttpBaseUrl,
-                wsBaseUrl: ensured.localWsBaseUrl,
-              });
-            }),
-          };
-        })(),
+        createMobileQuicTunnelGateway({
+          loadPins: storage.loadQuicCertificatePins.pipe(
+            Effect.orElseSucceed(() => ({}) as Readonly<Record<string, QuicTransportCapability>>),
+          ),
+          savePins: (pins) => storage.saveQuicCertificatePins(pins).pipe(Effect.ignore),
+          loadPreferences: preferencesStore.load.pipe(
+            Effect.orElseSucceed(() => ({}) as MobilePreferences.Preferences),
+          ),
+          isAvailable: isMobileQuicAvailable,
+          ensureTunnel: ensureMobileQuicTunnel,
+          platformOs: Platform.OS,
+        }),
       ),
     );
   }),

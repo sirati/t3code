@@ -84,3 +84,4 @@ export * from "./clientRpcPermissions.ts";
 
 export * from "./readAloud.ts";
 export * from "./cliproxyAccountAffinity.ts";
+export * from "./selfFork.ts";

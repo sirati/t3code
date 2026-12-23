@@ -86,3 +86,4 @@ export * from "./clientRpcPermissions.ts";
 
 export * from "./quicTransport.ts";
 export * from "./readAloud.ts";
+export * from "./cliproxyAccountAffinity.ts";

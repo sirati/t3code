@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Mock HTTP server tests zero-upstream Antigravity relay /status probes.
+import * as NodeHttp from "node:http";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
@@ -14,19 +16,33 @@ import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import {
   ANTIGRAVITY_AUTH_BROWSER_MARKER,
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
+  ANTIGRAVITY_RELAY_ACCOUNT_ENV,
+  ANTIGRAVITY_RELAY_INSTANCE_ENV,
+  ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV,
+  ANTIGRAVITY_RELAY_PREFERRED_ACCOUNT_ENV,
   ANTIGRAVITY_RELAY_TARGET_MODEL_ENV,
   ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
   type AntigravityAuthConfig,
   type AntigravityProfile,
   appendAntigravityRelayTargetModelToUrl,
   buildAntigravityAcpSpawnInput,
+  buildCliproxyPinHeaders,
+  CLIPROXY_AUTH_ID_HEADER,
+  CLIPROXY_PARENT_SESSION_ID_HEADER,
+  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
+  extractAntigravityRelayAccountFromLog,
+  extractAntigravityRelayAccountFromStatus,
+  extractAntigravityRelayUrlFromLog,
   isAntigravitySignInRequiredError,
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
   antigravityLoginResponse,
   parseAntigravityAuthorizationUrl,
+  parseAntigravityOAuthTokenFile,
   prepareAntigravityProfile,
+  probeAntigravityRelayStatusAccount,
   sanitizeAntigravityRelayTargetModel,
+  sanitizeCliproxyPinAccount,
 } from "./antigravityAuthSupport.ts";
 
 const authorizationUrl =
@@ -239,6 +255,301 @@ describe("Antigravity process environment", () => {
     expect(apiKeyWithTarget[ANTIGRAVITY_RELAY_TARGET_MODEL_ENV]).toBeUndefined();
     expect(apiKeyWithTarget.CLOUD_CODE_URL).toBe("http://127.0.0.1:8317/agy/direct-inst");
   });
+
+  it("strips ambient relay instance/account vars and injects per-runtime AGY_RELAY_INSTANCE for oauth-personal", () => {
+    const baseEnv = {
+      PATH: "/usr/bin",
+      AGY_RELAY_INSTANCE: "ambient-instance",
+      AGY_RELAY_ACCOUNT: "ambient-account",
+      AGY_RELAY_PIN_ACCOUNT: "ambient-pin",
+      AGY_RELAY_PREFERRED_ACCOUNT: "ambient-preferred",
+    };
+    const unpinned =
+      buildAntigravityAcpSpawnInput({
+        installation: { executablePath: "/usr/bin/agy" },
+        profile,
+        cwd: "/project",
+        baseEnv,
+        relayInstance: "runtime-uuid-1",
+      }).env ?? {};
+    expect(unpinned[ANTIGRAVITY_RELAY_INSTANCE_ENV]).toBe("runtime-uuid-1");
+    expect(unpinned[ANTIGRAVITY_RELAY_ACCOUNT_ENV]).toBeUndefined();
+    expect(unpinned[ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV]).toBeUndefined();
+    expect(unpinned[ANTIGRAVITY_RELAY_PREFERRED_ACCOUNT_ENV]).toBeUndefined();
+
+    const apiKeySpawn =
+      buildAntigravityAcpSpawnInput({
+        installation: { executablePath: "/usr/bin/agy" },
+        profile,
+        cwd: "/project",
+        baseEnv,
+        auth: {
+          authMethod: "gemini-api-key",
+          apiKey: "gemini-secret",
+          gcpProject: "",
+          gcpLocation: "",
+        },
+        relayInstance: "runtime-uuid-2",
+      }).env ?? {};
+    expect(apiKeySpawn[ANTIGRAVITY_RELAY_INSTANCE_ENV]).toBeUndefined();
+  });
+});
+
+describe("CLIProxy soft-affinity sanitization, token decoding, and log parsing", () => {
+  it("rejects RFC 2606 *.invalid placeholder emails while accepting real auth IDs, filenames, indices, and emails", () => {
+    for (const rejected of [
+      "account@local.invalid",
+      "foo@bar.invalid",
+      "foo@INVALID",
+      "foo@sub.example.INVALID",
+      "foo@local.invalid.",
+      "local.invalid",
+      "../escape",
+      "has space",
+      "",
+    ]) {
+      expect(sanitizeCliproxyPinAccount(rejected)).toBeUndefined();
+    }
+    for (const accepted of [
+      "auth-42",
+      "0",
+      "antigravity-alice@example.com.json",
+      "alice@example.com",
+      "user+tag@company.io",
+      "invalid-test-id",
+    ]) {
+      expect(sanitizeCliproxyPinAccount(accepted)).toBe(accepted);
+    }
+    expect(buildCliproxyPinHeaders("auth-42")).toEqual({
+      [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "auth-42",
+    });
+    expect(buildCliproxyPinHeaders("auth-42", { parentSessionId: "parent-uuid-1" })).toEqual({
+      [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "auth-42",
+      [CLIPROXY_PARENT_SESSION_ID_HEADER]: "parent-uuid-1",
+    });
+    expect(
+      buildCliproxyPinHeaders("account@local.invalid", { parentSessionId: "parent-uuid-1" }),
+    ).toEqual({
+      [CLIPROXY_PARENT_SESSION_ID_HEADER]: "parent-uuid-1",
+    });
+  });
+
+  it("decodes nested token.access_token and legacy flat OAuth token files while rejecting *.invalid emails", () => {
+    expect(
+      parseAntigravityOAuthTokenFile(
+        JSON.stringify({
+          token: { access_token: "nested-relay-token", token_type: "Bearer" },
+          id_token_email: "account@local.invalid",
+        }),
+      ),
+    ).toEqual({
+      accessToken: "nested-relay-token",
+      email: undefined,
+    });
+    expect(
+      parseAntigravityOAuthTokenFile(
+        JSON.stringify({
+          access_token: "flat-access-token",
+          id_token_email: "alice@example.com",
+        }),
+      ),
+    ).toEqual({
+      accessToken: "flat-access-token",
+      email: "alice@example.com",
+    });
+    expect(
+      parseAntigravityOAuthTokenFile(
+        JSON.stringify({
+          token: "legacy-string-token",
+          email: "bob@example.com",
+        }),
+      ),
+    ).toEqual({
+      accessToken: "legacy-string-token",
+      email: "bob@example.com",
+    });
+  });
+
+  it("parses CLOUD_CODE_URL overrides from ACP logs and ignores *.invalid emails in logs and status", () => {
+    const logText = [
+      'I0101 cloudcode.go:42] Overriding CloudCodeServerURL via CLOUD_CODE_URL environment variable: "http://127.0.0.1:8317/agy/nix-inst-9/model/gemini-3-pro"',
+      "I0101 server_oauth.go:92] applyAuthResult: email=account@local.invalid, authMethod=oauth-personal",
+    ].join("\n");
+    expect(extractAntigravityRelayUrlFromLog(logText)).toBe(
+      "http://127.0.0.1:8317/agy/nix-inst-9/model/gemini-3-pro",
+    );
+    expect(extractAntigravityRelayAccountFromLog(logText)).toBeUndefined();
+    expect(
+      extractAntigravityRelayAccountFromStatus({
+        body: { bound: true, auth_id: "auth-7", email: "account@local.invalid" },
+      }),
+    ).toBe("auth-7");
+    expect(
+      extractAntigravityRelayAccountFromStatus({
+        body: { bound: true, email: "real@example.com" },
+      }),
+    ).toBe("real@example.com");
+    expect(
+      extractAntigravityRelayAccountFromStatus({
+        body: { bound: false, auth_id: "auth-7", email: "real@example.com" },
+      }),
+    ).toBeUndefined();
+  });
+});
+
+it.layer(NodeServices.layer)("Antigravity zero-upstream relay /status probe", (it) => {
+  it.effect(
+    "queries GET /agy/<instance>/status?cascade_id=... via live HTTP server from log-discovered CLOUD_CODE_URL and never calls /oauth2/v2/userinfo",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-status-probe-" });
+        const profileDir = path.join(root, "profile");
+        const acpDir = path.join(profileDir, "antigravity-acp");
+        const logDir = path.join(acpDir, "log");
+        yield* fs.makeDirectory(logDir, { recursive: true });
+
+        const seenRequests: Array<{ readonly path: string; readonly auth: string | undefined }> =
+          [];
+        const server = yield* Effect.acquireRelease(
+          Effect.promise(
+            () =>
+              new Promise<{ readonly server: NodeHttp.Server; readonly origin: string }>(
+                (resolve, reject) => {
+                  const srv = NodeHttp.createServer((req, res) => {
+                    seenRequests.push({
+                      path: req.url ?? "",
+                      auth: req.headers.authorization,
+                    });
+                    if (req.url === "/agy/inst-from-log/status?cascade_id=cascade-123") {
+                      res.writeHead(200, {
+                        "content-type": "application/json",
+                        [CLIPROXY_AUTH_ID_HEADER]: "auth-live-http-1",
+                      });
+                      res.end(
+                        JSON.stringify({
+                          instance: "inst-from-log",
+                          bound: true,
+                          auth_id: "auth-live-http-1",
+                          email: "real@example.com",
+                        }),
+                      );
+                      return;
+                    }
+                    if (req.url === "/agy/inst-fallback-tok/status") {
+                      res.writeHead(200, { "content-type": "application/json" });
+                      res.end(
+                        JSON.stringify({
+                          instance: "inst-fallback-tok",
+                          bound: true,
+                          email: "fallback-tok-user@example.com",
+                        }),
+                      );
+                      return;
+                    }
+                    res.writeHead(404);
+                    res.end();
+                  });
+                  srv.once("error", reject);
+                  srv.listen(0, "127.0.0.1", () => {
+                    const address = srv.address();
+                    if (address === null || typeof address === "string") {
+                      reject(new Error("Unexpected address"));
+                      return;
+                    }
+                    resolve({ server: srv, origin: `http://127.0.0.1:${address.port}` });
+                  });
+                },
+              ),
+          ),
+          ({ server: srv }) =>
+            Effect.promise(() => new Promise<void>((resolve) => srv.close(() => resolve()))),
+        );
+
+        // Case 1: nested token.access_token + Nix wrapper URL discovered from profileMcpLogFile (CLOUD_CODE_URL absent from env).
+        yield* fs.writeFileString(
+          path.join(acpDir, "antigravity-oauth-token"),
+          JSON.stringify({
+            token: { access_token: "nested-relay-bearer" },
+            id_token_email: "account@local.invalid",
+          }),
+        );
+        const logFile = path.join(logDir, "acp-server-t3-1.log");
+        yield* fs.writeFileString(
+          logFile,
+          `I0101 cloudcode.go:42] Overriding CloudCodeServerURL via CLOUD_CODE_URL environment variable: "${server.origin}/agy/inst-from-log/model/gemini-3-pro"\ncascade_id=cascade-123\n`,
+        );
+        const discoveredFromLog = yield* probeAntigravityRelayStatusAccount({
+          env: {},
+          profileDirectory: profileDir,
+          profileMcpLogFile: logFile,
+          acpSessionId: "cascade-123",
+        });
+        expect(discoveredFromLog).toBe("auth-live-http-1");
+
+        // Case 2: reattached session whose new profileMcpLogFile does not exist yet discovers the older log by acpSessionId.
+        const discoveredReattached = yield* probeAntigravityRelayStatusAccount({
+          env: {},
+          profileDirectory: profileDir,
+          profileMcpLogFile: path.join(logDir, "acp-server-t3-new-reattach.log"),
+          acpSessionId: "cascade-123",
+        });
+        expect(discoveredReattached).toBe("auth-live-http-1");
+
+        // Case 3: profile token file has no access_token -> falls back to $XDG_CONFIG_HOME/cliproxyapi/agy-relay-token.
+        const xdgDir = path.join(root, "xdg-config");
+        yield* fs.makeDirectory(path.join(xdgDir, "cliproxyapi"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(xdgDir, "cliproxyapi", "agy-relay-token"),
+          "xdg-fallback-bearer\n",
+        );
+        yield* fs.writeFileString(
+          path.join(acpDir, "antigravity-oauth-token"),
+          JSON.stringify({ id_token_email: "account@local.invalid" }),
+        );
+        const discoveredFromFallbackToken = yield* probeAntigravityRelayStatusAccount({
+          env: {
+            XDG_CONFIG_HOME: xdgDir,
+            CLOUD_CODE_URL: `${server.origin}/agy/inst-fallback-tok`,
+          },
+          profileDirectory: profileDir,
+        });
+        expect(discoveredFromFallbackToken).toBe("fallback-tok-user@example.com");
+
+        // Case 4: when relay URL/token is unavailable, falls back to CliproxyHub management session-affinity lookup.
+        const hubCalls: Array<{ readonly sessionId: string; readonly provider: string }> = [];
+        const discoveredFromHub = yield* probeAntigravityRelayStatusAccount({
+          env: {},
+          profileDirectory: profileDir,
+          relayInstance: "hub-inst-5",
+          acpSessionId: "cascade-hub-5",
+          lookupSessionAffinity: ({ sessionId, provider }) => {
+            hubCalls.push({ sessionId, provider });
+            return Effect.succeed(sessionId === "hub-inst-5" ? "auth-from-hub-mgmt" : undefined);
+          },
+        });
+        expect(discoveredFromHub).toBe("auth-from-hub-mgmt");
+        expect(hubCalls).toEqual([{ sessionId: "hub-inst-5", provider: "antigravity" }]);
+
+        // Verify /oauth2/v2/userinfo was NEVER called across all cases.
+        expect(seenRequests).toEqual([
+          {
+            path: "/agy/inst-from-log/status?cascade_id=cascade-123",
+            auth: "Bearer nested-relay-bearer",
+          },
+          {
+            path: "/agy/inst-from-log/status?cascade_id=cascade-123",
+            auth: "Bearer nested-relay-bearer",
+          },
+          {
+            path: "/agy/inst-fallback-tok/status",
+            auth: "Bearer xdg-fallback-bearer",
+          },
+        ]);
+        expect(seenRequests.some((req) => req.path.includes("userinfo"))).toBe(false);
+      }),
+  );
 });
 
 describe("Antigravity authorization URL", () => {

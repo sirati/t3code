@@ -165,6 +165,10 @@ import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
 import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
 import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts";
+import {
+  CliproxyAccountPinStore,
+  makeCliproxyAccountPinStore,
+} from "./provider/antigravityAuthSupport.ts";
 import * as ProviderInstallation from "./provider/providerInstallation.ts";
 import * as VendorCliInstallation from "./provider/VendorCliInstallation.ts";
 import * as CodexInstallation from "./provider/CodexInstallation.ts";
@@ -1552,6 +1556,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(SessionKeeper.layer),
       Layer.provideMerge(layerPlatformServices),
       Layer.provideMerge(FeatureFlags.layer),
+      Layer.provideMerge(Layer.sync(CliproxyAccountPinStore, makeCliproxyAccountPinStore)),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
     );
   }),

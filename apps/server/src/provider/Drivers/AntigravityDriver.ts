@@ -73,11 +73,20 @@ import {
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
   buildAntigravityAcpSpawnInput,
+  CliproxyAccountPinStore,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
+  probeAntigravityRelayStatusAccount,
   resolveAntigravityInstanceDirectories,
+  sanitizeAntigravityRelayPinAccount,
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import {
+  CliproxySessionAffinityFetch,
+  CliproxySessionAffinityLookup,
+  lookupCliproxySessionAffinityFromSettings,
+} from "../../usage/cliproxyApi.ts";
 import type { AntigravityAcpRuntimeInput } from "../acp/AntigravityAcpSupport.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
@@ -427,6 +436,11 @@ export const AntigravityDriver: ProviderDriver<
     const keeperPath = sessionKeeper?.keeperPath;
     const hostEnvironment = yield* HostProcess.Environment;
     const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
+    const secretResolver = Option.getOrUndefined(
+      yield* Effect.serviceOption(SecretResolver.SecretResolver),
+    );
+    const capturedCliproxyLookup = yield* CliproxySessionAffinityLookup;
+    const capturedCliproxyFetch = yield* CliproxySessionAffinityFetch;
     const settings = { ...config, enabled } satisfies AntigravitySettings;
     const auth: AntigravityAuthConfig = {
       authMethod: settings.authMethod,
@@ -637,6 +651,8 @@ export const AntigravityDriver: ProviderDriver<
       baseEnv: NodeJS.ProcessEnv,
       profileMcpLogFile?: string,
       targetModel?: string,
+      pinAccount?: string,
+      relayInstance?: string,
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
@@ -718,6 +734,8 @@ export const AntigravityDriver: ProviderDriver<
           auth,
           logFile,
           targetModel,
+          pinAccount,
+          relayInstance,
         }),
       };
     });
@@ -787,12 +805,20 @@ export const AntigravityDriver: ProviderDriver<
         profileMcpLogFile,
         session,
         targetModel,
+        pinAccount,
+        relayInstance,
         initialModelSelection,
         ...runtimeInput
       } = input;
       if (devShells !== undefined) {
         yield* devShells.prepare(runtimeInput.cwd);
       }
+      const scopedThreadId = yield* AgentScopeThreadId;
+      const pinStore = yield* CliproxyAccountPinStore;
+      const resolvedPinAccount =
+        pinAccount ??
+        (scopedThreadId === undefined ? undefined : pinStore.getPinnedAccount(scopedThreadId));
+      const resolvedRelayInstance = relayInstance ?? (yield* random.uuidV4());
       const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
         runtimeInput.cwd,
         mergeDevShellEnvironment(
@@ -804,6 +830,8 @@ export const AntigravityDriver: ProviderDriver<
         ),
         profileMcpLogFile,
         targetModel ?? initialModelSelection?.model,
+        resolvedPinAccount,
+        resolvedRelayInstance,
       );
       const agentScope = yield* AgentScope;
       const kept =
@@ -814,7 +842,7 @@ export const AntigravityDriver: ProviderDriver<
               keeper: sessionKeeper,
               keeperPath,
               agentScope,
-              threadId: yield* AgentScopeThreadId,
+              threadId: scopedThreadId,
               providerSessionId: session.providerSessionId,
               driver: DRIVER,
               activity: session.activity,
@@ -1293,6 +1321,42 @@ export const AntigravityDriver: ProviderDriver<
           models: Effect.map(provider.snapshot.getSnapshot, (snapshot) => snapshot.models),
           supportsNativeGoals,
           profileDirectory,
+          resolveRelayAccount: (lookup) => {
+            const mergedEnv =
+              lookup.processEnvironment === undefined
+                ? processEnvironment
+                : { ...processEnvironment, ...lookup.processEnvironment };
+            return Effect.gen(function* () {
+              const currentLookup =
+                (yield* CliproxySessionAffinityLookup) ?? capturedCliproxyLookup;
+              const currentFetch = yield* CliproxySessionAffinityFetch;
+              const fetchFn =
+                currentFetch === globalThis.fetch ? capturedCliproxyFetch : currentFetch;
+              return yield* probeAntigravityRelayStatusAccount({
+                env: mergedEnv,
+                profileDirectory,
+                profileMcpLogFile: lookup.profileMcpLogFile,
+                relayInstance: lookup.relayInstance,
+                acpSessionId: lookup.acpSessionId,
+                userHome,
+                fetchFn,
+                lookupSessionAffinity: ({ sessionId, endpointUrl }) =>
+                  lookupCliproxySessionAffinityFromSettings({
+                    getSettings: host.settings.get.pipe(Effect.orElseSucceed(() => undefined)),
+                    secretResolver,
+                    input: { sessionId, provider: "antigravity", endpointUrl },
+                    fetchFn,
+                  }).pipe(Effect.provideService(CliproxySessionAffinityLookup, currentLookup)),
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.filterOrElse(
+                  (probed): probed is string => probed !== undefined,
+                  () => usage.accountEmail.pipe(Effect.map(sanitizeAntigravityRelayPinAccount)),
+                ),
+              );
+            });
+          },
           onSessionStarted: (started, cwd, session) =>
             provider
               .onSessionStarted(started, cwd, session)

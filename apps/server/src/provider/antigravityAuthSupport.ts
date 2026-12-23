@@ -9,6 +9,7 @@ import {
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
+import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
@@ -21,6 +22,18 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
+
+import {
+  ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV,
+  buildCliproxyPinHeaders,
+  CLIPROXY_AUTH_ID_HEADER,
+  CLIPROXY_PARENT_SESSION_ID_HEADER,
+  CLIPROXY_PIN_ACCOUNT_HEADER,
+  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
+  readCliproxyAuthIdFromHeaders,
+  sanitizeCliproxyPinAccount,
+  sanitizeCliproxySessionId,
+} from "@t3tools/contracts";
 
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -35,6 +48,20 @@ export const ANTIGRAVITY_AUTH_BROWSER_MARKER = "__T3_ANTIGRAVITY_AUTH_URL__";
 export const ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE =
   "Sign in to Antigravity in Settings before you continue.";
 export const ANTIGRAVITY_RELAY_TARGET_MODEL_ENV = "AGY_RELAY_TARGET_MODEL";
+export const ANTIGRAVITY_RELAY_PREFERRED_ACCOUNT_ENV = "AGY_RELAY_PREFERRED_ACCOUNT";
+export const ANTIGRAVITY_RELAY_ACCOUNT_ENV = "AGY_RELAY_ACCOUNT";
+export const ANTIGRAVITY_RELAY_INSTANCE_ENV = "AGY_RELAY_INSTANCE";
+export {
+  ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV,
+  buildCliproxyPinHeaders,
+  CLIPROXY_AUTH_ID_HEADER,
+  CLIPROXY_PARENT_SESSION_ID_HEADER,
+  CLIPROXY_PIN_ACCOUNT_HEADER,
+  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
+  readCliproxyAuthIdFromHeaders,
+  sanitizeCliproxyPinAccount,
+  sanitizeCliproxySessionId,
+};
 
 const ANTIGRAVITY_RELAY_URL_ENV_KEYS = [
   "CLOUD_CODE_URL",
@@ -43,6 +70,9 @@ const ANTIGRAVITY_RELAY_URL_ENV_KEYS = [
   "USER_INFO_OVERRIDE_URL",
 ] as const;
 const ANTIGRAVITY_RELAY_MODEL_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const ANTIGRAVITY_RELAY_INSTANCE_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const ANTIGRAVITY_RELAY_PATH_PATTERN =
+  /^(.*\/agy\/([A-Za-z0-9._-]+))(?:\/account\/([^/]+))?(?:\/model\/([A-Za-z0-9._-]+))?(\/oauth2\/v2\/userinfo|\/status)?\/?$/;
 
 export function sanitizeAntigravityRelayTargetModel(
   model: string | null | undefined,
@@ -54,19 +84,506 @@ export function sanitizeAntigravityRelayTargetModel(
   return ANTIGRAVITY_RELAY_MODEL_PATTERN.test(trimmed) ? trimmed : undefined;
 }
 
+export function sanitizeAntigravityRelayInstance(
+  instance: string | null | undefined,
+): string | undefined {
+  const trimmed = instance?.trim();
+  if (!trimmed || trimmed === "." || trimmed === "..") {
+    return undefined;
+  }
+  return ANTIGRAVITY_RELAY_INSTANCE_PATTERN.test(trimmed) ? trimmed : undefined;
+}
+
+export function sanitizeAntigravityRelayPinAccount(
+  account: string | null | undefined,
+): string | undefined {
+  return sanitizeCliproxyPinAccount(account);
+}
+
+export interface AntigravityRelayTarget {
+  readonly origin: string;
+  readonly pathPrefix: string;
+  readonly instance: string;
+  readonly account?: string | undefined;
+  readonly model?: string | undefined;
+}
+
+export function parseAntigravityRelayTarget(
+  rawUrl: string | null | undefined,
+): AntigravityRelayTarget | undefined {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return undefined;
+  const parsed = URL.parse(trimmed);
+  if (parsed === null || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+    return undefined;
+  }
+  const match = ANTIGRAVITY_RELAY_PATH_PATTERN.exec(parsed.pathname);
+  if (match === null) return undefined;
+  const [, pathPrefix, rawInstance, existingAccount, existingModel] = match;
+  const instance = sanitizeAntigravityRelayInstance(rawInstance);
+  if (!pathPrefix || instance === undefined) return undefined;
+  const account = sanitizeAntigravityRelayPinAccount(existingAccount);
+  const model = sanitizeAntigravityRelayTargetModel(existingModel);
+  return {
+    origin: parsed.origin,
+    pathPrefix,
+    instance,
+    ...(account === undefined ? {} : { account }),
+    ...(model === undefined ? {} : { model }),
+  };
+}
+
+export function rewriteAntigravityRelayUrl(
+  rawUrl: string,
+  options: {
+    readonly targetModel?: string | null | undefined;
+    readonly pinAccount?: string | null | undefined;
+  },
+): string {
+  const parsed = URL.parse(rawUrl);
+  if (parsed === null) return rawUrl;
+  const match = ANTIGRAVITY_RELAY_PATH_PATTERN.exec(parsed.pathname);
+  if (match === null) return rawUrl;
+  const [, prefix, _instance, existingAccount, existingModel, suffix = ""] = match;
+  const safeAccount =
+    sanitizeAntigravityRelayPinAccount(existingAccount) ??
+    sanitizeAntigravityRelayPinAccount(options.pinAccount);
+  const safeModel =
+    sanitizeAntigravityRelayTargetModel(existingModel) ??
+    sanitizeAntigravityRelayTargetModel(options.targetModel);
+  if (safeAccount === undefined && safeModel === undefined) return rawUrl;
+  const accountSegment = safeAccount === undefined ? "" : `/account/${safeAccount}`;
+  const modelSegment = safeModel === undefined ? "" : `/model/${safeModel}`;
+  return `${parsed.origin}${prefix}${accountSegment}${modelSegment}${suffix}${parsed.search}${parsed.hash}`;
+}
+
 export function appendAntigravityRelayTargetModelToUrl(
   rawUrl: string,
   targetModel: string,
 ): string {
   const safeModel = sanitizeAntigravityRelayTargetModel(targetModel);
   if (safeModel === undefined) return rawUrl;
-  const parsed = URL.parse(rawUrl);
-  if (parsed === null) return rawUrl;
-  const match = /^(.*\/agy\/[A-Za-z0-9._-]+)(\/oauth2\/v2\/userinfo)?\/?$/.exec(parsed.pathname);
-  if (match === null) return rawUrl;
-  const [, prefix, suffix = ""] = match;
-  return `${parsed.origin}${prefix}/model/${safeModel}${suffix}${parsed.search}${parsed.hash}`;
+  return rewriteAntigravityRelayUrl(rawUrl, { targetModel: safeModel });
 }
+
+export function appendAntigravityRelayPinAccountToUrl(rawUrl: string, pinAccount: string): string {
+  const safeAccount = sanitizeAntigravityRelayPinAccount(pinAccount);
+  if (safeAccount === undefined) return rawUrl;
+  return rewriteAntigravityRelayUrl(rawUrl, { pinAccount: safeAccount });
+}
+
+export function buildAntigravityRelayStatusUrl(
+  target: Pick<AntigravityRelayTarget, "origin" | "pathPrefix">,
+  cascadeId?: string | null | undefined,
+): string {
+  const safeCascadeId = sanitizeCliproxySessionId(cascadeId);
+  const query =
+    safeCascadeId === undefined ? "" : `?cascade_id=${encodeURIComponent(safeCascadeId)}`;
+  return `${target.origin}${target.pathPrefix}/status${query}`;
+}
+
+export function antigravityRelayTargetFromEnv(
+  env: NodeJS.ProcessEnv,
+): AntigravityRelayTarget | undefined {
+  for (const key of ["CLOUD_CODE_URL", "USER_INFO_OVERRIDE_URL"] as const) {
+    const raw = Object.entries(env).find(([candidate]) => candidate.toUpperCase() === key)?.[1];
+    const target = parseAntigravityRelayTarget(raw);
+    if (target !== undefined) return target;
+  }
+  return undefined;
+}
+
+export function antigravityRelayStatusUrlFromEnv(
+  env: NodeJS.ProcessEnv,
+  cascadeId?: string | null | undefined,
+): string | undefined {
+  const target = antigravityRelayTargetFromEnv(env);
+  return target === undefined ? undefined : buildAntigravityRelayStatusUrl(target, cascadeId);
+}
+
+const ANTIGRAVITY_LOG_CLIPROXY_AUTH_ID =
+  /(?:x-cliproxy-auth-id\s*[:=]\s*|cliproxy_auth_id\s*=\s*)([A-Za-z0-9._@+:-]{1,256})/i;
+const ANTIGRAVITY_LOG_APPLY_AUTH_EMAIL =
+  /server_oauth\.go:\d+\] applyAuthResult: email=([^,\s@]+@[^,\s@]+), authMethod=/u;
+const ANTIGRAVITY_LOG_CLOUD_CODE_URL =
+  /Overriding CloudCodeServerURL via CLOUD_CODE_URL environment variable:\s*"?(https?:\/\/[^\s"]+)"?/giu;
+
+export function extractAntigravityRelayUrlFromLog(logText: string): string | undefined {
+  let matched: string | undefined;
+  for (const match of logText.matchAll(ANTIGRAVITY_LOG_CLOUD_CODE_URL)) {
+    const candidate = match[1];
+    if (candidate !== undefined && parseAntigravityRelayTarget(candidate) !== undefined) {
+      matched = candidate;
+    }
+  }
+  return matched;
+}
+
+export function extractAntigravityRelayAccountFromLog(logText: string): string | undefined {
+  const authIdMatch = ANTIGRAVITY_LOG_CLIPROXY_AUTH_ID.exec(logText);
+  const authId = sanitizeAntigravityRelayPinAccount(authIdMatch?.[1]);
+  if (authId !== undefined) return authId;
+  const emailMatch = ANTIGRAVITY_LOG_APPLY_AUTH_EMAIL.exec(logText);
+  return sanitizeAntigravityRelayPinAccount(emailMatch?.[1]);
+}
+
+const decodeRelayStatusBody = Schema.decodeUnknownOption(
+  Schema.Struct({
+    instance: Schema.optional(Schema.NullOr(Schema.String)),
+    bound: Schema.optional(Schema.NullOr(Schema.Boolean)),
+    auth_id: Schema.optional(Schema.NullOr(Schema.String)),
+    authId: Schema.optional(Schema.NullOr(Schema.String)),
+    auth_index: Schema.optional(Schema.NullOr(Schema.String)),
+    auth_name: Schema.optional(Schema.NullOr(Schema.String)),
+    email: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
+);
+
+export function extractAntigravityRelayAccountFromStatus(input: {
+  readonly headers?:
+    | Headers
+    | Readonly<Record<string, string | ReadonlyArray<string> | undefined>>
+    | null;
+  readonly body?: unknown;
+}): string | undefined {
+  const body = Option.getOrUndefined(decodeRelayStatusBody(input.body));
+  if (body?.bound === false) return undefined;
+  const fromHeader = readCliproxyAuthIdFromHeaders(input.headers);
+  if (fromHeader !== undefined) return fromHeader;
+  const fromAuthId =
+    sanitizeAntigravityRelayPinAccount(body?.auth_id) ??
+    sanitizeAntigravityRelayPinAccount(body?.authId);
+  if (fromAuthId !== undefined) return fromAuthId;
+  if (body?.bound === true) {
+    return sanitizeAntigravityRelayPinAccount(body.email);
+  }
+  return undefined;
+}
+
+const decodeOAuthTokenFile = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      access_token: Schema.optional(Schema.NullOr(Schema.String)),
+      accessToken: Schema.optional(Schema.NullOr(Schema.String)),
+      token: Schema.optional(
+        Schema.NullOr(
+          Schema.Union([
+            Schema.String,
+            Schema.Struct({
+              access_token: Schema.optional(Schema.NullOr(Schema.String)),
+              accessToken: Schema.optional(Schema.NullOr(Schema.String)),
+            }),
+          ]),
+        ),
+      ),
+      id_token_email: Schema.optional(Schema.NullOr(Schema.String)),
+      email: Schema.optional(Schema.NullOr(Schema.String)),
+    }),
+  ),
+);
+
+export interface ParsedAntigravityOAuthToken {
+  readonly accessToken: string | undefined;
+  readonly email: string | undefined;
+}
+
+export function parseAntigravityOAuthTokenFile(
+  tokenText: string,
+): ParsedAntigravityOAuthToken | undefined {
+  const parsed = Option.getOrUndefined(decodeOAuthTokenFile(tokenText));
+  if (parsed === undefined) return undefined;
+  const nestedToken =
+    typeof parsed.token === "object" && parsed.token !== null
+      ? parsed.token.access_token?.trim() || parsed.token.accessToken?.trim()
+      : undefined;
+  const flatToken =
+    parsed.access_token?.trim() ||
+    parsed.accessToken?.trim() ||
+    (typeof parsed.token === "string" ? parsed.token.trim() : undefined);
+  const accessToken = nestedToken || flatToken || undefined;
+  const email =
+    sanitizeAntigravityRelayPinAccount(parsed.id_token_email) ??
+    sanitizeAntigravityRelayPinAccount(parsed.email);
+  return { accessToken, email };
+}
+
+const readFallbackAgyRelayToken = Effect.fn("antigravityAuthSupport.readFallbackAgyRelayToken")(
+  function* (input: {
+    readonly env: NodeJS.ProcessEnv;
+    readonly userHome?: string | undefined;
+  }): Effect.fn.Return<string | undefined, never, FileSystem.FileSystem | Path.Path> {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const xdgConfigHome = input.env.XDG_CONFIG_HOME?.trim();
+    const configBase =
+      xdgConfigHome && xdgConfigHome.length > 0
+        ? xdgConfigHome
+        : path.join(
+            input.userHome ??
+              resolveAntigravityUserHome(
+                yield* HostProcess.Platform,
+                input.env,
+                yield* HostProcess.HomeDirectory,
+              ),
+            ".config",
+          );
+    const tokenPath = path.join(configBase, "cliproxyapi", "agy-relay-token");
+    const raw = yield* fs
+      .readFileString(tokenPath)
+      .pipe(Effect.orElseSucceed((): string | undefined => undefined));
+    const trimmed = raw?.trim();
+    return trimmed && trimmed.length > 0 ? trimmed : undefined;
+  },
+);
+
+const MAX_REATTACH_LOG_SCAN = 20;
+
+const discoverRelayTargetFromProfileLogs = Effect.fn(
+  "antigravityAuthSupport.discoverRelayTargetFromProfileLogs",
+)(function* (input: {
+  readonly acpDir: string;
+  readonly profileMcpLogFile?: string | undefined;
+  readonly acpSessionId?: string | undefined;
+}): Effect.fn.Return<AntigravityRelayTarget | undefined, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  if (input.profileMcpLogFile !== undefined) {
+    const logText = yield* fs
+      .readFileString(input.profileMcpLogFile)
+      .pipe(Effect.orElseSucceed((): string | undefined => undefined));
+    const target =
+      logText === undefined
+        ? undefined
+        : parseAntigravityRelayTarget(extractAntigravityRelayUrlFromLog(logText));
+    if (target !== undefined) return target;
+  }
+  const safeSessionId = sanitizeCliproxySessionId(input.acpSessionId);
+  if (safeSessionId === undefined) return undefined;
+  const logDir = path.join(input.acpDir, "log");
+  const entries = yield* fs
+    .readDirectory(logDir)
+    .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+  const candidates = entries.filter(
+    (name) => name.startsWith("acp-server-t3-") && name.endsWith(".log"),
+  );
+  if (candidates.length === 0) return undefined;
+  const withMtime = yield* Effect.forEach(
+    candidates,
+    (name) => {
+      const filePath = path.join(logDir, name);
+      return fs.stat(filePath).pipe(
+        Effect.map((info) => ({
+          filePath,
+          mtimeMs: Option.getOrUndefined(info.mtime)?.getTime() ?? 0,
+        })),
+        Effect.orElseSucceed(() => ({ filePath, mtimeMs: 0 })),
+      );
+    },
+    { concurrency: 8 },
+  );
+  const ordered = withMtime
+    .toSorted((left, right) => right.mtimeMs - left.mtimeMs)
+    .slice(0, MAX_REATTACH_LOG_SCAN);
+  for (const candidate of ordered) {
+    if (candidate.filePath === input.profileMcpLogFile) continue;
+    const text = yield* fs
+      .readFileString(candidate.filePath)
+      .pipe(Effect.orElseSucceed((): string | undefined => undefined));
+    if (text === undefined || !text.includes(safeSessionId)) continue;
+    const target = parseAntigravityRelayTarget(extractAntigravityRelayUrlFromLog(text));
+    if (target !== undefined) return target;
+  }
+  return undefined;
+});
+
+const RELAY_STATUS_PROBE_TIMEOUT_MS = 2_000;
+
+export interface ProbeAntigravityRelayStatusAccountInput {
+  readonly env: NodeJS.ProcessEnv;
+  readonly profileDirectory: string;
+  readonly profileMcpLogFile?: string | undefined;
+  readonly relayInstance?: string | undefined;
+  readonly acpSessionId?: string | undefined;
+  readonly userHome?: string | undefined;
+  readonly fetchFn?: typeof fetch | undefined;
+  readonly lookupSessionAffinity?: (input: {
+    readonly sessionId: string;
+    readonly provider: "antigravity";
+    readonly endpointUrl?: string | undefined;
+  }) => Effect.Effect<string | undefined>;
+}
+
+export const probeAntigravityRelayStatusAccount = Effect.fn(
+  "antigravityAuthSupport.probeAntigravityRelayStatusAccount",
+)(function* (
+  input: ProbeAntigravityRelayStatusAccountInput,
+): Effect.fn.Return<string | undefined, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const acpDir = path.join(input.profileDirectory, "antigravity-acp");
+  const legacy = "antigravity-oauth-token";
+  const unified = `${legacy}-unified`;
+  const marker = `${unified}-session`;
+  const allowUnified = ["", "1", "true", "on"].includes(
+    (input.env.AGY_UNIFIED_LOGIN ?? "").trim().toLowerCase(),
+  );
+  const tokenFile =
+    allowUnified &&
+    (yield* fs.exists(path.join(acpDir, marker)).pipe(Effect.orElseSucceed(() => false)))
+      ? path.join(acpDir, unified)
+      : path.join(acpDir, legacy);
+  const tokenText = yield* fs
+    .readFileString(tokenFile)
+    .pipe(Effect.orElseSucceed((): string | undefined => undefined));
+  const parsedToken =
+    tokenText === undefined ? undefined : parseAntigravityOAuthTokenFile(tokenText);
+  const fallbackEmail = parsedToken?.email;
+  const accessToken =
+    parsedToken?.accessToken ??
+    (yield* readFallbackAgyRelayToken({ env: input.env, userHome: input.userHome }));
+  const relayTarget =
+    (yield* discoverRelayTargetFromProfileLogs({
+      acpDir,
+      profileMcpLogFile: input.profileMcpLogFile,
+      acpSessionId: input.acpSessionId,
+    })) ?? antigravityRelayTargetFromEnv(input.env);
+  if (relayTarget !== undefined && accessToken !== undefined) {
+    const statusUrl = buildAntigravityRelayStatusUrl(relayTarget, input.acpSessionId);
+    const fetchImpl = input.fetchFn ?? globalThis.fetch;
+    const probed = yield* Effect.tryPromise({
+      try: async (signal) => {
+        const response = await fetchImpl(statusUrl, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.any([signal, AbortSignal.timeout(RELAY_STATUS_PROBE_TIMEOUT_MS)]),
+          redirect: "error",
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          return undefined;
+        }
+        const body: unknown = await response.json().catch(() => undefined);
+        return extractAntigravityRelayAccountFromStatus({ headers: response.headers, body });
+      },
+      catch: () => undefined,
+    }).pipe(Effect.orElseSucceed(() => undefined));
+    if (probed !== undefined) return probed;
+  }
+  if (input.lookupSessionAffinity !== undefined) {
+    const sessionIds = [
+      ...new Set(
+        [
+          relayTarget?.instance,
+          sanitizeAntigravityRelayInstance(input.relayInstance),
+          sanitizeCliproxySessionId(input.acpSessionId),
+        ].filter((candidate): candidate is string => candidate !== undefined),
+      ),
+    ];
+    for (const sessionId of sessionIds) {
+      const fromHub = yield* input
+        .lookupSessionAffinity({
+          sessionId,
+          provider: "antigravity",
+          ...(relayTarget === undefined ? {} : { endpointUrl: relayTarget.origin }),
+        })
+        .pipe(
+          Effect.map(sanitizeAntigravityRelayPinAccount),
+          Effect.orElseSucceed(() => undefined),
+        );
+      if (fromHub !== undefined) return fromHub;
+    }
+  }
+  return fallbackEmail;
+});
+
+const MAX_CLIPROXY_PIN_STORE_ENTRIES = 2_048;
+
+const setBounded = <K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void => {
+  map.delete(key);
+  map.set(key, value);
+  for (const oldest of map.keys()) {
+    if (map.size <= maxSize) break;
+    map.delete(oldest);
+  }
+};
+
+export interface CliproxyAccountPinStoreShape {
+  readonly recordBoundAccount: (threadId: string, account: string) => void;
+  readonly getBoundAccount: (threadId: string) => string | undefined;
+  readonly registerAccountResolver: (
+    threadId: string,
+    resolver: Effect.Effect<string | undefined>,
+  ) => void;
+  readonly unregisterAccountResolver: (
+    threadId: string,
+    resolver: Effect.Effect<string | undefined>,
+  ) => void;
+  readonly resolveBoundAccount: (threadId: string) => Effect.Effect<string | undefined>;
+  readonly pinThreadAccount: (threadId: string, account: string) => void;
+  readonly getPinnedAccount: (threadId: string) => string | undefined;
+  readonly clearPinnedAccount: (threadId: string) => void;
+  readonly forgetThread: (threadId: string) => void;
+}
+
+export function makeCliproxyAccountPinStore(): CliproxyAccountPinStoreShape {
+  const boundAccounts = new Map<string, string>();
+  const pinnedAccounts = new Map<string, string>();
+  const resolvers = new Map<string, Effect.Effect<string | undefined>>();
+
+  const recordBoundAccount = (threadId: string, account: string) => {
+    const safe = sanitizeAntigravityRelayPinAccount(account);
+    if (safe !== undefined) {
+      setBounded(boundAccounts, threadId, safe, MAX_CLIPROXY_PIN_STORE_ENTRIES);
+    }
+  };
+
+  return {
+    recordBoundAccount,
+    getBoundAccount: (threadId) => boundAccounts.get(threadId),
+    registerAccountResolver: (threadId, resolver) => {
+      setBounded(resolvers, threadId, resolver, MAX_CLIPROXY_PIN_STORE_ENTRIES);
+    },
+    unregisterAccountResolver: (threadId, resolver) => {
+      if (resolvers.get(threadId) === resolver) {
+        resolvers.delete(threadId);
+      }
+    },
+    resolveBoundAccount: Effect.fn("CliproxyAccountPinStore.resolveBoundAccount")(function* (
+      threadId: string,
+    ) {
+      const resolver = resolvers.get(threadId);
+      if (resolver !== undefined) {
+        const resolved = yield* resolver.pipe(Effect.orElseSucceed(() => undefined));
+        const safe = sanitizeAntigravityRelayPinAccount(resolved);
+        if (safe !== undefined) {
+          recordBoundAccount(threadId, safe);
+          return safe;
+        }
+      }
+      return boundAccounts.get(threadId);
+    }),
+    pinThreadAccount: (threadId, account) => {
+      const safe = sanitizeAntigravityRelayPinAccount(account);
+      if (safe !== undefined) {
+        setBounded(pinnedAccounts, threadId, safe, MAX_CLIPROXY_PIN_STORE_ENTRIES);
+      }
+    },
+    getPinnedAccount: (threadId) => pinnedAccounts.get(threadId),
+    clearPinnedAccount: (threadId) => {
+      pinnedAccounts.delete(threadId);
+    },
+    forgetThread: (threadId) => {
+      boundAccounts.delete(threadId);
+      pinnedAccounts.delete(threadId);
+      resolvers.delete(threadId);
+    },
+  };
+}
+
+export class CliproxyAccountPinStore extends Context.Reference<CliproxyAccountPinStoreShape>(
+  "t3/provider/CliproxyAccountPinStore",
+  { defaultValue: makeCliproxyAccountPinStore },
+) {}
 
 const maxAuthorizationUrlLength = 16_384;
 const maxBrowserHelperLineLength =
@@ -119,6 +636,10 @@ const removedEnvironmentKeys = new Set([
   "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
   "AGY_CLI_DISABLE_AUTO_UPDATE",
   "AGY_RELAY_TARGET_MODEL",
+  "AGY_RELAY_PIN_ACCOUNT",
+  "AGY_RELAY_PREFERRED_ACCOUNT",
+  "AGY_RELAY_ACCOUNT",
+  "AGY_RELAY_INSTANCE",
   "BROWSER",
   "PYTHONUNBUFFERED",
   "ELECTRON_RUN_AS_NODE",
@@ -248,6 +769,8 @@ function antigravityEnvironment(
   baseEnv: NodeJS.ProcessEnv,
   auth: AntigravityAuthConfig,
   targetModel?: string,
+  pinAccount?: string,
+  relayInstance?: string,
 ) {
   const environment: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
@@ -258,7 +781,15 @@ function antigravityEnvironment(
     auth.authMethod === "oauth-personal"
       ? sanitizeAntigravityRelayTargetModel(targetModel)
       : undefined;
-  if (relayTargetModel !== undefined) {
+  const relayPinAccount =
+    auth.authMethod === "oauth-personal"
+      ? sanitizeAntigravityRelayPinAccount(pinAccount)
+      : undefined;
+  const safeRelayInstance =
+    auth.authMethod === "oauth-personal"
+      ? sanitizeAntigravityRelayInstance(relayInstance)
+      : undefined;
+  if (relayTargetModel !== undefined || relayPinAccount !== undefined) {
     for (const [key, value] of Object.entries(environment)) {
       if (
         typeof value === "string" &&
@@ -266,7 +797,10 @@ function antigravityEnvironment(
           key.toUpperCase() as (typeof ANTIGRAVITY_RELAY_URL_ENV_KEYS)[number],
         )
       ) {
-        environment[key] = appendAntigravityRelayTargetModelToUrl(value, relayTargetModel);
+        environment[key] = rewriteAntigravityRelayUrl(value, {
+          ...(relayTargetModel === undefined ? {} : { targetModel: relayTargetModel }),
+          ...(relayPinAccount === undefined ? {} : { pinAccount: relayPinAccount }),
+        });
       }
     }
   }
@@ -292,9 +826,18 @@ function antigravityEnvironment(
       ? {
           SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
           AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+          ...(safeRelayInstance === undefined
+            ? {}
+            : { [ANTIGRAVITY_RELAY_INSTANCE_ENV]: safeRelayInstance }),
           ...(relayTargetModel === undefined
             ? {}
             : { [ANTIGRAVITY_RELAY_TARGET_MODEL_ENV]: relayTargetModel }),
+          ...(relayPinAccount === undefined
+            ? {}
+            : {
+                [ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV]: relayPinAccount,
+                [ANTIGRAVITY_RELAY_PREFERRED_ACCOUNT_ENV]: relayPinAccount,
+              }),
         }
       : {}),
     GEMINI_HOME: profile.geminiHome,
@@ -993,6 +1536,8 @@ export function buildAntigravityAcpSpawnInput(input: {
   readonly auth?: AntigravityAuthConfig;
   readonly logFile?: string | undefined;
   readonly targetModel?: string | undefined;
+  readonly pinAccount?: string | undefined;
+  readonly relayInstance?: string | undefined;
 }): AcpSessionRuntime.AcpSpawnInput {
   return {
     command: input.installation.executablePath,
@@ -1011,6 +1556,8 @@ export function buildAntigravityAcpSpawnInput(input: {
       input.baseEnv ?? process.env,
       input.auth ?? ANTIGRAVITY_PERSONAL_AUTH,
       input.targetModel,
+      input.pinAccount,
+      input.relayInstance,
     ),
     extendEnv: false,
   };

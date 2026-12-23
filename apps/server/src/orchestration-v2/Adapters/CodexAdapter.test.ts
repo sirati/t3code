@@ -73,6 +73,13 @@ import * as SessionKeeper from "../../provider/SessionKeeper.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import { CODEX_DEFAULT_INSTANCE_ID, CODEX_DRIVER_KIND } from "./CodexAdapterSupport.ts";
+import {
+  CliproxyAccountPinStore,
+  CLIPROXY_PARENT_SESSION_ID_HEADER,
+  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
+  makeCliproxyAccountPinStore,
+} from "../../provider/antigravityAuthSupport.ts";
+import { CliproxySessionAffinityLookup } from "../../usage/cliproxyApi.ts";
 import * as CodexAdapter from "./CodexAdapter.ts";
 import {
   codexRpcError,
@@ -666,6 +673,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     readonly backgroundCompaction?: Effect.Effect<boolean>;
     readonly attachmentsDir?: string;
     readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
+    readonly environment?: NodeJS.ProcessEnv;
     readonly ensureThread?: boolean;
   } = {},
 ) {
@@ -685,7 +693,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
   const adapter = yield* CodexAdapter.makeCodexAdapter({
     instanceId: CODEX_DEFAULT_INSTANCE_ID,
     settings: DEFAULT_CODEX_SETTINGS,
-    environment: {},
+    environment: options.environment ?? {},
     clientFactory: {
       open: (openInput) => {
         capturedActivity = openInput.activity ?? Effect.undefined;
@@ -8282,5 +8290,230 @@ describe("CodexAdapter dev shell environment", () => {
         Effect.provideService(HostProcess.Environment, hostEnv),
       );
     },
+  );
+});
+
+describe("CodexAdapter CLIProxy soft-account affinity", () => {
+  it("resolves non-OpenAI proxy providers and merges http_headers cleanly", () => {
+    assert.equal(
+      CodexAdapter.resolveCodexProxyBaseUrl("http://127.0.0.1:8317/v1"),
+      "http://127.0.0.1:8317/v1",
+    );
+    assert.isUndefined(CodexAdapter.resolveCodexProxyBaseUrl("https://api.openai.com/v1"));
+    assert.isUndefined(CodexAdapter.resolveCodexProxyBaseUrl("https://chatgpt.com/backend-api"));
+    assert.isUndefined(CodexAdapter.resolveCodexProxyBaseUrl(undefined));
+
+    const proxyProvider = CodexAdapter.resolveCodexActiveProxyProvider(
+      {
+        model_provider: "cliproxy",
+        model_providers: {
+          cliproxy: {
+            base_url: "http://127.0.0.1:8317/v1",
+            http_headers: {
+              "X-Custom": "keep",
+              "X-CLIProxy-Pin-Account": "stale-old",
+            },
+          },
+        },
+      },
+      {},
+    );
+    assert.deepEqual(proxyProvider, {
+      providerId: "cliproxy",
+      baseUrl: "http://127.0.0.1:8317/v1",
+      existingHttpHeaders: {
+        "X-Custom": "keep",
+        "X-CLIProxy-Pin-Account": "stale-old",
+      },
+    });
+    assert.deepEqual(
+      CodexAdapter.buildCodexCliproxyConfigOverride({
+        proxyProvider,
+        pinAccount: "auth-codex-1",
+        parentSessionId: "codex-parent-9",
+      }),
+      {
+        "model_providers.cliproxy.http_headers": {
+          "X-Custom": "keep",
+          [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "auth-codex-1",
+          [CLIPROXY_PARENT_SESSION_ID_HEADER]: "codex-parent-9",
+        },
+      },
+    );
+    // Built-in openai provider routed through OPENAI_BASE_URL to a proxy is supported too.
+    assert.deepEqual(
+      CodexAdapter.resolveCodexActiveProxyProvider(
+        {},
+        { OPENAI_BASE_URL: "http://127.0.0.1:8317/v1" },
+      ),
+      {
+        providerId: "openai",
+        baseUrl: "http://127.0.0.1:8317/v1",
+        existingHttpHeaders: {},
+      },
+    );
+    // Native OpenAI / ChatGPT URLs are ignored.
+    assert.isUndefined(
+      CodexAdapter.resolveCodexActiveProxyProvider(
+        { model_provider: "openai", openai_base_url: "https://api.openai.com/v1" },
+        {},
+      ),
+    );
+    assert.isUndefined(
+      CodexAdapter.resolveCodexActiveProxyProvider(
+        {},
+        { OPENAI_BASE_URL: "https://chatgpt.com/x" },
+      ),
+    );
+  });
+
+  it.effect(
+    "merges CLIProxy affinity headers into thread/start, thread/fork, and thread/resume only for non-OpenAI proxies and registers/unregisters CliproxyAccountPinStore resolver",
+    () =>
+      Effect.gen(function* () {
+        const pinStore = makeCliproxyAccountPinStore();
+        const threadId = ThreadId.make("thread-codex-cliproxy");
+        const forkThreadId = ThreadId.make("thread-codex-cliproxy-fork");
+        const affinityCalls: Array<{
+          readonly sessionId: string;
+          readonly provider: string;
+          readonly endpointUrl?: string | undefined;
+        }> = [];
+        const affinityLayer = Layer.mergeAll(
+          Layer.succeed(CliproxyAccountPinStore, pinStore),
+          Layer.succeed(CliproxySessionAffinityLookup, {
+            lookupSessionAffinity: (input) => {
+              affinityCalls.push(input);
+              return Effect.succeed(`auth-for-${input.sessionId}`);
+            },
+          }),
+        );
+
+        pinStore.pinThreadAccount(threadId, "auth-codex-pin-1");
+        pinStore.pinThreadAccount(forkThreadId, "auth-codex-pin-fork");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* openCodexHarness({
+              scenario: "codex-cliproxy",
+              client: {
+                onRequest: (method, _params, _ctrl, fallback) =>
+                  method === "config/read"
+                    ? Effect.succeed({
+                        config: {
+                          model_provider: "cliproxy",
+                          model_providers: {
+                            cliproxy: {
+                              base_url: "http://127.0.0.1:8317/v1",
+                              http_headers: {
+                                "X-Org-Header": "preserve-me",
+                                "X-CLIProxy-Pin-Account": "stale-header",
+                              },
+                            },
+                          },
+                        },
+                        origins: {},
+                      })
+                    : fallback(),
+              },
+            });
+
+            const startReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/start");
+            const startConfig = (startReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.deepEqual(startConfig?.["model_providers.cliproxy.http_headers"], {
+              "X-Org-Header": "preserve-me",
+              [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "auth-codex-pin-1",
+            });
+
+            // Resolver queries CliproxyHub with provider="codex" and native Codex thread id.
+            const sourceProviderThread = h.thread!.currentProviderThread();
+            const sourceNativeId = sourceProviderThread.nativeThreadRef?.nativeId;
+            assert.isString(sourceNativeId);
+            if (typeof sourceNativeId !== "string") return;
+            const resolved = yield* pinStore.resolveBoundAccount(threadId);
+            assert.equal(resolved, `auth-for-${sourceNativeId}`);
+            assert.deepEqual(affinityCalls, [
+              {
+                sessionId: sourceNativeId,
+                provider: "codex",
+                endpointUrl: "http://127.0.0.1:8317/v1",
+              },
+            ]);
+
+            // thread/fork includes both X-CLIProxy-Preferred-Account and X-CLIProxy-Parent-Session-ID.
+            const forked = yield* h.harness.session.forkThread({
+              sourceProviderThread,
+              targetThreadId: forkThreadId,
+            });
+            const forkReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/fork");
+            const forkConfig = (forkReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.deepEqual(forkConfig?.["model_providers.cliproxy.http_headers"], {
+              "X-Org-Header": "preserve-me",
+              [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "auth-codex-pin-fork",
+              [CLIPROXY_PARENT_SESSION_ID_HEADER]: sourceNativeId,
+            });
+
+            // thread/resume on the forked thread keeps both preferred account and parent session id.
+            yield* h.harness.session.resumeThread({
+              threadId: forkThreadId,
+              providerThread: forked,
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            });
+            const resumeReq = h.controller
+              .requests()
+              .findLast((request) => request.method === "thread/resume");
+            const resumeConfig = (
+              resumeReq?.params as { readonly config?: Record<string, unknown> }
+            )?.config;
+            assert.deepEqual(resumeConfig?.["model_providers.cliproxy.http_headers"], {
+              "X-Org-Header": "preserve-me",
+              [CLIPROXY_PREFERRED_ACCOUNT_HEADER]: "auth-codex-pin-fork",
+              [CLIPROXY_PARENT_SESSION_ID_HEADER]: sourceNativeId,
+            });
+          }).pipe(Effect.provide(affinityLayer)),
+        );
+
+        // Session disposal unregisters the resolver cleanly.
+        const countAfterDispose = affinityCalls.length;
+        yield* pinStore.resolveBoundAccount(threadId);
+        assert.equal(affinityCalls.length, countAfterDispose);
+
+        // Native OpenAI provider (api.openai.com) never injects model_providers.*.http_headers or registers resolver.
+        const nativeThreadId = ThreadId.make("thread-codex-native-openai");
+        pinStore.pinThreadAccount(nativeThreadId, "auth-should-not-leak");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const h = yield* openCodexHarness({
+              scenario: "codex-native-openai",
+              client: {
+                onRequest: (method, _params, _ctrl, fallback) =>
+                  method === "config/read"
+                    ? Effect.succeed({
+                        config: {
+                          model_provider: "openai",
+                          openai_base_url: "https://api.openai.com/v1",
+                        },
+                        origins: {},
+                      })
+                    : fallback(),
+              },
+            });
+            const startReq = h.controller
+              .requests()
+              .find((request) => request.method === "thread/start");
+            const startConfig = (startReq?.params as { readonly config?: Record<string, unknown> })
+              ?.config;
+            assert.isUndefined(startConfig?.["model_providers.openai.http_headers"]);
+            assert.isUndefined(yield* pinStore.resolveBoundAccount(nativeThreadId));
+            assert.equal(affinityCalls.length, countAfterDispose);
+          }).pipe(Effect.provide(affinityLayer)),
+        );
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 });

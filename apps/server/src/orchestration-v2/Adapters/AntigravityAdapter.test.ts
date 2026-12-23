@@ -66,7 +66,11 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
-import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
+import {
+  ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
+  CliproxyAccountPinStore,
+  makeCliproxyAccountPinStore,
+} from "../../provider/antigravityAuthSupport.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as EventSink from "../EventSink.ts";
@@ -374,6 +378,7 @@ interface OpenAgyOptions {
   readonly initialNativeThreadId?: string;
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
   readonly onSessionEvent?: AntigravityAdapterOptions["onSessionEvent"];
+  readonly resolveRelayAccount?: AntigravityAdapterOptions["resolveRelayAccount"];
   readonly flavorOverrides?: Partial<AcpAdapterFlavor>;
   readonly enableContinuation?: boolean;
   readonly ensureThread?: boolean;
@@ -422,6 +427,7 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
     ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
     ...(options.supportsNativeGoals ? { supportsNativeGoals: options.supportsNativeGoals } : {}),
     ...(options.onSessionEvent ? { onSessionEvent: options.onSessionEvent } : {}),
+    ...(options.resolveRelayAccount ? { resolveRelayAccount: options.resolveRelayAccount } : {}),
     ...(options.enableContinuation === false
       ? {}
       : {
@@ -4338,6 +4344,66 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
           assert.equal(terminal.status, "failed");
           assert.equal(terminal.failure?.class, "usage_limit");
           assert.equal(terminal.failure?.resetAt, "2030-01-01T00:00:00.000Z");
+        }).pipe(Effect.provide(layerSession)),
+    );
+  });
+
+  describe("AntigravityAdapter CLIProxy per-runtime relay instance and account resolver", () => {
+    it.effect(
+      "assigns a fresh relayInstance per runtime, passes session context to resolveRelayAccount, and unregisters on dispose",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-agy-relay-resolver");
+          const seenRuntimeInstances: Array<string | undefined> = [];
+          const seenLookups: Array<{
+            readonly relayInstance?: string | undefined;
+            readonly acpSessionId?: string | undefined;
+            readonly profileMcpLogFile?: string | undefined;
+          }> = [];
+          const profile = yield* makeAgyProfile("t3-agy-relay-resolver-");
+
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const agy = yield* openAgyHarness({
+                threadId,
+                profileDirectory: profile.dir,
+                resolveRelayAccount: (lookup) => {
+                  seenLookups.push({
+                    relayInstance: lookup.relayInstance,
+                    acpSessionId: lookup.acpSessionId,
+                    profileMcpLogFile: lookup.profileMcpLogFile,
+                  });
+                  return Effect.succeed(
+                    lookup.relayInstance && lookup.acpSessionId
+                      ? `auth-${lookup.relayInstance}`
+                      : undefined,
+                  );
+                },
+                runtime: (_index, runtimeInput) => {
+                  seenRuntimeInstances.push(runtimeInput.relayInstance);
+                  return { sessionId: "cascade-live-42" };
+                },
+              });
+              yield* agy.thread.turn("hello");
+              const resolved = yield* pinStore.resolveBoundAccount(threadId);
+              assert.isDefined(seenRuntimeInstances[0]);
+              assert.equal(resolved, `auth-${seenRuntimeInstances[0]}`);
+              assert.deepEqual(seenLookups, [
+                {
+                  relayInstance: seenRuntimeInstances[0],
+                  acpSessionId: "cascade-live-42",
+                  profileMcpLogFile: seenLookups[0]?.profileMcpLogFile,
+                },
+              ]);
+              assert.isDefined(seenLookups[0]?.profileMcpLogFile);
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, pinStore)),
+          );
+
+          // After scope close, the live resolver is unregistered (no new lookup calls).
+          const countBefore = seenLookups.length;
+          yield* pinStore.resolveBoundAccount(threadId);
+          assert.equal(seenLookups.length, countBefore);
         }).pipe(Effect.provide(layerSession)),
     );
   });

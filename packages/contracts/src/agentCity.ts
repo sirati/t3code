@@ -184,6 +184,7 @@ export const MailboxMessage = Schema.Struct({
   redirectedToThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
   escalatedThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
   triageForkThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  triageForkLink: Schema.optionalKey(Schema.NullOr(Schema.String)),
   reAuditCount: Schema.optionalKey(NonNegativeInt),
   updatedAt: Schema.optionalKey(IsoDateTime),
 });
@@ -209,6 +210,8 @@ export const MailboxSummaryEntry = Schema.Struct({
   deliveredAt: Schema.NullOr(IsoDateTime),
   redirectedToThreadId: Schema.NullOr(ThreadId),
   escalatedThreadId: Schema.NullOr(ThreadId),
+  triageForkThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  triageForkLink: Schema.optionalKey(Schema.NullOr(Schema.String)),
   reAuditCount: NonNegativeInt,
   createdAt: IsoDateTime,
 });

@@ -22,6 +22,7 @@ import type {
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
+  OrchestratorMcpChildForkKind,
 } from "@t3tools/contracts";
 import {
   latestRootProviderFailure,
@@ -185,6 +186,17 @@ import {
   type TurnFoldCandidateRun,
 } from "./threadHistoryPaging.ts";
 import { routineSpan } from "@t3tools/shared/observability";
+import {
+  classifyChildForkKind,
+  compactForkPrefixHandoff,
+  compactForkPrefixHandoffTurnItem,
+  forkParentThreadId,
+  forkSourceRunId,
+  isEphemeralForkThread,
+  isForkedThread,
+  isRedundantForkPrefixHandoff,
+  isSettledOrArchivedThread,
+} from "./ephemeralForkRetention.ts";
 
 export class ProjectionStoreApplyEventError extends Schema.TaggedError<ProjectionStoreApplyEventError>()(
   "ProjectionStoreApplyEventError",
@@ -704,7 +716,8 @@ const inheritsForkConversation = ({
     resolution?.strategy !== "portable_context" ||
     contextHandoffs.some(
       (handoff) =>
-        handoff.id === resolution.contextHandoffId && (handoff.history?.messages.length ?? 0) > 0,
+        handoff.id === resolution.contextHandoffId &&
+        ((handoff.history?.messages.length ?? 0) > 0 || handoff.compactedPrefixPointer === true),
     )
   );
 };
@@ -729,6 +742,13 @@ export interface ProjectionTimelinePageOptions {
   readonly attachmentId?: string;
   readonly view?: "messages" | "activity";
   readonly limit: number;
+  /**
+   * Controls whether forked threads include inherited parent history:
+   * - "default" (or omitted): regular forks include inherited history; side chats stay local-only.
+   * - "local_only": return only fork-local items (`visibility === "local"`), numbered 0..localCount-1.
+   * - "include_inherited": include inherited prefix items for any run fork, including side chats.
+   */
+  readonly prefixMode?: "default" | "local_only" | "include_inherited";
 }
 export interface ProjectionTimelinePage {
   readonly items: ReadonlyArray<OrchestrationV2ProjectedTurnItem>;
@@ -737,6 +757,35 @@ export interface ProjectionTimelinePage {
   readonly hasMore: boolean;
   /** Matches exist before the page. */
   readonly hasEarlier: boolean;
+}
+
+export interface ProjectionForkPrefixInfo {
+  readonly parentThreadId: ThreadId;
+  readonly parentTitle: string | null;
+  readonly parentDeleted: boolean;
+  readonly forkedFromRunId: RunId | null;
+  readonly forkedFromMessageId: MessageId | null;
+  readonly forkedFromPosition: number | null;
+  readonly omittedPrefixItemCount: number;
+}
+
+export interface ProjectionChildForkEntry {
+  readonly shell: OrchestrationV2ThreadShell;
+  readonly kind: OrchestratorMcpChildForkKind;
+  readonly forkedFromRunId: RunId | null;
+  readonly localItemCount: number;
+}
+
+export interface ProjectionChildForksResult {
+  readonly forks: ReadonlyArray<ProjectionChildForkEntry>;
+  readonly totalCount: number;
+}
+
+export interface ProjectionEphemeralForkCompactionResult {
+  readonly compactedHandoffCount: number;
+  readonly compactedTurnItemCount: number;
+  readonly compactedThreadCount: number;
+  readonly bytesSaved: number;
 }
 
 export interface ShellSnapshotOptions {
@@ -828,6 +877,22 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     options: ProjectionTimelinePageOptions,
   ) => Effect.Effect<ProjectionTimelinePage, ProjectionStoreV2Error>;
+  /** Boundary pointer and omitted prefix count for a forked thread, or null for non-forks. */
+  readonly getForkPrefixInfo?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ProjectionForkPrefixInfo | null, ProjectionStoreV2Error>;
+  /** Direct child/ephemeral forks branched from `parentThreadId`, newest first. */
+  readonly listChildForks?: (
+    parentThreadId: ThreadId,
+    options?: { readonly limit?: number; readonly includeArchived?: boolean },
+  ) => Effect.Effect<ProjectionChildForksResult, ProjectionStoreV2Error>;
+  /**
+   * Compacts redundant copied prefix handoff text on settled/archived ephemeral forks into
+   * lightweight source pointers while keeping all fork-local messages, tool calls, and `forkedFrom`.
+   */
+  readonly compactEphemeralForkHandoffs?: (options?: {
+    readonly threadId?: ThreadId;
+  }) => Effect.Effect<ProjectionEphemeralForkCompactionResult, ProjectionStoreV2Error>;
   readonly getMessageCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   /** Bytes of tool output a transcript export is sure to hold, or 0 when it can fit in `limit`. */
   readonly getTranscriptByteFloor: (
@@ -10246,10 +10311,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       threadId: ThreadId,
       seen: ReadonlySet<ThreadId>,
       includeAttempts?: boolean,
+      includeSideChatFork?: boolean,
     ) => Effect.Effect<TimelineIndex, ProjectionStoreV2Error> = Effect.fn(
       "ProjectionStore.readTimelineIndex",
     )(
-      function* (threadId: ThreadId, seen: ReadonlySet<ThreadId>, includeAttempts = false) {
+      function* (
+        threadId: ThreadId,
+        seen: ReadonlySet<ThreadId>,
+        includeAttempts = false,
+        includeSideChatFork = false,
+      ) {
         const records = yield* getThreadRecords(threadId, ["runs", "attempts"]);
         const rows = yield* sql<TimelineWindowBaseRow>`
           SELECT item.rowid AS rowid, item.turn_item_id, item.run_id, item.node_id,
@@ -10276,13 +10347,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           items,
         });
         const visible = local.filter((row) => isVisible(row.item));
-        const fork = inheritedRunFork(records.thread);
+        const fork = includeSideChatFork
+          ? records.thread.forkedFrom?.type === "run"
+            ? records.thread.forkedFrom
+            : null
+          : inheritedRunFork(records.thread);
         if (fork === null || seen.has(fork.threadId))
           return { records, threadIds: [threadId], local, visible };
         const source = yield* readTimelineIndex(
           fork.threadId,
           new Set([...seen, threadId]),
           includeAttempts,
+          includeSideChatFork,
         );
         const sourceRun = source.records.runs.find((run) => run.id === fork.runId);
         let inherited: Array<TimelineIndexRow> = [];
@@ -10557,15 +10633,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       threadId: ThreadId,
       includePersistentOutput = false,
       allowInherited = false,
+      bypassFullIndexCache = false,
     ) {
       // A read that only the full index can answer left it cached, and it answers faster than
       // a window. The key is the one `readSnapshotTimelineIndex` uses.
-      const cached = timelineIndexes.get(timelineIndexCacheKey(threadId, includePersistentOutput));
-      if (
-        cached !== undefined &&
-        (yield* latestThreadEventSequence(threadId, cached.index.threadIds)) === cached.sequence
-      )
-        return null;
+      if (!bypassFullIndexCache) {
+        const cached = timelineIndexes.get(
+          timelineIndexCacheKey(threadId, includePersistentOutput),
+        );
+        if (
+          cached !== undefined &&
+          (yield* latestThreadEventSequence(threadId, cached.index.threadIds)) === cached.sequence
+        )
+          return null;
+      }
       // Checked in SQL, so a fork loads no runs and no thread here before the full index does.
       if (!allowInherited) {
         const ownRowsOnly = yield* sql`
@@ -11966,7 +12047,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           Effect.gen(function* () {
             // With crossed bounds or a zero-size backward page the two flags use different cursors.
             const { afterPosition = -1, beforePosition } = options;
-            const local =
+            const prefixMode = options.prefixMode ?? "default";
+            const localEligible =
+              prefixMode !== "include_inherited" &&
               options.attachmentId === undefined &&
               Number.isSafeInteger(options.limit) &&
               options.limit >= 0 &&
@@ -11976,11 +12059,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 (options.limit > 0 &&
                   beforePosition > afterPosition &&
                   (beforePosition === Number.POSITIVE_INFINITY ||
-                    Number.isSafeInteger(beforePosition))))
-                ? yield* openLocalTimeline(threadId)
-                : null;
+                    Number.isSafeInteger(beforePosition))));
+            const local = localEligible
+              ? yield* openLocalTimeline(
+                  threadId,
+                  false,
+                  prefixMode === "local_only",
+                  prefixMode === "local_only",
+                )
+              : null;
             const whole = Effect.gen(function* () {
-              const index = yield* readSnapshotTimelineIndex(threadId, false);
+              const index =
+                prefixMode === "include_inherited"
+                  ? yield* readTimelineIndex(threadId, new Set(), false, true)
+                  : yield* readSnapshotTimelineIndex(threadId, false);
+              const baseVisible =
+                prefixMode === "local_only"
+                  ? index.visible.filter((row) => row.visibility === "local")
+                  : index.visible;
               const attachmentOwners =
                 options.attachmentId === undefined
                   ? undefined
@@ -11989,13 +12085,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           SELECT item.thread_id, item.turn_item_id
           FROM orchestration_v2_projection_turn_items AS item,
             json_each(item.payload_json, '$.attachments') AS attachment
-          WHERE item.thread_id IN ${sql.in([...new Set(index.visible.map((row) => row.sourceThreadId))])}
+          WHERE item.thread_id IN ${sql.in([...new Set(baseVisible.map((row) => row.sourceThreadId))])}
             AND item.type = 'user_message'
             AND json_extract(attachment.value, '$.id') = ${options.attachmentId}`).map(
                         (row) => `${row.thread_id}:${row.turn_item_id}`,
                       ),
                     );
-              const inView = index.visible
+              const inView = baseVisible
                 .map((row, position) => ({ ...row, position }))
                 .filter((row) =>
                   options.itemId === undefined
@@ -12022,7 +12118,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               const pageStart = page[0]?.position ?? (options.afterPosition ?? -1) + 1;
               return {
                 page,
-                totalItems: index.visible.length,
+                totalItems: baseVisible.length,
                 hasMore:
                   options.beforePosition === undefined
                     ? matching.length > page.length
@@ -14191,6 +14287,398 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
       );
 
+    const getForkPrefixInfo: NonNullable<ProjectionStoreV2Shape["getForkPrefixInfo"]> = (
+      threadId,
+    ) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const thread = yield* findThread(threadId);
+            if (thread === null || !isForkedThread(thread)) return null;
+            const parentThreadId = forkParentThreadId(thread);
+            if (parentThreadId === null) return null;
+            const forkedFromRunId = forkSourceRunId(thread);
+            const parentThread = yield* findThread(parentThreadId);
+            if (parentThread === null) {
+              return {
+                parentThreadId,
+                parentTitle: null,
+                parentDeleted: true,
+                forkedFromRunId,
+                forkedFromMessageId: null,
+                forkedFromPosition: null,
+                omittedPrefixItemCount: 0,
+              } satisfies ProjectionForkPrefixInfo;
+            }
+            if (forkedFromRunId === null) {
+              return {
+                parentThreadId,
+                parentTitle: parentThread.title,
+                parentDeleted: parentThread.deletedAt !== null,
+                forkedFromRunId: null,
+                forkedFromMessageId: null,
+                forkedFromPosition: null,
+                omittedPrefixItemCount: 0,
+              } satisfies ProjectionForkPrefixInfo;
+            }
+            const parentRecords = yield* getThreadRecords(parentThreadId, ["runs", "attempts"]);
+            const sourceRun = parentRecords.runs.find((run) => run.id === forkedFromRunId);
+            if (sourceRun === undefined) {
+              return {
+                parentThreadId,
+                parentTitle: parentThread.title,
+                parentDeleted: parentThread.deletedAt !== null,
+                forkedFromRunId,
+                forkedFromMessageId: null,
+                forkedFromPosition: null,
+                omittedPrefixItemCount: 0,
+              } satisfies ProjectionForkPrefixInfo;
+            }
+            const parentBaseRows = yield* sql<TimelineWindowBaseRow>`
+              SELECT item.rowid AS rowid, item.turn_item_id, item.run_id, item.node_id,
+                item.type, item.status, item.ordinal, 0 AS persistent_output
+              FROM orchestration_v2_projection_turn_items AS item
+              WHERE item.thread_id = ${parentThreadId} AND item.inline_work_output >= 0
+              ORDER BY item.ordinal ASC, item.turn_item_id ASC`;
+            const parentRunStatuses = new Map(
+              parentRecords.runs.map((run) => [String(run.id), run.status]),
+            );
+            const parentLocalItems = yield* hydrateTimelineIndexItems(
+              parentThreadId,
+              parentBaseRows,
+              {
+                includePersistentOutput: false,
+                preloadedRunStatuses: parentRunStatuses,
+                preloadedAttempts: parentRecords.attempts,
+              },
+            );
+            const isParentItemVisible = createOrchestrationV2TurnItemVisibility({
+              runs: parentRecords.runs,
+              attempts: parentRecords.attempts,
+              items: parentLocalItems,
+            });
+            const parentVisibleLocal = parentLocalItems.filter(isParentItemVisible);
+            const parentRunOrdinals = new Map(
+              parentRecords.runs.map((run) => [run.id, run.ordinal]),
+            );
+            let lastBoundaryPos = -1;
+            let lastBoundaryMessageId: MessageId | null = null;
+            let localMatchedCount = 0;
+            for (const [pos, item] of parentVisibleLocal.entries()) {
+              if (
+                !isTurnItemAtOrBeforeRun({
+                  historyOrigin: parentThread.historyOrigin,
+                  itemRunId: item.runId,
+                  runOrdinalById: parentRunOrdinals,
+                  sourceRunOrdinal: sourceRun.ordinal,
+                })
+              ) {
+                continue;
+              }
+              localMatchedCount += 1;
+              lastBoundaryPos = pos;
+              if (
+                (item.type === "user_message" || item.type === "assistant_message") &&
+                item.messageId !== undefined
+              ) {
+                lastBoundaryMessageId = item.messageId;
+              }
+            }
+            const needsInheritedWalk =
+              isForkedThread(parentThread) ||
+              parentThread.deletedAt !== null ||
+              parentRecords.runs.some(
+                (run) => run.status === "rolled_back" && run.ordinal <= sourceRun.ordinal,
+              );
+            const omittedPrefixItemCount = needsInheritedWalk
+              ? (yield* readTimelineIndex(threadId, new Set(), false, true)).visible.filter(
+                  (row) => row.visibility === "inherited" && row.item.type !== "fork",
+                ).length
+              : localMatchedCount;
+            return {
+              parentThreadId,
+              parentTitle: parentThread.title,
+              parentDeleted: parentThread.deletedAt !== null,
+              forkedFromRunId,
+              forkedFromMessageId: lastBoundaryMessageId,
+              forkedFromPosition: lastBoundaryPos >= 0 ? lastBoundaryPos : null,
+              omittedPrefixItemCount,
+            } satisfies ProjectionForkPrefixInfo;
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            isProjectionStoreThreadNotFoundError(cause) || isProjectionStoreReadError(cause)
+              ? cause
+              : new ProjectionStoreReadError({ threadId, cause }),
+          ),
+        );
+
+    const listChildForks: NonNullable<ProjectionStoreV2Shape["listChildForks"]> = (
+      parentThreadId,
+      options,
+    ) => {
+      const limit = Math.max(1, Math.min(100, options?.limit ?? 25));
+      const includeArchived = options?.includeArchived !== false;
+      return sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const matchingRows = yield* sql<{
+              readonly thread_id: string;
+              readonly title: string;
+              readonly forked_from_run_id: string | null;
+              readonly side_chat: number;
+            }>`
+              SELECT
+                t.thread_id,
+                t.title,
+                CASE WHEN json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+                  THEN json_extract(t.payload_json, '$.forkedFrom.runId') END AS forked_from_run_id,
+                CASE WHEN json_extract(t.payload_json, '$.lineage.sideChat') = 1 THEN 1 ELSE 0 END AS side_chat
+              FROM orchestration_v2_projection_threads t
+              WHERE t.deleted_at IS NULL
+                AND t.thread_id <> ${parentThreadId}
+                AND CASE WHEN json_valid(t.payload_json)
+                  THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END = (
+                  SELECT json_extract(member.payload_json, '$.lineage.rootThreadId')
+                  FROM orchestration_v2_projection_threads member
+                  WHERE member.thread_id = ${parentThreadId}
+                )
+                AND (
+                  (json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+                    AND json_extract(t.payload_json, '$.forkedFrom.threadId') = ${parentThreadId})
+                  OR (json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'fork'
+                    AND json_extract(t.payload_json, '$.lineage.parentThreadId') = ${parentThreadId})
+                )
+                ${includeArchived ? sql`` : sql`AND t.archived_at IS NULL`}
+              ORDER BY t.updated_at DESC, t.created_at DESC, t.thread_id DESC
+            `;
+            const totalCount = matchingRows.length;
+            if (totalCount === 0) {
+              return {
+                selectedRows: [] as typeof matchingRows,
+                totalCount: 0,
+                shellRows: null,
+                localCounts: [] as ReadonlyArray<ShellItemCountRow>,
+                scheduledThreadIds: [] as ReadonlyArray<{ readonly thread_id: string }>,
+              };
+            }
+            const selectedRows = matchingRows.slice(0, limit);
+            const selectedIds = selectedRows.map((row) => ThreadId.make(row.thread_id));
+            const [shellRows, localCounts, scheduledThreadIds] = yield* Effect.all([
+              selectShellThreadRows(undefined, { threadIds: selectedIds }).pipe(
+                Effect.flatMap(readShellRows),
+              ),
+              selectShellItemCounts(selectedIds),
+              sql<{ readonly thread_id: string }>`
+                SELECT DISTINCT m.thread_id
+                FROM orchestration_v2_projection_messages m
+                WHERE m.thread_id IN (SELECT value FROM json_each(${encodeIdList(selectedIds)}))
+                  AND m.role = 'user'
+                  AND json_extract(m.payload_json, '$.scheduledTaskId') IS NOT NULL
+              `,
+            ]);
+            return { selectedRows, totalCount, shellRows, localCounts, scheduledThreadIds };
+          }),
+        )
+        .pipe(
+          Effect.flatMap(
+            ({ selectedRows, totalCount, shellRows, localCounts, scheduledThreadIds }) =>
+              Effect.gen(function* () {
+                if (totalCount === 0 || shellRows === null) {
+                  return { forks: [], totalCount: 0 } satisfies ProjectionChildForksResult;
+                }
+                const shells = yield* decodeShells(shellRows);
+                const shellById = new Map(shells.map((shell) => [shell.id, shell]));
+                const localCountById = new Map(
+                  localCounts.map((row) => [ThreadId.make(row.thread_id), row.item_count]),
+                );
+                const scheduledIds = new Set(scheduledThreadIds.map((row) => row.thread_id));
+                const forks: Array<ProjectionChildForkEntry> = [];
+                for (const row of selectedRows) {
+                  const threadId = ThreadId.make(row.thread_id);
+                  const shell = shellById.get(threadId);
+                  if (shell === undefined) continue;
+                  forks.push({
+                    shell,
+                    kind: classifyChildForkKind({
+                      threadId,
+                      title: shell.title,
+                      sideChat: row.side_chat === 1 || shell.lineage.sideChat === true,
+                      hasScheduledTaskMessage: scheduledIds.has(row.thread_id),
+                    }),
+                    forkedFromRunId:
+                      row.forked_from_run_id === null ? null : RunId.make(row.forked_from_run_id),
+                    localItemCount: Math.max(0, localCountById.get(threadId) ?? 0),
+                  });
+                }
+                return { forks, totalCount } satisfies ProjectionChildForksResult;
+              }),
+          ),
+          Effect.mapError((cause) =>
+            isProjectionStoreThreadNotFoundError(cause) || isProjectionStoreReadError(cause)
+              ? cause
+              : new ProjectionStoreReadError({ threadId: parentThreadId, cause }),
+          ),
+        );
+    };
+
+    const compactEphemeralForkHandoffs: NonNullable<
+      ProjectionStoreV2Shape["compactEphemeralForkHandoffs"]
+    > = (options) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const candidates = yield* sql<{
+              readonly context_handoff_id: string;
+              readonly thread_id: string;
+              readonly handoff_payload_json: string;
+              readonly thread_payload_json: string;
+              readonly has_scheduled_task: number;
+            }>`
+              SELECT
+                h.context_handoff_id,
+                h.thread_id,
+                h.payload_json AS handoff_payload_json,
+                t.payload_json AS thread_payload_json,
+                EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_messages m
+                  WHERE m.thread_id = t.thread_id
+                    AND m.role = 'user'
+                    AND json_extract(m.payload_json, '$.scheduledTaskId') IS NOT NULL
+                ) AS has_scheduled_task
+              FROM orchestration_v2_projection_context_handoffs h
+              JOIN orchestration_v2_projection_threads t ON t.thread_id = h.thread_id
+              WHERE t.deleted_at IS NULL
+                ${options?.threadId === undefined ? sql`` : sql`AND t.thread_id = ${options.threadId}`}
+                AND (
+                  t.archived_at IS NOT NULL
+                  OR json_extract(t.payload_json, '$.settledOverride') = 'settled'
+                  OR json_extract(t.payload_json, '$.settledAt') IS NOT NULL
+                )
+                AND (
+                  json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'fork'
+                  OR json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+                )
+                AND (
+                  h.strategy = 'full_thread_summary'
+                  OR (
+                    h.strategy = 'manual_context'
+                    AND json_extract(h.payload_json, '$.transferId') IS NOT NULL
+                  )
+                )
+                AND json_extract(h.payload_json, '$.compactedPrefixPointer') IS NOT 1
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs r
+                  WHERE r.thread_id = t.thread_id
+                    AND r.status IN ('preparing', 'queued', 'starting', 'running', 'waiting')
+                )
+            `;
+            if (candidates.length === 0) {
+              return {
+                compactedHandoffCount: 0,
+                compactedTurnItemCount: 0,
+                compactedThreadCount: 0,
+                bytesSaved: 0,
+              } satisfies ProjectionEphemeralForkCompactionResult;
+            }
+            const now = yield* DateTime.now;
+            const nowIso = DateTime.formatIso(now);
+            let compactedHandoffCount = 0;
+            let compactedTurnItemCount = 0;
+            let bytesSaved = 0;
+            const compactedThreads = new Set<ThreadId>();
+            const decodedThreads = new Map<ThreadId, OrchestrationV2AppThread>();
+            for (const row of candidates) {
+              const threadId = ThreadId.make(row.thread_id);
+              let thread = decodedThreads.get(threadId);
+              if (thread === undefined) {
+                thread = yield* decodeThreadPayload(row.thread_payload_json);
+                decodedThreads.set(threadId, thread);
+              }
+              if (
+                !isEphemeralForkThread(thread, row.has_scheduled_task === 1) ||
+                !isSettledOrArchivedThread(thread)
+              ) {
+                continue;
+              }
+              const handoff = yield* decodeContextHandoffPayload(row.handoff_payload_json);
+              if (!isRedundantForkPrefixHandoff(handoff)) continue;
+              const sourceThreadId = forkParentThreadId(thread);
+              const sourceRunId = forkSourceRunId(thread);
+              const compacted = compactForkPrefixHandoff(handoff, {
+                sourceThreadId,
+                sourceRunId,
+                updatedAt: now,
+              });
+              const compactedJson = yield* encodeContextHandoffPayload(compacted);
+              yield* sql`
+                UPDATE orchestration_v2_projection_context_handoffs
+                SET updated_at = ${nowIso},
+                    payload_json = ${compactedJson}
+                WHERE context_handoff_id = ${handoff.id}
+                  AND json_extract(payload_json, '$.compactedPrefixPointer') IS NOT 1
+              `;
+              compactedHandoffCount += 1;
+              compactedThreads.add(threadId);
+              bytesSaved += Math.max(
+                0,
+                Buffer.byteLength(row.handoff_payload_json, "utf8") -
+                  Buffer.byteLength(compactedJson, "utf8"),
+              );
+              const turnItemRows = yield* sql<{
+                readonly turn_item_id: string;
+                readonly payload_json: string;
+              }>`
+                SELECT turn_item_id, payload_json
+                FROM orchestration_v2_projection_turn_items
+                WHERE thread_id = ${threadId}
+                  AND type = 'handoff'
+                  AND json_extract(payload_json, '$.contextHandoffId') = ${handoff.id}
+              `;
+              for (const itemRow of turnItemRows) {
+                const decodedItem = yield* decodeTurnItemPayload(itemRow.payload_json);
+                if (decodedItem.type !== "handoff") continue;
+                const compactedItem = compactForkPrefixHandoffTurnItem(decodedItem, {
+                  sourceThreadId,
+                  sourceRunId,
+                  updatedAt: now,
+                });
+                const compactedItemJson = yield* encodeTurnItemPayload(compactedItem);
+                if (compactedItemJson === itemRow.payload_json) continue;
+                yield* sql`
+                  UPDATE orchestration_v2_projection_turn_items
+                  SET updated_at = ${nowIso},
+                      payload_json = ${compactedItemJson}
+                  WHERE turn_item_id = ${decodedItem.id}
+                `;
+                compactedTurnItemCount += 1;
+                bytesSaved += Math.max(
+                  0,
+                  Buffer.byteLength(itemRow.payload_json, "utf8") -
+                    Buffer.byteLength(compactedItemJson, "utf8"),
+                );
+              }
+            }
+            return {
+              compactedHandoffCount,
+              compactedTurnItemCount,
+              compactedThreadCount: compactedThreads.size,
+              bytesSaved,
+            } satisfies ProjectionEphemeralForkCompactionResult;
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            isProjectionStoreThreadNotFoundError(cause) || isProjectionStoreReadError(cause)
+              ? cause
+              : new ProjectionStoreReadError({
+                  threadId: options?.threadId ?? ThreadId.make("ephemeral-fork-compaction"),
+                  cause,
+                }),
+          ),
+        );
+
     const getCheckpointScopeCwds: ProjectionStoreV2Shape["getCheckpointScopeCwds"] = () =>
       sql<{ readonly thread_id: ThreadId; readonly cwd: string }>`
         SELECT thread_id, json_extract(payload_json, '$.cwd') AS cwd
@@ -14337,6 +14825,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadSnapshot: readOnReader(getThreadSnapshot),
       getThreadSnapshotWindow: readOnReader(getThreadSnapshotWindow),
       getTimelinePage: readOnReader(getTimelinePage),
+      getForkPrefixInfo: readOnReader(getForkPrefixInfo),
+      listChildForks: readOnReader(listChildForks),
+      compactEphemeralForkHandoffs,
       getThreadHistoryPage: readOnReader(getThreadHistoryPage),
       searchThread: readOnReader(searchThread),
       searchThreadStream,

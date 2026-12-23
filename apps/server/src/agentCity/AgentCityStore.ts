@@ -237,6 +237,8 @@ function mapMailboxSummaryRow(row: MailboxRow): MailboxSummaryEntry {
       row.redirected_to_thread_id === null ? null : ThreadId.make(row.redirected_to_thread_id),
     escalatedThreadId:
       row.escalated_thread_id === null ? null : ThreadId.make(row.escalated_thread_id),
+    triageForkThreadId:
+      row.triage_fork_thread_id === null ? null : ThreadId.make(row.triage_fork_thread_id),
     reAuditCount: NonNegativeInt.make(Math.max(0, Number(row.re_audit_count ?? 0))),
     createdAt: IsoDateTime.make(row.created_at),
   };

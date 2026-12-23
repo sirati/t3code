@@ -99,7 +99,7 @@ export const layer = McpToolAccess.toLayer(AgentCityToolkit, {
         if (input.action === "read") {
           if (input.messageId === undefined) return yield* missingField("messageId");
           const message = yield* service
-            .readMailboxMessage(input.messageId)
+            .readMailboxMessage(input.messageId, { environmentId: scope.environmentId })
             .pipe(Effect.mapError(mapCityError));
           return { message };
         }
@@ -136,24 +136,30 @@ export const layer = McpToolAccess.toLayer(AgentCityToolkit, {
         if (input.action === "search" || (input.action === "list" && input.query !== undefined)) {
           if (input.query === undefined) return yield* missingField("query");
           return yield* service
-            .searchMailboxMessages({
-              query: input.query,
-              ...(cityId === undefined ? {} : { cityId }),
-              ...(postboxId === undefined ? {} : { postboxId }),
-              ...(toThreadId === undefined ? {} : { toThreadId }),
-              ...(limit === undefined ? {} : { limit }),
-            })
+            .searchMailboxMessages(
+              {
+                query: input.query,
+                ...(cityId === undefined ? {} : { cityId }),
+                ...(postboxId === undefined ? {} : { postboxId }),
+                ...(toThreadId === undefined ? {} : { toThreadId }),
+                ...(limit === undefined ? {} : { limit }),
+              },
+              { environmentId: scope.environmentId },
+            )
             .pipe(Effect.mapError(mapCityError));
         }
 
         // Browsing/listing mail without a search query returns ONLY compact summaries + metadata.
         const messages = yield* service
-          .browseMailboxMessages({
-            ...(cityId === undefined ? {} : { cityId }),
-            ...(postboxId === undefined ? {} : { postboxId }),
-            ...(toThreadId === undefined ? {} : { toThreadId }),
-            ...(limit === undefined ? {} : { limit }),
-          })
+          .browseMailboxMessages(
+            {
+              ...(cityId === undefined ? {} : { cityId }),
+              ...(postboxId === undefined ? {} : { postboxId }),
+              ...(toThreadId === undefined ? {} : { toThreadId }),
+              ...(limit === undefined ? {} : { limit }),
+            },
+            { environmentId: scope.environmentId },
+          )
           .pipe(Effect.mapError(mapCityError));
         return { messages };
       }),

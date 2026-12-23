@@ -45,6 +45,7 @@ import {
   ThreadSearchPullRequestNumber,
 } from "./ThreadStatusIndicators";
 import { threadOpens } from "~/state/threadOpens";
+import { isActiveThreadViewMailboxMode } from "~/state/threadViews";
 
 type PaletteProviderEntry = Pick<
   ProviderInstanceEntry,
@@ -245,7 +246,8 @@ export function useCommandPaletteThreadItems(input: {
       threadSearchQuery.trim().length > 0 &&
       !threadSearchQuery.startsWith(">") &&
       thread.lastVisitedAt !== undefined &&
-      !isOpen
+      !isOpen &&
+      !isActiveThreadViewMailboxMode()
     ) {
       void visitThread({
         environmentId: thread.environmentId,

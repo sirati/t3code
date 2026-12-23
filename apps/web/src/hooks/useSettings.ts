@@ -69,13 +69,13 @@ let deferredClientSettingsPatchCount = 0;
 let unsubscribeOtherTabClientSettings: (() => void) | null = null;
 
 function emitClientSettingsChange() {
-  for (const listener of clientSettingsListeners) {
+  for (const listener of Array.from(clientSettingsListeners)) {
     listener();
   }
 }
 
 function emitClientSettingsHydrationChange() {
-  for (const listener of clientSettingsHydrationListeners) {
+  for (const listener of Array.from(clientSettingsHydrationListeners)) {
     listener();
   }
 }

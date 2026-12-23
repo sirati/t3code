@@ -80,6 +80,14 @@ import {
   McpServerProjectOverrides,
   McpServers,
 } from "./agentTools.ts";
+import {
+  DEFAULT_THREAD_VIEW_ID,
+  MailboxQueueDeferrals,
+  type MailboxQueueDeferral,
+  ThreadViewId,
+  ThreadViews,
+  type ThreadView,
+} from "./threadViews.ts";
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
@@ -624,6 +632,9 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   sidebarThreadSortOrder: SidebarThreadSortOrder.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_THREAD_SORT_ORDER)),
+  ),
+  activeThreadViewId: ThreadViewId.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_THREAD_VIEW_ID)),
   ),
   timestampFormat: TimestampFormat.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_TIMESTAMP_FORMAT)),
@@ -1774,6 +1785,14 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Skill names hidden from every agent on this environment. */
   disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** User-defined sidebar/mobile thread views synced across clients. */
+  threadViews: ThreadViews.pipe(
+    Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<ThreadView>)),
+  ),
+  /** Mailbox queue deferrals shared across views and synced across clients. */
+  mailboxQueueDeferrals: MailboxQueueDeferrals.pipe(
+    Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<MailboxQueueDeferral>)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2500,6 +2519,8 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({ projectId: ProjectId, name: McpServerName }),
   ),
   disabledSkills: Schema.optionalKey(DisabledSkills),
+  threadViews: Schema.optionalKey(ThreadViews),
+  mailboxQueueDeferrals: Schema.optionalKey(MailboxQueueDeferrals),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

@@ -1,9 +1,14 @@
 import { selectedNavigationTab, visibleNavigationTabs } from "./navigation-tab-order";
 import { requireNativeView } from "expo";
+import { useRef } from "react";
 import { View, useWindowDimensions, type NativeSyntheticEvent, type ViewProps } from "react-native";
+import { GestureDetector } from "react-native-gesture-handler";
 import { useControlTheme } from "../../../components/ui/useControlTheme";
 import { nativeSidebarColumnWidth } from "../../../lib/layout";
 import { useDeviceType } from "../../../native/native-layout-metrics";
+import { openThreadViewSwitcher } from "../../../state/threadViews";
+import { isTouchInsideTabSlot } from "./mobileTabLongPress";
+import { useTabSlotLongPressGesture } from "./useTabSlotLongPressGesture";
 import { useNavigationTabOrder, useHiddenNavigationTabs } from "./navigation-tabs";
 import { useWorkspaceTabs } from "./WorkspaceTabsContext";
 import { useSelectWorkspaceTab } from "./useSelectWorkspaceTab";
@@ -56,46 +61,73 @@ export function WorkspaceTabDock(props: { readonly placement: "column" | "window
           : windowWidth;
   // UIKit loses accessible names when updating nil-titled items in place.
   const tabBarKey = tabs.join(":");
+  const barSizeRef = useRef({ width: 0, height: 0 });
+  const showsCompose = onCompose !== undefined;
+  const chatsLongPressGesture = useTabSlotLongPressGesture((x, y) => {
+    const { width, height } = barSizeRef.current;
+    if (
+      isTouchInsideTabSlot({
+        x,
+        y,
+        containerWidth: width,
+        containerHeight: height,
+        tabs,
+        targetTab: "threads",
+        trailingInset: showsCompose ? 64 : 0,
+      })
+    ) {
+      openThreadViewSwitcher();
+    }
+  });
   return (
-    <View
-      pointerEvents="box-none"
-      style={{
-        position: "absolute",
-        left: 0,
-        bottom: 0,
-        height: 128,
-        ...(width === undefined ? { right: 0 } : { width }),
-      }}
-    >
-      <NativeSidebarTabBar
-        key={tabBarKey}
-        tabs={tabs}
-        selectedTab={selectedNavigationTab(
-          order,
-          workspace.state.selectedTab,
-          workspace.settingsOpen,
-          hidden,
-        )}
-        selectedColor={colors["--color-primary"]}
-        appearance={colorScheme}
-        showsCompose={onCompose !== undefined}
-        composeLabel={compose?.label ?? ""}
-        compact={compact}
-        onCompose={() => onCompose?.()}
-        onSelectionChange={({ nativeEvent }) => {
-          const tab = tabs.find((candidate) => candidate === nativeEvent.tab);
-          if (tab) selectTab(tab);
+    <GestureDetector gesture={chatsLongPressGesture}>
+      <View
+        collapsable={false}
+        pointerEvents="box-none"
+        onLayout={(event) => {
+          barSizeRef.current = {
+            width: event.nativeEvent.layout.width,
+            height: event.nativeEvent.layout.height,
+          };
         }}
-        // Keep the host stable while UIKit updates the bars' intrinsic size and safe area together.
         style={{
           position: "absolute",
+          left: 0,
           bottom: 0,
-          left: compact ? 8 : 0,
-          maxWidth: layout.variant === "medium" && !sidebarCompose ? 280 : undefined,
-          right: compact ? 12 + (onCompose ? 0 : 64) : sidebarCompose && !onCompose ? 74 : 0,
           height: 128,
+          ...(width === undefined ? { right: 0 } : { width }),
         }}
-      />
-    </View>
+      >
+        <NativeSidebarTabBar
+          key={tabBarKey}
+          tabs={tabs}
+          selectedTab={selectedNavigationTab(
+            order,
+            workspace.state.selectedTab,
+            workspace.settingsOpen,
+            hidden,
+          )}
+          selectedColor={colors["--color-primary"]}
+          appearance={colorScheme}
+          showsCompose={onCompose !== undefined}
+          composeLabel={compose?.label ?? ""}
+          compact={compact}
+          onCompose={() => onCompose?.()}
+          onSelectionChange={({ nativeEvent }) => {
+            const tab = tabs.find((candidate) => candidate === nativeEvent.tab);
+            if (tab) selectTab(tab);
+          }}
+          // Keep the host stable while UIKit updates the bars' intrinsic size and safe area together.
+          style={{
+            position: "absolute",
+            bottom: 0,
+            left: compact ? 8 : 0,
+            maxWidth: layout.variant === "medium" && !sidebarCompose ? 280 : undefined,
+            right: compact ? 12 + (onCompose ? 0 : 64) : sidebarCompose && !onCompose ? 74 : 0,
+            height: 128,
+          }}
+        />
+      </View>
+    </GestureDetector>
   );
 }

@@ -78,7 +78,11 @@ import {
   encodeComposerContextFragment,
 } from "@t3tools/shared/composerContextClipboard";
 import { newMessageId, newThreadId } from "~/lib/utils";
-import { planAdvanceToNextThread } from "../../advanceToNextThread";
+import { planAdvanceToNextMailboxThread, planAdvanceToNextThread } from "../../advanceToNextThread";
+import {
+  clearMailboxDeferralImperative,
+  isActiveThreadViewMailboxMode,
+} from "../../state/threadViews";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -1635,8 +1639,15 @@ export function useComposerSend(input: ComposerSendInput) {
     }
 
     // Snapshot the next thread now; starting a turn can move this thread in the list.
+    const mailboxAutoAdvance =
+      !isLocalDraftThread && isActiveThreadViewMailboxMode()
+        ? (planAdvanceToNextMailboxThread(scopeThreadRef(environmentId, threadIdForSend)) ??
+          (() => {
+            void navigate({ to: "/" });
+          }))
+        : null;
     const advanceToNextThread =
-      submissionIntent === "next" && !isLocalDraftThread
+      mailboxAutoAdvance === null && submissionIntent === "next" && !isLocalDraftThread
         ? (planAdvanceToNextThread(scopeThreadRef(environmentId, threadIdForSend)) ??
           handleNewThreadInActiveProject)
         : null;
@@ -1749,6 +1760,12 @@ export function useComposerSend(input: ComposerSendInput) {
         },
       });
       const startPromise = finishProjectCheck ? launch.finally(finishProjectCheck) : launch;
+      if (!isLocalDraftThread) {
+        clearMailboxDeferralImperative(routeThreadKey);
+      }
+      if (mailboxAutoAdvance !== null) {
+        mailboxAutoAdvance();
+      }
       if (backgroundThreadRef) {
         try {
           backgroundDraftOpened = Boolean(

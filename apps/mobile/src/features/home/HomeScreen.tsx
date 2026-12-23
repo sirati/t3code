@@ -1,5 +1,15 @@
 import { createListedThreadGroupsCache } from "@t3tools/client-runtime/state/thread-groups";
-import { threadGroupHeadingPermissions } from "@t3tools/client-runtime/state/thread-list";
+import {
+  isThreadHiddenInView,
+  isThreadInMailQueue,
+  resolveEffectiveWorkingVisibility,
+  resolveNextMailboxThread,
+  threadGroupHeadingPermissions,
+  threadViewHiddenKeysSet,
+  threadViewProjectKeysSet,
+} from "@t3tools/client-runtime/state/thread-list";
+import { registerMobileMailboxAdvance, useMobileThreadViews } from "../../state/threadViews";
+import { useStableCallback } from "../../lib/useStableCallback";
 import { useGT, useMessages } from "gt-react-native";
 
 import { useContentTopInset } from "../../components/ui/useBarInset";
@@ -19,7 +29,7 @@ import {
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import type { ThreadSelectionState } from "@t3tools/client-runtime/state/thread-selection";
-import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import {
   use,
@@ -88,6 +98,8 @@ import { useThreadRowLayout, useThreadSwipes } from "../threads/thread-row-layou
 import {
   renderThreadListProjectFolderRow,
   ThreadListGroupHeader,
+  ThreadListHiddenShelfHeader,
+  ThreadListNotSettledShelfHeader,
   ThreadListPendingRow,
   ThreadListRow,
   ThreadListSettledShelfHeader,
@@ -480,8 +492,10 @@ export function HomeScreen(props: HomeScreenProps) {
     loaded: shelfPreferencesLoaded,
     settledShelfExpanded,
     snoozedShelfExpanded,
-    workingShelfEnabled,
+    workingShelfEnabled: globalWorkingShelfEnabled,
     workingShelfExpanded,
+    notSettledShelfExpanded,
+    hiddenShelfExpanded,
     boringSidebarEnabled,
     collapsedProjectFolderKeys,
     toggledGroupKeys,
@@ -489,8 +503,43 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
+    toggleNotSettledShelf,
+    toggleHiddenShelf,
     toggleProjectFolder,
   } = useThreadListShelfPreferences();
+  const {
+    activeView: activeThreadView,
+    isDefaultView: isDefaultThreadView,
+    isMailboxMode: isMailboxViewMode,
+    mailboxQueueDeferrals,
+    setThreadHidden: setThreadHiddenInView,
+  } = useMobileThreadViews();
+  const effectiveWorkingVisibility = resolveEffectiveWorkingVisibility(
+    activeThreadView,
+    globalWorkingShelfEnabled,
+  );
+  const workingShelfEnabled = isMailboxViewMode || effectiveWorkingVisibility !== "inline";
+  const hideWorkingShelf = effectiveWorkingVisibility === "hidden";
+  const hiddenThreadKeys = useMemo(
+    () => threadViewHiddenKeysSet(activeThreadView),
+    [activeThreadView],
+  );
+  const viewProjectRefs = useMemo(() => {
+    const keys = !isDefaultThreadView ? threadViewProjectKeysSet(activeThreadView) : null;
+    if (keys === null) return null;
+    return [...keys].flatMap((entry) => {
+      const separator = entry.indexOf(":");
+      if (separator <= 0 || separator >= entry.length - 1) return [];
+      return [
+        {
+          environmentId: EnvironmentId.make(entry.slice(0, separator)),
+          projectId: ProjectId.make(entry.slice(separator + 1)),
+        },
+      ];
+    });
+  }, [activeThreadView, isDefaultThreadView]);
+  const effectiveProjectRefs =
+    viewProjectRefs ?? (scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs);
   const [readListedThreadGroups] = useState(createListedThreadGroupsCache);
   const listedThreadGroups = readListedThreadGroups(props.threads);
   const {
@@ -500,7 +549,7 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleShowAll: toggleProjectFolderShowAll,
     resolveNewThreadProject,
   } = useThreadListProjectFolders({
-    enabled: boringSidebarEnabled,
+    enabled: boringSidebarEnabled && !isMailboxViewMode,
     projectScopes,
     threads: props.threads,
     filterScope: scopedProjectGroup,
@@ -539,7 +588,7 @@ export function HomeScreen(props: HomeScreenProps) {
     threads: props.threads,
     pendingTasks: props.pendingTasks,
     environmentId: props.selectedEnvironmentId,
-    projectRefs: scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs,
+    projectRefs: effectiveProjectRefs,
     searchQuery: props.searchQuery,
     searchMatches: threadSearchMatchByKey,
     projectTitleByKey: searchProjectTitleByKey,
@@ -556,6 +605,13 @@ export function HomeScreen(props: HomeScreenProps) {
     shelfPreferencesLoaded,
     workingShelfEnabled,
     workingShelfExpanded,
+    hideWorkingShelf,
+    mailboxMode: isMailboxViewMode,
+    hiddenThreadKeys,
+    mailboxQueueDeferrals,
+    pinnedBehavior: activeThreadView.pinnedBehavior,
+    notSettledShelfExpanded,
+    hiddenShelfExpanded,
     projectFolders,
     snoozedShelfExpanded,
     settledShelfExpanded,
@@ -565,6 +621,41 @@ export function HomeScreen(props: HomeScreenProps) {
   // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
   // props object, which is new on every render of Home's parent.
   const { onSelectThread, onNewThreadInProject } = props;
+  const mailboxQueueThreads = useMemo(() => {
+    if (!isMailboxViewMode) return [];
+    const deferralByKey =
+      mailboxQueueDeferrals.length > 0
+        ? new Map(mailboxQueueDeferrals.map((entry) => [entry.threadKey, entry]))
+        : null;
+    return threadListLayout.items
+      .filter((item) => {
+        if (item.variant !== "card" || item.snoozed) return false;
+        const key = scopedThreadKey(item.thread.environmentId, item.thread.id);
+        return isThreadInMailQueue(item.thread, { now, deferral: deferralByKey?.get(key) });
+      })
+      .map((item) => item.thread);
+  }, [isMailboxViewMode, mailboxQueueDeferrals, now, threadListLayout.items]);
+  const planMobileMailboxAdvanceStable = useStableCallback(
+    (threadRef: {
+      readonly environmentId: EnvironmentId;
+      readonly threadId: EnvironmentThreadShell["id"];
+    }) => {
+      const currentKey = scopedThreadKey(threadRef.environmentId, threadRef.threadId);
+      const nextThread = resolveNextMailboxThread(mailboxQueueThreads, currentKey);
+      return () => {
+        if (nextThread) {
+          onSelectThread(nextThread);
+          return true;
+        }
+        return false;
+      };
+    },
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the active mailbox queue order for ThreadDetailScreen send auto-advance
+  useEffect(
+    () => registerMobileMailboxAdvance(planMobileMailboxAdvanceStable),
+    [planMobileMailboxAdvanceStable],
+  );
   // A row listed for a message match opens the thread at that message, by
   // tap or by shortcut.
   const selectThread = (thread: EnvironmentThreadShell) => {
@@ -762,6 +853,17 @@ export function HomeScreen(props: HomeScreenProps) {
         />
       );
     }
+    if (item.type === "list-not-settled-shelf") {
+      return (
+        <ThreadListNotSettledShelfHeader
+          count={item.count}
+          disabled={item.disabled}
+          expanded={item.expanded}
+          onToggle={toggleNotSettledShelf}
+          pane={sidebarSurface ? "sidebar" : "screen"}
+        />
+      );
+    }
     if (item.type === "list-snoozed-shelf") {
       return (
         <ThreadListSnoozedShelfHeader
@@ -780,6 +882,17 @@ export function HomeScreen(props: HomeScreenProps) {
           disabled={item.disabled}
           expanded={item.expanded}
           onToggle={toggleSettledShelf}
+          pane={sidebarSurface ? "sidebar" : "screen"}
+        />
+      );
+    }
+    if (item.type === "list-hidden-shelf") {
+      return (
+        <ThreadListHiddenShelfHeader
+          count={item.count}
+          disabled={item.disabled}
+          expanded={item.expanded}
+          onToggle={toggleHiddenShelf}
           pane={sidebarSurface ? "sidebar" : "screen"}
         />
       );
@@ -864,6 +977,14 @@ export function HomeScreen(props: HomeScreenProps) {
         onUnsettleThread={handleUnsettleThread}
         onPinThread={handlePinThread}
         onUnpinThread={handleUnpinThread}
+        isHiddenInView={isThreadHiddenInView(activeThreadView, threadKey)}
+        onToggleHideFromView={(targetThread, hidden) => {
+          setThreadHiddenInView(
+            activeThreadView.id,
+            scopedThreadKey(targetThread.environmentId, targetThread.id),
+            hidden,
+          );
+        }}
         onSetThreadAutoSettle={handleSetThreadAutoSettle}
         onMoveThread={handleMoveThread}
         onSwipeableClose={handleSwipeableClose}

@@ -208,6 +208,7 @@ import {
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { backgroundWorkNotification } from "@t3tools/provider-core/server/notification";
 import {
+  classifyUsageLimitText,
   makeProviderFailure,
   proxyRecoveryIdFromText,
   makeProviderFailureTurnItem,
@@ -480,6 +481,78 @@ function isCodexGoalsUnsupportedError(error: unknown): boolean {
         (error.errorMessage === "goals feature is disabled" ||
           error.errorMessage.startsWith("Invalid request: unknown variant"))))
   );
+}
+
+const CODEX_RESUME_AUTH_ERROR_PATTERN =
+  /\b(?:unauthorized|unauthenticated|authentication (?:required|failed|expired)|sign in|login required|not logged in|invalid api key|status\s*[:(]?\s*401\b)\b/iu;
+const CODEX_RESUME_MISSING_PATTERN =
+  /^thread not found\b|\bno rollout found\b|\b(?:thread|session|rollout)\b[^\n]{0,80}\b(?:not found|does not exist|missing|deleted|expired|removed)\b/iu;
+const CODEX_RESUME_CORRUPTED_PATTERN =
+  /\b(?:corrupt(?:ed)?|malformed|unreadable|invalid (?:rollout|session|thread|history))\b/iu;
+
+function classifyCodexResumeError(
+  cause: unknown,
+  now: DateTime.Utc,
+  zone: DateTime.TimeZone,
+): {
+  readonly nativeSessionUnusable?: ProviderAdapter.ProviderAdapterNativeSessionUnusableReason;
+  readonly requiresSignIn?: true;
+  readonly failure?: OrchestrationV2ProviderFailure;
+} {
+  if (isCodexAppServerRequestError(cause)) {
+    const managed = classifyCodexManagedError(cause.errorMessage);
+    if (managed?.usageLimit) {
+      return {
+        failure: makeProviderFailure({
+          class: "usage_limit",
+          message: managed.message,
+          code: managed.code,
+          retryable: true,
+        }),
+      };
+    }
+    const usageLimit = classifyUsageLimitText(cause.errorMessage, { now });
+    if (usageLimit !== undefined) {
+      const resetAt =
+        usageLimit.resetAt ?? codexMessageResetAt(cause.errorMessage, now, zone) ?? undefined;
+      return {
+        failure:
+          resetAt === undefined
+            ? usageLimit
+            : makeProviderFailure({
+                class: "usage_limit",
+                message: usageLimit.message,
+                code: usageLimit.code,
+                retryable: true,
+                resetAt,
+                proxyRecoveryId: usageLimit.proxyRecoveryId,
+              }),
+      };
+    }
+    if (CODEX_RESUME_AUTH_ERROR_PATTERN.test(cause.errorMessage)) {
+      return { requiresSignIn: true };
+    }
+    if (
+      (cause.method === "thread/resume" || cause.method === "thread/unarchive") &&
+      (isCodexThreadNotFoundError(cause) || CODEX_RESUME_MISSING_PATTERN.test(cause.errorMessage))
+    ) {
+      return { nativeSessionUnusable: "missing" };
+    }
+    if (
+      (cause.method === "thread/resume" || cause.method === "thread/unarchive") &&
+      CODEX_RESUME_CORRUPTED_PATTERN.test(cause.errorMessage)
+    ) {
+      return { nativeSessionUnusable: "corrupted" };
+    }
+    return {};
+  }
+  const text = cause instanceof Error ? cause.message : undefined;
+  if (text !== undefined) {
+    const usageLimit = classifyUsageLimitText(text, { now });
+    if (usageLimit !== undefined) return { failure: usageLimit };
+    if (CODEX_RESUME_AUTH_ERROR_PATTERN.test(text)) return { requiresSignIn: true };
+  }
+  return {};
 }
 
 function isCodexThreadNotFoundError(error: unknown): boolean {
@@ -10527,10 +10600,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   }),
               ),
             ),
-          resumeThread: Effect.fn("CodexAdapter.resumeThread")(
-            function* (threadInput) {
+          resumeThread: Effect.fn("CodexAdapter.resumeThread")(function* (threadInput) {
+            let missingNativeId = false;
+            return yield* Effect.gen(function* () {
               yield* rejectIfRetired;
-              const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
+              const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread).pipe(
+                Effect.tapError(() =>
+                  Effect.sync(() => {
+                    missingNativeId = true;
+                  }),
+                ),
+              );
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
               const threadConfig = yield* readThreadConfig(
@@ -10625,26 +10705,36 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* releaseGoalUpdates(nativeThreadId);
               sessionKeeper?.releaseIdleReattach?.(input.providerSessionId);
               return rootProviderThreads.get(nativeThreadId) ?? resumed;
-            },
-            (effect, threadInput) =>
-              effect.pipe(
-                Effect.mapError((cause) =>
-                  isCodexActiveWriterError(cause)
-                    ? new ProviderAdapter.ProviderAdapterThreadInUseError({
-                        driver: CODEX_PROVIDER,
-                        providerThreadId: threadInput.providerThread.id,
-                        detail: CODEX_THREAD_IN_USE_MESSAGE,
-                        cause,
-                      })
-                    : new ProviderAdapter.ProviderAdapterResumeThreadError({
-                        driver: CODEX_PROVIDER,
-                        providerSessionId: input.providerSessionId,
-                        providerThreadId: threadInput.providerThread.id,
-                        cause,
-                      }),
-                ),
+            }).pipe(
+              Effect.catch((cause) =>
+                Effect.gen(function* () {
+                  if (isCodexActiveWriterError(cause)) {
+                    return yield* new ProviderAdapter.ProviderAdapterThreadInUseError({
+                      driver: CODEX_PROVIDER,
+                      providerThreadId: threadInput.providerThread.id,
+                      detail: CODEX_THREAD_IN_USE_MESSAGE,
+                      cause,
+                    });
+                  }
+                  const now = yield* DateTime.now;
+                  const classified = missingNativeId
+                    ? ({ nativeSessionUnusable: "missing" } as const)
+                    : classifyCodexResumeError(cause, now, codexZone);
+                  return yield* new ProviderAdapter.ProviderAdapterResumeThreadError({
+                    driver: CODEX_PROVIDER,
+                    providerSessionId: input.providerSessionId,
+                    providerThreadId: threadInput.providerThread.id,
+                    ...(classified.nativeSessionUnusable === undefined
+                      ? {}
+                      : { nativeSessionUnusable: classified.nativeSessionUnusable }),
+                    ...(classified.requiresSignIn === true ? { requiresSignIn: true } : {}),
+                    ...(classified.failure === undefined ? {} : { failure: classified.failure }),
+                    cause,
+                  });
+                }),
               ),
-          ),
+            );
+          }),
           compactThread: Effect.fn("CodexAdapter.compactThread")(
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);

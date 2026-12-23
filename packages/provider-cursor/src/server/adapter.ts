@@ -71,7 +71,7 @@ import { cursorWorkspaceMcpServers } from "./workspaceMcpServers.ts";
 import { t3OrchestrationPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { classifyUsageLimitText, makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
   isProviderNativeImageAttachment,
@@ -3575,8 +3575,10 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                 ),
               ),
           ),
-          resumeThread: Effect.fn("CursorAdapter.resumeThread")(
-            function* (threadInput: { readonly providerThread: OrchestrationV2ProviderThread }) {
+          resumeThread: Effect.fn("CursorAdapter.resumeThread")(function* (threadInput: {
+            readonly providerThread: OrchestrationV2ProviderThread;
+          }) {
+            return yield* Effect.gen(function* () {
               const agentId = nativeThreadId(threadInput.providerThread);
               const opened = yield* openAgent({
                 operation: "resume",
@@ -3598,20 +3600,33 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                 status: "idle" as const,
                 updatedAt: now,
               };
-            },
-            (effect, threadInput) =>
-              effect.pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderAdapter.ProviderAdapterResumeThreadError({
-                      driver: CursorAgentSdk.CURSOR_PROVIDER,
-                      providerSessionId: input.providerSessionId,
-                      providerThreadId: threadInput.providerThread.id,
-                      cause,
-                    }),
+            }).pipe(
+              Effect.catch((cause) =>
+                DateTime.now.pipe(
+                  Effect.flatMap((now) => {
+                    const message = cause instanceof Error ? cause.message : "";
+                    const failure = classifyUsageLimitText(message, { now });
+                    const missingSession =
+                      failure === undefined &&
+                      cause._tag !== "CursorModelUnavailableError" &&
+                      /\b(?:agent|session|conversation|thread)\b[^\n]{0,80}\b(?:not found|does not exist|missing|deleted|expired)\b|\benoent\b/iu.test(
+                        message,
+                      );
+                    return Effect.fail(
+                      new ProviderAdapter.ProviderAdapterResumeThreadError({
+                        driver: CursorAgentSdk.CURSOR_PROVIDER,
+                        providerSessionId: input.providerSessionId,
+                        providerThreadId: threadInput.providerThread.id,
+                        ...(missingSession ? { nativeSessionUnusable: "missing" as const } : {}),
+                        ...(failure === undefined ? {} : { failure }),
+                        cause,
+                      }),
+                    );
+                  }),
                 ),
               ),
-          ),
+            );
+          }),
           nativeTurnKept: Effect.fn("CursorAdapter.nativeTurnKept")(
             function* (keptInput: {
               readonly providerThread: OrchestrationV2ProviderThread;

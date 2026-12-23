@@ -6270,4 +6270,95 @@ describe("AcpAdapter", () => {
         assert.deepEqual(writes, [{ configId: "model", value: "fast", resendCurrentValue: true }]);
       }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "classifies ACP resumeThread failures as unusable only for missing/corrupted/broken sessions and preserves quota/auth/transient errors",
+    () =>
+      Effect.gen(function* () {
+        let nextError: EffectAcpErrors.AcpError = acpRequestError({
+          code: -32002,
+          message: "Session not found",
+          method: "session/resume",
+        });
+        const acp = yield* openAcpHarness({
+          flavor: { preferResumeSession: true },
+          runtime: {
+            onResumeSession: () => Effect.fail(nextError),
+          },
+        });
+        const targetThread: OrchestrationV2ProviderThread = {
+          ...acp.thread.currentProviderThread(),
+          nativeThreadRef: {
+            driver: ACP_TEST_DRIVER,
+            nativeId: "warm-session-to-resume",
+            strength: "strong",
+          },
+        };
+        const resume = (providerThread = targetThread) =>
+          Effect.flip(
+            acp.harness.session.resumeThread({
+              providerThread,
+              modelSelection: acp.modelSelection,
+              runtimePolicy: acp.runtimePolicy,
+            }),
+          ).pipe(
+            Effect.map((error) => {
+              assert.instanceOf(error, ProviderAdapter.ProviderAdapterResumeThreadError);
+              return error as ProviderAdapter.ProviderAdapterResumeThreadError;
+            }),
+          );
+
+        const missingErr = yield* resume();
+        assert.equal(missingErr.nativeSessionUnusable, "missing");
+
+        const brokenErr = yield* resume({ ...targetThread, status: "error" });
+        assert.equal(brokenErr.nativeSessionUnusable, "broken");
+
+        nextError = new EffectAcpErrors.AcpTransportError({
+          detail: "Antigravity sent a protocol line that is too large.",
+          cause: new Error("protocol line too large"),
+        });
+        const corruptedErr = yield* resume();
+        assert.equal(corruptedErr.nativeSessionUnusable, "corrupted");
+
+        nextError = acpRequestError({
+          code: -32000,
+          message: "Sign in required",
+          method: "session/resume",
+        });
+        const authErr = yield* resume();
+        assert.isUndefined(authErr.nativeSessionUnusable);
+        assert.isTrue(authErr.requiresSignIn);
+
+        nextError = acpRequestError({
+          code: -32603,
+          message:
+            "RESOURCE_EXHAUSTED (code 429): Quota exhausted. quotaResetTimeStamp:2026-12-23T15:05:00Z [cliproxy-recovery:AgQuota123456789]",
+          method: "session/resume",
+        });
+        const quotaErr = yield* resume();
+        assert.isUndefined(quotaErr.nativeSessionUnusable);
+        assert.equal(quotaErr.failure?.class, "usage_limit");
+        assert.equal(quotaErr.failure?.resetAt, "2026-12-23T15:05:00.000Z");
+        assert.equal(quotaErr.failure?.proxyRecoveryId, "AgQuota123456789");
+
+        for (const transient of [
+          new EffectAcpErrors.AcpTransportError({
+            detail: "session/resume timed out",
+            method: "session/resume",
+            cause: new Error("timeout"),
+          }),
+          new EffectAcpErrors.AcpProcessExitedError({ code: 1 }),
+          acpRequestError({
+            code: -32603,
+            message: "Internal error",
+            method: "session/resume",
+          }),
+        ]) {
+          nextError = transient;
+          const err = yield* resume();
+          assert.isUndefined(err.nativeSessionUnusable);
+        }
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

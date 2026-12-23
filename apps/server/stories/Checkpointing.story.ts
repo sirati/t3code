@@ -108,6 +108,7 @@ describe("Spec: Checkpoint Rollback & Conversation Rewind", () => {
             driver,
             providerSessionId: ProviderSessionId.make("story-session"),
             providerThreadId,
+            nativeSessionUnusable: "missing",
           }),
       ),
       Story.turnStarts(t1, "two"),

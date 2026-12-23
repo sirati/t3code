@@ -3755,7 +3755,13 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
       if (failAt === "retry") yield* archive;
       if (failAt !== "none") {
         const error = yield* Effect.flip(thread.resume());
-        assert.equal(error._tag, "ProviderAdapterResumeThreadError");
+        assert.instanceOf(error, ProviderAdapter.ProviderAdapterResumeThreadError);
+        if (failAt === "unarchive") {
+          assert.equal(
+            (error as ProviderAdapter.ProviderAdapterResumeThreadError).nativeSessionUnusable,
+            "missing",
+          );
+        }
         assert.nestedPropertyVal(
           error,
           "cause.method",
@@ -3778,6 +3784,60 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
       assert.equal(resumed.nativeThreadRef?.nativeId, nativeThreadId());
       assert.equal(DateTime.toEpochMillis(resumed.updatedAt), 1_782_622_450_000);
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "classifies Codex resumeThread not-found as missing while keeping nativeSessionUnusable unset on quota, auth, and process-exit failures",
+    () =>
+      Effect.gen(function* () {
+        let nextError: CodexError.CodexAppServerError = codexRpcError(
+          "thread/resume",
+          -32600,
+          "thread not found: native-missing-1",
+        );
+        const { thread } = yield* openCodexHarness({
+          scenario: "codex-resume-error-classification",
+          client: {
+            onRequest: (method, _params, _ctrl, fallback) =>
+              method === "thread/resume" ? Effect.fail(nextError) : fallback(),
+          },
+        });
+        yield* thread.turn("Establish thread");
+
+        const resumeError = () =>
+          Effect.flip(thread.resume()).pipe(
+            Effect.map((error) => {
+              assert.instanceOf(error, ProviderAdapter.ProviderAdapterResumeThreadError);
+              return error as ProviderAdapter.ProviderAdapterResumeThreadError;
+            }),
+          );
+
+        const missingErr = yield* resumeError();
+        assert.equal(missingErr.nativeSessionUnusable, "missing");
+
+        nextError = codexRpcError(
+          "thread/resume",
+          -32603,
+          "RESOURCE_EXHAUSTED (code 429): usage limit exceeded. quotaResetTimeStamp:2026-12-23T15:05:00Z [cliproxy-recovery:CxQuota123456789]",
+        );
+        const quotaErr = yield* resumeError();
+        assert.isUndefined(quotaErr.nativeSessionUnusable);
+        assert.equal(quotaErr.failure?.class, "usage_limit");
+        assert.equal(quotaErr.failure?.resetAt, "2026-12-23T15:05:00.000Z");
+        assert.equal(quotaErr.failure?.proxyRecoveryId, "CxQuota123456789");
+
+        nextError = codexRpcError("thread/resume", -32603, "Unauthorized: sign in required");
+        const authErr = yield* resumeError();
+        assert.isUndefined(authErr.nativeSessionUnusable);
+        assert.isTrue(authErr.requiresSignIn);
+
+        nextError = new CodexError.CodexAppServerProcessExitedError({
+          code: 1,
+          stderr: "",
+        });
+        const exitedErr = yield* resumeError();
+        assert.isUndefined(exitedErr.nativeSessionUnusable);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   // regression: #56610 every parent idle pass re-archived finished delegated children

@@ -179,8 +179,9 @@ export interface PostboxStepOptions {
 }
 
 /**
- * Routes a message through a lightweight Postbox triage helper so the recipient receives
- * only an urgent alert or concise digest with a UUID to fetch the full original on demand.
+ * Routes a message through a recipient's Postbox triage agent so incoming mail is
+ * evaluated in a read-only fork (forward, trim, escalate, redirect, or withhold)
+ * with a mandatory compact summary and UUID reference to fetch the original on demand.
  */
 export const postbox = Effect.fn("workflow.postbox")(function* (
   name: string,

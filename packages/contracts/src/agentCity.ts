@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
@@ -9,7 +10,9 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { ProviderOptionSelections } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 
 export const AgentCityId = TrimmedNonEmptyString.pipe(Schema.brand("AgentCityId"));
@@ -20,6 +23,9 @@ export type PostboxId = typeof PostboxId.Type;
 
 export const MailboxMessageId = TrimmedNonEmptyString.pipe(Schema.brand("MailboxMessageId"));
 export type MailboxMessageId = typeof MailboxMessageId.Type;
+
+export const MailboxDeliveryId = TrimmedNonEmptyString.pipe(Schema.brand("MailboxDeliveryId"));
+export type MailboxDeliveryId = typeof MailboxDeliveryId.Type;
 
 export const AgentCityRole = Schema.Literals([
   "main",
@@ -70,8 +76,90 @@ export const AgentCitySummary = Schema.Struct({
 });
 export type AgentCitySummary = typeof AgentCitySummary.Type;
 
-export const MailboxTriageAction = Schema.Literals(["urgent", "digest", "batch", "drop"]);
+/**
+ * One fallback model/harness entry in a mailbox's ordered quota fallback chain.
+ * When the active mailbox model exhausts usage quota, the mailbox automatically
+ * advances to the next available entry in this list.
+ */
+export const MailboxModelFallbackEntry = Schema.Struct({
+  providerInstanceId: ProviderInstanceId,
+  model: TrimmedNonEmptyString,
+  options: Schema.optionalKey(ProviderOptionSelections),
+});
+export type MailboxModelFallbackEntry = typeof MailboxModelFallbackEntry.Type;
+
+/**
+ * Per-harness mailbox model configuration: primary mailbox model plus an ordered
+ * quota fallback list of `(providerInstanceId, model, options)` entries.
+ */
+export const MailboxHarnessConfig = Schema.Struct({
+  model: TrimmedNonEmptyString,
+  providerInstanceId: Schema.optionalKey(ProviderInstanceId),
+  options: Schema.optionalKey(ProviderOptionSelections),
+  fallbacks: Schema.Array(MailboxModelFallbackEntry).pipe(
+    Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<MailboxModelFallbackEntry>)),
+  ),
+});
+export type MailboxHarnessConfig = typeof MailboxHarnessConfig.Type;
+
+/**
+ * Per-harness mailbox model and fallback configuration keyed by provider driver
+ * kind / harness (e.g. `antigravity`, `claudeAgent`, `codex`).
+ * Ready to be wired into `ServerSettings` under `mailboxHarnessConfigs`.
+ */
+export const MailboxHarnessConfigMap = Schema.Record(ProviderDriverKind, MailboxHarnessConfig);
+export type MailboxHarnessConfigMap = typeof MailboxHarnessConfigMap.Type;
+
+export const MailboxTriageDecisionAction = Schema.Literals([
+  "forward",
+  "trim",
+  "escalate",
+  "redirect",
+  "withhold",
+]);
+export type MailboxTriageDecisionAction = typeof MailboxTriageDecisionAction.Type;
+
+export const MailboxTriageAction = Schema.Literals([
+  "forward",
+  "trim",
+  "escalate",
+  "redirect",
+  "withhold",
+  // Legacy actions kept for backward compatibility with existing records/callers.
+  "urgent",
+  "digest",
+  "batch",
+  "drop",
+]);
 export type MailboxTriageAction = typeof MailboxTriageAction.Type;
+
+export const MailboxDeliveryMethod = Schema.Literals([
+  "async_inbox",
+  "direct_steer",
+  "steer_fallback",
+  "chat_queue",
+  "redirected",
+  "escalated",
+  "withheld",
+]);
+export type MailboxDeliveryMethod = typeof MailboxDeliveryMethod.Type;
+
+export const AgentMailbox = Schema.Struct({
+  postboxId: PostboxId,
+  ownerThreadId: ThreadId,
+  baseThreadId: ThreadId,
+  cityId: Schema.NullOr(AgentCityId),
+  harness: Schema.NullOr(ProviderDriverKind),
+  modelSelection: ModelSelection,
+  fallbackChain: Schema.Array(MailboxModelFallbackEntry),
+  activeFallbackIndex: NonNegativeInt,
+  baseForkRunId: Schema.NullOr(RunId),
+  additionalInstructions: Schema.Array(Schema.String),
+  enabled: Schema.Boolean,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type AgentMailbox = typeof AgentMailbox.Type;
 
 export const MailboxMessage = Schema.Struct({
   id: MailboxMessageId,
@@ -87,8 +175,54 @@ export const MailboxMessage = Schema.Struct({
   deliveredAt: Schema.NullOr(IsoDateTime),
   deliveredRunId: Schema.NullOr(RunId),
   createdAt: IsoDateTime,
+  externalSource: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  attemptedSteer: Schema.optionalKey(Schema.Boolean),
+  steered: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+  compactSummary: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  deliveredText: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  deliveryMethod: Schema.optionalKey(Schema.NullOr(MailboxDeliveryMethod)),
+  redirectedToThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  escalatedThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  triageForkThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  reAuditCount: Schema.optionalKey(NonNegativeInt),
+  updatedAt: Schema.optionalKey(IsoDateTime),
 });
 export type MailboxMessage = typeof MailboxMessage.Type;
+
+/**
+ * Compact summary view returned when browsing/listing mail without a search query.
+ * Deliberately excludes `rawBody` and `deliveredText` so listing stays compact.
+ */
+export const MailboxSummaryEntry = Schema.Struct({
+  id: MailboxMessageId,
+  postboxId: PostboxId,
+  cityId: Schema.NullOr(AgentCityId),
+  fromThreadId: Schema.NullOr(ThreadId),
+  externalSource: Schema.NullOr(Schema.String),
+  toThreadId: ThreadId,
+  subject: Schema.NullOr(Schema.String),
+  compactSummary: Schema.NullOr(Schema.String),
+  triageAction: Schema.NullOr(MailboxTriageAction),
+  attemptedSteer: Schema.Boolean,
+  steered: Schema.NullOr(Schema.Boolean),
+  deliveryMethod: Schema.NullOr(MailboxDeliveryMethod),
+  deliveredAt: Schema.NullOr(IsoDateTime),
+  redirectedToThreadId: Schema.NullOr(ThreadId),
+  escalatedThreadId: Schema.NullOr(ThreadId),
+  reAuditCount: NonNegativeInt,
+  createdAt: IsoDateTime,
+});
+export type MailboxSummaryEntry = typeof MailboxSummaryEntry.Type;
+
+export const MailboxSearchField = Schema.Literals(["summary", "body", "subject"]);
+export type MailboxSearchField = typeof MailboxSearchField.Type;
+
+export const MailboxSearchMatch = Schema.Struct({
+  ...MailboxSummaryEntry.fields,
+  matchedIn: Schema.Array(MailboxSearchField),
+  bodyExcerpt: Schema.NullOr(Schema.String),
+});
+export type MailboxSearchMatch = typeof MailboxSearchMatch.Type;
 
 export const ForkLoopReflectionOutput = Schema.Struct({
   hasNewInfo: Schema.Boolean,
@@ -185,20 +319,50 @@ export const AgentCityRouteMessageInput = Schema.Struct({
 });
 export type AgentCityRouteMessageInput = typeof AgentCityRouteMessageInput.Type;
 
+export const MailboxSetupInput = Schema.Struct({
+  ownerThreadId: ThreadId,
+  title: Schema.optionalKey(TrimmedNonEmptyString),
+  modelSelection: Schema.optionalKey(ModelSelection),
+  fallbackChain: Schema.optionalKey(Schema.Array(MailboxModelFallbackEntry)),
+  instructions: Schema.optionalKey(Schema.String),
+  enabled: Schema.optionalKey(Schema.Boolean),
+  waitForBootstrap: Schema.optionalKey(Schema.Boolean),
+});
+export type MailboxSetupInput = typeof MailboxSetupInput.Type;
+
+export const MailboxSetupResult = Schema.Struct({
+  mailbox: AgentMailbox,
+  created: Schema.Boolean,
+  switchedFallback: Schema.Boolean,
+});
+export type MailboxSetupResult = typeof MailboxSetupResult.Type;
+
+export const MailboxStatusResult = Schema.Struct({
+  mailbox: Schema.NullOr(AgentMailbox),
+  activeAsyncListener: Schema.Boolean,
+  pendingAsyncDeliveries: NonNegativeInt,
+});
+export type MailboxStatusResult = typeof MailboxStatusResult.Type;
+
 export const MailboxSendInput = Schema.Struct({
   toThreadId: ThreadId,
   fromThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  externalSource: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   postboxId: Schema.optionalKey(PostboxId),
   cityId: Schema.optionalKey(Schema.NullOr(AgentCityId)),
   subject: Schema.optionalKey(Schema.String),
   body: TrimmedNonEmptyString,
+  attemptedSteer: Schema.optionalKey(Schema.Boolean),
   bypassTriage: Schema.optionalKey(Schema.Boolean),
+  compactSummary: Schema.optionalKey(Schema.String),
 });
 export type MailboxSendInput = typeof MailboxSendInput.Type;
 
 export const MailboxSendResult = Schema.Struct({
   message: MailboxMessage,
   delivered: Schema.Boolean,
+  deliveryMethod: Schema.optionalKey(Schema.NullOr(MailboxDeliveryMethod)),
+  switchedModel: Schema.optionalKey(Schema.NullOr(ModelSelection)),
 });
 export type MailboxSendResult = typeof MailboxSendResult.Type;
 
@@ -225,6 +389,113 @@ export const MailboxListResult = Schema.Struct({
 });
 export type MailboxListResult = typeof MailboxListResult.Type;
 
+export const MailboxBrowseResult = Schema.Struct({
+  messages: Schema.Array(MailboxSummaryEntry),
+});
+export type MailboxBrowseResult = typeof MailboxBrowseResult.Type;
+
+export const MailboxSearchInput = Schema.Struct({
+  query: TrimmedNonEmptyString,
+  cityId: Schema.optionalKey(AgentCityId),
+  postboxId: Schema.optionalKey(PostboxId),
+  toThreadId: Schema.optionalKey(ThreadId),
+  limit: Schema.optionalKey(NonNegativeInt),
+});
+export type MailboxSearchInput = typeof MailboxSearchInput.Type;
+
+export const MailboxSearchResult = Schema.Struct({
+  query: TrimmedNonEmptyString,
+  matches: Schema.Array(MailboxSearchMatch),
+});
+export type MailboxSearchResult = typeof MailboxSearchResult.Type;
+
+export const MailboxInstructionType = Schema.Literals(["additional_instructions", "re_audit_mail"]);
+export type MailboxInstructionType = typeof MailboxInstructionType.Type;
+
+export const MailboxInstructInput = Schema.Struct({
+  ownerThreadId: ThreadId,
+  postboxId: Schema.optionalKey(PostboxId),
+  type: MailboxInstructionType,
+  instructions: Schema.optionalKey(TrimmedNonEmptyString),
+  messageIds: Schema.optionalKey(Schema.Array(MailboxMessageId)),
+  since: Schema.optionalKey(IsoDateTime),
+  limit: Schema.optionalKey(NonNegativeInt),
+});
+export type MailboxInstructInput = typeof MailboxInstructInput.Type;
+
+export const MailboxReAuditItemResult = Schema.Struct({
+  messageId: MailboxMessageId,
+  previousAction: Schema.NullOr(MailboxTriageAction),
+  newAction: Schema.NullOr(MailboxTriageAction),
+  delivered: Schema.Boolean,
+  compactSummary: Schema.NullOr(Schema.String),
+});
+export type MailboxReAuditItemResult = typeof MailboxReAuditItemResult.Type;
+
+export const MailboxInstructResult = Schema.Struct({
+  type: MailboxInstructionType,
+  postboxId: PostboxId,
+  baseThreadId: ThreadId,
+  newForkRunId: Schema.NullOr(RunId),
+  reAuditedCount: NonNegativeInt,
+  reAudited: Schema.Array(MailboxReAuditItemResult),
+  switchedModel: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+});
+export type MailboxInstructResult = typeof MailboxInstructResult.Type;
+
+export const MailboxTriageToolAction = Schema.Literals([
+  "submit_summary",
+  "forward",
+  "trim",
+  "escalate",
+  "redirect",
+  "self_clarify",
+  "withhold",
+]);
+export type MailboxTriageToolAction = typeof MailboxTriageToolAction.Type;
+
+export const MailboxTriageActionResult = Schema.Struct({
+  action: MailboxTriageToolAction,
+  messageId: Schema.NullOr(MailboxMessageId),
+  compactSummary: Schema.NullOr(Schema.String),
+  delivered: Schema.Boolean,
+  deliveryMethod: Schema.NullOr(MailboxDeliveryMethod),
+  steered: Schema.NullOr(Schema.Boolean),
+  targetThreadId: Schema.NullOr(ThreadId),
+  escalationThreadId: Schema.NullOr(ThreadId),
+  usedCachePreservingFork: Schema.optionalKey(Schema.Boolean),
+  newBaseForkRunId: Schema.optionalKey(Schema.NullOr(RunId)),
+  deliveredRunId: Schema.NullOr(RunId),
+});
+export type MailboxTriageActionResult = typeof MailboxTriageActionResult.Type;
+
+export const MailboxInboxDelivery = Schema.Struct({
+  deliveryId: MailboxDeliveryId,
+  messageId: MailboxMessageId,
+  postboxId: PostboxId,
+  fromThreadId: Schema.NullOr(ThreadId),
+  externalSource: Schema.NullOr(Schema.String),
+  fromLabel: Schema.String,
+  toThreadId: ThreadId,
+  subject: Schema.NullOr(Schema.String),
+  compactSummary: Schema.NullOr(Schema.String),
+  deliveredText: Schema.String,
+  triageAction: MailboxTriageAction,
+  urgent: Schema.Boolean,
+  enqueuedAt: IsoDateTime,
+  acknowledged: Schema.Boolean,
+});
+export type MailboxInboxDelivery = typeof MailboxInboxDelivery.Type;
+
+export const MailboxReceiveResult = Schema.Struct({
+  messages: Schema.Array(MailboxInboxDelivery),
+  acknowledgedCount: NonNegativeInt,
+  listenerActive: Schema.Boolean,
+  timedOut: Schema.Boolean,
+  steerFallbackTimeoutMs: NonNegativeInt,
+});
+export type MailboxReceiveResult = typeof MailboxReceiveResult.Type;
+
 export const ForkLoopRunInput = Schema.Struct({
   baseThreadId: ThreadId,
   taskPrompt: TrimmedNonEmptyString,
@@ -249,6 +520,8 @@ export class AgentCityError extends Schema.TaggedError<AgentCityError>()("AgentC
     Schema.Literals([
       "not_found",
       "invalid_request",
+      "summary_invalid",
+      "quota_exhausted",
       "compaction_failed",
       "fork_failed",
       "internal",

@@ -12,6 +12,7 @@ import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchRea
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as TurnCompletionVerifierService from "./orchestration-v2/TurnCompletionVerifierService.ts";
 import * as SelfForkService from "./orchestration-v2/SelfForkService.ts";
+import * as AsyncInboxService from "./agentCity/AsyncInboxService.ts";
 import * as ForkCacheMonitor from "./agentCity/ForkCacheMonitor.ts";
 import * as ScheduledReminderForkService from "./scheduledTasks/ScheduledReminderForkService.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
@@ -887,6 +888,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ),
   Layer.effectDiscard(
     Effect.gen(function* () {
+      const service = yield* AsyncInboxService.AsyncInboxService;
+      yield* service.start();
+    }),
+  ),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
       yield* (yield* OrchestrationMilestones.OrchestrationMilestones).start();
     }),
   ).pipe(Layer.provide(OrchestrationMilestones.layer), Layer.provide(ProjectionStoreV2.layer)),
@@ -1070,6 +1077,7 @@ const layerMakeRoutes = Layer.mergeAll(
     LinkThreadHttp.layer,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
+    AsyncInboxService.routeLayer,
     PreviewTunnel.routeLayer,
     TerminalHttp.routeLayer,
     AndroidApkUpdateRoute.layer,

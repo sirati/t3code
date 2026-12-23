@@ -109,7 +109,7 @@ import * as AttachmentHandlers from "./toolkits/attachment/handlers.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
-import { AgentCityToolkit } from "./toolkits/agentCity/tools.ts";
+import { AgentCityMailboxToolkit, AgentCityToolkit } from "./toolkits/agentCity/tools.ts";
 import * as AgentCityHandlers from "./toolkits/agentCity/handlers.ts";
 import { ScheduledReminderToolkit } from "./toolkits/scheduledReminder/tools.ts";
 import * as ScheduledReminderHandlers from "./toolkits/scheduledReminder/handlers.ts";
@@ -1985,6 +1985,12 @@ export const layerScheduledReminderToolkit = servedToolkitRegistration(
   ScheduledReminderHandlers.layer,
 );
 
+const layerAgentCityToolkit = servedToolkitRegistration(AgentCityToolkit, AgentCityHandlers.layer);
+const layerAgentCityMailboxToolkit = servedToolkitRegistration(
+  AgentCityMailboxToolkit,
+  AgentCityHandlers.layerMailboxTools,
+);
+
 const layerDeviceStandardToolkitRegistration = servedToolkitRegistration(
   DeviceStandardToolkit,
   DeviceHandlers.layerStandard,
@@ -2036,6 +2042,7 @@ export const layerTools = Layer.mergeAll(
   layerThreadToolkit,
   layerWorkflowToolkit,
   layerAgentCityToolkit,
+  layerAgentCityMailboxToolkit,
   layerSelfForkToolkit,
   layerAttachmentToolkit,
   layerProjectRegistration,

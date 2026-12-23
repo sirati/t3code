@@ -393,6 +393,18 @@ const T3_MCP_TOOL_DEFINITIONS = {
     "thread-fork",
   ),
   t3_mailbox: tool(["Use", "Using", "Used", "Agent City mailbox"], "thread-send"),
+  t3_mailbox_instruct: tool(
+    ["Instruct", "Instructing", "Instructed", "Agent City mailbox"],
+    "thread-send",
+  ),
+  t3_mailbox_triage: tool(
+    ["Triage", "Triaging", "Triaged", "an Agent City mailbox message"],
+    "thread-send",
+  ),
+  t3_mailbox_receive: tool(
+    ["Check", "Checking", "Checked", "Agent City mailbox messages"],
+    "thread-read",
+  ),
   t3_city: tool(["Manage", "Managing", "Managed", "Agent City"], "thread-create"),
   t3_queue_list: tool(["List", "Listing", "Listed", "queued messages"], "queue-list"),
   t3_queue_read: tool(["Read", "Reading", "Read", "a queued message"], "queue-read"),

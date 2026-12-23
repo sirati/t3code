@@ -1,3 +1,4 @@
+import { AgentCityError, TrimmedNonEmptyString } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -70,6 +71,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as WorkflowRuntime from "../workflows/WorkflowRuntime.ts";
 import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
+import * as AsyncInboxService from "../agentCity/AsyncInboxService.ts";
 import * as ThreadCompactService from "../agentCity/ThreadCompactService.ts";
 import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
@@ -331,6 +333,38 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
 const layerCachePreservingForkProvided = CachePreservingForkService.layer.pipe(
   Layer.provide(Layer.merge(layerThreadManagementProvided, layerForkCacheMonitorProvided)),
 );
+const layerMailboxBusyThreadForkHook = Layer.effect(
+  AgentCityService.MailboxBusyThreadForkHook,
+  Effect.map(
+    CachePreservingForkService.CachePreservingForkService,
+    (cacheFork) => (input) =>
+      cacheFork
+        .forkPreservingCache({
+          threadId: input.sourceThreadId,
+          targetThreadId: input.targetThreadId,
+          forkKind: "escalate",
+          title: TrimmedNonEmptyString.make(input.title),
+          ...(input.sideChat === undefined ? {} : { sideChat: input.sideChat }),
+          sourcePoint: { type: "latest_stable" },
+          createdBy: "system",
+          creationSource: "server",
+          fallbackOnYieldTimeout: true,
+        })
+        .pipe(
+          Effect.map((result) => ({
+            targetThreadId: result.targetThreadId,
+            usedCachePreservingFork: result.strategy !== "antigravity_yield_timeout_fallback",
+          })),
+          Effect.mapError(
+            (error) =>
+              new AgentCityError({
+                code: "fork_failed",
+                message: `Could not fork busy thread ${input.sourceThreadId} for mailbox escalation: ${error.message}`,
+              }),
+          ),
+        ),
+  ),
+).pipe(Layer.provide(layerCachePreservingForkProvided));
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
   Layer.provide(layerProjectService),
   // Whether a thread came from a linked environment, which skips setup.
@@ -357,6 +391,9 @@ const layerThreadImportProvided = ThreadImportService.layer.pipe(
 const layerThreadCompactProvided = ThreadCompactService.layer.pipe(
   Layer.provide(layerThreadManagementProvided),
 );
+const layerAsyncInboxProvided = AsyncInboxService.layer.pipe(
+  Layer.provide(Layer.mergeAll(layerOrchestratorProvided, layerThreadManagementProvided)),
+);
 const layerAgentCityProvided = AgentCityService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -364,6 +401,8 @@ const layerAgentCityProvided = AgentCityService.layer.pipe(
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
       layerThreadCompactProvided,
+      layerMailboxBusyThreadForkHook,
+      AsyncInboxService.layerMailboxBrokerBridge.pipe(Layer.provide(layerAsyncInboxProvided)),
     ),
   ),
 );
@@ -530,6 +569,7 @@ export const layerProduction = Layer.mergeAll(
   layerTurnCompletionVerifierProvided,
   layerWorkflowsProvided,
   layerThreadCompactProvided,
+  layerAsyncInboxProvided,
   layerAgentCityProvided,
   layerThreadWorkspaceServiceProvided,
   layerSecretRequestsProvided,

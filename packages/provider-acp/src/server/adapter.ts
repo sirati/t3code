@@ -201,6 +201,10 @@ export const ACP_PROTOCOL = "acp.ndjson-jsonrpc" as const;
 const ACP_DEFERRED_FINALIZE_DEBOUNCE: Duration.Input = "3000 millis";
 // A model can stay silent this long before the first token of a reply the agent started itself.
 const ACP_OPEN_REPLY_QUIET_LIMIT: Duration.Input = "2 minutes";
+// agy emits no intermediate ACP updates for detached background commands, so long builds and
+// evaluations stay silent well past the 30-minute post-settle hold; 3 hours still releases
+// commands permanently wedged on stdin.
+const ACP_DETACHED_AWAITED_COMMAND_SILENCE_LIMIT: Duration.Input = "3 hours";
 // An agent shutting down can answer its prompt `cancelled` just before its process exits.
 const ACP_UNREQUESTED_CANCEL_EXIT_GRACE: Duration.Input = "3 seconds";
 const ACP_BUSY_PROMPT_RETRY_INTERVAL: Duration.Input = "1 second";
@@ -546,7 +550,7 @@ interface AcpPromptOutcomeFailure {
 type AcpPromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
   options?: { readonly retired?: boolean },
-) => Effect.Effect<AcpPromptOutcomeFailure | "completed" | undefined>;
+) => Effect.Effect<AcpPromptOutcomeFailure | "completed" | "in_progress" | undefined>;
 
 export interface AcpApprovalPresentation {
   readonly requestKind?: ProviderRequestKind;
@@ -921,6 +925,8 @@ export interface AcpAdapterFlavor {
    */
   readonly postSettleCommandHold?: {
     readonly timeout: Duration.Input;
+    /** Optional silence limit before releasing a detached awaited command (defaults to 3 hours). */
+    readonly detachedTimeout?: Duration.Input;
     readonly isCommand: (toolCall: AcpToolCallState) => boolean;
   };
   readonly isProviderWakeNotification?: (
@@ -3296,6 +3302,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const postSettleOutcomeCheckBySessionId = yield* Ref.make(
           new Map<string, AcpPromptOutcomeCheck>(),
         );
+        // Native sessions whose outcome check has confirmed planner-step finalization support.
+        const plannerFinalSupportedSessions = new Set<string>();
         const capturePostSettleOutcomeCheck = Effect.fnUntraced(function* (sessionId: string) {
           if (
             flavor.watchPromptOutcome === undefined ||
@@ -4140,6 +4148,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* Ref.set(wakeReports, noWakeReports);
               yield* Ref.set(continuationRequested, false);
               yield* Ref.set(postSettleOutcomeCheckBySessionId, new Map());
+              plannerFinalSupportedSessions.clear();
               yield* Ref.set(runningBackgroundTaskIds, new Set());
               yield* Ref.set(detachedBackgroundCommands, new Map());
               yield* Ref.set(detachedUnawaitedTools, new Map());
@@ -6771,7 +6780,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           Effect.fnUntraced(function* (context: ActiveAcpTurn) {
             if (!defersFinalizeForBackgroundWork) return;
             if (!context.promptSettled || context.finalized) return;
-            if (hasDeferredBackgroundWork(context)) return;
+            if (hasDeferredBackgroundWork(context)) {
+              if (context.unsettledReplyVerifyFiber === undefined) {
+                yield* scheduleUnsettledReplyVerification(context);
+              }
+              return;
+            }
             yield* scheduleDeferredFinalize(context);
           });
 
@@ -11081,6 +11095,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             yield* Ref.set(activeSessionId, candidate.sessionId);
             yield* Ref.set(resumedSessionAwaitingFirstPrompt, null);
             yield* Ref.set(postSettleOutcomeCheckBySessionId, new Map());
+            plannerFinalSupportedSessions.clear();
             yield* setActiveSessionSetup(candidate);
             yield* Ref.set(activeSelection, null);
             yield* Ref.set(activeInteractionMode, null);
@@ -11812,6 +11827,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* Ref.set(wakeReports, noWakeReports);
               yield* Ref.set(continuationRequested, false);
               yield* Ref.set(postSettleOutcomeCheckBySessionId, new Map());
+              plannerFinalSupportedSessions.clear();
               yield* Ref.set(runningBackgroundTaskIds, new Set());
               yield* Ref.set(detachedBackgroundCommands, new Map());
               yield* Ref.set(detachedUnawaitedTools, new Map());
@@ -12186,13 +12202,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* Deferred.succeed(context.completed, undefined).pipe(Effect.ignore);
         });
 
-        const checkDeferredTurnOutcome = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+        const checkDeferredTurnOutcome = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          options?: { readonly retired?: boolean },
+        ) {
           if (context.finalized || context.interrupted) return undefined;
           const checkPromptOutcome =
             context.turnOutcomeCheck ??
             (yield* Ref.get(postSettleOutcomeCheckBySessionId)).get(context.nativeThreadId);
           if (checkPromptOutcome === undefined) return undefined;
-          const outcome = yield* checkPromptOutcome({ stopReason: "end_turn" }).pipe(
+          const outcome = yield* checkPromptOutcome({ stopReason: "end_turn" }, options).pipe(
             Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
             Effect.catchCause((cause) =>
               Effect.logError("failed to check a deferred ACP turn's outcome", {
@@ -12201,14 +12220,32 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               }).pipe(Effect.as(undefined)),
             ),
           );
-          return outcome === "completed" ? undefined : outcome;
+          if (outcome === "completed" || outcome === "in_progress") {
+            plannerFinalSupportedSessions.add(context.nativeThreadId);
+            return outcome;
+          }
+          if (
+            outcome !== undefined &&
+            options?.retired === true &&
+            outcome.failure.class === "usage_limit" &&
+            outcome.failure.resetAt === undefined
+          ) {
+            const anchored = yield* checkPromptOutcome({ stopReason: "end_turn" }).pipe(
+              Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+              Effect.catchCause(() => Effect.succeed(outcome)),
+            );
+            return anchored === "completed" || anchored === "in_progress"
+              ? outcome
+              : (anchored ?? outcome);
+          }
+          return outcome;
         });
 
         const applyDeferredTurnFailure = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           hiddenFailure: Exclude<
             Effect.Success<ReturnType<AcpPromptOutcomeCheck>>,
-            undefined | "completed"
+            undefined | "completed" | "in_progress"
           >,
         ) {
           if (context.finalized || context.interrupted) return;
@@ -12262,10 +12299,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         ) {
           if (context.finalized) return;
           if (status === "completed" && !context.interrupted) {
-            const hiddenFailure = yield* checkDeferredTurnOutcome(context);
+            const outcome = yield* checkDeferredTurnOutcome(context);
             if (context.finalized) return;
-            if (hiddenFailure !== undefined) {
-              yield* applyDeferredTurnFailure(context, hiddenFailure);
+            if (outcome !== undefined && outcome !== "completed" && outcome !== "in_progress") {
+              yield* applyDeferredTurnFailure(context, outcome);
               return;
             }
           }
@@ -12292,10 +12329,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               // they fail promptly instead of waiting out the full open-reply quiet limit.
               yield* Effect.sleep(ACP_DEFERRED_FINALIZE_DEBOUNCE);
               if (!stillCurrent()) return;
-              const earlyFailure = yield* checkDeferredTurnOutcome(context);
+              const earlyOutcome = yield* checkDeferredTurnOutcome(context);
               if (!stillCurrent()) return;
-              if (earlyFailure !== undefined) {
-                yield* applyDeferredTurnFailure(context, earlyFailure);
+              if (
+                earlyOutcome !== undefined &&
+                earlyOutcome !== "completed" &&
+                earlyOutcome !== "in_progress"
+              ) {
+                yield* applyDeferredTurnFailure(context, earlyOutcome);
                 return;
               }
               const remainingMillis =
@@ -12321,10 +12362,26 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             }
             const status = context.promptSettledStatus ?? "completed";
             if (status === "completed") {
-              const hiddenFailure = yield* checkDeferredTurnOutcome(context);
+              const outcome = yield* checkDeferredTurnOutcome(
+                context,
+                !replyOpen ? { retired: true } : undefined,
+              );
               if (!stillCurrent()) return;
-              if (hiddenFailure !== undefined) {
-                yield* applyDeferredTurnFailure(context, hiddenFailure);
+              if (
+                !replyOpen &&
+                (outcome === "in_progress" ||
+                  (outcome === undefined &&
+                    plannerFinalSupportedSessions.has(context.nativeThreadId)))
+              ) {
+                // usage_update landed on an intermediate step (such as auto-compaction CHECKPOINT
+                // or a planner step with pending tool calls); wait through ACP_OPEN_REPLY_QUIET_LIMIT.
+                context.replyOpen = true;
+                context.steerBoundary?.onReplyResumed?.();
+                yield* scheduleDeferredFinalize(context);
+                return;
+              }
+              if (outcome !== undefined && outcome !== "completed" && outcome !== "in_progress") {
+                yield* applyDeferredTurnFailure(context, outcome);
                 return;
               }
             }
@@ -12340,13 +12397,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           : undefined;
 
         // agy keeps a detached command's stdin open, so one that reads stdin never exits. Stop
-        // awaiting it once it has been silent for the post-settle hold; the command keeps running.
+        // awaiting it once it has been silent past the detached silence limit; the command keeps running.
         const releaseSilentDetachedAwaitedCommands = Effect.fnUntraced(function* (
           toolCallIds: ReadonlyArray<string>,
         ) {
           const hold = flavor.postSettleCommandHold;
           if (hold === undefined) return;
-          const timeoutMillis = Duration.toMillis(hold.timeout);
+          const timeoutMillis =
+            hold.detachedTimeout !== undefined
+              ? Duration.toMillis(hold.detachedTimeout)
+              : Math.max(
+                  Duration.toMillis(hold.timeout),
+                  Duration.toMillis(ACP_DETACHED_AWAITED_COMMAND_SILENCE_LIMIT),
+                );
           while (true) {
             const awaited = yield* Ref.get(detachedAwaitedToolIds);
             const watched = toolCallIds.flatMap((toolCallId) => {
@@ -12434,6 +12497,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             dispatched: Deferred.Deferred<void, never>,
             activitySeq: number,
             backgroundActivity: AcpPromptBackgroundActivity | undefined,
+            settledCommandDetachOnly: boolean,
           ) {
             const retired = yield* runRuntimeCallbackAtGeneration(
               runtimeGeneration,
@@ -12441,16 +12505,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 const stillCurrent = () =>
                   !context.finalized &&
                   !context.interrupted &&
-                  !context.promptSettled &&
+                  context.promptSettled === settledCommandDetachOnly &&
                   !context.replyOpen &&
                   context.unsettledReplyVerifyGeneration === verifyGeneration &&
                   promptActivitySeq === activitySeq &&
-                  context.promptDispatched === dispatched &&
+                  (settledCommandDetachOnly || context.promptDispatched === dispatched) &&
                   pendingPromptSteersSent(context);
                 if (!stillCurrent()) return "skipped" as const;
                 if ((yield* Ref.get(activeTurn)) !== context) return "skipped" as const;
-                if (!(yield* Deferred.isDone(context.promptDispatched))) return "skipped" as const;
-                if (yield* Deferred.isDone(context.promptWireSettled)) return "skipped" as const;
+                if (!settledCommandDetachOnly) {
+                  if (!(yield* Deferred.isDone(context.promptDispatched)))
+                    return "skipped" as const;
+                  if (yield* Deferred.isDone(context.promptWireSettled)) return "skipped" as const;
+                }
                 const checkPromptOutcome = context.inactivityOutcomeCheck;
                 if (checkPromptOutcome === undefined) return "skipped" as const;
                 yield* reconcileOutlivingSubagents(context);
@@ -12473,6 +12540,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     }).pipe(Effect.as(undefined)),
                   ),
                 );
+                if (recorded === "completed" || recorded === "in_progress") {
+                  plannerFinalSupportedSessions.add(context.nativeThreadId);
+                }
                 if (!stillCurrent() || recorded !== "completed") return "skipped" as const;
                 // Bounded: Stop waits on this permit. A slow probe keeps the turn open.
                 const pendingReply =
@@ -12484,7 +12554,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       );
                 if (pendingReply) return "skipped" as const;
                 // A native response or agent request can land during the reads above.
-                if (!stillCurrent() || (yield* Deferred.isDone(context.promptWireSettled))) {
+                if (
+                  !stillCurrent() ||
+                  (!settledCommandDetachOnly && (yield* Deferred.isDone(context.promptWireSettled)))
+                ) {
                   return "skipped" as const;
                 }
                 if (yield* promptInactivityPaused(context, ignoreDetachableCommand)) {
@@ -12493,7 +12566,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 const detachableCommands = canDetachOpenPromptCommands
                   ? [...context.tools.values()].filter(isDetachableOpenPromptCommand)
                   : [];
+                if (settledCommandDetachOnly && detachableCommands.length === 0) {
+                  return "skipped" as const;
+                }
                 const hasPriorDetachedCommands =
+                  !settledCommandDetachOnly &&
                   canDetachOpenPromptCommands &&
                   (yield* hasRunningDetachedOutlivingCommands(context.nativeThreadId));
                 if (detachableCommands.length > 0 || hasPriorDetachedCommands) {
@@ -12520,7 +12597,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   }
                   // Keep agy and its running commands alive; releasing foregroundIdle lets
                   // queued turns send a new prompt without cancelling background work.
-                  yield* Deferred.succeed(context.foregroundIdle, undefined);
+                  yield* Deferred.succeed(context.foregroundIdle, undefined).pipe(Effect.ignore);
                   yield* finalizeTurn(context, "completed");
                   return "detached" as const;
                 }
@@ -12561,9 +12638,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         )(function* (context: ActiveAcpTurn) {
           if (unsettledReplyVerifyGraceMillis === undefined) return;
           yield* cancelUnsettledReplyVerification(context);
+          const settledCommandDetachOnly = context.promptSettled;
           if (
             followsAgentWorkState ||
-            context.promptSettled ||
             context.finalized ||
             context.interrupted ||
             context.replyOpen ||
@@ -12572,7 +12649,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           ) {
             return;
           }
-          if (yield* Deferred.isDone(context.promptWireSettled)) return;
+          if (settledCommandDetachOnly) {
+            if (
+              !canDetachOpenPromptCommands ||
+              ![...context.tools.values()].some(isDetachableOpenPromptCommand)
+            ) {
+              return;
+            }
+          } else if (yield* Deferred.isDone(context.promptWireSettled)) {
+            return;
+          }
           if (hasDeferredBackgroundWork(context, ignoreDetachableCommand)) return;
           if (yield* promptInactivityPaused(context, ignoreDetachableCommand)) return;
           const verifyGeneration = context.unsettledReplyVerifyGeneration;
@@ -12583,7 +12669,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             yield* Effect.sleep(Duration.millis(unsettledReplyVerifyGraceMillis));
             // Read before the permit so Stop and the next turn never wait on it. This check
             // leaves `lastBackgroundProgressTokens` to the inactivity watchdog.
-            const backgroundActivity = yield* readPromptBackgroundActivity(context.nativeThreadId);
+            const backgroundActivity = settledCommandDetachOnly
+              ? undefined
+              : yield* readPromptBackgroundActivity(context.nativeThreadId);
             yield* runtimeTransitionPermit.withPermit(
               retireFinishedSilentPrompt(
                 context,
@@ -12592,6 +12680,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 dispatched,
                 activitySeq,
                 backgroundActivity,
+                settledCommandDetachOnly,
               ),
             );
           }).pipe(
@@ -12752,7 +12841,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 yield* finalizeTurn(context, "completed");
                 return "retired" as const;
               }
-              const failed = recorded === "completed" ? undefined : recorded;
+              const failed =
+                recorded === "completed" || recorded === "in_progress" ? undefined : recorded;
               const minutes = Math.max(1, Math.round(timeoutMillis / 60_000));
               yield* finalizeTurn(
                 context,
@@ -13056,6 +13146,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* Ref.set(completedCompactionIds, new Set());
           yield* Ref.set(snapshot, emptySnapshotState());
           yield* Ref.set(postSettleOutcomeCheckBySessionId, new Map());
+          plannerFinalSupportedSessions.clear();
           yield* continuationPermit.withPermit(
             Effect.gen(function* () {
               yield* Ref.update(continuationGeneration, (value) => value + 1);
@@ -13234,7 +13325,23 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     result.stopReason === "cancelled"
                       ? undefined
                       : yield* settle.checkPromptOutcome(result);
-                  const hiddenFailure = outcome === "completed" ? undefined : outcome;
+                  const hiddenFailure =
+                    outcome === "completed" || outcome === "in_progress" ? undefined : outcome;
+                  if (
+                    hiddenFailure === undefined &&
+                    settle.checkPromptOutcome !== undefined &&
+                    !context.interrupted &&
+                    result.stopReason === "end_turn" &&
+                    (postSettleContinuationEnabled || defersFinalizeForBackgroundWork) &&
+                    !plannerFinalSupportedSessions.has(context.nativeThreadId)
+                  ) {
+                    const retiredOutcome = yield* settle.checkPromptOutcome(result, {
+                      retired: true,
+                    });
+                    if (retiredOutcome === "completed" || retiredOutcome === "in_progress") {
+                      plannerFinalSupportedSessions.add(context.nativeThreadId);
+                    }
+                  }
                   const resumeWith = hiddenFailure?.resumeWith;
                   if (
                     hiddenFailure !== undefined &&
@@ -13345,6 +13452,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       context.replyOpen = true;
                       context.steerBoundary?.onReplyResumed?.();
                       if (pendingReply) yield* scheduleDeferredFinalize(context);
+                    } else if (deferredBackgroundWork && !context.replyOpen) {
+                      yield* scheduleUnsettledReplyVerification(context);
                     }
                     yield* (
                       options.testHooks?.afterPromptSettledWithBackgroundWork?.() ?? Effect.void

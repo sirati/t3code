@@ -47,6 +47,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
+import * as TurnCompletionVerifierService from "./TurnCompletionVerifierService.ts";
 import * as SelfForkService from "./SelfForkService.ts";
 import * as SideChatCacheForkService from "./SideChatCacheForkService.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
@@ -397,6 +398,11 @@ const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
   ),
 );
 const layerSelfForkProvided = SelfForkService.layer.pipe(Layer.provide(layerOrchestratorProvided));
+const layerTurnCompletionVerifierProvided = TurnCompletionVerifierService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(layerOrchestratorProvided, layerScheduledTaskProvided, layerSelfForkProvided),
+  ),
+);
 const layerThreadWorkspaceServiceProvided = ThreadWorkspaceService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -515,6 +521,7 @@ export const layerProduction = Layer.mergeAll(
   layerSideChatCacheForkProvided,
   layerScheduledTaskProvided,
   layerSelfForkProvided,
+  layerTurnCompletionVerifierProvided,
   layerWorkflowsProvided,
   layerThreadCompactProvided,
   layerAgentCityProvided,

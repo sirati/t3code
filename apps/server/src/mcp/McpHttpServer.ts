@@ -40,6 +40,7 @@ import {
   RuntimeMode,
   OrchestrationV2LinkedSender,
   ThreadId,
+  TURN_COMPLETION_VERIFIER_TOOL_NAME_SET,
 } from "@t3tools/contracts";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -53,6 +54,7 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as TurnCompletionVerifierService from "../orchestration-v2/TurnCompletionVerifierService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
@@ -109,6 +111,8 @@ import { AgentCityToolkit } from "./toolkits/agentCity/tools.ts";
 import * as AgentCityHandlers from "./toolkits/agentCity/handlers.ts";
 import { SelfForkToolkit } from "./toolkits/selfFork/tools.ts";
 import * as SelfForkHandlers from "./toolkits/selfFork/handlers.ts";
+import { TurnCompletionVerifierToolkit } from "./toolkits/turnCompletionVerifier/tools.ts";
+import * as TurnCompletionVerifierHandlers from "./toolkits/turnCompletionVerifier/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -430,6 +434,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
+  const turnCompletionVerifier = yield* Effect.serviceOption(
+    TurnCompletionVerifierService.TurnCompletionVerifierService,
+  );
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -556,6 +563,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
+    const verifierSession =
+      limited.thread === undefined || Option.isNone(turnCompletionVerifier)
+        ? undefined
+        : yield* turnCompletionVerifier.value.getVerifierSession(limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -569,6 +580,14 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       threadGroups,
       origin,
       ...(forge === undefined ? {} : { forge }),
+      ...(verifierSession === undefined
+        ? {}
+        : {
+            turnCompletionVerifier: {
+              parentThreadId: verifierSession.parentThreadId,
+              parentRunId: verifierSession.parentRunId,
+            },
+          }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
@@ -1935,6 +1954,12 @@ const layerSelfForkToolkit = servedToolkitRegistration(SelfForkToolkit, SelfFork
 
 const layerAgentCityToolkit = servedToolkitRegistration(AgentCityToolkit, AgentCityHandlers.layer);
 
+/** Verifier-only tools; registered outside `layerTools` so normal thread context budgets stay unchanged. */
+export const layerTurnCompletionVerifierToolkit = servedToolkitRegistration(
+  TurnCompletionVerifierToolkit,
+  TurnCompletionVerifierHandlers.layer,
+);
+
 const layerDeviceStandardToolkitRegistration = servedToolkitRegistration(
   DeviceStandardToolkit,
   DeviceHandlers.layerStandard,
@@ -2200,7 +2225,15 @@ const layerDeferredListing = McpServer.visibility(
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
+      const scopeValue = Option.getOrUndefined(scope);
+      const providerSessionId = scopeValue?.thread?.providerSessionId;
+      // Verifier subthreads must always see their completion tools eagerly, even under deferred modes.
+      if (
+        scopeValue?.turnCompletionVerifier !== undefined &&
+        TURN_COMPLETION_VERIFIER_TOOL_NAME_SET.has(target)
+      ) {
+        return true;
+      }
       if (
         providerSessionId !== undefined &&
         headers[MCP_DIRECT_TOOLS_HEADER]?.trim() === "1" &&
@@ -2287,7 +2320,10 @@ export const layerMilestoneEvents = Layer.effectDiscard(
 );
 
 export const layer = layerMcpTransport(
-  Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents).pipe(
-    Layer.provide(ToolFailures.layer),
-  ),
+  Layer.mergeAll(
+    layerTools,
+    layerTurnCompletionVerifierToolkit,
+    layerToolSearch,
+    layerMilestoneEvents,
+  ).pipe(Layer.provide(ToolFailures.layer)),
 );

@@ -1,4 +1,8 @@
-import { OrchestratorMcpFailure, SELF_FORK_TOOL_NAME } from "@t3tools/contracts";
+import {
+  isTurnCompletionVerifierThreadId,
+  OrchestratorMcpFailure,
+  SELF_FORK_TOOL_NAME,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -25,7 +29,10 @@ export const layer = McpToolAccess.toLayer(SelfForkToolkit, {
             "t3_thread_fork_self acts as the calling T3 thread, so it needs an agent running inside T3 Code.",
         });
       }
-      if (caller.id.startsWith("t3-verifier:")) {
+      if (
+        scope.turnCompletionVerifier !== undefined ||
+        isTurnCompletionVerifierThreadId(caller.id)
+      ) {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: "Turn-completion verifier threads cannot fork themselves.",

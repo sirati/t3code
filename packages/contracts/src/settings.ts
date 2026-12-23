@@ -20,7 +20,9 @@ import {
   ForwardCompatibleNullable,
   CliArgsString,
   ForwardCompatibleOptional,
+  NonNegativeInt,
   OmittedWhenNull,
+  PositiveInt,
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
@@ -89,6 +91,8 @@ import {
   ThreadViews,
   type ThreadView,
 } from "./threadViews.ts";
+import { DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG } from "./turnCompletionVerifier.ts";
+
 export const QuicRedundancyMode = Schema.Literals(["auto", "1", "2", "3", "off"]);
 export type QuicRedundancyMode = typeof QuicRedundancyMode.Type;
 
@@ -1155,6 +1159,23 @@ export const ObservabilitySettings = Schema.Struct({
 });
 export type ObservabilitySettings = typeof ObservabilitySettings.Type;
 
+export const TurnCompletionVerifierSettings = Schema.Struct({
+  enabled: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG.enabled)),
+  ),
+  maxFollowUps: NonNegativeInt.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed(DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG.maxFollowUps),
+    ),
+  ),
+  maxContinuationsPerUserTurn: PositiveInt.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed(DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG.maxContinuationsPerUserTurn),
+    ),
+  ),
+});
+export type TurnCompletionVerifierSettings = typeof TurnCompletionVerifierSettings.Type;
+
 export const SourceControlWritingStyleMode = Schema.Literals([
   "repo_conventions",
   "conventional_commits",
@@ -1808,6 +1829,10 @@ export const ServerSettings = Schema.Struct({
   mailboxQueueDeferrals: MailboxQueueDeferrals.pipe(
     Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<MailboxQueueDeferral>)),
   ),
+  /** Automatic turn-completion verifier fork settings; disabled by default. */
+  turnCompletionVerifier: TurnCompletionVerifierSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -1844,6 +1869,7 @@ const SPARSE_NESTED_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "cloudSpeechCredentials",
   "observability",
   "sourceControlWritingStyle",
+  "turnCompletionVerifier",
 ]);
 
 const LEGACY_PROJECT_OVERRIDE_KEYS = [
@@ -2537,6 +2563,13 @@ export const ServerSettingsPatch = Schema.Struct({
   disabledSkills: Schema.optionalKey(DisabledSkills),
   threadViews: Schema.optionalKey(ThreadViews),
   mailboxQueueDeferrals: Schema.optionalKey(MailboxQueueDeferrals),
+  turnCompletionVerifier: Schema.optionalKey(
+    Schema.Struct({
+      enabled: Schema.optionalKey(Schema.Boolean),
+      maxFollowUps: Schema.optionalKey(NonNegativeInt),
+      maxContinuationsPerUserTurn: Schema.optionalKey(PositiveInt),
+    }),
+  ),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

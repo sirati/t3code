@@ -8851,10 +8851,14 @@
     ]
   ],
   "a70213a92747bc79": [["count"], " działa"],
+  "0f2b6eaef80ed06f": [["count"], " z limitem"],
   "5cd31e4a180d5252": [["count"], " gotowe"],
   "b68af0dcf56ec1c2": [["count"], " nieudane"],
   "6b5f4968cdc321b8": [["count"], " zatrzymane"],
   "b0ae5317e8dcfc58": [["count"], " bezczynne"],
+  "46119b67f9a0235a": ["Wznawia się ", ["time"]],
+  "9d9ae0f46ac61032": ["Limit użycia · Wznawia się ", ["time"]],
+  "7aaea3d4e704503f": "Limit użycia",
   "c9e7bc311a041f09": "Projekt",
   "d842d00ea0b81447": "Gałąź",
   "b92ed6e2a1ff7185": "Worktree",
@@ -9182,6 +9186,8 @@
       }
     ]
   ],
+  "67ce83f0ee22696e": "View name is required.",
+  "b3b880a0389e532e": ["A view named \"", ["name"], "\" already exists."],
   "45fefda8ed839d5d": "Nie udało się zsynchronizować wątku.",
   "da591440b6b0d949": "Nie udało się wczytać wcześniejszej aktywności.",
   "716d2957c562c136": "Historia pracy uległa zmianie. Spróbuj wczytać ją ponownie.",
@@ -12736,6 +12742,8 @@
   "52df2c66071357de": "Filtruj wątki według projektu",
   "e0b74d6b4e32d3af": "Resetuj filtry wątków",
   "f046283284b14165": "Otwiera ustawienia środowiska",
+  "31ba305b345eb1ee": "View",
+  "ca630ba097d8cd55": "Manage views…",
   "c9490daa2b447b64": "Odrzucić szkic?",
   "002002033d8524aa": ["“", ["title"], "” zostanie usunięty."],
   "1abf6226cbbaa6cb": "Odrzuć",
@@ -13907,6 +13915,11 @@
   "0014ce0aaf1bd68a": "Tylko do odczytu",
   "048b8a737af895ac": "W tym wątku nie ma jeszcze niczego.",
   "d148218513d9950a": "Dołącz do sieci, w której się znajduje, np. jej sieci Tailscale, i spróbuj ponownie. Tutaj możesz dalej czytać.",
+  "373d42a4d7abb436": ["Requeued while working. Jump to your last message: ", ["snippet"]],
+  "07d5863b93f9803a": "Requeued while working. Jump to your last message",
+  "3a5baa23c2462401": "Requeued while working",
+  "8c537b18e725c397": ["Last sent: “", ["snippet"], "”"],
+  "9183dc4d9a51aec8": "Jump to your last message",
   "182f9f0359f6e72d": [["denial"], " Przełącz tryb tego wątku, aby kontynuować."],
   "15fbf832826c8bb5": ["Przełącz na ", ["mode"]],
   "191fbce0f977ee6b": "Aplikacja",
@@ -14226,6 +14239,10 @@
   "8f9d7e25b9257659": "Ponów audio",
   "7304ce075cc49112": "Odtwórz audio",
   "470e06009bb38fb8": "Niedostępne · dotknij odtwórz, aby ponowić",
+  "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
+  "d8ed5b80fa889283": "Hide from view",
+  "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
+  "8425c287b1df9471": "Unhide from view",
   "b3aaece85b792759": "Obraz Markdown",
   "280c97ea2a4db41e": "Ładowanie obrazu…",
   "ed052a9db03205a9": [["appName"], ", Wątki"],
@@ -14288,7 +14305,7 @@
   "7f2677966de2725a": ["Workflow ", ["label"], ", ", ["status"]],
   "f59949f88261d67a": "Zwija workflow",
   "b176915355b94aa1": "Otwiera bieżącą fazę",
-  "c61cc5c2f6e0f609": [
+  "fb810accb7015d16": [
     "Faza ",
     ["title"],
     ", ",
@@ -14298,6 +14315,7 @@
       {
         "completed": "ukończona",
         "failed": "nieudana",
+        "limited": "limit użycia",
         "other": "w kolejce",
         "stopped": "zatrzymana",
         "working": "działa"
@@ -14307,7 +14325,7 @@
     ["count"],
     " ukończonych"
   ],
-  "214c1d6ba0c990d9": [
+  "46c26ef34789082c": [
     "Faza ",
     ["title"],
     ", ",
@@ -14317,6 +14335,7 @@
       {
         "completed": "ukończona",
         "failed": "nieudana",
+        "limited": "limit użycia",
         "other": "w kolejce",
         "stopped": "zatrzymana",
         "working": "działa"
@@ -14437,6 +14456,32 @@
   ],
   "212c7a5ff1b4dcb4": "Zwija dokończone wątki.",
   "09c38219cc596953": "Rozwija dokończone wątki.",
+  "e6998174694df4fb": "Not Settled",
+  "0403a897ad6aad35": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " not settled thread"],
+        "other": [["count"], " not settled threads"]
+      }
+    ]
+  ],
+  "70e559837b708653": "Collapses the not settled threads.",
+  "c22606b3bf9dc40b": "Expands the not settled threads.",
+  "484712e66df5b34e": "Hidden",
+  "c3ab6b10bfd4d0de": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " hidden thread"],
+        "other": [["count"], " hidden threads"]
+      }
+    ]
+  ],
+  "bdf094b13f693010": "Collapses the hidden threads.",
+  "c05ce0e4ca4a36fb": "Expands the hidden threads.",
   "e7de49df44a55333": "Porzuć",
   "4eee0e126aaba815": "Odrzuć powiadomienie o obudzeniu",
   "2901319785f41e37": ["Porzuć ", ["title"]],
@@ -14790,6 +14835,26 @@
   ],
   "627b14be9aa10437": "Urządzenie nie mogło zapisać Twoich widoków. Spróbuj ponownie.",
   "2e6d340986340a5d": [["list"], ", przełącz listę"],
+  "8a3b77f5ea3eb3f7": "Views",
+  "7378c92b0b068105": "New view",
+  "e01f0725d2458f6d": [["count"], " selected projects"],
+  "3245c3d5a462059a": ["Edit ", ["name"]],
+  "4b0fafe07373b407": "Edit view",
+  "b069e91a0e1220d2": "e.g. Inbox, Reviews",
+  "01b7b4768d977681": "Separate",
+  "5562b0ce6bd24a2b": "Inherit from default",
+  "05283673f2b137f4": "Same as default",
+  "e42fd25c651cf773": "Disabled",
+  "76794da30548a51e": "Mailbox",
+  "1e0661dab20da804": "Mailbox mode",
+  "f41d63f1a0c539cd": "Order by unread / waiting on you, auto-advance on send, collapse read into Not Settled.",
+  "489785512b47b86d": "Projects (empty = all projects)",
+  "90f0cca7e2165eed": "No projects available",
+  "f68dcb9719f7540b": "Pins",
+  "051c299faaea96d1": "Groups",
+  "0e664591e303e30b": "Working threads",
+  "86994e44d6b6624f": "Pinned threads",
+  "a7e2554c47b04d38": "Delete view",
   "90ad2e9842897efe": "Wątki",
   "f90f0350d232b28f": "Filtruj wątki",
   "f1f93588e6aae8ba": "Opcje listy wątków",
@@ -14798,6 +14863,7 @@
   "32dfb3ede9a2a65f": "Edytuj karty nawigacji",
   "abea4309fea8f0d0": "Nawigacja",
   "a7d580b66c9dff55": [["product"], ", ", ["title"]],
+  "908ee0ad3ef214d4": "Long-press to switch thread views",
   "d818bb7d6e141dec": "Wątki",
   "266afba0a5935799": "Pulle",
   "d25bb6870d32fe56": [

@@ -3,8 +3,13 @@ import type {
   OrchestrationV2ProviderFailure,
   OrchestrationV2Run,
   OrchestrationV2TurnItem,
+  OrchestrationV2UsageLimitInfo,
+  OrchestrationV2UsageLimitSource,
+  ProviderDriverKind,
+  ProviderInstanceId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { antigravityBudgetBucketForModel } from "./usageLimits.ts";
 
 type ErrorTurnItem = Extract<OrchestrationV2TurnItem, { type: "error" }>;
 /** Only error items are read, so callers may pass items stripped of other fields. */
@@ -196,6 +201,15 @@ export function usageLimitNoticeResetAt(input: {
   readonly nowMs: number;
 }): string | null {
   const { runId, resetAt, stoppedAtMs, recovery, snoozedUntilMs, nowMs } = input;
+  if (runId != null && recovery?.runId === runId && recovery.resetAt !== null) {
+    const retryMs = Date.parse(recovery.resetAt);
+    const armed =
+      recovery.autoResume ||
+      (recovery.snooze === true && snoozedUntilMs === retryMs && retryMs > nowMs);
+    if (armed && recovery.source === "cliproxy" && retryMs > stoppedAtMs) {
+      return recovery.resetAt;
+    }
+  }
   if (resetAt != null && Date.parse(resetAt) > stoppedAtMs) return resetAt;
   if (runId == null || recovery?.runId !== runId || recovery.resetAt === null) {
     return resetAt ?? null;
@@ -205,6 +219,84 @@ export function usageLimitNoticeResetAt(input: {
     recovery.autoResume ||
     (recovery.snooze === true && snoozedUntilMs === retryMs && retryMs > nowMs);
   return armed && retryMs > stoppedAtMs ? recovery.resetAt : (resetAt ?? null);
+}
+
+export function buildUsageLimitInfo(input: {
+  readonly runId?: string | null | undefined;
+  readonly resetAt: string | null | undefined;
+  readonly stoppedAtMs?: number | undefined;
+  readonly recovery: OrchestrationV2LimitRecovery | null | undefined;
+  readonly snoozedUntilMs?: number | null | undefined;
+  readonly nowMs?: number | undefined;
+  readonly autoResumeEnabled?: boolean | undefined;
+  readonly reason: string | null | undefined;
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly model: string | null | undefined;
+  readonly driver?: ProviderDriverKind | null | undefined;
+  readonly proxyRecoveryId?: string | null | undefined;
+}): OrchestrationV2UsageLimitInfo {
+  const matchedRecovery =
+    input.recovery != null && (input.runId == null || input.recovery.runId === input.runId)
+      ? input.recovery
+      : null;
+  const effectiveResetAt =
+    matchedRecovery?.source === "cliproxy" &&
+    matchedRecovery.resetAt !== null &&
+    matchedRecovery.autoResume
+      ? matchedRecovery.resetAt
+      : input.stoppedAtMs !== undefined && input.nowMs !== undefined
+        ? usageLimitNoticeResetAt({
+            runId: input.runId,
+            resetAt: input.resetAt,
+            stoppedAtMs: input.stoppedAtMs,
+            recovery: matchedRecovery,
+            snoozedUntilMs: input.snoozedUntilMs ?? null,
+            nowMs: input.nowMs,
+          })
+        : (matchedRecovery?.resetAt ?? input.resetAt ?? null);
+  const autoResumeArmed =
+    matchedRecovery !== null
+      ? matchedRecovery.autoResume
+      : input.autoResumeEnabled === true &&
+        (effectiveResetAt !== null || input.proxyRecoveryId != null);
+  const source: OrchestrationV2UsageLimitSource =
+    matchedRecovery?.source ??
+    (matchedRecovery?.proxyRecoveryId !== undefined || input.proxyRecoveryId != null
+      ? "cliproxy"
+      : effectiveResetAt !== null && effectiveResetAt !== input.resetAt
+        ? "backoff"
+        : "provider");
+  const budgetBucket =
+    matchedRecovery?.budgetBucket ??
+    (input.driver === "antigravity"
+      ? (antigravityBudgetBucketForModel(input.model) ?? null)
+      : undefined);
+  return {
+    resumeAt: autoResumeArmed ? effectiveResetAt : null,
+    resetsAt: effectiveResetAt,
+    source,
+    reason: input.reason?.trim() || "Usage limit reached.",
+    providerInstanceId: input.providerInstanceId,
+    model: input.model ?? null,
+    ...(budgetBucket !== undefined ? { budgetBucket } : {}),
+  };
+}
+
+export function sameUsageLimitInfo(
+  left: OrchestrationV2UsageLimitInfo | null | undefined,
+  right: OrchestrationV2UsageLimitInfo | null | undefined,
+): boolean {
+  if (left == null && right == null) return true;
+  if (left == null || right == null) return false;
+  return (
+    left.resumeAt === right.resumeAt &&
+    left.resetsAt === right.resetsAt &&
+    left.source === right.source &&
+    left.reason === right.reason &&
+    left.providerInstanceId === right.providerInstanceId &&
+    left.model === right.model &&
+    (left.budgetBucket ?? null) === (right.budgetBucket ?? null)
+  );
 }
 
 /** Retains a limited run's outcome when higher-ordinal runs never started. */

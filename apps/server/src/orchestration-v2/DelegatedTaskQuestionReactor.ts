@@ -101,7 +101,7 @@ const make = Effect.gen(function* () {
         if (!["completed", "failed", "waiting"].includes(event.payload.status)) return;
         const parent = yield* projections.getThreadRecords(event.threadId, ["subagents"], {
           subagentRunIds: [event.payload.id],
-          subagentStatuses: ["idle", "pending", "running", "waiting"],
+          subagentStatuses: ["idle", "pending", "running", "waiting", "usage_limited"],
         });
         if (parent.thread.archivedAt !== null || parent.thread.deletedAt !== null) return;
         for (const task of parent.subagents) {

@@ -419,17 +419,28 @@ export function formatSelectedEffort(
   return null;
 }
 
-const SUBAGENT_STATUS_LABELS: Record<OrchestrationV2ExecutionNode["status"], string> = {
-  idle: msg("Idle"),
-  pending: msg("Working"),
-  running: msg("Working"),
-  waiting: msg("Waiting"),
-  completed: msg("Completed"),
-  interrupted: msg("Interrupted"),
-  failed: msg("Failed"),
-  cancelled: msg("Cancelled"),
-  rolled_back: msg("Cancelled"),
-};
+function subagentStatusLabel(status: OrchestrationV2ExecutionNode["status"], resolve: M): string {
+  switch (status) {
+    case "idle":
+      return resolve(msg("Idle"));
+    case "pending":
+    case "running":
+      return resolve(msg("Working"));
+    case "waiting":
+      return resolve(msg("Waiting"));
+    case "usage_limited":
+      return resolve(msg({ context: "agent status" })`Usage limited`);
+    case "completed":
+      return resolve(msg("Completed"));
+    case "interrupted":
+      return resolve(msg("Interrupted"));
+    case "failed":
+      return resolve(msg("Failed"));
+    case "cancelled":
+    case "rolled_back":
+      return resolve(msg("Cancelled"));
+  }
+}
 
 export function formatProviderSubagentStatus(
   status: ProviderSubagentStatus | null,
@@ -437,8 +448,8 @@ export function formatProviderSubagentStatus(
   resolve: M = mSource,
 ): string {
   if (status === null) return resolve(msg("Starting"));
-  const label = resolve(SUBAGENT_STATUS_LABELS[status.status]);
-  const live = isOrchestrationV2WorkActive(status.status);
+  const label = subagentStatusLabel(status.status, resolve);
+  const live = isOrchestrationV2WorkActive(status.status) && status.status !== "usage_limited";
   if (!live && status.status !== "completed") return label;
   const start = status.startedAt === null ? Number.NaN : Date.parse(status.startedAt);
   const end = live

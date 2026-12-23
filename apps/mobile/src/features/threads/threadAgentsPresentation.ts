@@ -1,8 +1,11 @@
 import {
+  formatCompactUsageLimitEta,
   formatSubagentDisplayTitle,
   resolveSubagentMetadata,
   subagentCardDetail,
   subagentCardPreview,
+  subagentUsageLimitedStatusLabel,
+  usageLimitResumeAt,
 } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isActiveSubagentStatus,
@@ -21,7 +24,7 @@ import { mSource, msg } from "gt-react-native";
 
 import type { MessageResolver } from "../../i18n/messages";
 
-export type SubagentRowTone = "working" | "completed" | "failed" | "stopped";
+export type SubagentRowTone = "working" | "limited" | "completed" | "failed" | "stopped";
 
 export interface SubagentRowPresentation {
   readonly title: string;
@@ -46,6 +49,7 @@ function rowTitle(
 }
 
 function rowTone(status: OrchestrationV2Subagent["status"]): SubagentRowTone {
+  if (status === "usage_limited") return "limited";
   if (isActiveSubagentStatus(status)) return "working";
   if (status === "completed") return "completed";
   if (status === "failed") return "failed";
@@ -55,6 +59,7 @@ function rowTone(status: OrchestrationV2Subagent["status"]): SubagentRowTone {
 function rowStatusLabel(
   status: OrchestrationV2Subagent["status"],
   resolve: MessageResolver,
+  usageLimit?: OrchestrationV2Subagent["usageLimit"] | null,
 ): string {
   switch (status) {
     case "pending":
@@ -62,6 +67,11 @@ function rowStatusLabel(
       return resolve(msg({ context: "agent status" })`Working`);
     case "waiting":
       return resolve(msg({ context: "agent status" })`Waiting`);
+    case "usage_limited":
+      return subagentUsageLimitedStatusLabel(
+        formatCompactUsageLimitEta(usageLimitResumeAt(usageLimit)),
+        resolve,
+      );
     case "idle":
       return resolve(msg({ context: "agent status" })`Idle`);
     case "completed":
@@ -86,7 +96,9 @@ export function resolveSubagentRowPresentation(
     | "result"
     | "childThreadId"
     | "remoteChild"
-  >,
+  > & {
+    readonly usageLimit?: OrchestrationV2Subagent["usageLimit"] | null | undefined;
+  },
   canOpenRemote = false,
   resolve: MessageResolver = mSource,
 ): SubagentRowPresentation {
@@ -94,7 +106,11 @@ export function resolveSubagentRowPresentation(
   return {
     title: rowTitle(subagent, resolve),
     detail: subagentCardPreview(subagent),
-    statusLabel: rowStatusLabel(orchestrationV2SubagentDisplayStatus(subagent), resolve),
+    statusLabel: rowStatusLabel(
+      orchestrationV2SubagentDisplayStatus(subagent),
+      resolve,
+      subagent.usageLimit,
+    ),
     tone: rowTone(subagent.status),
     live,
     canOpenThread:
@@ -115,9 +131,16 @@ export interface WorkflowRailItem {
 
 function railTone(members: ReadonlyArray<RuntimeSubagent>): WorkflowRailTone {
   if (members.every((member) => member.status === "pending")) return "queued";
-  if (members.some((member) => isActiveSubagentStatus(member.status) || member.status === "idle")) {
+  if (
+    members.some(
+      (member) =>
+        (isActiveSubagentStatus(member.status) && member.status !== "usage_limited") ||
+        member.status === "idle",
+    )
+  ) {
     return "working";
   }
+  if (members.some((member) => member.status === "usage_limited")) return "limited";
   if (members.some((member) => member.status === "failed")) return "failed";
   return members.every((member) => member.status === "completed") ? "completed" : "stopped";
 }
@@ -160,6 +183,7 @@ export function nextWorkflowSelection(
   return (
     (
       filled.find((item) => item.tone === "working") ??
+      filled.find((item) => item.tone === "limited") ??
       filled.find((item) => item.tone === "failed") ??
       filled.at(-1)
     )?.key ?? null

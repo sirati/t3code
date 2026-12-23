@@ -337,6 +337,10 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
               runId: recovery.runId,
               resetAt: recovery.resetAt,
               proxyRecoveryId: recovery.proxyRecoveryId,
+              ...(recovery.source !== undefined ? { source: recovery.source } : {}),
+              ...(recovery.budgetBucket !== undefined
+                ? { budgetBucket: recovery.budgetBucket }
+                : {}),
               snooze: false,
             },
           },

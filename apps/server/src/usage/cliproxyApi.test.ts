@@ -6,7 +6,12 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 
-import { makeCliproxyApi } from "./cliproxyApi.ts";
+import {
+  CliproxySessionAffinityFetch,
+  lookupCliproxySessionAffinity,
+  lookupCliproxySessionAffinityFromSettings,
+  makeCliproxyApi,
+} from "./cliproxyApi.ts";
 
 const config = {
   kind: "cliproxy",
@@ -648,6 +653,150 @@ describe("CLIProxyAPI built-in management API", () => {
         unreadProviders: ["gemini-cli", "kimi-ai"],
       });
       expect(test.requests.every((request) => request.path.endsWith("/auth-files"))).toBe(true);
+    }),
+  );
+
+  it.effect("looks up session affinity via zero-upstream management endpoint", () =>
+    Effect.gen(function* () {
+      const seenUrls: Array<string> = [];
+      const http = HttpClient.make((request) =>
+        Effect.sync(() => {
+          expect(request.method).toBe("GET");
+          expect(request.headers.authorization).toBe("Bearer management-secret");
+          seenUrls.push(request.url);
+          const url = new URL(request.url);
+          const sessionId = url.searchParams.get("session_id");
+          const provider = url.searchParams.get("provider");
+          if (sessionId === "sess-bound" && provider === "claude") {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                bound: true,
+                session_id: "sess-bound",
+                auth_id: "auth-claude-1",
+                email: "alice@example.com",
+              }),
+            );
+          }
+          if (sessionId === "sess-email-only") {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                bound: true,
+                session_id: "sess-email-only",
+                email: "codex@example.com",
+              }),
+            );
+          }
+          if (sessionId === "sess-invalid-email") {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                bound: true,
+                session_id: "sess-invalid-email",
+                email: "account@local.invalid",
+              }),
+            );
+          }
+          if (sessionId === "sess-unbound") {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                bound: false,
+                session_id: "sess-unbound",
+                auth_id: "should-ignore",
+              }),
+            );
+          }
+          return HttpClientResponse.fromWeb(request, Response.json({}, { status: 404 }));
+        }),
+      );
+      const api = yield* makeCliproxyApi.pipe(
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.provide(NodeCrypto.layer),
+      );
+      expect(
+        yield* api.lookupSessionAffinity(
+          { ...config, url: "http://hub.test:8317/v0/management" },
+          { sessionId: "sess-bound", provider: "claude" },
+        ),
+      ).toBe("auth-claude-1");
+      expect(
+        yield* api.lookupSessionAffinity(
+          { ...config, url: "http://hub.test:8317/prefix/management.html" },
+          { sessionId: "sess-email-only", provider: "codex" },
+        ),
+      ).toBe("codex@example.com");
+      expect(
+        yield* api.lookupSessionAffinity(config, {
+          sessionId: "sess-invalid-email",
+          provider: "antigravity",
+        }),
+      ).toBeUndefined();
+      expect(
+        yield* api.lookupSessionAffinity(config, {
+          sessionId: "sess-unbound",
+          provider: "claude",
+        }),
+      ).toBeUndefined();
+      expect(
+        yield* api.lookupSessionAffinity(config, {
+          sessionId: "sess-missing",
+          provider: "claude",
+        }),
+      ).toBeUndefined();
+      expect(seenUrls[0]).toBe(
+        "http://hub.test:8317/v8/management/routing/session-affinity?session_id=sess-bound&provider=claude",
+      );
+      expect(seenUrls[1]).toBe(
+        "http://hub.test:8317/prefix/v8/management/routing/session-affinity?session_id=sess-email-only&provider=codex",
+      );
+
+      // Direct fetch helper and settings-based hub selection prefer matching endpoint origin.
+      const fetchCalls: Array<string> = [];
+      const mockFetch: typeof fetch = async (input, init) => {
+        fetchCalls.push(String(input));
+        expect((init?.headers as Record<string, string>)?.Authorization).toMatch(/^Bearer key-/);
+        if (String(input).startsWith("http://127.0.0.1:8317/")) {
+          return Response.json({ bound: true, auth_id: "auth-local-hub" });
+        }
+        return Response.json({ bound: true, auth_id: "auth-other-hub" });
+      };
+      expect(
+        yield* lookupCliproxySessionAffinity(
+          { url: "http://127.0.0.1:8317", managementKey: "key-local" },
+          { sessionId: "sess-1", provider: "codex" },
+          mockFetch,
+        ),
+      ).toBe("auth-local-hub");
+      fetchCalls.length = 0;
+      const fromSettings = yield* lookupCliproxySessionAffinityFromSettings({
+        getSettings: Effect.succeed({
+          usageLimitSources: {
+            "a-remote": {
+              kind: "cliproxy",
+              url: "https://remote.example:8317",
+              managementKey: "key-remote",
+              enabled: true,
+            },
+            "z-local": {
+              kind: "cliproxy",
+              url: "http://127.0.0.1:8317",
+              managementKey: "key-local",
+              enabled: true,
+            },
+          },
+        }),
+        input: {
+          sessionId: "sess-1",
+          provider: "claude",
+          endpointUrl: "http://127.0.0.1:8317/v1",
+        },
+      }).pipe(Effect.provideService(CliproxySessionAffinityFetch, mockFetch));
+      expect(fromSettings).toBe("auth-local-hub");
+      expect(fetchCalls).toEqual([
+        "http://127.0.0.1:8317/v8/management/routing/session-affinity?session_id=sess-1&provider=claude",
+      ]);
     }),
   );
 });

@@ -1,12 +1,23 @@
-import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import {
+  DEFAULT_THREAD_VIEW,
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  type ThreadView,
+} from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Thread } from "../types";
 import { buildThreadActionItems, type CommandPaletteActionItem } from "./CommandPalette.logic";
-import { buildQuickThreadSearchGroups } from "./ThreadQuickSearch.logic";
+import {
+  buildQuickThreadSearchGroups,
+  buildQuickThreadSearchViewItems,
+} from "./ThreadQuickSearch.logic";
 
 const LOCAL_ENVIRONMENT_ID = EnvironmentId.make("environment-local");
 const PROJECT_ID = ProjectId.make("project-1");
+const OTHER_PROJECT_ID = ProjectId.make("project-2");
 
 function makeThread(overrides: Partial<Thread> = {}): Thread {
   return makeThreadFixture({
@@ -146,5 +157,109 @@ describe("buildQuickThreadSearchGroups", () => {
     // Exact transcript phrase match stays in the transcript group below title/metadata matches,
     // and threads already shown in the title group are not duplicated.
     expect(groups[1]?.items.map((item) => item.title)).toEqual(["Daily notes"]);
+  });
+
+  it("prioritizes threads in the active view and heavily penalizes hidden, settled, and archived threads", () => {
+    const activeInView = makeThread({
+      id: ThreadId.make("in-view"),
+      projectId: PROJECT_ID,
+      title: "Release checklist",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+    });
+    const activeOutsideView = makeThread({
+      id: ThreadId.make("out-of-view"),
+      projectId: OTHER_PROJECT_ID,
+      title: "Release checklist",
+      updatedAt: "2026-03-10T00:00:00.000Z",
+    });
+    const settledInView = makeThread({
+      id: ThreadId.make("settled"),
+      projectId: PROJECT_ID,
+      title: "Release checklist",
+      settledOverride: "settled",
+      updatedAt: "2026-03-10T00:00:00.000Z",
+    });
+    const hiddenInView = makeThread({
+      id: ThreadId.make("hidden"),
+      projectId: PROJECT_ID,
+      title: "Release checklist",
+      updatedAt: "2026-03-10T00:00:00.000Z",
+    });
+
+    const liveItems = buildThreadActionItems({
+      threads: [hiddenInView, settledInView, activeOutsideView, activeInView],
+      projectByKey: new Map([
+        [`${LOCAL_ENVIRONMENT_ID}:${PROJECT_ID}`, { title: "Primary" }],
+        [`${LOCAL_ENVIRONMENT_ID}:${OTHER_PROJECT_ID}`, { title: "Secondary" }],
+      ]),
+      icon: null,
+      runThread: async () => undefined,
+    });
+    const archivedItem: CommandPaletteActionItem = {
+      ...liveItems[0]!,
+      value: `thread:${LOCAL_ENVIRONMENT_ID}:archived`,
+      threadRef: { environmentId: LOCAL_ENVIRONMENT_ID, threadId: ThreadId.make("archived") },
+      projectKey: `${LOCAL_ENVIRONMENT_ID}:${PROJECT_ID}`,
+      archived: true,
+      title: "Release checklist archived",
+    };
+
+    const { groups } = buildQuickThreadSearchGroups({
+      threadItems: [...liveItems, archivedItem],
+      threadMessageItems: [],
+      viewContext: {
+        projectKeys: new Set([`${LOCAL_ENVIRONMENT_ID}:${PROJECT_ID}`]),
+        hiddenThreadKeys: new Set([`${LOCAL_ENVIRONMENT_ID}:hidden`]),
+      },
+      query: "Release checklist",
+      now: Date.parse("2026-03-11T00:00:00.000Z"),
+    });
+
+    const rankedIds = groups[0]?.items.map((item) => item.threadRef?.threadId);
+    expect(rankedIds).toEqual(["in-view", "out-of-view", "settled", "hidden", "archived"]);
+  });
+
+  it("matches and switches views directly by view name in the search overlay", async () => {
+    const onSelectView = vi.fn();
+    const inboxView: ThreadView = {
+      id: "view-inbox",
+      name: "Work Inbox",
+      mode: "mailbox",
+      projectKeys: [`${LOCAL_ENVIRONMENT_ID}:${PROJECT_ID}`],
+      hiddenThreadKeys: [],
+      workingVisibility: "shelf",
+      pinnedBehavior: "follow-working",
+    };
+    const viewItems = buildQuickThreadSearchViewItems({
+      views: [DEFAULT_THREAD_VIEW, inboxView],
+      activeViewId: DEFAULT_THREAD_VIEW.id,
+      renderIcon: () => null,
+      onSelectView,
+    });
+
+    const emptyResult = buildQuickThreadSearchGroups({
+      threadItems: [],
+      threadMessageItems: [],
+      viewItems,
+      query: "",
+    });
+    expect(emptyResult.groups.map((group) => group.value)).toEqual(["views"]);
+
+    const queryResult = buildQuickThreadSearchGroups({
+      threadItems: makeItems([makeThread({ title: "Work item" })]),
+      threadMessageItems: [],
+      viewItems,
+      query: "Work Inbox",
+      now: Date.parse("2026-03-11T00:00:00.000Z"),
+    });
+    expect(queryResult.groups[0]?.value).toBe("views");
+    expect(queryResult.groups[0]?.items[0]?.title).toBe("Work Inbox");
+
+    const firstItem = queryResult.groups[0]?.items[0];
+    expect(firstItem?.kind).toBe("action");
+    if (firstItem?.kind === "action") {
+      await firstItem.run();
+    }
+    expect(onSelectView).toHaveBeenCalledWith("view-inbox");
   });
 });

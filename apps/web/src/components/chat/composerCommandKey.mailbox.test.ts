@@ -1,0 +1,105 @@
+import { describe, expect, it } from "vite-plus/test";
+import { resolveMailboxEmptyComposerAction } from "./composerCommandKey";
+
+function makeEnterEvent(
+  overrides: Partial<
+    Pick<
+      KeyboardEvent,
+      "metaKey" | "ctrlKey" | "shiftKey" | "altKey" | "isComposing" | "keyCode" | "repeat"
+    >
+  > = {},
+) {
+  return {
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    isComposing: false,
+    keyCode: 13,
+    repeat: false,
+    ...overrides,
+  };
+}
+
+describe("resolveMailboxEmptyComposerAction", () => {
+  it("maps plain Enter on an empty composer in mailbox mode to defer", () => {
+    expect(
+      resolveMailboxEmptyComposerAction({
+        key: "Enter",
+        event: makeEnterEvent(),
+        mailboxMode: true,
+        routeKind: "server",
+        isLiteralPendingAnswer: false,
+        menuIsActive: false,
+        isComposerEmpty: true,
+        isMac: true,
+      }),
+    ).toBe("defer");
+  });
+
+  it("maps Cmd+Enter on macOS and Ctrl+Enter on non-macOS to mark-read", () => {
+    expect(
+      resolveMailboxEmptyComposerAction({
+        key: "Enter",
+        event: makeEnterEvent({ metaKey: true }),
+        mailboxMode: true,
+        routeKind: "server",
+        isLiteralPendingAnswer: false,
+        menuIsActive: false,
+        isComposerEmpty: true,
+        isMac: true,
+      }),
+    ).toBe("mark-read");
+
+    expect(
+      resolveMailboxEmptyComposerAction({
+        key: "Enter",
+        event: makeEnterEvent({ ctrlKey: true }),
+        mailboxMode: true,
+        routeKind: "server",
+        isLiteralPendingAnswer: false,
+        menuIsActive: false,
+        isComposerEmpty: true,
+        isMac: false,
+      }),
+    ).toBe("mark-read");
+
+    // Cross-platform mismatch does not trigger mark-read.
+    expect(
+      resolveMailboxEmptyComposerAction({
+        key: "Enter",
+        event: makeEnterEvent({ ctrlKey: true }),
+        mailboxMode: true,
+        routeKind: "server",
+        isLiteralPendingAnswer: false,
+        menuIsActive: false,
+        isComposerEmpty: true,
+        isMac: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("returns null outside mailbox mode, on non-empty composers, drafts, menus, or shifted Enter", () => {
+    const base = {
+      key: "Enter",
+      event: makeEnterEvent(),
+      mailboxMode: true,
+      routeKind: "server" as const,
+      isLiteralPendingAnswer: false,
+      menuIsActive: false,
+      isComposerEmpty: true,
+      isMac: true,
+    };
+    expect(resolveMailboxEmptyComposerAction({ ...base, mailboxMode: false })).toBeNull();
+    expect(resolveMailboxEmptyComposerAction({ ...base, isComposerEmpty: false })).toBeNull();
+    expect(resolveMailboxEmptyComposerAction({ ...base, routeKind: "draft" })).toBeNull();
+    expect(resolveMailboxEmptyComposerAction({ ...base, menuIsActive: true })).toBeNull();
+    expect(resolveMailboxEmptyComposerAction({ ...base, isLiteralPendingAnswer: true })).toBeNull();
+    expect(
+      resolveMailboxEmptyComposerAction({ ...base, event: makeEnterEvent({ shiftKey: true }) }),
+    ).toBeNull();
+    expect(
+      resolveMailboxEmptyComposerAction({ ...base, event: makeEnterEvent({ isComposing: true }) }),
+    ).toBeNull();
+  });
+});

@@ -523,6 +523,32 @@ const SHELF_COPY = {
     collapse: msg("Collapses the settled threads."),
     expand: msg("Expands the settled threads."),
   },
+  notSettled: {
+    label: msg({ context: "thread list section" })`Not Settled`,
+    count: ({ count }: { count: number }) =>
+      msg`${plural(
+        { count },
+        {
+          one: part`${{ count }} not settled thread`,
+          other: part`${{ count }} not settled threads`,
+        },
+      )}`,
+    collapse: msg("Collapses the not settled threads."),
+    expand: msg("Expands the not settled threads."),
+  },
+  hidden: {
+    label: msg({ context: "thread list section" })`Hidden`,
+    count: ({ count }: { count: number }) =>
+      msg`${plural(
+        { count },
+        {
+          one: part`${{ count }} hidden thread`,
+          other: part`${{ count }} hidden threads`,
+        },
+      )}`,
+    collapse: msg("Collapses the hidden threads."),
+    expand: msg("Expands the hidden threads."),
+  },
 } as const;
 
 function ThreadListShelfHeader(
@@ -582,6 +608,18 @@ export const ThreadListSettledShelfHeader = memo(function ThreadListSettledShelf
   props: ThreadListShelfHeaderProps,
 ) {
   return <ThreadListShelfHeader {...props} kind="settled" />;
+});
+
+export const ThreadListNotSettledShelfHeader = memo(function ThreadListNotSettledShelfHeader(
+  props: ThreadListShelfHeaderProps,
+) {
+  return <ThreadListShelfHeader {...props} kind="notSettled" />;
+});
+
+export const ThreadListHiddenShelfHeader = memo(function ThreadListHiddenShelfHeader(
+  props: ThreadListShelfHeaderProps,
+) {
+  return <ThreadListShelfHeader {...props} kind="hidden" />;
 });
 
 const FOLDER_DOT_CLASS_NAME: Record<ProjectFolderDot, string> = {
@@ -1478,6 +1516,8 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   readonly onArchiveThread: (thread: EnvironmentThreadShell) => void;
   readonly onPinThread: (thread: EnvironmentThreadShell) => void;
   readonly onUnpinThread: (thread: EnvironmentThreadShell) => void;
+  readonly isHiddenInView?: boolean;
+  readonly onToggleHideFromView?: (thread: EnvironmentThreadShell, hidden: boolean) => void;
   readonly onSetThreadAutoSettle: (thread: EnvironmentThreadShell, enabled: boolean) => void;
   readonly settlementSupported: boolean;
   readonly snoozeSupported: boolean;
@@ -1530,6 +1570,8 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     onArchiveThread,
     onPinThread,
     onUnpinThread,
+    isHiddenInView,
+    onToggleHideFromView,
     onSetThreadAutoSettle,
     onMoveThread,
     onStartMultiSelect,
@@ -1898,6 +1940,13 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       ...(canMarkUnread
         ? [{ id: "mark-unread", title: gt`Mark unread`, image: "envelope.badge" }]
         : []),
+      ...(onToggleHideFromView
+        ? [
+            isHiddenInView
+              ? { id: "unhide-from-view", title: gt`Unhide from view`, image: "eye" }
+              : { id: "hide-from-view", title: gt`Hide from view`, image: "eye.slash" },
+          ]
+        : []),
       ...buildThreadTitleRegenerationMenuItems(
         {
           supported: props.titleRegenerationSupported,
@@ -1906,7 +1955,15 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
         m,
       ),
     ],
-    [canMarkUnread, gt, m, props.titleRegenerationSupported, isRegeneratingTitle],
+    [
+      canMarkUnread,
+      gt,
+      isHiddenInView,
+      m,
+      onToggleHideFromView,
+      props.titleRegenerationSupported,
+      isRegeneratingTitle,
+    ],
   );
   const menuActions = useMemo<MenuAction[]>(() => {
     const localized = (action: UnresolvedMenuAction): MenuAction => ({
@@ -2103,6 +2160,8 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       if (nativeEvent.event === "rename") handleRename();
       if (nativeEvent.event === "regenerate-title") handleRegenerateTitle();
       if (nativeEvent.event === "turn-into-project") void turnThreadIntoProject(thread);
+      if (nativeEvent.event === "hide-from-view") onToggleHideFromView?.(thread, true);
+      if (nativeEvent.event === "unhide-from-view") onToggleHideFromView?.(thread, false);
       if (nativeEvent.event === "mark-unread") {
         void markThreadUnread({
           environmentId: thread.environmentId,
@@ -2178,6 +2237,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       m,
       onNewThreadOnBranch,
       onStartMultiSelect,
+      onToggleHideFromView,
       thread,
       navigation,
       handleArchive,

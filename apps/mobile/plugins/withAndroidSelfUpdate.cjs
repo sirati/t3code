@@ -24,6 +24,7 @@ function parseAllowedHosts(rawValue) {
 
 const FILE_PATHS_XML = `<?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
+  <files-path name="t3_updates_files" path="t3-updates/" />
   <cache-path name="t3_updates" path="t3-updates/" />
 </paths>
 `;

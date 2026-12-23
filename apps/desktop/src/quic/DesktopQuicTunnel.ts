@@ -24,7 +24,7 @@ import * as Schema from "effect/Schema";
 import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 
 const QUIC_ADDON_PATH_ENV = "T3CODE_QUIC_ADDON_PATH";
-const FAILED_PROBE_COOLDOWN_MS = 15_000;
+const FAILED_PROBE_COOLDOWN_MS = 3_000;
 
 const decodeEnsureResultJson = Schema.decodeEffect(
   Schema.fromJsonString(DesktopQuicTunnelEnsureResultSchema),
@@ -402,6 +402,7 @@ const make = Effect.gen(function* () {
         redundancyMode: input.redundancyMode ?? currentMode,
         ...(directFallbackAddr !== undefined ? { directFallbackAddr } : {}),
         disabledClasses: effectiveDisabledClasses,
+        ...(input.prefetchPaths !== undefined ? { prefetchPaths: input.prefetchPaths } : {}),
       }).pipe(Effect.orElseSucceed(() => null));
       if (payload === null) {
         return null;

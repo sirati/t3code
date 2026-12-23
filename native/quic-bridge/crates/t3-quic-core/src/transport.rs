@@ -14,9 +14,8 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, EndpointConfig, ServerConfig};
 use quinn_bulk::{BulkTransportConfig, CcTelemetryBridge, DelayTargetMode, MemoryBudget, PathKind};
 use quinn_flaky::{
-    AdaptiveRedundancySocket, build_client_config as flaky_build_client_config,
-    build_server_config as flaky_build_server_config, flaky_endpoint_config,
-    flaky_transport_config,
+    AdaptiveRedundancySocket, build_server_config as flaky_build_server_config,
+    flaky_endpoint_config, flaky_transport_config,
 };
 use quinn_proto::ConnectionId;
 use rand::RngCore;
@@ -60,7 +59,7 @@ pub fn generate_bulk_initial_dcid() -> ConnectionId {
 fn build_pinned_client_tls(
     expected_fingerprint: [u8; 32],
     alpns: Vec<Vec<u8>>,
-) -> Result<rustls::ClientConfig, String> {
+) -> Result<Arc<rustls::ClientConfig>, String> {
     let provider = default_crypto_provider();
     let verifier = Arc::new(PinnedFingerprintVerifier::new(
         expected_fingerprint,
@@ -74,7 +73,7 @@ fn build_pinned_client_tls(
         .with_no_client_auth();
     tls.alpn_protocols = alpns;
     tls.enable_early_data = true;
-    Ok(tls)
+    Ok(Arc::new(tls))
 }
 
 fn build_server_tls(
@@ -93,27 +92,43 @@ fn build_server_tls(
     Ok(tls)
 }
 
-/// Interactive QUIC client config. Always offers `t3-quic/2` first, then the requested
-/// `primary_alpn` (if different), then `t3-quic/1`. The server picks by its own preference, so a
-/// stale client-side pin naming `t3-quic/1` (from a server that only advertised v1 back then)
-/// still lands on v2 once the server supports it.
-pub fn build_interactive_client_config(
+/// Build a reusable interactive TLS 1.3 client config with pinned SHA-256 verification and
+/// 0-RTT enabled. Reuse the returned `Arc<rustls::ClientConfig>` across reconnects so rustls's
+/// `ClientSessionCommon` verifier/credential weak pointers stay identical and 0-RTT session
+/// tickets remain valid.
+pub fn build_interactive_client_tls(
     expected_fingerprint: [u8; 32],
     primary_alpn: &str,
-) -> Result<ClientConfig, String> {
+) -> Result<Arc<rustls::ClientConfig>, String> {
     let mut alpns = vec![DEFAULT_ALPN.as_bytes().to_vec()];
     for alpn in [primary_alpn, LEGACY_ALPN] {
         if !alpns.iter().any(|a| a == alpn.as_bytes()) {
             alpns.push(alpn.as_bytes().to_vec());
         }
     }
-    let tls = build_pinned_client_tls(expected_fingerprint, alpns)?;
+    build_pinned_client_tls(expected_fingerprint, alpns)
+}
+
+/// Build a reusable bulk-sidecar TLS 1.3 client config (`t3-quic-bulk/1`) with 0-RTT enabled.
+pub fn build_bulk_client_tls(
+    expected_fingerprint: [u8; 32],
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    build_pinned_client_tls(expected_fingerprint, vec![BULK_ALPN.as_bytes().to_vec()])
+}
+
+/// Interactive QUIC client config backed by a reusable `Arc<rustls::ClientConfig>`.
+pub fn build_interactive_client_config(
+    tls: Arc<rustls::ClientConfig>,
+) -> Result<ClientConfig, String> {
+    let quic_crypto = QuicClientConfig::try_from(tls)
+        .map_err(|e| format!("interactive QUIC client crypto error: {e}"))?;
     let mut transport = flaky_transport_config(true, 120, 10);
     // Enable RFC 9221 unreliable QUIC DATAGRAMs on `t3-quic/2` for live browser preview video.
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     transport.datagram_send_buffer_size(4 * 1024 * 1024);
-    flaky_build_client_config(tls, Arc::new(transport))
-        .map_err(|e| format!("interactive QUIC client config error: {e}"))
+    let mut cfg = ClientConfig::new(Arc::new(quic_crypto));
+    cfg.transport_config(Arc::new(transport));
+    Ok(cfg)
 }
 
 /// Interactive QUIC server config accepting both `primary_alpn` (`t3-quic/2`) and `t3-quic/1`.
@@ -136,11 +151,10 @@ pub fn build_interactive_server_config(
 
 /// Bulk sidecar QUIC client config using `quinn_bulk::BulkTransportConfig` and DCID bypass.
 pub fn build_bulk_client_config(
-    expected_fingerprint: [u8; 32],
+    tls: Arc<rustls::ClientConfig>,
     rtt_hint: Duration,
     socket: &AdaptiveRedundancySocket,
 ) -> Result<(ClientConfig, Arc<CcTelemetryBridge>, Arc<BulkDcidRegistration>), String> {
-    let tls = build_pinned_client_tls(expected_fingerprint, vec![BULK_ALPN.as_bytes().to_vec()])?;
     let quic_crypto = QuicClientConfig::try_from(tls)
         .map_err(|e| format!("bulk QUIC client crypto error: {e}"))?;
     let registration = BulkDcidRegistration::new(socket);

@@ -1,11 +1,14 @@
 import type {
   DesktopQuicTelemetrySample,
   DesktopQuicTunnelStatus,
+  QuicRedundancyMode,
   QuicTransportClass,
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { useEffect, useRef, useState } from "react";
 
+import { Button } from "../ui/button";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import {
   buildAreaPolygon,
@@ -112,7 +115,31 @@ function isLegacySession(tunnel: DesktopQuicTunnelStatus | null): boolean {
 // Health is judged on loss and on how much redundancy the link currently needs. RTT is not a
 // health signal: it is set by distance (Germany to Taiwan is ~320 ms on a perfect path), so a
 // long but stable path is healthy.
-function computeOverallHealth(
+export function matchTunnelsForEnvironment(
+  tunnels: readonly DesktopQuicTunnelStatus[],
+  input: {
+    readonly preparedHttpBaseUrl?: string | null;
+    readonly routeHttpBaseUrls: ReadonlyArray<string>;
+  },
+): readonly DesktopQuicTunnelStatus[] {
+  const normalizedPrepared = input.preparedHttpBaseUrl?.replace(/\/+$/, "").toLowerCase();
+  const hosts = new Set<string>();
+  for (const raw of input.routeHttpBaseUrls) {
+    const host = URL.parse(raw)?.hostname.trim().toLowerCase();
+    if (host) hosts.add(host);
+  }
+  return tunnels.filter((tunnel) => {
+    if (
+      normalizedPrepared &&
+      tunnel.localHttpBaseUrl.replace(/\/+$/, "").toLowerCase() === normalizedPrepared
+    ) {
+      return true;
+    }
+    return hosts.has(tunnel.remoteHost.trim().toLowerCase());
+  });
+}
+
+export function computeOverallHealth(
   tunnel: DesktopQuicTunnelStatus,
   gt: GtFn,
 ): {
@@ -874,6 +901,15 @@ function TunnelTelemetryCard({
           }} | ↓${{ down: formatBytes(tunnel.bytesDown ?? 0) }} ↑${{
             up: formatBytes(tunnel.bytesUp ?? 0),
           }}`}
+          {(tunnel.zeroRttAttempts ?? 0) > 0
+            ? ` | ${gt`0-RTT ${{ accepted: tunnel.zeroRttAccepted ?? 0 }}/${{
+                attempts: tunnel.zeroRttAttempts ?? 0,
+              }}${
+                (tunnel.zeroRttPrefetchHits ?? 0) > 0
+                  ? ` (${tunnel.zeroRttPrefetchHits} prefetch)`
+                  : ""
+              }`}`
+            : null}
         </div>
       </div>
 
@@ -922,21 +958,86 @@ export function QuicConnectionTelemetry({
   tunnels,
   disabledClasses,
   onToggleClass,
+  redundancyMode,
+  onChangeRedundancyMode,
+  onMigratePath,
+  emptyLabel,
 }: {
   readonly tunnels: readonly DesktopQuicTunnelStatus[];
   readonly disabledClasses: ReadonlyArray<QuicTransportClass>;
   readonly onToggleClass: (transportClass: QuicTransportClass, enabled: boolean) => void;
+  readonly redundancyMode?: QuicRedundancyMode;
+  readonly onChangeRedundancyMode?: (mode: QuicRedundancyMode) => void;
+  readonly onMigratePath?: () => void;
+  readonly emptyLabel?: string;
 }) {
   const gt = useGT();
   const [chartMode, setChartMode] = useState<TelemetryChartMode>("health");
   const disabledSet = new Set<QuicTransportClass>(disabledClasses);
+  const redundancyLabels: Record<QuicRedundancyMode, string> = {
+    auto: gt`Adaptive (1x-3x)`,
+    "1": gt`Fixed 1x`,
+    "2": gt`Fixed 2x`,
+    "3": gt`Fixed 3x`,
+    off: gt`Off (plain QUIC)`,
+  };
+
+  const controlsBar =
+    onChangeRedundancyMode || onMigratePath ? (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-2xs text-muted-foreground">
+          <T>Packet duplication mode</T>
+        </span>
+        <div className="flex items-center gap-2">
+          {onChangeRedundancyMode && redundancyMode !== undefined ? (
+            <Select
+              value={redundancyMode}
+              onValueChange={(nextValue) => {
+                if (
+                  nextValue === "auto" ||
+                  nextValue === "1" ||
+                  nextValue === "2" ||
+                  nextValue === "3" ||
+                  nextValue === "off"
+                ) {
+                  onChangeRedundancyMode(nextValue);
+                }
+              }}
+            >
+              <SelectTrigger size="sm" className="w-44" aria-label={gt`Packet duplication mode`}>
+                <SelectValue>
+                  {(value: string | null) =>
+                    value && value in redundancyLabels
+                      ? redundancyLabels[value as QuicRedundancyMode]
+                      : redundancyLabels.auto
+                  }
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="end" alignItemWithTrigger={false}>
+                {(Object.keys(redundancyLabels) as QuicRedundancyMode[]).map((mode) => (
+                  <SelectItem key={mode} hideIndicator value={mode}>
+                    {redundancyLabels[mode]}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          ) : null}
+          {onMigratePath ? (
+            <Button size="sm" variant="outline" onClick={onMigratePath}>
+              <T>Migrate path</T>
+            </Button>
+          ) : null}
+        </div>
+      </div>
+    ) : null;
 
   if (tunnels.length === 0) {
     const idleRows = buildTrafficClassRows(null, disabledSet, gt);
     return (
-      <div className="space-y-2 text-xs">
+      <div className="space-y-2.5 text-xs">
+        {controlsBar}
         <div className="text-2xs font-medium text-muted-foreground">
-          {gt`Per-category QUIC routing (no active remote QUIC tunnel yet)`}
+          {emptyLabel ?? gt`Per-category QUIC routing (no active remote QUIC tunnel yet)`}
         </div>
         <TrafficClassTable rows={idleRows} onToggleClass={onToggleClass} />
       </div>
@@ -945,6 +1046,7 @@ export function QuicConnectionTelemetry({
 
   return (
     <div className="space-y-3 text-xs">
+      {controlsBar}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-2xs font-medium text-muted-foreground">
           {gt`Connection telemetry & per-type transport health`}

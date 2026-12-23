@@ -20,10 +20,11 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import Constants from "expo-constants";
 import * as Network from "expo-network";
-import { AppState } from "react-native";
+import { AppState, Platform } from "react-native";
 
 import { authClientMetadata } from "../lib/authClientMetadata";
 import * as Runtime from "../lib/runtime";
+import * as MobilePreferences from "../persistence/mobile-preferences";
 import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
 import { mobileApplicationActiveWakeup } from "./app-state-wakeups";
@@ -59,6 +60,7 @@ const layerWakeups = Wakeups.layer({
                 return;
               }
               if (state === "active") {
+                migrateMobileQuicTunnels();
                 const wakeup = mobileApplicationActiveWakeup(backgroundedAtMs, Date.now());
                 if (wakeup !== null) Queue.offerUnsafe(queue, wakeup);
                 backgroundedAtMs = null;
@@ -80,6 +82,7 @@ const layerWakeups = Wakeups.layer({
 const layerCapabilities = Layer.effectContext(
   Effect.gen(function* () {
     const storage = yield* MobileStorage.MobileStorage;
+    const preferencesStore = yield* MobilePreferences.MobilePreferencesStore;
     return Context.make(
       ClientCapabilities.CloudSession,
       ClientCapabilities.CloudSession.of({
@@ -180,6 +183,10 @@ const layerCapabilities = Layer.effectContext(
         (() => {
           const savedPins = new Map<string, QuicTransportCapability>();
           let hydrated = false;
+          const mobilePrefetchPaths =
+            Platform.OS === "android"
+              ? ["/.well-known/t3/environment", "/api/mobile/android/update"]
+              : ["/.well-known/t3/environment"];
           const hydratePins = Effect.gen(function* () {
             if (hydrated) return;
             hydrated = true;
@@ -194,20 +201,24 @@ const layerCapabilities = Layer.effectContext(
             storage
               .saveQuicCertificatePins(Object.fromEntries(savedPins.entries()))
               .pipe(Effect.ignore);
-          return {
-            resolve: Effect.fn("mobile.connectionPlatform.quic.resolve")(function* (input: {
-              readonly httpBaseUrl: string;
-              readonly wsBaseUrl: string;
-            }) {
+          const loadDialContext = Effect.fn("mobile.connectionPlatform.quic.loadDialContext")(
+            function* (httpBaseUrl: string) {
               if (!isMobileQuicAvailable()) {
-                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+                return null;
               }
-              const parsed = URL.parse(input.httpBaseUrl);
+              const parsed = URL.parse(httpBaseUrl);
               const remoteHost = parsed?.hostname ?? "";
               if (!remoteHost || isLocalLoopbackHost(remoteHost)) {
-                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+                return null;
               }
-              yield* hydratePins;
+              const prefs = yield* preferencesStore.load.pipe(
+                Effect.orElseSucceed(() => ({}) as MobilePreferences.Preferences),
+              );
+              if (prefs.quicTransportEnabled === false) {
+                return null;
+              }
+              const redundancyMode = prefs.quicTransportRedundancy ?? "auto";
+              const disabledClasses = prefs.quicTransportDisabledClasses ?? [];
               const dial = (cap: QuicTransportCapability) =>
                 Effect.tryPromise({
                   try: () =>
@@ -216,40 +227,78 @@ const layerCapabilities = Layer.effectContext(
                       quicPort: cap.port,
                       fingerprintSha256: cap.fingerprintSha256,
                       alpn: cap.alpn,
-                      redundancyMode: "auto",
+                      redundancyMode,
+                      disabledClasses,
+                      prefetchPaths: mobilePrefetchPaths,
                     }),
                   catch: () => null,
                 }).pipe(Effect.orElseSucceed(() => null));
-
+              return { dial };
+            },
+          );
+          const refreshPinInBackground = (httpBaseUrl: string, saved: QuicTransportCapability) =>
+            fetchRemoteEnvironmentDescriptor({
+              httpBaseUrl,
+              timeoutMs: 5_000,
+            }).pipe(
+              Effect.provide(FetchHttpClient.layer),
+              Effect.flatMap((fresh) => {
+                const advertised = fresh.capabilities.quicTransport;
+                if (advertised === undefined) {
+                  return savedPins.delete(httpBaseUrl) ? persistPins() : Effect.void;
+                }
+                if (
+                  advertised.port === saved.port &&
+                  advertised.fingerprintSha256 === saved.fingerprintSha256 &&
+                  advertised.alpn === saved.alpn
+                ) {
+                  return Effect.void;
+                }
+                savedPins.set(httpBaseUrl, advertised);
+                return persistPins();
+              }),
+              Effect.ignore,
+              Effect.forkDetach,
+            );
+          return {
+            resolvePinned: Effect.fn("mobile.connectionPlatform.quic.resolvePinned")(
+              function* (input: { readonly httpBaseUrl: string; readonly wsBaseUrl: string }) {
+                const ctx = yield* loadDialContext(input.httpBaseUrl);
+                if (ctx === null) {
+                  return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+                }
+                yield* hydratePins;
+                const saved = savedPins.get(input.httpBaseUrl);
+                if (saved === undefined) {
+                  return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+                }
+                const direct = yield* ctx.dial(saved);
+                if (direct === null) {
+                  return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+                }
+                yield* refreshPinInBackground(input.httpBaseUrl, saved);
+                return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
+                  httpBaseUrl: direct.localHttpBaseUrl,
+                  wsBaseUrl: direct.localWsBaseUrl,
+                });
+              },
+            ),
+            resolve: Effect.fn("mobile.connectionPlatform.quic.resolve")(function* (input: {
+              readonly httpBaseUrl: string;
+              readonly wsBaseUrl: string;
+            }) {
+              const ctx = yield* loadDialContext(input.httpBaseUrl);
+              if (ctx === null) {
+                return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+              }
+              yield* hydratePins;
               const saved = savedPins.get(input.httpBaseUrl);
               if (saved !== undefined) {
-                const direct = yield* dial(saved);
+                const direct = yield* ctx.dial(saved);
                 if (direct !== null) {
                   // Refresh the stored pin over HTTPS in the background so a pin saved while
                   // the server only spoke t3-quic/1 (or before a port/cert change) gets updated.
-                  yield* fetchRemoteEnvironmentDescriptor({
-                    httpBaseUrl: input.httpBaseUrl,
-                    timeoutMs: 5_000,
-                  }).pipe(
-                    Effect.provide(FetchHttpClient.layer),
-                    Effect.flatMap((fresh) => {
-                      const advertised = fresh.capabilities.quicTransport;
-                      if (advertised === undefined) {
-                        return savedPins.delete(input.httpBaseUrl) ? persistPins() : Effect.void;
-                      }
-                      if (
-                        advertised.port === saved.port &&
-                        advertised.fingerprintSha256 === saved.fingerprintSha256 &&
-                        advertised.alpn === saved.alpn
-                      ) {
-                        return Effect.void;
-                      }
-                      savedPins.set(input.httpBaseUrl, advertised);
-                      return persistPins();
-                    }),
-                    Effect.ignore,
-                    Effect.forkDetach,
-                  );
+                  yield* refreshPinInBackground(input.httpBaseUrl, saved);
                   return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
                     httpBaseUrl: direct.localHttpBaseUrl,
                     wsBaseUrl: direct.localWsBaseUrl,
@@ -281,7 +330,7 @@ const layerCapabilities = Layer.effectContext(
               ) {
                 return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
               }
-              const ensured = yield* dial(advertised);
+              const ensured = yield* ctx.dial(advertised);
               if (ensured === null) {
                 return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
               }

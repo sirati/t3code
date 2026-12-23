@@ -19,9 +19,10 @@ use crate::bulk::{
 };
 use crate::http_proxy::{
     STREAM_KIND_BULK_BATCH, STREAM_KIND_CONTROL, STREAM_KIND_DIRECT_FILE, STREAM_KIND_HTTP_BULK,
-    STREAM_KIND_PREVIEW_VIDEO, STREAM_KIND_RAW_TCP, bridge_quic_and_tcp,
-    handle_server_bulk_batch_stream, handle_server_direct_file_stream,
-    handle_server_http_bulk_stream,
+    STREAM_KIND_PREVIEW_VIDEO, STREAM_KIND_RAW_TCP, STREAM_KIND_RECONNECT_PREFETCH,
+    bridge_quic_and_tcp, handle_server_bulk_batch_stream, handle_server_direct_file_stream,
+    handle_server_http_bulk_stream, server_read_reconnect_prefetch_req,
+    server_write_reconnect_prefetch_resp,
 };
 use crate::preview_video::{PreviewVideoMetricsAtomic, handle_server_preview_video_stream};
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, server_redundancy_config};
@@ -269,9 +270,12 @@ pub fn start_quic_server(
                                 Ok(c) => c,
                                 Err(_) => return,
                             };
-                            let bulk_conn = match connecting.await {
-                                Ok(c) => c,
-                                Err(_) => return,
+                            let bulk_conn = match connecting.into_0rtt() {
+                                Ok((conn, _zero_rtt_accepted)) => conn,
+                                Err(connecting) => match connecting.await {
+                                    Ok(c) => c,
+                                    Err(_) => return,
+                                },
                             };
                             let Ok((session_id, requested_depth)) =
                                 server_accept_bulk_bind(&bulk_conn).await
@@ -395,6 +399,38 @@ pub fn start_quic_server(
                                     tokio::spawn(async move {
                                         handle_server_preview_video_stream(
                                             video_conn, send, recv, upstream, vm,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                STREAM_KIND_RECONNECT_PREFETCH => {
+                                    let Ok(prefetch_req) =
+                                        server_read_reconnect_prefetch_req(&mut recv).await
+                                    else {
+                                        let _ = send.finish();
+                                        continue;
+                                    };
+                                    let bulk_max_depth = if let Some(sid) =
+                                        prefetch_req.bulk_session_id
+                                    {
+                                        let requested =
+                                            usize::from(prefetch_req.bulk_requested_depth)
+                                                .clamp(1, DEFAULT_BULK_PIPELINE_DEPTH);
+                                        if let Some(old_sid) = registered_session_id.replace(sid) {
+                                            reg.unregister(old_sid);
+                                        }
+                                        reg.register(sid, requested, bulk_tx.clone()).await;
+                                        Some(requested as u8)
+                                    } else {
+                                        None
+                                    };
+                                    let upstream = *upstream_watch.borrow();
+                                    tokio::spawn(async move {
+                                        server_write_reconnect_prefetch_resp(
+                                            send,
+                                            upstream,
+                                            prefetch_req.paths,
+                                            bulk_max_depth,
                                         )
                                         .await;
                                     });

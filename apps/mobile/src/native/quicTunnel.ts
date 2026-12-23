@@ -1,3 +1,8 @@
+import type {
+  DesktopQuicTunnelStatus,
+  QuicRedundancyMode,
+  QuicTransportClass,
+} from "@t3tools/contracts";
 import { requireOptionalNativeModule } from "expo";
 
 export interface MobileQuicTunnelEnsureInput {
@@ -5,8 +10,9 @@ export interface MobileQuicTunnelEnsureInput {
   readonly quicPort: number;
   readonly fingerprintSha256: string;
   readonly alpn?: string;
-  readonly redundancyMode?: "auto" | "1" | "2" | "3" | "off";
-  readonly disabledClasses?: ReadonlyArray<string>;
+  readonly redundancyMode?: QuicRedundancyMode;
+  readonly disabledClasses?: ReadonlyArray<QuicTransportClass>;
+  readonly prefetchPaths?: ReadonlyArray<string>;
 }
 
 export interface MobileQuicTunnelEnsureResult {
@@ -116,6 +122,18 @@ export async function ensureMobileQuicTunnel(
   }
 }
 
+export async function getMobileQuicTunnelStatuses(): Promise<readonly DesktopQuicTunnelStatus[]> {
+  if (!nativeModule?.isAvailable()) return [];
+  try {
+    const raw = await nativeModule.getTunnelStatuses();
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as readonly DesktopQuicTunnelStatus[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function migrateMobileQuicTunnels(): void {
   try {
     nativeModule?.migrateTunnels();
@@ -124,11 +142,27 @@ export function migrateMobileQuicTunnels(): void {
   }
 }
 
-export function setMobileQuicDisabledClasses(classes: ReadonlyArray<string>): void {
+export function setMobileQuicRedundancyMode(mode: QuicRedundancyMode): void {
+  try {
+    nativeModule?.setRedundancyMode(mode);
+  } catch {
+    // Ignore native redundancy mode errors.
+  }
+}
+
+export function setMobileQuicDisabledClasses(classes: ReadonlyArray<QuicTransportClass>): void {
   try {
     nativeModule?.setDisabledClasses?.(JSON.stringify(classes));
   } catch {
     // Ignore native disabled-classes errors.
+  }
+}
+
+export function closeAllMobileQuicTunnels(): void {
+  try {
+    nativeModule?.closeAllTunnels();
+  } catch {
+    // Ignore native close errors.
   }
 }
 

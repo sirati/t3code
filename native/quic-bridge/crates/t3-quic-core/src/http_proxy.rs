@@ -52,6 +52,14 @@ pub const STREAM_KIND_HTTP_BULK: u8 = 0x02;
 pub const STREAM_KIND_BULK_BATCH: u8 = 0x03;
 pub const STREAM_KIND_DIRECT_FILE: u8 = 0x04;
 pub const STREAM_KIND_PREVIEW_VIDEO: u8 = 0x05;
+/// Safe read-only 0-RTT reconnect prefetch + idempotent bulk session registration.
+pub const STREAM_KIND_RECONNECT_PREFETCH: u8 = 0x06;
+
+const RECONNECT_PREFETCH_FLAG_BULK: u8 = 0x01;
+const MAX_RECONNECT_PREFETCH_PATHS: usize = 4;
+const MAX_RECONNECT_PREFETCH_PATH_BYTES: usize = 256;
+const MAX_RECONNECT_PREFETCH_BODY_BYTES: usize = 256 * 1024;
+const RECONNECT_PREFETCH_TTL: Duration = Duration::from_secs(4);
 
 const DIRECT_FILE_MODE_DOWNLOAD: u8 = 0x01;
 const DIRECT_FILE_MODE_UPLOAD: u8 = 0x02;
@@ -787,6 +795,395 @@ async fn bridge_metered_to_direct(
     bridge_buffered_and_direct_tcp(fallback_addr, first_raw, reader, tcp_w).await;
 }
 
+/// Server-enforced allowlist of strictly read-only paths that may be prefetched inside a 0-RTT
+/// flight during reconnect. Never permits mutating or side-effecting endpoints.
+pub fn is_reconnect_prefetch_path_allowed(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > MAX_RECONNECT_PREFETCH_PATH_BYTES
+        || path.contains(['\r', '\n', ' '])
+    {
+        return false;
+    }
+    let path_only = path.split('?').next().unwrap_or(path);
+    matches!(
+        path_only,
+        "/.well-known/t3/environment" | "/api/mobile/android/update"
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct ReconnectPrefetchRequest {
+    pub paths: Vec<String>,
+    pub bulk_session_id: Option<[u8; 16]>,
+    pub bulk_requested_depth: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReconnectPrefetchItem {
+    pub path: String,
+    pub status: u16,
+    pub raw_headers: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReconnectPrefetchResponse {
+    pub bulk_max_depth: Option<u8>,
+    pub items: Vec<ReconnectPrefetchItem>,
+}
+
+struct CachedPrefetchEntry {
+    item: ReconnectPrefetchItem,
+    stored_at: std::time::Instant,
+}
+
+/// Short-lived client cache populated from 0-RTT reconnect prefetch replies so the first
+/// `GET /.well-known/t3/environment` (or similar read-only reconnect check) completes in <1 ms.
+#[derive(Default)]
+pub struct ReconnectPrefetchCache {
+    entries: std::sync::Mutex<HashMap<String, CachedPrefetchEntry>>,
+    hits: AtomicU64,
+}
+
+impl ReconnectPrefetchCache {
+    pub fn store_items(&self, items: Vec<ReconnectPrefetchItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.retain(|_, v| now.duration_since(v.stored_at) < RECONNECT_PREFETCH_TTL);
+            for item in items {
+                guard.insert(
+                    item.path.clone(),
+                    CachedPrefetchEntry {
+                        item,
+                        stored_at: now,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn take_fresh(&self, path: &str) -> Option<ReconnectPrefetchItem> {
+        let now = std::time::Instant::now();
+        let mut guard = self.entries.lock().ok()?;
+        let entry = guard.remove(path)?;
+        if now.duration_since(entry.stored_at) < RECONNECT_PREFETCH_TTL {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            Some(entry.item)
+        } else {
+            None
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.clear();
+        }
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+}
+
+async fn read_u16(recv: &mut quinn::RecvStream) -> io::Result<u16> {
+    let mut b = [0u8; 2];
+    recv.read_exact(&mut b)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+    Ok(u16::from_be_bytes(b))
+}
+
+fn rewrite_prefetch_headers(raw_head: &[u8], body_len: usize) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(raw_head) else {
+        return raw_head.to_vec();
+    };
+    let mut out = String::with_capacity(raw_head.len() + 64);
+    let mut lines = text.split("\r\n");
+    if let Some(status_line) = lines.next() {
+        out.push_str(status_line);
+        out.push_str("\r\n");
+    }
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, _)) = line.split_once(':') {
+            let lower = name.trim().to_ascii_lowercase();
+            if lower == "transfer-encoding" || lower == "content-length" || lower == "connection" {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str(&format!(
+        "Content-Length: {body_len}\r\nX-T3-Quic-0RTT-Prefetch: 1\r\n\r\n"
+    ));
+    out.into_bytes()
+}
+
+async fn fetch_local_upstream_for_prefetch(
+    upstream_addr: SocketAddr,
+    path: &str,
+) -> Option<ReconnectPrefetchItem> {
+    let mut tcp = tokio::time::timeout(Duration::from_millis(750), TcpStream::connect(upstream_addr))
+        .await
+        .ok()?
+        .ok()?;
+    let _ = tcp.set_nodelay(true);
+    let req_head = format!(
+        "GET {path} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n"
+    );
+    tcp.write_all(req_head.as_bytes()).await.ok()?;
+    tcp.flush().await.ok()?;
+
+    let (r, _w) = tcp.into_split();
+    let mut reader = BufReader::with_capacity(16 * 1024, r);
+    let raw_head = tokio::time::timeout(Duration::from_millis(750), read_http_head(&mut reader))
+        .await
+        .ok()?
+        .ok()??;
+    let parsed = parse_http_head(raw_head.clone(), false)?;
+    let status = parsed.status_code?;
+    if !(200..=299).contains(&status) {
+        return None;
+    }
+
+    let body = if response_has_no_body(Some("GET"), Some(status)) {
+        Vec::new()
+    } else if let Some(len) = parsed.content_length {
+        if len as usize > MAX_RECONNECT_PREFETCH_BODY_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        reader.read_exact(&mut buf).await.ok()?;
+        buf
+    } else if parsed.is_chunked {
+        let mut out = Vec::new();
+        while let Some(chunk) = read_next_http_chunk(&mut reader).await.ok()? {
+            if out.len().saturating_add(chunk.len()) > MAX_RECONNECT_PREFETCH_BODY_BYTES {
+                return None;
+            }
+            out.extend_from_slice(&chunk);
+        }
+        out
+    } else {
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 8192];
+        loop {
+            let n = reader.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > MAX_RECONNECT_PREFETCH_BODY_BYTES {
+                return None;
+            }
+            out.extend_from_slice(&tmp[..n]);
+        }
+        out
+    };
+
+    let clean_headers = rewrite_prefetch_headers(&raw_head, body.len());
+    Some(ReconnectPrefetchItem {
+        path: path.to_string(),
+        status,
+        raw_headers: clean_headers,
+        body,
+    })
+}
+
+/// Client helper: write `STREAM_KIND_RECONNECT_PREFETCH` immediately (including inside 0-RTT).
+pub async fn client_write_reconnect_prefetch(
+    conn: &quinn::Connection,
+    req: &ReconnectPrefetchRequest,
+) -> io::Result<quinn::RecvStream> {
+    let (mut send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| io::Error::other(format!("open reconnect prefetch stream failed: {e}")))?;
+    let _ = send.set_priority(TransportClass::Control.quic_stream_priority());
+
+    let paths: Vec<&str> = req
+        .paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| is_reconnect_prefetch_path_allowed(p))
+        .take(MAX_RECONNECT_PREFETCH_PATHS)
+        .collect();
+
+    let mut frame = Vec::with_capacity(64 + paths.len() * 40);
+    frame.push(STREAM_KIND_RECONNECT_PREFETCH);
+    let flags = if req.bulk_session_id.is_some() {
+        RECONNECT_PREFETCH_FLAG_BULK
+    } else {
+        0
+    };
+    frame.push(flags);
+    if let Some(sid) = req.bulk_session_id {
+        frame.extend_from_slice(&sid);
+        frame.push(req.bulk_requested_depth);
+    }
+    frame.push(paths.len() as u8);
+    for p in paths {
+        let bytes = p.as_bytes();
+        frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        frame.extend_from_slice(bytes);
+    }
+
+    send.write_all(&frame).await?;
+    send.finish()
+        .map_err(|e| io::Error::other(format!("finish reconnect prefetch stream failed: {e}")))?;
+    Ok(recv)
+}
+
+/// Client helper: read the server's `STREAM_KIND_RECONNECT_PREFETCH` reply.
+/// Returns an empty default response if the server is older and closed the unknown stream cleanly.
+pub async fn client_read_reconnect_prefetch(
+    mut recv: quinn::RecvStream,
+) -> io::Result<ReconnectPrefetchResponse> {
+    let mut bulk_byte = [0u8; 1];
+    match recv.read_exact(&mut bulk_byte).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(0)) => {
+            // Older server that ignored STREAM_KIND_RECONNECT_PREFETCH and called send.finish().
+            return Ok(ReconnectPrefetchResponse::default());
+        }
+        Err(e) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string())),
+    }
+    let bulk_max_depth = if bulk_byte[0] > 0 {
+        Some(bulk_byte[0])
+    } else {
+        None
+    };
+    let count = usize::from(read_u8(&mut recv).await?).min(MAX_RECONNECT_PREFETCH_PATHS);
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let path_len = usize::from(read_u16(&mut recv).await?);
+        if path_len == 0 || path_len > MAX_RECONNECT_PREFETCH_PATH_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid prefetch path length",
+            ));
+        }
+        let mut path_buf = vec![0u8; path_len];
+        recv.read_exact(&mut path_buf)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+        let path = String::from_utf8(path_buf)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 prefetch path"))?;
+        let status = read_u16(&mut recv).await?;
+        let raw_headers = read_header_bytes(&mut recv).await?;
+        let body_len = read_u32(&mut recv).await? as usize;
+        if body_len > MAX_RECONNECT_PREFETCH_BODY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "prefetch body exceeds limit",
+            ));
+        }
+        let mut body = vec![0u8; body_len];
+        if body_len > 0 {
+            recv.read_exact(&mut body)
+                .await
+                .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+        }
+        items.push(ReconnectPrefetchItem {
+            path,
+            status,
+            raw_headers,
+            body,
+        });
+    }
+    Ok(ReconnectPrefetchResponse {
+        bulk_max_depth,
+        items,
+    })
+}
+
+/// Server helper: parse the incoming `STREAM_KIND_RECONNECT_PREFETCH` payload.
+pub async fn server_read_reconnect_prefetch_req(
+    recv: &mut quinn::RecvStream,
+) -> io::Result<ReconnectPrefetchRequest> {
+    let flags = read_u8(recv).await?;
+    let (bulk_session_id, bulk_requested_depth) = if (flags & RECONNECT_PREFETCH_FLAG_BULK) != 0 {
+        let mut sid = [0u8; 16];
+        recv.read_exact(&mut sid)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+        let depth = read_u8(recv).await?;
+        (Some(sid), depth)
+    } else {
+        (None, 0)
+    };
+    let count = usize::from(read_u8(recv).await?).min(MAX_RECONNECT_PREFETCH_PATHS);
+    let mut paths = Vec::with_capacity(count);
+    for _ in 0..count {
+        let path_len = usize::from(read_u16(recv).await?);
+        if path_len == 0 || path_len > MAX_RECONNECT_PREFETCH_PATH_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid prefetch path length",
+            ));
+        }
+        let mut path_buf = vec![0u8; path_len];
+        recv.read_exact(&mut path_buf)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+        if let Ok(path) = String::from_utf8(path_buf)
+            && is_reconnect_prefetch_path_allowed(&path)
+        {
+            paths.push(path);
+        }
+    }
+    Ok(ReconnectPrefetchRequest {
+        paths,
+        bulk_session_id,
+        bulk_requested_depth,
+    })
+}
+
+/// Server helper: fetch allowlisted read-only paths concurrently from loopback upstream and
+/// stream back the compact [`ReconnectPrefetchResponse`].
+pub async fn server_write_reconnect_prefetch_resp(
+    mut send: quinn::SendStream,
+    upstream_addr: SocketAddr,
+    paths: Vec<String>,
+    bulk_max_depth: Option<u8>,
+) {
+    let _ = send.set_priority(TransportClass::Control.quic_stream_priority());
+    let mut fetches = tokio::task::JoinSet::new();
+    for path in paths.into_iter().take(MAX_RECONNECT_PREFETCH_PATHS) {
+        if !is_reconnect_prefetch_path_allowed(&path) {
+            continue;
+        }
+        fetches.spawn(async move { fetch_local_upstream_for_prefetch(upstream_addr, &path).await });
+    }
+    let mut items = Vec::new();
+    while let Some(joined) = fetches.join_next().await {
+        if let Ok(Some(item)) = joined {
+            items.push(item);
+        }
+    }
+
+    let mut out = Vec::with_capacity(128);
+    out.push(bulk_max_depth.unwrap_or(0));
+    out.push(items.len() as u8);
+    for item in items {
+        let path_bytes = item.path.as_bytes();
+        out.extend_from_slice(&(path_bytes.len() as u16).to_be_bytes());
+        out.extend_from_slice(path_bytes);
+        out.extend_from_slice(&item.status.to_be_bytes());
+        out.extend_from_slice(&(item.raw_headers.len() as u32).to_be_bytes());
+        out.extend_from_slice(&item.raw_headers);
+        out.extend_from_slice(&(item.body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&item.body);
+    }
+    let _ = send.write_all(&out).await;
+    let _ = send.finish();
+}
+
 /// Handle an incoming local loopback TCP connection on the **client** side with semantic routing.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_client_tcp_v2(
@@ -797,6 +1194,7 @@ pub async fn handle_client_tcp_v2(
     video_metrics: Arc<PreviewVideoMetricsAtomic>,
     disabled_classes: Arc<DisabledClassesAtomic>,
     direct_fallback_addr: Option<SocketAddr>,
+    prefetch_cache: Option<Arc<ReconnectPrefetchCache>>,
     tcp: TcpStream,
 ) {
     let _ = tcp.set_nodelay(true);
@@ -859,6 +1257,45 @@ pub async fn handle_client_tcp_v2(
         }
         return;
     };
+
+    let mut first_parsed = first_parsed;
+    loop {
+        let req_class = first_parsed.effective_request_class();
+        let req_disabled = disabled_classes.is_disabled(req_class);
+        if !req_disabled
+            && first_parsed.method.as_deref() == Some("GET")
+            && !first_parsed.is_upgrade
+            && !first_parsed.is_sse
+            && !first_parsed.expect_continue
+            && !first_parsed.is_chunked
+            && first_parsed.content_length.unwrap_or(0) == 0
+            && let Some(path) = first_parsed.path.as_deref()
+            && let Some(hit) = prefetch_cache.as_deref().and_then(|c| c.take_fresh(path))
+        {
+            semantic_metrics.record_stream(req_class);
+            meter.set_class(req_class);
+            if tcp_w.write_all(&hit.raw_headers).await.is_err()
+                || tcp_w.write_all(&hit.body).await.is_err()
+                || tcp_w.flush().await.is_err()
+            {
+                return;
+            }
+            if first_parsed.connection_close {
+                let _ = tcp_w.shutdown().await;
+                return;
+            }
+            let next_raw = match read_http_head(&mut reader).await {
+                Ok(Some(h)) => h,
+                _ => return,
+            };
+            let Some(next_parsed) = parse_http_head(next_raw, true) else {
+                return;
+            };
+            first_parsed = next_parsed;
+            continue;
+        }
+        break;
+    }
 
     let first_class = first_parsed.effective_request_class();
     let first_disabled = disabled_classes.is_disabled(first_class);

@@ -5,14 +5,12 @@ import {
 import { useAuth } from "@clerk/react";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import { FlaskConicalIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
-  type DesktopQuicTunnelStatus,
   MAX_WORKFLOW_SKIPPED_RUNS_KEPT,
   type ProviderInstanceId,
   type QuicRedundancyMode,
-  type QuicTransportClass,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
 
@@ -29,7 +27,6 @@ import { NumberField, NumberFieldGroup, NumberFieldInput } from "../ui/number-fi
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { commitNumberFieldOnEnter } from "./commitNumberFieldOnEnter";
-import { QuicConnectionTelemetry } from "./QuicConnectionTelemetry";
 import { ScopedSwitch } from "./ScopedSwitch";
 import {
   SettingResetButton,
@@ -656,28 +653,7 @@ function QuicTransportRow() {
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   const gt = useGT();
-  const [tunnels, setTunnels] = useState<readonly DesktopQuicTunnelStatus[]>([]);
   const quicBridge = window.desktopBridge?.quic;
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Polls native QUIC bridge metrics while the Labs panel is mounted.
-  useEffect(() => {
-    if (!quicBridge) return;
-    let active = true;
-    const poll = () => {
-      void quicBridge.getTunnelStatuses().then(
-        (statuses) => {
-          if (active) setTunnels(statuses);
-        },
-        () => {},
-      );
-    };
-    poll();
-    const timer = window.setInterval(poll, 2_000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [quicBridge]);
 
   const redundancyLabels: Record<QuicRedundancyMode, string> = {
     auto: gt`Adaptive (1x-3x)`,
@@ -701,69 +677,55 @@ function QuicTransportRow() {
       }
     >
       {settings.quicTransportEnabled ? (
-        <div className="mt-2 mb-2 space-y-3 border-l-2 border-border/60 ps-3">
+        <div className="mt-2 mb-2 space-y-2.5 border-l-2 border-border/60 ps-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs text-muted-foreground">
-              <T>Packet duplication mode</T>
+              <T>Default packet duplication mode</T>
             </div>
-            <div className="flex items-center gap-2">
-              <Select
-                value={settings.quicTransportRedundancy}
-                onValueChange={(nextValue) => {
-                  if (
-                    nextValue === "auto" ||
-                    nextValue === "1" ||
-                    nextValue === "2" ||
-                    nextValue === "3" ||
-                    nextValue === "off"
-                  ) {
-                    updateSettings({ quicTransportRedundancy: nextValue });
-                    void quicBridge?.setRedundancyMode(nextValue).catch(() => {});
+            <Select
+              value={settings.quicTransportRedundancy}
+              onValueChange={(nextValue) => {
+                if (
+                  nextValue === "auto" ||
+                  nextValue === "1" ||
+                  nextValue === "2" ||
+                  nextValue === "3" ||
+                  nextValue === "off"
+                ) {
+                  updateSettings({ quicTransportRedundancy: nextValue });
+                  void quicBridge?.setRedundancyMode(nextValue).catch(() => {});
+                }
+              }}
+            >
+              <SelectTrigger size="sm" className="w-44" aria-label={gt`Packet duplication mode`}>
+                <SelectValue>
+                  {(value: string | null) =>
+                    value && value in redundancyLabels
+                      ? redundancyLabels[value as QuicRedundancyMode]
+                      : redundancyLabels.auto
                   }
-                }}
-              >
-                <SelectTrigger size="sm" className="w-44" aria-label={gt`Packet duplication mode`}>
-                  <SelectValue>
-                    {(value: string | null) =>
-                      value && value in redundancyLabels
-                        ? redundancyLabels[value as QuicRedundancyMode]
-                        : redundancyLabels.auto
-                    }
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectPopup align="end" alignItemWithTrigger={false}>
-                  {(Object.keys(redundancyLabels) as QuicRedundancyMode[]).map((mode) => (
-                    <SelectItem key={mode} hideIndicator value={mode}>
-                      {redundancyLabels[mode]}
-                    </SelectItem>
-                  ))}
-                </SelectPopup>
-              </Select>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  void quicBridge?.migrateTunnels().catch(() => {});
-                }}
-              >
-                <T>Migrate path</T>
-              </Button>
-            </div>
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="end" alignItemWithTrigger={false}>
+                {(Object.keys(redundancyLabels) as QuicRedundancyMode[]).map((mode) => (
+                  <SelectItem key={mode} hideIndicator value={mode}>
+                    {redundancyLabels[mode]}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
           </div>
-          <QuicConnectionTelemetry
-            tunnels={tunnels}
-            disabledClasses={settings.quicTransportDisabledClasses}
-            onToggleClass={(transportClass: QuicTransportClass, enabled: boolean) => {
-              const current = settings.quicTransportDisabledClasses;
-              const next = enabled
-                ? current.filter((cls) => cls !== transportClass)
-                : current.includes(transportClass)
-                  ? current
-                  : [...current, transportClass];
-              updateSettings({ quicTransportDisabledClasses: next });
-              void quicBridge?.setDisabledClasses?.(next).catch(() => {});
-            }}
-          />
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>
+              <T>
+                Live QUIC, quinn-bulk, 0-RTT reconnect telemetry, and per-type controls are shown
+                per endpoint under Environments.
+              </T>
+            </span>
+            <Button render={<Link to="/settings/connections" />} size="sm" variant="outline">
+              <T>Open Environments</T>
+            </Button>
+          </div>
         </div>
       ) : null}
     </SettingsRow>

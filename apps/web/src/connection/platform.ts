@@ -579,28 +579,25 @@ const layerCapabilities = Layer.effectContext(
         }),
         Effect.ignore,
       );
-    const quicGateway = {
-      resolve: Effect.fn("web.connectionPlatform.quic.resolve")(function* (input: {
-        readonly httpBaseUrl: string;
-        readonly wsBaseUrl: string;
-      }) {
+    const DESKTOP_QUIC_PREFETCH_PATHS = ["/.well-known/t3/environment"] as const;
+    const loadDesktopQuicContext = Effect.fn("web.connectionPlatform.quic.context")(
+      function* (input: { readonly httpBaseUrl: string; readonly wsBaseUrl: string }) {
         const bridge = window.desktopBridge;
         if (bridge?.quic === undefined) {
-          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+          return null;
         }
         const savedSettings = yield* Effect.tryPromise({
           try: () => bridge.getClientSettings(),
           catch: () => null,
         }).pipe(Effect.orElseSucceed(() => null));
         if (savedSettings?.quicTransportEnabled === false) {
-          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+          return null;
         }
         const parsedUrl = URL.parse(input.httpBaseUrl);
         const remoteHost = parsedUrl?.hostname ?? "";
         if (!remoteHost || isLocalLoopbackHost(remoteHost)) {
-          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+          return null;
         }
-
         const redundancyMode = savedSettings?.quicTransportRedundancy ?? "auto";
         const disabledClasses = savedSettings?.quicTransportDisabledClasses ?? [];
         const dialWithCapability = (cap: QuicTransportCapability) =>
@@ -614,15 +611,51 @@ const layerCapabilities = Layer.effectContext(
                 redundancyMode,
                 originHttpBaseUrl: input.httpBaseUrl,
                 disabledClasses,
+                prefetchPaths: DESKTOP_QUIC_PREFETCH_PATHS,
               }),
             catch: () => null,
           }).pipe(Effect.orElseSucceed(() => null));
+        return { dialWithCapability };
+      },
+    );
+
+    const quicGateway = {
+      resolvePinned: Effect.fn("web.connectionPlatform.quic.resolvePinned")(function* (input: {
+        readonly httpBaseUrl: string;
+        readonly wsBaseUrl: string;
+      }) {
+        const savedPin = rememberedQuicCapabilities.get(input.httpBaseUrl);
+        if (savedPin === undefined) {
+          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+        }
+        const ctx = yield* loadDesktopQuicContext(input);
+        if (ctx === null) {
+          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+        }
+        const direct = yield* ctx.dialWithCapability(savedPin);
+        if (direct === null) {
+          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+        }
+        yield* refreshQuicPin(input.httpBaseUrl, savedPin).pipe(Effect.forkDetach);
+        return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
+          httpBaseUrl: direct.localHttpBaseUrl,
+          wsBaseUrl: direct.localWsBaseUrl,
+        });
+      }),
+      resolve: Effect.fn("web.connectionPlatform.quic.resolve")(function* (input: {
+        readonly httpBaseUrl: string;
+        readonly wsBaseUrl: string;
+      }) {
+        const ctx = yield* loadDesktopQuicContext(input);
+        if (ctx === null) {
+          return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
+        }
 
         // 1. If we already pinned this server's QUIC certificate via HTTPS previously,
         //    connect directly over QUIC without paying an HTTPS discovery round-trip first.
         const savedPin = rememberedQuicCapabilities.get(input.httpBaseUrl);
         if (savedPin !== undefined) {
-          const direct = yield* dialWithCapability(savedPin);
+          const direct = yield* ctx.dialWithCapability(savedPin);
           if (direct !== null) {
             // Refresh the pin over HTTPS in the background: a pin saved while the server only
             // spoke t3-quic/1 (or before a port/cert change) would otherwise stick forever,
@@ -660,7 +693,7 @@ const layerCapabilities = Layer.effectContext(
           return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
         }
 
-        const ensured = yield* dialWithCapability(advertised);
+        const ensured = yield* ctx.dialWithCapability(advertised);
         if (ensured === null) {
           return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
         }

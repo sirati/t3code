@@ -34,12 +34,29 @@ export interface AndroidSelfUpdateProgressEvent {
   readonly goodputMbps?: number;
 }
 
+export interface CachedAndroidSelfUpdate {
+  readonly versionCode: number;
+  readonly versionName: string;
+  readonly sha256: string;
+  readonly sizeBytes: number;
+  readonly originHost: string;
+  readonly transport: AndroidSelfUpdateTransport;
+  readonly downloadedAtMs: number;
+  readonly goodputMbps?: number;
+}
+
+export interface AndroidSelfUpdateDownloadResult extends CachedAndroidSelfUpdate {
+  readonly status: "downloaded" | "already_cached";
+  readonly bytesDownloaded: number;
+}
+
 export interface AndroidSelfUpdateInstallResult {
   readonly status: "installer_launched" | "needs_permission";
   readonly transport: AndroidSelfUpdateTransport;
   readonly bytesDownloaded: number;
   readonly sha256: string;
   readonly versionCode: number;
+  readonly versionName?: string;
   readonly goodputMbps?: number;
 }
 
@@ -47,6 +64,9 @@ interface NativeT3AndroidSelfUpdateModule {
   getSelfUpdateConfig(): string;
   getQuicLocalBaseUrl(host: string): string | null;
   openInstallPermissionSettings(): boolean;
+  getCachedUpdate(): Promise<string | null>;
+  downloadApk(requestJson: string): Promise<string>;
+  installCachedApk(expectedSha256: string | null): Promise<string>;
   downloadAndInstallApk(requestJson: string): Promise<string>;
   addListener?: (
     eventName: "onSelfUpdateProgress",
@@ -68,6 +88,37 @@ const DISABLED_CONFIG: AndroidSelfUpdateConfig = {
   canRequestPackageInstalls: false,
 };
 
+function parseTransport(value: unknown): AndroidSelfUpdateTransport {
+  return value === "quic-bulk" || value === "quic" || value === "https" ? value : "https";
+}
+
+function parseCachedUpdate(raw: unknown): CachedAndroidSelfUpdate | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.versionCode !== "number" ||
+    record.versionCode <= 0 ||
+    typeof record.sha256 !== "string" ||
+    record.sha256.length !== 64
+  ) {
+    return null;
+  }
+  const goodput =
+    typeof record.goodputMbps === "number" && Number.isFinite(record.goodputMbps)
+      ? record.goodputMbps
+      : undefined;
+  return {
+    versionCode: record.versionCode,
+    versionName: typeof record.versionName === "string" ? record.versionName : "",
+    sha256: record.sha256,
+    sizeBytes: typeof record.sizeBytes === "number" ? record.sizeBytes : 0,
+    originHost: typeof record.originHost === "string" ? record.originHost : "",
+    transport: parseTransport(record.transport),
+    downloadedAtMs: typeof record.downloadedAtMs === "number" ? record.downloadedAtMs : 0,
+    ...(goodput !== undefined ? { goodputMbps: goodput } : {}),
+  };
+}
+
 export function getAndroidSelfUpdateConfig(): AndroidSelfUpdateConfig {
   if (!nativeUpdater) return DISABLED_CONFIG;
   try {
@@ -88,6 +139,17 @@ export function getAndroidSelfUpdateConfig(): AndroidSelfUpdateConfig {
     };
   } catch {
     return DISABLED_CONFIG;
+  }
+}
+
+export async function getCachedAndroidSelfUpdate(): Promise<CachedAndroidSelfUpdate | null> {
+  if (!nativeUpdater) return null;
+  try {
+    const raw = await nativeUpdater.getCachedUpdate();
+    if (!raw) return null;
+    return parseCachedUpdate(JSON.parse(raw));
+  } catch {
+    return null;
   }
 }
 
@@ -143,6 +205,7 @@ async function resolveUpdateTransportBaseUrl(originHost: string): Promise<{
             fingerprintSha256: quic.fingerprintSha256,
             alpn: quic.alpn,
             redundancyMode: "auto",
+            prefetchPaths: ["/.well-known/t3/environment", "/api/mobile/android/update"],
           });
           if (tunnel) {
             return {
@@ -214,21 +277,54 @@ export async function checkAndroidSelfUpdate(
   };
 }
 
+function buildDownloadRequestPayload(checked: CheckedAndroidUpdate): string {
+  return JSON.stringify({
+    originHost: checked.originHost,
+    downloadUrl: checked.downloadUrl,
+    expectedSha256: checked.manifest.sha256,
+    expectedVersionCode: checked.manifest.versionCode,
+    expectedVersionName: checked.manifest.versionName,
+    expectedSizeBytes: checked.manifest.sizeBytes,
+    viaQuic: checked.viaQuic,
+  });
+}
+
+export async function downloadAndroidSelfUpdate(
+  checked: CheckedAndroidUpdate,
+): Promise<AndroidSelfUpdateDownloadResult> {
+  if (!nativeUpdater) {
+    throw new Error("Android self-updater native module is unavailable.");
+  }
+  const raw = await nativeUpdater.downloadApk(buildDownloadRequestPayload(checked));
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  const meta = parseCachedUpdate(parsed);
+  if (!meta) {
+    throw new Error("Invalid native self-update download response.");
+  }
+  return {
+    ...meta,
+    status: parsed.status === "already_cached" ? "already_cached" : "downloaded",
+    bytesDownloaded:
+      typeof parsed.bytesDownloaded === "number" ? parsed.bytesDownloaded : meta.sizeBytes,
+  };
+}
+
+export async function installCachedAndroidSelfUpdate(
+  expectedSha256?: string | null,
+): Promise<AndroidSelfUpdateInstallResult> {
+  if (!nativeUpdater) {
+    throw new Error("Android self-updater native module is unavailable.");
+  }
+  const raw = await nativeUpdater.installCachedApk(expectedSha256 ?? null);
+  return JSON.parse(raw) as AndroidSelfUpdateInstallResult;
+}
+
 export async function downloadAndInstallAndroidSelfUpdate(
   checked: CheckedAndroidUpdate,
 ): Promise<AndroidSelfUpdateInstallResult> {
   if (!nativeUpdater) {
     throw new Error("Android self-updater native module is unavailable.");
   }
-  const raw = await nativeUpdater.downloadAndInstallApk(
-    JSON.stringify({
-      originHost: checked.originHost,
-      downloadUrl: checked.downloadUrl,
-      expectedSha256: checked.manifest.sha256,
-      expectedVersionCode: checked.manifest.versionCode,
-      expectedSizeBytes: checked.manifest.sizeBytes,
-      viaQuic: checked.viaQuic,
-    }),
-  );
+  const raw = await nativeUpdater.downloadAndInstallApk(buildDownloadRequestPayload(checked));
   return JSON.parse(raw) as AndroidSelfUpdateInstallResult;
 }

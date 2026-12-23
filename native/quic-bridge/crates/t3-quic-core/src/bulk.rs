@@ -754,13 +754,13 @@ impl BulkSink for ProgressFileBulkReceiver {
     }
 }
 
-/// Client-side bulk sidecar session binding over ONE unidirectional stream prior to starting
-/// [`BulkSidecarDriver::pipeline`].
-pub async fn client_bind_bulk_sidecar(
+/// Send the client bulk sidecar bind request over a unidirectional stream (safe in 0-RTT because
+/// binding an ephemeral `session_id` is idempotent and non-mutating).
+pub async fn client_send_bulk_bind_req(
     bulk_conn: &quinn::Connection,
     session_id: [u8; 16],
     requested_depth: u8,
-) -> Result<usize, String> {
+) -> Result<(), String> {
     let mut uni_tx = bulk_conn
         .open_uni()
         .await
@@ -776,7 +776,11 @@ pub async fn client_bind_bulk_sidecar(
     uni_tx
         .finish()
         .map_err(|e| format!("finish bulk bind header failed: {e}"))?;
+    Ok(())
+}
 
+/// Await the server's bulk sidecar bind acknowledgement.
+pub async fn client_recv_bulk_bind_ack(bulk_conn: &quinn::Connection) -> Result<usize, String> {
     let mut uni_rx = tokio::time::timeout(Duration::from_secs(5), bulk_conn.accept_uni())
         .await
         .map_err(|_| "timed out waiting for bulk bind ack".to_string())?
@@ -790,6 +794,17 @@ pub async fn client_bind_bulk_sidecar(
         return Err("invalid bulk bind ack magic".to_string());
     }
     Ok(usize::from(ack[4]).clamp(1, DEFAULT_BULK_PIPELINE_DEPTH))
+}
+
+/// Client-side bulk sidecar session binding over ONE unidirectional stream prior to starting
+/// [`BulkSidecarDriver::pipeline`].
+pub async fn client_bind_bulk_sidecar(
+    bulk_conn: &quinn::Connection,
+    session_id: [u8; 16],
+    requested_depth: u8,
+) -> Result<usize, String> {
+    client_send_bulk_bind_req(bulk_conn, session_id, requested_depth).await?;
+    client_recv_bulk_bind_ack(bulk_conn).await
 }
 
 /// Server-side bulk sidecar session binding over ONE unidirectional stream prior to starting

@@ -1358,6 +1358,7 @@ export const DesktopQuicTunnelEnsureInputSchema = Schema.Struct({
   redundancyMode: Schema.optionalKey(QuicRedundancyMode),
   originHttpBaseUrl: Schema.optionalKey(TrimmedNonEmptyString),
   disabledClasses: Schema.optionalKey(Schema.Array(QuicTransportClass)),
+  prefetchPaths: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
 });
 export type DesktopQuicTunnelEnsureInput = typeof DesktopQuicTunnelEnsureInputSchema.Type;
 
@@ -1420,6 +1421,9 @@ export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   duplicatesDroppedRx: Schema.Number,
   reconnects: Schema.Number,
   migrations: Schema.Number,
+  zeroRttAttempts: Schema.optionalKey(Schema.Number),
+  zeroRttAccepted: Schema.optionalKey(Schema.Number),
+  zeroRttPrefetchHits: Schema.optionalKey(Schema.Number),
   /** ALPN of the live session; `t3-quic/1` has no bulk sidecar, datagrams or per-type routing. */
   negotiatedAlpn: Schema.optionalKey(Schema.String),
   bulkReady: Schema.optionalKey(Schema.Boolean),

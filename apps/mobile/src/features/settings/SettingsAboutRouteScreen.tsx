@@ -3,8 +3,9 @@ import * as Dialog from "../../components/ui/Dialog";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import * as Application from "expo-application";
 import Constants from "expo-constants";
+import { useAtomValue } from "@effect/atom-react";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -13,16 +14,16 @@ import { Button } from "../../components/ui/Button";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { useDeadlinePassed } from "../../lib/clock";
 import {
-  type AndroidSelfUpdateProgressEvent,
   type AndroidSelfUpdateTransport,
-  type CheckedAndroidUpdate,
-  checkAndroidSelfUpdate,
-  downloadAndInstallAndroidSelfUpdate,
   getAndroidSelfUpdateConfig,
-  openAndroidInstallPermissionSettings,
-  subscribeAndroidSelfUpdateProgress,
 } from "../../native/androidSelfUpdate";
 import { isMobileQuicAvailable } from "../../native/quicTunnel";
+import {
+  androidSelfUpdateStateAtom,
+  checkAndroidSelfUpdateManual,
+  downloadOrInstallAndroidSelfUpdateManual,
+} from "../updates/android-self-update-coordinator";
+import { doesCachedUpdateSatisfyManifest } from "../updates/android-self-update-idle";
 import {
   type AppUpdateCheckState,
   isAppUpdateCheckAvailable,
@@ -189,75 +190,42 @@ function formatSelfUpdateTransport(transport: AndroidSelfUpdateTransport): strin
 function AndroidSelfUpdateSection() {
   const gt = useGT();
   const config = getAndroidSelfUpdateConfig();
-  const [phase, setPhase] = useState<
-    "idle" | "checking" | "available" | "up_to_date" | "downloading" | "needs_permission" | "error"
-  >("idle");
-  const [checked, setChecked] = useState<CheckedAndroidUpdate | null>(null);
-  const [progress, setProgress] = useState<AndroidSelfUpdateProgressEvent | null>(null);
-  const [errorDetail, setErrorDetail] = useState<string | null>(null);
+  const updateState = useAtomValue(androidSelfUpdateStateAtom);
   const quicReady = isMobileQuicAvailable();
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to native Android APK download progress events while mounted.
-  useEffect(() => {
-    if (!config.enabled) return;
-    return subscribeAndroidSelfUpdateProgress((event) => {
-      setProgress(event);
-    });
-  }, [config.enabled]);
 
   if (!config.enabled) return null;
 
   const pinnedHost = config.allowedHosts[0] ?? "";
-
-  async function handleCheck() {
-    setPhase("checking");
-    setErrorDetail(null);
-    try {
-      const result = await checkAndroidSelfUpdate(pinnedHost);
-      setChecked(result);
-      if (result === null) {
-        setPhase("up_to_date");
-      } else if (result.isNewer) {
-        setPhase("available");
-      } else {
-        setPhase("up_to_date");
-      }
-    } catch (error) {
-      setErrorDetail(error instanceof Error ? error.message : String(error));
-      setPhase("error");
-    }
-  }
-
-  async function handleDownloadAndInstall() {
-    if (!checked) return;
-    setPhase("downloading");
-    setProgress(null);
-    setErrorDetail(null);
-    try {
-      const result = await downloadAndInstallAndroidSelfUpdate(checked);
-      if (result.status === "needs_permission") {
-        setPhase("needs_permission");
-        Dialog.alert(
-          gt`Allow app installs`,
-          gt`Enable "Install unknown apps" for T3 Code, then tap Install update again.`,
-        );
-        openAndroidInstallPermissionSettings();
-      } else {
-        setPhase("available");
-      }
-    } catch (error) {
-      setErrorDetail(error instanceof Error ? error.message : String(error));
-      setPhase("error");
-    }
-  }
-
+  const { phase, cached, checked, progress, idleWaitReason, errorDetail } = updateState;
+  const cachedSatisfiesChecked =
+    cached !== null &&
+    (checked === null ||
+      !checked.isNewer ||
+      doesCachedUpdateSatisfyManifest(cached, checked.manifest));
+  const hasNewerDownloadPending =
+    checked !== null &&
+    checked.isNewer &&
+    !doesCachedUpdateSatisfyManifest(cached, checked.manifest);
+  const canInstallDirectly = cached !== null && cachedSatisfiesChecked;
   const busy = phase === "checking" || phase === "downloading";
+
   const downloadLabel =
     progress && progress.totalBytes > 0
       ? `${Math.min(100, Math.round((progress.bytesDownloaded / progress.totalBytes) * 100))}% · ${formatMegabytes(progress.bytesDownloaded)} / ${formatMegabytes(progress.totalBytes)} (${formatSelfUpdateTransport(progress.transport)})`
       : progress
         ? `${formatMegabytes(progress.bytesDownloaded)} (${formatSelfUpdateTransport(progress.transport)})`
         : gt`Downloading update…`;
+
+  const idleReasonLabel =
+    idleWaitReason === "syncing"
+      ? gt`Waiting for sync to finish before downloading in the background…`
+      : idleWaitReason === "loading_thread"
+        ? gt`Waiting for thread load to finish before downloading in the background…`
+        : idleWaitReason === "uploading"
+          ? gt`Waiting for uploads to finish before downloading in the background…`
+          : idleWaitReason === "bulk_transfer_active" || idleWaitReason === "link_busy"
+            ? gt`Waiting for idle link capacity before downloading in the background…`
+            : gt`Queued to download automatically when the connection is idle…`;
 
   return (
     <SettingsSection title={gt`Self-update`}>
@@ -271,13 +239,24 @@ function AndroidSelfUpdateSection() {
           </Text>
         </View>
 
-        {phase === "available" && checked ? (
-          <Text className="text-sm text-foreground">
-            {gt`Update ${{ version: checked.manifest.versionName }} ready (${{ size: formatMegabytes(checked.manifest.sizeBytes) }}, ${{ transport: formatSelfUpdateTransport(checked.transport) }})`}
+        {canInstallDirectly && cached ? (
+          <Text className="text-sm text-adaptive-emerald-700-300">
+            {gt`Downloaded and ready to install: ${{ version: cached.versionName || `build ${cached.versionCode}` }} (${{ size: formatMegabytes(cached.sizeBytes) }}, ${{ transport: formatSelfUpdateTransport(cached.transport) }})`}
           </Text>
         ) : null}
 
-        {phase === "up_to_date" ? (
+        {hasNewerDownloadPending && checked && phase !== "downloading" ? (
+          <View className="gap-1">
+            <Text className="text-sm text-foreground">
+              {gt`Update ${{ version: checked.manifest.versionName }} available (${{ size: formatMegabytes(checked.manifest.sizeBytes) }}, ${{ transport: formatSelfUpdateTransport(checked.transport) }})`}
+            </Text>
+            {phase === "waiting_for_idle" ? (
+              <Text className="text-xs text-foreground-muted">{idleReasonLabel}</Text>
+            ) : null}
+          </View>
+        ) : null}
+
+        {phase === "up_to_date" && !cached ? (
           <Text className="text-sm text-foreground-muted">
             {checked
               ? gt`Up to date (server has ${{ version: checked.manifest.versionName }} via ${{ transport: formatSelfUpdateTransport(checked.transport) }}).`
@@ -291,7 +270,7 @@ function AndroidSelfUpdateSection() {
 
         {phase === "needs_permission" ? (
           <Text className="text-sm text-foreground-muted">
-            {gt`Grant install permission in Android settings, then tap Install update again.`}
+            {gt`Grant install permission in Android settings, then tap Install update again. The downloaded APK stays cached.`}
           </Text>
         ) : null}
 
@@ -307,18 +286,24 @@ function AndroidSelfUpdateSection() {
             loading={phase === "checking"}
             disabled={busy}
             onPress={() => {
-              void handleCheck();
+              void checkAndroidSelfUpdateManual().catch(() => {});
             }}
           />
-          {checked && (checked.isNewer || phase === "needs_permission") ? (
+          {canInstallDirectly || hasNewerDownloadPending || phase === "needs_permission" ? (
             <Button
               tone="primary"
               size="compact"
-              label={phase === "downloading" ? gt`Downloading…` : gt`Download & install`}
+              label={
+                phase === "downloading"
+                  ? gt`Downloading…`
+                  : canInstallDirectly
+                    ? gt`Install update`
+                    : gt`Download & install`
+              }
               loading={phase === "downloading"}
               disabled={busy}
               onPress={() => {
-                void handleDownloadAndInstall();
+                void downloadOrInstallAndroidSelfUpdateManual().catch(() => {});
               }}
             />
           ) : null}

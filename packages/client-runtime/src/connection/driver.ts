@@ -33,6 +33,7 @@ import { issueRemoteWebSocketTicket } from "../authorization/remote.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
+import * as ClientCapabilities from "../platform/capabilities.ts";
 
 export type ConnectionDriverProgress =
   | {
@@ -345,10 +346,9 @@ export const make = Effect.gen(function* () {
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
   const routeOrder = yield* ConnectionRouteOrder;
   const httpClient = yield* HttpClient.HttpClient;
+  const quicGateway = yield* ClientCapabilities.QuicTunnelGateway;
 
-  // The descriptor is public, so this sends no credential to whatever
-  // answers at a saved LAN address on a different network.
-  const checkDescriptor = (httpBaseUrl: string, environmentId: string, keepsItsHost: boolean) =>
+  const fetchRouteDescriptor = (httpBaseUrl: string) =>
     fetchRemoteEnvironmentDescriptor({
       httpBaseUrl,
       timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
@@ -356,6 +356,15 @@ export const make = Effect.gen(function* () {
       hedge: false,
     }).pipe(
       Effect.option,
+      // A cached descriptor would answer for a host that cannot be reached.
+      Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+
+  // The descriptor is public, so this sends no credential to whatever
+  // answers at a saved LAN address on a different network.
+  const checkDescriptor = (httpBaseUrl: string, environmentId: string, keepsItsHost: boolean) =>
+    fetchRouteDescriptor(httpBaseUrl).pipe(
       // The connect this check leads to skips its own read. Every answer, even a
       // failure, replaces what an older check remembered.
       Effect.tap((descriptor) =>
@@ -366,20 +375,96 @@ export const make = Effect.gen(function* () {
           ? "answered"
           : "silent",
       ),
-      // A cached descriptor would answer for a host that cannot be reached.
-      Effect.provideService(FetchHttpClient.RequestInit, { cache: "no-store" }),
-      Effect.provideService(HttpClient.HttpClient, httpClient),
     );
 
-  const checkRoute = (entry: ConnectionCatalogEntry, route: ConnectionRoute) => {
+  const checkRoute = Effect.fn("ConnectionDriver.checkRoute")(function* (
+    entry: ConnectionCatalogEntry,
+    route: ConnectionRoute,
+  ) {
+    yield* Effect.annotateCurrentSpan({ "connection.target.kind": route.target._tag });
     const httpBaseUrl = routeHttpBaseUrl(route);
-    if (httpBaseUrl === null) return Effect.succeed<RouteCheck>("unchecked");
-    return checkDescriptor(httpBaseUrl, entry.target.environmentId, routeKeepsItsHost(route)).pipe(
-      Effect.withSpan("ConnectionDriver.checkRoute", {
-        attributes: { "connection.target.kind": route.target._tag },
+    if (httpBaseUrl === null) return "unchecked" as const;
+    const keepsItsHost = routeKeepsItsHost(route);
+    const environmentId = entry.target.environmentId;
+    const resolvePinned = quicGateway.resolvePinned;
+
+    if (
+      route.target._tag !== "BearerConnectionTarget" ||
+      resolvePinned === undefined ||
+      Option.isNone(route.profile) ||
+      route.profile.value._tag !== "BearerConnectionProfile"
+    ) {
+      return yield* checkDescriptor(httpBaseUrl, environmentId, keepsItsHost);
+    }
+
+    const wsBaseUrl = route.profile.value.wsBaseUrl;
+    // Race pinned QUIC (0-RTT + Flight-1 descriptor prefetch) in parallel with direct HTTPS so
+    // reconnects never insist on HTTP completing first when a QUIC pin is already established.
+    const httpFiber = yield* Effect.forkChild(fetchRouteDescriptor(httpBaseUrl));
+    const quicFiber = yield* Effect.forkChild(
+      Effect.gen(function* () {
+        const tunneled = yield* resolvePinned({ httpBaseUrl, wsBaseUrl });
+        if (Option.isNone(tunneled)) {
+          return {
+            tunneled: Option.none<ClientCapabilities.QuicTunneledEndpoint>(),
+            descriptor: Option.none(),
+          };
+        }
+        const descriptor = yield* fetchRouteDescriptor(tunneled.value.httpBaseUrl);
+        return { tunneled, descriptor };
       }),
     );
-  };
+
+    const first = yield* Effect.raceFirst(
+      Fiber.join(quicFiber).pipe(Effect.map((res) => ({ _tag: "Quic" as const, ...res }))),
+      Fiber.join(httpFiber).pipe(
+        Effect.map((descriptor) => ({ _tag: "Http" as const, descriptor })),
+      ),
+    );
+
+    if (first._tag === "Quic") {
+      if (
+        Option.isSome(first.tunneled) &&
+        Option.exists(first.descriptor, (value) => value.environmentId === environmentId)
+      ) {
+        yield* Fiber.interrupt(httpFiber);
+        yield* remote.rememberCheckedDescriptor(
+          first.tunneled.value.httpBaseUrl,
+          first.descriptor,
+          true,
+        );
+        yield* remote.rememberCheckedDescriptor(httpBaseUrl, first.descriptor, keepsItsHost);
+        return "answered" as const;
+      }
+      const httpDescriptor = yield* Fiber.join(httpFiber);
+      yield* remote.rememberCheckedDescriptor(httpBaseUrl, httpDescriptor, keepsItsHost);
+      return Option.exists(httpDescriptor, (value) => value.environmentId === environmentId)
+        ? ("answered" as const)
+        : ("silent" as const);
+    }
+
+    if (Option.exists(first.descriptor, (value) => value.environmentId === environmentId)) {
+      yield* Fiber.interrupt(quicFiber);
+      yield* remote.rememberCheckedDescriptor(httpBaseUrl, first.descriptor, keepsItsHost);
+      return "answered" as const;
+    }
+
+    const quicRes = yield* Fiber.join(quicFiber);
+    if (
+      Option.isSome(quicRes.tunneled) &&
+      Option.exists(quicRes.descriptor, (value) => value.environmentId === environmentId)
+    ) {
+      yield* remote.rememberCheckedDescriptor(
+        quicRes.tunneled.value.httpBaseUrl,
+        quicRes.descriptor,
+        true,
+      );
+      yield* remote.rememberCheckedDescriptor(httpBaseUrl, quicRes.descriptor, keepsItsHost);
+      return "answered" as const;
+    }
+    yield* remote.rememberCheckedDescriptor(httpBaseUrl, first.descriptor, keepsItsHost);
+    return "silent" as const;
+  });
 
   const checkHost = (prepared: PreparedConnection) =>
     checkDescriptor(

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use quinn_flaky::{
@@ -29,15 +29,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::bulk::{
     BulkMetricsAtomic, BulkMetricsSnapshot, BulkPlane, DEFAULT_BULK_PIPELINE_DEPTH,
-    client_bind_bulk_sidecar,
+    client_bind_bulk_sidecar, client_recv_bulk_bind_ack, client_send_bulk_bind_req,
 };
 use crate::bulk_dcid::BulkDcidRegistration;
 use crate::http_proxy::{
     BulkBatchRequest, BulkBatchResult, DirectDownloadProgress, DirectDownloadProgressSnapshot,
-    DirectFileDownloadResult, DirectFileUploadResult, STREAM_KIND_CONTROL,
-    bridge_quic_and_tcp_metered, bridge_tcp_to_direct,
-    client_download_file_to_path_with_progress, client_execute_bulk_batch,
-    client_upload_file_from_path, handle_client_tcp_v2,
+    DirectFileDownloadResult, DirectFileUploadResult, ReconnectPrefetchCache,
+    ReconnectPrefetchRequest, STREAM_KIND_CONTROL, bridge_quic_and_tcp_metered,
+    bridge_tcp_to_direct, client_download_file_to_path_with_progress, client_execute_bulk_batch,
+    client_read_reconnect_prefetch, client_upload_file_from_path, client_write_reconnect_prefetch,
+    handle_client_tcp_v2,
 };
 use crate::preview_video::{
     PreviewVideoMetricsAtomic, PreviewVideoMetricsSnapshot, PreviewVideoRouter,
@@ -50,8 +51,8 @@ use crate::semantic::{
 use crate::telemetry::{TelemetryRawCounters, TelemetrySample, TunnelTelemetryHistory};
 use crate::tls::decode_fingerprint_hex;
 use crate::transport::{
-    DEFAULT_ALPN, LEGACY_ALPN, build_bulk_client_config, build_endpoint_config,
-    build_interactive_client_config,
+    DEFAULT_ALPN, LEGACY_ALPN, build_bulk_client_config, build_bulk_client_tls,
+    build_endpoint_config, build_interactive_client_config, build_interactive_client_tls,
 };
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 3_500;
@@ -85,6 +86,10 @@ pub fn probe_route_local_ip(remote: SocketAddr) -> Option<IpAddr> {
     Some(sock.local_addr().ok()?.ip())
 }
 
+fn default_prefetch_paths() -> Vec<String> {
+    vec!["/.well-known/t3/environment".to_string()]
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelEnsureRequest {
@@ -103,6 +108,10 @@ pub struct TunnelEnsureRequest {
     /// CONNECTION_CLOSE (reboot) would otherwise hold requests until the 120 s idle timeout.
     #[serde(default)]
     pub path_silence_fallback_ms: Option<u64>,
+    /// Strictly read-only paths prefetched inside the 0-RTT reconnect flight (server enforces an
+    /// explicit allowlist; defaults to `["/.well-known/t3/environment"]`).
+    #[serde(default = "default_prefetch_paths")]
+    pub prefetch_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,6 +190,9 @@ pub struct TunnelStatusSnapshot {
     pub duplicates_dropped_rx: u64,
     pub reconnects: u64,
     pub migrations: u64,
+    pub zero_rtt_attempts: u64,
+    pub zero_rtt_accepted: u64,
+    pub zero_rtt_prefetch_hits: u64,
     /// ALPN of the live interactive session; `t3-quic/1` has no bulk sidecar, no datagrams and
     /// no per-request routing.
     pub negotiated_alpn: String,
@@ -509,98 +521,222 @@ fn is_v2_connection(conn: &quinn::Connection) -> bool {
     }
 }
 
+#[derive(Clone)]
+struct TunnelTicketStore {
+    interactive_tls: Arc<rustls::ClientConfig>,
+    bulk_tls: Arc<rustls::ClientConfig>,
+    known_v2: Arc<AtomicBool>,
+}
+
+impl TunnelTicketStore {
+    fn new(expected_fp: [u8; 32], alpn: &str) -> Result<Self, String> {
+        Ok(Self {
+            interactive_tls: build_interactive_client_tls(expected_fp, alpn)?,
+            bulk_tls: build_bulk_client_tls(expected_fp)?,
+            known_v2: Arc::new(AtomicBool::new(false)),
+        })
+    }
+}
+
+struct DialInteractiveOutcome {
+    conn: quinn::Connection,
+    pre_registered_bulk: Option<([u8; 16], usize)>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dial_interactive_connection(
     endpoint: &quinn::Endpoint,
     remote_addr: SocketAddr,
     timeout: Duration,
-) -> Result<quinn::Connection, String> {
+    known_v2: bool,
+    prefetch_paths: &[String],
+    prefetch_cache: &ReconnectPrefetchCache,
+    zero_rtt_attempts: &AtomicU64,
+    zero_rtt_accepted_counter: &AtomicU64,
+) -> Result<DialInteractiveOutcome, String> {
     let connecting = endpoint
         .connect(remote_addr, "t3-quic.local")
         .map_err(|e| format!("QUIC connect setup error: {e}"))?;
     match connecting.into_0rtt() {
-        // 0-RTT hands back a connection before the server has answered at all. Wait for the
-        // handshake anyway: after a reboot the cached ticket would otherwise "connect" to a dead
-        // host instantly and every request would hang until the idle timeout.
-        Ok((conn, zero_rtt_accepted)) => match tokio::time::timeout(timeout, zero_rtt_accepted)
-            .await
-        {
-            Ok(_) => match conn.close_reason() {
-                None => Ok(conn),
-                Some(reason) => Err(format!("QUIC handshake to {remote_addr} failed: {reason}")),
-            },
-            Err(_) => {
-                conn.close(0u32.into(), b"handshake timeout");
-                Err(format!(
-                    "QUIC handshake to {remote_addr} timed out after {}ms",
-                    timeout.as_millis()
-                ))
+        // Send strictly read-only reconnect prefetch + idempotent bulk session registration in
+        // Flight 1 (0-RTT), while still waiting for `zero_rtt_accepted` within `timeout` so a
+        // dead/rebooted host fails quickly instead of hanging requests until the 120 s idle
+        // timeout. When the server is alive, both handshake confirmation and the prefetched
+        // discovery response return together in 1 RTT.
+        Ok((conn, zero_rtt_accepted)) => {
+            zero_rtt_attempts.fetch_add(1, Ordering::Relaxed);
+            let mut bulk_sid_sent: Option<[u8; 16]> = None;
+            let prefetch_recv = if known_v2 {
+                let mut sid = [0u8; 16];
+                rand::rng().fill_bytes(&mut sid);
+                let req = ReconnectPrefetchRequest {
+                    paths: prefetch_paths.to_vec(),
+                    bulk_session_id: Some(sid),
+                    bulk_requested_depth: DEFAULT_BULK_PIPELINE_DEPTH as u8,
+                };
+                match client_write_reconnect_prefetch(&conn, &req).await {
+                    Ok(recv) => {
+                        bulk_sid_sent = Some(sid);
+                        Some(recv)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            match tokio::time::timeout(timeout, zero_rtt_accepted).await {
+                Ok(accepted) => match conn.close_reason() {
+                    Some(reason) => {
+                        Err(format!("QUIC handshake to {remote_addr} failed: {reason}"))
+                    }
+                    None => {
+                        let mut pre_registered_bulk = None;
+                        if accepted {
+                            zero_rtt_accepted_counter.fetch_add(1, Ordering::Relaxed);
+                            if let Some(recv) = prefetch_recv
+                                && let Ok(Ok(resp)) = tokio::time::timeout(
+                                    timeout.min(Duration::from_millis(800)),
+                                    client_read_reconnect_prefetch(recv),
+                                )
+                                .await
+                            {
+                                prefetch_cache.store_items(resp.items);
+                                if let (Some(sid), Some(max_depth)) =
+                                    (bulk_sid_sent, resp.bulk_max_depth)
+                                {
+                                    pre_registered_bulk = Some((
+                                        sid,
+                                        usize::from(max_depth)
+                                            .clamp(1, DEFAULT_BULK_PIPELINE_DEPTH),
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(DialInteractiveOutcome {
+                            conn,
+                            pre_registered_bulk,
+                        })
+                    }
+                },
+                Err(_) => {
+                    conn.close(0u32.into(), b"handshake timeout");
+                    Err(format!(
+                        "QUIC handshake to {remote_addr} timed out after {}ms",
+                        timeout.as_millis()
+                    ))
+                }
             }
-        },
-        Err(connecting) => tokio::time::timeout(timeout, connecting)
-            .await
-            .map_err(|_| {
-                format!(
-                    "QUIC handshake to {remote_addr} timed out after {}ms",
-                    timeout.as_millis()
-                )
-            })?
-            .map_err(|e| format!("QUIC handshake to {remote_addr} failed: {e}")),
+        }
+        Err(connecting) => {
+            let conn = tokio::time::timeout(timeout, connecting)
+                .await
+                .map_err(|_| {
+                    format!(
+                        "QUIC handshake to {remote_addr} timed out after {}ms",
+                        timeout.as_millis()
+                    )
+                })?
+                .map_err(|e| format!("QUIC handshake to {remote_addr} failed: {e}"))?;
+            Ok(DialInteractiveOutcome {
+                conn,
+                pre_registered_bulk: None,
+            })
+        }
     }
 }
 
 /// Establish the `t3-quic-bulk/1` sidecar on the same `quinn::Endpoint` and bind it to
-/// the interactive `t3-quic/2` connection via `STREAM_KIND_CONTROL`.
+/// the interactive `t3-quic/2` connection via `STREAM_KIND_CONTROL` (or reuse the session id
+/// already registered in interactive 0-RTT).
+#[allow(clippy::too_many_arguments)]
 async fn establish_bulk_sidecar(
     endpoint: quinn::Endpoint,
     interactive_conn: quinn::Connection,
     socket: Arc<AdaptiveRedundancySocket>,
     remote_addr: SocketAddr,
-    expected_fp: [u8; 32],
     bulk_metrics: Arc<BulkMetricsAtomic>,
+    bulk_tls: Arc<rustls::ClientConfig>,
+    pre_registered_bulk: Option<([u8; 16], usize)>,
 ) -> Result<(Arc<BulkPlane>, Arc<BulkDcidRegistration>), String> {
-    let mut session_id = [0u8; 16];
-    rand::rng().fill_bytes(&mut session_id);
-    let requested_depth = DEFAULT_BULK_PIPELINE_DEPTH as u8;
+    let (session_id, server_max_depth) = if let Some((sid, max_depth)) = pre_registered_bulk {
+        (sid, max_depth.clamp(1, DEFAULT_BULK_PIPELINE_DEPTH))
+    } else {
+        let mut sid = [0u8; 16];
+        rand::rng().fill_bytes(&mut sid);
+        let requested_depth = DEFAULT_BULK_PIPELINE_DEPTH as u8;
 
-    // 1. Register session_id on the interactive connection's control stream.
-    let (mut ctrl_tx, mut ctrl_rx) =
-        tokio::time::timeout(BULK_SIDECAR_CONNECT_TIMEOUT, interactive_conn.open_bi())
+        // 1. Register session_id on the interactive connection's control stream.
+        let (mut ctrl_tx, mut ctrl_rx) =
+            tokio::time::timeout(BULK_SIDECAR_CONNECT_TIMEOUT, interactive_conn.open_bi())
+                .await
+                .map_err(|_| "timed out opening interactive control stream".to_string())?
+                .map_err(|e| format!("failed opening interactive control stream: {e}"))?;
+        let mut reg_msg = [0u8; 18];
+        reg_msg[0] = STREAM_KIND_CONTROL;
+        reg_msg[1..17].copy_from_slice(&sid);
+        reg_msg[17] = requested_depth;
+        ctrl_tx
+            .write_all(&reg_msg)
             .await
-            .map_err(|_| "timed out opening interactive control stream".to_string())?
-            .map_err(|e| format!("failed opening interactive control stream: {e}"))?;
-    let mut reg_msg = [0u8; 18];
-    reg_msg[0] = STREAM_KIND_CONTROL;
-    reg_msg[1..17].copy_from_slice(&session_id);
-    reg_msg[17] = requested_depth;
-    ctrl_tx
-        .write_all(&reg_msg)
-        .await
-        .map_err(|e| format!("failed writing control bind msg: {e}"))?;
-    ctrl_tx
-        .finish()
-        .map_err(|e| format!("failed finishing control bind msg: {e}"))?;
+            .map_err(|e| format!("failed writing control bind msg: {e}"))?;
+        ctrl_tx
+            .finish()
+            .map_err(|e| format!("failed finishing control bind msg: {e}"))?;
 
-    let mut ack = [0u8; 1];
-    tokio::time::timeout(BULK_SIDECAR_CONNECT_TIMEOUT, ctrl_rx.read_exact(&mut ack))
-        .await
-        .map_err(|_| "timed out awaiting control bind ack".to_string())?
-        .map_err(|e| format!("failed reading control bind ack: {e}"))?;
-    let server_max_depth = usize::from(ack[0]).clamp(1, DEFAULT_BULK_PIPELINE_DEPTH);
+        let mut ack = [0u8; 1];
+        tokio::time::timeout(BULK_SIDECAR_CONNECT_TIMEOUT, ctrl_rx.read_exact(&mut ack))
+            .await
+            .map_err(|_| "timed out awaiting control bind ack".to_string())?
+            .map_err(|e| format!("failed reading control bind ack: {e}"))?;
+        let max_depth = usize::from(ack[0]).clamp(1, DEFAULT_BULK_PIPELINE_DEPTH);
+        (sid, max_depth)
+    };
 
-    // 2. Dial `t3-quic-bulk/1` on the exact same QUIC endpoint and UDP port.
+    // 2. Dial `t3-quic-bulk/1` on the exact same QUIC endpoint and UDP port, using 0-RTT when a
+    //    session ticket is cached so the idempotent bind request travels in Flight 1.
     let rtt_hint = interactive_conn.rtt().max(Duration::from_millis(10));
-    let (bulk_cfg, cc_bridge, dcid_reg) = build_bulk_client_config(expected_fp, rtt_hint, &socket)?;
+    let (bulk_cfg, cc_bridge, dcid_reg) = build_bulk_client_config(bulk_tls, rtt_hint, &socket)?;
     let connecting = endpoint
         .connect_with(bulk_cfg, remote_addr, "t3-quic.local")
         .map_err(|e| format!("bulk sidecar connect setup error: {e}"))?;
-    let bulk_conn = tokio::time::timeout(BULK_SIDECAR_CONNECT_TIMEOUT, connecting)
-        .await
-        .map_err(|_| "bulk sidecar handshake timed out".to_string())?
-        .map_err(|e| format!("bulk sidecar handshake failed: {e}"))?;
 
-    // 3. Pair bulk connection with the interactive session before starting Pipeline.
-    let negotiated_depth =
-        client_bind_bulk_sidecar(&bulk_conn, session_id, server_max_depth as u8).await?;
+    let (bulk_conn, negotiated_depth) = match connecting.into_0rtt() {
+        Ok((bulk_conn, zero_rtt_accepted)) => {
+            let sent_early =
+                client_send_bulk_bind_req(&bulk_conn, session_id, server_max_depth as u8)
+                    .await
+                    .is_ok();
+            match tokio::time::timeout(BULK_SIDECAR_CONNECT_TIMEOUT, zero_rtt_accepted).await {
+                Ok(accepted) => {
+                    if let Some(reason) = bulk_conn.close_reason() {
+                        return Err(format!("bulk sidecar handshake failed: {reason}"));
+                    }
+                    let depth = if accepted && sent_early {
+                        client_recv_bulk_bind_ack(&bulk_conn).await?
+                    } else {
+                        client_bind_bulk_sidecar(&bulk_conn, session_id, server_max_depth as u8)
+                            .await?
+                    };
+                    (bulk_conn, depth)
+                }
+                Err(_) => {
+                    bulk_conn.close(0u32.into(), b"bulk handshake timeout");
+                    return Err("bulk sidecar handshake timed out".to_string());
+                }
+            }
+        }
+        Err(connecting) => {
+            let bulk_conn = tokio::time::timeout(BULK_SIDECAR_CONNECT_TIMEOUT, connecting)
+                .await
+                .map_err(|_| "bulk sidecar handshake timed out".to_string())?
+                .map_err(|e| format!("bulk sidecar handshake failed: {e}"))?;
+            let depth =
+                client_bind_bulk_sidecar(&bulk_conn, session_id, server_max_depth as u8).await?;
+            (bulk_conn, depth)
+        }
+    };
+
     let plane = Arc::new(BulkPlane::new_client(
         bulk_conn,
         Some(cc_bridge),
@@ -616,17 +752,12 @@ async fn spawn_tunnel(
     key: String,
     default_mode: RedundancyMode,
     disabled_classes: Arc<DisabledClassesAtomic>,
+    ticket_store: TunnelTicketStore,
 ) -> Result<ManagedTunnel, String> {
     let direct_fallback_addr = req
         .direct_fallback_addr
         .as_deref()
         .and_then(|raw| raw.parse::<SocketAddr>().ok());
-    let expected_fp = decode_fingerprint_hex(&req.fingerprint_sha256)?;
-    let alpn = req
-        .alpn
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_ALPN.to_string());
     let mode = req.redundancy_mode.unwrap_or(default_mode);
     let connect_timeout = Duration::from_millis(
         req.connect_timeout_ms
@@ -636,7 +767,8 @@ async fn spawn_tunnel(
     let remote_target = format_remote_target(&req.remote_host, req.quic_port);
     let remote_addr = resolve_remote_addr(&remote_target).await?;
 
-    let client_cfg = build_interactive_client_config(expected_fp, &alpn)?;
+    let bulk_tls = Arc::clone(&ticket_store.bulk_tls);
+    let client_cfg = build_interactive_client_config(Arc::clone(&ticket_store.interactive_tls))?;
     let bind_udp = unspecified_for(remote_addr);
     let initial_socket = AdaptiveRedundancySocket::bind(bind_udp, client_redundancy_config(mode))
         .map_err(|e| format!("failed to bind client UDP socket: {e}"))?;
@@ -652,8 +784,27 @@ async fn spawn_tunnel(
     .map_err(|e| format!("failed to create QUIC client endpoint: {e}"))?;
     endpoint.set_default_client_config(client_cfg);
 
-    let initial_conn = dial_interactive_connection(&endpoint, remote_addr, connect_timeout).await?;
+    let prefetch_cache = Arc::new(ReconnectPrefetchCache::default());
+    let zero_rtt_attempts = Arc::new(AtomicU64::new(0));
+    let zero_rtt_accepted = Arc::new(AtomicU64::new(0));
+    let prefetch_paths = req.prefetch_paths.clone();
+
+    let initial_dial = dial_interactive_connection(
+        &endpoint,
+        remote_addr,
+        connect_timeout,
+        ticket_store.known_v2.load(Ordering::Relaxed),
+        &prefetch_paths,
+        &prefetch_cache,
+        &zero_rtt_attempts,
+        &zero_rtt_accepted,
+    )
+    .await?;
+    let initial_conn = initial_dial.conn;
     let initial_is_v2 = is_v2_connection(&initial_conn);
+    if initial_is_v2 {
+        ticket_store.known_v2.store(true, Ordering::Relaxed);
+    }
     let initial_rtt_ms = initial_conn.rtt().as_secs_f64() * 1000.0;
     let initial_factor = initial_socket.redundancy_factor();
     let bulk_metrics = Arc::new(BulkMetricsAtomic::default());
@@ -676,8 +827,9 @@ async fn spawn_tunnel(
                 initial_conn.clone(),
                 Arc::clone(&initial_socket),
                 remote_addr,
-                expected_fp,
                 Arc::clone(&bulk_metrics),
+                Arc::clone(&bulk_tls),
+                initial_dial.pre_registered_bulk,
             ),
         )
         .await
@@ -758,6 +910,9 @@ async fn spawn_tunnel(
         duplicates_dropped_rx: 0,
         reconnects: 0,
         migrations: 0,
+        zero_rtt_attempts: zero_rtt_attempts.load(Ordering::Relaxed),
+        zero_rtt_accepted: zero_rtt_accepted.load(Ordering::Relaxed),
+        zero_rtt_prefetch_hits: prefetch_cache.hits(),
         negotiated_alpn: negotiated_alpn(&initial_conn),
         bulk: initial_bulk_snap,
         semantic: initial_sem_snap,
@@ -778,6 +933,7 @@ async fn spawn_tunnel(
     let accept_semantic_metrics = Arc::clone(&semantic_metrics);
     let accept_video_metrics = Arc::clone(&video_metrics);
     let accept_disabled_classes = Arc::clone(&disabled_classes);
+    let accept_prefetch_cache = Arc::clone(&prefetch_cache);
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _peer)) = tcp_listener.accept().await else {
@@ -787,6 +943,7 @@ async fn spawn_tunnel(
             let sem = Arc::clone(&accept_semantic_metrics);
             let vid = Arc::clone(&accept_video_metrics);
             let dis = Arc::clone(&accept_disabled_classes);
+            let pcache = Arc::clone(&accept_prefetch_cache);
             tokio::spawn(async move {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if tx.send(TunnelActorMsg::GetSession(reply_tx)).await.is_err() {
@@ -813,6 +970,7 @@ async fn spawn_tunnel(
                         vid,
                         dis,
                         direct_fallback_addr,
+                        Some(pcache),
                         tcp,
                     )
                     .await;
@@ -834,6 +992,11 @@ async fn spawn_tunnel(
     let actor_tx_bg = actor_tx.clone();
     let actor_video_metrics = Arc::clone(&video_metrics);
     let actor_telemetry = Arc::clone(&telemetry);
+    let actor_prefetch_cache = Arc::clone(&prefetch_cache);
+    let actor_zero_rtt_attempts = Arc::clone(&zero_rtt_attempts);
+    let actor_zero_rtt_accepted = Arc::clone(&zero_rtt_accepted);
+    let actor_bulk_tls = Arc::clone(&bulk_tls);
+    let actor_known_v2 = Arc::clone(&ticket_store.known_v2);
     tokio::spawn(async move {
         let mut current_socket = initial_socket;
         let mut current_conn = initial_conn;
@@ -877,15 +1040,25 @@ async fn spawn_tunnel(
                                  remote: SocketAddr,
                                  generation: u64,
                                  tx: &mpsc::Sender<TunnelActorMsg>,
-                                 metrics: &Arc<BulkMetricsAtomic>| {
+                                 metrics: &Arc<BulkMetricsAtomic>,
+                                 pre_registered: Option<([u8; 16], usize)>| {
             let ep = ep.clone();
             let conn = conn.clone();
             let sock = Arc::clone(sock);
             let tx = tx.clone();
             let metrics = Arc::clone(metrics);
+            let b_tls = Arc::clone(&actor_bulk_tls);
             tokio::spawn(async move {
-                if let Ok((plane, reg)) =
-                    establish_bulk_sidecar(ep, conn, sock, remote, expected_fp, metrics).await
+                if let Ok((plane, reg)) = establish_bulk_sidecar(
+                    ep,
+                    conn,
+                    sock,
+                    remote,
+                    metrics,
+                    b_tls,
+                    pre_registered,
+                )
+                .await
                 {
                     let _ = tx
                         .send(TunnelActorMsg::BulkSidecarReady {
@@ -909,6 +1082,7 @@ async fn spawn_tunnel(
                 session_gen,
                 &actor_tx_bg,
                 &bulk_metrics,
+                None,
             );
         }
 
@@ -1002,6 +1176,7 @@ async fn spawn_tunnel(
                             session_gen,
                             &actor_tx_bg,
                             &bulk_metrics,
+                            None,
                         );
                     }
 
@@ -1035,6 +1210,9 @@ async fn spawn_tunnel(
                         duplicates_dropped_rx: m.duplicates_dropped_rx,
                         reconnects: reconnects.load(Ordering::Relaxed),
                         migrations: migrations.load(Ordering::Relaxed),
+                        zero_rtt_attempts: actor_zero_rtt_attempts.load(Ordering::Relaxed),
+                        zero_rtt_accepted: actor_zero_rtt_accepted.load(Ordering::Relaxed),
+                        zero_rtt_prefetch_hits: actor_prefetch_cache.hits(),
                         negotiated_alpn: negotiated_alpn(&current_conn),
                         bulk: bulk_snap,
                         semantic: sem_snap,
@@ -1118,11 +1296,26 @@ async fn spawn_tunnel(
                                     &mut feeder_handle,
                                     &migrations,
                                 );
-                                match dial_interactive_connection(&endpoint, current_remote, connect_timeout).await {
-                                    Ok(new_conn) => {
+                                actor_prefetch_cache.clear();
+                                match dial_interactive_connection(
+                                    &endpoint,
+                                    current_remote,
+                                    connect_timeout,
+                                    current_is_v2 || actor_known_v2.load(Ordering::Relaxed),
+                                    &prefetch_paths,
+                                    &actor_prefetch_cache,
+                                    &actor_zero_rtt_attempts,
+                                    &actor_zero_rtt_accepted,
+                                )
+                                .await
+                                {
+                                    Ok(dial) => {
                                         feeder_handle.abort();
-                                        current_conn = new_conn;
+                                        current_conn = dial.conn;
                                         current_is_v2 = is_v2_connection(&current_conn);
+                                        if current_is_v2 {
+                                            actor_known_v2.store(true, Ordering::Relaxed);
+                                        }
                                         current_bulk = None;
                                         current_video_router = if current_is_v2
                                             && current_conn.max_datagram_size().is_some()
@@ -1148,6 +1341,7 @@ async fn spawn_tunnel(
                                                 session_gen,
                                                 &actor_tx_bg,
                                                 &bulk_metrics,
+                                                dial.pre_registered_bulk,
                                             );
                                         }
                                         let st = current_conn.stats();
@@ -1242,6 +1436,7 @@ async fn spawn_tunnel(
 
 async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
     let mut tunnels: HashMap<String, ManagedTunnel> = HashMap::new();
+    let mut ticket_stores: HashMap<String, TunnelTicketStore> = HashMap::new();
     let mut default_mode = RedundancyMode::Auto;
     let disabled_classes = Arc::new(DisabledClassesAtomic::default());
 
@@ -1276,11 +1471,39 @@ async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
                     }
                     tunnels.remove(&key);
                 }
+                let expected_fp = match decode_fingerprint_hex(&req.fingerprint_sha256) {
+                    Ok(fp) => fp,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        continue;
+                    }
+                };
+                let alpn = req
+                    .alpn
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_ALPN.to_string());
+                let ticket_key = format!("{key}:{alpn}");
+                let ticket_store = if let Some(existing) = ticket_stores.get(&ticket_key) {
+                    existing.clone()
+                } else {
+                    match TunnelTicketStore::new(expected_fp, &alpn) {
+                        Ok(store) => {
+                            ticket_stores.insert(ticket_key, store.clone());
+                            store
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            continue;
+                        }
+                    }
+                };
                 match spawn_tunnel(
                     req,
                     key.clone(),
                     default_mode,
                     Arc::clone(&disabled_classes),
+                    ticket_store,
                 )
                 .await
                 {
@@ -1440,6 +1663,7 @@ mod tests {
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
                 path_silence_fallback_ms: None,
+                prefetch_paths: Vec::new(),
             })
             .await
             .is_err()
@@ -1457,6 +1681,7 @@ mod tests {
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
                 path_silence_fallback_ms: None,
+                prefetch_paths: Vec::new(),
             })
             .await
             .expect("ensure tunnel");
@@ -1635,6 +1860,7 @@ mod tests {
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
                 path_silence_fallback_ms: None,
+                prefetch_paths: Vec::new(),
             })
             .await
             .expect("ensure tunnel under 10% loss");
@@ -1814,6 +2040,7 @@ mod tests {
             direct_fallback_addr: None,
             disabled_classes: Vec::new(),
             path_silence_fallback_ms: None,
+            prefetch_paths: Vec::new(),
         }
     }
 
@@ -1979,6 +2206,7 @@ mod tests {
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
                 path_silence_fallback_ms: None,
+                prefetch_paths: Vec::new(),
             })
             .await
             .expect("ensure tunnel");
@@ -2182,6 +2410,7 @@ mod tests {
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
                 path_silence_fallback_ms: None,
+                prefetch_paths: Vec::new(),
             })
             .await
             .expect("ensure tunnel");
@@ -2398,6 +2627,7 @@ mod tests {
                 direct_fallback_addr: None,
                 disabled_classes: Vec::new(),
                 path_silence_fallback_ms: None,
+                prefetch_paths: Vec::new(),
             })
             .await
             .expect("ensure tunnel");
@@ -2571,6 +2801,7 @@ mod tests {
                 direct_fallback_addr: Some(direct_fallback_addr.to_string()),
                 disabled_classes: vec!["bulk-file".into()],
                 path_silence_fallback_ms: None,
+                prefetch_paths: Vec::new(),
             })
             .await
             .expect("ensure tunnel");
@@ -2685,6 +2916,7 @@ mod tests {
             direct_fallback_addr: Some(direct_fallback_addr.to_string()),
             disabled_classes: Vec::new(),
             path_silence_fallback_ms: Some(1_500),
+            prefetch_paths: Vec::new(),
         };
         let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
         let ensured = mgr
@@ -2753,6 +2985,166 @@ mod tests {
         server.shutdown();
         q_task.abort();
         f_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn zero_rtt_reconnect_prefetches_allowed_readonly_updates_and_rejects_disallowed_paths() {
+        assert!(crate::http_proxy::is_reconnect_prefetch_path_allowed(
+            "/.well-known/t3/environment"
+        ));
+        assert!(crate::http_proxy::is_reconnect_prefetch_path_allowed(
+            "/api/mobile/android/update"
+        ));
+        assert!(!crate::http_proxy::is_reconnect_prefetch_path_allowed(
+            "/api/orchestration/dispatch"
+        ));
+        assert!(!crate::http_proxy::is_reconnect_prefetch_path_allowed(
+            "/.well-known/t3/environment\r\nX-Injected: 1"
+        ));
+
+        let temp_dir = temp_cert_dir("zero-rtt-prefetch");
+        let env_hits = Arc::new(AtomicU64::new(0));
+        let disallowed_hits = Arc::new(AtomicU64::new(0));
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let env_hits_srv = Arc::clone(&env_hits);
+        let disallowed_hits_srv = Arc::clone(&disallowed_hits);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let env_hits = Arc::clone(&env_hits_srv);
+                let disallowed_hits = Arc::clone(&disallowed_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("GET /.well-known/t3/environment ") {
+                        let count = env_hits.fetch_add(1, Ordering::Relaxed) + 1;
+                        let body = format!("{{\"environmentId\":\"env-1\",\"seq\":{count}}}");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/api/orchestration/dispatch") {
+                        disallowed_hits.fetch_add(1, Ordering::Relaxed);
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                            )
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Off,
+        )
+        .expect("start server");
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let req = TunnelEnsureRequest {
+            remote_host: "127.0.0.1".into(),
+            quic_port: server.ready.port,
+            fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+            alpn: Some(DEFAULT_ALPN.into()),
+            redundancy_mode: Some(RedundancyMode::Off),
+            connect_timeout_ms: Some(2_000),
+            direct_fallback_addr: None,
+            disabled_classes: Vec::new(),
+            path_silence_fallback_ms: None,
+            prefetch_paths: vec![
+                "/.well-known/t3/environment".into(),
+                "/api/orchestration/dispatch".into(),
+            ],
+        };
+
+        // 1. Initial connection establishes TLS 1.3 key exchange and caches 0-RTT session tickets.
+        let first = mgr.ensure_tunnel(req.clone()).await.expect("initial tunnel");
+        assert!(first.bulk_sidecar, "initial bulk sidecar should be ready");
+        // Allow TLS 1.3 NewSessionTicket messages to arrive on both interactive and bulk sessions.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Tear down active connections while preserving cached TLS 1.3 tickets on the manager.
+        mgr.close_all();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(env_hits.load(Ordering::Relaxed), 0);
+
+        // 2. Reconnect uses 0-RTT, prefetches `/.well-known/t3/environment` during Flight 1, and
+        //    re-establishes the bulk sidecar without an extra STREAM_KIND_CONTROL RTT.
+        let second = mgr.ensure_tunnel(req).await.expect("0-RTT reconnect tunnel");
+        assert!(second.bulk_sidecar, "0-RTT bulk sidecar should be ready");
+        assert_eq!(
+            env_hits.load(Ordering::Relaxed),
+            1,
+            "server should have prefetched /.well-known/t3/environment during 0-RTT"
+        );
+        assert_eq!(
+            disallowed_hits.load(Ordering::Relaxed),
+            0,
+            "disallowed mutating path must never be fetched in 0-RTT"
+        );
+
+        let local_port: u16 = second
+            .local_http_base_url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .unwrap();
+        tcp.write_all(
+            b"GET /.well-known/t3/environment HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut raw = Vec::new();
+        tcp.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.contains("X-T3-Quic-0RTT-Prefetch: 1"),
+            "expected prefetched response header, got:\n{text}"
+        );
+        assert!(text.contains("\"environmentId\":\"env-1\""));
+        // Serving from prefetch cache must NOT have hit upstream a second time!
+        assert_eq!(env_hits.load(Ordering::Relaxed), 1);
+
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        let statuses = mgr.get_statuses().await;
+        assert_eq!(statuses.len(), 1);
+        assert!(
+            statuses[0].zero_rtt_attempts >= 1,
+            "expected >= 1 0-RTT attempt, got {}",
+            statuses[0].zero_rtt_attempts
+        );
+        assert!(
+            statuses[0].zero_rtt_accepted >= 1,
+            "expected >= 1 accepted 0-RTT reconnect, got {}",
+            statuses[0].zero_rtt_accepted
+        );
+        assert_eq!(statuses[0].zero_rtt_prefetch_hits, 1);
+
+        mgr.close_all();
+        server.shutdown();
+        srv_task.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

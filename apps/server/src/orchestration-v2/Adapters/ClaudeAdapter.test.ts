@@ -40,6 +40,7 @@ import {
   OrchestrationV2ProviderThread,
   ProviderDriverKind,
   ProviderSessionId,
+  ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
@@ -104,6 +105,7 @@ import {
 } from "../../provider/ClaudeModelCatalog.ts";
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
+import { SessionKeeper, type SessionKeeperShape } from "../../provider/SessionKeeper.ts";
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
@@ -11615,6 +11617,131 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
           .flatMap((e) => (e.providerThread.goal != null ? [e.providerThread.goal] : []));
         assert.equal(goals.at(-1)?.status, "active");
       }).pipe(Effect.provide(layerAdapterTest)),
+    );
+  });
+
+  describe("session-keeper idle reattach background waits", () => {
+    it.effect(
+      "restores awaited, needsUserAction, scheduled wakeup, and wake eligibility on idle reattach",
+      () =>
+        Effect.gen(function* () {
+          const savedEnv = yield* savedClaudeHome(NATIVE_SESSION);
+          let releasedIdle = false;
+          const fakeKeeper: SessionKeeperShape = {
+            keeperPath: "/fake/keeper",
+            socketFor: () => "/fake/socket",
+            register: () => () => {},
+            takeReattach: () => undefined,
+            peekReattach: (providerSessionId) => ({
+              providerSessionId,
+              driver: ClaudeAdapter.CLAUDE_PROVIDER,
+              threadId: ThreadId.make("thread-claude-reattach"),
+              providerThreadId: ProviderThreadId.make("provider-thread-claude-reattach"),
+              socket: "/fake/socket",
+              unit: null,
+              pending: [],
+              nativeTurnIds: [],
+              continueRun: false,
+            }),
+            detachBusy: Effect.succeed(new Set()),
+            keptThreadIds: () => new Set(),
+            resumeKept: Effect.void,
+            holdReattached: async () => {},
+            releaseIdleReattach: () => {
+              releasedIdle = true;
+              return {};
+            },
+            whenReattached: () => undefined,
+            reattachedTurns: () => undefined,
+            isSessionAlive: () => Effect.succeed(true),
+          };
+          const h = yield* makeClaudeHarness({
+            environment: savedEnv,
+            threadId: ThreadId.make("thread-claude-reattach"),
+          }).pipe(Effect.provideService(SessionKeeper, fakeKeeper));
+
+          const persistedProviderThread: OrchestrationV2ProviderThread = {
+            ...h.providerThread,
+            nativeThreadRef: {
+              driver: ClaudeAdapter.CLAUDE_PROVIDER,
+              nativeId: NATIVE_SESSION,
+              strength: "strong",
+            },
+            pendingBackgroundTasks: [
+              {
+                taskId: WAKE_TASK_ID,
+                kind: "command",
+                description: WAKE_TASK_DESCRIPTION,
+                awaited: true,
+                needsUserAction: true,
+              },
+              {
+                taskId: "claude-scheduled-wakeup",
+                kind: "background_task",
+                description: "Scheduled wakeup",
+              },
+            ],
+          };
+
+          yield* h.harness.session.resumeThread({
+            providerThread: persistedProviderThread,
+            appThread: h.thread.appThread,
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+          });
+          assert.isTrue(releasedIdle);
+
+          // A subsequent background task update must keep awaited + needsUserAction + scheduled wakeup.
+          yield* h.claude.emitAll([
+            F.taskStarted({
+              taskId: "other-bg-task",
+              toolUseId: "toolu_other",
+              description: "Secondary command",
+              isBackgrounded: true,
+              taskType: "local_bash",
+            }),
+          ]);
+          const updatedRoster = yield* h.harness.awaitEventOf(
+            "provider_thread.updated",
+            (event) =>
+              event.providerThread.pendingBackgroundTasks?.some(
+                (task) => task.taskId === "other-bg-task",
+              ) === true,
+          );
+          const restoredCmd = updatedRoster.providerThread.pendingBackgroundTasks?.find(
+            (task) => task.taskId === WAKE_TASK_ID,
+          );
+          assert.equal(restoredCmd?.awaited, true);
+          assert.equal(restoredCmd?.needsUserAction, true);
+          assert.isTrue(
+            updatedRoster.providerThread.pendingBackgroundTasks?.some(
+              (task) => task.taskId === "claude-scheduled-wakeup",
+            ),
+          );
+
+          // Completing the restored command must keep it owed until its continuation wake starts,
+          // and awaitBackgroundTasks must recognize it as previously listed ("finished").
+          const updatesBeforeDone = new Set(h.harness.eventsOf("provider_thread.updated"));
+          yield* h.claude.emitAll([wakeNotification]);
+          const afterDone = yield* h.harness.awaitEventOf(
+            "provider_thread.updated",
+            (event) => !updatesBeforeDone.has(event),
+          );
+          const owedCmd = afterDone.providerThread.pendingBackgroundTasks?.find(
+            (task) => task.taskId === WAKE_TASK_ID,
+          );
+          assert.isDefined(owedCmd, "restored command must remain owed until its wake runs");
+          assert.equal(owedCmd?.awaited, true);
+          assert.isUndefined(owedCmd?.needsUserAction);
+
+          const lateAwait = yield* h.harness.session.awaitBackgroundTasks!({
+            providerThread: persistedProviderThread,
+            taskIds: [WAKE_TASK_ID],
+            awaited: true,
+          });
+          assert.deepEqual(lateAwait.matched, []);
+          assert.equal(lateAwait.unmatchedKind, "finished");
+        }).pipe(Effect.provide(layerAdapterTest)),
     );
   });
 });

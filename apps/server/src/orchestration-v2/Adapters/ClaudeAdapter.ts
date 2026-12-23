@@ -16341,9 +16341,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               },
             );
           }
-          yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
-            status: "active",
-          });
+          // A kept handover reattaches the same live Claude process; its background tasks are
+          // still running and were just restored from providerThread.pendingBackgroundTasks.
+          if (turnInput.keptHandover !== true) {
+            yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
+              status: "active",
+            });
+          }
           const closed = yield* Deferred.make<void, never>();
           // A new process reads its own compaction point; the old one's is not carried over.
           autoCompactThresholds.delete(nativeThreadId);
@@ -16609,6 +16613,59 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               });
               return updated;
             });
+            if (isKeptHandover) {
+              const persistedTasks = turnInput.providerThread.pendingBackgroundTasks ?? [];
+              if (persistedTasks.length > 0) {
+                const rosterTasks: Array<OrchestrationV2PendingBackgroundTask> = [];
+                const awaitedIds: Array<string> = [];
+                const userActionIds: Array<string> = [];
+                for (const task of persistedTasks) {
+                  if (task.taskId === CLAUDE_SCHEDULED_WAKEUP_TASK.taskId) {
+                    if (!scheduledWakeupsByNativeThread.has(nativeThreadId)) {
+                      scheduledWakeupsByNativeThread.set(
+                        nativeThreadId,
+                        DateTime.toEpochMillis(startedAt),
+                      );
+                    }
+                    continue;
+                  }
+                  const { awaited, needsUserAction, ...baseTask } = task;
+                  rosterTasks.push(baseTask);
+                  if (awaited === true) awaitedIds.push(task.taskId);
+                  if (needsUserAction === true) userActionIds.push(task.taskId);
+                }
+                if (rosterTasks.length > 0) {
+                  yield* Ref.update(pendingBackgroundTasksByNativeThread, (current) => {
+                    const updated = new Map(current);
+                    const roster = new Map(updated.get(nativeThreadId) ?? []);
+                    for (const task of rosterTasks) {
+                      if (!roster.has(task.taskId)) roster.set(task.taskId, task);
+                    }
+                    updated.set(nativeThreadId, roster);
+                    return updated;
+                  });
+                  yield* rememberOpaqueTasks(rosterTasks);
+                  yield* markWakeEligibleOpaqueBackgroundTasks(
+                    nativeThreadId,
+                    rosterTasks.map((task) => task.taskId),
+                  );
+                }
+                if (awaitedIds.length > 0) {
+                  yield* addTaskIdsToNativeThreadSet(
+                    awaitedBackgroundTasksByNativeThread,
+                    nativeThreadId,
+                    awaitedIds,
+                  );
+                }
+                if (userActionIds.length > 0) {
+                  yield* addTaskIdsToNativeThreadSet(
+                    userActionBackgroundTasksByNativeThread,
+                    nativeThreadId,
+                    userActionIds,
+                  );
+                }
+              }
+            }
             // A queued turn's snapshot can predate another task's exit.
             const owedWakeTasks = yield* owedWakeTasksForNativeThread(nativeThreadId);
             yield* rememberProviderThread(
@@ -18356,15 +18413,50 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 });
                 const persistedTasks = providerThread.pendingBackgroundTasks ?? [];
                 if (persistedTasks.length > 0) {
-                  yield* Ref.update(pendingBackgroundTasksByNativeThread, (current) => {
-                    const updated = new Map(current);
-                    const roster = new Map(updated.get(nativeThreadId) ?? []);
-                    for (const task of persistedTasks) {
-                      roster.set(task.taskId, task);
+                  const nowMillis = DateTime.toEpochMillis(yield* DateTime.now);
+                  const rosterTasks: Array<OrchestrationV2PendingBackgroundTask> = [];
+                  const awaitedIds: Array<string> = [];
+                  const userActionIds: Array<string> = [];
+                  for (const task of persistedTasks) {
+                    if (task.taskId === CLAUDE_SCHEDULED_WAKEUP_TASK.taskId) {
+                      scheduledWakeupsByNativeThread.set(nativeThreadId, nowMillis);
+                      continue;
                     }
-                    updated.set(nativeThreadId, roster);
-                    return updated;
-                  });
+                    const { awaited, needsUserAction, ...baseTask } = task;
+                    rosterTasks.push(baseTask);
+                    if (awaited === true) awaitedIds.push(task.taskId);
+                    if (needsUserAction === true) userActionIds.push(task.taskId);
+                  }
+                  if (rosterTasks.length > 0) {
+                    yield* Ref.update(pendingBackgroundTasksByNativeThread, (current) => {
+                      const updated = new Map(current);
+                      const roster = new Map(updated.get(nativeThreadId) ?? []);
+                      for (const task of rosterTasks) {
+                        roster.set(task.taskId, task);
+                      }
+                      updated.set(nativeThreadId, roster);
+                      return updated;
+                    });
+                    yield* rememberOpaqueTasks(rosterTasks);
+                    yield* markWakeEligibleOpaqueBackgroundTasks(
+                      nativeThreadId,
+                      rosterTasks.map((task) => task.taskId),
+                    );
+                  }
+                  if (awaitedIds.length > 0) {
+                    yield* addTaskIdsToNativeThreadSet(
+                      awaitedBackgroundTasksByNativeThread,
+                      nativeThreadId,
+                      awaitedIds,
+                    );
+                  }
+                  if (userActionIds.length > 0) {
+                    yield* addTaskIdsToNativeThreadSet(
+                      userActionBackgroundTasksByNativeThread,
+                      nativeThreadId,
+                      userActionIds,
+                    );
+                  }
                 }
                 const reattachSelection = threadInput.modelSelection ?? input.modelSelection;
                 const reattachPolicy = threadInput.runtimePolicy ?? input.runtimePolicy;

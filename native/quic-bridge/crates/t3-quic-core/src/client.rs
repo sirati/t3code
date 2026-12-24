@@ -4588,13 +4588,18 @@ mod tests {
         assert_eq!(bulk.bulk_file_transfers, 2);
 
         // Wait for one 2s telemetry tick and confirm non-zero throughput & class rate buckets.
+        // Transfers may straddle a 2s tick boundary under load, so check across all recorded samples.
         tokio::time::sleep(Duration::from_millis(2_200)).await;
         let after_tick = mgr.get_statuses().await;
         assert!(
             after_tick[0]
                 .history_5m
                 .iter()
-                .any(|s| s.down_bytes_per_sec > 0 && s.up_bytes_per_sec > 0),
+                .any(|s| s.down_bytes_per_sec > 0)
+                && after_tick[0]
+                    .history_5m
+                    .iter()
+                    .any(|s| s.up_bytes_per_sec > 0),
             "5m history must record non-zero up/down throughput: {:?}",
             after_tick[0].history_5m
         );
@@ -4602,16 +4607,30 @@ mod tests {
             after_tick[0]
                 .history_1h
                 .iter()
-                .any(|s| s.down_bytes_per_sec > 0 && s.up_bytes_per_sec > 0),
-            "1h history must reflect live non-zero throughput"
+                .any(|s| s.down_bytes_per_sec > 0)
+                && after_tick[0]
+                    .history_1h
+                    .iter()
+                    .any(|s| s.up_bytes_per_sec > 0),
+            "1h history must reflect live non-zero throughput: {:?}",
+            after_tick[0].history_1h
         );
-        assert!(after_tick[0].history_5m.iter().any(|s| {
-            s.class_bytes_per_sec[usize::from(TransportClass::Control.to_wire_byte())] > 0
-                && s.class_bytes_per_sec[usize::from(TransportClass::Terminal.to_wire_byte())] > 0
-                && s.class_bytes_per_sec[usize::from(TransportClass::BulkSnapshot.to_wire_byte())]
-                    > 0
-                && s.class_bytes_per_sec[usize::from(TransportClass::BulkFile.to_wire_byte())] > 0
-        }));
+        for class in [
+            TransportClass::Control,
+            TransportClass::Terminal,
+            TransportClass::BulkSnapshot,
+            TransportClass::BulkFile,
+        ] {
+            let idx = usize::from(class.to_wire_byte());
+            assert!(
+                after_tick[0]
+                    .history_5m
+                    .iter()
+                    .any(|s| s.class_bytes_per_sec[idx] > 0),
+                "5m history missing non-zero throughput for class {class:?}: {:?}",
+                after_tick[0].history_5m
+            );
+        }
 
         mgr.close_all();
         server.shutdown();

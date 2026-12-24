@@ -116,6 +116,7 @@ const planFork = (
   sourceProjection = makeSourceProjection(sourceRun),
   options: {
     readonly sideChat?: boolean;
+    readonly asSubagent?: boolean;
     readonly createdBy?: OrchestrationV2Actor;
     readonly creationSource?: OrchestrationV2CreationSource;
     readonly targetThreadId?: ThreadId;
@@ -457,4 +458,45 @@ it.effect(
       ).pipe(Effect.flip);
       assert.equal(nestedServerFork.cause, "A side chat cannot start another side chat.");
     }),
+);
+
+it.effect("ThreadForkServiceV2.plan supports server-only asSubagent forks (postbox triage)", () =>
+  Effect.gen(function* () {
+    const ownerRootId = ThreadId.make("thread:owner-root-as-subagent");
+    const postboxBaseId = ThreadId.make("postbox-base:owner-root-as-subagent");
+    const triageForkId = ThreadId.make("postbox-triage:subagent-fork-1");
+    const sourceRun = {
+      ...makeSourceRun("completed"),
+      threadId: postboxBaseId,
+    };
+    const postboxBaseProjection: OrchestrationV2ThreadProjection = {
+      ...makeSourceProjection(sourceRun),
+      thread: {
+        ...makeSourceThread(),
+        id: postboxBaseId,
+        lineage: {
+          parentThreadId: ownerRootId,
+          relationshipToParent: "subagent",
+          rootThreadId: ownerRootId,
+        },
+      },
+    };
+
+    const subagentFork = yield* planFork(sourceRun, postboxBaseProjection, {
+      asSubagent: true,
+      createdBy: "system",
+      creationSource: "server",
+      targetThreadId: triageForkId,
+    });
+    assert.deepEqual(subagentFork.targetThread.lineage, {
+      parentThreadId: postboxBaseId,
+      relationshipToParent: "subagent",
+      rootThreadId: ownerRootId,
+    });
+    assert.deepEqual(subagentFork.targetThread.forkedFrom, {
+      type: "run",
+      threadId: postboxBaseId,
+      runId: sourceRun.id,
+    });
+  }),
 );

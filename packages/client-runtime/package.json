@@ -612,6 +612,10 @@
       "types": "./src/state/workspaceProfiles.ts",
       "default": "./src/state/workspaceProfiles.ts"
     },
+    "./state/postbox": {
+      "types": "./src/state/postbox.ts",
+      "default": "./src/state/postbox.ts"
+    },
     "./state/thread-selection": {
       "types": "./src/state/threadSelection.ts",
       "default": "./src/state/threadSelection.ts"

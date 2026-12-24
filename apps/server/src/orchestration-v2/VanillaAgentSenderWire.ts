@@ -67,7 +67,13 @@ type UserMessageTurnItem = Extract<OrchestrationV2TurnItem, { readonly type: "us
 function isDecoratableAgentUserItem(item: OrchestrationV2TurnItem): item is UserMessageTurnItem {
   if (item.type !== "user_message") return false;
   if (item.createdBy !== "agent" || item.creationSource === "server") return false;
-  if (item.scheduledTaskId !== undefined || item.context?.guest !== undefined) return false;
+  if (
+    item.scheduledTaskId !== undefined ||
+    item.context?.guest !== undefined ||
+    item.context?.postbox !== undefined
+  ) {
+    return false;
+  }
   if (item.linkedSender === undefined && item.senderThreadId === undefined) return false;
   if (isThreadMoveMessage({ id: item.messageId, linkedSender: item.linkedSender })) return false;
   if (item.text.trim().length === 0 || isAttachmentOnlyBootstrapPrompt(item.text)) return false;

@@ -8726,6 +8726,20 @@
   "87bf9917a9349f91": [["hours"], " godz. ", ["minutes"], " min"],
   "16fdda75ed209332": "Środowisko nie ma sesji.",
   "73697a9ce78c8797": "Środowisko źródłowe nie jest połączone.",
+  "8d716e8197d3250e": "Podsumowanie",
+  "271a28a11cbd06f1": "Cytat",
+  "5b02a4c0121d41a6": "Pełne przekazanie",
+  "d8758957cb098f0d": "Eskalowano",
+  "65976880d4e92766": "Autoodpowiedź",
+  "5adff87de14fc09f": "Wstrzymano",
+  "f60f4ac2a07a3ab4": "Przekierowano",
+  "25a48c0f9fa06098": "Odrzucono",
+  "74fac7764b9c2c47": "Przetwarzanie",
+  "0ff95a3635f1bf8f": "Dostarczono",
+  "b0ae76162f260c5f": "Eskalowano",
+  "bc66e8b2ca2ef064": "Odpowiedziano",
+  "847ef44efef88961": "Wstrzymano",
+  "f66bf5f9f4c9c055": "Odrzucono",
   "a4737907fab5726a": "Folder dla wątków bez projektu nie dotarł jeszcze na to urządzenie. Spróbuj ponownie.",
   "c4b7304c1507325a": [
     [
@@ -14145,6 +14159,22 @@
   "14e81fc5c0d311d9": "Zwiń dane użytkownika",
   "d6b5637818cf8693": "Zaznacz wszystkie pasujące odpowiedzi",
   "545e67cafc32dc6b": "To połączenie nie może przesłać odpowiedzi.",
+  "294866b8cbd89ef5": "Otwórz fork triage Postbox",
+  "1691b541b9c24445": "Agent triage Postbox analizuje tę wiadomość…",
+  "63378c6a7e8a04a0": "Fork",
+  "b1104fef49836387": "Obsłużono przez Postbox",
+  "a9c066cef5fcce4c": "Postbox eskalował od",
+  "36151ddfccbb65e9": "Otwórz wątek eskalacji",
+  "d1b3fe1e2a072580": [
+    "Odebrano wiadomość od ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ": przetwarzanie"
+  ],
+  "7a67e61edaf6c666": "Od",
+  "c07ed55a2ab9ad12": "Otwórz fork triage",
   "24072b0c95f5549b": [
     "Klonowanie ",
     {
@@ -14303,6 +14333,7 @@
   "f174b5d3c91658f9": "Wątek przenosi się z rozmową i kodem, łącznie z niewypchniętymi commitami i niezatwierdzonymi zmianami. Ta kopia staje się tylko do odczytu.",
   "a87c05459518cd4a": "Wiadomość z tego urządzenia nadal czeka na wysłanie. Najpierw ją wyślij lub odrzuć.",
   "7fa8a4d836b4d075": "Ten komputer nie ma powiązanych komputerów. Powiąż jeden w Ustawieniach w aplikacji na komputer lub w przeglądarce.",
+  "c21e35e0d39e40eb": "Agent skrzynki",
   "195408eb265c7db4": "Zamknij pliki",
   "895fa5806e9d7771": ["Audio · ", ["size"]],
   "b25c8e5689b78802": "Audio",
@@ -14320,6 +14351,36 @@
   "5576fbfe6ee82d77": "Ładowanie wątków…",
   "234faf7d865dd9e7": "Nie udało się przeszukać wiadomości wątku",
   "de4527462589ccca": ["Brak wątków w ", ["project"]],
+  "0e102cf061908c6c": "Otwórz fork triage",
+  "9ec33de9150d1c53": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " w trakcie"],
+        "other": [["count"], " w trakcie"]
+      }
+    ]
+  ],
+  "555b6cd70adc9a09": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " wiadomość"],
+        "other": [["count"], " wiadomości"]
+      }
+    ]
+  ],
+  "b4f2c211859787f5": "Szczegóły obsługi",
+  "c5d1771a84191f08": "Decyzja",
+  "9b5a40c9d69ae5b6": "Wysłano do agenta",
+  "e7084b0e90a560cb": "Odpowiedź wysłana do nadawcy",
+  "4438b0c263d55906": "Wykonane akcje",
+  "5f08ad8d878fec27": "Otwórz eskalację",
+  "63a0ed09fa804199": "Otwórz przekierowany wątek",
+  "a8a01b8a08fd9401": "Brak odebranych wiadomości",
+  "3be71694b48d9b4d": "Przychodzące wiadomości między agentami obsługiwane przez tę skrzynkę pojawiają się tutaj pojedynczo.",
   "660cc8dae49b790d": "Nie udało się wysłać wiadomości z kolejki",
   "5d10a3131a8d5949": "Automatyzacja",
   "4fb2612d7b539d95": "Nie udało się wznowić kolejki",

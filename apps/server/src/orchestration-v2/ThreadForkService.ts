@@ -62,6 +62,7 @@ export interface ThreadForkServiceV2Shape {
     readonly targetThreadId: ThreadId;
     readonly title?: string;
     readonly sideChat?: boolean;
+    readonly asSubagent?: boolean;
     /** The group the fork joins: its source's, or one made for both. Not for a side chat. */
     readonly group?: ThreadGroup;
     readonly createdBy: OrchestrationV2Actor;
@@ -85,6 +86,13 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
       // A task a linked environment delegated here is a subagent of a remote thread.
       // Server-initiated ephemeral side chats (e.g. postbox triage, escalation, reminder, verifier forks)
       // may fork from subagents, while nested side chats remain forbidden.
+      if (input.asSubagent && !isServerSideChat) {
+        return yield* new ThreadForkPlanError({
+          sourceThreadId: input.sourceProjection.thread.id,
+          targetThreadId: input.targetThreadId,
+          cause: "Only server-initiated forks may attach as subagents.",
+        });
+      }
       if (
         input.sideChat &&
         (sourceLineage.sideChat ||
@@ -140,7 +148,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         activeProviderThreadId: null,
         lineage: {
           parentThreadId: input.sourceProjection.thread.id,
-          relationshipToParent: "fork",
+          relationshipToParent: input.asSubagent ? "subagent" : "fork",
           rootThreadId: sourceLineage.rootThreadId,
           ...(contextThreadId === null ? {} : { sideChatContextThreadId: contextThreadId }),
           ...(input.sideChat ? { sideChat: true } : {}),

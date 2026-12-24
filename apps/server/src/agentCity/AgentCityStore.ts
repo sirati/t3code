@@ -15,9 +15,13 @@ import {
   type MailboxSearchMatch,
   type MailboxSummaryEntry,
   MailboxTriageAction,
+  MessageId,
   ModelSelection,
   NonNegativeInt,
+  PostboxDeliveryMode,
   PostboxId,
+  PostboxMessageStatus,
+  PostboxTriageActionSummary,
   ProjectId,
   ProviderDriverKind,
   RunId,
@@ -102,6 +106,13 @@ interface MailboxRow {
   readonly triage_fork_thread_id: string | null;
   readonly re_audit_count: number;
   readonly updated_at: string | null;
+  readonly status: string | null;
+  readonly delivery_mode: string | null;
+  readonly sender_title: string | null;
+  readonly quoted_spans_json: string | null;
+  readonly actions_json: string | null;
+  readonly reply_to_sender_text: string | null;
+  readonly delivered_message_id: string | null;
 }
 
 const ModelSelectionJson = Schema.fromJsonString(ModelSelection);
@@ -116,6 +127,65 @@ const encodeStringArrayJson = Schema.encodeSync(StringArrayJson);
 const decodeRole = Schema.decodeUnknownSync(AgentCityRole);
 const decodeTriageAction = Schema.decodeUnknownSync(MailboxTriageAction);
 const decodeDeliveryMethod = Schema.decodeUnknownOption(MailboxDeliveryMethod);
+const decodePostboxStatus = Schema.decodeUnknownOption(PostboxMessageStatus);
+const decodePostboxDeliveryMode = Schema.decodeUnknownOption(PostboxDeliveryMode);
+const PostboxActionsJson = Schema.fromJsonString(Schema.Array(PostboxTriageActionSummary));
+const decodePostboxActionsJson = Schema.decodeUnknownOption(PostboxActionsJson);
+const encodePostboxActionsJson = Schema.encodeSync(PostboxActionsJson);
+
+function parsePostboxActionsJson(raw: string | null): ReadonlyArray<PostboxTriageActionSummary> {
+  if (raw === null) return [];
+  const decoded = decodePostboxActionsJson(raw);
+  return decoded._tag === "Some" ? decoded.value : [];
+}
+
+function parsePostboxStatus(
+  raw: string | null,
+  triageAction: MailboxTriageAction | null,
+  deliveryMethod: MailboxDeliveryMethod | null,
+): PostboxMessageStatus {
+  if (raw !== null) {
+    const decoded = decodePostboxStatus(raw);
+    if (decoded._tag === "Some") return decoded.value;
+  }
+  if (triageAction === null) return "processing";
+  if (triageAction === "escalate" || deliveryMethod === "escalated") return "escalated";
+  if (triageAction === "drop") return "dismissed";
+  if (triageAction === "withhold" || triageAction === "batch" || deliveryMethod === "withheld") {
+    return "held";
+  }
+  return "delivered";
+}
+
+function parsePostboxDeliveryMode(
+  raw: string | null,
+  triageAction: MailboxTriageAction | null,
+  quotedSpans: ReadonlyArray<string>,
+): PostboxDeliveryMode | null {
+  if (raw !== null) {
+    const decoded = decodePostboxDeliveryMode(raw);
+    if (decoded._tag === "Some") return decoded.value;
+  }
+  if (triageAction === null) return null;
+  switch (triageAction) {
+    case "forward":
+      return "passthrough";
+    case "trim":
+      return quotedSpans.length > 0 ? "quoted" : "summary";
+    case "escalate":
+      return "escalated";
+    case "redirect":
+      return "redirected";
+    case "withhold":
+    case "batch":
+      return "held";
+    case "drop":
+      return "dismissed";
+    case "urgent":
+    case "digest":
+      return "summary";
+  }
+}
 
 function parseModelSelectionJson(raw: string | null): ModelSelection | null {
   if (raw === null) return null;
@@ -186,6 +256,13 @@ function mapDeliveryMethod(raw: string | null): MailboxDeliveryMethod | null {
 }
 
 function mapMailboxRow(row: MailboxRow): MailboxMessage {
+  const triageAction = row.triage_action === null ? null : decodeTriageAction(row.triage_action);
+  const deliveryMethod = mapDeliveryMethod(row.delivery_method);
+  const quotedSpans =
+    row.quoted_spans_json === null ? [] : parseStringArrayJson(row.quoted_spans_json);
+  const actions = parsePostboxActionsJson(row.actions_json);
+  const status = parsePostboxStatus(row.status, triageAction, deliveryMethod);
+  const deliveryMode = parsePostboxDeliveryMode(row.delivery_mode, triageAction, quotedSpans);
   return {
     id: MailboxMessageId.make(row.id),
     postboxId: PostboxId.make(row.postbox_id),
@@ -194,7 +271,7 @@ function mapMailboxRow(row: MailboxRow): MailboxMessage {
     toThreadId: ThreadId.make(row.to_thread_id),
     subject: row.subject,
     rawBody: row.raw_body,
-    triageAction: row.triage_action === null ? null : decodeTriageAction(row.triage_action),
+    triageAction,
     triageSummary: row.triage_summary,
     triageReason: row.triage_reason,
     deliveredAt: row.delivered_at === null ? null : IsoDateTime.make(row.delivered_at),
@@ -205,7 +282,7 @@ function mapMailboxRow(row: MailboxRow): MailboxMessage {
     steered: row.steered === null ? null : row.steered !== 0,
     compactSummary: row.compact_summary,
     deliveredText: row.delivered_text,
-    deliveryMethod: mapDeliveryMethod(row.delivery_method),
+    deliveryMethod,
     redirectedToThreadId:
       row.redirected_to_thread_id === null ? null : ThreadId.make(row.redirected_to_thread_id),
     escalatedThreadId:
@@ -214,6 +291,14 @@ function mapMailboxRow(row: MailboxRow): MailboxMessage {
       row.triage_fork_thread_id === null ? null : ThreadId.make(row.triage_fork_thread_id),
     reAuditCount: NonNegativeInt.make(Math.max(0, Number(row.re_audit_count ?? 0))),
     updatedAt: IsoDateTime.make(row.updated_at ?? row.created_at),
+    status,
+    deliveryMode,
+    senderTitle: row.sender_title,
+    quotedSpans,
+    actions,
+    replyToSenderText: row.reply_to_sender_text,
+    deliveredMessageId:
+      row.delivered_message_id === null ? null : MessageId.make(row.delivered_message_id),
   };
 }
 
@@ -307,6 +392,10 @@ export interface AgentCityStoreShape {
   readonly getMailboxByBaseThreadId: (
     baseThreadId: ThreadId,
   ) => Effect.Effect<AgentMailbox | null, AgentCityError>;
+  readonly listPostboxBaseThreadMap: () => Effect.Effect<
+    ReadonlyMap<ThreadId, ThreadId>,
+    AgentCityError
+  >;
   readonly updateMailboxBaseForkRun: (input: {
     readonly postboxId: PostboxId;
     readonly baseForkRunId: RunId;
@@ -334,9 +423,16 @@ export interface AgentCityStoreShape {
     readonly toThreadId: ThreadId;
     readonly subject: string | null;
     readonly rawBody: string;
+    readonly senderTitle?: string | null | undefined;
     readonly attemptedSteer?: boolean | undefined;
     readonly compactSummary?: string | null | undefined;
     readonly createdAt: IsoDateTime;
+  }) => Effect.Effect<MailboxMessage, AgentCityError>;
+  readonly markMailboxProcessing: (input: {
+    readonly id: MailboxMessageId;
+    readonly triageForkThreadId: ThreadId;
+    readonly senderTitle?: string | null | undefined;
+    readonly now: IsoDateTime;
   }) => Effect.Effect<MailboxMessage, AgentCityError>;
   readonly updateMailboxCompactSummary: (input: {
     readonly id: MailboxMessageId;
@@ -357,6 +453,13 @@ export interface AgentCityStoreShape {
     readonly redirectedToThreadId?: ThreadId | null | undefined;
     readonly escalatedThreadId?: ThreadId | null | undefined;
     readonly triageForkThreadId?: ThreadId | null | undefined;
+    readonly status?: PostboxMessageStatus | undefined;
+    readonly deliveryMode?: PostboxDeliveryMode | null | undefined;
+    readonly senderTitle?: string | null | undefined;
+    readonly quotedSpans?: ReadonlyArray<string> | undefined;
+    readonly actions?: ReadonlyArray<PostboxTriageActionSummary> | undefined;
+    readonly replyToSenderText?: string | null | undefined;
+    readonly deliveredMessageId?: MessageId | null | undefined;
     readonly incrementReAuditCount?: boolean | undefined;
     readonly updatedAt?: IsoDateTime | undefined;
   }) => Effect.Effect<MailboxMessage, AgentCityError>;
@@ -408,7 +511,9 @@ const MAILBOX_SELECT_COLUMNS = `
   triage_action, triage_summary, triage_reason, delivered_at, delivered_run_id, created_at,
   external_source, attempted_steer, steered, compact_summary, delivered_text,
   delivery_method, redirected_to_thread_id, escalated_thread_id, triage_fork_thread_id,
-  re_audit_count, updated_at
+  re_audit_count, updated_at,
+  status, delivery_mode, sender_title, quoted_spans_json, actions_json,
+  reply_to_sender_text, delivered_message_id
 `;
 
 const make = Effect.gen(function* () {
@@ -511,7 +616,14 @@ const make = Effect.gen(function* () {
       escalated_thread_id TEXT,
       triage_fork_thread_id TEXT,
       re_audit_count INTEGER NOT NULL DEFAULT 0,
-      updated_at TEXT
+      updated_at TEXT,
+      status TEXT,
+      delivery_mode TEXT,
+      sender_title TEXT,
+      quoted_spans_json TEXT,
+      actions_json TEXT,
+      reply_to_sender_text TEXT,
+      delivered_message_id TEXT
     )
   `.pipe(Effect.orDie);
 
@@ -547,6 +659,22 @@ const make = Effect.gen(function* () {
       "ALTER TABLE agent_city_mailbox_messages ADD COLUMN re_audit_count INTEGER NOT NULL DEFAULT 0",
     ],
     ["updated_at", "ALTER TABLE agent_city_mailbox_messages ADD COLUMN updated_at TEXT"],
+    ["status", "ALTER TABLE agent_city_mailbox_messages ADD COLUMN status TEXT"],
+    ["delivery_mode", "ALTER TABLE agent_city_mailbox_messages ADD COLUMN delivery_mode TEXT"],
+    ["sender_title", "ALTER TABLE agent_city_mailbox_messages ADD COLUMN sender_title TEXT"],
+    [
+      "quoted_spans_json",
+      "ALTER TABLE agent_city_mailbox_messages ADD COLUMN quoted_spans_json TEXT",
+    ],
+    ["actions_json", "ALTER TABLE agent_city_mailbox_messages ADD COLUMN actions_json TEXT"],
+    [
+      "reply_to_sender_text",
+      "ALTER TABLE agent_city_mailbox_messages ADD COLUMN reply_to_sender_text TEXT",
+    ],
+    [
+      "delivered_message_id",
+      "ALTER TABLE agent_city_mailbox_messages ADD COLUMN delivered_message_id TEXT",
+    ],
   ];
   for (const [name, ddl] of additiveColumns) {
     if (!columnNames.has(name)) {
@@ -878,6 +1006,34 @@ const make = Effect.gen(function* () {
     getMailboxByPostboxId,
     getMailboxByBaseThreadId,
 
+    listPostboxBaseThreadMap: Effect.fn("AgentCityStore.listPostboxBaseThreadMap")(function* () {
+      const rows = yield* sql<{
+        readonly base_thread_id: string;
+        readonly owner_thread_id: string;
+      }>`
+        SELECT base_thread_id, owner_thread_id
+        FROM agent_city_mailboxes
+      `.pipe(Effect.mapError(mapSqlError("Failed to list postbox base threads")));
+      const routeRows = yield* sql<{
+        readonly base_thread_id: string | null;
+        readonly to_thread_id: string;
+      }>`
+        SELECT base_thread_id, to_thread_id
+        FROM agent_city_postbox_routes
+        WHERE base_thread_id IS NOT NULL
+      `.pipe(Effect.mapError(mapSqlError("Failed to list postbox route base threads")));
+      const map = new Map<ThreadId, ThreadId>();
+      for (const row of routeRows) {
+        if (row.base_thread_id !== null) {
+          map.set(ThreadId.make(row.base_thread_id), ThreadId.make(row.to_thread_id));
+        }
+      }
+      for (const row of rows) {
+        map.set(ThreadId.make(row.base_thread_id), ThreadId.make(row.owner_thread_id));
+      }
+      return map as ReadonlyMap<ThreadId, ThreadId>;
+    }),
+
     updateMailboxBaseForkRun: Effect.fn("AgentCityStore.updateMailboxBaseForkRun")(
       function* (input) {
         yield* sql`
@@ -962,15 +1118,18 @@ const make = Effect.gen(function* () {
       const attemptedSteer = input.attemptedSteer === true;
       const externalSource = input.externalSource ?? null;
       const compactSummary = input.compactSummary ?? null;
+      const senderTitle = input.senderTitle ?? null;
       yield* sql`
         INSERT INTO agent_city_mailbox_messages (
           id, postbox_id, city_id, from_thread_id, to_thread_id, subject, raw_body, created_at,
-          external_source, attempted_steer, compact_summary, re_audit_count, updated_at
+          external_source, attempted_steer, compact_summary, re_audit_count, updated_at,
+          status, sender_title
         )
         VALUES (
           ${input.id}, ${input.postboxId}, ${input.cityId}, ${input.fromThreadId},
           ${input.toThreadId}, ${input.subject}, ${input.rawBody}, ${input.createdAt},
-          ${externalSource}, ${attemptedSteer ? 1 : 0}, ${compactSummary}, 0, ${input.createdAt}
+          ${externalSource}, ${attemptedSteer ? 1 : 0}, ${compactSummary}, 0, ${input.createdAt},
+          ${"processing"}, ${senderTitle}
         )
       `.pipe(Effect.mapError(mapSqlError("Failed to insert mailbox message")));
       return {
@@ -998,7 +1157,33 @@ const make = Effect.gen(function* () {
         triageForkThreadId: null,
         reAuditCount: NonNegativeInt.make(0),
         updatedAt: input.createdAt,
+        status: "processing",
+        deliveryMode: null,
+        senderTitle,
+        quotedSpans: [],
+        actions: [],
+        replyToSenderText: null,
+        deliveredMessageId: null,
       };
+    }),
+
+    markMailboxProcessing: Effect.fn("AgentCityStore.markMailboxProcessing")(function* (input) {
+      yield* sql`
+        UPDATE agent_city_mailbox_messages
+        SET triage_fork_thread_id = ${input.triageForkThreadId},
+            status = ${"processing"},
+            sender_title = COALESCE(${input.senderTitle ?? null}, sender_title),
+            updated_at = ${input.now}
+        WHERE id = ${input.id}
+      `.pipe(Effect.mapError(mapSqlError("Failed to mark mailbox message processing")));
+      const reloaded = yield* getMailboxMessage(input.id);
+      if (reloaded === null) {
+        return yield* new AgentCityError({
+          code: "not_found",
+          message: `Mailbox message ${input.id} not found.`,
+        });
+      }
+      return reloaded;
     }),
 
     updateMailboxCompactSummary: Effect.fn("AgentCityStore.updateMailboxCompactSummary")(
@@ -1065,6 +1250,27 @@ const make = Effect.gen(function* () {
       const nextReAuditCount = (existing.reAuditCount ?? 0) + (input.incrementReAuditCount ? 1 : 0);
       const nextUpdatedAt =
         input.updatedAt ?? input.deliveredAt ?? existing.updatedAt ?? existing.createdAt;
+      const nextQuotedSpans =
+        input.quotedSpans !== undefined ? input.quotedSpans : (existing.quotedSpans ?? []);
+      const nextActions = input.actions !== undefined ? input.actions : (existing.actions ?? []);
+      const nextStatus =
+        input.status ?? parsePostboxStatus(null, input.triageAction, nextDeliveryMethod);
+      const nextDeliveryMode =
+        input.deliveryMode !== undefined
+          ? input.deliveryMode
+          : parsePostboxDeliveryMode(null, input.triageAction, nextQuotedSpans);
+      const nextSenderTitle =
+        input.senderTitle !== undefined ? input.senderTitle : (existing.senderTitle ?? null);
+      const nextReplyToSenderText =
+        input.replyToSenderText !== undefined
+          ? input.replyToSenderText
+          : (existing.replyToSenderText ?? null);
+      const nextDeliveredMessageId =
+        input.deliveredMessageId !== undefined
+          ? input.deliveredMessageId
+          : (existing.deliveredMessageId ?? null);
+      const quotedSpansJson = encodeStringArrayJson(nextQuotedSpans);
+      const actionsJson = encodePostboxActionsJson(nextActions);
 
       yield* sql`
         UPDATE agent_city_mailbox_messages
@@ -1081,7 +1287,14 @@ const make = Effect.gen(function* () {
             escalated_thread_id = ${nextEscalated},
             triage_fork_thread_id = ${nextFork},
             re_audit_count = ${nextReAuditCount},
-            updated_at = ${nextUpdatedAt}
+            updated_at = ${nextUpdatedAt},
+            status = ${nextStatus},
+            delivery_mode = ${nextDeliveryMode},
+            sender_title = ${nextSenderTitle},
+            quoted_spans_json = ${quotedSpansJson},
+            actions_json = ${actionsJson},
+            reply_to_sender_text = ${nextReplyToSenderText},
+            delivered_message_id = ${nextDeliveredMessageId}
         WHERE id = ${input.id}
       `.pipe(Effect.mapError(mapSqlError("Failed to update mailbox triage")));
 

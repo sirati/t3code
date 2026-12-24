@@ -268,6 +268,8 @@ export interface SettingsClient {
   readonly workspaceProfiles?: boolean;
   /** Client renders clickable inter-agent sender links directly in the folded message header. */
   readonly clickableAgentSender?: boolean;
+  /** Client supports native Postbox UI. */
+  readonly postboxUi?: boolean;
   /** Session-scoped workspace override for vanilla clients (absent/null uses defaultWorkspaceId). */
   readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
 }

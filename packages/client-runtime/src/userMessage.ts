@@ -10,6 +10,7 @@ import {
   type OrchestrationV2IdleCompaction,
   type OrchestrationV2LinkedSender,
   type OrchestrationV2UserMessageInputIntent,
+  type PostboxMessageAttribution,
   type ReviewCommentContextRecord,
   ScheduledTaskId,
   type ScopedThreadRef,
@@ -147,13 +148,20 @@ export function resolveUserMessagePresentation(message: {
   readonly createdBy?: OrchestrationV2Actor;
   readonly creationSource?: OrchestrationV2CreationSource;
   readonly scheduledTaskId?: ScheduledTaskId | undefined;
-  readonly context?: { readonly guest?: GuestMessageAttribution | undefined } | undefined;
+  readonly context?:
+    | {
+        readonly guest?: GuestMessageAttribution | undefined;
+        readonly postbox?: PostboxMessageAttribution | undefined;
+      }
+    | undefined;
 }): {
   readonly text: string;
-  readonly attribution: "automation" | "agent" | "t3code" | "guest" | null;
+  readonly attribution: "automation" | "agent" | "t3code" | "guest" | "postbox" | null;
   readonly scheduledTaskId: ScheduledTaskId | undefined;
   /** Set when `attribution` is "guest". */
   readonly guestName?: string;
+  /** Set when `attribution` is "postbox". */
+  readonly postbox?: PostboxMessageAttribution;
 } {
   if (message.role !== "user") {
     return { text: message.text, attribution: null, scheduledTaskId: undefined };
@@ -166,6 +174,15 @@ export function resolveUserMessagePresentation(message: {
       attribution: "guest",
       scheduledTaskId: undefined,
       guestName: guest.name,
+    };
+  }
+  const postbox = message.context?.postbox;
+  if (postbox !== undefined) {
+    return {
+      text: postbox.displayBody,
+      attribution: "postbox",
+      scheduledTaskId: undefined,
+      postbox,
     };
   }
   if (message.scheduledTaskId !== undefined) {

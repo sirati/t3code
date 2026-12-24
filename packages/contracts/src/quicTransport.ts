@@ -149,6 +149,7 @@ export const RPC_LANE_BY_METHOD: Readonly<Record<string, QuicRpcLane>> = {
   "peerLinks.subscribeThread": "rpc-thread",
   "orchestration.subscribeCommandOutput": "rpc-thread",
   "orchestration.subscribePromptSuggestion": "rpc-thread",
+  "agentCity.postboxSubscribe": "rpc-thread",
 
   // rpc-terminal (Quinn priority 85)
   "terminal.attach": "rpc-terminal",
@@ -184,6 +185,7 @@ export const RPC_LANE_BY_METHOD: Readonly<Record<string, QuicRpcLane>> = {
   "agentCity.list": "rpc-reads",
   "agentCity.mailboxList": "rpc-reads",
   "agentCity.mailboxRead": "rpc-reads",
+  "agentCity.postboxGetState": "rpc-reads",
   "agentSessions.scan": "rpc-reads",
   "cloud.getRelayClientStatus": "rpc-reads",
   "device.detail": "rpc-reads",

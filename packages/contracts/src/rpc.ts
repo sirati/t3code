@@ -120,6 +120,9 @@ import {
   MailboxReadResult,
   MailboxSendInput,
   MailboxSendResult,
+  PostboxGetStateInput,
+  PostboxSubscribeStateInput,
+  PostboxThreadState,
   ThreadCompactInput,
   ThreadCompactResult,
   ThreadForkHandoffInput,
@@ -767,6 +770,8 @@ export const WS_METHODS = {
   agentCityMailboxRead: "agentCity.mailboxRead",
   agentCityMailboxSend: "agentCity.mailboxSend",
   agentCityForkLoopRun: "agentCity.forkLoopRun",
+  agentCityPostboxGetState: "agentCity.postboxGetState",
+  agentCityPostboxSubscribe: "agentCity.postboxSubscribe",
 
   scheduledTasksSubscribe: "scheduledTasks.subscribe",
   homeWidgetsSubscribe: "homeWidgets.subscribe",
@@ -2824,6 +2829,19 @@ const WsAgentCityForkLoopRunRpc = Rpc.make(WS_METHODS.agentCityForkLoopRun, {
   error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
 });
 
+const WsAgentCityPostboxGetStateRpc = Rpc.make(WS_METHODS.agentCityPostboxGetState, {
+  payload: PostboxGetStateInput,
+  success: PostboxThreadState,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentCityPostboxSubscribeRpc = Rpc.make(WS_METHODS.agentCityPostboxSubscribe, {
+  payload: PostboxSubscribeStateInput,
+  success: PostboxThreadState,
+  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
 const WsScheduledTasksSubscribeRpc = Rpc.make(WS_METHODS.scheduledTasksSubscribe, {
   payload: ScheduledTaskListInput,
   success: ScheduledTaskListResult,
@@ -3241,4 +3259,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsAgentCityMailboxReadRpc,
   WsAgentCityMailboxSendRpc,
   WsAgentCityForkLoopRunRpc,
+  WsAgentCityPostboxGetStateRpc,
+  WsAgentCityPostboxSubscribeRpc,
 ).middleware(RpcScopeAuthorization);

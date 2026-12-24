@@ -108,18 +108,20 @@ describe("AgentCityPresets & routing", () => {
     expect(custom).toBe("Custom transition note.");
   });
 
-  it("formats postbox delivered messages with UUID reference for on-demand full retrieval", () => {
+  it("formats postbox delivered messages with vanilla attribution and UUID reference", () => {
     const delivered = buildPostboxDeliveredText({
       messageId: "550e8400-e29b-41d4-a716-446655440000",
       action: "digest",
       fromLabel: "[Implementer] Core",
+      fromLink: "[[Implementer] Core](t3://thread/env-1/thread-impl)",
       subject: "Milestone 1",
       summary: "Finished contracts and SQLite store; moving to RPC layer.",
     });
 
     expect(delivered).toContain(
-      "[Postbox Digest | from: [Implementer] Core | subject: Milestone 1",
+      "sent by [[Implementer] Core](t3://thread/env-1/thread-impl), handled by Postbox",
     );
+    expect(delivered.toLowerCase()).not.toContain("sent by the postbox agent");
     expect(delivered).toContain("550e8400-e29b-41d4-a716-446655440000");
     expect(delivered).toContain('Call t3_mailbox with action "read"');
   });

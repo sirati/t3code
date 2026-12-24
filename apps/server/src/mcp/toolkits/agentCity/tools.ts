@@ -180,6 +180,7 @@ const MailboxTriageTool = Tool.make("t3_mailbox_triage", {
     clarification: Schema.optional(Schema.String),
     unclearInstructionRef: Schema.optional(Schema.String),
     reason: Schema.optional(Schema.String),
+    replyToSender: Schema.optional(Schema.String),
     busyForkStrategy: Schema.optional(BusyForkStrategy),
     busyForkPolicy: Schema.optional(BusyForkPolicyPatch),
   }),

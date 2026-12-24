@@ -34,6 +34,8 @@ export const PROXY_LIMIT_RECOVERY_CAPABILITY = "proxyLimitRecovery";
 export const WORKSPACE_PROFILES_CAPABILITY = "workspaceProfiles";
 /** Client renders clickable inter-agent sender links directly in the folded message header. */
 export const CLICKABLE_AGENT_SENDER_CAPABILITY = "clickableAgentSender";
+/** Client supports native Postbox UI (mail icon, Postbox view, rich delivered/processing/escalation timeline items). */
+export const POSTBOX_UI_CAPABILITY = "postboxUi";
 
 export const ExecutionEnvironmentPlatformOs = Schema.Literals([
   "darwin",

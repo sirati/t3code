@@ -448,6 +448,7 @@ const layerAgentCityProvided = AgentCityService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       AgentCityStore.layer,
+      layerOrchestratorProvided,
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
       layerThreadCompactProvided,

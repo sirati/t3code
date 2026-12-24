@@ -1,3 +1,4 @@
+import { createPostboxEnvironmentAtoms } from "@t3tools/client-runtime/state/postbox";
 import {
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
@@ -47,3 +48,5 @@ export const agentCityEnvironment = {
     tag: WS_METHODS.agentCityForkLoopRun,
   }),
 };
+
+export const postboxEnvironment = createPostboxEnvironmentAtoms(connectionAtomRuntime);

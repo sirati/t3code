@@ -7994,6 +7994,20 @@
   "87bf9917a9349f91": [["hours"], " h ", ["minutes"], " min"],
   "16fdda75ed209332": "El entorno no tiene sesión.",
   "73697a9ce78c8797": "El entorno de origen no está conectado.",
+  "8d716e8197d3250e": "Resumen",
+  "271a28a11cbd06f1": "Citado",
+  "5b02a4c0121d41a6": "Reenvío completo",
+  "d8758957cb098f0d": "Escalado",
+  "65976880d4e92766": "Respuesta automática",
+  "5adff87de14fc09f": "Retenido",
+  "f60f4ac2a07a3ab4": "Redirigido",
+  "25a48c0f9fa06098": "Descartado",
+  "74fac7764b9c2c47": "Procesando",
+  "0ff95a3635f1bf8f": "Entregado",
+  "b0ae76162f260c5f": "Escalado",
+  "bc66e8b2ca2ef064": "Respondido",
+  "847ef44efef88961": "Retenido",
+  "f66bf5f9f4c9c055": "Descartado",
   "a4737907fab5726a": "La carpeta de hilos sin proyecto aún no ha llegado a este dispositivo. Inténtalo de nuevo.",
   "c4b7304c1507325a": [
     [
@@ -13128,6 +13142,22 @@
   "14e81fc5c0d311d9": "Contraer la entrada del usuario",
   "d6b5637818cf8693": "Selecciona todas las opciones que correspondan",
   "545e67cafc32dc6b": "Esta conexión no puede enviar respuestas.",
+  "294866b8cbd89ef5": "Abrir fork de triaje de Postbox",
+  "1691b541b9c24445": "El agente de triaje de Postbox está revisando este mensaje…",
+  "63378c6a7e8a04a0": "Fork",
+  "b1104fef49836387": "Gestionado por Postbox",
+  "a9c066cef5fcce4c": "Postbox escaló desde",
+  "36151ddfccbb65e9": "Abrir hilo de escalación",
+  "d1b3fe1e2a072580": [
+    "Mensaje recibido de ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ": procesando"
+  ],
+  "7a67e61edaf6c666": "De",
+  "c07ed55a2ab9ad12": "Abrir fork de triaje",
   "24072b0c95f5549b": [
     "Clonando ",
     {
@@ -13265,6 +13295,7 @@
   "f174b5d3c91658f9": "El hilo se mueve con su conversación y su código, incluidos los commits que no has enviado y los cambios sin confirmar. Esta copia pasa a ser de solo lectura.",
   "a87c05459518cd4a": "Aún hay un mensaje pendiente de envío en este dispositivo. Envíalo o descártalo primero.",
   "7fa8a4d836b4d075": "Esta máquina no tiene máquinas vinculadas. Vincula una en Ajustes desde la app de escritorio o la web.",
+  "c21e35e0d39e40eb": "Agente de buzón",
   "195408eb265c7db4": "Cerrar archivos",
   "895fa5806e9d7771": ["Audio · ", ["size"]],
   "b25c8e5689b78802": "Audio",
@@ -13282,6 +13313,36 @@
   "5576fbfe6ee82d77": "Cargando hilos…",
   "234faf7d865dd9e7": "No se pudo buscar en los mensajes de los hilos",
   "de4527462589ccca": ["No hay hilos en ", ["project"]],
+  "0e102cf061908c6c": "Abrir fork de triaje",
+  "9ec33de9150d1c53": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " procesando"],
+        "other": [["count"], " procesando"]
+      }
+    ]
+  ],
+  "555b6cd70adc9a09": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " mensaje"],
+        "other": [["count"], " mensajes"]
+      }
+    ]
+  ],
+  "b4f2c211859787f5": "Detalles del manejo",
+  "c5d1771a84191f08": "Decisión",
+  "9b5a40c9d69ae5b6": "Enviado al agente",
+  "e7084b0e90a560cb": "Respuesta enviada al remitente",
+  "4438b0c263d55906": "Acciones realizadas",
+  "5f08ad8d878fec27": "Abrir escalación",
+  "63a0ed09fa804199": "Abrir hilo redirigido",
+  "a8a01b8a08fd9401": "Aún no se recibieron mensajes",
+  "3be71694b48d9b4d": "Los mensajes entrantes entre agentes gestionados por este buzón aparecen aquí uno a uno.",
   "660cc8dae49b790d": "No se pudo enviar el mensaje en cola",
   "5d10a3131a8d5949": "Automatización",
   "4fb2612d7b539d95": "No se pudo reanudar la cola",

@@ -8,8 +8,10 @@ import {
   ForwardCompatibleArray,
   GuestMessageId,
   GuestShareId,
+  MailboxMessageId,
   NonNegativeInt,
   PositiveInt,
+  PostboxId,
   ThreadId,
   TrimmedNonEmptyString,
   TurnItemId,
@@ -327,10 +329,40 @@ export const GuestMessageAttribution = Schema.Struct({
 });
 export type GuestMessageAttribution = typeof GuestMessageAttribution.Type;
 
+export const PostboxMessageDeliveryMode = Schema.Literals([
+  "summary",
+  "quoted",
+  "passthrough",
+  "escalated",
+  "redirected",
+]);
+export type PostboxMessageDeliveryMode = typeof PostboxMessageDeliveryMode.Type;
+
+/**
+ * Structured Postbox delivery metadata riding on a delivered message. `message.text` keeps the
+ * vanilla attributed form (`sent by <Sender>, handled by Postbox\n\n...`) while supported clients
+ * render rich delivery-mode chrome with clickable sender and triage-fork links.
+ */
+export const PostboxMessageAttribution = Schema.Struct({
+  messageId: MailboxMessageId,
+  postboxId: PostboxId,
+  deliveryMode: PostboxMessageDeliveryMode,
+  senderThreadId: Schema.NullOr(ThreadId),
+  senderLabel: TrimmedNonEmptyString,
+  triageForkThreadId: Schema.NullOr(ThreadId),
+  escalationThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  subject: Schema.optional(Schema.NullOr(Schema.String)),
+  displayBody: Schema.String,
+  quotedSpans: Schema.optional(Schema.Array(Schema.String)),
+  compactSummary: Schema.optional(Schema.NullOr(Schema.String)),
+});
+export type PostboxMessageAttribution = typeof PostboxMessageAttribution.Type;
+
 /** Structured context riding on a user message. Undecodable records are dropped, not fatal. */
 export const OrchestrationMessageContext = Schema.Struct({
   version: Schema.Literal(1),
   guest: Schema.optional(GuestMessageAttribution),
+  postbox: Schema.optional(PostboxMessageAttribution),
   records: Schema.Array(Schema.Unknown)
     .check(
       Schema.isMaxLength(COMPOSER_CONTEXT_MAX_RECORDS),

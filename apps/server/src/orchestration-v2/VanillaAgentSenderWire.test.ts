@@ -5,11 +5,14 @@ import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   EnvironmentId,
   EventId,
+  MailboxMessageId,
   MessageId,
+  PostboxId,
   ProjectId,
   ProviderInstanceId,
   ScheduledTaskId,
   ThreadId,
+  TrimmedNonEmptyString,
   TurnItemId,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
@@ -124,6 +127,22 @@ describe("VanillaAgentSenderWire", () => {
       makeUserMessageItem({ text: "/compact" }),
       makeUserMessageItem({ text: "   " }),
       makeUserMessageItem({ text: "```ts\nconst x = 1;" }),
+      makeUserMessageItem({
+        text: "sent by Researcher, handled by Postbox\n\nSummary body",
+        context: {
+          version: 1,
+          postbox: {
+            messageId: MailboxMessageId.make("mbx-1"),
+            postboxId: PostboxId.make("postbox:main"),
+            deliveryMode: "summary",
+            senderThreadId: SENDER_THREAD,
+            senderLabel: TrimmedNonEmptyString.make("Researcher"),
+            triageForkThreadId: null,
+            displayBody: "Summary body",
+          },
+          records: [],
+        },
+      }),
     ];
     for (const item of unchangedCases) {
       expect(decorateTurnItemForVanillaAgentSender(item, { hostEnvironmentId: HOST_ENV })).toBe(

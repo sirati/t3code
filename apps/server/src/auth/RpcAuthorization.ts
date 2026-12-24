@@ -157,6 +157,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.agentCityGet]: AuthOrchestrationReadScope,
   [WS_METHODS.agentCityMailboxRead]: AuthOrchestrationReadScope,
   [WS_METHODS.agentCityMailboxList]: AuthOrchestrationReadScope,
+  [WS_METHODS.agentCityPostboxGetState]: AuthOrchestrationReadScope,
+  [WS_METHODS.agentCityPostboxSubscribe]: AuthOrchestrationReadScope,
   [WS_METHODS.secretsAnswerRequest]: AuthOrchestrationOperateScope,
   [WS_METHODS.secretsStorePasted]: AuthOrchestrationOperateScope,
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,

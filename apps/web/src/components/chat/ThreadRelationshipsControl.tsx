@@ -19,6 +19,7 @@ import {
 import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thread-execution";
 import {
   deriveThreadRelationshipGraph,
+  filterPostboxManagedRelationshipRows,
   immediateThreadRelationships,
   isParentThreadRelationship,
   threadRelationshipRowStatus,
@@ -680,11 +681,15 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
   const currentProject = projects.find((project) => project.id === currentThread?.projectId);
   const latestMergeBackRun = projection === null ? null : resolveLatestMergeBackRun(projection);
   const mergeTargetThreadId = resolveMergeBackTargetThreadId(projection);
-  const relationshipRows = orderWebThreadLineageRows({
+  const relationshipRows = filterPostboxManagedRelationshipRows({
+    rows: orderWebThreadLineageRows({
+      graph,
+      rows: immediateThreadRelationships(graph, props.threadId),
+      currentThreadId: props.threadId,
+      mergeTargetThreadId,
+    }),
     graph,
-    rows: immediateThreadRelationships(graph, props.threadId),
     currentThreadId: props.threadId,
-    mergeTargetThreadId,
   })
     // The graph rebuilds missing parents from lineage, so filter the rows it returns.
     .filter((row) => !isHiddenRelation(row.threadId) && !isHiddenUnloadedRelation(row))

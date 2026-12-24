@@ -73,6 +73,7 @@ import {
 import {
   MessageId,
   type EnvironmentId,
+  type PostboxThreadState,
   type RuntimeRequestId,
   type ScopedThreadRef,
   type ServerConfig as T3ServerConfig,
@@ -340,6 +341,7 @@ export interface ThreadDetailScreenProps {
   readonly respondingUserInputId: RuntimeRequestId | null;
   readonly connectionStateLabel: EnvironmentConnectionPhase;
   readonly historyControls?: ThreadFeedHistoryControls;
+  readonly postboxState?: PostboxThreadState | null;
   readonly activeThreadBusy: boolean;
   readonly canStopThread: boolean;
   readonly queuedRunEdit: QueuedRunEdit | null;
@@ -1933,6 +1935,7 @@ function ThreadDetailBody(
         (showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : FEED_END_GAP),
     contentMaxWidth,
     historyControls: props.historyControls,
+    postboxState: props.postboxState ?? null,
     contentSideInsets: deriveContentSideInsets(nativeMetrics),
     layoutVariant,
     usesAutomaticContentInsets: props.usesAutomaticContentInsets,

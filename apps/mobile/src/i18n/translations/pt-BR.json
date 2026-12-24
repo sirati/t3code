@@ -7982,6 +7982,20 @@
   "87bf9917a9349f91": [["hours"], " h ", ["minutes"], " min"],
   "16fdda75ed209332": "O ambiente não tem sessão.",
   "73697a9ce78c8797": "O ambiente de origem não está conectado.",
+  "8d716e8197d3250e": "Resumo",
+  "271a28a11cbd06f1": "Citado",
+  "5b02a4c0121d41a6": "Repasse completo",
+  "d8758957cb098f0d": "Escalado",
+  "65976880d4e92766": "Resposta automática",
+  "5adff87de14fc09f": "Retido",
+  "f60f4ac2a07a3ab4": "Redirecionado",
+  "25a48c0f9fa06098": "Descartado",
+  "74fac7764b9c2c47": "Processando",
+  "0ff95a3635f1bf8f": "Entregue",
+  "b0ae76162f260c5f": "Escalado",
+  "bc66e8b2ca2ef064": "Respondido",
+  "847ef44efef88961": "Retido",
+  "f66bf5f9f4c9c055": "Descartado",
   "a4737907fab5726a": "A pasta das threads sem projeto ainda não chegou a este dispositivo. Tente novamente.",
   "c4b7304c1507325a": [
     [
@@ -13112,6 +13126,22 @@
   "14e81fc5c0d311d9": "Recolher entrada do usuário",
   "d6b5637818cf8693": "Selecione todas as opções aplicáveis",
   "545e67cafc32dc6b": "Esta conexão não pode enviar respostas.",
+  "294866b8cbd89ef5": "Abrir fork de triagem do Postbox",
+  "1691b541b9c24445": "O agente de triagem do Postbox está analisando esta mensagem…",
+  "63378c6a7e8a04a0": "Fork",
+  "b1104fef49836387": "Tratado pelo Postbox",
+  "a9c066cef5fcce4c": "Postbox escalou de",
+  "36151ddfccbb65e9": "Abrir thread de escalação",
+  "d1b3fe1e2a072580": [
+    "Mensagem recebida de ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ": processando"
+  ],
+  "7a67e61edaf6c666": "De",
+  "c07ed55a2ab9ad12": "Abrir fork de triagem",
   "24072b0c95f5549b": [
     "Clonando ",
     {
@@ -13260,6 +13290,7 @@
   "f174b5d3c91658f9": "A thread é movida com a conversa e o código, incluindo commits que você não enviou e alterações não commitadas. Esta cópia passa a ser somente leitura.",
   "a87c05459518cd4a": "Ainda há uma mensagem aguardando envio neste dispositivo. Envie ou descarte-a primeiro.",
   "7fa8a4d836b4d075": "Esta máquina não tem máquinas vinculadas. Vincule uma em Configurações no desktop ou na web.",
+  "c21e35e0d39e40eb": "Agente da caixa de entrada",
   "195408eb265c7db4": "Fechar arquivos",
   "895fa5806e9d7771": ["Áudio · ", ["size"]],
   "b25c8e5689b78802": "Áudio",
@@ -13277,6 +13308,36 @@
   "5576fbfe6ee82d77": "Carregando threads…",
   "234faf7d865dd9e7": "Não foi possível pesquisar nas mensagens das threads",
   "de4527462589ccca": ["Nenhuma thread em ", ["project"]],
+  "0e102cf061908c6c": "Abrir fork de triagem",
+  "9ec33de9150d1c53": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " processando"],
+        "other": [["count"], " processando"]
+      }
+    ]
+  ],
+  "555b6cd70adc9a09": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " mensagem"],
+        "other": [["count"], " mensagens"]
+      }
+    ]
+  ],
+  "b4f2c211859787f5": "Detalhes do tratamento",
+  "c5d1771a84191f08": "Decisão",
+  "9b5a40c9d69ae5b6": "Enviado ao agente",
+  "e7084b0e90a560cb": "Resposta enviada ao remetente",
+  "4438b0c263d55906": "Ações executadas",
+  "5f08ad8d878fec27": "Abrir escalação",
+  "63a0ed09fa804199": "Abrir thread redirecionada",
+  "a8a01b8a08fd9401": "Nenhuma mensagem recebida ainda",
+  "3be71694b48d9b4d": "Mensagens recebidas entre agentes tratadas por esta caixa aparecem aqui uma por uma.",
   "660cc8dae49b790d": "Não foi possível enviar a mensagem na fila",
   "5d10a3131a8d5949": "Automação",
   "4fb2612d7b539d95": "Não foi possível retomar a fila",

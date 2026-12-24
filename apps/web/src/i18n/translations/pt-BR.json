@@ -3423,6 +3423,20 @@
   "87bf9917a9349f91": [["hours"], " h ", ["minutes"], " min"],
   "16fdda75ed209332": "O ambiente não tem sessão.",
   "73697a9ce78c8797": "O ambiente de origem não está conectado.",
+  "8d716e8197d3250e": "Resumo",
+  "271a28a11cbd06f1": "Citado",
+  "5b02a4c0121d41a6": "Repasse completo",
+  "d8758957cb098f0d": "Escalado",
+  "65976880d4e92766": "Resposta automática",
+  "5adff87de14fc09f": "Retido",
+  "f60f4ac2a07a3ab4": "Redirecionado",
+  "25a48c0f9fa06098": "Descartado",
+  "74fac7764b9c2c47": "Processando",
+  "0ff95a3635f1bf8f": "Entregue",
+  "b0ae76162f260c5f": "Escalado",
+  "bc66e8b2ca2ef064": "Respondido",
+  "847ef44efef88961": "Retido",
+  "f66bf5f9f4c9c055": "Descartado",
   "a4737907fab5726a": "A pasta das threads sem projeto ainda não chegou a este dispositivo. Tente novamente.",
   "6a34c0d17c259cc9": "Nenhum projeto",
   "c4b7304c1507325a": [
@@ -9746,6 +9760,7 @@
   "5ccdfad88d67abce": "Trilha da thread",
   "e250dd3ecc9f364a": ["Abrir a thread principal: ", ["title"]],
   "8db02b98d4297404": ["Ações da thread ", ["title"]],
+  "c21e35e0d39e40eb": "Agente da caixa de entrada",
   "6776c8c65bce6d94": [
     "Nova thread em ",
     {
@@ -9760,6 +9775,21 @@
       "v": "v"
     },
     " por meio de um ambiente vinculado."
+  ],
+  "bab839738500357b": [
+    "Agente da caixa de entrada · ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " processando"
+  ],
+  "13824d87fe73c0fd": [
+    "Agente da caixa de entrada · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
   ],
   "01b498bc46bc79d1": ["Pré-visualizar ", ["name"]],
   "8efcc803cb1c777c": "Pré-visualizar imagem",
@@ -11084,6 +11114,25 @@
   "70821a606b7a7b4f": "Parar todo o workflow",
   "14172f88d51d8511": "Com falha",
   "2a61b633ec5035a5": "Nenhum agente ainda",
+  "fc3f377d8e7ec0c6": "Detalhes do tratamento",
+  "d512d593ab51caaa": "Abrir thread do fork de triagem",
+  "55654a1cd037eb85": "Abrir thread redirecionada",
+  "89c50f265bf60c5b": "Inspecionar thread base da caixa",
+  "c5d1771a84191f08": "Decisão",
+  "d4f284fd250db268": "Direcionado",
+  "9b5a40c9d69ae5b6": "Enviado ao agente",
+  "e7084b0e90a560cb": "Resposta enviada ao remetente",
+  "68e638471a3b5b33": "Ações e ferramentas",
+  "f3b5566f1e7865a2": "Agente da caixa de entrada",
+  "1783ce1e95fcc13c": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " processando"
+  ],
+  "6c355d17103ec3b0": "Nenhuma mensagem na caixa ainda",
+  "ca5ac19283049e58": "As mensagens triadas pelo agente da caixa desta thread aparecem aqui uma por uma.",
   "46a1f59b084a6fbe": "Iniciando",
   "9d5919ee08628e3e": "Executando",
   "e5a415ec6e6134ad": "Na fila",
@@ -18375,6 +18424,32 @@
   "6d08f0285e2bbf34": "Adicionar pasta",
   "b7820a37d8ff1918": "Os repositórios dentro desta pasta fazem parte do projeto assim que estão lá. Adicione uma pasta para trazer um de outro lugar.",
   "111a44209dc6e701": "Remover",
+  "0389d42c86fb02b6": ["Mensagem da caixa de entrada de ", ["sender"]],
+  "010c305419bc7cab": "Abrir thread do remetente",
+  "6b3b61d6d46b844d": "Abrir thread de triagem do Postbox",
+  "6cea7d53f77a21b4": "Abrir thread de escalação",
+  "d5dccd00d81013e4": "Triando mensagem recebida…",
+  "fd033d0a001c2bc7": "Recolher prévia do processamento",
+  "10fcc452260d0100": "Expandir prévia do processamento",
+  "0e102cf061908c6c": "Abrir fork de triagem",
+  "76794da30548a51e": "Caixa de entrada",
+  "e387d930160bb8cb": [
+    "Postbox escalou de",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "f31fe921de05bd8c": [
+    "Mensagem recebida de",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ": processando"
+  ],
   "daafb41c2b3c066f": "No arquivo de workspace",
   "2c5c798252f91fdc": "Adicionar",
   "7e4d1ce9725c2327": "Rastreie um repositório ou uma pasta em qualquer lugar da máquina deste projeto.",
@@ -23990,9 +24065,13 @@
   "0419a86dcbff1088": "beta popout destacar flutuante independente thread janela",
   "1157f537c401b4c1": "Mostrar subagentes",
   "812a2837be6f89a7": "Esta conversa ainda não tem subagentes.",
+  "aab973c34a24e03c": "Esta thread não tem agente da caixa de entrada.",
   "af78759c2937cec5": "Ainda não há subagentes nesta conversa.",
+  "9fe7e36819189e11": "Nenhum agente da caixa de entrada nesta thread.",
   "9a471246c0b75e69": "Subagentes",
   "87c43dba480dd8e0": "Acompanhe e abra os subagentes em execução nesta conversa.",
+  "c2166dda11a79bd0": "Caixa de entrada",
+  "5046a4371351f315": "Ver mensagens recebidas e triadas pelo agente da caixa desta thread.",
   "37369a29116b293b": "Voltar para subagentes",
   "8d085c9ed0273724": "Parar todo o fluxo de trabalho",
   "e7f34f4a3a1ad8ad": "Parar subagente",

@@ -8012,6 +8012,20 @@
   "87bf9917a9349f91": [["hours"], " Std. ", ["minutes"], " Min."],
   "16fdda75ed209332": "Die Umgebung hat keine Sitzung.",
   "73697a9ce78c8797": "Die Quellumgebung ist nicht verbunden.",
+  "8d716e8197d3250e": "Zusammenfassung",
+  "271a28a11cbd06f1": "Zitiert",
+  "5b02a4c0121d41a6": "Vollständig weitergeleitet",
+  "d8758957cb098f0d": "Eskaliert",
+  "65976880d4e92766": "Automatisch beantwortet",
+  "5adff87de14fc09f": "Zurückgehalten",
+  "f60f4ac2a07a3ab4": "Umgeleitet",
+  "25a48c0f9fa06098": "Verworfen",
+  "74fac7764b9c2c47": "In Bearbeitung",
+  "0ff95a3635f1bf8f": "Zugestellt",
+  "b0ae76162f260c5f": "Eskaliert",
+  "bc66e8b2ca2ef064": "Beantwortet",
+  "847ef44efef88961": "Zurückgehalten",
+  "f66bf5f9f4c9c055": "Verworfen",
   "a4737907fab5726a": "Der Ordner für Threads ohne Projekt ist noch nicht auf diesem Gerät angekommen. Versuche es erneut.",
   "c4b7304c1507325a": [
     [
@@ -13150,6 +13164,22 @@
   "14e81fc5c0d311d9": "Benutzereingabe einklappen",
   "d6b5637818cf8693": "Wähle alle zutreffenden Optionen aus",
   "545e67cafc32dc6b": "Diese Verbindung kann keine Antworten absenden.",
+  "294866b8cbd89ef5": "Postbox-Triage-Fork öffnen",
+  "1691b541b9c24445": "Der Postbox-Triage-Agent prüft diese Nachricht…",
+  "63378c6a7e8a04a0": "Fork",
+  "b1104fef49836387": "Von Postbox verarbeitet",
+  "a9c066cef5fcce4c": "Postbox eskaliert von",
+  "36151ddfccbb65e9": "Eskalations-Thread öffnen",
+  "d1b3fe1e2a072580": [
+    "Nachricht erhalten von ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ": in Bearbeitung"
+  ],
+  "7a67e61edaf6c666": "Von",
+  "c07ed55a2ab9ad12": "Triage-Fork öffnen",
   "24072b0c95f5549b": [
     {
       "i": 1,
@@ -13305,6 +13335,7 @@
   "f174b5d3c91658f9": "Der Thread zieht mit seiner Unterhaltung und seinem Code um, einschließlich nicht gepushter Commits und nicht committeter Änderungen. Diese Kopie wird schreibgeschützt.",
   "a87c05459518cd4a": "Auf diesem Gerät wartet noch eine Nachricht auf den Versand. Sende oder verwirf sie zuerst.",
   "7fa8a4d836b4d075": "Dieser Rechner hat keine verknüpften Rechner. Verknüpfe einen in den Einstellungen der Desktop- oder Web-App.",
+  "c21e35e0d39e40eb": "Postfach-Agent",
   "195408eb265c7db4": "Dateien schließen",
   "895fa5806e9d7771": ["Audio · ", ["size"]],
   "b25c8e5689b78802": "Audio",
@@ -13322,6 +13353,36 @@
   "5576fbfe6ee82d77": "Threads werden geladen…",
   "234faf7d865dd9e7": "Thread-Nachrichten konnten nicht durchsucht werden",
   "de4527462589ccca": ["Keine Threads in ", ["project"]],
+  "0e102cf061908c6c": "Triage-Fork öffnen",
+  "9ec33de9150d1c53": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " in Bearbeitung"],
+        "other": [["count"], " in Bearbeitung"]
+      }
+    ]
+  ],
+  "555b6cd70adc9a09": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Nachricht"],
+        "other": [["count"], " Nachrichten"]
+      }
+    ]
+  ],
+  "b4f2c211859787f5": "Verarbeitungsdetails",
+  "c5d1771a84191f08": "Entscheidung",
+  "9b5a40c9d69ae5b6": "An Agent gesendet",
+  "e7084b0e90a560cb": "Antwort an Absender",
+  "4438b0c263d55906": "Ausgeführte Aktionen",
+  "5f08ad8d878fec27": "Eskalation öffnen",
+  "63a0ed09fa804199": "Umgeleiteten Thread öffnen",
+  "a8a01b8a08fd9401": "Noch keine Nachrichten erhalten",
+  "3be71694b48d9b4d": "Eingehende Agenten-Nachrichten dieses Postfachs erscheinen hier einzeln.",
   "660cc8dae49b790d": "Eingereihte Nachricht konnte nicht gesendet werden",
   "5d10a3131a8d5949": "Automatisierung",
   "4fb2612d7b539d95": "Warteschlange konnte nicht fortgesetzt werden",

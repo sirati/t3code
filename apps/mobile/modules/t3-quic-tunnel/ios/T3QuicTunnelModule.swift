@@ -7,6 +7,8 @@ public final class T3QuicTunnelModule: Module {
   public func definition() -> ModuleDefinition {
     Name("T3QuicTunnel")
 
+    Events("onQuicRpcEvent")
+
     OnCreate {
       let monitor = NWPathMonitor()
       monitor.pathUpdateHandler = { _ in
@@ -40,5 +42,11 @@ public final class T3QuicTunnelModule: Module {
     }
 
     Function("closeAllTunnels") {}
+
+    AsyncFunction("openRpcStream") { (_: String) -> String? in
+      nil
+    }
+
+    Function("closeRpcStream") { (_: Double) in }
   }
 }

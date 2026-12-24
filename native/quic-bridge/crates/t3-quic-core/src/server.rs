@@ -168,9 +168,9 @@ use crate::bulk::{
 use crate::http_proxy::{
     STREAM_KIND_BULK_BATCH, STREAM_KIND_CONTROL, STREAM_KIND_DIRECT_FILE, STREAM_KIND_HTTP_BULK,
     STREAM_KIND_PREVIEW_VIDEO, STREAM_KIND_RAW_TCP, STREAM_KIND_RECONNECT_PREFETCH,
-    bridge_quic_and_tcp, handle_server_bulk_batch_stream, handle_server_direct_file_stream,
-    handle_server_http_bulk_stream, server_read_reconnect_prefetch_req,
-    server_write_reconnect_prefetch_resp,
+    STREAM_KIND_RPC_STREAM, bridge_quic_and_tcp, handle_server_bulk_batch_stream,
+    handle_server_direct_file_stream, handle_server_http_bulk_stream, handle_server_rpc_stream,
+    server_read_reconnect_prefetch_req, server_write_reconnect_prefetch_resp,
 };
 use crate::preview_video::{PreviewVideoMetricsAtomic, handle_server_preview_video_stream};
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, server_redundancy_config};
@@ -193,6 +193,7 @@ pub struct QuicServerReady {
     pub adaptive_redundancy: bool,
     pub bulk_sidecar: bool,
     pub bulk_pipeline_depth: u32,
+    pub quic_rpc_streams: bool,
 }
 
 pub struct QuicServerHandle {
@@ -394,6 +395,7 @@ pub fn start_quic_server(
         adaptive_redundancy: !matches!(mode, RedundancyMode::Off),
         bulk_sidecar: true,
         bulk_pipeline_depth: DEFAULT_BULK_PIPELINE_DEPTH as u32,
+        quic_rpc_streams: true,
     };
 
     let (upstream_tx, upstream_rx) = watch::channel(initial_upstream);
@@ -609,6 +611,12 @@ pub fn start_quic_server(
                                             bulk_max_depth,
                                         )
                                         .await;
+                                    });
+                                }
+                                STREAM_KIND_RPC_STREAM => {
+                                    let conn_upstream = connector.clone();
+                                    tokio::spawn(async move {
+                                        handle_server_rpc_stream(send, recv, conn_upstream).await;
                                     });
                                 }
                                 _ => {

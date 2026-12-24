@@ -3,14 +3,26 @@ import {
   DesktopQuicTunnelEnsureResultSchema,
   DesktopQuicTunnelStatusSchema,
   QuicRedundancyMode,
+  QuicRpcStreamOpenRequestSchema,
   QuicTransportClass,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as DesktopQuicTunnel from "../../quic/DesktopQuicTunnel.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
+
+export const installQuicEventForwarding = Effect.fn("desktop.ipc.quic.installEventForwarding")(
+  function* () {
+    const electronWindow = yield* ElectronWindow.ElectronWindow;
+    const quic = yield* DesktopQuicTunnel.DesktopQuicTunnel;
+    yield* quic.subscribeRpcStreamEvents((event) =>
+      electronWindow.sendAll(IpcChannels.QUIC_RPC_STREAM_EVENT_CHANNEL, event),
+    );
+  },
+);
 
 export const ensureQuicTunnel = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.QUIC_ENSURE_TUNNEL_CHANNEL,
@@ -54,5 +66,23 @@ export const setQuicDisabledClasses = DesktopIpc.makeIpcMethod({
   result: Schema.Void,
   handler: Effect.fn("desktop.ipc.quic.setDisabledClasses")(function* (classes) {
     yield* (yield* DesktopQuicTunnel.DesktopQuicTunnel).setDisabledClasses(classes);
+  }),
+});
+
+export const openQuicRpcStream = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.QUIC_OPEN_RPC_STREAM_CHANNEL,
+  payload: QuicRpcStreamOpenRequestSchema,
+  result: Schema.Number,
+  handler: Effect.fn("desktop.ipc.quic.openRpcStream")(function* (input) {
+    return yield* (yield* DesktopQuicTunnel.DesktopQuicTunnel).openRpcStream(input);
+  }),
+});
+
+export const closeQuicRpcStream = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.QUIC_CLOSE_RPC_STREAM_CHANNEL,
+  payload: Schema.Number,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.quic.closeRpcStream")(function* (streamId) {
+    yield* (yield* DesktopQuicTunnel.DesktopQuicTunnel).closeRpcStream(streamId);
   }),
 });

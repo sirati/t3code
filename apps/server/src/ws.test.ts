@@ -25,6 +25,7 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_V2_WS_METHODS,
+  QUIC_RPC_STREAM_PATH,
   OrchestrationV2ThreadFamily,
   EnvironmentId,
   EventId,
@@ -87,10 +88,10 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { Headers, HttpRouter, HttpServer } from "effect/http";
+import { Headers, HttpClient, HttpClientRequest, HttpRouter, HttpServer } from "effect/http";
 import * as Context from "effect/Context";
 import * as Ws from "./ws.ts";
-import { type Rpc, RpcGroup, RpcMessage, RpcSerialization, RpcServer } from "effect/rpc";
+import { Rpc, RpcGroup, RpcMessage, RpcSerialization, RpcServer } from "effect/rpc";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as SqlClient from "effect/sql/SqlClient";
 import {
@@ -1732,6 +1733,226 @@ it.live.each([
     );
     assert.equal(socket.extensions, extensions);
   }).pipe(Effect.scoped),
+);
+
+it.live(
+  "POST /api/rpc/quic handles unary actions, independent concurrent streams, per-stream abort, auth/protocol guards, and session invalidation",
+  () =>
+    Effect.gen(function* () {
+      const QuicTestGroup = RpcGroup.make(
+        Rpc.make("quic.ping", {
+          payload: Schema.Struct({ id: Schema.String }),
+          success: Schema.Struct({ ok: Schema.Boolean, id: Schema.String }),
+        }),
+        Rpc.make("quic.subscribe", {
+          payload: Schema.Struct({ channel: Schema.String }),
+          success: Schema.Struct({ channel: Schema.String, value: Schema.String }),
+          stream: true,
+        }),
+      );
+
+      const channelA = yield* Queue.unbounded<string>();
+      const channelB = yield* Queue.unbounded<string>();
+      const interruptedA = yield* Deferred.make<void>();
+      const interruptedB = yield* Deferred.make<void>();
+      const invalidation = yield* Deferred.make<void>();
+      const connectedEvents: Array<string> = [];
+      let rejectAuth = false;
+
+      const testHandlers = QuicTestGroup.toLayer({
+        "quic.ping": ({ id }) => Effect.succeed({ ok: true, id }),
+        "quic.subscribe": ({ channel }) => {
+          const queue = channel === "A" ? channelA : channelB;
+          const interrupted = channel === "A" ? interruptedA : interruptedB;
+          return Stream.fromQueue(queue).pipe(
+            Stream.map((value) => ({ channel, value })),
+            Stream.ensuring(Deferred.succeed(interrupted, undefined).pipe(Effect.asVoid)),
+          );
+        },
+      });
+
+      const services = Layer.mergeAll(
+        overrideService(EnvironmentAuth.EnvironmentAuth, {
+          authenticateHttpRequest: () =>
+            rejectAuth
+              ? Effect.fail(new EnvironmentAuth.ServerAuthInvalidCredentialError({}))
+              : Effect.succeed({
+                  sessionId: AuthSessionId.make("quic-rpc-session"),
+                  subject: "one-time-token",
+                  method: "bearer-access-token",
+                  scopes: [],
+                }),
+        }),
+        overrideService(SessionStore.SessionStore, {
+          markConnected: (sessionId) =>
+            Effect.sync(() => {
+              connectedEvents.push(`connected:${sessionId}`);
+            }),
+          markDisconnected: (sessionId) =>
+            Effect.sync(() => {
+              connectedEvents.push(`disconnected:${sessionId}`);
+            }),
+          awaitInvalidation: () => Deferred.await(invalidation),
+        }),
+        AnalyticsService.layer.pipe(
+          Layer.provide(
+            ManagedPolicy.layerTest({
+              schemaVersion: 1,
+              organization: "Test",
+              limits: { telemetry: false },
+            }),
+          ),
+          Layer.provide(FetchHttpClient.layer),
+        ),
+        testHandlers,
+      ).pipe(Layer.provide(Layer.fresh(layerConfigSources)));
+
+      const route = Ws.makeWsRoute(() => RpcServer.make(QuicTestGroup, WS_RPC_SERVER_OPTIONS));
+      const context = yield* Layer.build(
+        HttpRouter.serve(route, { disableListenLog: true }).pipe(
+          Layer.provideMerge(
+            NodeHttpServer.layer(NodeHttp.createServer, {
+              host: "127.0.0.1",
+              port: 0,
+            }),
+          ),
+          Layer.provide(services),
+        ),
+      );
+      const server = Context.get(context, HttpServer.HttpServer);
+      const baseOrigin = HttpServer.formatAddress(server.address);
+      const rpcUrl = `${baseOrigin}${QUIC_RPC_STREAM_PATH}?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`;
+      const httpClient = yield* HttpClient.HttpClient;
+
+      // 1. Incompatible protocol version -> 426.
+      const badProto = yield* httpClient.execute(
+        HttpClientRequest.post(
+          `${baseOrigin}${QUIC_RPC_STREAM_PATH}?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=999`,
+        ).pipe(HttpClientRequest.bodyText("", "application/x-ndjson")),
+      );
+      assert.equal(badProto.status, 426);
+
+      // 2. Auth rejection -> 401.
+      rejectAuth = true;
+      const unauthorized = yield* httpClient.execute(
+        HttpClientRequest.post(rpcUrl).pipe(HttpClientRequest.bodyText("", "application/x-ndjson")),
+      );
+      assert.equal(unauthorized.status, 401);
+      rejectAuth = false;
+
+      // 3. Unary NDJSON action over POST /api/rpc/quic.
+      const unaryResponse = yield* httpClient.execute(
+        HttpClientRequest.post(rpcUrl).pipe(
+          HttpClientRequest.setHeader("x-t3-rpc-lane", "rpc-actions"),
+          HttpClientRequest.bodyText(
+            `${JSON.stringify({
+              _tag: "Request",
+              id: "1",
+              tag: "quic.ping",
+              payload: { id: "alpha" },
+              headers: [],
+            })}\n`,
+            "application/x-ndjson",
+          ),
+        ),
+      );
+      assert.equal(unaryResponse.status, 200);
+      const unaryText = yield* unaryResponse.text;
+      const unaryLines = unaryText
+        .trim()
+        .split("\n")
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              readonly _tag: string;
+              readonly exit?: { readonly value?: unknown };
+            },
+        );
+      assert.equal(unaryLines[0]?._tag, "Exit");
+      assert.deepEqual(unaryLines[0]?.exit?.value, { ok: true, id: "alpha" });
+
+      // 4. Two concurrent streaming subscriptions on independent HTTP/QUIC streams.
+      const linesA = yield* Queue.unbounded<Record<string, unknown>>();
+      const linesB = yield* Queue.unbounded<Record<string, unknown>>();
+      const doneB = yield* Deferred.make<void>();
+
+      const runStreamingRequest = Effect.fn("wsTest.runStreamingRequest")(function* (
+        id: string,
+        channel: string,
+        out: Queue.Queue<Record<string, unknown>>,
+        onDone?: Deferred.Deferred<void>,
+      ) {
+        const response = yield* httpClient.execute(
+          HttpClientRequest.post(rpcUrl).pipe(
+            HttpClientRequest.setHeader("x-t3-rpc-lane", "rpc-thread"),
+            HttpClientRequest.bodyText(
+              `${JSON.stringify({
+                _tag: "Request",
+                id,
+                tag: "quic.subscribe",
+                payload: { channel },
+                headers: [],
+              })}\n`,
+              "application/x-ndjson",
+            ),
+          ),
+        );
+        assert.equal(response.status, 200);
+        const decoder = new TextDecoder();
+        let buffer = "";
+        yield* response.stream.pipe(
+          Stream.runForEach((chunk) =>
+            Effect.gen(function* () {
+              buffer += decoder.decode(chunk, { stream: true });
+              for (;;) {
+                const newline = buffer.indexOf("\n");
+                if (newline < 0) break;
+                const line = buffer.slice(0, newline).trim();
+                buffer = buffer.slice(newline + 1);
+                if (line.length > 0) {
+                  yield* Queue.offer(out, JSON.parse(line) as Record<string, unknown>);
+                }
+              }
+            }),
+          ),
+          Effect.ensuring(
+            onDone !== undefined
+              ? Deferred.succeed(onDone, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+        );
+      });
+
+      // Offer initial chunks so RpcServer.makeProtocolWithHttpEffect sends 200 headers immediately.
+      yield* Queue.offer(channelA, "hello-a");
+      yield* Queue.offer(channelB, "hello-b");
+
+      const fiberA = yield* Effect.forkScoped(runStreamingRequest("10", "A", linesA));
+      const fiberB = yield* Effect.forkScoped(runStreamingRequest("11", "B", linesB, doneB));
+
+      const firstA = yield* Queue.take(linesA);
+      const firstB = yield* Queue.take(linesB);
+      assert.deepEqual(firstA.values, [{ channel: "A", value: "hello-a" }]);
+      assert.deepEqual(firstB.values, [{ channel: "B", value: "hello-b" }]);
+
+      // Interrupt ONLY stream A -> HTTP client aborts ONLY A while stream B keeps streaming.
+      yield* Fiber.interrupt(fiberA);
+      yield* Deferred.await(interruptedA);
+      assert.isFalse(yield* Deferred.isDone(interruptedB));
+
+      yield* Queue.offer(channelB, "still-alive-b");
+      const secondB = yield* Queue.take(linesB);
+      assert.deepEqual(secondB.values, [{ channel: "B", value: "still-alive-b" }]);
+
+      // 5. Session invalidation closes remaining streams and cleans up.
+      yield* Deferred.succeed(invalidation, undefined);
+      yield* Deferred.await(interruptedB);
+      yield* Deferred.await(doneB);
+      yield* Fiber.interrupt(fiberB);
+
+      // Connected/disconnected tracked cleanly across concurrent streams.
+      assert.isTrue(connectedEvents.includes("connected:quic-rpc-session"));
+    }).pipe(Effect.provide(FetchHttpClient.layer), Effect.scoped),
 );
 
 it.effect.each([

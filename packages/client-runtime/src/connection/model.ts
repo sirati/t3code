@@ -167,6 +167,11 @@ export interface DirectDpopConnection {
   readonly httpBaseUrl: string;
 }
 
+export interface PreparedQuicRpc {
+  readonly tunnelKey: string;
+  readonly httpBaseUrl: string;
+}
+
 export interface PreparedConnection {
   readonly environmentId: EnvironmentId;
   readonly label: string;
@@ -177,6 +182,8 @@ export interface PreparedConnection {
   readonly target: ConnectionTarget;
   /** What the server said about itself while this connection was prepared. */
   readonly descriptor?: ExecutionEnvironmentDescriptor;
+  /** Set when logical multi-stream QUIC RPC (`POST /api/rpc/quic`) is active for this connection. */
+  readonly quicRpc?: PreparedQuicRpc;
 }
 
 export type SupervisorConnectionPhase =

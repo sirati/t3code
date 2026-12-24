@@ -89,6 +89,8 @@ const unsupportedInTest = (feature: string) =>
 function makeTestLayers(input: {
   readonly httpClient: HttpClient.HttpClient;
   readonly quicGateway: QuicGatewayService;
+  readonly quicRpcTransport?: ClientCapabilities.QuicRpcTransportService;
+  readonly descriptor?: ExecutionEnvironmentDescriptor;
   readonly onAuthorize?: (httpBaseUrl: string, tunneled?: boolean) => void;
   readonly failAuthorizeFor?: (httpBaseUrl: string) => ConnectionTransientError | undefined;
 }) {
@@ -109,7 +111,7 @@ function makeTestLayers(input: {
           label: "Papa",
           httpBaseUrl: args.httpBaseUrl,
           socketUrl: `${args.wsBaseUrl}/ws`,
-          descriptor: DESCRIPTOR,
+          descriptor: input.descriptor ?? DESCRIPTOR,
           httpAuthorization: { _tag: "Bearer", token: args.bearerToken },
         });
       }),
@@ -127,6 +129,10 @@ function makeTestLayers(input: {
   const baseLayer = Layer.mergeAll(
     Layer.succeed(HttpClient.HttpClient, input.httpClient),
     Layer.succeed(ClientCapabilities.QuicTunnelGateway, input.quicGateway),
+    Layer.succeed(
+      ClientCapabilities.QuicRpcTransport,
+      input.quicRpcTransport ?? ClientCapabilities.QuicRpcTransport.defaultValue(),
+    ),
     Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, remoteAuth),
     Layer.succeed(
       ConnectionCredentialStore.ConnectionCredentialStore,
@@ -506,5 +512,78 @@ describe("parallel QUIC + HTTP reconnect", () => {
       expect(prepared.httpBaseUrl).toBe(REMOTE_HTTP);
       expect(authorizedUrls).toEqual([REMOTE_HTTP]);
     }),
+  );
+
+  it.effect(
+    "attaches prepared.quicRpc only when tunnelKey, QuicRpcTransport, and server quicRpcStreams are all enabled",
+    () =>
+      Effect.gen(function* () {
+        const tunnelKey = `papa.example.ts.net:3773:${"a".repeat(64)}`;
+        const descriptorWithRpcStreams: ExecutionEnvironmentDescriptor = {
+          ...DESCRIPTOR,
+          capabilities: {
+            ...DESCRIPTOR.capabilities,
+            quicTransport: {
+              ...DESCRIPTOR.capabilities.quicTransport!,
+              quicRpcStreams: true,
+            },
+          },
+        };
+        const httpClient = HttpClient.make((req) =>
+          req.url.startsWith(REMOTE_HTTP)
+            ? Effect.never
+            : Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  req,
+                  new Response(encodeDescriptor(descriptorWithRpcStreams), {
+                    status: 200,
+                    headers: { "content-type": "application/json" },
+                  }),
+                ),
+              ),
+        );
+        const makeWithRpcDescriptor = (available: boolean, serverSupports: boolean) =>
+          makeTestLayers({
+            httpClient,
+            descriptor: serverSupports ? descriptorWithRpcStreams : DESCRIPTOR,
+            quicGateway: {
+              resolvePinned: () =>
+                Effect.succeedSome({
+                  httpBaseUrl: QUIC_LOCAL_HTTP,
+                  wsBaseUrl: QUIC_LOCAL_WS,
+                  tunnelKey,
+                  quicRpcStreams: serverSupports,
+                }),
+              resolve: () => Effect.succeedNone,
+            },
+            quicRpcTransport: {
+              available,
+              openStream: () => Effect.succeed(1),
+              closeStream: () => Effect.void,
+              subscribeEvents: () => () => {},
+            },
+          }).layer;
+
+        const enabled = yield* Effect.gen(function* () {
+          const resolver = yield* ConnectionResolver.ConnectionResolver;
+          return yield* resolver.prepare(ENTRY);
+        }).pipe(Effect.provide(makeWithRpcDescriptor(true, true)));
+        expect(enabled.quicRpc).toEqual({
+          tunnelKey,
+          httpBaseUrl: QUIC_LOCAL_HTTP,
+        });
+
+        const noClientTransport = yield* Effect.gen(function* () {
+          const resolver = yield* ConnectionResolver.ConnectionResolver;
+          return yield* resolver.prepare(ENTRY);
+        }).pipe(Effect.provide(makeWithRpcDescriptor(false, true)));
+        expect(noClientTransport.quicRpc).toBeUndefined();
+
+        const noServerSupport = yield* Effect.gen(function* () {
+          const resolver = yield* ConnectionResolver.ConnectionResolver;
+          return yield* resolver.prepare(ENTRY);
+        }).pipe(Effect.provide(makeWithRpcDescriptor(true, false)));
+        expect(noServerSupport.quicRpc).toBeUndefined();
+      }),
   );
 });

@@ -13,7 +13,11 @@ import type {
 import { AuthAccessTokenResult, AuthSessionState } from "./auth.ts";
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
-import { QuicTransportClass } from "./quicTransport.ts";
+import {
+  QuicTransportClass,
+  type QuicRpcStreamEvent,
+  type QuicRpcStreamOpenRequest,
+} from "./quicTransport.ts";
 import {
   type ClientSettings,
   QuicRedundancyMode,
@@ -1347,6 +1351,9 @@ export interface DesktopBridge {
     migrateTunnels: () => Promise<void>;
     setRedundancyMode: (mode: QuicRedundancyMode) => Promise<void>;
     setDisabledClasses?: (classes: ReadonlyArray<QuicTransportClass>) => Promise<void>;
+    openRpcStream?: (input: QuicRpcStreamOpenRequest) => Promise<number>;
+    closeRpcStream?: (streamId: number) => Promise<void>;
+    onRpcStreamEvent?: (listener: (event: QuicRpcStreamEvent) => void) => () => void;
   };
 }
 
@@ -1363,6 +1370,7 @@ export const DesktopQuicTunnelEnsureInputSchema = Schema.Struct({
 export type DesktopQuicTunnelEnsureInput = typeof DesktopQuicTunnelEnsureInputSchema.Type;
 
 export const DesktopQuicTunnelEnsureResultSchema = Schema.Struct({
+  tunnelKey: Schema.optionalKey(TrimmedNonEmptyString),
   localHttpBaseUrl: TrimmedNonEmptyString,
   localWsBaseUrl: TrimmedNonEmptyString,
   remoteAddr: TrimmedNonEmptyString,
@@ -1456,6 +1464,12 @@ export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   bytesPreviewTunnel: Schema.optionalKey(Schema.Number),
   bytesBulkSnapshot: Schema.optionalKey(Schema.Number),
   bytesBulkFile: Schema.optionalKey(Schema.Number),
+  /** Per-RPC-lane stream totals indexed by `QUIC_RPC_LANES` (actions..telemetry). */
+  rpcLaneStreams: Schema.optionalKey(Schema.Array(Schema.Number)),
+  /** Per-RPC-lane byte totals (both directions) indexed by `QUIC_RPC_LANES`. */
+  rpcLaneBytes: Schema.optionalKey(Schema.Array(Schema.Number)),
+  /** Per-RPC-lane currently active stream counts indexed by `QUIC_RPC_LANES`. */
+  rpcLaneActiveStreams: Schema.optionalKey(Schema.Array(Schema.Number)),
   /** A direct HTTPS/TCP origin forwarder keeps traffic flowing while the QUIC session is down. */
   directFallbackAvailable: Schema.optionalKey(Schema.Boolean),
   /** Error from the most recent failed QUIC re-dial, cleared on reconnect. */

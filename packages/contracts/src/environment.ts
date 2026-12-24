@@ -109,6 +109,7 @@ export const QuicTransportCapability = Schema.Struct({
   bulkPipelineDepth: Schema.optionalKey(
     Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 16 })),
   ),
+  quicRpcStreams: Schema.optionalKey(Schema.Boolean),
 });
 export type QuicTransportCapability = typeof QuicTransportCapability.Type;
 

@@ -13,6 +13,30 @@ import {
   type NativeQuicTunnelManager,
 } from "./DesktopQuicTunnel.ts";
 
+function makeTestPowerMonitor() {
+  const simpleListeners = new Map<string, Set<() => void>>();
+  return ElectronPowerMonitor.ElectronPowerMonitor.of({
+    isOnBatteryPower: Effect.succeed(false),
+    getSystemIdleTime: Effect.succeed(0),
+    getSystemIdleState: () => Effect.succeed("active"),
+    getCurrentThermalState: Effect.succeed("nominal"),
+    onSimpleEvent: (eventName, listener) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          const set = simpleListeners.get(eventName) ?? new Set<() => void>();
+          set.add(listener);
+          simpleListeners.set(eventName, set);
+        }),
+        () =>
+          Effect.sync(() => {
+            simpleListeners.get(eventName)?.delete(listener);
+          }),
+      ).pipe(Effect.asVoid),
+    onThermalStateChange: () => Effect.void,
+    onSpeedLimitChange: () => Effect.void,
+  });
+}
+
 describe("DesktopQuicTunnel", () => {
   it("enforces connect timeout on startDirectOriginForwarder when remote TCP stalls", async () => {
     // Simulate a blackholed HTTPS origin: TCP accepts but TLS handshake never completes.
@@ -91,27 +115,7 @@ describe("DesktopQuicTunnel", () => {
           closeAllTunnels: () => {},
         };
 
-        const simpleListeners = new Map<string, Set<() => void>>();
-        const powerMonitor = ElectronPowerMonitor.ElectronPowerMonitor.of({
-          isOnBatteryPower: Effect.succeed(false),
-          getSystemIdleTime: Effect.succeed(0),
-          getSystemIdleState: () => Effect.succeed("active"),
-          getCurrentThermalState: Effect.succeed("nominal"),
-          onSimpleEvent: (eventName, listener) =>
-            Effect.acquireRelease(
-              Effect.sync(() => {
-                const set = simpleListeners.get(eventName) ?? new Set<() => void>();
-                set.add(listener);
-                simpleListeners.set(eventName, set);
-              }),
-              () =>
-                Effect.sync(() => {
-                  simpleListeners.get(eventName)?.delete(listener);
-                }),
-            ).pipe(Effect.asVoid),
-          onThermalStateChange: () => Effect.void,
-          onSpeedLimitChange: () => Effect.void,
-        });
+        const powerMonitor = makeTestPowerMonitor();
 
         const layer = Layer.effect(
           DesktopQuicTunnel,
@@ -147,5 +151,75 @@ describe("DesktopQuicTunnel", () => {
         expect(payloads[0]?.disabledClasses).toEqual([]);
         expect(typeof payloads[0]?.directFallbackAddr).toBe("string");
       }),
+  );
+
+  it.live("forwards openRpcStream, closeRpcStream, and native RPC stream events", () =>
+    Effect.gen(function* () {
+      let nativeCallback: ((eventJson: string) => void) | undefined;
+      const openedPayloads: Array<Record<string, unknown>> = [];
+      const closedIds: Array<number> = [];
+      const fakeNative: NativeQuicTunnelManager = {
+        ensureTunnel: async () => "{}",
+        getTunnelStatuses: async () => "[]",
+        migrateTunnels: () => {},
+        setRedundancyMode: () => {},
+        setDisabledClasses: () => {},
+        closeAllTunnels: () => {},
+        setRpcEventCallback: (callback) => {
+          nativeCallback = callback;
+        },
+        openRpcStream: async (requestJson: string) => {
+          openedPayloads.push(JSON.parse(requestJson) as Record<string, unknown>);
+          return 42;
+        },
+        closeRpcStream: (streamId: number) => {
+          closedIds.push(streamId);
+        },
+      };
+
+      const layer = Layer.effect(
+        DesktopQuicTunnel,
+        makeDesktopQuicTunnel({ loadManager: () => fakeNative }),
+      ).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(HostProcess.Environment, {}),
+            Layer.succeed(HostProcess.Platform, "linux"),
+            Layer.succeed(HostProcess.Architecture, "x64"),
+            Layer.succeed(ElectronPowerMonitor.ElectronPowerMonitor, makeTestPowerMonitor()),
+          ),
+        ),
+      );
+
+      const received: Array<unknown> = [];
+      const streamId = yield* Effect.gen(function* () {
+        const quic = yield* DesktopQuicTunnel;
+        yield* quic.subscribeRpcStreamEvents((event) => {
+          received.push(event);
+        });
+        const id = yield* quic.openRpcStream({
+          tunnelKey: "papa:3773:fp",
+          lane: "rpc-actions",
+          path: "/api/rpc/quic?orchestrationProtocol=2",
+          headers: { authorization: "Bearer tok" },
+          body: '{"_tag":"Request"}\n',
+        });
+        nativeCallback?.(JSON.stringify({ kind: "open", streamId: id, status: 200 }));
+        nativeCallback?.(JSON.stringify({ kind: "data", streamId: id, data: '{"ok":true}\n' }));
+        nativeCallback?.(JSON.stringify({ kind: "end", streamId: id }));
+        yield* quic.closeRpcStream(id);
+        return id;
+      }).pipe(Effect.provide(layer), Effect.scoped);
+
+      expect(streamId).toBe(42);
+      expect(openedPayloads).toHaveLength(1);
+      expect(openedPayloads[0]?.lane).toBe("rpc-actions");
+      expect(closedIds).toEqual([42]);
+      expect(received).toEqual([
+        { kind: "open", streamId: 42, status: 200 },
+        { kind: "data", streamId: 42, data: '{"ok":true}\n' },
+        { kind: "end", streamId: 42 },
+      ]);
+    }),
   );
 });

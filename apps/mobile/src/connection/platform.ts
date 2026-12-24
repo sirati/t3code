@@ -26,9 +26,13 @@ import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
 import { mobileApplicationActiveWakeup } from "./app-state-wakeups";
 import {
+  closeMobileQuicRpcStream,
   ensureMobileQuicTunnel,
   isMobileQuicAvailable,
+  isMobileQuicRpcSupported,
   migrateMobileQuicTunnels,
+  openMobileQuicRpcStream,
+  subscribeMobileQuicRpcEvents,
 } from "../native/quicTunnel";
 import { createMobileQuicTunnelGateway } from "./quicGateway";
 import * as EnvironmentOwnedDataCleanup from "./environment-owned-data-cleanup";
@@ -191,6 +195,21 @@ const layerCapabilities = Layer.effectContext(
           platformOs: Platform.OS,
         }),
       ),
+      Context.add(ClientCapabilities.QuicRpcTransport, {
+        available: isMobileQuicRpcSupported(),
+        openStream: (request) =>
+          Effect.tryPromise({
+            try: () => openMobileQuicRpcStream(request),
+            catch: (cause) =>
+              new ClientCapabilities.QuicRpcTransportError({
+                message:
+                  cause instanceof Error ? cause.message : "Failed to open mobile QUIC RPC stream.",
+                cause,
+              }),
+          }),
+        closeStream: (streamId) => Effect.sync(() => closeMobileQuicRpcStream(streamId)),
+        subscribeEvents: subscribeMobileQuicRpcEvents,
+      }),
     );
   }),
 );

@@ -521,6 +521,7 @@ const layerCapabilities = Layer.effectContext(
     });
 
     const quicGateway = createDesktopQuicTunnelGateway();
+    const quicRpcTransport = createDesktopQuicRpcTransport();
 
     return Context.make(ClientCapabilities.CloudSession, cloudSession).pipe(
       Context.add(ClientCapabilities.AnalyticsDevice, analyticsDevice),
@@ -529,6 +530,7 @@ const layerCapabilities = Layer.effectContext(
       Context.add(ClientCapabilities.ClientPresentation, presentation),
       Context.add(ClientCapabilities.SshEnvironmentGateway, ssh),
       Context.add(ClientCapabilities.QuicTunnelGateway, quicGateway),
+      Context.add(ClientCapabilities.QuicRpcTransport, quicRpcTransport),
     );
   }),
 );
@@ -549,6 +551,55 @@ export interface DesktopQuicGatewayDependencies {
   readonly getBridge?: () => DesktopBridge | undefined;
   readonly storage?: Pick<Storage, "getItem" | "setItem"> | null;
   readonly httpLayer?: Layer.Layer<HttpClient.HttpClient>;
+}
+
+export function createDesktopQuicRpcTransport(
+  getBridge: () => DesktopBridge | undefined = () => window.desktopBridge,
+): ClientCapabilities.QuicRpcTransportService {
+  const quic = getBridge()?.quic;
+  const openRpcStream = quic?.openRpcStream;
+  const closeRpcStream = quic?.closeRpcStream;
+  const onRpcStreamEvent = quic?.onRpcStreamEvent;
+  if (
+    openRpcStream === undefined ||
+    closeRpcStream === undefined ||
+    onRpcStreamEvent === undefined
+  ) {
+    return {
+      available: false,
+      openStream: () =>
+        Effect.fail(
+          new ClientCapabilities.QuicRpcTransportError({
+            message: "Desktop QUIC RPC stream bridge is unavailable.",
+          }),
+        ),
+      closeStream: () => Effect.void,
+      subscribeEvents: () => () => {},
+    };
+  }
+  return {
+    available: true,
+    openStream: (request) =>
+      Effect.tryPromise({
+        try: () => openRpcStream(request),
+        catch: (cause) =>
+          new ClientCapabilities.QuicRpcTransportError({
+            message:
+              cause instanceof Error ? cause.message : `Failed to open desktop QUIC RPC stream.`,
+            cause,
+          }),
+      }),
+    closeStream: (streamId) =>
+      Effect.tryPromise({
+        try: () => closeRpcStream(streamId),
+        catch: () => undefined,
+      }).pipe(Effect.ignore),
+    subscribeEvents: (listener) => onRpcStreamEvent(listener),
+  };
+}
+
+function desktopQuicTunnelKey(remoteHost: string, cap: QuicTransportCapability): string {
+  return `${remoteHost.trim().toLowerCase()}:${cap.port}:${cap.fingerprintSha256.trim().toLowerCase()}`;
 }
 
 export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependencies) {
@@ -584,6 +635,9 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
             fingerprintSha256: entry.fingerprintSha256,
             alpn: entry.alpn,
             adaptiveRedundancy: entry.adaptiveRedundancy !== false,
+            ...(typeof entry.quicRpcStreams === "boolean"
+              ? { quicRpcStreams: entry.quicRpcStreams }
+              : {}),
           });
         }
       }
@@ -603,7 +657,10 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
   const rememberedQuicCapabilities = readPersistedQuicPins();
   const inFlightPinRefreshes = new Set<string>();
   const sameQuicPin = (a: QuicTransportCapability, b: QuicTransportCapability) =>
-    a.port === b.port && a.fingerprintSha256 === b.fingerprintSha256 && a.alpn === b.alpn;
+    a.port === b.port &&
+    a.fingerprintSha256 === b.fingerprintSha256 &&
+    a.alpn === b.alpn &&
+    a.quicRpcStreams === b.quicRpcStreams;
   // Re-read the server's advertised QUIC capability over the active, fingerprint-pinned QUIC
   // tunnel (never raw TCP) and update the stored pin. A changed pin takes effect on the next
   // resolve while the live tunnel keeps running.
@@ -675,7 +732,7 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
             }),
           catch: () => null,
         }).pipe(Effect.orElseSucceed(() => null));
-      return { dialWithCapability };
+      return { remoteHost, dialWithCapability };
     },
   );
 
@@ -701,6 +758,8 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
       return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
         httpBaseUrl: direct.localHttpBaseUrl,
         wsBaseUrl: direct.localWsBaseUrl,
+        tunnelKey: direct.tunnelKey ?? desktopQuicTunnelKey(ctx.remoteHost, savedPin),
+        ...(savedPin.quicRpcStreams === true ? { quicRpcStreams: true } : {}),
       });
     }),
     resolve: Effect.fn("web.connectionPlatform.quic.resolve")(function* (input: {
@@ -726,6 +785,8 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
           return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
             httpBaseUrl: direct.localHttpBaseUrl,
             wsBaseUrl: direct.localWsBaseUrl,
+            tunnelKey: direct.tunnelKey ?? desktopQuicTunnelKey(ctx.remoteHost, savedPin),
+            ...(savedPin.quicRpcStreams === true ? { quicRpcStreams: true } : {}),
           });
         }
       }
@@ -762,6 +823,8 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
       return Option.some<ClientCapabilities.QuicTunneledEndpoint>({
         httpBaseUrl: ensured.localHttpBaseUrl,
         wsBaseUrl: ensured.localWsBaseUrl,
+        tunnelKey: ensured.tunnelKey ?? desktopQuicTunnelKey(ctx.remoteHost, advertised),
+        ...(advertised.quicRpcStreams === true ? { quicRpcStreams: true } : {}),
       });
     }),
   };

@@ -7,6 +7,7 @@ import {
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  QUIC_RPC_STREAM_PATH,
   T3_QUIC_BULK_ACTIVE_HEADER,
   T3_TRANSPORT_CLASS_HEADER,
   classifyBulkCompressionForMime,
@@ -649,6 +650,9 @@ function isImplicitBulkHttpPath(rawUrl: string): boolean {
 export const layerHttpCompression = HttpRouter.middleware(
   (httpEffect) =>
     Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
+      if ((request.url.split("?", 1)[0] ?? "") === QUIC_RPC_STREAM_PATH) {
+        return httpEffect;
+      }
       if (request.headers[T3_QUIC_BULK_ACTIVE_HEADER] !== "1") {
         return withEnhancedHttpCompression(httpEffect);
       }

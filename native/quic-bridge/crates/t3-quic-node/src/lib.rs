@@ -3,10 +3,12 @@
 
 use std::sync::{Arc, OnceLock};
 
+use napi::bindgen_prelude::Function;
+use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use t3_quic_core::client::{
-    DirectFileDownloadRequest, DirectFileUploadRequest, QuicClientManager, TunnelBulkBatchRequest,
-    TunnelEnsureRequest,
+    DirectFileDownloadRequest, DirectFileUploadRequest, QuicClientManager,
+    QuicRpcStreamOpenRequest, TunnelBulkBatchRequest, TunnelEnsureRequest,
 };
 use t3_quic_core::redundancy::RedundancyMode;
 
@@ -91,6 +93,39 @@ impl QuicTunnelManager {
     #[napi]
     pub fn close_all_tunnels(&self) {
         self.manager.close_all();
+    }
+
+    #[napi]
+    pub fn set_rpc_event_callback(&self, callback: Function<'_, String, ()>) -> napi::Result<()> {
+        let tsfn: ThreadsafeFunction<String, (), String, napi::Status, false> =
+            callback.build_threadsafe_function().build()?;
+        self.manager.set_rpc_event_callback(Some(Arc::new(move |event| {
+            if let Ok(json) = serde_json::to_string(&event) {
+                let _ = tsfn.call(json, ThreadsafeFunctionCallMode::NonBlocking);
+            }
+        })));
+        Ok(())
+    }
+
+    #[napi]
+    pub async fn open_rpc_stream(&self, request_json: String) -> napi::Result<f64> {
+        let req: QuicRpcStreamOpenRequest = serde_json::from_str(&request_json)
+            .map_err(|e| napi::Error::from_reason(format!("invalid QUIC RPC stream request: {e}")))?;
+        let manager = Arc::clone(&self.manager);
+        let rt = runtime()?;
+        let stream_id = rt
+            .spawn(async move { manager.open_rpc_stream(req).await })
+            .await
+            .map_err(|e| napi::Error::from_reason(format!("QUIC RPC stream task error: {e}")))?
+            .map_err(napi::Error::from_reason)?;
+        Ok(stream_id as f64)
+    }
+
+    #[napi]
+    pub fn close_rpc_stream(&self, stream_id: f64) {
+        if stream_id.is_finite() && stream_id >= 0.0 {
+            self.manager.close_rpc_stream(stream_id as u64);
+        }
     }
 
     #[napi]

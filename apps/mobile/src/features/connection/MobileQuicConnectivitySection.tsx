@@ -1,11 +1,14 @@
 import { connectionRoutes } from "@t3tools/client-runtime/connection";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
-import type {
-  DesktopQuicTelemetrySample,
-  DesktopQuicTunnelStatus,
-  EnvironmentId,
-  QuicRedundancyMode,
-  QuicTransportClass,
+import {
+  QUIC_RPC_LANE_PRIORITIES,
+  QUIC_RPC_LANES,
+  type DesktopQuicTelemetrySample,
+  type DesktopQuicTunnelStatus,
+  type EnvironmentId,
+  type QuicRedundancyMode,
+  type QuicRpcLane,
+  type QuicTransportClass,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
@@ -396,6 +399,25 @@ function MobileTelemetryGraph({
 
 const REDUNDANCY_MODES: ReadonlyArray<QuicRedundancyMode> = ["auto", "1", "2", "3", "off"];
 
+function mobileRpcLaneLabel(lane: QuicRpcLane, gt: ReturnType<typeof useGT>): string {
+  switch (lane) {
+    case "rpc-actions":
+      return gt`Actions`;
+    case "rpc-config":
+      return gt`Config`;
+    case "rpc-shell":
+      return gt`Shell`;
+    case "rpc-thread":
+      return gt`Threads`;
+    case "rpc-terminal":
+      return gt`Terminal`;
+    case "rpc-reads":
+      return gt`Reads`;
+    case "rpc-telemetry":
+      return gt`Telemetry`;
+  }
+}
+
 export function MobileQuicConnectivitySection({
   environmentId,
 }: {
@@ -591,6 +613,37 @@ export function MobileQuicConnectivitySection({
               </View>
 
               <MobileTelemetryGraph samples={tunnel.history5m ?? []} mode={chartMode} />
+
+              {tunnel.rpcLaneStreams !== undefined && !legacy ? (
+                <View className="gap-1.5 rounded-xl border border-border bg-background/50 px-3 py-2.5">
+                  <Text className="text-xs font-t3-medium text-foreground">
+                    <T>Logical QUIC RPC streams</T>
+                  </Text>
+                  <View className="flex-row flex-wrap gap-1.5">
+                    {QUIC_RPC_LANES.map((lane, idx) => {
+                      const count = tunnel.rpcLaneStreams?.[idx] ?? 0;
+                      const activeCount = tunnel.rpcLaneActiveStreams?.[idx] ?? 0;
+                      const laneBytes = tunnel.rpcLaneBytes?.[idx] ?? 0;
+                      const priority = QUIC_RPC_LANE_PRIORITIES[lane];
+                      return (
+                        <View
+                          key={lane}
+                          className="min-w-[30%] flex-1 rounded-lg border border-border/60 bg-background/60 px-2 py-1.5"
+                        >
+                          <Text className="text-xs font-t3-medium text-foreground">
+                            {`${mobileRpcLaneLabel(lane, gt)} P${priority}`}
+                          </Text>
+                          <Text className="text-xs text-foreground-muted">
+                            {activeCount > 0
+                              ? gt`${{ active: activeCount }}/${{ total: count }} · ${{ size: formatBytes(laneBytes) }}`
+                              : gt`${{ count }} · ${{ size: formatBytes(laneBytes) }}`}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
             </>
           ) : (
             <Text className="text-xs text-foreground-muted">

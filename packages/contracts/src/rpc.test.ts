@@ -4,6 +4,12 @@ import * as Schema from "effect/Schema";
 
 import { AssetCreateUrlResult, AttachmentCreateUploadUrlResult } from "./assets.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
+import {
+  classifyRpcLane,
+  QUIC_RPC_LANE_PRIORITIES,
+  QUIC_RPC_LANES,
+  RPC_LANE_BY_METHOD,
+} from "./quicTransport.ts";
 import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
 
 describe("WebSocket RPC contracts", () => {
@@ -78,5 +84,33 @@ describe("WebSocket RPC contracts", () => {
 
     expect(Exit.isSuccess(decode({ ...request, path: null }))).toBe(true);
     expect(Exit.isFailure(decode({ ...request, path: "/repo/.git/hooks" }))).toBe(true);
+  });
+
+  it("explicitly classifies every method in WsRpcGroup onto a logical QUIC RPC lane", () => {
+    const allTags = Array.from(WsRpcGroup.requests.keys());
+    const missing = allTags.filter((tag) => RPC_LANE_BY_METHOD[tag] === undefined);
+    expect(missing).toEqual([]);
+
+    for (const tag of allTags) {
+      const lane = classifyRpcLane(tag);
+      expect(QUIC_RPC_LANES).toContain(lane);
+      expect(QUIC_RPC_LANE_PRIORITIES[lane]).toBeGreaterThan(0);
+    }
+
+    // Spot-check critical priority separation invariants.
+    expect(classifyRpcLane(ORCHESTRATION_V2_WS_METHODS.dispatchCommand)).toBe("rpc-actions");
+    expect(classifyRpcLane(WS_METHODS.serverProbe)).toBe("rpc-actions");
+    expect(classifyRpcLane(WS_METHODS.subscribeServerConfig)).toBe("rpc-config");
+    expect(classifyRpcLane(ORCHESTRATION_V2_WS_METHODS.subscribeShell)).toBe("rpc-shell");
+    expect(classifyRpcLane(ORCHESTRATION_V2_WS_METHODS.subscribeThread)).toBe("rpc-thread");
+    expect(classifyRpcLane(WS_METHODS.terminalAttach)).toBe("rpc-terminal");
+    expect(classifyRpcLane(WS_METHODS.terminalWrite)).toBe("rpc-terminal");
+    expect(classifyRpcLane(ORCHESTRATION_V2_WS_METHODS.getThreadProjection)).toBe("rpc-reads");
+    expect(classifyRpcLane(WS_METHODS.subscribeResourceTelemetry)).toBe("rpc-telemetry");
+
+    // Fallback classification for future methods.
+    expect(classifyRpcLane("future.unknownRead")).toBe("rpc-reads");
+    expect(classifyRpcLane("subscribeFutureThing")).toBe("rpc-telemetry");
+    expect(classifyRpcLane("future.subscribe")).toBe("rpc-telemetry");
   });
 });

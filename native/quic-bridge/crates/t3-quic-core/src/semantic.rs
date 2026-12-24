@@ -12,9 +12,111 @@ pub const HEADER_TRANSPORT_CLASS: &str = "x-t3-transport-class";
 pub const HEADER_BULK_PRIORITY: &str = "x-t3-bulk-priority";
 pub const HEADER_BULK_COMPRESSION: &str = "x-t3-bulk-compression";
 pub const HEADER_QUIC_BULK_ACTIVE: &str = "x-t3-quic-bulk";
+pub const HEADER_RPC_LANE: &str = "x-t3-rpc-lane";
 
 /// Number of [`TransportClass`] variants; per-class arrays are indexed by `to_wire_byte()`.
 pub const TRANSPORT_CLASS_COUNT: usize = 7;
+
+/// Number of [`RpcLane`] variants; per-lane arrays are indexed by `to_wire_byte()`.
+pub const RPC_LANE_COUNT: usize = 7;
+
+/// Logical RPC lanes carried on independent QUIC bidirectional streams (`STREAM_KIND_RPC_STREAM`)
+/// with RFC 9218 / Quinn priority isolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RpcLane {
+    RpcActions,
+    RpcConfig,
+    RpcShell,
+    RpcThread,
+    RpcTerminal,
+    #[default]
+    RpcReads,
+    RpcTelemetry,
+}
+
+impl RpcLane {
+    pub const ALL: [Self; RPC_LANE_COUNT] = [
+        Self::RpcActions,
+        Self::RpcConfig,
+        Self::RpcShell,
+        Self::RpcThread,
+        Self::RpcTerminal,
+        Self::RpcReads,
+        Self::RpcTelemetry,
+    ];
+
+    pub fn to_wire_byte(self) -> u8 {
+        match self {
+            Self::RpcActions => 0,
+            Self::RpcConfig => 1,
+            Self::RpcShell => 2,
+            Self::RpcThread => 3,
+            Self::RpcTerminal => 4,
+            Self::RpcReads => 5,
+            Self::RpcTelemetry => 6,
+        }
+    }
+
+    pub fn from_wire_byte(b: u8) -> Self {
+        match b {
+            0 => Self::RpcActions,
+            1 => Self::RpcConfig,
+            2 => Self::RpcShell,
+            3 => Self::RpcThread,
+            4 => Self::RpcTerminal,
+            5 => Self::RpcReads,
+            6 => Self::RpcTelemetry,
+            _ => Self::RpcReads,
+        }
+    }
+
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rpc-actions" => Some(Self::RpcActions),
+            "rpc-config" => Some(Self::RpcConfig),
+            "rpc-shell" => Some(Self::RpcShell),
+            "rpc-thread" => Some(Self::RpcThread),
+            "rpc-terminal" => Some(Self::RpcTerminal),
+            "rpc-reads" => Some(Self::RpcReads),
+            "rpc-telemetry" => Some(Self::RpcTelemetry),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RpcActions => "rpc-actions",
+            Self::RpcConfig => "rpc-config",
+            Self::RpcShell => "rpc-shell",
+            Self::RpcThread => "rpc-thread",
+            Self::RpcTerminal => "rpc-terminal",
+            Self::RpcReads => "rpc-reads",
+            Self::RpcTelemetry => "rpc-telemetry",
+        }
+    }
+
+    /// Quinn stream send priority (`higher = scheduled first` in RFC 9218 / Quinn).
+    pub fn quic_stream_priority(self) -> i32 {
+        match self {
+            Self::RpcActions => 115,
+            Self::RpcConfig => 100,
+            Self::RpcShell => 95,
+            Self::RpcThread => 90,
+            Self::RpcTerminal => 85,
+            Self::RpcReads => 60,
+            Self::RpcTelemetry => 35,
+        }
+    }
+
+    /// Aggregate traffic class bucket for throughput graphs and total byte counters.
+    pub fn to_transport_class(self) -> TransportClass {
+        match self {
+            Self::RpcTerminal => TransportClass::Terminal,
+            _ => TransportClass::Control,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -271,6 +373,12 @@ pub struct SemanticMetricsSnapshot {
     pub bytes_preview_tunnel: u64,
     pub bytes_bulk_snapshot: u64,
     pub bytes_bulk_file: u64,
+    /// Per-RPC-lane total streams opened, indexed by `RpcLane::to_wire_byte()`.
+    pub rpc_lane_streams: [u64; RPC_LANE_COUNT],
+    /// Per-RPC-lane total application bytes (up + down), indexed by `RpcLane::to_wire_byte()`.
+    pub rpc_lane_bytes: [u64; RPC_LANE_COUNT],
+    /// Per-RPC-lane currently active streams, indexed by `RpcLane::to_wire_byte()`.
+    pub rpc_lane_active_streams: [u64; RPC_LANE_COUNT],
 }
 
 impl SemanticMetricsSnapshot {
@@ -299,6 +407,9 @@ pub struct SemanticMetricsAtomic {
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
     class_bytes: [AtomicU64; TRANSPORT_CLASS_COUNT],
+    rpc_lane_streams: [AtomicU64; RPC_LANE_COUNT],
+    rpc_lane_bytes: [AtomicU64; RPC_LANE_COUNT],
+    rpc_lane_active_streams: [AtomicU64; RPC_LANE_COUNT],
 }
 
 impl SemanticMetricsAtomic {
@@ -343,10 +454,52 @@ impl SemanticMetricsAtomic {
         }
     }
 
+    pub fn record_rpc_stream_open(&self, lane: RpcLane) {
+        let idx = usize::from(lane.to_wire_byte());
+        self.rpc_lane_streams[idx].fetch_add(1, Ordering::Relaxed);
+        self.rpc_lane_active_streams[idx].fetch_add(1, Ordering::Relaxed);
+        self.record_stream(lane.to_transport_class());
+    }
+
+    pub fn record_rpc_stream_close(&self, lane: RpcLane) {
+        let idx = usize::from(lane.to_wire_byte());
+        let counter = &self.rpc_lane_active_streams[idx];
+        let mut current = counter.load(Ordering::Relaxed);
+        while current > 0 {
+            match counter.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub fn record_rpc_bytes(&self, lane: RpcLane, up: u64, down: u64) {
+        let total = up + down;
+        if total == 0 {
+            return;
+        }
+        let idx = usize::from(lane.to_wire_byte());
+        self.rpc_lane_bytes[idx].fetch_add(total, Ordering::Relaxed);
+        self.record_bytes(lane.to_transport_class(), up, down);
+    }
+
     pub fn snapshot(&self) -> SemanticMetricsSnapshot {
         let class = |c: TransportClass| {
             self.class_bytes[usize::from(c.to_wire_byte())].load(Ordering::Relaxed)
         };
+        let mut rpc_lane_streams = [0u64; RPC_LANE_COUNT];
+        let mut rpc_lane_bytes = [0u64; RPC_LANE_COUNT];
+        let mut rpc_lane_active_streams = [0u64; RPC_LANE_COUNT];
+        for i in 0..RPC_LANE_COUNT {
+            rpc_lane_streams[i] = self.rpc_lane_streams[i].load(Ordering::Relaxed);
+            rpc_lane_bytes[i] = self.rpc_lane_bytes[i].load(Ordering::Relaxed);
+            rpc_lane_active_streams[i] = self.rpc_lane_active_streams[i].load(Ordering::Relaxed);
+        }
         SemanticMetricsSnapshot {
             bytes_up: self.bytes_up.load(Ordering::Relaxed),
             bytes_down: self.bytes_down.load(Ordering::Relaxed),
@@ -363,6 +516,9 @@ impl SemanticMetricsAtomic {
             streams_realtime_media: self.streams_realtime_media.load(Ordering::Relaxed),
             streams_preview_tunnel: self.streams_preview_tunnel.load(Ordering::Relaxed),
             direct_fallback_connections: self.direct_fallback_connections.load(Ordering::Relaxed),
+            rpc_lane_streams,
+            rpc_lane_bytes,
+            rpc_lane_active_streams,
         }
     }
 }

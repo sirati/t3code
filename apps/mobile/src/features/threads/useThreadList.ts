@@ -154,8 +154,12 @@ function visibleReorderEnvironmentIdsForMask(
 function observeInbox(
   threads: Parameters<typeof threadListInboxReturns.observe>[0],
   _expiredGraceVersion: number,
+  exitGraceMs?: number,
 ) {
-  return threadListInboxReturns.observe(threads);
+  return threadListInboxReturns.observe(
+    threads,
+    exitGraceMs === undefined ? undefined : { exitGraceMs },
+  );
 }
 
 /**
@@ -225,10 +229,15 @@ export function useThreadList(input: {
     threadListInboxReturns.subscribe,
     threadListInboxReturns.getSnapshot,
   );
+  const inboxExitGraceMs = input.mailboxMode === true ? 0 : undefined;
   const inbox = useMemo(
     () =>
-      observeInbox(workingShelfEnabled && projectFolders === null ? threads : null, inboxVersion),
-    [threads, workingShelfEnabled, projectFolders, inboxVersion],
+      observeInbox(
+        workingShelfEnabled && projectFolders === null ? threads : null,
+        inboxVersion,
+        inboxExitGraceMs,
+      ),
+    [threads, workingShelfEnabled, projectFolders, inboxVersion, inboxExitGraceMs],
   );
   // Section order does not depend on reorder permissions, so host readiness updates skip re-sorting.
   const orderedReorderSections = useMemo(

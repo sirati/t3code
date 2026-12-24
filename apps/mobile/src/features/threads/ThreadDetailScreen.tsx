@@ -13,6 +13,7 @@ import {
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import * as DateTime from "effect/DateTime";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
@@ -197,6 +198,7 @@ import {
   environmentThreadDetails,
   environmentThreadShells,
   threadEnvironment,
+  threadFamilies,
 } from "../../state/threads";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { threadStreamHaptics } from "./threadStreamHaptics";
@@ -450,6 +452,18 @@ const wakeAwareVisitShell = Atom.family((key: string) => {
   return Atom.make((get) => {
     const shell = get(environmentThreadShells.threadShellAtom(ref));
     if (shell === null) return null;
+    // Read the server-confirmed visit watermark so unconfirmed optimistic visits cannot mark themselves accepted.
+    const confirmedThread = get(threadFamilies.snapshotAtom(ref.environmentId))?.threads.find(
+      (candidate) => candidate.id === ref.threadId,
+    );
+    const confirmedLastVisitedAt =
+      confirmedThread === undefined
+        ? shell.lastVisitedAt
+        : confirmedThread.lastVisitedAt === undefined
+          ? undefined
+          : confirmedThread.lastVisitedAt === null
+            ? null
+            : DateTime.formatIso(confirmedThread.lastVisitedAt);
     const nowMs = Date.now();
     const wokeAt = threadWokeAt(shell, { now: new Date(nowMs).toISOString() });
     const wakeAtMs = shell.snoozedUntil == null ? NaN : Date.parse(shell.snoozedUntil);
@@ -460,7 +474,7 @@ const wakeAwareVisitShell = Atom.family((key: string) => {
       );
       get.addFinalizer(() => clearTimeout(timer));
     }
-    return { ...shell, wokeAt };
+    return { ...shell, lastVisitedAt: confirmedLastVisitedAt, wokeAt };
   }).pipe(Atom.withLabel(`mobile-thread-visit-shell:${key}`));
 });
 
@@ -1646,7 +1660,7 @@ function ThreadDetailBody(
           }
         : undefined;
     const mailboxAdvance =
-      !props.draftMode && isMailboxMode
+      !props.draftMode && isMailboxMode && props.connectionStateLabel === "connected"
         ? planMobileMailboxAdvance({
             environmentId: props.environmentId,
             threadId: props.selectedThread.id,

@@ -264,7 +264,7 @@ import {
 import { rememberCopiedComposerAttachments } from "~/lib/copiedComposerAttachments";
 import { useThreadContextDrop, threadContextDropTargetProps } from "./threadContextDrag";
 import { droppedThreadContextRecord } from "./threadContextDrop.logic";
-import { readThreadShell } from "~/state/entities";
+import { readEnvironmentServerConfigLoaded, readThreadShell } from "~/state/entities";
 import { useLinkedEnvironments } from "~/state/peerLinks";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import type {
@@ -418,10 +418,11 @@ import { composerCommandKeyHandler } from "./composerCommandKey";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
 import { useThreadViews } from "../../hooks/useThreadViews";
+import { isWebEnvironmentConnectedForMailbox } from "../../state/threadViews";
 import { useMarkThreadVisited } from "../../hooks/useThreadActions";
 import { planAdvanceToNextMailboxThread } from "../../advanceToNextThread";
-import { useUiStateStore } from "../../uiStateStore";
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import { threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
 import { environmentThreadDetails } from "../../state/threads";
 import {
   findLastUserMessageAnchor,
@@ -3376,7 +3377,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           ),
         }))
       : null;
-    deferThreadInMailbox(
+    const applied = deferThreadInMailbox(
       {
         environmentId: routeThreadRef.environmentId,
         id: routeThreadRef.threadId,
@@ -3391,26 +3392,53 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           }
         : undefined,
     );
-    advanceMailboxFromComposer();
+    if (applied) {
+      advanceMailboxFromComposer();
+    }
   };
 
   const handleMailboxMarkRead = () => {
+    if (
+      readEnvironmentServerConfigLoaded(routeThreadRef.environmentId) &&
+      !isWebEnvironmentConnectedForMailbox(routeThreadRef.environmentId)
+    ) {
+      return;
+    }
     const nowIso = new Date().toISOString();
+    const shell = readThreadShell(routeThreadRef);
+    // Advance past any server-stamped completion or snooze wake so client/server clock skew never leaves the row unread.
+    const candidates = [
+      nowIso,
+      shell?.updatedAt,
+      shell?.latestRun?.completedAt,
+      shell ? threadWokeAt(shell, { now: nowIso }) : null,
+    ];
+    let visitedAt = nowIso;
+    let visitedAtMs = Date.parse(nowIso);
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const ms = Date.parse(candidate);
+      if (Number.isFinite(ms) && ms > visitedAtMs) {
+        visitedAt = candidate;
+        visitedAtMs = ms;
+      }
+    }
     const threadKey = scopedThreadKey(routeThreadRef);
-    markThreadVisited(routeThreadRef, nowIso);
-    useUiStateStore.getState().markThreadVisited(threadKey, nowIso);
+    markThreadVisited(routeThreadRef, visitedAt);
     clearThreadDeferral(threadKey);
     advanceMailboxFromComposer();
   };
 
   const handleMailboxSnooze4h = () => {
     const shell = readThreadShell(routeThreadRef);
-    snoozeThreadInMailbox(activeView.id, {
+    const applied = snoozeThreadInMailbox(activeView.id, {
       environmentId: routeThreadRef.environmentId,
       id: routeThreadRef.threadId,
       latestRun: shell?.latestRun ?? activeThread?.latestRun ?? null,
     });
-    advanceMailboxFromComposer();
+    if (applied) {
+      advanceMailboxFromComposer();
+    }
   };
   const onComposerCommandKey = (key: string, event: KeyboardEvent, isTaskItem?: boolean) => {
     if (key === "Escape" && composerSendHeld && !event.isComposing) {

@@ -22,12 +22,14 @@ import {
   type ThreadViewGroupChange,
 } from "@t3tools/client-runtime/state/thread-list";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { subjectEnvironmentIdsFromThreadKeys } from "@t3tools/client-runtime/state/optimistic-synced-settings";
 import { updateWorkspaceProfileInSettings } from "@t3tools/client-runtime/state/workspace-profiles";
 import {
   DEFAULT_THREAD_VIEW_ID,
   IsoDateTime,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
+  type EnvironmentId,
   type MailboxQueueDeferral,
   type ScopedThreadRef,
   type ThreadGroup,
@@ -52,6 +54,7 @@ import { mobilePreferencesAtom, saveMobilePreferences } from "./preferences";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { useAtomCommand } from "./use-atom-command";
 import {
+  __resetMobileWorkspacesOptimisticOverlayForTests,
   isMobileMultiWorkspaceMode,
   isMobileMultiWorkspaceModeAtom,
   persistMobileWorkspacesToConnectedEnvironments,
@@ -192,6 +195,7 @@ export function installMobileThreadViewsSync(): () => void {
 
 export function __resetMobileThreadViewsSyncForTests(): void {
   threadViewsSync.resetForTests();
+  __resetMobileWorkspacesOptimisticOverlayForTests();
 }
 
 function readPersistedMobileThreadViewsState() {
@@ -206,10 +210,13 @@ export function readActiveMobileThreadView(): ThreadView {
   return resolveActiveThreadView(persistedViews, preferences.activeThreadViewId);
 }
 
-function persistMobileThreadViewsPatch(patch: {
-  readonly threadViews?: ReadonlyArray<ThreadView> | undefined;
-  readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
-}): void {
+function persistMobileThreadViewsPatch(
+  patch: {
+    readonly threadViews?: ReadonlyArray<ThreadView> | undefined;
+    readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+  },
+  options?: { readonly subjectEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined },
+): boolean {
   if (isMobileMultiWorkspaceMode()) {
     const synced = appAtomRegistry.get(syncedMobileWorkspacesStateAtom);
     const nowIso = IsoDateTime.make(new Date().toISOString());
@@ -232,25 +239,38 @@ function persistMobileThreadViewsPatch(patch: {
         updatedAt: nowIso,
       },
     );
-    persistMobileWorkspacesToConnectedEnvironments(updated.workspaces, nowIso);
-    return;
+    const targets = persistMobileWorkspacesToConnectedEnvironments(
+      updated.workspaces,
+      nowIso,
+      options,
+    );
+    if (targets.length > 0) {
+      return true;
+    }
+    return appAtomRegistry.get(environmentServerConfigsAtom).size === 0;
   }
-  threadViewsSync.persistPatch(patch);
+  return threadViewsSync.persistPatch(patch, options);
 }
 
-function persistMobileThreadViewsImperative(nextViews: ReadonlyArray<ThreadView>): void {
-  persistMobileThreadViewsPatch({ threadViews: nextViews });
+function persistMobileThreadViewsImperative(
+  nextViews: ReadonlyArray<ThreadView>,
+  options?: { readonly subjectEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined },
+): boolean {
+  return persistMobileThreadViewsPatch({ threadViews: nextViews }, options);
 }
 
 export function setMobileThreadGroupsImperative(
   viewId: string,
   changes: ReadonlyArray<ThreadViewGroupChange>,
-): void {
+): boolean {
   const { persistedViews } = readPersistedMobileThreadViewsState();
   const next = setThreadGroupsInView(persistedViews, viewId, changes);
-  if (next !== persistedViews) {
-    persistMobileThreadViewsImperative(next);
-  }
+  if (next === persistedViews) return false;
+  return persistMobileThreadViewsImperative(next, {
+    subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys(
+      changes.map((change) => change.threadKey),
+    ),
+  });
 }
 
 export function editMobileThreadGroupImperative(
@@ -258,12 +278,11 @@ export function editMobileThreadGroupImperative(
   groupId: string,
   nextGroup: ThreadGroup | null,
   loadedThreads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">>,
-): void {
+): boolean {
   const { persistedViews } = readPersistedMobileThreadViewsState();
   const next = editThreadGroupInView(persistedViews, viewId, groupId, nextGroup, loadedThreads);
-  if (next !== persistedViews) {
-    persistMobileThreadViewsImperative(next);
-  }
+  if (next === persistedViews) return false;
+  return persistMobileThreadViewsImperative(next);
 }
 
 export function useMobileThreadViews() {
@@ -278,9 +297,10 @@ export function useMobileThreadViews() {
   const views = resolveThreadViews(persistedViews);
   const activeView = resolveActiveThreadView(persistedViews, preferences.activeThreadViewId);
 
-  const persistViews = (nextViews: ReadonlyArray<ThreadView>) => {
-    persistMobileThreadViewsPatch({ threadViews: nextViews });
-  };
+  const persistViews = (
+    nextViews: ReadonlyArray<ThreadView>,
+    options?: { readonly subjectEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined },
+  ) => persistMobileThreadViewsPatch({ threadViews: nextViews }, options);
 
   return {
     views,
@@ -297,50 +317,59 @@ export function useMobileThreadViews() {
       });
     },
     saveView: (view: ThreadView) => {
-      persistViews(upsertThreadView(persistedViews, view));
+      return persistViews(upsertThreadView(persistedViews, view));
     },
     removeView: (viewId: string) => {
-      if (viewId === DEFAULT_THREAD_VIEW_ID) return;
-      persistViews(deleteThreadView(persistedViews, viewId));
-      if (activeView.id === viewId) {
+      if (viewId === DEFAULT_THREAD_VIEW_ID) return false;
+      const applied = persistViews(deleteThreadView(persistedViews, viewId));
+      if (applied && activeView.id === viewId) {
         void savePreferences({ activeThreadViewId: DEFAULT_THREAD_VIEW_ID });
       }
+      return applied;
     },
     setThreadHidden: (viewId: string, threadKey: string, hidden: boolean) => {
       const next = setThreadHiddenInView(persistedViews, viewId, threadKey, hidden);
-      if (next !== persistedViews) {
-        persistViews(next);
-      }
+      if (next === persistedViews) return false;
+      return persistViews(next, {
+        subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys([threadKey]),
+      });
     },
     setThreadsHidden: (viewId: string, threadKeys: ReadonlyArray<string>, hidden: boolean) => {
       const next = setThreadsHiddenInView(persistedViews, viewId, threadKeys, hidden);
-      if (next !== persistedViews) {
-        persistViews(next);
-      }
+      if (next === persistedViews) return false;
+      return persistViews(next, {
+        subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys(threadKeys),
+      });
     },
     setThreadPinned: (viewId: string, threadKey: string, pinned: boolean) => {
       const next = setThreadPinnedInView(persistedViews, viewId, threadKey, pinned);
-      if (next !== persistedViews) {
-        persistViews(next);
-      }
+      if (next === persistedViews) return false;
+      return persistViews(next, {
+        subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys([threadKey]),
+      });
     },
     setThreadsPinned: (viewId: string, threadKeys: ReadonlyArray<string>, pinned: boolean) => {
       const next = setThreadsPinnedInView(persistedViews, viewId, threadKeys, pinned);
-      if (next !== persistedViews) {
-        persistViews(next);
-      }
+      if (next === persistedViews) return false;
+      return persistViews(next, {
+        subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys(threadKeys),
+      });
     },
     reorderViewPinnedThreads: (viewId: string, orderedPinnedKeys: ReadonlyArray<string>) => {
       const next = reorderPinnedThreadsInView(persistedViews, viewId, orderedPinnedKeys);
-      if (next !== persistedViews) {
-        persistViews(next);
-      }
+      if (next === persistedViews) return false;
+      return persistViews(next, {
+        subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys(orderedPinnedKeys),
+      });
     },
     setThreadGroups: (viewId: string, changes: ReadonlyArray<ThreadViewGroupChange>) => {
       const next = setThreadGroupsInView(persistedViews, viewId, changes);
-      if (next !== persistedViews) {
-        persistViews(next);
-      }
+      if (next === persistedViews) return false;
+      return persistViews(next, {
+        subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys(
+          changes.map((change) => change.threadKey),
+        ),
+      });
     },
     editThreadGroup: (
       viewId: string,
@@ -349,9 +378,8 @@ export function useMobileThreadViews() {
       loadedThreads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">>,
     ) => {
       const next = editThreadGroupInView(persistedViews, viewId, groupId, nextGroup, loadedThreads);
-      if (next !== persistedViews) {
-        persistViews(next);
-      }
+      if (next === persistedViews) return false;
+      return persistViews(next);
     },
     deferThreadInMailbox: (
       thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
@@ -366,10 +394,13 @@ export function useMobileThreadViews() {
       );
       const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
       const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
-      persistMobileThreadViewsPatch({
-        mailboxQueueDeferrals: nextDeferrals,
-        ...(nextViews !== persistedViews ? { threadViews: nextViews } : {}),
-      });
+      return persistMobileThreadViewsPatch(
+        {
+          mailboxQueueDeferrals: nextDeferrals,
+          ...(nextViews !== persistedViews ? { threadViews: nextViews } : {}),
+        },
+        { subjectEnvironmentIds: [thread.environmentId] },
+      );
     },
     snoozeThreadInMailbox: (
       viewId: string,
@@ -384,20 +415,22 @@ export function useMobileThreadViews() {
         snoozedAt ?? new Date().toISOString(),
         durationMs,
       );
-      if (next !== persistedViews) {
-        persistViews(next);
-      }
+      if (next === persistedViews) return false;
+      return persistViews(next, { subjectEnvironmentIds: [thread.environmentId] });
     },
     clearThreadDeferral: (threadKey: string) => {
       const nextDeferrals = clearMailboxDeferral(mailboxQueueDeferrals, threadKey);
       const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
-      if (nextDeferrals === mailboxQueueDeferrals && nextViews === persistedViews) return;
-      persistMobileThreadViewsPatch({
-        ...(nextDeferrals !== mailboxQueueDeferrals
-          ? { mailboxQueueDeferrals: nextDeferrals }
-          : {}),
-        ...(nextViews !== persistedViews ? { threadViews: nextViews } : {}),
-      });
+      if (nextDeferrals === mailboxQueueDeferrals && nextViews === persistedViews) return false;
+      return persistMobileThreadViewsPatch(
+        {
+          ...(nextDeferrals !== mailboxQueueDeferrals
+            ? { mailboxQueueDeferrals: nextDeferrals }
+            : {}),
+          ...(nextViews !== persistedViews ? { threadViews: nextViews } : {}),
+        },
+        { subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys([threadKey]) },
+      );
     },
   };
 }

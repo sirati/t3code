@@ -52,6 +52,7 @@ export interface ThreadViewPopupMenuProps {
   readonly workspaces?: ReadonlyArray<T3WorkspaceProfile>;
   readonly activeWorkspace?: T3WorkspaceProfile;
   readonly onSelectWorkspace?: (workspaceId: T3WorkspaceProfileId) => void;
+  readonly onManageWorkspaces?: () => void;
   readonly anchor: ThreadViewPopupAnchor | null;
   readonly gestureActive: boolean;
   readonly initialPointer: PopupPoint | null;
@@ -453,11 +454,12 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
         </View>
 
         {showWorkspacesStrip ? (
-          <View className="border-t border-border-subtle px-2 py-1.5">
+          <View className="flex-row items-center gap-1.5 border-t border-border-subtle px-2 py-1.5">
             <ScrollView
               horizontal
               bounces={false}
               showsHorizontalScrollIndicator={false}
+              className="flex-1"
               contentContainerStyle={{ gap: 6 }}
             >
               {props.workspaces!.map((workspace) => {
@@ -492,6 +494,24 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
                 );
               })}
             </ScrollView>
+            {props.onManageWorkspaces ? (
+              <Pressable
+                testID="thread-view-popup-manage-workspaces"
+                accessibilityRole="button"
+                accessibilityLabel={gt`Manage workspaces`}
+                onPress={() => {
+                  props.onClose();
+                  props.onManageWorkspaces?.();
+                }}
+                className="size-7 items-center justify-center rounded-full border border-border-subtle bg-subtle"
+              >
+                <SymbolView
+                  name="gearshape"
+                  size={13}
+                  tintColorClassName="accent-foreground-muted"
+                />
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
       </View>

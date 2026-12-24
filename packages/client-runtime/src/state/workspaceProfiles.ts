@@ -8,6 +8,7 @@ import {
   normalizeThreadViews,
   normalizeWorkspaceProfiles,
   resolveWorkspaceProfile,
+  sanitizeWorkspaceProfileName,
   type EnvironmentId,
   type MailboxQueueDeferral,
   type ServerSettings,
@@ -576,6 +577,102 @@ export function resolveThreadOriginWorkspace(input: {
 /** Strictly `"Sent from <Name>"` without appending the word "workspace". */
 export function formatSentFromWorkspaceLabel(workspaceName: string, resolve: M = mSource): string {
   return resolve(msg`Sent from ${{ name: workspaceName }}`);
+}
+
+export type WorkspaceProfileNameValidationError = "required" | "duplicate";
+
+/** Validates a workspace name against non-empty and case-insensitive uniqueness constraints. */
+export function validateWorkspaceProfileName(
+  name: string,
+  existingWorkspaces: ReadonlyArray<Pick<T3WorkspaceProfile, "id" | "name">>,
+  editingWorkspaceId?: T3WorkspaceProfileId | null,
+): WorkspaceProfileNameValidationError | null {
+  const sanitized = sanitizeWorkspaceProfileName(name);
+  if (sanitized.length === 0) return "required";
+  const lower = sanitized.toLocaleLowerCase();
+  const duplicate = existingWorkspaces.some(
+    (workspace) =>
+      workspace.id !== editingWorkspaceId && workspace.name.trim().toLocaleLowerCase() === lower,
+  );
+  return duplicate ? "duplicate" : null;
+}
+
+/** Guards against deleting the last remaining workspace or a default workspace assigned to any environment. */
+export function canDeleteWorkspaceProfile(input: {
+  readonly workspaceId: T3WorkspaceProfileId;
+  readonly workspaces: ReadonlyArray<Pick<T3WorkspaceProfile, "id">>;
+  readonly defaultWorkspaceIds?:
+    | ReadonlySet<T3WorkspaceProfileId>
+    | ReadonlyArray<T3WorkspaceProfileId>
+    | undefined;
+}): boolean {
+  if (input.workspaces.length <= 1) return false;
+  if (!input.workspaces.some((workspace) => workspace.id === input.workspaceId)) return false;
+  if (input.defaultWorkspaceIds !== undefined) {
+    const blocked =
+      input.defaultWorkspaceIds instanceof Set
+        ? input.defaultWorkspaceIds
+        : new Set(input.defaultWorkspaceIds);
+    if (blocked.has(input.workspaceId)) return false;
+  }
+  return true;
+}
+
+export interface ThreadWorkspaceVisibilityEntry {
+  readonly id: T3WorkspaceProfileId;
+  readonly name: string;
+  readonly visible: boolean;
+  /** True when hiding this workspace would leave the thread visible in no workspaces. */
+  readonly disabled: boolean;
+}
+
+/**
+ * Builds the workspace visibility entries for a thread's "Show in workspace" menu.
+ * Returns an empty array when only one workspace exists.
+ */
+export function buildThreadWorkspaceVisibilityEntries(input: {
+  readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
+  readonly defaultWorkspaceId: T3WorkspaceProfileId;
+  readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
+  readonly archivedAt?: string | null | undefined;
+}): ReadonlyArray<ThreadWorkspaceVisibilityEntry> {
+  if (input.workspaces.length <= 1) return [];
+  const visibleIds = resolveThreadVisibleWorkspaceIds(input);
+  const visibleCount = visibleIds.size;
+  return input.workspaces.map((workspace) => {
+    const visible = visibleIds.has(workspace.id);
+    return {
+      id: workspace.id,
+      name: workspace.name,
+      visible,
+      disabled: visible && visibleCount <= 1,
+    };
+  });
+}
+
+/**
+ * Resolves the compact `"Sent from <Name>"` badge for a thread list row or search result.
+ * Shows only when multiple workspaces exist and either the thread originated in another workspace
+ * or (during search) is not visible in the active workspace.
+ */
+export function resolveThreadRowSentFromLabel(
+  input: {
+    readonly hasMultipleWorkspaces: boolean;
+    readonly activeWorkspaceId: T3WorkspaceProfileId;
+    readonly originWorkspace: {
+      readonly id: T3WorkspaceProfileId;
+      readonly name: string;
+    } | null;
+    readonly isVisibleInActiveWorkspace: boolean;
+    readonly searching: boolean;
+  },
+  resolve: M = mSource,
+): string | null {
+  if (!input.hasMultipleWorkspaces || !input.originWorkspace) return null;
+  const shouldShow = input.searching
+    ? !input.isVisibleInActiveWorkspace || input.originWorkspace.id !== input.activeWorkspaceId
+    : input.originWorkspace.id !== input.activeWorkspaceId;
+  return shouldShow ? formatSentFromWorkspaceLabel(input.originWorkspace.name, resolve) : null;
 }
 
 export function resolveOtherOwnerWorkspaceNames(input: {

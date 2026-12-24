@@ -20,6 +20,7 @@ import * as Dialog from "../../components/ui/Dialog";
 import { serverEnvironment } from "../../state/server";
 import { shellEnvironment } from "../../state/shell";
 import { useMobileThreadViews } from "../../state/threadViews";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import {
   readEnvironmentScope,
   useEnvironmentScope,
@@ -44,6 +45,7 @@ import {
   useThreadGitMenuDefinition,
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
+import { buildMobileShowInWorkspaceAppBarItem } from "./thread-workspace-menu";
 
 export function ThreadHeader(props: {
   readonly thread?: EnvironmentThreadShell;
@@ -72,6 +74,7 @@ export function ThreadHeader(props: {
   const thread = !denied && serverConfig ? props.thread : undefined;
   const triage = useThreadListActions();
   const { activeView: activeThreadView, setThreadPinned } = useMobileThreadViews();
+  const { getThreadWorkspaceEntries, setThreadVisibility } = useMobileWorkspaces();
   const activeViewPinningEnabled = isViewPinningEnabled(activeThreadView);
   const activeViewUsesDefaultPins = usesDefaultViewPins(activeThreadView);
   const [customFor, setCustomFor] = useState<string | null>(null);
@@ -155,6 +158,24 @@ export function ThreadHeader(props: {
             }
           : { title: gt({ context: "verb, thread action" })`Settle`, icon: "checkmark" };
     titleMenu.push({ id, ...action, onPress: () => void triage[id](thread) });
+    const showInWorkspaceItem = buildMobileShowInWorkspaceAppBarItem(
+      getThreadWorkspaceEntries(thread),
+      (entry) => {
+        void setThreadVisibility({
+          threadRef: { environmentId: thread.environmentId, threadId: thread.id },
+          workspaceId: entry.id,
+          visible: !entry.visible,
+        }).then((succeeded) => {
+          if (!succeeded) {
+            Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);
+          }
+        });
+      },
+      m,
+    );
+    if (showInWorkspaceItem !== null) {
+      titleMenu.push(showInWorkspaceItem);
+    }
   }
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });

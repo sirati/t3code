@@ -31,6 +31,7 @@ import { SymbolView } from "../../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { ThemedSwitch } from "../../../components/ui/ThemedSwitch";
 import { cn } from "../../../lib/cn";
+import { rootNavigationRef } from "../../../lib/rootNavigation";
 import { useProjects } from "../../../state/entities";
 import {
   closeThreadViewSwitcher,
@@ -40,6 +41,7 @@ import {
   useMobileThreadViews,
 } from "../../../state/threadViews";
 import { useMobileWorkspaces } from "../../../state/workspaceProfiles";
+import { openSettings } from "../../settings/settings-navigation";
 import { ThreadViewPopupMenu } from "./ThreadViewPopupMenu";
 
 export function ThreadViewSwitcherHost() {
@@ -62,6 +64,11 @@ function ThreadViewSwitcherOverlay() {
         workspaces={workspaces}
         activeWorkspace={activeWorkspace}
         onSelectWorkspace={selectWorkspace}
+        onManageWorkspaces={() => {
+          if (rootNavigationRef.isReady()) {
+            openSettings(rootNavigationRef, "SettingsWorkspaces");
+          }
+        }}
         anchor={switcherState.anchor}
         gestureActive={switcherState.gestureActive}
         initialPointer={switcherState.initialPointer}

@@ -69,6 +69,7 @@ import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { serverEnvironment } from "../../state/server";
 import { useWorkspaceEnvironments } from "../../state/workspace";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { ThreadSearchMatchExcerpt } from "../threads/thread-search-match";
@@ -248,6 +249,8 @@ export function CommandPalette(props: {
 }) {
   const navigation = useNavigation();
   const gt = useGT();
+  const m = useMessages();
+  const { getRowSentFromLabel } = useMobileWorkspaces();
   const selectTab = useSelectWorkspaceTab();
   const { themeVariables } = useAppearancePreferences();
   const selectDetail = useSelectWorkspaceDetail();
@@ -385,6 +388,13 @@ export function CommandPalette(props: {
         title: gt`Manage environments`,
         searchTerms: ["connections", "server", "remote"],
         run: () => openSettings(navigation, "SettingsEnvironments"),
+      },
+      {
+        key: "workspaces",
+        kind: "action",
+        title: gt`Workspaces`,
+        searchTerms: ["workspace", "profiles", "default workspace", "switch workspace"],
+        run: () => openSettings(navigation, "SettingsWorkspaces"),
       },
       {
         key: "scheduledTasks",
@@ -557,12 +567,13 @@ export function CommandPalette(props: {
       const project = projectByKey.get(scopedProjectKey(thread.environmentId, thread.projectId));
       const environment =
         savedConnectionsById[thread.environmentId]?.environmentLabel ?? thread.environmentId;
+      const sentFromLabel = getRowSentFromLabel(thread, true, m);
       return {
         key: scopedThreadKey(thread.environmentId, thread.id),
         kind: "thread",
         title: thread.title || gt`Untitled thread`,
         // First-strong isolates keep right-to-left names from reordering across the dot.
-        detail: [project?.title, environment]
+        detail: [project?.title, environment, sentFromLabel]
           .filter(Boolean)
           .map((label) => `\u2068${label}\u2069`)
           .join(" · "),
@@ -610,7 +621,9 @@ export function CommandPalette(props: {
     startTriage,
     threads,
     triageEnvironmentId,
+    getRowSentFromLabel,
     gt,
+    m,
   ]);
   const rankedMessageKeys = useMemo(() => {
     const subjectByKey = new Map(

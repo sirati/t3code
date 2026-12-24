@@ -40,7 +40,14 @@ import {
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import type { ThreadSelectionState } from "@t3tools/client-runtime/state/thread-selection";
-import { EnvironmentId, ProjectId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  type SidebarProjectGroupingMode,
+  type T3WorkspaceProfileId,
+} from "@t3tools/contracts";
+import * as Dialog from "../../components/ui/Dialog";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import { useAtomValue } from "@effect/atom-react";
 import {
   use,
@@ -528,6 +535,27 @@ export function HomeScreen(props: HomeScreenProps) {
     setThreadPinned: setThreadPinnedInView,
     setThreadsPinned: setThreadsPinnedInView,
   } = useMobileThreadViews();
+  const {
+    workspaces: mobileWorkspaces,
+    activeWorkspace: activeMobileWorkspace,
+    statesByEnvironment: workspaceStatesByEnvironment,
+    getThreadWorkspaceEntries,
+    getRowSentFromLabel,
+    setThreadVisibility,
+  } = useMobileWorkspaces();
+  const handleSetThreadWorkspaceVisibility = useStableCallback(
+    (targetThread: EnvironmentThreadShell, workspaceId: T3WorkspaceProfileId, visible: boolean) => {
+      void setThreadVisibility({
+        threadRef: { environmentId: targetThread.environmentId, threadId: targetThread.id },
+        workspaceId,
+        visible,
+      }).then((succeeded) => {
+        if (!succeeded) {
+          Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);
+        }
+      });
+    },
+  );
   const activeViewPinMode = resolveEffectivePinMode(activeThreadView);
   const activeViewPinningEnabled = isViewPinningEnabled(activeThreadView);
   const activeViewUsesDefaultPins = usesDefaultViewPins(activeThreadView);
@@ -1137,6 +1165,9 @@ export function HomeScreen(props: HomeScreenProps) {
             hidden,
           );
         }}
+        workspaceEntries={getThreadWorkspaceEntries(thread)}
+        onSetThreadWorkspaceVisibility={handleSetThreadWorkspaceVisibility}
+        sentFromLabel={getRowSentFromLabel(thread, hasSearchQuery, m)}
         onSetThreadAutoSettle={handleSetThreadAutoSettle}
         onMoveThread={handleMoveThread}
         onSwipeableClose={handleSwipeableClose}
@@ -1151,6 +1182,9 @@ export function HomeScreen(props: HomeScreenProps) {
   // extraData changes invalidate every visible row; keep reorder support on items and the snooze minute in rows to limit updates.
   const extraData = {
     activeThreadView,
+    mobileWorkspaces,
+    activeMobileWorkspace,
+    workspaceStatesByEnvironment,
     listedThreadGroups,
     snoozeMenuLocale,
     activeNewTask,

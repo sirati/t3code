@@ -1,0 +1,173 @@
+import {
+  formatSentFromWorkspaceLabel,
+  resolveThreadRowSentFromLabel,
+  type ThreadWorkspaceVisibilityEntry,
+} from "@t3tools/client-runtime/state/workspace-profiles";
+import { describe, expect, it, vi } from "vite-plus/test";
+
+import { buildHomeListFilterMenuItems } from "../home/home-list-filter-menu";
+import {
+  buildMobileShowInWorkspaceAppBarItem,
+  buildMobileShowInWorkspaceMenuAction,
+  parseShowInWorkspaceMenuEvent,
+  workspaceVisibilityEntriesEqual,
+} from "./thread-workspace-menu";
+
+const TWO_WORKSPACES: ReadonlyArray<ThreadWorkspaceVisibilityEntry> = [
+  { id: "default", name: "Default", visible: true, disabled: true },
+  { id: "work", name: "Work", visible: false, disabled: false },
+];
+
+describe("mobile thread workspace menu & Sent from formatting", () => {
+  it("hides Show in workspace when only one workspace exists and exposes checkmarks + disabled guard when multiple exist", () => {
+    expect(buildMobileShowInWorkspaceMenuAction(undefined)).toBeNull();
+    expect(buildMobileShowInWorkspaceMenuAction([TWO_WORKSPACES[0]!])).toBeNull();
+
+    const action = buildMobileShowInWorkspaceMenuAction(TWO_WORKSPACES);
+    expect(action).toEqual({
+      id: "show-in-workspace",
+      title: "Show in workspace",
+      image: "square.grid.2x2",
+      subactions: [
+        {
+          id: "workspace:default",
+          title: "Default",
+          state: "on",
+          attributes: { disabled: true },
+        },
+        {
+          id: "workspace:work",
+          title: "Work",
+          state: "off",
+        },
+      ],
+    });
+
+    expect(parseShowInWorkspaceMenuEvent("workspace:work")).toBe("work");
+    expect(parseShowInWorkspaceMenuEvent("workspace:")).toBeNull();
+    expect(parseShowInWorkspaceMenuEvent("archive")).toBeNull();
+  });
+
+  it("builds AppBar title menu Show in workspace submenu and invokes onToggle", () => {
+    const onToggle = vi.fn();
+    expect(buildMobileShowInWorkspaceAppBarItem([], onToggle)).toBeNull();
+
+    const item = buildMobileShowInWorkspaceAppBarItem(TWO_WORKSPACES, onToggle);
+    expect(item?.title).toBe("Show in workspace");
+    expect(item !== null && "items" in item).toBe(true);
+    if (item === null || !("items" in item)) {
+      throw new Error("Expected submenu item");
+    }
+    expect(item.items).toHaveLength(2);
+    expect(item.items[0]).toMatchObject({
+      id: "workspace:default",
+      title: "Default",
+      selected: true,
+      disabled: true,
+    });
+    expect(item.items[1]).toMatchObject({
+      id: "workspace:work",
+      title: "Work",
+      selected: false,
+      disabled: false,
+    });
+
+    const workItem = item.items[1];
+    expect(workItem !== undefined && "onPress" in workItem).toBe(true);
+    if (workItem !== undefined && "onPress" in workItem) {
+      workItem.onPress();
+    }
+    expect(onToggle).toHaveBeenCalledExactlyOnceWith(TWO_WORKSPACES[1]);
+  });
+
+  it("compares workspace visibility entry lists structurally", () => {
+    expect(
+      workspaceVisibilityEntriesEqual(TWO_WORKSPACES, [
+        { id: "default", name: "Default", visible: true, disabled: true },
+        { id: "work", name: "Work", visible: false, disabled: false },
+      ]),
+    ).toBe(true);
+    expect(
+      workspaceVisibilityEntriesEqual(TWO_WORKSPACES, [
+        { id: "default", name: "Default", visible: true, disabled: false },
+        { id: "work", name: "Work", visible: true, disabled: false },
+      ]),
+    ).toBe(false);
+  });
+
+  it("exposes Workspace switcher and Manage workspaces in list filter menu only when multiple workspaces exist", () => {
+    const onSelectWorkspace = vi.fn();
+    const onManageWorkspaces = vi.fn();
+
+    const singleItems = buildHomeListFilterMenuItems({
+      environments: [],
+      projects: [],
+      workspaces: [{ id: "default", name: "Default" }],
+      activeWorkspaceId: "default",
+      onSelectWorkspace,
+      onManageWorkspaces,
+      selectedEnvironmentId: null,
+      selectedProjectKey: null,
+      onEnvironmentChange: vi.fn(),
+      onProjectChange: vi.fn(),
+    });
+    expect(singleItems.find((item) => item.id === "workspaces")).toBeUndefined();
+
+    const multiItems = buildHomeListFilterMenuItems({
+      environments: [],
+      projects: [],
+      workspaces: [
+        { id: "default", name: "Default" },
+        { id: "work", name: "Work" },
+      ],
+      activeWorkspaceId: "default",
+      onSelectWorkspace,
+      onManageWorkspaces,
+      selectedEnvironmentId: null,
+      selectedProjectKey: null,
+      onEnvironmentChange: vi.fn(),
+      onProjectChange: vi.fn(),
+    });
+    const workspaceMenu = multiItems.find((item) => item.id === "workspaces");
+    expect(workspaceMenu?.title).toBe("Workspace");
+    expect(workspaceMenu !== undefined && "items" in workspaceMenu).toBe(true);
+    if (workspaceMenu === undefined || !("items" in workspaceMenu)) {
+      throw new Error("Expected workspaces submenu");
+    }
+    expect(workspaceMenu.items.map((entry) => entry.id)).toEqual([
+      "workspace:default",
+      "workspace:work",
+      "workspace:manage",
+    ]);
+    const defaultItem = workspaceMenu.items[0];
+    const workItem = workspaceMenu.items[1];
+    const manageItem = workspaceMenu.items[2];
+    expect(defaultItem !== undefined && "selected" in defaultItem && defaultItem.selected).toBe(
+      true,
+    );
+    if (workItem !== undefined && "onPress" in workItem) {
+      workItem.onPress();
+    }
+    expect(onSelectWorkspace).toHaveBeenCalledExactlyOnceWith("work");
+    if (manageItem !== undefined && "onPress" in manageItem) {
+      manageItem.onPress();
+    }
+    expect(onManageWorkspaces).toHaveBeenCalledOnce();
+  });
+
+  it("reuses shared Sent from <Name> formatting without the word workspace", () => {
+    const label = formatSentFromWorkspaceLabel("Personal");
+    expect(label).toBe("Sent from Personal");
+    expect(label.toLowerCase()).not.toContain("workspace");
+
+    const rowLabel = resolveThreadRowSentFromLabel({
+      hasMultipleWorkspaces: true,
+      activeWorkspaceId: "default",
+      originWorkspace: { id: "work", name: "Work" },
+      isVisibleInActiveWorkspace: true,
+      searching: false,
+    });
+    expect(rowLabel).toBe("Sent from Work");
+    expect(rowLabel?.toLowerCase()).not.toContain("workspace");
+  });
+});

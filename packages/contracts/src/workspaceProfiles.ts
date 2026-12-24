@@ -119,6 +119,10 @@ export const ThreadWorkspaceStateEntry = Schema.Struct({
   seenAt: IsoDateTime,
   /** Latest time this workspace created/launched the thread or dispatched a message in it. */
   lastSentAt: Schema.NullOr(IsoDateTime).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+  /** Concrete workspace that explicitly shared this thread here via "Show in workspace". Cleared when read. */
+  sentFromWorkspaceId: Schema.NullOr(T3WorkspaceProfileId).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
   settledAt: Schema.NullOr(IsoDateTime),
   archivedAt: Schema.NullOr(IsoDateTime),
   pinnedAt: Schema.NullOr(IsoDateTime),
@@ -220,6 +224,8 @@ export const WorkspaceProfileSetThreadVisibilityInput = Schema.Struct({
   threadId: ThreadId,
   workspaceId: T3WorkspaceProfileId,
   visible: Schema.Boolean,
+  /** Concrete workspace from which the user explicitly shared this thread via "Show in workspace". */
+  sentFromWorkspaceId: Schema.optional(Schema.NullOr(T3WorkspaceProfileId)),
 });
 export type WorkspaceProfileSetThreadVisibilityInput =
   typeof WorkspaceProfileSetThreadVisibilityInput.Type;

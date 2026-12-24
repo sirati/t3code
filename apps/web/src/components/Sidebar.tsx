@@ -62,12 +62,18 @@ import {
   THREAD_LIST_SETTLED_INITIAL_COUNT,
   THREAD_LIST_SETTLED_PAGE_COUNT,
   threadViewHiddenKeysSet,
+  buildThreadViewHideEntries,
+  planBulkThreadViewHideToggle,
   threadViewPinnedKeysSet,
   threadViewProjectKeysSet,
   threadViewUnpinnedKeysSet,
   usesDefaultViewGroups,
   usesDefaultViewPins,
 } from "@t3tools/client-runtime/state/thread-list";
+import {
+  planBulkThreadWorkspaceVisibilityChange,
+  resolveExplicitSendSourceWorkspaceId,
+} from "@t3tools/client-runtime/state/workspace-profiles";
 import { activeSortKeys, sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
   pinnedThreadsByGroup,
@@ -184,7 +190,10 @@ import { useThreadViews } from "../hooks/useThreadViews";
 import { useWorkspaceProfiles } from "../hooks/useWorkspaceProfiles";
 import { useArchivedThreadSnapshots } from "../lib/archivedThreadsState";
 import {
+  readActiveWorkspaceForEnvironment,
+  readBulkThreadWorkspaceMenuEntries,
   readShouldLabelArchiveEverywhere,
+  readThreadVisibleWorkspaceIds,
   readThreadWorkspaceMenuEntries,
   setThreadWorkspaceVisibilityImperative,
 } from "../state/workspaceProfiles";
@@ -238,6 +247,8 @@ import { cn } from "~/lib/utils";
 import {
   buildDraftActionMenuItems,
   buildGroupMenuItems,
+  buildHideInViewMenuItem,
+  buildShowInWorkspaceMenuItem,
   buildSidebarThreadMenuItems,
   canMarkLatestRunUnread,
   joinMenuGroups,
@@ -489,6 +500,7 @@ interface SidebarThreadPartitionInput {
   readonly mailboxMode: boolean;
   readonly hiddenThreadKeys: ReadonlySet<string>;
   readonly otherWorkspaceThreadKeys: ReadonlySet<string>;
+  readonly sentFromThreadKeys: ReadonlySet<string>;
   readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
   readonly mailboxSnoozes: ReadonlyArray<ThreadViewMailboxSnooze>;
   readonly urgentThreads: UrgentThreadMap;
@@ -587,6 +599,7 @@ function routeThreadOnly(
 function useSidebarThreads(input: {
   readonly activeWorkspaceId: T3WorkspaceProfileId;
   readonly otherWorkspaceThreadKeys: ReadonlySet<string>;
+  readonly sentFromThreadKeys: ReadonlySet<string>;
   readonly activeView: ThreadView;
   readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
   readonly urgentThreads: UrgentThreadMap;
@@ -607,6 +620,7 @@ function useSidebarThreads(input: {
   const {
     activeWorkspaceId,
     otherWorkspaceThreadKeys,
+    sentFromThreadKeys,
     activeView,
     mailboxQueueDeferrals,
     urgentThreads,
@@ -706,6 +720,7 @@ function useSidebarThreads(input: {
     mailboxMode,
     hiddenThreadKeys,
     otherWorkspaceThreadKeys,
+    sentFromThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes: activeView.mailboxSnoozes,
     urgentThreads,
@@ -927,6 +942,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     mailboxMode,
     hiddenThreadKeys,
     otherWorkspaceThreadKeys,
+    sentFromThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes,
     urgentThreads,
@@ -952,6 +968,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     mailboxMode,
     hiddenThreadKeys,
     otherWorkspaceThreadKeys,
+    sentFromThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes,
     urgentThreads,
@@ -1494,9 +1511,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       ? allThreads
       : allThreads.filter((thread) => !excludedEnvironmentIds.has(thread.environmentId));
   const otherWorkspaceThreadKeys = new Set<string>();
+  const sentFromThreadKeys = new Set<string>();
   for (const thread of environmentFilteredThreads) {
+    const key = threadShellKey(thread);
     if (isThreadInOtherWorkspaces(thread)) {
-      otherWorkspaceThreadKeys.add(threadShellKey(thread));
+      otherWorkspaceThreadKeys.add(key);
+    } else if (getSentFromLabel(thread, messages) !== null) {
+      sentFromThreadKeys.add(key);
     }
   }
   const projectedAllThreads = environmentFilteredThreads.map(projectThreadForActiveWorkspace);
@@ -1789,6 +1810,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   } = useSidebarThreads({
     activeWorkspaceId: activeWorkspaceProfile.id,
     otherWorkspaceThreadKeys,
+    sentFromThreadKeys,
     activeView: activeThreadView,
     mailboxQueueDeferrals,
     urgentThreads,
@@ -3587,18 +3609,32 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         },
         messages,
       );
+      const bulkHideInViewEntries = buildThreadViewHideEntries({
+        views: threadViews,
+        threadKeys,
+      });
+      const hideInViewMenuItem = buildHideInViewMenuItem(bulkHideInViewEntries, messages);
       const hiddenSelectedThreads = selectedThreads.filter((thread) =>
         isThreadHiddenInView(activeThreadView, threadShellKey(thread)),
       );
       const unhiddenSelectedThreads = selectedThreads.filter(
         (thread) => !isThreadHiddenInView(activeThreadView, threadShellKey(thread)),
       );
-      const hideMenuItems = buildBulkHideFromViewContextMenuItems(
-        {
-          unhiddenCount: unhiddenSelectedThreads.length,
-          hiddenCount: hiddenSelectedThreads.length,
-        },
+      const hideMenuItems = hideInViewMenuItem
+        ? [hideInViewMenuItem]
+        : buildBulkHideFromViewContextMenuItems(
+            {
+              unhiddenCount: unhiddenSelectedThreads.length,
+              hiddenCount: hiddenSelectedThreads.length,
+            },
+            messages,
+          );
+      const bulkWorkspaceEntries = readBulkThreadWorkspaceMenuEntries(selectedThreads);
+      const showInWorkspaceMenuItem = buildShowInWorkspaceMenuItem(
+        bulkWorkspaceEntries,
         messages,
+        undefined,
+        !canOperateThreads(selectedThreads),
       );
       // Same rule as the single-thread menu: only a settled, completed run can be marked unread.
       const markUnreadThreads = selectedThreads.filter(
@@ -3697,6 +3733,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     messages,
                   )
                 : []),
+              ...(showInWorkspaceMenuItem ? [showInWorkspaceMenuItem] : []),
             ],
             [
               {
@@ -3731,6 +3768,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       const isViewLocalBulkAction =
         clicked.value === "hide-from-view" ||
         clicked.value === "unhide-from-view" ||
+        clicked.value.startsWith("hide-in-view:") ||
         ((clicked.value === "pin" || clicked.value === "unpin") && !activeViewUsesDefaultPins) ||
         ((clicked.value === "group" ||
           clicked.value === "ungroup" ||
@@ -3811,6 +3849,76 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           }
         }
         clearSelection();
+        return;
+      }
+      if (clicked.value.startsWith("workspace:")) {
+        const targetWorkspaceId = T3WorkspaceProfileId.make(
+          clicked.value.slice("workspace:".length),
+        );
+        const plan = planBulkThreadWorkspaceVisibilityChange({
+          workspaceId: targetWorkspaceId,
+          items: selectedThreads.map((thread) => ({
+            item: thread,
+            visibleWorkspaceIds: readThreadVisibleWorkspaceIds(
+              scopeThreadRef(thread.environmentId, thread.id),
+              thread.archivedAt,
+            ),
+          })),
+        });
+        clearSelection();
+        if (plan.targets.length === 0) return;
+        const results = await Promise.all(
+          plan.targets.map((thread) => {
+            const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+              activeWorkspaceId: readActiveWorkspaceForEnvironment(thread.environmentId).id,
+              targetWorkspaceId,
+              visible: plan.visible,
+            });
+            return setThreadWorkspaceVisibilityImperative(
+              scopeThreadRef(thread.environmentId, thread.id),
+              targetWorkspaceId,
+              plan.visible,
+              ...(sentFromWorkspaceId !== null ? [{ sentFromWorkspaceId }] : []),
+            );
+          }),
+        );
+        const firstFailure = results.find(
+          (result) => result._tag === "Failure" && !isAtomCommandInterrupted(result),
+        );
+        if (firstFailure && firstFailure._tag === "Failure") {
+          const error = squashAtomCommandFailure(firstFailure);
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: gt`Failed to update workspace visibility`,
+              description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
+            }),
+          );
+        }
+        return;
+      }
+      if (clicked.value.startsWith("hide-in-view:")) {
+        const targetViewId = clicked.value.slice("hide-in-view:".length);
+        const targetView = threadViews.find((view) => view.id === targetViewId);
+        if (!targetView) return;
+        const plan = planBulkThreadViewHideToggle({ view: targetView, threadKeys });
+        if (plan.targetKeys.length === 0) {
+          clearSelection();
+          return;
+        }
+        const hideKeySet = new Set(plan.targetKeys);
+        const advanceAfterHide =
+          plan.hidden &&
+          targetView.id === activeThreadView.id &&
+          isMailboxViewMode &&
+          routeThreadRef !== null &&
+          routeThreadKey !== null &&
+          hideKeySet.has(routeThreadKey)
+            ? planNextMailboxThreadForExclude(routeThreadRef, hideKeySet)
+            : null;
+        setThreadsHiddenInView(targetView.id, plan.targetKeys, plan.hidden);
+        clearSelection();
+        advanceAfterHide?.();
         return;
       }
       if (clicked.value === "hide-from-view") {
@@ -4030,6 +4138,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           messages,
         );
         const workspaceMenuEntries = readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt);
+        const hideInViews = buildThreadViewHideEntries({
+          views: threadViews,
+          threadKeys: [threadKey],
+        });
         const archiveEverywhere = readShouldLabelArchiveEverywhere(
           threadRef,
           thread.archivedAt,
@@ -4053,6 +4165,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 isPinned,
                 isSettled,
                 isHiddenInView: isThreadHiddenInView(activeThreadView, threadKey),
+                ...(hideInViews.length > 1 ? { hideInViews } : {}),
                 isSnoozed,
                 canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
                 isRegeneratingTitle,
@@ -4101,16 +4214,39 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           !checkThreadOperations([thread], isThreadTriageAction(clicked.value), messages)
         )
           return;
+        if (clicked.value?.startsWith("hide-in-view:")) {
+          const targetViewId = clicked.value.slice("hide-in-view:".length);
+          const targetView = threadViews.find((view) => view.id === targetViewId);
+          if (!targetView) return;
+          const nextHidden = !isThreadHiddenInView(targetView, threadKey);
+          const advanceAfterHide =
+            nextHidden &&
+            targetView.id === activeThreadView.id &&
+            isMailboxViewMode &&
+            threadKey === routeThreadKey
+              ? planNextMailboxThreadStable(threadRef)
+              : null;
+          setThreadHiddenInView(targetView.id, threadKey, nextHidden);
+          advanceAfterHide?.();
+          return;
+        }
         if (clicked.value?.startsWith("workspace:")) {
           const workspaceId = T3WorkspaceProfileId.make(clicked.value.slice("workspace:".length));
           const currentEntry = readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt).find(
             (entry) => entry.id === workspaceId,
           );
           if (!currentEntry) return;
+          const nextVisible = !currentEntry.visible;
+          const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+            activeWorkspaceId: readActiveWorkspaceForEnvironment(threadRef.environmentId).id,
+            targetWorkspaceId: workspaceId,
+            visible: nextVisible,
+          });
           const result = await setThreadWorkspaceVisibilityImperative(
             threadRef,
             workspaceId,
-            !currentEntry.visible,
+            nextVisible,
+            ...(sentFromWorkspaceId !== null ? [{ sentFromWorkspaceId }] : []),
           );
           if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
             const error = squashAtomCommandFailure(result);

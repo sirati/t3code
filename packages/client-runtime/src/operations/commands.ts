@@ -378,6 +378,7 @@ const WORKSPACE_SCOPED_COMMAND_TYPES = new Set<OrchestrationV2Command["type"]>([
   "thread.pin",
   "thread.unpin",
   "thread.group.set",
+  "thread.visit",
   "message.dispatch",
 ]);
 
@@ -862,6 +863,9 @@ export const visitThread = Effect.fn("EnvironmentCommands.visitThread")(function
     visitedAt: input.visitedAt,
     ...(input.opened ? { opened: true } : {}),
     ...(input.searchQuery ? { searchQuery: input.searchQuery } : {}),
+    ...(input.workspaceProfileId === undefined
+      ? {}
+      : { workspaceProfileId: input.workspaceProfileId }),
   });
 });
 

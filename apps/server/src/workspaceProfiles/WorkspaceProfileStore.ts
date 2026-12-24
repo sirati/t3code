@@ -31,6 +31,7 @@ interface RawThreadWorkspaceStateRow {
   readonly workspace_id: string;
   readonly seen_at: string;
   readonly last_sent_at: string | null;
+  readonly sent_from_workspace_id: string | null;
   readonly settled_at: string | null;
   readonly archived_at: string | null;
   readonly pinned_at: string | null;
@@ -65,6 +66,7 @@ function mapStateRow(row: RawThreadWorkspaceStateRow): ThreadWorkspaceStateEntry
     workspaceId: row.workspace_id,
     seenAt: IsoDateTime.make(row.seen_at),
     lastSentAt: row.last_sent_at === null ? null : IsoDateTime.make(row.last_sent_at),
+    sentFromWorkspaceId: row.sent_from_workspace_id,
     settledAt: row.settled_at === null ? null : IsoDateTime.make(row.settled_at),
     archivedAt: row.archived_at === null ? null : IsoDateTime.make(row.archived_at),
     pinnedAt: row.pinned_at === null ? null : IsoDateTime.make(row.pinned_at),
@@ -166,7 +168,7 @@ const make = Effect.gen(function* () {
 
   const listAll = Effect.fn("WorkspaceProfileStore.listAll")(function* () {
     const rows = yield* sql<RawThreadWorkspaceStateRow>`
-      SELECT s.thread_id, s.workspace_id, s.seen_at, s.last_sent_at, s.settled_at, s.archived_at, s.pinned_at, s.group_json
+      SELECT s.thread_id, s.workspace_id, s.seen_at, s.last_sent_at, s.sent_from_workspace_id, s.settled_at, s.archived_at, s.pinned_at, s.group_json
       FROM thread_workspace_state s
       INNER JOIN orchestration_v2_projection_threads t
         ON t.thread_id = s.thread_id
@@ -180,7 +182,7 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
   ) {
     const rows = yield* sql<RawThreadWorkspaceStateRow>`
-      SELECT thread_id, workspace_id, seen_at, last_sent_at, settled_at, archived_at, pinned_at, group_json
+      SELECT thread_id, workspace_id, seen_at, last_sent_at, sent_from_workspace_id, settled_at, archived_at, pinned_at, group_json
       FROM thread_workspace_state
       WHERE thread_id = ${threadId}
     `.pipe(wrapError("WorkspaceProfileStore.listByThreadId"));
@@ -191,7 +193,7 @@ const make = Effect.gen(function* () {
     workspaceId: T3WorkspaceProfileId,
   ) {
     const rows = yield* sql<RawThreadWorkspaceStateRow>`
-      SELECT thread_id, workspace_id, seen_at, last_sent_at, settled_at, archived_at, pinned_at, group_json
+      SELECT thread_id, workspace_id, seen_at, last_sent_at, sent_from_workspace_id, settled_at, archived_at, pinned_at, group_json
       FROM thread_workspace_state
       WHERE workspace_id = ${workspaceId}
     `.pipe(wrapError("WorkspaceProfileStore.listByWorkspaceId"));
@@ -209,7 +211,7 @@ const make = Effect.gen(function* () {
     for (let offset = 0; offset < threadIds.length; offset += chunkSize) {
       const slice = threadIds.slice(offset, offset + chunkSize);
       const rows = yield* sql<RawThreadWorkspaceStateRow>`
-        SELECT thread_id, workspace_id, seen_at, last_sent_at, settled_at, archived_at, pinned_at, group_json
+        SELECT thread_id, workspace_id, seen_at, last_sent_at, sent_from_workspace_id, settled_at, archived_at, pinned_at, group_json
         FROM thread_workspace_state
         WHERE ${sql.in("thread_id", slice)}
       `.pipe(wrapError("WorkspaceProfileStore.listByThreadIds"));
@@ -229,7 +231,7 @@ const make = Effect.gen(function* () {
   const listUnsettledByWorkspaceId = Effect.fn("WorkspaceProfileStore.listUnsettledByWorkspaceId")(
     function* (workspaceId: T3WorkspaceProfileId) {
       const rows = yield* sql<RawThreadWorkspaceStateRow>`
-        SELECT s.thread_id, s.workspace_id, s.seen_at, s.last_sent_at, s.settled_at, s.archived_at, s.pinned_at, s.group_json
+        SELECT s.thread_id, s.workspace_id, s.seen_at, s.last_sent_at, s.sent_from_workspace_id, s.settled_at, s.archived_at, s.pinned_at, s.group_json
         FROM thread_workspace_state s
         INNER JOIN orchestration_v2_projection_threads t
           ON t.thread_id = s.thread_id
@@ -334,6 +336,7 @@ const make = Effect.gen(function* () {
       workspace_id,
       seen_at,
       last_sent_at,
+      sent_from_workspace_id,
       settled_at,
       archived_at,
       pinned_at,
@@ -344,6 +347,7 @@ const make = Effect.gen(function* () {
       ${entry.workspaceId},
       ${entry.seenAt},
       ${entry.lastSentAt},
+      ${entry.sentFromWorkspaceId},
       ${entry.settledAt},
       ${entry.archivedAt},
       ${entry.pinnedAt},
@@ -352,6 +356,7 @@ const make = Effect.gen(function* () {
     ON CONFLICT (thread_id, workspace_id) DO UPDATE SET
       seen_at = excluded.seen_at,
       last_sent_at = excluded.last_sent_at,
+      sent_from_workspace_id = excluded.sent_from_workspace_id,
       settled_at = excluded.settled_at,
       archived_at = excluded.archived_at,
       pinned_at = excluded.pinned_at,
@@ -403,6 +408,11 @@ const make = Effect.gen(function* () {
       DELETE FROM thread_workspace_state
       WHERE workspace_id = ${workspaceId}
     `.pipe(wrapError("WorkspaceProfileStore.deleteByWorkspaceId.delete"));
+    yield* sql`
+      UPDATE thread_workspace_state
+      SET sent_from_workspace_id = NULL
+      WHERE sent_from_workspace_id = ${workspaceId}
+    `.pipe(wrapError("WorkspaceProfileStore.deleteByWorkspaceId.clearSentFrom"));
     return affected.map((row) => ThreadId.make(row.thread_id));
   });
 

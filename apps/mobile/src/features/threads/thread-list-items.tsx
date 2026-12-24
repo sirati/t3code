@@ -124,9 +124,13 @@ import { useThreadPr } from "../../state/use-thread-pr";
 import { useSwipeRowDormant } from "../home/swipe-row-activation";
 import { ThreadSwipeable } from "../home/thread-swipe-actions";
 import { buildThreadTitleRegenerationMenuItems } from "./thread-title-regeneration-menu";
+import type { ThreadViewHideEntry } from "@t3tools/client-runtime/state/thread-list";
 import {
+  buildMobileHideInViewMenuAction,
   buildMobileShowInWorkspaceMenuAction,
+  parseHideInViewMenuEvent,
   parseShowInWorkspaceMenuEvent,
+  viewHideEntriesEqual,
   workspaceVisibilityEntriesEqual,
 } from "./thread-workspace-menu";
 import { useCanMoveThreadWorkspace } from "./useThreadWorkspace";
@@ -1254,6 +1258,7 @@ function rowPropsEqual<
   TProps extends {
     readonly projectIconFallbacks: ReadonlyArray<EnvironmentProject> | undefined;
     readonly workspaceEntries?: ReadonlyArray<ThreadWorkspaceVisibilityEntry> | undefined;
+    readonly hideInViewEntries?: ReadonlyArray<ThreadViewHideEntry> | undefined;
   },
 >(left: TProps, right: TProps) {
   const keys = Object.keys(left) as Array<keyof TProps>;
@@ -1266,7 +1271,9 @@ function rowPropsEqual<
           ? sameProjects(left.projectIconFallbacks, right.projectIconFallbacks)
           : key === "workspaceEntries"
             ? workspaceVisibilityEntriesEqual(left.workspaceEntries, right.workspaceEntries)
-            : Object.is(left[key], right[key])),
+            : key === "hideInViewEntries"
+              ? viewHideEntriesEqual(left.hideInViewEntries, right.hideInViewEntries)
+              : Object.is(left[key], right[key])),
     )
   );
 }
@@ -1554,6 +1561,12 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   readonly onUnpinThread: (thread: EnvironmentThreadShell) => void;
   readonly isHiddenInView?: boolean;
   readonly onToggleHideFromView?: (thread: EnvironmentThreadShell, hidden: boolean) => void;
+  readonly hideInViewEntries?: ReadonlyArray<ThreadViewHideEntry> | undefined;
+  readonly onToggleHideInView?: (
+    thread: EnvironmentThreadShell,
+    viewId: string,
+    hidden: boolean,
+  ) => void;
   readonly workspaceEntries?: ReadonlyArray<ThreadWorkspaceVisibilityEntry> | undefined;
   readonly onSetThreadWorkspaceVisibility?: (
     thread: EnvironmentThreadShell,
@@ -1615,6 +1628,8 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     onUnpinThread,
     isHiddenInView,
     onToggleHideFromView,
+    hideInViewEntries,
+    onToggleHideInView,
     workspaceEntries,
     onSetThreadWorkspaceVisibility,
     onSetThreadAutoSettle,
@@ -1689,6 +1704,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     status,
     isUnread,
     isWoke: showsWoke,
+    hasSentFrom: Boolean(props.sentFromLabel),
     isActive: false,
     isSelected: selected,
   });
@@ -1980,18 +1996,24 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     ];
   }, [gt, props.canGroupThreads, props.threadGroups, thread.group]);
   const canMarkUnread = canMarkThreadUnread(thread);
+  const hideInViewMenuAction = useMemo(
+    () => (onToggleHideInView ? buildMobileHideInViewMenuAction(hideInViewEntries, m) : null),
+    [hideInViewEntries, m, onToggleHideInView],
+  );
   const secondaryMetaItems = useMemo<MenuAction[]>(
     () => [
       ...(canMarkUnread
         ? [{ id: "mark-unread", title: gt`Mark unread`, image: "envelope.badge" }]
         : []),
-      ...(onToggleHideFromView
-        ? [
-            isHiddenInView
-              ? { id: "unhide-from-view", title: gt`Unhide from view`, image: "eye" }
-              : { id: "hide-from-view", title: gt`Hide from view`, image: "eye.slash" },
-          ]
-        : []),
+      ...(hideInViewMenuAction
+        ? [hideInViewMenuAction]
+        : onToggleHideFromView
+          ? [
+              isHiddenInView
+                ? { id: "unhide-from-view", title: gt`Unhide from view`, image: "eye" }
+                : { id: "hide-from-view", title: gt`Hide from view`, image: "eye.slash" },
+            ]
+          : []),
       ...buildThreadTitleRegenerationMenuItems(
         {
           supported: props.titleRegenerationSupported,
@@ -2003,6 +2025,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     [
       canMarkUnread,
       gt,
+      hideInViewMenuAction,
       isHiddenInView,
       m,
       onToggleHideFromView,
@@ -2039,7 +2062,6 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       : null;
     const organizeBase: MenuAction[] = [
       ...(groupsUnderMore ? [] : groupMenuItems),
-      ...(!groupsUnderMore && showInWorkspaceMenuItem ? [showInWorkspaceMenuItem] : []),
       ...(canMoveWorkspace
         ? [
             {
@@ -2098,13 +2120,11 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
         }
       : baseArchiveAction;
     const shared = {
-      secondary: groupsUnderMore
-        ? [
-            ...secondaryMetaItems,
-            ...groupMenuItems,
-            ...(showInWorkspaceMenuItem ? [showInWorkspaceMenuItem] : []),
-          ]
-        : secondaryMetaItems,
+      secondary: [
+        ...secondaryMetaItems,
+        ...(groupsUnderMore ? groupMenuItems : []),
+        ...(showInWorkspaceMenuItem ? [showInWorkspaceMenuItem] : []),
+      ],
       handOff: handOffActions,
     };
     const trailingWithArchive = [...copyActions, ...autoSettleMenuItems, archiveAction];
@@ -2226,6 +2246,14 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       if (nativeEvent.event === "turn-into-project") void turnThreadIntoProject(thread);
       if (nativeEvent.event === "hide-from-view") onToggleHideFromView?.(thread, true);
       if (nativeEvent.event === "unhide-from-view") onToggleHideFromView?.(thread, false);
+      const targetHideViewId = parseHideInViewMenuEvent(nativeEvent.event);
+      if (targetHideViewId !== null) {
+        const entry = hideInViewEntries?.find((candidate) => candidate.id === targetHideViewId);
+        if (entry) {
+          onToggleHideInView?.(thread, entry.id, !entry.hidden);
+        }
+        return;
+      }
       const targetWorkspaceId = parseShowInWorkspaceMenuEvent(nativeEvent.event);
       if (targetWorkspaceId !== null) {
         const entry = workspaceEntries?.find((candidate) => candidate.id === targetWorkspaceId);
@@ -2311,6 +2339,8 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       onSetThreadWorkspaceVisibility,
       onStartMultiSelect,
       onToggleHideFromView,
+      onToggleHideInView,
+      hideInViewEntries,
       workspaceEntries,
       thread,
       navigation,
@@ -2537,18 +2567,27 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       }}
     />
   ) : props.sentFromLabel ? (
-    <Text
-      testID="mobile-thread-sent-from-indicator"
-      className={cn(
-        "text-xs",
-        selected
-          ? selectedThreadRowColors.mutedForegroundClassName
-          : rowAppearance.tertiaryForegroundClassName,
-      )}
-      numberOfLines={1}
-    >
-      {props.sentFromLabel}
-    </Text>
+    <View className="flex-row items-center gap-1">
+      <SymbolView
+        name="arrow.right.circle"
+        size={STATUS_ICON_SIZE}
+        tintColorClassName={
+          selected ? selectedThreadRowColors.iconTintClassName : "accent-adaptive-sky-600-400"
+        }
+        type="monochrome"
+        weight="semibold"
+      />
+      <Text
+        testID="mobile-thread-sent-from-indicator"
+        className={cn(
+          "text-xs font-t3-bold",
+          selected ? selectedThreadRowColors.foregroundClassName : "text-adaptive-sky-600-400",
+        )}
+        numberOfLines={1}
+      >
+        {props.sentFromLabel}
+      </Text>
+    </View>
   ) : undefined;
   const replacesProjectIcon =
     selectionMode &&
@@ -2945,18 +2984,31 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
               </Text>
             </View>
           ) : props.sentFromLabel ? (
-            <Text
-              testID="mobile-thread-sent-from-indicator"
-              className={cn(
-                "text-xs",
-                selected
-                  ? selectedThreadRowColors.mutedForegroundClassName
-                  : rowAppearance.tertiaryForegroundClassName,
-              )}
-              numberOfLines={1}
-            >
-              {props.sentFromLabel}
-            </Text>
+            <View className="flex-row items-center gap-1">
+              <SymbolView
+                name="arrow.right.circle"
+                size={STATUS_ICON_SIZE}
+                tintColorClassName={
+                  selected
+                    ? selectedThreadRowColors.iconTintClassName
+                    : "accent-adaptive-sky-600-400"
+                }
+                type="monochrome"
+                weight="semibold"
+              />
+              <Text
+                testID="mobile-thread-sent-from-indicator"
+                className={cn(
+                  "text-xs font-t3-bold",
+                  selected
+                    ? selectedThreadRowColors.foregroundClassName
+                    : "text-adaptive-sky-600-400",
+                )}
+                numberOfLines={1}
+              >
+                {props.sentFromLabel}
+              </Text>
+            </View>
           ) : (
             <Text
               className={cn(

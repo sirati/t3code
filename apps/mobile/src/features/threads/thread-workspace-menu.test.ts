@@ -13,8 +13,10 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import { buildHomeListFilterMenuItems } from "../home/home-list-filter-menu";
 import {
+  buildMobileHideInViewMenuAction,
   buildMobileShowInWorkspaceAppBarItem,
   buildMobileShowInWorkspaceMenuAction,
+  parseHideInViewMenuEvent,
   parseShowInWorkspaceMenuEvent,
   workspaceVisibilityEntriesEqual,
 } from "./thread-workspace-menu";
@@ -52,6 +54,26 @@ describe("mobile thread workspace menu & Sent from formatting", () => {
     expect(parseShowInWorkspaceMenuEvent("workspace:work")).toBe("work");
     expect(parseShowInWorkspaceMenuEvent("workspace:")).toBeNull();
     expect(parseShowInWorkspaceMenuEvent("archive")).toBeNull();
+
+    expect(
+      buildMobileHideInViewMenuAction([{ id: "default", name: "Default", hidden: false }]),
+    ).toBeNull();
+    expect(
+      buildMobileHideInViewMenuAction([
+        { id: "default", name: "Default", hidden: false },
+        { id: "inbox", name: "Inbox", hidden: true },
+      ]),
+    ).toEqual({
+      id: "hide-in-view",
+      title: "Hide in view",
+      image: "eye.slash",
+      subactions: [
+        { id: "hide-in-view:default", title: "Default", state: "off" },
+        { id: "hide-in-view:inbox", title: "Inbox", state: "on" },
+      ],
+    });
+    expect(parseHideInViewMenuEvent("hide-in-view:inbox")).toBe("inbox");
+    expect(parseHideInViewMenuEvent("hide-in-view:")).toBeNull();
   });
 
   it("builds AppBar title menu Show in workspace submenu and invokes onToggle", () => {
@@ -164,7 +186,7 @@ describe("mobile thread workspace menu & Sent from formatting", () => {
     expect(onManageWorkspaces).toHaveBeenCalledOnce();
   });
 
-  it("reuses shared Sent from <Name> formatting strictly when another concrete workspace actually sent", () => {
+  it("reuses shared Sent from <Name> formatting strictly when explicitly sent via Show in workspace", () => {
     const label = formatSentFromWorkspaceLabel("Personal");
     expect(label).toBe("Sent from Personal");
     expect(label.toLowerCase()).not.toContain("workspace");
@@ -184,9 +206,10 @@ describe("mobile thread workspace menu & Sent from formatting", () => {
       statesForThread: [
         {
           threadId: ThreadId.make("t-1"),
-          workspaceId: "work",
+          workspaceId: "default",
           seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
-          lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+          lastSentAt: null,
+          sentFromWorkspaceId: "work",
           settledAt: null,
           archivedAt: null,
           pinnedAt: null,
@@ -197,7 +220,7 @@ describe("mobile thread workspace menu & Sent from formatting", () => {
     expect(rowLabel).toBe("Sent from Work");
     expect(rowLabel?.toLowerCase()).not.toContain("workspace");
 
-    // Never show Sent from when another workspace has not sent (lastSentAt === null) or active workspace sent.
+    // Never show Sent from merely because another workspace messaged on the thread or when active row has no sentFromWorkspaceId.
     expect(
       resolveThreadRowSentFromLabel({
         workspaces,
@@ -207,7 +230,8 @@ describe("mobile thread workspace menu & Sent from formatting", () => {
             threadId: ThreadId.make("t-1"),
             workspaceId: "work",
             seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
-            lastSentAt: null,
+            lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+            sentFromWorkspaceId: null,
             settledAt: null,
             archivedAt: null,
             pinnedAt: null,
@@ -226,6 +250,7 @@ describe("mobile thread workspace menu & Sent from formatting", () => {
             workspaceId: "work",
             seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
             lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+            sentFromWorkspaceId: null,
             settledAt: null,
             archivedAt: null,
             pinnedAt: null,

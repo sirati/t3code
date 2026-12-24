@@ -1,10 +1,12 @@
 import { createListedThreadGroupsCache } from "@t3tools/client-runtime/state/thread-groups";
 import {
+  buildThreadViewHideEntries,
   isThreadHiddenInView,
   isThreadInMailQueue,
   isThreadPinnedInView,
   isViewGroupingEnabled,
   isViewPinningEnabled,
+  planBulkThreadViewHideToggle,
   projectThreadsForViewGroups,
   resolveEffectiveGroupMode,
   resolveEffectivePinMode,
@@ -47,6 +49,10 @@ import {
   type T3WorkspaceProfileId,
 } from "@t3tools/contracts";
 import * as Dialog from "../../components/ui/Dialog";
+import {
+  planBulkThreadWorkspaceVisibilityChange,
+  resolveExplicitSendSourceWorkspaceId,
+} from "@t3tools/client-runtime/state/workspace-profiles";
 import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -513,7 +519,9 @@ export function HomeScreen(props: HomeScreenProps) {
     statesByEnvironment: workspaceStatesByEnvironment,
     isThreadInOtherWorkspaces,
     shouldArchiveEverywhere,
+    getVisibleWorkspaceIds,
     getThreadWorkspaceEntries,
+    getBulkThreadWorkspaceEntries,
     getRowSentFromLabel,
     setThreadVisibility,
   } = useMobileWorkspaces();
@@ -547,6 +555,7 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleProjectFolder,
   } = useThreadListShelfPreferences();
   const {
+    views: threadViews,
     activeView: activeThreadView,
     isDefaultView: isDefaultThreadView,
     isMailboxMode: isMailboxViewMode,
@@ -556,23 +565,64 @@ export function HomeScreen(props: HomeScreenProps) {
     setThreadPinned: setThreadPinnedInView,
     setThreadsPinned: setThreadsPinnedInView,
   } = useMobileThreadViews();
-  const otherWorkspaceThreadKeys = useMemo(() => {
-    const keys = new Set<string>();
+  const { otherWorkspaceThreadKeys, sentFromThreadKeys } = useMemo(() => {
+    const other = new Set<string>();
+    const sentFrom = new Set<string>();
     for (const thread of props.threads) {
+      const key = scopedThreadKey(thread.environmentId, thread.id);
       if (isThreadInOtherWorkspaces(thread)) {
-        keys.add(scopedThreadKey(thread.environmentId, thread.id));
+        other.add(key);
+      } else if (getRowSentFromLabel(thread, m) !== null) {
+        sentFrom.add(key);
       }
     }
-    return keys;
-  }, [props.threads, isThreadInOtherWorkspaces]);
+    return { otherWorkspaceThreadKeys: other, sentFromThreadKeys: sentFrom };
+  }, [props.threads, isThreadInOtherWorkspaces, getRowSentFromLabel, m]);
   const handleSetThreadWorkspaceVisibility = useStableCallback(
     (targetThread: EnvironmentThreadShell, workspaceId: T3WorkspaceProfileId, visible: boolean) => {
+      const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+        activeWorkspaceId: activeMobileWorkspace.id,
+        targetWorkspaceId: workspaceId,
+        visible,
+      });
       void setThreadVisibility({
         threadRef: { environmentId: targetThread.environmentId, threadId: targetThread.id },
         workspaceId,
         visible,
+        ...(sentFromWorkspaceId !== null ? { sentFromWorkspaceId } : {}),
       }).then((succeeded) => {
         if (!succeeded) {
+          Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);
+        }
+      });
+    },
+  );
+  const handleBulkToggleWorkspaceVisibility = useStableCallback(
+    (workspaceId: T3WorkspaceProfileId, targets: ReadonlyArray<EnvironmentThreadShell>) => {
+      const plan = planBulkThreadWorkspaceVisibilityChange({
+        workspaceId,
+        items: targets.map((thread) => ({
+          item: thread,
+          visibleWorkspaceIds: getVisibleWorkspaceIds(thread),
+        })),
+      });
+      if (plan.targets.length === 0) return;
+      const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+        activeWorkspaceId: activeMobileWorkspace.id,
+        targetWorkspaceId: workspaceId,
+        visible: plan.visible,
+      });
+      void Promise.all(
+        plan.targets.map((thread) =>
+          setThreadVisibility({
+            threadRef: { environmentId: thread.environmentId, threadId: thread.id },
+            workspaceId,
+            visible: plan.visible,
+            ...(sentFromWorkspaceId !== null ? { sentFromWorkspaceId } : {}),
+          }),
+        ),
+      ).then((results) => {
+        if (results.some((ok) => !ok)) {
           Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);
         }
       });
@@ -694,6 +744,7 @@ export function HomeScreen(props: HomeScreenProps) {
     hiddenThreadKeys,
     activeWorkspaceId: activeMobileWorkspace.id,
     otherWorkspaceThreadKeys,
+    sentFromThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes: activeThreadView.mailboxSnoozes,
     pinnedBehavior: activeThreadView.pinnedBehavior,
@@ -886,6 +937,24 @@ export function HomeScreen(props: HomeScreenProps) {
         false,
       );
     },
+    getHideInViewEntries: (targets) =>
+      buildThreadViewHideEntries({
+        views: threadViews,
+        threadKeys: targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+      }),
+    onToggleHideInView: (viewId, targets) => {
+      const targetView = threadViews.find((view) => view.id === viewId);
+      if (!targetView) return;
+      const plan = planBulkThreadViewHideToggle({
+        view: targetView,
+        threadKeys: targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+      });
+      if (plan.targetKeys.length > 0) {
+        setThreadsHiddenInView(targetView.id, plan.targetKeys, plan.hidden);
+      }
+    },
+    getWorkspaceEntries: getBulkThreadWorkspaceEntries,
+    onToggleWorkspaceVisibility: handleBulkToggleWorkspaceVisibility,
     onBeforeEnterSelection: () => openSwipeableRef.current?.close(),
   });
   const homeBaseListItems: readonly Exclude<HomeListItem, ThreadListShelfSpacerItem>[] = (() => {
@@ -1239,6 +1308,17 @@ export function HomeScreen(props: HomeScreenProps) {
         onToggleHideFromView={(targetThread, hidden) => {
           setThreadHiddenInView(
             activeThreadView.id,
+            scopedThreadKey(targetThread.environmentId, targetThread.id),
+            hidden,
+          );
+        }}
+        hideInViewEntries={buildThreadViewHideEntries({
+          views: threadViews,
+          threadKeys: [threadKey],
+        })}
+        onToggleHideInView={(targetThread, viewId, hidden) => {
+          setThreadHiddenInView(
+            viewId,
             scopedThreadKey(targetThread.environmentId, targetThread.id),
             hidden,
           );

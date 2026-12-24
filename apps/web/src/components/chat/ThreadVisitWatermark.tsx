@@ -3,6 +3,7 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
+import { resolveActiveWorkspaceSentFromKey } from "@t3tools/client-runtime/state/workspace-profiles";
 import { type ScopedThreadRef } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
@@ -13,6 +14,10 @@ import { useOwnerWindow } from "../../lib/ownerWindow";
 import { useUiStateStore } from "../../uiStateStore";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { activeThreadViewIsMailboxAtom } from "../../state/threadViews";
+import {
+  syncedWorkspacesStateAtom,
+  workspaceProfileEnvironment,
+} from "../../state/workspaceProfiles";
 import { threadOpens } from "~/state/threadOpens";
 
 // A thread pop-out is viewed through its own window, so each window has its own tracker.
@@ -35,7 +40,16 @@ const wakeAwareVisitShell = Atom.family((key: string) => {
       );
       get.addFinalizer(() => clearTimeout(timer));
     }
-    return { ...shell, wokeAt };
+    const activeWorkspaceId = get(syncedWorkspacesStateAtom).activeWorkspace.id;
+    const statesForThread =
+      get(workspaceProfileEnvironment.statesAtom(ref.environmentId)).statesByThreadId.get(
+        ref.threadId,
+      ) ?? [];
+    const unseenWorkspaceSendKey = resolveActiveWorkspaceSentFromKey({
+      activeWorkspaceId,
+      statesForThread,
+    });
+    return { ...shell, wokeAt, unseenWorkspaceSendKey };
   }).pipe(Atom.withLabel(`web-thread-visit-shell:${key}`));
 });
 

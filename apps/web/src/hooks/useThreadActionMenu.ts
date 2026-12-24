@@ -62,7 +62,9 @@ import {
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { readLocalApi } from "../localApi";
 import { readActiveThreadView, setThreadPinnedInViewImperative } from "../state/threadViews";
+import { resolveExplicitSendSourceWorkspaceId } from "@t3tools/client-runtime/state/workspace-profiles";
 import {
+  readActiveWorkspaceForEnvironment,
   readShouldLabelArchiveEverywhere,
   readThreadWorkspaceMenuEntries,
   setThreadWorkspaceVisibilityImperative,
@@ -251,10 +253,17 @@ export function useThreadActionMenu(input: {
           (entry) => entry.id === workspaceId,
         );
         if (!currentEntry) return;
+        const nextVisible = !currentEntry.visible;
+        const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+          activeWorkspaceId: readActiveWorkspaceForEnvironment(threadRef.environmentId).id,
+          targetWorkspaceId: workspaceId,
+          visible: nextVisible,
+        });
         const result = await setThreadWorkspaceVisibilityImperative(
           threadRef,
           workspaceId,
-          !currentEntry.visible,
+          nextVisible,
+          ...(sentFromWorkspaceId !== null ? [{ sentFromWorkspaceId }] : []),
         );
         if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
           failureToast(

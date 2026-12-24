@@ -1420,6 +1420,7 @@ export function buildThreadListItems(input: {
   readonly mailboxMode?: boolean;
   readonly hiddenThreadKeys?: ReadonlySet<string> | null;
   readonly otherWorkspaceThreadKeys?: ReadonlySet<string> | null;
+  readonly sentFromThreadKeys?: ReadonlySet<string> | null;
   readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
   readonly mailboxSnoozes?: ReadonlyArray<ThreadViewMailboxSnooze>;
   readonly urgentThreads?: UrgentThreadMap | undefined;
@@ -1490,6 +1491,7 @@ export function buildThreadListItems(input: {
     mailboxMode: input.mailboxMode,
     hiddenThreadKeys: input.hiddenThreadKeys,
     otherWorkspaceThreadKeys: input.otherWorkspaceThreadKeys,
+    sentFromThreadKeys: input.sentFromThreadKeys,
     mailboxQueueDeferrals: input.mailboxQueueDeferrals,
     mailboxSnoozes: input.mailboxSnoozes,
     urgentThreads: input.urgentThreads,

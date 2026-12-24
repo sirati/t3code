@@ -92,6 +92,8 @@ vi.mock("../state/threadViews", () => ({
   setThreadPinnedInViewImperative: vi.fn(),
 }));
 vi.mock("../state/workspaceProfiles", () => ({
+  readActiveWorkspaceForEnvironment: () => ({ id: "default", name: "Default" }),
+  readShouldLabelArchiveEverywhere: () => false,
   readThreadWorkspaceMenuEntries: () => [],
   setThreadWorkspaceVisibilityImperative: vi.fn(async () => AsyncResult.success(undefined)),
 }));

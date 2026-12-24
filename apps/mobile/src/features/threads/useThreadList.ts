@@ -188,6 +188,7 @@ export function useThreadList(input: {
   readonly hiddenThreadKeys?: ReadonlySet<string> | null;
   readonly activeWorkspaceId?: T3WorkspaceProfileId;
   readonly otherWorkspaceThreadKeys?: ReadonlySet<string> | null;
+  readonly sentFromThreadKeys?: ReadonlySet<string> | null;
   readonly mailboxQueueDeferrals?: LayoutInput["mailboxQueueDeferrals"];
   readonly mailboxSnoozes?: LayoutInput["mailboxSnoozes"];
   readonly pinnedBehavior?: LayoutInput["pinnedBehavior"];
@@ -366,6 +367,7 @@ export function useThreadList(input: {
         mailboxMode: input.mailboxMode,
         hiddenThreadKeys: input.hiddenThreadKeys,
         otherWorkspaceThreadKeys: input.otherWorkspaceThreadKeys,
+        sentFromThreadKeys: input.sentFromThreadKeys,
         mailboxQueueDeferrals: input.mailboxQueueDeferrals,
         mailboxSnoozes: input.mailboxSnoozes,
         pinnedBehavior: input.pinnedBehavior,
@@ -422,6 +424,7 @@ export function useThreadList(input: {
       input.mailboxMode,
       input.hiddenThreadKeys,
       input.otherWorkspaceThreadKeys,
+      input.sentFromThreadKeys,
       input.mailboxQueueDeferrals,
       input.mailboxSnoozes,
       input.pinnedBehavior,

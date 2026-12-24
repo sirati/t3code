@@ -511,6 +511,7 @@ const migrationEntries = [
     "AuthSessionWorkspaceProfile",
     () => import("./Migrations/178_AuthSessionWorkspaceProfile.ts"),
   ],
+  [179, "ThreadWorkspaceSentFrom", () => import("./Migrations/179_ThreadWorkspaceSentFrom.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

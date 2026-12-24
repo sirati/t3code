@@ -2009,7 +2009,7 @@ describe("sidebar custom views: pinMode, groupMode, and bulk hide", () => {
       contextMenu: {
         show: vi.fn(async (items: ReadonlyArray<ContextMenuItem<string>>) => {
           lastMenuItems = items;
-          return "hide-from-view";
+          return "hide-in-view:view-bulk";
         }),
         close: vi.fn(async () => undefined),
       },
@@ -2036,7 +2036,8 @@ describe("sidebar custom views: pinMode, groupMode, and bulk hide", () => {
     row0.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
 
     await expect.poll(() => readActiveThreadView().hiddenThreadKeys).toEqual([keys[0], keys[1]]);
-    expect(lastMenuItems.some((item) => item.id === "hide-from-view")).toBe(true);
+    const hideInViewMenu = lastMenuItems.find((item) => item.id === "hide-in-view");
+    expect(hideInViewMenu?.children?.map((child) => child.id)).toContain("hide-in-view:view-bulk");
     expect(lastMenuItems.some((item) => item.id === "pin")).toBe(true);
     expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
     await expect.element(screen.getByText("Hidden")).toBeVisible();

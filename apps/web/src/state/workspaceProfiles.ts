@@ -17,6 +17,7 @@ import {
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
+  buildBulkThreadWorkspaceVisibilityEntries,
   buildThreadWorkspaceVisibilityEntries,
   buildWorkspaceSettingsPatchForEnvironment,
   createWorkspaceProfileEnvironmentAtoms,
@@ -26,8 +27,10 @@ import {
   registerActiveWorkspaceIdResolver,
   resolveActiveWorkspaceForEnvironment,
   resolveConvergedWorkspacesState,
+  resolveThreadVisibleWorkspaceIds,
   shouldLabelArchiveEverywhere,
   type EnvironmentWorkspaceThreadStates,
+  type ThreadWorkspaceVisibilityEntry,
   type WorkspaceSyncEnvironmentTarget,
   type WorkspaceSyncSource,
 } from "@t3tools/client-runtime/state/workspace-profiles";
@@ -427,10 +430,30 @@ export function getThreadStatesForThread(
   );
 }
 
-export interface ThreadWorkspaceMenuEntry {
-  readonly id: T3WorkspaceProfileId;
-  readonly name: string;
-  readonly visible: boolean;
+export type ThreadWorkspaceMenuEntry = ThreadWorkspaceVisibilityEntry;
+
+export function readThreadVisibleWorkspaceIds(
+  threadRef: ScopedThreadRef,
+  archivedAt?: string | null,
+): ReadonlySet<T3WorkspaceProfileId> {
+  const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+  const serverConfig = appAtomRegistry
+    .get(environmentServerConfigsAtom)
+    .get(threadRef.environmentId);
+  const normalized = normalizeWorkspaceProfiles(
+    synced.workspaces.length > 0
+      ? synced.workspaces
+      : (serverConfig?.settings.workspaces ?? [DEFAULT_WORKSPACE_PROFILE]),
+    serverConfig?.settings.defaultWorkspaceId ?? DEFAULT_WORKSPACE_PROFILE_ID,
+  );
+  const statesForEnv = readEnvironmentWorkspaceThreadStates(threadRef.environmentId);
+  const statesForThread = statesForEnv.statesByThreadId.get(threadRef.threadId) ?? [];
+  return resolveThreadVisibleWorkspaceIds({
+    workspaces: normalized.workspaces,
+    defaultWorkspaceId: normalized.defaultWorkspaceId,
+    statesForThread,
+    archivedAt: archivedAt ?? null,
+  });
 }
 
 /**
@@ -458,6 +481,39 @@ export function readThreadWorkspaceMenuEntries(
     defaultWorkspaceId: normalized.defaultWorkspaceId,
     statesForThread,
     archivedAt: archivedAt ?? null,
+  });
+}
+
+/**
+ * Reads the concrete workspace visibility entries for multi-selected threads in "Show in workspace".
+ * Returns an empty array when only a single concrete workspace exists or no threads are selected.
+ */
+export function readBulkThreadWorkspaceMenuEntries(
+  threads: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly id: ThreadId;
+    readonly archivedAt?: string | null;
+  }>,
+): ReadonlyArray<ThreadWorkspaceMenuEntry> {
+  if (threads.length === 0) return [];
+  const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+  const firstEnvConfig = appAtomRegistry
+    .get(environmentServerConfigsAtom)
+    .get(threads[0]!.environmentId);
+  const normalized = normalizeWorkspaceProfiles(
+    synced.workspaces.length > 0
+      ? synced.workspaces
+      : (firstEnvConfig?.settings.workspaces ?? [DEFAULT_WORKSPACE_PROFILE]),
+    firstEnvConfig?.settings.defaultWorkspaceId ?? DEFAULT_WORKSPACE_PROFILE_ID,
+  );
+  return buildBulkThreadWorkspaceVisibilityEntries({
+    workspaces: normalized.workspaces,
+    targets: threads.map((thread) => ({
+      visibleWorkspaceIds: readThreadVisibleWorkspaceIds(
+        { environmentId: thread.environmentId, threadId: thread.id },
+        thread.archivedAt,
+      ),
+    })),
   });
 }
 
@@ -498,6 +554,7 @@ export function setThreadWorkspaceVisibilityImperative(
   threadRef: ScopedThreadRef,
   workspaceId: T3WorkspaceProfileId,
   visible: boolean,
+  options?: { readonly sentFromWorkspaceId?: T3WorkspaceProfileId | null | undefined },
 ) {
   return runAtomCommand(
     appAtomRegistry,
@@ -508,6 +565,9 @@ export function setThreadWorkspaceVisibilityImperative(
         threadId: threadRef.threadId,
         workspaceId,
         visible,
+        ...(options?.sentFromWorkspaceId !== undefined
+          ? { sentFromWorkspaceId: options.sentFromWorkspaceId }
+          : {}),
       },
     },
     { reportFailure: false },

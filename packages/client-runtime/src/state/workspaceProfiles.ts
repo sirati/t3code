@@ -7,6 +7,7 @@ import {
   WS_METHODS,
   getConcreteWorkspaceProfiles,
   isEverythingWorkspaceId,
+  isListedThreadLineage,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
   normalizeWorkspaceProfiles,
@@ -21,6 +22,7 @@ import {
   type AuthSessionId,
   type EnvironmentId,
   type MailboxQueueDeferral,
+  type OrchestrationV2ThreadShell,
   type ServerSettings,
   type ServerSettingsPatch,
   type T3WorkspaceProfile,
@@ -931,6 +933,208 @@ export function createWorkspaceProfilesConvergenceController(input: {
   };
 }
 
+export interface WorkspaceAffinityThreadNode {
+  readonly id: ThreadId;
+  readonly environmentId?: EnvironmentId | undefined;
+  readonly lineage?: OrchestrationV2ThreadShell["lineage"] | undefined;
+  readonly delegatedFrom?: OrchestrationV2ThreadShell["delegatedFrom"] | null | undefined;
+  readonly archivedAt?: string | null | undefined;
+  readonly settledOverride?: "settled" | "active" | null | undefined;
+}
+
+export interface ResolvedWorkspaceAffinityOwner<
+  T extends WorkspaceAffinityThreadNode = WorkspaceAffinityThreadNode,
+> {
+  readonly environmentId: EnvironmentId | undefined;
+  readonly threadId: ThreadId;
+  readonly ownerThread: T | null;
+  readonly isSubthread: boolean;
+}
+
+/**
+ * True when `thread` is a non-listed subthread (subagent, remote delegate, side chat, workflow
+ * step, postbox base/triage thread) that never owns independent workspace affinity.
+ */
+export function isSubthreadWithoutWorkspaceAffinity(
+  thread: Pick<WorkspaceAffinityThreadNode, "lineage" | "delegatedFrom"> | null | undefined,
+): boolean {
+  if (thread == null) return false;
+  if (thread.delegatedFrom != null) return true;
+  return thread.lineage !== undefined && !isListedThreadLineage(thread.lineage);
+}
+
+/**
+ * Resolves the owning top-level thread whose workspace affinity governs `thread`.
+ * Subthreads walk `parentThreadId` (with cycle guard and `rootThreadId` fallback) to the nearest listed ancestor.
+ */
+export function resolveWorkspaceAffinityOwner<T extends WorkspaceAffinityThreadNode>(
+  thread: T,
+  options?: {
+    readonly findThread?: (ref: {
+      readonly environmentId?: EnvironmentId | undefined;
+      readonly threadId: ThreadId;
+    }) => T | null | undefined;
+    readonly hasStatesForThread?: (ref: {
+      readonly environmentId?: EnvironmentId | undefined;
+      readonly threadId: ThreadId;
+    }) => boolean;
+  },
+): ResolvedWorkspaceAffinityOwner<T> {
+  const findThread = options?.findThread;
+  const hasStatesForThread = options?.hasStatesForThread;
+
+  if (thread.lineage === undefined && thread.delegatedFrom == null) {
+    const hydrated = findThread?.({ environmentId: thread.environmentId, threadId: thread.id });
+    if (hydrated != null && (hydrated.lineage !== undefined || hydrated.delegatedFrom != null)) {
+      return resolveWorkspaceAffinityOwner(hydrated, options);
+    }
+    return {
+      environmentId: thread.environmentId,
+      threadId: thread.id,
+      ownerThread: thread,
+      isSubthread: false,
+    };
+  }
+
+  if (
+    thread.delegatedFrom == null &&
+    thread.lineage !== undefined &&
+    isListedThreadLineage(thread.lineage)
+  ) {
+    return {
+      environmentId: thread.environmentId,
+      threadId: thread.id,
+      ownerThread: thread,
+      isSubthread: false,
+    };
+  }
+
+  const visited = new Set<string>();
+  let current: T = thread;
+  let currentEnvId = thread.environmentId;
+
+  while (true) {
+    const visitKey = `${currentEnvId ?? ""}:${current.id}`;
+    if (visited.has(visitKey)) {
+      return {
+        environmentId: currentEnvId,
+        threadId: current.id,
+        ownerThread: null,
+        isSubthread: true,
+      };
+    }
+    visited.add(visitKey);
+
+    const lineage = current.lineage;
+    if (current.delegatedFrom == null && lineage !== undefined && isListedThreadLineage(lineage)) {
+      return {
+        environmentId: currentEnvId,
+        threadId: current.id,
+        ownerThread: current,
+        isSubthread: true,
+      };
+    }
+
+    const parentId = lineage?.parentThreadId ?? null;
+    const rootId = lineage?.rootThreadId;
+
+    if (parentId !== null) {
+      const parent = findThread?.({ environmentId: currentEnvId, threadId: parentId });
+      if (parent != null) {
+        current = parent;
+        currentEnvId = parent.environmentId ?? currentEnvId;
+        continue;
+      }
+      if (
+        hasStatesForThread !== undefined &&
+        hasStatesForThread({ environmentId: currentEnvId, threadId: parentId })
+      ) {
+        return {
+          environmentId: currentEnvId,
+          threadId: parentId,
+          ownerThread: null,
+          isSubthread: true,
+        };
+      }
+    }
+
+    if (rootId !== undefined && rootId !== current.id) {
+      const root = findThread?.({ environmentId: currentEnvId, threadId: rootId });
+      if (root != null) {
+        current = root;
+        currentEnvId = root.environmentId ?? currentEnvId;
+        continue;
+      }
+      return {
+        environmentId: currentEnvId,
+        threadId: rootId,
+        ownerThread: null,
+        isSubthread: true,
+      };
+    }
+
+    if (current.delegatedFrom != null) {
+      const remoteFrom = current.delegatedFrom;
+      const remoteParent = findThread?.({
+        environmentId: remoteFrom.environmentId,
+        threadId: remoteFrom.threadId,
+      });
+      if (remoteParent != null) {
+        current = remoteParent;
+        currentEnvId = remoteParent.environmentId ?? remoteFrom.environmentId;
+        continue;
+      }
+      return {
+        environmentId: remoteFrom.environmentId,
+        threadId: remoteFrom.threadId,
+        ownerThread: null,
+        isSubthread: true,
+      };
+    }
+
+    if (parentId !== null) {
+      return {
+        environmentId: currentEnvId,
+        threadId: parentId,
+        ownerThread: null,
+        isSubthread: true,
+      };
+    }
+
+    return {
+      environmentId: currentEnvId,
+      threadId: current.id,
+      ownerThread: null,
+      isSubthread: true,
+    };
+  }
+}
+
+export function resolveWorkspaceAffinityThreadId<T extends WorkspaceAffinityThreadNode>(
+  thread: T,
+  lookup?: ReadonlyMap<ThreadId, T> | ((threadId: ThreadId) => T | null | undefined),
+  options?: {
+    readonly hasStatesForThread?: (threadId: ThreadId) => boolean;
+  },
+): ThreadId {
+  const findThread =
+    lookup === undefined
+      ? undefined
+      : typeof lookup === "function"
+        ? ({ threadId }: { readonly threadId: ThreadId }) => lookup(threadId)
+        : ({ threadId }: { readonly threadId: ThreadId }) => lookup.get(threadId);
+  const hasStatesForThread = options?.hasStatesForThread;
+  return resolveWorkspaceAffinityOwner(thread, {
+    ...(findThread !== undefined ? { findThread } : {}),
+    ...(hasStatesForThread !== undefined
+      ? {
+          hasStatesForThread: ({ threadId }: { readonly threadId: ThreadId }) =>
+            hasStatesForThread(threadId),
+        }
+      : {}),
+  }).threadId;
+}
+
 export type ThreadWorkspacePlacement = "active" | "settled" | "otherWorkspaces" | "archived";
 
 /**
@@ -1069,7 +1273,9 @@ export function shouldLabelArchiveEverywhere(input: {
   readonly statesLoaded?: boolean | undefined;
   readonly threadArchivedAt?: string | null | undefined;
   readonly threadSettledOverride?: "settled" | "active" | null | undefined;
+  readonly isSubthread?: boolean | undefined;
 }): boolean {
+  if (input.isSubthread === true) return false;
   if (isEverythingWorkspaceId(input.activeWorkspaceId)) return false;
   const concrete = getConcreteWorkspaceProfiles(input.workspaces);
   if (concrete.length <= 1) return false;
@@ -1259,7 +1465,9 @@ export function buildThreadWorkspaceVisibilityEntries(input: {
   readonly defaultWorkspaceId: T3WorkspaceProfileId;
   readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
   readonly archivedAt?: string | null | undefined;
+  readonly isSubthread?: boolean | undefined;
 }): ReadonlyArray<ThreadWorkspaceVisibilityEntry> {
+  if (input.isSubthread === true) return [];
   const concrete = getConcreteWorkspaceProfiles(input.workspaces);
   if (concrete.length <= 1) return [];
   const visibleIds = resolveThreadVisibleWorkspaceIds(input);
@@ -1454,6 +1662,8 @@ export interface ProjectableWorkspaceThreadShell {
   readonly settledOverride: "settled" | "active" | null;
   readonly settledAt: string | null;
   readonly archivedAt: string | null;
+  readonly lineage?: OrchestrationV2ThreadShell["lineage"] | undefined;
+  readonly delegatedFrom?: OrchestrationV2ThreadShell["delegatedFrom"] | null | undefined;
   readonly pinnedAt?: string | null | undefined;
   readonly pinOrderKey?: string | null | undefined;
   readonly group?: ThreadGroup | null | undefined;
@@ -1464,6 +1674,7 @@ export interface ProjectableWorkspaceThreadShell {
  * Projects a thread shell for the active workspace profile on workspace-aware clients.
  * Non-member and partially-settled threads stay unarchived (`archivedAt: null`) so they render in
  * the `"Other Workspaces"` shelf instead of being hidden as archived.
+ * Subthreads keep their own global settled/archived/pinned/group state untouched.
  */
 export function projectThreadShellForWorkspace<T extends ProjectableWorkspaceThreadShell>(
   thread: T,
@@ -1475,6 +1686,9 @@ export function projectThreadShellForWorkspace<T extends ProjectableWorkspaceThr
     readonly statesLoaded?: boolean | undefined;
   },
 ): T {
+  if (isSubthreadWithoutWorkspaceAffinity(thread)) {
+    return thread;
+  }
   const { activeWorkspace, defaultWorkspaceId, statesForThread } = input;
   const workspaces = input.workspaces ?? [activeWorkspace];
   const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));

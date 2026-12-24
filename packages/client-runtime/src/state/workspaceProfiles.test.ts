@@ -44,6 +44,7 @@ import {
   createWorkspaceProfilesConvergenceController,
   formatSentFromWorkspaceLabel,
   isStaleSettledThread,
+  isSubthreadWithoutWorkspaceAffinity,
   isThreadSeenByWorkspace,
   isThreadVisibleInWorkspace,
   nextWorkspacesUpdatedAt,
@@ -59,10 +60,13 @@ import {
   resolveThreadRowSentFromLabel,
   resolveThreadVisibleWorkspaceIds,
   resolveThreadWorkspacePlacement,
+  resolveWorkspaceAffinityOwner,
+  resolveWorkspaceAffinityThreadId,
   shouldLabelArchiveEverywhere,
   updateWorkspaceProfileInSettings,
   validateWorkspaceProfileName,
   type ProjectableWorkspaceThreadShell,
+  type WorkspaceAffinityThreadNode,
   type WorkspaceSyncEnvironmentTarget,
 } from "./workspaceProfiles.ts";
 
@@ -1257,4 +1261,277 @@ describe("workspaceProfiles client-runtime state", () => {
         expect(states.statesByThreadId.get(THREAD_1)?.[0]?.workspaceId).toBe("work");
       }),
   );
+
+  it("inherits owning top-level thread workspace affinity for subthreads without overriding subthread settle/archive state", () => {
+    const ROOT = ThreadId.make("thread-root");
+    const USER_FORK = ThreadId.make("thread-user-fork");
+    const SUB_1 = ThreadId.make("thread-sub-1");
+    const SUB_2 = ThreadId.make("thread-sub-2");
+    const FORK_SUB = ThreadId.make("thread-fork-sub");
+    const SIDE_CHAT = ThreadId.make("thread-side-chat");
+    const WORKFLOW_STEP = ThreadId.make("thread-workflow-step");
+    const CYCLE_A = ThreadId.make("thread-cycle-a");
+    const CYCLE_B = ThreadId.make("thread-cycle-b");
+    const REMOTE_ENV = EnvironmentId.make("env-remote");
+    const REMOTE_PARENT = ThreadId.make("thread-remote-parent");
+    const REMOTE_CHILD = ThreadId.make("thread-remote-child");
+
+    const nodes = new Map<ThreadId, WorkspaceAffinityThreadNode>([
+      [
+        ROOT,
+        {
+          environmentId: ENV_ID,
+          id: ROOT,
+          lineage: { rootThreadId: ROOT, parentThreadId: null, relationshipToParent: null },
+        },
+      ],
+      [
+        USER_FORK,
+        {
+          environmentId: ENV_ID,
+          id: USER_FORK,
+          lineage: { rootThreadId: ROOT, parentThreadId: ROOT, relationshipToParent: "fork" },
+        },
+      ],
+      [
+        SUB_1,
+        {
+          environmentId: ENV_ID,
+          id: SUB_1,
+          lineage: { rootThreadId: ROOT, parentThreadId: ROOT, relationshipToParent: "subagent" },
+        },
+      ],
+      [
+        SUB_2,
+        {
+          environmentId: ENV_ID,
+          id: SUB_2,
+          lineage: { rootThreadId: ROOT, parentThreadId: SUB_1, relationshipToParent: "subagent" },
+        },
+      ],
+      [
+        FORK_SUB,
+        {
+          environmentId: ENV_ID,
+          id: FORK_SUB,
+          lineage: {
+            rootThreadId: ROOT,
+            parentThreadId: USER_FORK,
+            relationshipToParent: "subagent",
+          },
+        },
+      ],
+      [
+        SIDE_CHAT,
+        {
+          environmentId: ENV_ID,
+          id: SIDE_CHAT,
+          lineage: {
+            rootThreadId: ROOT,
+            parentThreadId: ROOT,
+            relationshipToParent: "fork",
+            sideChat: true,
+          },
+        },
+      ],
+      [
+        WORKFLOW_STEP,
+        {
+          environmentId: ENV_ID,
+          id: WORKFLOW_STEP,
+          lineage: {
+            rootThreadId: ROOT,
+            parentThreadId: ROOT,
+            relationshipToParent: null,
+            workflowStep: true,
+          },
+        },
+      ],
+      [
+        CYCLE_A,
+        {
+          environmentId: ENV_ID,
+          id: CYCLE_A,
+          lineage: {
+            rootThreadId: CYCLE_A,
+            parentThreadId: CYCLE_B,
+            relationshipToParent: "subagent",
+          },
+        },
+      ],
+      [
+        CYCLE_B,
+        {
+          environmentId: ENV_ID,
+          id: CYCLE_B,
+          lineage: {
+            rootThreadId: CYCLE_A,
+            parentThreadId: CYCLE_A,
+            relationshipToParent: "subagent",
+          },
+        },
+      ],
+      [
+        REMOTE_CHILD,
+        {
+          environmentId: ENV_ID,
+          id: REMOTE_CHILD,
+          lineage: {
+            rootThreadId: REMOTE_CHILD,
+            parentThreadId: null,
+            relationshipToParent: "subagent",
+          },
+          delegatedFrom: {
+            environmentId: REMOTE_ENV,
+            threadId: REMOTE_PARENT,
+            title: "Remote Parent",
+          },
+        },
+      ],
+    ]);
+    const lookup = (id: ThreadId) => nodes.get(id);
+    const findThread = ({ threadId }: { readonly threadId: ThreadId }) => nodes.get(threadId);
+
+    // Top-level and normal user forks own their own workspace affinity.
+    expect(isSubthreadWithoutWorkspaceAffinity(nodes.get(ROOT)!)).toBe(false);
+    expect(isSubthreadWithoutWorkspaceAffinity(nodes.get(USER_FORK)!)).toBe(false);
+    expect(resolveWorkspaceAffinityOwner(nodes.get(ROOT)!, { findThread })).toMatchObject({
+      environmentId: ENV_ID,
+      threadId: ROOT,
+      isSubthread: false,
+    });
+    expect(resolveWorkspaceAffinityOwner(nodes.get(USER_FORK)!, { findThread })).toMatchObject({
+      environmentId: ENV_ID,
+      threadId: USER_FORK,
+      isSubthread: false,
+    });
+
+    // Direct subagent, nested sub-sub-agent, side chat, and workflow step inherit root owner.
+    for (const id of [SUB_1, SUB_2, SIDE_CHAT, WORKFLOW_STEP]) {
+      expect(isSubthreadWithoutWorkspaceAffinity(nodes.get(id)!)).toBe(true);
+      expect(resolveWorkspaceAffinityOwner(nodes.get(id)!, { findThread })).toMatchObject({
+        environmentId: ENV_ID,
+        threadId: ROOT,
+        isSubthread: true,
+      });
+    }
+
+    // Bare thread ref without lineage hydrates via findThread (e.g. ThreadQuickSearch).
+    expect(
+      resolveWorkspaceAffinityOwner({ environmentId: ENV_ID, id: SUB_2 }, { findThread }),
+    ).toMatchObject({
+      environmentId: ENV_ID,
+      threadId: ROOT,
+      isSubthread: true,
+    });
+
+    // Subagent of a user fork inherits the user fork (nearest listed ancestor), NOT grandparent root.
+    expect(resolveWorkspaceAffinityThreadId(nodes.get(FORK_SUB)!, lookup)).toBe(USER_FORK);
+
+    // Deep link with unloaded intermediate subagent falls back to rootThreadId.
+    const withoutIntermediate = (id: ThreadId) => (id === SUB_1 ? undefined : nodes.get(id));
+    expect(resolveWorkspaceAffinityThreadId(nodes.get(SUB_2)!, withoutIntermediate)).toBe(ROOT);
+
+    // Unloaded listed user fork that has workspace state rows keeps fork affinity instead of jumping to root.
+    const withoutFork = (id: ThreadId) => (id === USER_FORK ? undefined : nodes.get(id));
+    expect(
+      resolveWorkspaceAffinityThreadId(nodes.get(FORK_SUB)!, withoutFork, {
+        hasStatesForThread: (id) => id === USER_FORK,
+      }),
+    ).toBe(USER_FORK);
+
+    // Cycle guard terminates safely without hanging.
+    expect(resolveWorkspaceAffinityOwner(nodes.get(CYCLE_A)!, { findThread }).isSubthread).toBe(
+      true,
+    );
+
+    // Cross-environment delegated child inherits remote parent's ref.
+    expect(resolveWorkspaceAffinityOwner(nodes.get(REMOTE_CHILD)!, { findThread })).toMatchObject({
+      environmentId: REMOTE_ENV,
+      threadId: REMOTE_PARENT,
+      isSubthread: true,
+    });
+
+    // Subthread projection preserves the subthread's OWN settled/archived/pinned/group state,
+    // never overwriting it from parent workspace rows (nor hiding it as settled/archived).
+    const workspaces = [PERSONAL, WORK, EVERYTHING_WORKSPACE_PROFILE];
+    const parentSettledInWork: ReadonlyArray<ThreadWorkspaceStateEntry> = [
+      {
+        threadId: ROOT,
+        workspaceId: "work",
+        seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+        lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+        sentFromWorkspaceId: null,
+        settledAt: IsoDateTime.make("2026-04-10T11:00:00.000Z"),
+        archivedAt: IsoDateTime.make("2026-04-10T12:00:00.000Z"),
+        pinnedAt: IsoDateTime.make("2026-04-10T10:05:00.000Z"),
+        group: { id: "g-work", name: "Work Group" },
+      },
+    ];
+    const unsettledSubagentShell: ProjectableWorkspaceThreadShell = {
+      ...makeShell(SUB_1),
+      lineage: nodes.get(SUB_1)!.lineage,
+      settledOverride: null,
+      settledAt: null,
+      archivedAt: null,
+    };
+    const projectedUnsettled = projectThreadShellForWorkspace(unsettledSubagentShell, {
+      activeWorkspace: WORK,
+      workspaces,
+      defaultWorkspaceId: "personal",
+      statesForThread: parentSettledInWork,
+      statesLoaded: true,
+    });
+    expect(projectedUnsettled).toBe(unsettledSubagentShell);
+    expect(projectedUnsettled.settledOverride).toBeNull();
+    expect(projectedUnsettled.archivedAt).toBeNull();
+    expect(projectedUnsettled.pinnedAt).toBeNull();
+    expect(projectedUnsettled.group).toBeNull();
+
+    const settledSubagentShell: ProjectableWorkspaceThreadShell = {
+      ...makeShell(SUB_2),
+      lineage: nodes.get(SUB_2)!.lineage,
+      settledOverride: "settled",
+      settledAt: "2026-04-10T13:00:00.000Z",
+      archivedAt: null,
+    };
+    const projectedSettled = projectThreadShellForWorkspace(settledSubagentShell, {
+      activeWorkspace: PERSONAL,
+      workspaces,
+      defaultWorkspaceId: "personal",
+      statesForThread: [],
+      statesLoaded: true,
+    });
+    expect(projectedSettled).toBe(settledSubagentShell);
+    expect(projectedSettled.settledOverride).toBe("settled");
+    expect(projectedSettled.settledAt).toBe("2026-04-10T13:00:00.000Z");
+
+    // Subthreads never show workspace visibility menus or "Archive everywhere".
+    expect(
+      buildThreadWorkspaceVisibilityEntries({
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: parentSettledInWork,
+        isSubthread: true,
+      }),
+    ).toEqual([]);
+    expect(
+      shouldLabelArchiveEverywhere({
+        activeWorkspaceId: "work",
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: [
+          { ...parentSettledInWork[0]!, settledAt: null, archivedAt: null },
+          {
+            ...parentSettledInWork[0]!,
+            workspaceId: "personal",
+            settledAt: null,
+            archivedAt: null,
+          },
+        ],
+        statesLoaded: true,
+        isSubthread: true,
+      }),
+    ).toBe(false);
+  });
 });

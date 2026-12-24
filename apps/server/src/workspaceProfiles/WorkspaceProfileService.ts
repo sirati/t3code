@@ -10,6 +10,7 @@ import {
   normalizeWorkspaceProfile,
   getConcreteWorkspaceProfiles,
   isEverythingWorkspaceId,
+  isListedThreadLineage,
   normalizeWorkspaceProfiles,
   resolveDefaultConcreteWorkspaceId,
   resolveWorkspaceProfile,
@@ -138,6 +139,15 @@ export class WorkspaceProfileService extends Context.Service<
       readonly group?: ThreadGroup | null | undefined;
       readonly reuseExistingThread?: boolean | undefined;
     }) => Effect.Effect<void, WorkspaceProfileError>;
+
+    readonly copyThreadWorkspacesOnPromote: (input: {
+      readonly sourceThreadId: ThreadId;
+      readonly promotedThreadId: ThreadId;
+    }) => Effect.Effect<ReadonlyArray<ThreadWorkspaceStateEntry>, WorkspaceProfileError>;
+
+    readonly clearSubthreadWorkspaceStates: (
+      threadId: ThreadId,
+    ) => Effect.Effect<void, WorkspaceProfileError>;
 
     readonly dispatchCommand: <E, R>(
       command: OrchestrationV2Command,
@@ -503,6 +513,313 @@ const make = Effect.gen(function* () {
       yield* publish({ kind: "upsert", entries: [nextEntry] });
     },
   );
+
+  const resolveWorkspaceOwnerThreadId = Effect.fn(
+    "WorkspaceProfileService.resolveWorkspaceOwnerThreadId",
+  )(function* (startThreadId: ThreadId) {
+    const visited = new Set<ThreadId>();
+    let currentId: ThreadId = startThreadId;
+    while (!visited.has(currentId)) {
+      visited.add(currentId);
+      const baseline = yield* store
+        .getThreadBaseline(currentId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (baseline === null || baseline.isListed) {
+        return currentId;
+      }
+      if (baseline.parentThreadId !== null && !visited.has(baseline.parentThreadId)) {
+        currentId = baseline.parentThreadId;
+        continue;
+      }
+      if (
+        baseline.rootThreadId !== null &&
+        baseline.rootThreadId !== currentId &&
+        !visited.has(baseline.rootThreadId)
+      ) {
+        currentId = baseline.rootThreadId;
+        continue;
+      }
+      return currentId;
+    }
+    return startThreadId;
+  });
+
+  const resolveVanillaOwnersForShells = Effect.fn(
+    "WorkspaceProfileService.resolveVanillaOwnersForShells",
+  )(function* (shells: ReadonlyArray<OrchestrationV2ThreadShell>) {
+    const shellById = new Map(shells.map((shell) => [shell.id, shell] as const));
+    const lineageCache = new Map<ThreadId, WorkspaceProfileStore.ThreadLineageSnapshot | null>();
+    const isShellListed = (shell: OrchestrationV2ThreadShell): boolean =>
+      shell.delegatedFrom == null &&
+      (shell.lineage === undefined || isListedThreadLineage(shell.lineage));
+    for (const shell of shells) {
+      lineageCache.set(shell.id, {
+        threadId: shell.id,
+        isListed: isShellListed(shell),
+        parentThreadId: shell.lineage?.parentThreadId ?? null,
+        rootThreadId: shell.lineage?.rootThreadId ?? shell.id,
+        archivedAt:
+          shell.archivedAt === null ? null : IsoDateTime.make(DateTime.formatIso(shell.archivedAt)),
+      });
+    }
+
+    let pendingIds = new Set<ThreadId>();
+    const enqueueNext = (threadId: ThreadId) => {
+      if (!lineageCache.has(threadId)) {
+        pendingIds.add(threadId);
+      }
+    };
+    for (const shell of shells) {
+      if (isShellListed(shell)) continue;
+      const parentId = shell.lineage?.parentThreadId ?? null;
+      const rootId = shell.lineage?.rootThreadId;
+      if (parentId !== null) {
+        enqueueNext(parentId);
+      } else if (rootId !== undefined && rootId !== shell.id) {
+        enqueueNext(rootId);
+      }
+    }
+
+    // Walk up ancestor chains in batched SQLite queries so multi-level subagents never cause N+1 reads.
+    for (let depth = 0; depth < 16 && pendingIds.size > 0; depth += 1) {
+      const batchIds = Array.from(pendingIds);
+      pendingIds = new Set<ThreadId>();
+      const fetched = yield* store
+        .getThreadLineagesByIds(batchIds)
+        .pipe(
+          Effect.mapError((cause) =>
+            toWorkspaceProfileError(
+              "resolveVanillaOwnersForShells",
+              cause,
+              "Failed to read ancestor thread lineages.",
+            ),
+          ),
+        );
+      for (const id of batchIds) {
+        const entry = fetched.get(id) ?? null;
+        lineageCache.set(id, entry);
+        if (entry === null || entry.isListed) continue;
+        if (entry.parentThreadId !== null) {
+          enqueueNext(entry.parentThreadId);
+        } else if (entry.rootThreadId !== null && entry.rootThreadId !== entry.threadId) {
+          enqueueNext(entry.rootThreadId);
+        }
+      }
+    }
+
+    const ownerByThreadId = new Map<
+      ThreadId,
+      { readonly ownerThreadId: ThreadId; readonly ownerArchivedAt: string | null }
+    >();
+    for (const shell of shells) {
+      if (isShellListed(shell)) {
+        ownerByThreadId.set(shell.id, {
+          ownerThreadId: shell.id,
+          ownerArchivedAt: shell.archivedAt === null ? null : DateTime.formatIso(shell.archivedAt),
+        });
+        continue;
+      }
+      const visited = new Set<ThreadId>();
+      let currentId: ThreadId = shell.id;
+      let resolvedOwnerId: ThreadId = shell.lineage?.rootThreadId ?? shell.id;
+      let resolvedOwnerArchivedAt: string | null = null;
+      while (!visited.has(currentId)) {
+        visited.add(currentId);
+        const node = lineageCache.get(currentId);
+        if (node == null) {
+          resolvedOwnerId = currentId;
+          break;
+        }
+        if (node.isListed) {
+          resolvedOwnerId = node.threadId;
+          const ownerShell = shellById.get(node.threadId);
+          resolvedOwnerArchivedAt =
+            ownerShell !== undefined
+              ? ownerShell.archivedAt === null
+                ? null
+                : DateTime.formatIso(ownerShell.archivedAt)
+              : node.archivedAt;
+          break;
+        }
+        const nextParent = node.parentThreadId;
+        if (nextParent !== null && !visited.has(nextParent)) {
+          const parentNode = lineageCache.get(nextParent);
+          if (parentNode != null) {
+            currentId = nextParent;
+            continue;
+          }
+          if (
+            node.rootThreadId !== null &&
+            node.rootThreadId !== currentId &&
+            !visited.has(node.rootThreadId)
+          ) {
+            currentId = node.rootThreadId;
+            continue;
+          }
+          resolvedOwnerId = nextParent;
+          break;
+        }
+        if (
+          node.rootThreadId !== null &&
+          node.rootThreadId !== currentId &&
+          !visited.has(node.rootThreadId)
+        ) {
+          currentId = node.rootThreadId;
+          continue;
+        }
+        resolvedOwnerId = node.rootThreadId ?? currentId;
+        break;
+      }
+      ownerByThreadId.set(shell.id, {
+        ownerThreadId: resolvedOwnerId,
+        ownerArchivedAt: resolvedOwnerArchivedAt,
+      });
+    }
+    return ownerByThreadId;
+  });
+
+  const copyThreadWorkspacesOnPromote = Effect.fn(
+    "WorkspaceProfileService.copyThreadWorkspacesOnPromote",
+  )(function* (input: { readonly sourceThreadId: ThreadId; readonly promotedThreadId: ThreadId }) {
+    const settings = yield* serverSettings.getSettings.pipe(
+      Effect.mapError((cause) =>
+        toWorkspaceProfileError("copyThreadWorkspacesOnPromote", cause, "Failed to read settings."),
+      ),
+    );
+    const normalized = normalizeWorkspaceProfiles(settings.workspaces, settings.defaultWorkspaceId);
+    const activeConcreteIds = new Set(
+      getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
+    );
+    const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
+      normalized.workspaces,
+      normalized.defaultWorkspaceId,
+    );
+
+    const ownerThreadId = yield* resolveWorkspaceOwnerThreadId(input.sourceThreadId);
+    const sourceRows = (yield* store
+      .listByThreadId(ownerThreadId)
+      .pipe(
+        Effect.mapError((cause) =>
+          toWorkspaceProfileError(
+            "copyThreadWorkspacesOnPromote",
+            cause,
+            "Failed to read source thread workspace state.",
+          ),
+        ),
+      )).filter((row) => activeConcreteIds.has(row.workspaceId));
+
+    const visibleSourceRows = sourceRows.filter((row) => row.archivedAt === null);
+    const targetWorkspaceIds: T3WorkspaceProfileId[] = [];
+    const seenWorkspaces = new Set<T3WorkspaceProfileId>();
+    const sourceRowByWorkspace = new Map<T3WorkspaceProfileId, ThreadWorkspaceStateEntry>();
+    for (const row of visibleSourceRows) {
+      if (seenWorkspaces.has(row.workspaceId)) continue;
+      seenWorkspaces.add(row.workspaceId);
+      targetWorkspaceIds.push(row.workspaceId);
+      sourceRowByWorkspace.set(row.workspaceId, row);
+    }
+    if (targetWorkspaceIds.length === 0 && activeConcreteIds.has(defaultConcreteWorkspaceId)) {
+      targetWorkspaceIds.push(defaultConcreteWorkspaceId);
+    }
+
+    const promotedBaseline = yield* store
+      .getThreadBaseline(input.promotedThreadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    const now = yield* nowIso();
+    const promotedSettledAt =
+      promotedBaseline !== null && promotedBaseline.settledOverride === "settled"
+        ? (promotedBaseline.settledAt ?? now)
+        : null;
+
+    const entries: ThreadWorkspaceStateEntry[] = targetWorkspaceIds.map((workspaceId) => ({
+      threadId: input.promotedThreadId,
+      workspaceId,
+      seenAt: now,
+      lastSentAt: sourceRowByWorkspace.get(workspaceId)?.lastSentAt ?? null,
+      sentFromWorkspaceId: null,
+      settledAt: promotedSettledAt,
+      archivedAt: null,
+      pinnedAt: null,
+      group: null,
+    }));
+
+    const existingPromotedRows = yield* store
+      .listByThreadId(input.promotedThreadId)
+      .pipe(
+        Effect.mapError((cause) =>
+          toWorkspaceProfileError(
+            "copyThreadWorkspacesOnPromote",
+            cause,
+            "Failed to read promoted thread workspace state.",
+          ),
+        ),
+      );
+    if (existingPromotedRows.length > 0) {
+      yield* store
+        .replaceByThreadId(input.promotedThreadId, entries)
+        .pipe(
+          Effect.mapError((cause) =>
+            toWorkspaceProfileError(
+              "copyThreadWorkspacesOnPromote",
+              cause,
+              "Failed to replace workspace ownership for promoted thread.",
+            ),
+          ),
+        );
+      yield* publish({
+        kind: "thread.states.replaced",
+        threadId: input.promotedThreadId,
+        entries,
+      });
+    } else if (entries.length > 0) {
+      yield* store
+        .upsertMany(entries)
+        .pipe(
+          Effect.mapError((cause) =>
+            toWorkspaceProfileError(
+              "copyThreadWorkspacesOnPromote",
+              cause,
+              "Failed to persist workspace ownership for promoted thread.",
+            ),
+          ),
+        );
+      yield* publish({ kind: "upsert", entries });
+    }
+    return entries;
+  });
+
+  const clearSubthreadWorkspaceStates = Effect.fn(
+    "WorkspaceProfileService.clearSubthreadWorkspaceStates",
+  )(function* (threadId: ThreadId) {
+    const existing = yield* store
+      .listByThreadId(threadId)
+      .pipe(
+        Effect.mapError((cause) =>
+          toWorkspaceProfileError(
+            "clearSubthreadWorkspaceStates",
+            cause,
+            "Failed to read subthread workspace state.",
+          ),
+        ),
+      );
+    if (existing.length === 0) return;
+    yield* store
+      .deleteByThreadId(threadId)
+      .pipe(
+        Effect.mapError((cause) =>
+          toWorkspaceProfileError(
+            "clearSubthreadWorkspaceStates",
+            cause,
+            "Failed to clear subthread workspace state.",
+          ),
+        ),
+      );
+    yield* publish({
+      kind: "thread.states.replaced",
+      threadId,
+      entries: [],
+    });
+  });
 
   const buildConsensusCommands = Effect.fn("WorkspaceProfileService.buildConsensusCommands")(
     function* (
@@ -1156,6 +1473,16 @@ const make = Effect.gen(function* () {
         normalized.workspaces,
         normalized.defaultWorkspaceId,
       );
+      const baseline = yield* store
+        .getThreadBaseline(input.threadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (baseline !== null && !baseline.isListed) {
+        return yield* new WorkspaceProfileError({
+          operation: "setThreadVisibility",
+          message:
+            "Subthreads inherit workspace affinity from their parent thread and cannot have independent workspace visibility.",
+        });
+      }
 
       const existingRows = (yield* materializeLegacyThreadRows(
         input.threadId,
@@ -1163,9 +1490,6 @@ const make = Effect.gen(function* () {
       )).filter((row) => activeConcreteWorkspaceIds.has(row.workspaceId));
       const existing = existingRows.find((row) => row.workspaceId === input.workspaceId);
       const now = yield* nowIso();
-      const baseline = yield* store
-        .getThreadBaseline(input.threadId)
-        .pipe(Effect.orElseSucceed(() => null));
 
       if (input.visible) {
         const rawSentFrom = input.sentFromWorkspaceId ?? null;
@@ -1422,6 +1746,8 @@ const make = Effect.gen(function* () {
     },
 
     recordThreadCreated,
+    copyThreadWorkspacesOnPromote,
+    clearSubthreadWorkspaceStates,
 
     dispatchCommand: Effect.fn("WorkspaceProfileService.dispatchCommand")(function* <E, R>(
       command: OrchestrationV2Command,
@@ -1462,11 +1788,13 @@ const make = Effect.gen(function* () {
       switch (command.type) {
         case "thread.create": {
           const result = yield* dispatchGlobal(command);
-          yield* recordThreadCreated({
-            threadId: command.threadId,
-            workspaceProfileId: effectiveWorkspaceId,
-            group: command.group ?? null,
-          });
+          if (command.subagentParent === undefined && command.workflowRun === undefined) {
+            yield* recordThreadCreated({
+              threadId: command.threadId,
+              workspaceProfileId: effectiveWorkspaceId,
+              group: command.group ?? null,
+            });
+          }
           return result;
         }
 
@@ -1804,6 +2132,9 @@ const make = Effect.gen(function* () {
 
         case "thread.auto-settle": {
           const result = yield* dispatchGlobal(command);
+          if (yield* isNonListedThread(command.threadId)) {
+            return result;
+          }
           const existingRows = yield* store
             .listByThreadId(command.threadId)
             .pipe(
@@ -2165,8 +2496,16 @@ const make = Effect.gen(function* () {
       const activeConcreteIds = new Set(
         getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
       );
+      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
+        normalized.workspaces,
+        normalized.defaultWorkspaceId,
+      );
+      const ownerInfo = (yield* resolveVanillaOwnersForShells([shell])).get(shell.id) ?? {
+        ownerThreadId: shell.id,
+        ownerArchivedAt: null,
+      };
       const states = (yield* store
-        .listByThreadId(shell.id)
+        .listByThreadId(ownerInfo.ownerThreadId)
         .pipe(
           Effect.mapError((cause) =>
             toWorkspaceProfileError(
@@ -2183,10 +2522,12 @@ const make = Effect.gen(function* () {
       );
       return projectThreadShellForVanillaWorkspace(shell, {
         defaultWorkspaceId: normalized.defaultWorkspaceId,
+        defaultConcreteWorkspaceId,
         targetWorkspaceId: targetWorkspaceProfile.id,
         targetWorkspaceProfile,
         environmentId,
         statesForThread: states,
+        ownerArchivedAt: ownerInfo.ownerArchivedAt,
       });
     }),
 
@@ -2208,8 +2549,16 @@ const make = Effect.gen(function* () {
         const activeConcreteIds = new Set(
           getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
         );
+        const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
+          normalized.workspaces,
+          normalized.defaultWorkspaceId,
+        );
+        const ownerByThreadId = yield* resolveVanillaOwnersForShells(shells);
+        const ownerIds = Array.from(
+          new Set(shells.map((shell) => ownerByThreadId.get(shell.id)?.ownerThreadId ?? shell.id)),
+        );
         const statesByThread = yield* store
-          .listByThreadIds(shells.map((s) => s.id))
+          .listByThreadIds(ownerIds)
           .pipe(
             Effect.mapError((cause) =>
               toWorkspaceProfileError(
@@ -2224,17 +2573,21 @@ const make = Effect.gen(function* () {
           workspaceProfileId,
           normalized.defaultWorkspaceId,
         );
-        return shells.map((shell) =>
-          projectThreadShellForVanillaWorkspace(shell, {
+        return shells.map((shell) => {
+          const ownerInfo = ownerByThreadId.get(shell.id);
+          const ownerThreadId = ownerInfo?.ownerThreadId ?? shell.id;
+          return projectThreadShellForVanillaWorkspace(shell, {
             defaultWorkspaceId: normalized.defaultWorkspaceId,
+            defaultConcreteWorkspaceId,
             targetWorkspaceId: targetWorkspaceProfile.id,
             targetWorkspaceProfile,
             environmentId,
-            statesForThread: (statesByThread.get(shell.id) ?? []).filter((row) =>
+            statesForThread: (statesByThread.get(ownerThreadId) ?? []).filter((row) =>
               activeConcreteIds.has(row.workspaceId),
             ),
-          }),
-        );
+            ownerArchivedAt: ownerInfo?.ownerArchivedAt ?? null,
+          });
+        });
       },
     ),
   };

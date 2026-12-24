@@ -137,7 +137,7 @@ const TaskCancelTool = Tool.make("task_cancel", {
 
 const TaskReparentTool = Tool.make("task_reparent", {
   description:
-    "Move (reparent) a delegated subagent you own to another parent thread (another subagent or a different top-level thread). Pass `taskId` or `childThreadId`, and `targetParentThreadId`. Ownership, completion wakes, and question routing move to the new parent, returning the new `taskId` while keeping `childThreadId` and its transcript intact.",
+    "Move a delegated subagent you own to another parent thread, or pass `targetParentThreadId: null` to promote it to a top-level thread. Pass `taskId` or `childThreadId`; keeps transcript intact.",
   parameters: OrchestratorMcpTaskReparentInput,
   success: OrchestratorMcpTaskReparentResult,
   failure: OrchestratorMcpFailure,

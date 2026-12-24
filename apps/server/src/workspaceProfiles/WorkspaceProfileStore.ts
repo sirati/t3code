@@ -24,6 +24,16 @@ export interface ThreadBaselineSnapshot {
   readonly pinnedAt: IsoDateTime | null;
   readonly group: ThreadGroup | null;
   readonly isListed: boolean;
+  readonly parentThreadId: ThreadId | null;
+  readonly rootThreadId: ThreadId | null;
+}
+
+export interface ThreadLineageSnapshot {
+  readonly threadId: ThreadId;
+  readonly isListed: boolean;
+  readonly parentThreadId: ThreadId | null;
+  readonly rootThreadId: ThreadId | null;
+  readonly archivedAt: IsoDateTime | null;
 }
 
 interface RawThreadWorkspaceStateRow {
@@ -47,6 +57,16 @@ interface RawThreadBaselineRow {
   readonly pinned_at: string | null;
   readonly group_json: string | null;
   readonly is_listed: number;
+  readonly parent_thread_id: string | null;
+  readonly root_thread_id: string | null;
+}
+
+interface RawThreadLineageRow {
+  readonly thread_id: string;
+  readonly archived_at: string | null;
+  readonly is_listed: number;
+  readonly parent_thread_id: string | null;
+  readonly root_thread_id: string | null;
 }
 
 const decodeThreadGroup = Schema.decodeUnknownOption(Schema.fromJsonString(ThreadGroup));
@@ -88,6 +108,18 @@ function mapBaselineRow(row: RawThreadBaselineRow): ThreadBaselineSnapshot {
     pinnedAt: row.pinned_at === null ? null : IsoDateTime.make(row.pinned_at),
     group: parseGroupJson(row.group_json),
     isListed: row.is_listed !== 0,
+    parentThreadId: row.parent_thread_id === null ? null : ThreadId.make(row.parent_thread_id),
+    rootThreadId: row.root_thread_id === null ? null : ThreadId.make(row.root_thread_id),
+  };
+}
+
+function mapLineageRow(row: RawThreadLineageRow): ThreadLineageSnapshot {
+  return {
+    threadId: ThreadId.make(row.thread_id),
+    isListed: row.is_listed !== 0,
+    parentThreadId: row.parent_thread_id === null ? null : ThreadId.make(row.parent_thread_id),
+    rootThreadId: row.root_thread_id === null ? null : ThreadId.make(row.root_thread_id),
+    archivedAt: row.archived_at === null ? null : IsoDateTime.make(row.archived_at),
   };
 }
 
@@ -124,8 +156,15 @@ export class WorkspaceProfileStore extends Context.Service<
     readonly getThreadBaseline: (
       threadId: ThreadId,
     ) => Effect.Effect<ThreadBaselineSnapshot | null, PersistenceSqlError>;
+    readonly getThreadLineagesByIds: (
+      threadIds: ReadonlyArray<ThreadId>,
+    ) => Effect.Effect<ReadonlyMap<ThreadId, ThreadLineageSnapshot>, PersistenceSqlError>;
     readonly upsert: (entry: ThreadWorkspaceStateEntry) => Effect.Effect<void, PersistenceSqlError>;
     readonly upsertMany: (
+      entries: ReadonlyArray<ThreadWorkspaceStateEntry>,
+    ) => Effect.Effect<void, PersistenceSqlError>;
+    readonly replaceByThreadId: (
+      threadId: ThreadId,
       entries: ReadonlyArray<ThreadWorkspaceStateEntry>,
     ) => Effect.Effect<void, PersistenceSqlError>;
     readonly deleteByThreadAndWorkspace: (
@@ -156,13 +195,15 @@ const make = Effect.gen(function* () {
         ),
       );
 
-  // Matches `isListedThreadLineage` so subagents, side chats, and workflow steps never bloat workspace state.
+  // Matches listed top-level threads (`isListedThreadLineage` and not remote-delegated) so
+  // subagents, remote delegates, side chats, and workflow steps never bloat workspace state.
   const listedThreadSql = sql`(
     NOT json_valid(t.payload_json)
     OR (
       json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
       AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
       AND json_extract(t.payload_json, '$.lineage.workflowStep') IS NOT 1
+      AND json_extract(t.payload_json, '$.delegatedFrom') IS NULL
     )
   )`;
 
@@ -301,7 +342,9 @@ const make = Effect.gen(function* () {
         CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledAt') END AS settled_at,
         CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.pinnedAt') END AS pinned_at,
         CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.group') END AS group_json,
-        1 AS is_listed
+        1 AS is_listed,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END AS parent_thread_id,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END AS root_thread_id
       FROM orchestration_v2_projection_threads t
       WHERE t.deleted_at IS NULL
         AND ${listedThreadSql}
@@ -321,7 +364,9 @@ const make = Effect.gen(function* () {
         CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledAt') END AS settled_at,
         CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.pinnedAt') END AS pinned_at,
         CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.group') END AS group_json,
-        CASE WHEN ${listedThreadSql} THEN 1 ELSE 0 END AS is_listed
+        CASE WHEN ${listedThreadSql} THEN 1 ELSE 0 END AS is_listed,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END AS parent_thread_id,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END AS root_thread_id
       FROM orchestration_v2_projection_threads t
       WHERE t.thread_id = ${threadId} AND t.deleted_at IS NULL
       LIMIT 1
@@ -329,6 +374,35 @@ const make = Effect.gen(function* () {
     const first = rows[0];
     return first ? mapBaselineRow(first) : null;
   });
+
+  const getThreadLineagesByIds = Effect.fn("WorkspaceProfileStore.getThreadLineagesByIds")(
+    function* (threadIds: ReadonlyArray<ThreadId>) {
+      const result = new Map<ThreadId, ThreadLineageSnapshot>();
+      if (threadIds.length === 0) {
+        return result as ReadonlyMap<ThreadId, ThreadLineageSnapshot>;
+      }
+      const chunkSize = 400;
+      for (let offset = 0; offset < threadIds.length; offset += chunkSize) {
+        const slice = threadIds.slice(offset, offset + chunkSize);
+        const rows = yield* sql<RawThreadLineageRow>`
+          SELECT
+            t.thread_id,
+            t.archived_at,
+            CASE WHEN ${listedThreadSql} THEN 1 ELSE 0 END AS is_listed,
+            CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END AS parent_thread_id,
+            CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END AS root_thread_id
+          FROM orchestration_v2_projection_threads t
+          WHERE t.deleted_at IS NULL
+            AND ${sql.in("t.thread_id", slice)}
+        `.pipe(wrapError("WorkspaceProfileStore.getThreadLineagesByIds"));
+        for (const row of rows) {
+          const mapped = mapLineageRow(row);
+          result.set(mapped.threadId, mapped);
+        }
+      }
+      return result as ReadonlyMap<ThreadId, ThreadLineageSnapshot>;
+    },
+  );
 
   const upsertSql = (entry: ThreadWorkspaceStateEntry) => sql`
     INSERT INTO thread_workspace_state (
@@ -378,6 +452,25 @@ const make = Effect.gen(function* () {
       .pipe(wrapError("WorkspaceProfileStore.upsertMany"));
   });
 
+  const replaceByThreadId = Effect.fn("WorkspaceProfileStore.replaceByThreadId")(function* (
+    threadId: ThreadId,
+    entries: ReadonlyArray<ThreadWorkspaceStateEntry>,
+  ) {
+    yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* sql`
+            DELETE FROM thread_workspace_state
+            WHERE thread_id = ${threadId}
+          `;
+          if (entries.length > 0) {
+            yield* Effect.forEach(entries, (entry) => upsertSql(entry), { discard: true });
+          }
+        }),
+      )
+      .pipe(wrapError("WorkspaceProfileStore.replaceByThreadId"));
+  });
+
   const deleteByThreadAndWorkspace = Effect.fn("WorkspaceProfileStore.deleteByThreadAndWorkspace")(
     function* (threadId: ThreadId, workspaceId: T3WorkspaceProfileId) {
       yield* sql`
@@ -425,8 +518,10 @@ const make = Effect.gen(function* () {
     listArchivedOrHiddenThreadIdsForWorkspace,
     listExistingNonDeletedThreads,
     getThreadBaseline,
+    getThreadLineagesByIds,
     upsert,
     upsertMany,
+    replaceByThreadId,
     deleteByThreadAndWorkspace,
     deleteByThreadId,
     deleteByWorkspaceId,

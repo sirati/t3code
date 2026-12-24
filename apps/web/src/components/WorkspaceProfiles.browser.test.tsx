@@ -46,6 +46,7 @@ import { render } from "../../test/render";
 import { useCommandPaletteStore } from "../commandPaletteStore";
 import { environmentCatalog } from "../connection/catalog";
 import { getClientSettings, __setClientSettingsForTests } from "../hooks/useSettings";
+import { useWorkspaceProfiles } from "../hooks/useWorkspaceProfiles";
 import { readLocalApi } from "../localApi";
 import { installDoubleShiftShortcut } from "../shortcuts/doubleShiftShortcut";
 import { authEnvironment } from "../state/auth";
@@ -99,6 +100,7 @@ function makeShellThread(input: {
   readonly updatedAt: string;
   readonly settledOverride?: "settled" | "active" | null;
   readonly settledAt?: string | null;
+  readonly lineage?: OrchestrationV2ThreadShell["lineage"];
 }): OrchestrationV2ThreadShell {
   const id = ThreadId.make(input.id);
   const ts = DateTime.makeUnsafe(input.updatedAt);
@@ -113,7 +115,11 @@ function makeShellThread(input: {
     branch: null,
     worktreePath: null,
     activeProviderThreadId: null,
-    lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+    lineage: input.lineage ?? {
+      rootThreadId: id,
+      parentThreadId: null,
+      relationshipToParent: null,
+    },
     forkedFrom: null,
     createdBy: "user",
     creationSource: "web",
@@ -937,5 +943,174 @@ describe("Workspaces browser workflows", () => {
       }),
     );
     expect(onSaveView.mock.calls[0]?.[0]?.icon).toBeUndefined();
+  });
+
+  it("inherits owning top-level workspace affinity on subthreads and nested sub-sub-agents without inheriting parent settle state", async () => {
+    const nowIso = "2026-12-22T12:00:00.000Z";
+    const workParentId = ThreadId.make("t-work-parent");
+    const workSubId = ThreadId.make("t-work-sub");
+    const workNestedSubId = ThreadId.make("t-work-nested-sub");
+    const personalParentId = ThreadId.make("t-personal-parent");
+    const personalSubId = ThreadId.make("t-personal-sub");
+
+    const workParent = makeShellThread({
+      id: workParentId,
+      title: "Work Parent",
+      updatedAt: nowIso,
+      settledOverride: "settled",
+      settledAt: nowIso,
+    });
+    const workSub = makeShellThread({
+      id: workSubId,
+      title: "Work Subagent",
+      updatedAt: nowIso,
+      lineage: {
+        rootThreadId: workParentId,
+        parentThreadId: workParentId,
+        relationshipToParent: "subagent",
+      },
+    });
+    const workNestedSub = makeShellThread({
+      id: workNestedSubId,
+      title: "Work Nested Subagent",
+      updatedAt: nowIso,
+      settledOverride: "settled",
+      settledAt: nowIso,
+      lineage: {
+        rootThreadId: workParentId,
+        parentThreadId: workSubId,
+        relationshipToParent: "subagent",
+      },
+    });
+    const personalParent = makeShellThread({
+      id: personalParentId,
+      title: "Personal Parent",
+      updatedAt: nowIso,
+    });
+    const personalSub = makeShellThread({
+      id: personalSubId,
+      title: "Personal Subagent",
+      updatedAt: nowIso,
+      lineage: {
+        rootThreadId: personalParentId,
+        parentThreadId: personalParentId,
+        relationshipToParent: "subagent",
+      },
+    });
+
+    const registry = createWorkspaceRegistry({
+      workspaces: [PERSONAL_WORKSPACE, WORK_WORKSPACE, EVERYTHING_WORKSPACE_PROFILE],
+      defaultWorkspaceId: PERSONAL_ID,
+      activeWorkspaceId: WORK_ID,
+      threads: [workParent, workSub, workNestedSub, personalParent, personalSub],
+      workspaceStates: new Map<ThreadId, ReadonlyArray<ThreadWorkspaceStateEntry>>([
+        [
+          workParentId,
+          [
+            {
+              threadId: workParentId,
+              workspaceId: WORK_ID,
+              seenAt: IsoDateTime.make(nowIso),
+              lastSentAt: IsoDateTime.make(nowIso),
+              sentFromWorkspaceId: null,
+              settledAt: IsoDateTime.make(nowIso),
+              archivedAt: null,
+              pinnedAt: IsoDateTime.make(nowIso),
+              group: { id: "g-work", name: "Work Group" },
+            },
+          ],
+        ],
+        [
+          personalParentId,
+          [
+            {
+              threadId: personalParentId,
+              workspaceId: PERSONAL_ID,
+              seenAt: IsoDateTime.make(nowIso),
+              lastSentAt: IsoDateTime.make(nowIso),
+              sentFromWorkspaceId: null,
+              settledAt: null,
+              archivedAt: null,
+              pinnedAt: null,
+              group: null,
+            },
+          ],
+        ],
+      ]),
+    });
+
+    let captured: ReturnType<typeof useWorkspaceProfiles> | null = null;
+    function Probe() {
+      captured = useWorkspaceProfiles(ENV_ID);
+      return <div data-testid="probe-ready">ready</div>;
+    }
+
+    using _cleanup = {
+      [Symbol.dispose]() {
+        registry.dispose();
+      },
+    };
+
+    await using screen = await render(
+      <RegistryContext value={registry}>
+        <Probe />
+      </RegistryContext>,
+    );
+    await expect.element(screen.getByTestId("probe-ready")).toBeVisible();
+    expect(captured).not.toBeNull();
+    const wp = captured!;
+
+    const toClientShell = (shell: OrchestrationV2ThreadShell) => ({
+      environmentId: ENV_ID,
+      id: shell.id,
+      updatedAt: nowIso,
+      lineage: shell.lineage,
+      settledOverride: shell.settledOverride,
+      settledAt: shell.settledAt ? nowIso : null,
+      archivedAt: null,
+      pinnedAt: null,
+      pinOrderKey: null,
+      group: null,
+    });
+
+    const subWorkShell = toClientShell(workSub);
+    const nestedWorkShell = toClientShell(workNestedSub);
+    const subPersonalShell = toClientShell(personalSub);
+
+    // Parent is settled in Work (active workspace) -> subthreads are NOT "otherWorkspaces",
+    // are seen by Work, and keep their own settled/unsettled status rather than parent's!
+    expect(wp.getThreadPlacement(subWorkShell)).toBe("settled");
+    expect(wp.isThreadSeenByActiveWorkspace(subWorkShell)).toBe(true);
+    expect(wp.getThreadPlacement(nestedWorkShell)).toBe("settled");
+    expect(wp.isThreadSeenByActiveWorkspace(nestedWorkShell)).toBe(true);
+    expect(wp.resolveAffinityThreadRef(subWorkShell)).toEqual({
+      environmentId: ENV_ID,
+      threadId: workParentId,
+    });
+    expect(wp.resolveAffinityThreadRef(nestedWorkShell)).toEqual({
+      environmentId: ENV_ID,
+      threadId: workParentId,
+    });
+
+    const projectedSub = wp.projectThreadForActiveWorkspace(subWorkShell);
+    expect(projectedSub.settledOverride).toBeNull();
+    expect(projectedSub.pinnedAt).toBeNull();
+    expect(projectedSub.group).toBeNull();
+
+    const projectedNested = wp.projectThreadForActiveWorkspace(nestedWorkShell);
+    expect(projectedNested.settledOverride).toBe("settled");
+
+    // Subthreads never expose Sent from badges or Archive everywhere.
+    expect(wp.getSentFromLabel(subWorkShell)).toBeNull();
+    expect(wp.shouldArchiveEverywhere(subWorkShell)).toBe(false);
+
+    // Subagent whose parent lives ONLY in Personal reflects Other Workspaces while Work is active,
+    // and resolves affinity owner to Personal Parent (so activating targets the parent).
+    expect(wp.getThreadPlacement(subPersonalShell)).toBe("otherWorkspaces");
+    expect(wp.isThreadSeenByActiveWorkspace(subPersonalShell)).toBe(false);
+    expect(wp.resolveAffinityThreadRef(subPersonalShell)).toEqual({
+      environmentId: ENV_ID,
+      threadId: personalParentId,
+    });
   });
 });

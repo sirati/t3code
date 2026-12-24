@@ -139,7 +139,7 @@ describe("buildSidebarThreadMenuItems", () => {
     ]);
   });
 
-  it("nests 'Show in workspace' inside Organize when organize actions exist and marks visible workspaces checked", () => {
+  it("exposes 'Show in workspace' directly at top level even when Organize has actions and marks visible workspaces checked", () => {
     const items = buildSidebarThreadMenuItems({
       ...baseState,
       grouped: false,
@@ -152,7 +152,8 @@ describe("buildSidebarThreadMenuItems", () => {
     });
     const organize = items.find((item) => item.id === "organize");
     expect(organize).toBeDefined();
-    const showInWorkspace = organize?.children?.find((child) => child.id === "show-in-workspace");
+    expect(organize?.children?.find((child) => child.id === "show-in-workspace")).toBeUndefined();
+    const showInWorkspace = items.find((item) => item.id === "show-in-workspace");
     expect(showInWorkspace?.label).toBe("Show in workspace");
     expect(showInWorkspace?.children).toEqual([
       { id: "workspace:personal", label: "Personal", checked: true, disabled: true },
@@ -160,16 +161,26 @@ describe("buildSidebarThreadMenuItems", () => {
     ]);
   });
 
-  it("exposes 'Show in workspace' directly when Organize has no other actions and allows unchecking when visible in multiple workspaces", () => {
+  it("exposes 'Hide in view' submenu when multiple views exist and allows unchecking workspaces when visible in multiple", () => {
     const items = buildSidebarThreadMenuItems({
       ...baseState,
       confirmsDelete: false,
+      hideInViews: [
+        { id: "default", name: "Default", hidden: false },
+        { id: "inbox", name: "Inbox", hidden: true },
+      ],
       workspaces: [
         { id: "personal", name: "Personal", visible: true },
         { id: "work", name: "Work", visible: true },
       ],
     });
     expect(items.find((item) => item.id === "organize")).toBeUndefined();
+    const hideInView = items.find((item) => item.id === "hide-in-view");
+    expect(hideInView?.label).toBe("Hide in view");
+    expect(hideInView?.children).toEqual([
+      { id: "hide-in-view:default", label: "Default", checked: false },
+      { id: "hide-in-view:inbox", label: "Inbox", checked: true },
+    ]);
     const showInWorkspace = items.find((item) => item.id === "show-in-workspace");
     expect(showInWorkspace?.label).toBe("Show in workspace");
     expect(showInWorkspace?.children).toEqual([

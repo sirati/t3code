@@ -26,6 +26,8 @@ export type ThreadActionMenuId =
   | "mark-unread"
   | "hide-from-view"
   | "unhide-from-view"
+  | "hide-in-view"
+  | `hide-in-view:${string}`
   | "organize"
   | "show-in-workspace"
   | `workspace:${string}`
@@ -109,6 +111,13 @@ export interface ThreadActionMenuWorkspaceEntry {
   readonly id: string;
   readonly name: string;
   readonly visible: boolean;
+  readonly disabled?: boolean;
+}
+
+export interface ThreadActionMenuViewHideEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly hidden: boolean;
 }
 
 export interface ThreadActionMenuState {
@@ -132,6 +141,8 @@ export interface ThreadActionMenuState {
   readonly isPinned: boolean;
   readonly isSettled: boolean;
   readonly isHiddenInView?: boolean;
+  /** Views available in the active workspace when multiple views exist (`Hide in view` submenu). */
+  readonly hideInViews?: ReadonlyArray<ThreadActionMenuViewHideEntry>;
   readonly autoSettleEnabled: boolean;
   readonly isSnoozed: boolean;
   readonly canSnoozeNow: boolean;
@@ -177,6 +188,7 @@ export type SidebarThreadMenuState = Omit<
  * Hand off are only submenus; their children decide.
  */
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
+  if (action === "hide-in-view" || action.startsWith("hide-in-view:")) return false;
   return ![
     "find",
     "organize",
@@ -348,11 +360,12 @@ export function joinMenuGroups<T extends string>(
     );
 }
 
-/** Submenu listing workspaces with checkmarks for where this thread is currently shown. */
-function buildShowInWorkspaceMenuItem(
+/** Submenu listing workspaces with checkmarks for where target thread(s) are currently shown. */
+export function buildShowInWorkspaceMenuItem(
   workspaces: ReadonlyArray<ThreadActionMenuWorkspaceEntry> | undefined,
-  resolve: MessageResolver,
+  resolve: MessageResolver = mSource,
   icon?: string,
+  disabled = false,
 ): ContextMenuItem<ThreadActionMenuId> | null {
   if (!workspaces || workspaces.length <= 1) return null;
   const visibleCount = workspaces.filter((workspace) => workspace.visible).length;
@@ -360,11 +373,33 @@ function buildShowInWorkspaceMenuItem(
     id: "show-in-workspace",
     label: resolve(msg("Show in workspace")),
     ...(icon ? { icon } : {}),
-    children: workspaces.map((workspace) => ({
-      id: `workspace:${workspace.id}` as const,
-      label: workspace.name,
-      checked: workspace.visible,
-      ...(workspace.visible && visibleCount <= 1 ? { disabled: true } : {}),
+    ...(disabled ? { disabled: true } : {}),
+    children: workspaces.map((workspace) => {
+      const childDisabled =
+        disabled || (workspace.disabled ?? (workspace.visible && visibleCount <= 1));
+      return {
+        id: `workspace:${workspace.id}` as const,
+        label: workspace.name,
+        checked: workspace.visible,
+        ...(childDisabled ? { disabled: true } : {}),
+      };
+    }),
+  };
+}
+
+/** Submenu listing views with checkmarks for where target thread(s) are hidden. */
+export function buildHideInViewMenuItem(
+  views: ReadonlyArray<ThreadActionMenuViewHideEntry> | undefined,
+  resolve: MessageResolver = mSource,
+): ContextMenuItem<ThreadActionMenuId> | null {
+  if (!views || views.length <= 1) return null;
+  return {
+    id: "hide-in-view",
+    label: resolve(msg("Hide in view")),
+    children: views.map((view) => ({
+      id: `hide-in-view:${view.id}` as const,
+      label: view.name,
+      checked: view.hidden,
     })),
   };
 }
@@ -454,13 +489,15 @@ export function buildSidebarThreadMenuItems(
     ...(state.hasCompletedRun && !state.isRunning
       ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")) }]
       : []),
-    ...(state.isHiddenInView !== undefined
-      ? [
-          state.isHiddenInView
-            ? { id: "unhide-from-view" as const, label: resolve(msg("Unhide from view")) }
-            : { id: "hide-from-view" as const, label: resolve(msg("Hide from view")) },
-        ]
-      : []),
+    ...(state.hideInViews && state.hideInViews.length > 1
+      ? [buildHideInViewMenuItem(state.hideInViews, resolve)!]
+      : state.isHiddenInView !== undefined
+        ? [
+            state.isHiddenInView
+              ? { id: "unhide-from-view" as const, label: resolve(msg("Unhide from view")) }
+              : { id: "hide-from-view" as const, label: resolve(msg("Hide from view")) },
+          ]
+        : []),
   ];
   const organize: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     ...(state.grouped !== undefined
@@ -492,11 +529,8 @@ export function buildSidebarThreadMenuItems(
           },
         ]
       : []),
-    ...(() => {
-      const item = buildShowInWorkspaceMenuItem(state.workspaces, resolve);
-      return item ? [item] : [];
-    })(),
   ];
+  const showInWorkspaceMenuItem = buildShowInWorkspaceMenuItem(state.workspaces, resolve);
   const handOff: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     ...(state.canContinueElsewhere
       ? [
@@ -538,6 +572,7 @@ export function buildSidebarThreadMenuItems(
         },
         organize,
       ),
+      ...(showInWorkspaceMenuItem ? [showInWorkspaceMenuItem] : []),
     ],
     [
       ...(state.canPopout

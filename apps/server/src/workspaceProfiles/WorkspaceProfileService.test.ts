@@ -883,6 +883,7 @@ describe("WorkspaceProfileService (SQLite)", () => {
             workspaceId: "default",
             seenAt: IsoDateTime.make("2026-04-05T10:02:00.000Z"),
             lastSentAt: null,
+            sentFromWorkspaceId: null,
             settledAt: null,
             archivedAt: null,
             pinnedAt: null,
@@ -1305,6 +1306,7 @@ describe("WorkspaceProfileService (SQLite)", () => {
             workspaceId: work.workspace.id,
             seenAt: IsoDateTime.make("2026-04-01T10:00:00.000Z"),
             lastSentAt: IsoDateTime.make("2026-04-01T10:00:00.000Z"),
+            sentFromWorkspaceId: null,
             settledAt: IsoDateTime.make("2026-04-01T10:30:00.000Z"),
             archivedAt: null,
             pinnedAt: null,
@@ -1315,6 +1317,7 @@ describe("WorkspaceProfileService (SQLite)", () => {
             workspaceId: work.workspace.id,
             seenAt: IsoDateTime.make("2026-04-01T11:00:00.000Z"),
             lastSentAt: null,
+            sentFromWorkspaceId: null,
             settledAt: IsoDateTime.make("2026-04-01T11:30:00.000Z"),
             archivedAt: null,
             pinnedAt: null,
@@ -1325,6 +1328,7 @@ describe("WorkspaceProfileService (SQLite)", () => {
             workspaceId: "default",
             seenAt: IsoDateTime.make("2026-04-01T11:00:00.000Z"),
             lastSentAt: IsoDateTime.make("2026-04-01T11:00:00.000Z"),
+            sentFromWorkspaceId: null,
             settledAt: null,
             archivedAt: null,
             pinnedAt: null,
@@ -1456,6 +1460,107 @@ describe("WorkspaceProfileService (SQLite)", () => {
             [t1, t2].toSorted(),
           );
         }
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "sets sentFromWorkspaceId only on explicit cross-workspace Show in workspace and clears it on recipient thread.visit",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+
+        const work = yield* service.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+        const t1 = ThreadId.make("t-explicit-send");
+        yield* insertMockThread({
+          id: t1,
+          createdAt: "2026-04-09T10:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* service.recordThreadCreated({ threadId: t1, workspaceProfileId: "default" });
+
+        // Normal creation does not set sentFromWorkspaceId.
+        const initialRows = (yield* service.listThreadStatesForThreads([t1])).get(t1) ?? [];
+        assert.isNull(initialRows[0]?.sentFromWorkspaceId);
+
+        // Activating without sentFromWorkspaceId or self-sending never stamps sentFromWorkspaceId.
+        const selfSent = yield* service.setThreadVisibility({
+          threadId: t1,
+          workspaceId: work.workspace.id,
+          visible: true,
+          sentFromWorkspaceId: work.workspace.id,
+        });
+        assert.isNull(
+          selfSent.states.find((entry) => entry.workspaceId === work.workspace.id)
+            ?.sentFromWorkspaceId,
+        );
+
+        // Explicit Show in workspace from default -> work stamps sentFromWorkspaceId = "default".
+        const sent = yield* service.setThreadVisibility({
+          threadId: t1,
+          workspaceId: work.workspace.id,
+          visible: true,
+          sentFromWorkspaceId: "default",
+        });
+        assert.strictEqual(
+          sent.states.find((entry) => entry.workspaceId === work.workspace.id)?.sentFromWorkspaceId,
+          "default",
+        );
+
+        // Visiting from Everything or from default does NOT clear work's sentFromWorkspaceId.
+        yield* service.dispatchCommand(
+          {
+            type: "thread.visit",
+            commandId: CommandId.make("cmd-visit-everything"),
+            threadId: t1,
+            visitedAt: IsoDateTime.make("2026-04-09T10:05:00.000Z"),
+            opened: true,
+            workspaceProfileId: EVERYTHING_WORKSPACE_PROFILE_ID,
+          },
+          () => Effect.succeed({ sequence: 1, replayed: false }),
+        );
+        yield* service.dispatchCommand(
+          {
+            type: "thread.visit",
+            commandId: CommandId.make("cmd-visit-default"),
+            threadId: t1,
+            visitedAt: IsoDateTime.make("2026-04-09T10:06:00.000Z"),
+            opened: true,
+            workspaceProfileId: "default",
+          },
+          () => Effect.succeed({ sequence: 2, replayed: false }),
+        );
+        const afterOtherVisits = (yield* service.listThreadStatesForThreads([t1])).get(t1) ?? [];
+        assert.strictEqual(
+          afterOtherVisits.find((entry) => entry.workspaceId === work.workspace.id)
+            ?.sentFromWorkspaceId,
+          "default",
+        );
+
+        // Visiting from work clears work's sentFromWorkspaceId.
+        yield* service.dispatchCommand(
+          {
+            type: "thread.visit",
+            commandId: CommandId.make("cmd-visit-work"),
+            threadId: t1,
+            visitedAt: IsoDateTime.make("2026-04-09T10:07:00.000Z"),
+            opened: true,
+            workspaceProfileId: work.workspace.id,
+          },
+          () => Effect.succeed({ sequence: 3, replayed: false }),
+        );
+        const afterRecipientVisit = (yield* service.listThreadStatesForThreads([t1])).get(t1) ?? [];
+        assert.isNull(
+          afterRecipientVisit.find((entry) => entry.workspaceId === work.workspace.id)
+            ?.sentFromWorkspaceId,
+        );
       }).pipe(Effect.provide(makeTestLayer())),
   );
 });

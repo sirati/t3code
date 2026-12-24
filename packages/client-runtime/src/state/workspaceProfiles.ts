@@ -832,11 +832,112 @@ export function buildThreadWorkspaceVisibilityEntries(input: {
   });
 }
 
+export interface BulkThreadWorkspaceVisibilityTarget {
+  readonly visibleWorkspaceIds: ReadonlySet<T3WorkspaceProfileId>;
+}
+
 /**
- * Resolves the `"Sent from <Name>"` sidebar/thread-list row status label.
- * Shows ONLY when multiple concrete workspaces exist AND another concrete workspace
- * (`id !== activeWorkspaceId`) actually sent a message (`lastSentAt !== null`, latest sender).
- * Never shows for the active workspace and never falls back to `seenAt` or `defaultWorkspaceId`.
+ * Builds concrete workspace visibility entries for multi-selected threads in "Show in workspace".
+ * A workspace is checked when every selected thread is visible in it, and disabled when unchecking
+ * would leave every selected thread with no remaining visible workspace.
+ */
+export function buildBulkThreadWorkspaceVisibilityEntries(input: {
+  readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
+  readonly targets: ReadonlyArray<BulkThreadWorkspaceVisibilityTarget>;
+}): ReadonlyArray<ThreadWorkspaceVisibilityEntry> {
+  const concrete = getConcreteWorkspaceProfiles(input.workspaces);
+  if (concrete.length <= 1 || input.targets.length === 0) return [];
+  return concrete.map((workspace) => {
+    const allVisible = input.targets.every((target) =>
+      target.visibleWorkspaceIds.has(workspace.id),
+    );
+    const canHideAny = input.targets.some(
+      (target) =>
+        target.visibleWorkspaceIds.has(workspace.id) && target.visibleWorkspaceIds.size > 1,
+    );
+    return {
+      id: workspace.id,
+      name: workspace.name,
+      visible: allVisible,
+      disabled: allVisible && !canHideAny,
+    };
+  });
+}
+
+/**
+ * Plans which selected threads should change when toggling a workspace in multi-select
+ * "Show in workspace". Never hides a thread whose only visible workspace is `workspaceId`.
+ */
+export function planBulkThreadWorkspaceVisibilityChange<T>(input: {
+  readonly workspaceId: T3WorkspaceProfileId;
+  readonly items: ReadonlyArray<{
+    readonly item: T;
+    readonly visibleWorkspaceIds: ReadonlySet<T3WorkspaceProfileId>;
+  }>;
+}): { readonly visible: boolean; readonly targets: ReadonlyArray<T> } {
+  if (input.items.length === 0) return { visible: true, targets: [] };
+  const allVisible = input.items.every((entry) => entry.visibleWorkspaceIds.has(input.workspaceId));
+  if (allVisible) {
+    return {
+      visible: false,
+      targets: input.items
+        .filter(
+          (entry) =>
+            entry.visibleWorkspaceIds.has(input.workspaceId) && entry.visibleWorkspaceIds.size > 1,
+        )
+        .map((entry) => entry.item),
+    };
+  }
+  return {
+    visible: true,
+    targets: input.items
+      .filter((entry) => !entry.visibleWorkspaceIds.has(input.workspaceId))
+      .map((entry) => entry.item),
+  };
+}
+
+/**
+ * Returns the active concrete workspace ID to stamp as `sentFromWorkspaceId` when a user
+ * explicitly selects another workspace in "Show in workspace". Returns null for hiding,
+ * self-targeting, or acting from the built-in Everything workspace.
+ */
+export function resolveExplicitSendSourceWorkspaceId(input: {
+  readonly activeWorkspaceId: T3WorkspaceProfileId;
+  readonly targetWorkspaceId: T3WorkspaceProfileId;
+  readonly visible: boolean;
+}): T3WorkspaceProfileId | null {
+  if (!input.visible) return null;
+  if (isEverythingWorkspaceId(input.activeWorkspaceId)) return null;
+  if (isEverythingWorkspaceId(input.targetWorkspaceId)) return null;
+  if (input.activeWorkspaceId === input.targetWorkspaceId) return null;
+  return input.activeWorkspaceId;
+}
+
+/**
+ * Stable key identifying an unread explicit workspace send targeting `activeWorkspaceId`,
+ * or null when no unread explicit send is active on this workspace.
+ */
+export function resolveActiveWorkspaceSentFromKey(input: {
+  readonly activeWorkspaceId: T3WorkspaceProfileId;
+  readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
+}): string | null {
+  if (isEverythingWorkspaceId(input.activeWorkspaceId)) return null;
+  const activeRow = input.statesForThread.find(
+    (entry) => entry.workspaceId === input.activeWorkspaceId,
+  );
+  if (!activeRow || activeRow.archivedAt !== null || activeRow.settledAt !== null) {
+    return null;
+  }
+  const senderId = activeRow.sentFromWorkspaceId;
+  if (!senderId || isEverythingWorkspaceId(senderId) || senderId === input.activeWorkspaceId) {
+    return null;
+  }
+  return `${input.activeWorkspaceId}:${senderId}`;
+}
+
+/**
+ * Resolves `"Sent from <Name>"` only when the active concrete workspace has an active
+ * (non-settled, non-archived) row explicitly sent from another concrete workspace.
  */
 export function resolveThreadRowSentFromLabel(
   input: {
@@ -846,14 +947,22 @@ export function resolveThreadRowSentFromLabel(
   },
   resolve: M = mSource,
 ): string | null {
-  if (getConcreteWorkspaceProfiles(input.workspaces).length <= 1) return null;
-  const latestSender = resolveThreadLatestSenderWorkspace({
-    workspaces: input.workspaces,
-    statesForThread: input.statesForThread,
-  });
-  if (latestSender === null) return null;
-  if (latestSender.id === input.activeWorkspaceId) return null;
-  return formatSentFromWorkspaceLabel(latestSender.name, resolve);
+  if (isEverythingWorkspaceId(input.activeWorkspaceId)) return null;
+  const concrete = getConcreteWorkspaceProfiles(input.workspaces);
+  if (concrete.length <= 1) return null;
+  const activeRow = input.statesForThread.find(
+    (entry) => entry.workspaceId === input.activeWorkspaceId,
+  );
+  if (!activeRow || activeRow.archivedAt !== null || activeRow.settledAt !== null) {
+    return null;
+  }
+  const senderId = activeRow.sentFromWorkspaceId;
+  if (!senderId || isEverythingWorkspaceId(senderId) || senderId === input.activeWorkspaceId) {
+    return null;
+  }
+  const sender = concrete.find((ws) => ws.id === senderId);
+  if (!sender) return null;
+  return formatSentFromWorkspaceLabel(sender.name, resolve);
 }
 
 export function resolveOtherOwnerWorkspaceNames(input: {
@@ -1215,7 +1324,13 @@ export function applyWorkspaceThreadStateStreamEvent(
     case "workspace.deleted": {
       const next = new Map<ThreadId, ReadonlyArray<ThreadWorkspaceStateEntry>>();
       for (const [threadId, entries] of current.statesByThreadId) {
-        const filtered = entries.filter((entry) => entry.workspaceId !== event.workspaceId);
+        const filtered = entries
+          .filter((entry) => entry.workspaceId !== event.workspaceId)
+          .map((entry) =>
+            entry.sentFromWorkspaceId === event.workspaceId
+              ? { ...entry, sentFromWorkspaceId: null }
+              : entry,
+          );
         if (filtered.length > 0) {
           next.set(threadId, filtered);
         }

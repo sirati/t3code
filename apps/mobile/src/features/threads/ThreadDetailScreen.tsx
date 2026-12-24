@@ -24,6 +24,11 @@ import { findMailboxWorkingRequeueReminder } from "@t3tools/client-runtime/state
 import { MailboxWorkingReminderNotice } from "./MailboxWorkingReminderNotice";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
+import { resolveActiveWorkspaceSentFromKey } from "@t3tools/client-runtime/state/workspace-profiles";
+import {
+  syncedMobileWorkspacesStateAtom,
+  workspaceProfileEnvironment,
+} from "../../state/workspaceProfiles";
 import {
   useChildThreadInputs,
   useEnvironmentServerConfig,
@@ -460,7 +465,16 @@ const wakeAwareVisitShell = Atom.family((key: string) => {
       );
       get.addFinalizer(() => clearTimeout(timer));
     }
-    return { ...shell, wokeAt };
+    const activeWorkspaceId = get(syncedMobileWorkspacesStateAtom).activeWorkspace.id;
+    const statesForThread =
+      get(workspaceProfileEnvironment.statesAtom(ref.environmentId)).statesByThreadId.get(
+        ref.threadId,
+      ) ?? [];
+    const unseenWorkspaceSendKey = resolveActiveWorkspaceSentFromKey({
+      activeWorkspaceId,
+      statesForThread,
+    });
+    return { ...shell, wokeAt, unseenWorkspaceSendKey };
   }).pipe(Atom.withLabel(`mobile-thread-visit-shell:${key}`));
 });
 

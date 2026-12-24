@@ -280,8 +280,8 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
   };
 
   /**
-   * Returns `"Sent from <Name>"` ONLY when multiple concrete workspaces exist AND another concrete
-   * workspace actually sent a message (`lastSentAt !== null`, latest sender, `id !== activeWorkspace.id`).
+   * Returns `"Sent from <Name>"` ONLY when multiple concrete workspaces exist AND this active
+   * concrete workspace has an unread explicit share (`sentFromWorkspaceId`) from another workspace.
    */
   const getSentFromLabel = (
     thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id">,
@@ -459,6 +459,7 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
       readonly threadRef: ScopedThreadRef;
       readonly workspaceId: T3WorkspaceProfileId;
       readonly visible: boolean;
+      readonly sentFromWorkspaceId?: T3WorkspaceProfileId | null | undefined;
     }): Promise<boolean> => {
       const result = await setThreadVisibilityCmd({
         environmentId: input.threadRef.environmentId,
@@ -466,6 +467,9 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
           threadId: input.threadRef.threadId,
           workspaceId: input.workspaceId,
           visible: input.visible,
+          ...(input.sentFromWorkspaceId !== undefined
+            ? { sentFromWorkspaceId: input.sentFromWorkspaceId }
+            : {}),
         },
       });
       return result._tag === "Success";

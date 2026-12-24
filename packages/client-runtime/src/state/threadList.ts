@@ -252,6 +252,8 @@ export interface PartitionThreadListInput<T extends PartitionableThread> {
   readonly hiddenThreadKeys?: ReadonlySet<string> | null | undefined;
   /** Threads belonging to other workspaces (or settled locally while active elsewhere) moved into the Other Workspaces shelf. */
   readonly otherWorkspaceThreadKeys?: ReadonlySet<string> | null | undefined;
+  /** Threads with an unread explicit `"Sent from <Name>"` status in the active workspace (kept in mailbox queue). */
+  readonly sentFromThreadKeys?: ReadonlySet<string> | null | undefined;
   /** Global mailbox deferrals pushing deferred threads to the back of every mailbox queue. */
   readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
   /** Per-view temporary mailbox snoozes (held out while other unread items remain, auto-returned when queue empties or at `snoozedUntil`). */
@@ -337,6 +339,7 @@ export function partitionThreadList<T extends PartitionableThread>(
   const otherWorkspaceThreadKeys = input.otherWorkspaceThreadKeys?.size
     ? input.otherWorkspaceThreadKeys
     : undefined;
+  const sentFromThreadKeys = input.sentFromThreadKeys?.size ? input.sentFromThreadKeys : undefined;
   const checkWorking = input.isWorking ?? isThreadWorking;
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
   const deferralByKey =
@@ -419,6 +422,7 @@ export function partitionThreadList<T extends PartitionableThread>(
       !isSettled &&
       !isPinned &&
       !isWorking &&
+      sentFromThreadKeys?.has(key) !== true &&
       !isThreadInMailQueue(thread, {
         now: input.now,
         deferral,

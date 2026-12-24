@@ -20,6 +20,7 @@ import {
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
+  buildBulkThreadWorkspaceVisibilityEntries,
   buildThreadWorkspaceVisibilityEntries,
   buildWorkspaceSettingsPatchForEnvironment,
   canDeleteWorkspaceProfile,
@@ -310,6 +311,18 @@ export function useMobileWorkspaces() {
     });
   };
 
+  const getBulkThreadWorkspaceEntries = (
+    threads: ReadonlyArray<
+      Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id" | "archivedAt">
+    >,
+  ): ReadonlyArray<ThreadWorkspaceVisibilityEntry> =>
+    buildBulkThreadWorkspaceVisibilityEntries({
+      workspaces: synced.workspaces,
+      targets: threads.map((thread) => ({
+        visibleWorkspaceIds: getVisibleWorkspaceIds(thread),
+      })),
+    });
+
   const projectThreadForActiveWorkspace = <T extends ProjectableWorkspaceThreadShell>(
     thread: T,
   ): T => {
@@ -393,6 +406,7 @@ export function useMobileWorkspaces() {
     countUnsettledThreads,
     getVisibleWorkspaceIds,
     getThreadWorkspaceEntries,
+    getBulkThreadWorkspaceEntries,
     projectThreadForActiveWorkspace,
     getThreadOriginWorkspace,
     getSentFromLabel,
@@ -552,6 +566,7 @@ export function useMobileWorkspaces() {
       readonly threadRef: ScopedThreadRef;
       readonly workspaceId: T3WorkspaceProfileId;
       readonly visible: boolean;
+      readonly sentFromWorkspaceId?: T3WorkspaceProfileId | null | undefined;
     }): Promise<boolean> => {
       const result = await setThreadVisibilityCmd({
         environmentId: input.threadRef.environmentId,
@@ -559,6 +574,9 @@ export function useMobileWorkspaces() {
           threadId: input.threadRef.threadId,
           workspaceId: input.workspaceId,
           visible: input.visible,
+          ...(input.sentFromWorkspaceId !== undefined
+            ? { sentFromWorkspaceId: input.sentFromWorkspaceId }
+            : {}),
         },
       });
       return result._tag === "Success";

@@ -119,6 +119,48 @@ export function isThreadHiddenInView(view: ThreadView, threadKey: string): boole
   return view.hiddenThreadKeys.includes(threadKey);
 }
 
+export interface ThreadViewHideEntry {
+  readonly id: string;
+  readonly name: string;
+  /** True when every target thread is currently hidden in this view. */
+  readonly hidden: boolean;
+}
+
+/**
+ * Builds view entries for a single- or multi-thread "Hide in view" menu.
+ * Returns an empty array when only one view exists (single-view callers show a direct action).
+ */
+export function buildThreadViewHideEntries(input: {
+  readonly views: ReadonlyArray<ThreadView>;
+  readonly threadKeys: ReadonlyArray<string>;
+}): ReadonlyArray<ThreadViewHideEntry> {
+  if (input.views.length <= 1 || input.threadKeys.length === 0) return [];
+  return input.views.map((view) => ({
+    id: view.id,
+    name: view.name,
+    hidden: input.threadKeys.every((key) => isThreadHiddenInView(view, key)),
+  }));
+}
+
+/**
+ * Plans the bulk hide/unhide mutation when toggling a view in "Hide in view".
+ * If every target thread is already hidden in `view`, unhides all of them; otherwise hides the rest.
+ */
+export function planBulkThreadViewHideToggle(input: {
+  readonly view: ThreadView;
+  readonly threadKeys: ReadonlyArray<string>;
+}): { readonly hidden: boolean; readonly targetKeys: ReadonlyArray<string> } {
+  if (input.threadKeys.length === 0) return { hidden: true, targetKeys: [] };
+  const allHidden = input.threadKeys.every((key) => isThreadHiddenInView(input.view, key));
+  if (allHidden) {
+    return { hidden: false, targetKeys: input.threadKeys };
+  }
+  return {
+    hidden: true,
+    targetKeys: input.threadKeys.filter((key) => !isThreadHiddenInView(input.view, key)),
+  };
+}
+
 export function resolveEffectivePinMode(view: ThreadView): ThreadViewPinMode {
   return view.id === DEFAULT_THREAD_VIEW_ID ? "same_as_default" : view.pinMode;
 }

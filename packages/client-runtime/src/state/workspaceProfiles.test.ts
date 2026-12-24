@@ -28,6 +28,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
   applyWorkspaceThreadStateStreamEvent,
+  buildBulkThreadWorkspaceVisibilityEntries,
   buildThreadWorkspaceVisibilityEntries,
   canDeleteWorkspaceProfile,
   countUnsettledThreadsInWorkspace,
@@ -38,10 +39,13 @@ import {
   isThreadSeenByWorkspace,
   isThreadVisibleInWorkspace,
   nextWorkspacesUpdatedAt,
+  planBulkThreadWorkspaceVisibilityChange,
   planWorkspaceSyncWrites,
   projectThreadShellForWorkspace,
   resolveActiveWorkspaceForEnvironment,
+  resolveActiveWorkspaceSentFromKey,
   resolveConvergedWorkspacesState,
+  resolveExplicitSendSourceWorkspaceId,
   resolveOtherOwnerWorkspaceNames,
   resolveThreadOriginWorkspace,
   resolveThreadRowSentFromLabel,
@@ -116,6 +120,7 @@ describe("workspaceProfiles client-runtime state", () => {
         workspaceId: "personal",
         seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
         lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+        sentFromWorkspaceId: null,
         settledAt: null,
         archivedAt: null,
         pinnedAt: IsoDateTime.make("2026-04-10T10:05:00.000Z"),
@@ -126,6 +131,7 @@ describe("workspaceProfiles client-runtime state", () => {
         workspaceId: "work",
         seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
         lastSentAt: null,
+        sentFromWorkspaceId: null,
         settledAt: IsoDateTime.make("2026-04-10T11:00:00.000Z"),
         archivedAt: null,
         pinnedAt: null,
@@ -220,6 +226,7 @@ describe("workspaceProfiles client-runtime state", () => {
         workspaceId: "work",
         seenAt: IsoDateTime.make("2026-04-10T12:00:00.000Z"),
         lastSentAt: IsoDateTime.make("2026-04-10T12:00:00.000Z"),
+        sentFromWorkspaceId: null,
         settledAt: null,
         archivedAt: null,
         pinnedAt: IsoDateTime.make("2026-04-10T12:01:00.000Z"),
@@ -290,6 +297,7 @@ describe("workspaceProfiles client-runtime state", () => {
         workspaceId: "personal",
         seenAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
         lastSentAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
+        sentFromWorkspaceId: null,
         settledAt: null,
         archivedAt: null,
         pinnedAt: null,
@@ -300,6 +308,7 @@ describe("workspaceProfiles client-runtime state", () => {
         workspaceId: "work",
         seenAt: IsoDateTime.make("2026-04-10T09:00:00.000Z"),
         lastSentAt: IsoDateTime.make("2026-04-10T11:30:00.000Z"),
+        sentFromWorkspaceId: null,
         settledAt: null,
         archivedAt: null,
         pinnedAt: null,
@@ -399,6 +408,7 @@ describe("workspaceProfiles client-runtime state", () => {
       workspaceId: "personal",
       seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
       lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+      sentFromWorkspaceId: null,
       settledAt: null,
       archivedAt: null,
       pinnedAt: null,
@@ -409,6 +419,7 @@ describe("workspaceProfiles client-runtime state", () => {
       workspaceId: "work",
       seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
       lastSentAt: null,
+      sentFromWorkspaceId: null,
       settledAt: null,
       archivedAt: null,
       pinnedAt: null,
@@ -660,6 +671,7 @@ describe("workspaceProfiles client-runtime state", () => {
           workspaceId: "personal",
           seenAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
           lastSentAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
+          sentFromWorkspaceId: null,
           settledAt: null,
           archivedAt: null,
           pinnedAt: null,
@@ -678,6 +690,7 @@ describe("workspaceProfiles client-runtime state", () => {
         workspaceId: "personal",
         seenAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
         lastSentAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
+        sentFromWorkspaceId: null,
         settledAt: null,
         archivedAt: null,
         pinnedAt: null,
@@ -688,6 +701,7 @@ describe("workspaceProfiles client-runtime state", () => {
         workspaceId: "work",
         seenAt: IsoDateTime.make("2026-04-10T09:00:00.000Z"),
         lastSentAt: null,
+        sentFromWorkspaceId: null,
         settledAt: null,
         archivedAt: null,
         pinnedAt: null,
@@ -771,9 +785,10 @@ describe("workspaceProfiles client-runtime state", () => {
         statesForThread: [
           {
             threadId: THREAD_1,
-            workspaceId: "work",
+            workspaceId: "personal",
             seenAt: IsoDateTime.make("2026-04-10T09:00:00.000Z"),
-            lastSentAt: IsoDateTime.make("2026-04-10T09:00:00.000Z"),
+            lastSentAt: null,
+            sentFromWorkspaceId: "work",
             settledAt: null,
             archivedAt: null,
             pinnedAt: null,
@@ -782,15 +797,7 @@ describe("workspaceProfiles client-runtime state", () => {
         ],
       }),
     ).toBeNull();
-    // 2) Never shown when the active workspace itself is the latest sender.
-    expect(
-      resolveThreadRowSentFromLabel({
-        workspaces,
-        activeWorkspaceId: "personal",
-        statesForThread: bothVisibleStates,
-      }),
-    ).toBeNull();
-    // 3) Never shown when another workspace only saw the thread (lastSentAt === null) or states are empty.
+    // 2) Never shown merely because another workspace sent messages on the thread (Other Workspaces).
     expect(
       resolveThreadRowSentFromLabel({
         workspaces,
@@ -800,7 +807,8 @@ describe("workspaceProfiles client-runtime state", () => {
             threadId: THREAD_1,
             workspaceId: "work",
             seenAt: IsoDateTime.make("2026-04-10T09:00:00.000Z"),
-            lastSentAt: null,
+            lastSentAt: IsoDateTime.make("2026-04-10T09:30:00.000Z"),
+            sentFromWorkspaceId: null,
             settledAt: null,
             archivedAt: null,
             pinnedAt: null,
@@ -809,27 +817,112 @@ describe("workspaceProfiles client-runtime state", () => {
         ],
       }),
     ).toBeNull();
+    // 3) Never shown in Everything, for Settled rows, or when sentFromWorkspaceId is null/self.
     expect(
       resolveThreadRowSentFromLabel({
         workspaces,
-        activeWorkspaceId: "work",
-        statesForThread: [],
+        activeWorkspaceId: EVERYTHING_WORKSPACE_PROFILE_ID,
+        statesForThread: [
+          {
+            ...bothVisibleStates[0]!,
+            sentFromWorkspaceId: "work",
+          },
+        ],
       }),
     ).toBeNull();
-    // 4) Shown ONLY when another concrete workspace actually sent (lastSentAt !== null and latest).
+    expect(
+      resolveThreadRowSentFromLabel({
+        workspaces,
+        activeWorkspaceId: "personal",
+        statesForThread: [
+          {
+            ...bothVisibleStates[0]!,
+            sentFromWorkspaceId: "work",
+            settledAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+          },
+        ],
+      }),
+    ).toBeNull();
+    expect(
+      resolveThreadRowSentFromLabel({
+        workspaces,
+        activeWorkspaceId: "personal",
+        statesForThread: bothVisibleStates,
+      }),
+    ).toBeNull();
+    // 4) Shown ONLY when the active concrete workspace row has explicit sentFromWorkspaceId !== active.
+    const explicitSentStates: ReadonlyArray<ThreadWorkspaceStateEntry> = [
+      {
+        ...bothVisibleStates[0]!,
+        sentFromWorkspaceId: "work",
+      },
+      bothVisibleStates[1]!,
+    ];
     const otherSenderLabel = resolveThreadRowSentFromLabel({
       workspaces,
       activeWorkspaceId: "personal",
-      statesForThread: [
-        bothVisibleStates[0]!,
-        {
-          ...bothVisibleStates[1]!,
-          lastSentAt: IsoDateTime.make("2026-04-10T09:30:00.000Z"),
-        },
-      ],
+      statesForThread: explicitSentStates,
     });
     expect(otherSenderLabel).toBe("Sent from Work");
     expect(otherSenderLabel?.toLowerCase()).not.toContain("workspace");
+    expect(
+      resolveActiveWorkspaceSentFromKey({
+        activeWorkspaceId: "personal",
+        statesForThread: explicitSentStates,
+      }),
+    ).toBe("personal:work");
+    expect(
+      resolveExplicitSendSourceWorkspaceId({
+        activeWorkspaceId: "work",
+        targetWorkspaceId: "personal",
+        visible: true,
+      }),
+    ).toBe("work");
+    expect(
+      resolveExplicitSendSourceWorkspaceId({
+        activeWorkspaceId: EVERYTHING_WORKSPACE_PROFILE_ID,
+        targetWorkspaceId: "personal",
+        visible: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExplicitSendSourceWorkspaceId({
+        activeWorkspaceId: "personal",
+        targetWorkspaceId: "personal",
+        visible: true,
+      }),
+    ).toBeNull();
+
+    // Multi-select bulk Show in workspace entries & toggle plan.
+    const bulkEntries = buildBulkThreadWorkspaceVisibilityEntries({
+      workspaces,
+      targets: [
+        { visibleWorkspaceIds: new Set(["personal"]) },
+        { visibleWorkspaceIds: new Set(["personal", "work"]) },
+      ],
+    });
+    expect(bulkEntries).toEqual([
+      { id: "personal", name: "Personal", visible: true, disabled: false },
+      { id: "work", name: "Work", visible: false, disabled: false },
+    ]);
+    expect(
+      planBulkThreadWorkspaceVisibilityChange({
+        workspaceId: "work",
+        items: [
+          { item: "t1", visibleWorkspaceIds: new Set(["personal"]) },
+          { item: "t2", visibleWorkspaceIds: new Set(["personal", "work"]) },
+        ],
+      }),
+    ).toEqual({ visible: true, targets: ["t1"] });
+    expect(
+      planBulkThreadWorkspaceVisibilityChange({
+        workspaceId: "personal",
+        items: [
+          { item: "t1", visibleWorkspaceIds: new Set(["personal"]) },
+          { item: "t2", visibleWorkspaceIds: new Set(["personal", "work"]) },
+        ],
+      }),
+    ).toEqual({ visible: false, targets: ["t2"] });
   });
 
   it("defaults to sessionWorkspaceProfileId before defaultWorkspaceId when no local override exists and preserves ThreadView.icon", () => {
@@ -875,6 +968,7 @@ describe("workspaceProfiles client-runtime state", () => {
               workspaceId: "work",
               seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
               lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+              sentFromWorkspaceId: null,
               settledAt: null,
               archivedAt: null,
               pinnedAt: null,

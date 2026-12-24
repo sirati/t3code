@@ -57,6 +57,7 @@ import {
   GitBranchIcon,
   PinIcon,
   PinOffIcon,
+  SendIcon,
   SquarePenIcon,
   TerminalIcon,
   Undo2Icon,
@@ -735,6 +736,7 @@ const TOP_STATUS_ICONS = {
   failed: CircleAlertFilledIcon,
   done: CircleCheckFilledIcon,
   woke: AlarmClockFilledIcon,
+  sentFrom: SendIcon,
 } as const;
 
 export function TopStatusIcon(props: {
@@ -1151,6 +1153,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     status,
     isUnread,
     isWoke,
+    hasSentFrom: Boolean(props.sentFromLabel),
     isActive: props.isActive,
     isSelected,
   });
@@ -1381,7 +1384,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
 
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
-    statusLabel: pendingSync ? gt`Pending` : (topStatus?.label ?? null),
+    statusLabel: pendingSync ? gt`Pending` : (topStatus?.label ?? props.sentFromLabel ?? null),
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,
   });
@@ -1437,6 +1440,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   ? "text-secondary-label"
                   : props.isActive ||
                       isWoke ||
+                      Boolean(props.sentFromLabel) ||
                       status === "input" ||
                       status === "action" ||
                       status === "request"
@@ -1668,9 +1672,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   ) : props.sentFromLabel ? (
     <span
       data-testid="sidebar-thread-sent-from-badge"
-      className="truncate text-xs text-muted-foreground"
+      className="inline-flex min-w-0 items-center gap-1 font-medium text-xs text-info-foreground"
     >
-      {props.sentFromLabel}
+      <TopStatusIcon icon="sentFrom" />
+      <span className="truncate">{props.sentFromLabel}</span>
     </span>
   ) : null;
   const itemNode = (token: SidebarRowToken): ReactNode => {
@@ -2091,12 +2096,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       <TopStatusIcon icon={topStatus.icon} />
                       {outline ? null : topStatus.label}
                     </span>
-                  ) : props.sentFromLabel && !outline ? (
+                  ) : props.sentFromLabel ? (
                     <span
                       data-testid="sidebar-thread-sent-from-badge"
-                      className="truncate text-xs text-muted-foreground"
+                      className="inline-flex min-w-0 items-center gap-1 font-medium text-xs text-info-foreground"
                     >
-                      {props.sentFromLabel}
+                      <TopStatusIcon icon="sentFrom" />
+                      {outline ? null : <span className="truncate">{props.sentFromLabel}</span>}
                     </span>
                   ) : outline ? null : (
                     <span className="text-xs">

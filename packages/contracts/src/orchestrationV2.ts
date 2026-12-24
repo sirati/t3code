@@ -3813,6 +3813,7 @@ export const OrchestrationV2Command = Schema.Union([
     // Older servers ignore both fields and only move the read watermark.
     opened: Schema.optional(Schema.Boolean),
     searchQuery: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),
+    workspaceProfileId: Schema.optional(T3WorkspaceProfileId),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.mark-unread"),

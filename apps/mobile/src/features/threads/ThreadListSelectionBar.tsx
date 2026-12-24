@@ -15,7 +15,9 @@ import {
   type BulkThreadActionsPlan,
   type ThreadSelectionState,
 } from "@t3tools/client-runtime/state/thread-selection";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, T3WorkspaceProfileId } from "@t3tools/contracts";
+import type { ThreadViewHideEntry } from "@t3tools/client-runtime/state/thread-list";
+import type { ThreadWorkspaceVisibilityEntry } from "@t3tools/client-runtime/state/workspace-profiles";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import * as Haptics from "expo-haptics";
 import { part, plural, useGT, useMessages } from "gt-react-native";
@@ -43,6 +45,12 @@ import {
 } from "../keyboard/hardwareKeyboardCommands";
 import { CustomSnoozeSheet } from "./CustomSnoozeSheet";
 import { resolveThreadListSnoozeMenuSelection, resolveThreadListSnoozePresets } from "./threadList";
+import {
+  buildMobileHideInViewMenuAction,
+  buildMobileShowInWorkspaceMenuAction,
+  parseHideInViewMenuEvent,
+  parseShowInWorkspaceMenuEvent,
+} from "./thread-workspace-menu";
 
 export interface BulkThreadListHandlers {
   readonly settleThreads: (threads: ReadonlyArray<EnvironmentThreadShell>) => Promise<number>;
@@ -96,6 +104,20 @@ export function useThreadListSelection(input: {
   readonly isThreadHidden?: (thread: EnvironmentThreadShell) => boolean;
   readonly onHideThreads?: (threads: ReadonlyArray<EnvironmentThreadShell>) => void;
   readonly onUnhideThreads?: (threads: ReadonlyArray<EnvironmentThreadShell>) => void;
+  readonly getHideInViewEntries?: (
+    threads: ReadonlyArray<EnvironmentThreadShell>,
+  ) => ReadonlyArray<ThreadViewHideEntry>;
+  readonly onToggleHideInView?: (
+    viewId: string,
+    threads: ReadonlyArray<EnvironmentThreadShell>,
+  ) => void;
+  readonly getWorkspaceEntries?: (
+    threads: ReadonlyArray<EnvironmentThreadShell>,
+  ) => ReadonlyArray<ThreadWorkspaceVisibilityEntry>;
+  readonly onToggleWorkspaceVisibility?: (
+    workspaceId: T3WorkspaceProfileId,
+    threads: ReadonlyArray<EnvironmentThreadShell>,
+  ) => void;
   readonly onBeforeEnterSelection?: () => void;
 }): {
   readonly selectionMode: boolean;
@@ -265,6 +287,39 @@ export function useThreadListSelection(input: {
     cancelSelection();
     input.onUnhideThreads(plan.unhide);
   };
+  const hideInViewEntries =
+    selectionMode && input.getHideInViewEntries && selectedThreads.length > 0
+      ? input.getHideInViewEntries(selectedThreads)
+      : undefined;
+  const workspaceEntries =
+    selectionMode && input.getWorkspaceEntries && selectedThreads.length > 0
+      ? input.getWorkspaceEntries(selectedThreads)
+      : undefined;
+  const canOperateAllSelected =
+    selectedThreads.length > 0 &&
+    selectedThreads.every(
+      (thread) =>
+        (
+          input.rowPermissionsByEnvironmentId.get(thread.environmentId) ??
+          DEFAULT_THREAD_ROW_PERMISSIONS
+        ).canOperateThread,
+    );
+  const handleToggleHideInView = (viewId: string) => {
+    if (deleting || selectedThreads.length === 0 || !input.onToggleHideInView) return;
+    cancelSelection();
+    input.onToggleHideInView(viewId, selectedThreads);
+  };
+  const handleToggleWorkspaceVisibility = (workspaceId: T3WorkspaceProfileId) => {
+    if (
+      deleting ||
+      selectedThreads.length === 0 ||
+      !canOperateAllSelected ||
+      !input.onToggleWorkspaceVisibility
+    )
+      return;
+    cancelSelection();
+    input.onToggleWorkspaceVisibility(workspaceId, selectedThreads);
+  };
   const handleArchive = () => {
     if (deleting || plan.archive.length === 0) return;
     cancelSelection();
@@ -297,6 +352,13 @@ export function useThreadListSelection(input: {
       onMarkUnread={handleMarkUnread}
       onHide={input.onHideThreads ? handleHide : undefined}
       onUnhide={input.onUnhideThreads ? handleUnhide : undefined}
+      hideInViewEntries={hideInViewEntries}
+      onToggleHideInView={input.onToggleHideInView ? handleToggleHideInView : undefined}
+      workspaceEntries={workspaceEntries}
+      canOperateWorkspaces={canOperateAllSelected}
+      onToggleWorkspaceVisibility={
+        input.onToggleWorkspaceVisibility ? handleToggleWorkspaceVisibility : undefined
+      }
       onArchive={handleArchive}
       onDelete={handleDelete}
     />
@@ -341,6 +403,11 @@ function ThreadListSelectionBar(props: {
   readonly onMarkUnread: () => void;
   readonly onHide?: (() => void) | undefined;
   readonly onUnhide?: (() => void) | undefined;
+  readonly hideInViewEntries?: ReadonlyArray<ThreadViewHideEntry> | undefined;
+  readonly onToggleHideInView?: ((viewId: string) => void) | undefined;
+  readonly workspaceEntries?: ReadonlyArray<ThreadWorkspaceVisibilityEntry> | undefined;
+  readonly canOperateWorkspaces?: boolean | undefined;
+  readonly onToggleWorkspaceVisibility?: ((workspaceId: T3WorkspaceProfileId) => void) | undefined;
   readonly onArchive: () => void;
   readonly onDelete: () => void;
 }) {
@@ -480,11 +547,31 @@ function ThreadListSelectionBar(props: {
     ...(plan.markUnread.length > 0
       ? [{ id: "mark-unread", title: markUnreadLabel, image: "envelope.badge" }]
       : []),
-    ...(props.onHide && plan.hide.length > 0
-      ? [{ id: "hide-from-view", title: hideLabel, image: "eye.slash" }]
+    ...(props.onToggleHideInView
+      ? (() => {
+          const item = buildMobileHideInViewMenuAction(props.hideInViewEntries, m);
+          return item ? [item] : [];
+        })()
       : []),
-    ...(props.onUnhide && plan.unhide.length > 0
-      ? [{ id: "unhide-from-view", title: unhideLabel, image: "eye" }]
+    ...(!props.onToggleHideInView || (props.hideInViewEntries?.length ?? 0) <= 1
+      ? [
+          ...(props.onHide && plan.hide.length > 0
+            ? [{ id: "hide-from-view", title: hideLabel, image: "eye.slash" }]
+            : []),
+          ...(props.onUnhide && plan.unhide.length > 0
+            ? [{ id: "unhide-from-view", title: unhideLabel, image: "eye" }]
+            : []),
+        ]
+      : []),
+    ...(props.onToggleWorkspaceVisibility
+      ? (() => {
+          const item = buildMobileShowInWorkspaceMenuAction(
+            props.workspaceEntries,
+            m,
+            props.canOperateWorkspaces === false,
+          );
+          return item ? [item] : [];
+        })()
       : []),
     ...(plan.primaryAction !== "archive" && plan.archive.length > 0
       ? [{ id: "archive", title: archiveLabel, image: "archivebox" }]
@@ -518,6 +605,17 @@ function ThreadListSelectionBar(props: {
     else if (event === "archive") props.onArchive();
     else if (event === "delete") props.onDelete();
     else if (event.startsWith("snooze:")) handleSnoozeEvent(event);
+    else {
+      const targetViewId = parseHideInViewMenuEvent(event);
+      if (targetViewId !== null) {
+        props.onToggleHideInView?.(targetViewId);
+        return;
+      }
+      const targetWorkspaceId = parseShowInWorkspaceMenuEvent(event);
+      if (targetWorkspaceId !== null) {
+        props.onToggleWorkspaceVisibility?.(targetWorkspaceId);
+      }
+    }
   };
 
   const countLabel =

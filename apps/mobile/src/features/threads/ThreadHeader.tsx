@@ -20,6 +20,7 @@ import * as Dialog from "../../components/ui/Dialog";
 import { serverEnvironment } from "../../state/server";
 import { shellEnvironment } from "../../state/shell";
 import { useMobileThreadViews } from "../../state/threadViews";
+import { resolveExplicitSendSourceWorkspaceId } from "@t3tools/client-runtime/state/workspace-profiles";
 import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import {
   readEnvironmentScope,
@@ -74,7 +75,7 @@ export function ThreadHeader(props: {
   const thread = !denied && serverConfig ? props.thread : undefined;
   const triage = useThreadListActions();
   const { activeView: activeThreadView, setThreadPinned } = useMobileThreadViews();
-  const { getThreadWorkspaceEntries, setThreadVisibility } = useMobileWorkspaces();
+  const { activeWorkspace, getThreadWorkspaceEntries, setThreadVisibility } = useMobileWorkspaces();
   const activeViewPinningEnabled = isViewPinningEnabled(activeThreadView);
   const activeViewUsesDefaultPins = usesDefaultViewPins(activeThreadView);
   const [customFor, setCustomFor] = useState<string | null>(null);
@@ -161,10 +162,17 @@ export function ThreadHeader(props: {
     const showInWorkspaceItem = buildMobileShowInWorkspaceAppBarItem(
       getThreadWorkspaceEntries(thread),
       (entry) => {
+        const nextVisible = !entry.visible;
+        const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+          activeWorkspaceId: activeWorkspace.id,
+          targetWorkspaceId: entry.id,
+          visible: nextVisible,
+        });
         void setThreadVisibility({
           threadRef: { environmentId: thread.environmentId, threadId: thread.id },
           workspaceId: entry.id,
-          visible: !entry.visible,
+          visible: nextVisible,
+          ...(sentFromWorkspaceId !== null ? { sentFromWorkspaceId } : {}),
         }).then((succeeded) => {
           if (!succeeded) {
             Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);

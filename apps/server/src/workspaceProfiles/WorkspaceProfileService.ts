@@ -234,6 +234,7 @@ const make = Effect.gen(function* () {
       workspaceId: defaultConcreteWorkspaceId,
       seenAt: baseline.createdAt,
       lastSentAt: baseline.createdAt,
+      sentFromWorkspaceId: null,
       settledAt:
         baseline.settledOverride === "settled" ? (baseline.settledAt ?? baseline.createdAt) : null,
       archivedAt: baseline.archivedAt,
@@ -291,6 +292,7 @@ const make = Effect.gen(function* () {
         workspaceId: defaultConcreteWorkspaceId,
         seenAt: baseline.createdAt,
         lastSentAt: baseline.createdAt,
+        sentFromWorkspaceId: null,
         settledAt:
           baseline.settledOverride === "settled"
             ? (baseline.settledAt ?? baseline.createdAt)
@@ -475,6 +477,7 @@ const make = Effect.gen(function* () {
         workspaceId: effectiveWorkspaceId,
         seenAt: existing?.seenAt ?? now,
         lastSentAt: now,
+        sentFromWorkspaceId: null,
         settledAt: null,
         archivedAt: null,
         pinnedAt: existing?.pinnedAt ?? null,
@@ -674,6 +677,7 @@ const make = Effect.gen(function* () {
               workspaceId: newWorkspaceId,
               seenAt: baseline.createdAt,
               lastSentAt: baseline.createdAt,
+              sentFromWorkspaceId: null,
               settledAt:
                 baseline.settledOverride === "settled"
                   ? (baseline.settledAt ?? baseline.createdAt)
@@ -705,6 +709,7 @@ const make = Effect.gen(function* () {
               workspaceId: newWorkspaceId,
               seenAt: row.seenAt,
               lastSentAt: row.lastSentAt,
+              sentFromWorkspaceId: null,
               settledAt: row.settledAt,
               archivedAt: row.archivedAt,
               pinnedAt: row.pinnedAt,
@@ -737,6 +742,7 @@ const make = Effect.gen(function* () {
                   workspaceId: newWorkspaceId,
                   seenAt: baseline.createdAt,
                   lastSentAt: baseline.createdAt,
+                  sentFromWorkspaceId: null,
                   settledAt:
                     baseline.settledOverride === "settled"
                       ? (baseline.settledAt ?? baseline.createdAt)
@@ -954,6 +960,7 @@ const make = Effect.gen(function* () {
               workspaceId: targetWorkspaceId,
               seenAt: targetRow?.seenAt ?? sourceRow.seenAt,
               lastSentAt: targetRow?.lastSentAt ?? sourceRow.lastSentAt,
+              sentFromWorkspaceId: null,
               settledAt: null,
               archivedAt: null,
               pinnedAt: targetRow?.pinnedAt ?? sourceRow.pinnedAt,
@@ -1161,11 +1168,20 @@ const make = Effect.gen(function* () {
         .pipe(Effect.orElseSucceed(() => null));
 
       if (input.visible) {
+        const rawSentFrom = input.sentFromWorkspaceId ?? null;
+        const sentFromWorkspaceId =
+          rawSentFrom !== null &&
+          !isEverythingWorkspaceId(rawSentFrom) &&
+          rawSentFrom !== input.workspaceId &&
+          activeConcreteWorkspaceIds.has(rawSentFrom)
+            ? rawSentFrom
+            : null;
         const nextEntry: ThreadWorkspaceStateEntry = {
           threadId: input.threadId,
           workspaceId: input.workspaceId,
           seenAt: existing?.seenAt ?? now,
           lastSentAt: existing?.lastSentAt ?? null,
+          sentFromWorkspaceId,
           settledAt: null,
           archivedAt: null,
           pinnedAt: existing?.pinnedAt ?? null,
@@ -1237,6 +1253,7 @@ const make = Effect.gen(function* () {
             workspaceId: input.workspaceId,
             seenAt: existing?.seenAt ?? now,
             lastSentAt: existing?.lastSentAt ?? null,
+            sentFromWorkspaceId: null,
             settledAt: existing?.settledAt ?? null,
             archivedAt: now,
             pinnedAt: null,
@@ -1481,6 +1498,44 @@ const make = Effect.gen(function* () {
           return result;
         }
 
+        case "thread.visit": {
+          const result = yield* dispatchGlobal(command);
+          if (isEverything || (yield* isNonListedThread(command.threadId))) {
+            return result;
+          }
+          const existingRows = yield* store
+            .listByThreadId(command.threadId)
+            .pipe(
+              Effect.mapError((cause) =>
+                toWorkspaceProfileError(
+                  "thread.visit",
+                  cause,
+                  "Failed to read thread workspace state.",
+                ),
+              ),
+            );
+          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
+          if (existing && existing.sentFromWorkspaceId !== null) {
+            const nextEntry: ThreadWorkspaceStateEntry = {
+              ...existing,
+              sentFromWorkspaceId: null,
+            };
+            yield* store
+              .upsert(nextEntry)
+              .pipe(
+                Effect.mapError((cause) =>
+                  toWorkspaceProfileError(
+                    "thread.visit",
+                    cause,
+                    "Failed to clear workspace sent-from status.",
+                  ),
+                ),
+              );
+            yield* publish({ kind: "upsert", entries: [nextEntry] });
+          }
+          return result;
+        }
+
         case "message.dispatch": {
           const result = yield* dispatchGlobal(command);
           if (yield* isNonListedThread(command.threadId)) {
@@ -1519,6 +1574,7 @@ const make = Effect.gen(function* () {
                 workspaceId: defaultConcreteWorkspaceId,
                 seenAt: now,
                 lastSentAt: now,
+                sentFromWorkspaceId: null,
                 settledAt: null,
                 archivedAt: null,
                 pinnedAt: null,
@@ -1545,6 +1601,7 @@ const make = Effect.gen(function* () {
             workspaceId: effectiveWorkspaceId,
             seenAt: existing?.seenAt ?? now,
             lastSentAt: now,
+            sentFromWorkspaceId: null,
             settledAt: null,
             archivedAt: existing?.archivedAt ?? null,
             pinnedAt: existing?.pinnedAt ?? null,
@@ -1590,6 +1647,7 @@ const make = Effect.gen(function* () {
                       workspaceId: defaultConcreteWorkspaceId,
                       seenAt: now,
                       lastSentAt: null,
+                      sentFromWorkspaceId: null,
                       settledAt,
                       archivedAt: null,
                       pinnedAt: null,
@@ -1598,6 +1656,7 @@ const make = Effect.gen(function* () {
                   ];
             const settledEntries = targetRows.map((entry) => ({
               ...entry,
+              sentFromWorkspaceId: null,
               settledAt,
               pinnedAt: null,
             }));
@@ -1632,6 +1691,7 @@ const make = Effect.gen(function* () {
             workspaceId: effectiveWorkspaceId,
             seenAt: existing?.seenAt ?? now,
             lastSentAt: existing?.lastSentAt ?? null,
+            sentFromWorkspaceId: null,
             settledAt,
             archivedAt: existing?.archivedAt ?? null,
             pinnedAt: null,
@@ -1688,6 +1748,7 @@ const make = Effect.gen(function* () {
                       workspaceId: defaultConcreteWorkspaceId,
                       seenAt: now,
                       lastSentAt: null,
+                      sentFromWorkspaceId: null,
                       settledAt: null,
                       archivedAt: null,
                       pinnedAt: null,
@@ -1719,6 +1780,7 @@ const make = Effect.gen(function* () {
             workspaceId: effectiveWorkspaceId,
             seenAt: existing?.seenAt ?? now,
             lastSentAt: existing?.lastSentAt ?? null,
+            sentFromWorkspaceId: null,
             settledAt: null,
             archivedAt: existing?.archivedAt ?? null,
             pinnedAt: existing?.pinnedAt ?? null,
@@ -1760,7 +1822,7 @@ const make = Effect.gen(function* () {
               : now;
             const updates = existingRows
               .filter((row) => activeConcreteIds.has(row.workspaceId) && row.settledAt === null)
-              .map((row) => ({ ...row, settledAt, pinnedAt: null }));
+              .map((row) => ({ ...row, sentFromWorkspaceId: null, settledAt, pinnedAt: null }));
             if (updates.length > 0) {
               yield* store
                 .upsertMany(updates)
@@ -1794,6 +1856,7 @@ const make = Effect.gen(function* () {
             concreteRows.length > 0
               ? concreteRows.map((entry) => ({
                   ...entry,
+                  sentFromWorkspaceId: null,
                   archivedAt: now,
                   pinnedAt: null,
                 }))
@@ -1803,6 +1866,7 @@ const make = Effect.gen(function* () {
                     workspaceId: isEverything ? defaultConcreteWorkspaceId : effectiveWorkspaceId,
                     seenAt: now,
                     lastSentAt: null,
+                    sentFromWorkspaceId: null,
                     settledAt: null,
                     archivedAt: now,
                     pinnedAt: null,
@@ -1847,6 +1911,7 @@ const make = Effect.gen(function* () {
                       workspaceId: defaultConcreteWorkspaceId,
                       seenAt: now,
                       lastSentAt: null,
+                      sentFromWorkspaceId: null,
                       settledAt: null,
                       archivedAt: null,
                       pinnedAt: null,
@@ -1855,6 +1920,7 @@ const make = Effect.gen(function* () {
                   ];
             const unarchivedEntries = targetRows.map((entry) => ({
               ...entry,
+              sentFromWorkspaceId: null,
               archivedAt: null,
             }));
             yield* store
@@ -1878,6 +1944,7 @@ const make = Effect.gen(function* () {
             workspaceId: effectiveWorkspaceId,
             seenAt: existing?.seenAt ?? now,
             lastSentAt: existing?.lastSentAt ?? null,
+            sentFromWorkspaceId: null,
             settledAt: existing?.settledAt ?? null,
             archivedAt: null,
             pinnedAt: existing?.pinnedAt ?? null,
@@ -1932,6 +1999,7 @@ const make = Effect.gen(function* () {
             workspaceId: effectiveWorkspaceId,
             seenAt: existing?.seenAt ?? now,
             lastSentAt: existing?.lastSentAt ?? null,
+            sentFromWorkspaceId: existing?.sentFromWorkspaceId ?? null,
             settledAt: null,
             archivedAt: existing?.archivedAt ?? null,
             pinnedAt: existing?.pinnedAt ?? now,
@@ -1996,6 +2064,7 @@ const make = Effect.gen(function* () {
             workspaceId: effectiveWorkspaceId,
             seenAt: existing?.seenAt ?? now,
             lastSentAt: existing?.lastSentAt ?? null,
+            sentFromWorkspaceId: existing?.sentFromWorkspaceId ?? null,
             settledAt: existing?.settledAt ?? null,
             archivedAt: existing?.archivedAt ?? null,
             pinnedAt: null,
@@ -2046,6 +2115,7 @@ const make = Effect.gen(function* () {
             workspaceId: effectiveWorkspaceId,
             seenAt: existing?.seenAt ?? now,
             lastSentAt: existing?.lastSentAt ?? null,
+            sentFromWorkspaceId: existing?.sentFromWorkspaceId ?? null,
             settledAt: existing?.settledAt ?? null,
             archivedAt: existing?.archivedAt ?? null,
             pinnedAt: existing?.pinnedAt ?? null,

@@ -313,6 +313,7 @@ describe("Workspaces browser workflows", () => {
               workspaceId: PERSONAL_ID,
               seenAt: IsoDateTime.make(recentIso),
               lastSentAt: IsoDateTime.make(recentIso),
+              sentFromWorkspaceId: WORK_ID,
               settledAt: null,
               archivedAt: null,
               pinnedAt: null,
@@ -328,6 +329,7 @@ describe("Workspaces browser workflows", () => {
               workspaceId: PERSONAL_ID,
               seenAt: IsoDateTime.make(staleIso),
               lastSentAt: IsoDateTime.make(staleIso),
+              sentFromWorkspaceId: null,
               settledAt: IsoDateTime.make(staleIso),
               archivedAt: null,
               pinnedAt: null,
@@ -343,6 +345,7 @@ describe("Workspaces browser workflows", () => {
               workspaceId: WORK_ID,
               seenAt: IsoDateTime.make(recentIso),
               lastSentAt: IsoDateTime.make(recentIso),
+              sentFromWorkspaceId: null,
               settledAt: null,
               archivedAt: null,
               pinnedAt: null,
@@ -395,9 +398,11 @@ describe("Workspaces browser workflows", () => {
     expect(options[1]?.getAttribute("data-stale-settled")).toBe("true");
     expect(options[1]?.className).toContain("opacity-50");
 
-    const sentFromBadge = options[2]?.querySelector('[data-testid="thread-sent-from-badge"]');
+    // Explicitly sent active thread shows 'Sent from Work'; unshared Other Workspace thread does not.
+    const sentFromBadge = options[0]?.querySelector('[data-testid="thread-sent-from-badge"]');
     expect(sentFromBadge?.textContent).toBe("Sent from Work");
     expect(sentFromBadge?.textContent?.toLowerCase()).not.toContain("workspace");
+    expect(options[2]?.querySelector('[data-testid="thread-sent-from-badge"]')).toBeNull();
   });
 
   it("keeps SidebarViewEditorDialog footer buttons inside dialog and viewport bounds on a 600px viewport while the panel scrolls", async () => {
@@ -582,6 +587,7 @@ describe("Workspaces browser workflows", () => {
               workspaceId: WORK_ID,
               seenAt: IsoDateTime.make("2026-12-22T10:00:00.000Z"),
               lastSentAt: IsoDateTime.make("2026-12-22T10:00:00.000Z"),
+              sentFromWorkspaceId: null,
               settledAt: null,
               archivedAt: null,
               pinnedAt: null,
@@ -655,6 +661,7 @@ describe("Workspaces browser workflows", () => {
               workspaceId: PERSONAL_ID,
               seenAt: IsoDateTime.make("2026-12-22T12:00:00.000Z"),
               lastSentAt: IsoDateTime.make("2026-12-22T12:00:00.000Z"),
+              sentFromWorkspaceId: null,
               settledAt: null,
               archivedAt: null,
               pinnedAt: null,

@@ -142,7 +142,6 @@ import {
   type ThreadListRowItem,
 } from "../threads/threadList";
 import {
-  insertThreadListShelfSpacer,
   ThreadListShelfSpacer,
   useThreadListShelfAnchor,
   type ThreadListShelfSpacerItem,
@@ -376,9 +375,6 @@ export function HomeScreen(props: HomeScreenProps) {
     }
   };
 
-  const handleScrollBeginDrag = () => {
-    openSwipeableRef.current?.close();
-  };
   const openThreadPullRequests = useOpenThreadPullRequests();
   const handleOpenThreadPullRequests = (
     thread: EnvironmentThreadShell,
@@ -411,22 +407,6 @@ export function HomeScreen(props: HomeScreenProps) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the row activation timer on unmount
   useEffect(() => () => clearTimeout(activationTimerRef.current), []);
   const hasSearchQuery = props.searchQuery.trim().length > 0;
-  const handleListScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    onFabScroll?.(event);
-    // A shrinking result list clamps the offset; keep the pre-search position for the list's remount.
-    if (!hasSearchQuery) {
-      workspace?.recordScrollOffset(
-        "threads",
-        Math.max(0, event.nativeEvent.contentOffset.y + contentTopInset),
-      );
-      if (Platform.OS === "android") scrollAnchor.record(listRef.current?.getState());
-    }
-    clearTimeout(activationTimerRef.current);
-    activationTimerRef.current = setTimeout(
-      () => activateVisibleRows(listRef.current?.getState().data ?? []),
-      200,
-    );
-  };
   const trackListTouches = (event: GestureResponderEvent, started: boolean) => {
     const { changedTouches, touches } = event.nativeEvent;
     swipeRowActivation.trackTouches(
@@ -434,10 +414,6 @@ export function HomeScreen(props: HomeScreenProps) {
       touches.map((touch) => String(touch.identifier)),
     );
   };
-  const { swipeEnabled, scrollGateHandlers } = useSwipeableScrollGate({
-    onScroll: handleListScroll,
-    onScrollBeginDrag: handleScrollBeginDrag,
-  });
 
   const { projects, selectedEnvironmentId, projectGroupingMode } = props;
   const projectScopes = useMemo(
@@ -1059,7 +1035,6 @@ export function HomeScreen(props: HomeScreenProps) {
           ...threadListItems.slice(insertIndex),
         ];
   })();
-  const homeListItems = insertThreadListShelfSpacer(homeBaseListItems);
   const hasAnyThreads =
     props.threads.some((thread) => thread.archivedAt === null) ||
     props.pendingTasks.length > 0 ||
@@ -1078,6 +1053,21 @@ export function HomeScreen(props: HomeScreenProps) {
         : Math.max(insets.bottom, 16, (fabTop ?? 0) + 12),
   );
   const listMounted = hasAnyThreads && (Platform.OS !== "android" || threadListItems.length > 0);
+  const shelfResetKey = `${activeMobileWorkspace.id}:${activeThreadView.id}:${props.selectedEnvironmentId ?? "all"}:${projectScopeKey ?? "all"}:${hasSearchQuery ? "search" : "browse"}`;
+  const shelfAnchor = useThreadListShelfAnchor({
+    items: homeBaseListItems,
+    searching: hasSearchQuery,
+    resetKey: shelfResetKey,
+    listRef,
+    listMounted,
+    estimatedItemSize: ESTIMATED_THREAD_LIST_ROW_HEIGHT,
+    nativeTopInset: Platform.OS === "ios" ? contentTopInset : 0,
+    paddingTop: 0,
+    paddingBottom: listPaddingBottom,
+    ...(Platform.OS === "android" ? { headerSize: ANDROID_LIST_TOP_SPACER_HEIGHT } : {}),
+    scrollGesture: homeScrollGesture,
+  });
+  const homeListItems = shelfAnchor.items;
   // Android unmounts the list for an empty search. A remount measures rows afresh, so a pixel
   // offset drifts; anchor on the row that was at the top when returning to the unfiltered list.
   const [lastListMounted, setLastListMounted] = useState(listMounted);
@@ -1090,13 +1080,30 @@ export function HomeScreen(props: HomeScreenProps) {
         : undefined,
     );
   }
-  const shelfAnchor = useThreadListShelfAnchor({
-    listRef,
-    listMounted,
-    estimatedItemSize: ESTIMATED_THREAD_LIST_ROW_HEIGHT,
-    nativeTopInset: Platform.OS === "ios" ? contentTopInset : 0,
-    paddingBottom: listPaddingBottom,
-    hasShelves: homeListItems !== threadListItems,
+  const handleScrollBeginDrag = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    openSwipeableRef.current?.close();
+    shelfAnchor.onScrollBeginDrag(event);
+  };
+  const handleListScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    onFabScroll?.(event);
+    shelfAnchor.onScroll(event);
+    // A shrinking result list clamps the offset; keep the pre-search position for the list's remount.
+    if (!hasSearchQuery) {
+      workspace?.recordScrollOffset(
+        "threads",
+        Math.max(0, event.nativeEvent.contentOffset.y + contentTopInset),
+      );
+      if (Platform.OS === "android") scrollAnchor.record(listRef.current?.getState());
+    }
+    clearTimeout(activationTimerRef.current);
+    activationTimerRef.current = setTimeout(
+      () => activateVisibleRows(listRef.current?.getState().data ?? []),
+      200,
+    );
+  };
+  const { swipeEnabled, scrollGateHandlers } = useSwipeableScrollGate({
+    onScroll: handleListScroll,
+    onScrollBeginDrag: handleScrollBeginDrag,
   });
   const { bindContainer, maintainVisibleContentPosition } = useThreadListScrollAnchor(
     homeListItems,
@@ -1654,7 +1661,7 @@ export function HomeScreen(props: HomeScreenProps) {
           className={cn("flex-1", Platform.OS !== "android" && contentBackground)}
         >
           <SwipeableScrollGateProvider enabled={swipeEnabled} activation={swipeRowActivation}>
-            <GestureDetector gesture={homeScrollGesture}>
+            <GestureDetector gesture={shelfAnchor.gesture}>
               <AnimatedLegendList
                 itemLayoutAnimation={THREAD_LIST_ROW_LAYOUT}
                 ref={listRef}

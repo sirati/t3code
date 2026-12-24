@@ -54,7 +54,13 @@ import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "./threadListAnimations";
 import { useAtomValue } from "@effect/atom-react";
 import { use, useEffect, useMemo, useRef, useState } from "react";
-import { Platform, StyleSheet, View } from "react-native";
+import {
+  Platform,
+  StyleSheet,
+  View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+} from "react-native";
 import { GestureDetector, useNativeGesture } from "react-native-gesture-handler";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 import { FLOATING_TABS } from "../layout/workspace/floating-workspace-tabs";
@@ -138,7 +144,6 @@ import {
   type ThreadListRowItem,
 } from "./threadList";
 import {
-  insertThreadListShelfSpacer,
   ThreadListShelfSpacer,
   useThreadListShelfAnchor,
   type ThreadListShelfSpacerItem,
@@ -871,7 +876,6 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           ...threadListItems.slice(insertIndex),
         ];
   })();
-  const listItems: readonly SidebarListItem[] = insertThreadListShelfSpacer(baseListItems);
   const iosListPaddingBottom = Math.max(noticeClearance, Math.max(insets.bottom, 16) + 16);
   const androidListPaddingBottom = Math.max(
     // The list ends this inset above the bottom the notice measures from.
@@ -881,14 +885,22 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           insets.bottom + FLOATING_TABS.bottom + FLOATING_TABS.edge + fabSize) - insets.bottom
       : 16,
   );
+  const shelfResetKey = `${activeMobileWorkspace.id}:${activeThreadView.id}:${options.selectedEnvironmentId ?? "all"}:${selectedProjectKey ?? "all"}:${searching ? "search" : "browse"}`;
   const shelfAnchor = useThreadListShelfAnchor({
+    items: baseListItems,
+    searching,
+    resetKey: shelfResetKey,
     listRef,
-    listMounted: Platform.OS === "ios" || listItems.length > 0,
+    listMounted: Platform.OS === "ios" || baseListItems.length > 0,
     estimatedItemSize: 64,
     nativeTopInset: Platform.OS === "ios" ? barInset : 0,
+    paddingTop: 6,
     paddingBottom: Platform.OS === "ios" ? iosListPaddingBottom : androidListPaddingBottom,
-    hasShelves: listItems !== baseListItems,
+    nativeBottomInset: Platform.OS === "ios" ? insets.bottom : 0,
+    headerSize: 0,
+    scrollGesture: sidebarScrollGesture,
   });
+  const listItems: readonly SidebarListItem[] = shelfAnchor.items;
   const { bindContainer, maintainVisibleContentPosition } = useThreadListScrollAnchor(
     listItems,
     tabActive &&
@@ -936,12 +948,17 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     onOpenThreadPullRequests(thread, pr);
     openSwipeableRef.current?.close();
   };
-  const handleScrollBeginDrag = () => {
+  const handleScrollBeginDrag = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     openSwipeableRef.current?.close();
+    shelfAnchor.onScrollBeginDrag(event);
   };
   const onFabScroll = useFabScroll();
+  const handleListScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    onFabScroll?.(event);
+    shelfAnchor.onScroll(event);
+  };
   const { swipeEnabled, scrollGateHandlers } = useSwipeableScrollGate({
-    onScroll: onFabScroll,
+    onScroll: handleListScroll,
     onScrollBeginDrag: handleScrollBeginDrag,
   });
   // Recycle equality needs project/search data for titles and favicons; keep reorder support on items and the snooze minute in rows to limit updates.
@@ -1380,7 +1397,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
         {header}
         <View ref={bindContainer} className="flex-1">
           <SwipeableScrollGateProvider enabled={swipeEnabled}>
-            <GestureDetector gesture={sidebarScrollGesture}>
+            <GestureDetector gesture={shelfAnchor.gesture}>
               <AnimatedLegendList
                 ref={listRef}
                 onLayout={shelfAnchor.sync}
@@ -1450,7 +1467,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           <View className="flex-1 items-center justify-center">{listEmpty}</View>
         ) : (
           <SwipeableScrollGateProvider enabled={swipeEnabled}>
-            <GestureDetector gesture={sidebarScrollGesture}>
+            <GestureDetector gesture={shelfAnchor.gesture}>
               {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- The Android sidebar has no native header to register with. */}
               <AnimatedLegendList
                 ref={listRef}

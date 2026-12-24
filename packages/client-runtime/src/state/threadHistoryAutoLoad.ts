@@ -30,6 +30,7 @@ export interface ThreadHistoryAutoLoadViewport {
 
 export interface ThreadHistoryScrollSample {
   readonly offset: number;
+  readonly viewportSize: number;
   readonly contentSize: number;
   readonly timestampMs: number;
   /** Smoothed velocity in px/s along the scroll axis (negative = up, positive = down). */
@@ -168,6 +169,7 @@ function clampScrollOffset(viewport: ThreadHistoryAutoLoadViewport): number {
 function makeStillSample(viewport: ThreadHistoryAutoLoadViewport): ThreadHistoryScrollSample {
   return {
     offset: clampScrollOffset(viewport),
+    viewportSize: viewport.viewportSize,
     contentSize: viewport.contentSize,
     timestampMs: viewport.timestampMs,
     velocityPxPerSec: 0,
@@ -187,11 +189,30 @@ function advanceScrollSample(
   const clampedOffset = clampScrollOffset(viewport);
   const deltaOffset = clampedOffset - previous.offset;
   const deltaContent = viewport.contentSize - previous.contentSize;
+  const deltaViewport = viewport.viewportSize - previous.viewportSize;
   const contentResized = Math.abs(deltaContent) > CONTENT_RESIZE_EPSILON_PX;
+  const viewportResized = Math.abs(deltaViewport) > CONTENT_RESIZE_EPSILON_PX;
+  const geometryChanged = contentResized || viewportResized;
   // Prepending rows with visible-content anchoring shifts scrollOffset by deltaContent;
   // ignore that programmatic adjustment so it never reads as downward user scrolling.
   if (contentResized && Math.abs(deltaOffset - deltaContent) <= PREPEND_ANCHOR_TOLERANCE_PX) {
     return { sample: makeStillSample(viewport), direction: null };
+  }
+  // Viewport or content resizes clamp/pin the scroll offset at the bottom edge;
+  // ignore that layout-driven shift so it never reads as scrolling up into history.
+  if (geometryChanged && previous.contentSize > 0 && viewport.contentSize > 0) {
+    const prevMaxOffset = Math.max(0, previous.contentSize - previous.viewportSize);
+    const nextMaxOffset = Math.max(0, viewport.contentSize - viewport.viewportSize);
+    const deltaMaxOffset = nextMaxOffset - prevMaxOffset;
+    const movedWithMaxOffset =
+      Math.abs(deltaOffset - deltaMaxOffset) <= PREPEND_ANCHOR_TOLERANCE_PX;
+    const clampedToNewMax =
+      deltaOffset < 0 &&
+      previous.offset > nextMaxOffset &&
+      Math.abs(clampedOffset - nextMaxOffset) <= PREPEND_ANCHOR_TOLERANCE_PX;
+    if (movedWithMaxOffset || clampedToNewMax) {
+      return { sample: makeStillSample(viewport), direction: null };
+    }
   }
   const direction: ThreadHistoryAutoLoadDirection | null =
     deltaOffset < -SCROLL_DELTA_EPSILON_PX
@@ -201,7 +222,7 @@ function advanceScrollSample(
         : null;
   const dtMs = viewport.timestampMs - previous.timestampMs;
   let velocityPxPerSec = 0;
-  if (!contentResized && dtMs > 0 && dtMs <= VELOCITY_RESET_GAP_MS) {
+  if (!geometryChanged && dtMs > 0 && dtMs <= VELOCITY_RESET_GAP_MS) {
     const instant = (deltaOffset / Math.max(dtMs, MIN_VELOCITY_SAMPLE_DT_MS)) * 1_000;
     const clamped = Math.max(
       -MAX_TRACKED_VELOCITY_PX_PER_SEC,
@@ -212,6 +233,7 @@ function advanceScrollSample(
   return {
     sample: {
       offset: clampedOffset,
+      viewportSize: viewport.viewportSize,
       contentSize: viewport.contentSize,
       timestampMs: viewport.timestampMs,
       velocityPxPerSec,
@@ -483,10 +505,17 @@ export function transitionThreadHistoryAutoLoad(
       0,
       maxScrollOffset,
     );
-    const continuationTopDistance = Math.max(
+    const rawContinuationTopDistance = Math.max(
       viewport.viewportSize * CONTINUATION_TOP_VIEWPORTS,
       CONTINUATION_MIN_TOP_PX,
     );
+    const continuationTopDistance =
+      maxScrollOffset > 0
+        ? Math.min(
+            rawContinuationTopDistance,
+            maxScrollOffset * THREAD_HISTORY_MAX_SCROLL_PREFETCH_RATIO,
+          )
+        : rawContinuationTopDistance;
     const target = pickAutoLoadTarget({
       direction: state.continueDirection,
       viewport,
@@ -523,7 +552,10 @@ export function transitionThreadHistoryAutoLoad(
     if (state.lastScroll === null) {
       return { state: { phase: "idle", lastScroll: makeStillSample(viewport) }, effect: null };
     }
-    if (state.lastScroll.contentSize !== viewport.contentSize) {
+    if (
+      state.lastScroll.contentSize !== viewport.contentSize ||
+      state.lastScroll.viewportSize !== viewport.viewportSize
+    ) {
       return { state: { phase: "idle", lastScroll: null }, effect: null };
     }
     return { state, effect: null };

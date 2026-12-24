@@ -2253,4 +2253,130 @@ describe("threadHistoryAutoLoad", () => {
       expect(topRebound.state.continueDirection).toBe("up");
     }
   });
+
+  it("ignores viewport growth and content shrink bottom-clamping while pinned to the end", () => {
+    // Growing the viewport (e.g. closing the terminal drawer) clamps scrollOffset down at the
+    // bottom edge without changing contentSize; it must never read as upward user scrolling.
+    const atBottom = transitionThreadHistoryAutoLoad(INITIAL_THREAD_HISTORY_AUTO_LOAD_STATE, {
+      type: "scroll",
+      viewport: viewport({
+        scrollOffset: 1_050,
+        viewportSize: 350,
+        contentSize: 1_400,
+        timestampMs: 1_000,
+      }),
+      boundary: boundary({ hasMoreHistory: true }),
+    }).state;
+    const afterViewportGrow = transitionThreadHistoryAutoLoad(atBottom, {
+      type: "scroll",
+      viewport: viewport({
+        scrollOffset: 650,
+        viewportSize: 750,
+        contentSize: 1_400,
+        timestampMs: 1_016,
+      }),
+      boundary: boundary({ hasMoreHistory: true }),
+    });
+    expect(afterViewportGrow.effect).toBeNull();
+    expect(afterViewportGrow.state.phase).toBe("idle");
+
+    // Shrinking content while near the bottom clamps scrollOffset down to the new max offset.
+    const nearBottom = transitionThreadHistoryAutoLoad(INITIAL_THREAD_HISTORY_AUTO_LOAD_STATE, {
+      type: "scroll",
+      viewport: viewport({
+        scrollOffset: 985,
+        viewportSize: 800,
+        contentSize: 1_800,
+        timestampMs: 2_000,
+      }),
+      boundary: boundary({ hasMoreHistory: true }),
+    }).state;
+    const afterContentShrink = transitionThreadHistoryAutoLoad(nearBottom, {
+      type: "scroll",
+      viewport: viewport({
+        scrollOffset: 600,
+        viewportSize: 800,
+        contentSize: 1_400,
+        timestampMs: 2_016,
+      }),
+      boundary: boundary({ hasMoreHistory: true }),
+    });
+    expect(afterContentShrink.effect).toBeNull();
+    expect(afterContentShrink.state.phase).toBe("idle");
+
+    // Shrinking the viewport while pinned to the bottom shifts scrollOffset down with maxOffset
+    // and must not read as downward scrolling into a detached gap.
+    const gaps = [{ seamItemId: "gap-below", offset: 1_500 }];
+    const beforeViewportShrink = transitionThreadHistoryAutoLoad(
+      INITIAL_THREAD_HISTORY_AUTO_LOAD_STATE,
+      {
+        type: "scroll",
+        viewport: viewport({
+          scrollOffset: 650,
+          viewportSize: 750,
+          contentSize: 1_400,
+          timestampMs: 3_000,
+        }),
+        boundary: boundary({ hasMoreHistory: false, gaps }),
+      },
+    ).state;
+    const afterViewportShrink = transitionThreadHistoryAutoLoad(beforeViewportShrink, {
+      type: "scroll",
+      viewport: viewport({
+        scrollOffset: 1_050,
+        viewportSize: 350,
+        contentSize: 1_400,
+        timestampMs: 3_016,
+      }),
+      boundary: boundary({ hasMoreHistory: false, gaps }),
+    });
+    expect(afterViewportShrink.effect).toBeNull();
+    expect(afterViewportShrink.state.phase).toBe("idle");
+
+    // On a short thread whose first page overflows while pinned to the end (scrollOffset === maxScrollOffset < 500px),
+    // settling must not treat the bottom edge as still being inside the top continuation band.
+    let shortState = transitionThreadHistoryAutoLoad(INITIAL_THREAD_HISTORY_AUTO_LOAD_STATE, {
+      type: "intent-up",
+      viewport: viewport({
+        scrollOffset: 0,
+        viewportSize: 600,
+        contentSize: 180,
+        timestampMs: 4_000,
+      }),
+      boundary: boundary({ leadingItemId: "tail-0" }),
+    }).state;
+    shortState = transitionThreadHistoryAutoLoad(shortState, {
+      type: "sync",
+      viewport: viewport({
+        scrollOffset: 0,
+        viewportSize: 600,
+        contentSize: 180,
+        timestampMs: 4_010,
+      }),
+      boundary: boundary({ loading: true, leadingItemId: "tail-0" }),
+    }).state;
+    shortState = transitionThreadHistoryAutoLoad(shortState, {
+      type: "sync",
+      viewport: viewport({
+        scrollOffset: 384,
+        viewportSize: 600,
+        contentSize: 984,
+        timestampMs: 4_050,
+      }),
+      boundary: boundary({ loading: false, leadingItemId: "page-1-0" }),
+    }).state;
+    expect(shortState.phase).toBe("settling");
+    const shortSettled = transitionThreadHistoryAutoLoad(shortState, {
+      type: "layout-settled",
+      viewport: viewport({
+        scrollOffset: 384,
+        viewportSize: 600,
+        contentSize: 984,
+        timestampMs: 4_066,
+      }),
+      boundary: boundary({ loading: false, leadingItemId: "page-1-0" }),
+    });
+    expect(shortSettled.effect).toBeNull();
+    expect(shortSettled.state.phase).toBe("idle");
+  });
 });

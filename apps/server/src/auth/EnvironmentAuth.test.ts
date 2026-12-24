@@ -1113,9 +1113,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           expect(yield* serverAuth.setClientSessionWorkspace!(plain.sessionId, workId)).toBe(true);
           expect(yield* serverAuth.getSessionWorkspaceProfileId!(plain.sessionId)).toBe(workId);
           const listedPlain = yield* serverAuth.listClientSessions(plain.sessionId);
-          expect(listedPlain.find((s) => s.sessionId === plain.sessionId)?.workspaceProfileId).toBe(
-            workId,
-          );
+          const listedPlainRow = listedPlain.find((s) => s.sessionId === plain.sessionId);
+          expect(listedPlainRow?.workspaceProfileId).toBe(workId);
+          expect(listedPlainRow?.proofKeyThumbprint).toBeUndefined();
 
           // Approved T3 Connect device: workspace syncs across device + sessions and inherits into new sessions
           const deviceKey = "Kq3vZ8sYbTn0eW1pLr5uXc7dHf9gJm2aQs4tVw6yBzE";
@@ -1146,6 +1146,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           expect(yield* serverAuth.getSessionWorkspaceProfileId!(firstSession.sessionId)).toBe(
             personalId,
           );
+          const listedConnect = yield* serverAuth.listClientSessions(firstSession.sessionId);
+          expect(
+            listedConnect.find((s) => s.sessionId === firstSession.sessionId)?.proofKeyThumbprint,
+          ).toBe(deviceKey);
           const devices = yield* serverAuth.listConnectDevices();
           expect(devices.find((d) => d.proofKeyThumbprint === deviceKey)?.workspaceProfileId).toBe(
             personalId,

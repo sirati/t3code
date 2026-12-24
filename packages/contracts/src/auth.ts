@@ -408,6 +408,8 @@ export const AuthClientSession = Schema.Struct({
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtc),
   connected: Schema.Boolean,
   current: Schema.Boolean,
+  /** Optional JWK thumbprint of a DPoP-bound client key; older servers omit it. */
+  proofKeyThumbprint: Schema.optionalKey(TrimmedNonEmptyString),
   /** Optional assigned workspace profile; null or absent uses the environment's default workspace. */
   workspaceProfileId: Schema.optionalKey(Schema.NullOr(T3WorkspaceProfileId)),
 });

@@ -1,19 +1,25 @@
 import {
+  AuthSessionId,
+  AuthStandardClientScopes,
   DEFAULT_WORKSPACE_PROFILE,
   DEFAULT_WORKSPACE_PROFILE_ID,
   EVERYTHING_WORKSPACE_PROFILE,
   EVERYTHING_WORKSPACE_PROFILE_ID,
   EnvironmentId,
   IsoDateTime,
+  T3WorkspaceProfileId,
   ThreadId,
   normalizeThreadViews,
   WS_METHODS,
+  type AuthClientSession,
+  type AuthConnectDevice,
   type T3WorkspaceProfile,
   type ThreadView,
   type ThreadWorkspaceStateEntry,
   type WorkspaceThreadStateStreamEvent,
 } from "@t3tools/contracts";
 import { it as effectIt } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -29,9 +35,11 @@ import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
   applyWorkspaceThreadStateStreamEvent,
   buildBulkThreadWorkspaceVisibilityEntries,
+  buildClientWorkspaceAssignmentTargets,
   buildThreadWorkspaceVisibilityEntries,
   canDeleteWorkspaceProfile,
   countUnsettledThreadsInWorkspace,
+  createSessionWorkspaceObserver,
   createWorkspaceProfileEnvironmentAtoms,
   createWorkspaceProfilesConvergenceController,
   formatSentFromWorkspaceLabel,
@@ -950,6 +958,211 @@ describe("workspaceProfiles client-runtime state", () => {
     };
     const normalized = normalizeThreadViews([viewWithIcon]);
     expect(normalized[0]?.icon).toEqual({ kind: "lucide", name: "bug", color: "rose" });
+  });
+
+  it("builds deduplicated per-client workspace assignment targets across Connect devices and client sessions", () => {
+    const envPapa = EnvironmentId.make("env-papa");
+    const envLaptop = EnvironmentId.make("env-laptop");
+    const jollyWorkspaceId = T3WorkspaceProfileId.make("jolly");
+    const jollyThumbprint = "jolly-proof-key-thumbprint";
+    const pairedThumbprint = "paired-phone-thumbprint";
+
+    const makeSession = (
+      overrides: Partial<AuthClientSession> & { readonly sessionId: AuthSessionId },
+    ): AuthClientSession => ({
+      subject: "one-time-token",
+      scopes: [...AuthStandardClientScopes],
+      method: "dpop-access-token",
+      client: { deviceType: "mobile", os: "Android" },
+      issuedAt: DateTime.makeUnsafe("2026-04-10T10:00:00.000Z"),
+      expiresAt: DateTime.makeUnsafe("2026-05-10T10:00:00.000Z"),
+      lastConnectedAt: DateTime.makeUnsafe("2026-04-10T10:05:00.000Z"),
+      connected: true,
+      current: false,
+      workspaceProfileId: null,
+      ...overrides,
+    });
+
+    const jollyDevice: AuthConnectDevice = {
+      proofKeyThumbprint: jollyThumbprint,
+      verificationCode: "JOLY-1234",
+      client: { label: "Jolly", deviceType: "mobile", os: "Android" },
+      approvedAt: DateTime.makeUnsafe("2026-04-01T00:00:00.000Z"),
+      workspaceProfileId: jollyWorkspaceId,
+    };
+
+    const targets = buildClientWorkspaceAssignmentTargets([
+      {
+        environmentId: envPapa,
+        environmentLabel: "papa",
+        defaultWorkspaceId: "personal",
+        writable: true,
+        access: {
+          connectDevices: [jollyDevice],
+          clientSessions: [
+            // Active T3 Connect session for Jolly sharing proofKeyThumbprint must merge into the Connect device row.
+            makeSession({
+              sessionId: AuthSessionId.make("sess-jolly-connect"),
+              subject: "cloud-connect",
+              client: { label: "T3 Connect", deviceType: "mobile", os: "Android" },
+              proofKeyThumbprint: jollyThumbprint,
+              current: true,
+              connected: true,
+              workspaceProfileId: jollyWorkspaceId,
+            }),
+            // Paired non-Connect DPoP client with two overlapping sessions merges into one clientSession target.
+            makeSession({
+              sessionId: AuthSessionId.make("sess-paired-old"),
+              client: { label: "Pixel", deviceType: "mobile", os: "Android" },
+              proofKeyThumbprint: pairedThumbprint,
+              issuedAt: DateTime.makeUnsafe("2026-04-09T10:00:00.000Z"),
+              connected: false,
+            }),
+            makeSession({
+              sessionId: AuthSessionId.make("sess-paired-new"),
+              client: { label: "Pixel", deviceType: "mobile", os: "Android" },
+              proofKeyThumbprint: pairedThumbprint,
+              issuedAt: DateTime.makeUnsafe("2026-04-10T12:00:00.000Z"),
+              connected: true,
+            }),
+            // Plain browser session.
+            makeSession({
+              sessionId: AuthSessionId.make("sess-macbook"),
+              method: "browser-session-cookie",
+              client: { label: "MacBook", deviceType: "desktop", os: "macOS", browser: "Chrome" },
+              connected: false,
+              workspaceProfileId: null,
+            }),
+            // External MCP bot session is excluded from UI workspace defaults.
+            makeSession({
+              sessionId: AuthSessionId.make("sess-mcp"),
+              subject: "mcp-client",
+              method: "bearer-access-token",
+              client: { label: "Claude MCP", deviceType: "bot" },
+            }),
+          ],
+        },
+      },
+      {
+        environmentId: envLaptop,
+        environmentLabel: "laptop",
+        defaultWorkspaceId: "work",
+        writable: false,
+        access: {
+          // Older server omitting session.proofKeyThumbprint on cloud-connect still deduplicates uniquely.
+          connectDevices: [
+            {
+              ...jollyDevice,
+              workspaceProfileId: null,
+            },
+          ],
+          clientSessions: [
+            makeSession({
+              sessionId: AuthSessionId.make("sess-jolly-legacy"),
+              subject: "cloud-connect",
+              client: { label: "T3 Connect", deviceType: "mobile", os: "Android" },
+              connected: true,
+              current: false,
+              workspaceProfileId: jollyWorkspaceId,
+            }),
+          ],
+        },
+      },
+    ]);
+
+    expect(
+      targets.map((target) => [target.label, target.environmentLabel, target.mutation]),
+    ).toEqual([
+      ["Jolly", "papa", { kind: "connectDevice", proofKeyThumbprint: jollyThumbprint }],
+      ["Jolly", "laptop", { kind: "connectDevice", proofKeyThumbprint: jollyThumbprint }],
+      [
+        "Pixel",
+        "papa",
+        { kind: "clientSession", sessionId: AuthSessionId.make("sess-paired-new") },
+      ],
+      ["MacBook", "papa", { kind: "clientSession", sessionId: AuthSessionId.make("sess-macbook") }],
+    ]);
+
+    // Current Jolly client keeps its assigned Jolly workspace while server default remains "personal"
+    // and other clients stay unassigned (null).
+    expect(targets[0]).toMatchObject({
+      isCurrent: true,
+      connected: true,
+      workspaceProfileId: jollyWorkspaceId,
+      environmentDefaultWorkspaceId: "personal",
+      writable: true,
+    });
+    // Explicit null on Connect device wins over stale session workspaceProfileId.
+    expect(targets[1]).toMatchObject({
+      isCurrent: false,
+      connected: true,
+      workspaceProfileId: null,
+      environmentDefaultWorkspaceId: "work",
+      writable: false,
+    });
+    expect(targets[2]?.workspaceProfileId).toBeNull();
+    expect(targets[3]?.workspaceProfileId).toBeNull();
+  });
+
+  it("tracks server-assigned session workspace changes without fighting local manual switches", () => {
+    const adopted: Array<readonly [EnvironmentId, T3WorkspaceProfileId]> = [];
+    const observedChanges: Array<readonly [EnvironmentId, T3WorkspaceProfileId | null, boolean]> =
+      [];
+    const available = new Set<T3WorkspaceProfileId>(["personal", "work"]);
+    const jollyId = T3WorkspaceProfileId.make("jolly");
+
+    const observer = createSessionWorkspaceObserver({
+      workspaceExists: (id) => available.has(id),
+      onAdopt: (envId, workspaceId) => adopted.push([envId, workspaceId]),
+      onObservedChange: (envId, workspaceId, details) =>
+        observedChanges.push([envId, workspaceId, details.adopted]),
+    });
+
+    // Baseline observation records initial state without clobbering manual choice.
+    expect(observer.observe(ENV_ID, null)).toBe(false);
+    expect(adopted).toEqual([]);
+    expect(observedChanges).toEqual([[ENV_ID, null, false]]);
+
+    // Server assigns "jolly" before workspaces list has loaded "jolly" -> queued pending.
+    expect(observer.observe(ENV_ID, jollyId)).toBe(false);
+    expect(adopted).toEqual([]);
+
+    // Workspaces finish loading "jolly" -> pending assignment adopts immediately.
+    available.add(jollyId);
+    expect(observer.recheckPending()).toEqual([ENV_ID]);
+    expect(adopted).toEqual([[ENV_ID, jollyId]]);
+
+    // Re-observing the same "jolly" does not override a manual local switch.
+    expect(observer.observe(ENV_ID, jollyId)).toBe(false);
+    expect(adopted).toEqual([[ENV_ID, jollyId]]);
+
+    // Clearing assignment back to null updates observed baseline so a future assignment adopts again.
+    expect(observer.observe(ENV_ID, null)).toBe(false);
+    expect(observer.observe(ENV_ID, "work")).toBe(true);
+    expect(adopted).toEqual([
+      [ENV_ID, jollyId],
+      [ENV_ID, "work"],
+    ]);
+
+    // Persisted initialObserved detects an assignment made while the client was offline.
+    const offlineAdopted: Array<T3WorkspaceProfileId> = [];
+    const relaunched = createSessionWorkspaceObserver({
+      initialObserved: { [ENV_ID]: null },
+      workspaceExists: (id) => available.has(id),
+      onAdopt: (_envId, workspaceId) => offlineAdopted.push(workspaceId),
+    });
+    expect(relaunched.observe(ENV_ID, jollyId)).toBe(true);
+    expect(offlineAdopted).toEqual([jollyId]);
+
+    // Relaunching when server assignment has not changed does not override manual local choice.
+    const unchangedAdopted: Array<T3WorkspaceProfileId> = [];
+    const relaunchedUnchanged = createSessionWorkspaceObserver({
+      initialObserved: { [ENV_ID]: jollyId },
+      workspaceExists: (id) => available.has(id),
+      onAdopt: (_envId, workspaceId) => unchangedAdopted.push(workspaceId),
+    });
+    expect(relaunchedUnchanged.observe(ENV_ID, jollyId)).toBe(false);
+    expect(unchangedAdopted).toEqual([]);
   });
 
   effectIt.effect(

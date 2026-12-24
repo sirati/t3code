@@ -1,20 +1,21 @@
-import type {
-  AuthAccessSnapshot,
-  AuthApproveConnectDeviceInput,
-  AuthRevokeConnectDeviceInput,
-  AuthAccessStreamEvent,
-  AuthAccessStreamSnapshotEvent,
-  AuthCreatePairingCredentialInput,
-  AuthRevokeClientSessionInput,
-  AuthRevokePairingLinkInput,
-  AuthSetClientSessionWorkspaceInput,
-  AuthSetConnectDeviceWorkspaceInput,
+import {
+  EnvironmentId,
+  WS_METHODS,
+  type AuthAccessSnapshot,
+  type AuthApproveConnectDeviceInput,
+  type AuthRevokeConnectDeviceInput,
+  type AuthAccessStreamEvent,
+  type AuthAccessStreamSnapshotEvent,
+  type AuthCreatePairingCredentialInput,
+  type AuthRevokeClientSessionInput,
+  type AuthRevokePairingLinkInput,
+  type AuthSetClientSessionWorkspaceInput,
+  type AuthSetConnectDeviceWorkspaceInput,
 } from "@t3tools/contracts";
-import { WS_METHODS } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import type { HttpClient } from "effect/http";
 import * as Stream from "effect/Stream";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { subscribe } from "../rpc/client.ts";
@@ -91,6 +92,41 @@ function projectAuthAccessSnapshot(
 export function createAuthEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | HttpClient.HttpClient | R, E>,
 ) {
+  const accessChanges = createEnvironmentSubscriptionAtomFamily(runtime, {
+    label: "environment-data:server:auth-access-changes",
+    subscribe: (_input: null) =>
+      subscribe(WS_METHODS.subscribeAuthAccess, {}).pipe(
+        Stream.mapAccum(() => EMPTY_AUTH_ACCESS_SNAPSHOT, projectAuthAccessSnapshot),
+      ),
+  });
+
+  const accessSnapshots = Atom.family((environmentIdsKey: string) => {
+    const environmentIds: ReadonlyArray<EnvironmentId> =
+      environmentIdsKey === ""
+        ? []
+        : environmentIdsKey.split("\n").map((id) => EnvironmentId.make(id));
+    return Atom.make((get) => {
+      const snapshots = new Map<EnvironmentId, AuthAccessSnapshot | null>();
+      let loading = false;
+      for (const environmentId of environmentIds) {
+        const result = get(accessChanges({ environmentId, input: null }));
+        const event = AsyncResult.getOrElse(result, () => null);
+        if (event?.type === "snapshot") {
+          snapshots.set(environmentId, event.payload);
+        } else {
+          snapshots.set(environmentId, null);
+          if (AsyncResult.isInitial(result) || result.waiting) {
+            loading = true;
+          }
+        }
+      }
+      return {
+        snapshots: snapshots as ReadonlyMap<EnvironmentId, AuthAccessSnapshot | null>,
+        loading,
+      };
+    }).pipe(Atom.withLabel(`environment-data:server:auth-access-snapshots:${environmentIdsKey}`));
+  });
+
   return {
     createPairingCredential: createEnvironmentCommand(runtime, {
       label: "environment-data:server:auth-create-pairing-credential",
@@ -187,12 +223,7 @@ export function createAuthEnvironmentAtoms<R, E>(
             client.setConnectDeviceWorkspace({ headers, payload: input }),
         }),
     }),
-    accessChanges: createEnvironmentSubscriptionAtomFamily(runtime, {
-      label: "environment-data:server:auth-access-changes",
-      subscribe: (_input: null) =>
-        subscribe(WS_METHODS.subscribeAuthAccess, {}).pipe(
-          Stream.mapAccum(() => EMPTY_AUTH_ACCESS_SNAPSHOT, projectAuthAccessSnapshot),
-        ),
-    }),
+    accessChanges,
+    accessSnapshots,
   };
 }

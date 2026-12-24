@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  AuthAccessReadScope,
   AuthSettingsWriteScope,
   DEFAULT_WORKSPACE_PROFILE,
   DEFAULT_WORKSPACE_PROFILE_ID,
@@ -60,11 +61,16 @@ import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import type { Preferences } from "../persistence/mobile-preferences";
 import { appAtomRegistry } from "./atom-registry";
+import { authEnvironment } from "./auth";
 import { mobilePreferencesAtom, saveMobilePreferences } from "./preferences";
 import { connectedEnvironmentIdsAtom } from "./presentation";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { environmentSession, readEnvironmentScope, readEnvironmentScopeDenied } from "./session";
 import { useAtomCommand } from "./use-atom-command";
+import {
+  createMobileSessionWorkspaceSyncRuntime,
+  resolveMobileActiveWorkspace,
+} from "./workspaceProfilesSyncRuntime";
 
 export const workspaceProfileEnvironment =
   createWorkspaceProfileEnvironmentAtoms(connectionAtomRuntime);
@@ -160,11 +166,16 @@ export const syncedMobileWorkspacesStateAtom = Atom.make((get) => {
       ? Array.from(serverConfigs.values())[0]?.settings.defaultWorkspaceId
       : undefined) ?? DEFAULT_WORKSPACE_PROFILE_ID;
   const normalized = normalizeWorkspaceProfiles(optimistic.value, preferredDefault);
-  const activeWorkspace = resolveWorkspaceProfile(
-    normalized.workspaces,
-    preferences.activeWorkspaceId,
-    normalized.defaultWorkspaceId,
-  );
+  const activeWorkspace = resolveMobileActiveWorkspace({
+    workspaces: normalized.workspaces,
+    defaultWorkspaceId: normalized.defaultWorkspaceId,
+    activeWorkspaceId: preferences.activeWorkspaceId,
+    sessionWorkspaceProfileIds: Array.from(
+      serverConfigs.keys(),
+      (environmentId) =>
+        get(environmentSession.sessionStateValueAtom(environmentId))?.workspaceProfileId ?? null,
+    ),
+  });
   return {
     hasConnectedServer: serverConfigs.size > 0,
     workspaces: normalized.workspaces,
@@ -793,6 +804,29 @@ export function installMobileWorkspaceProfilesSync(): () => void {
     },
   });
 
+  const activeEnvironmentIdsAtom = Atom.make((get) =>
+    Array.from(get(environmentServerConfigsAtom).keys()),
+  ).pipe(Atom.withLabel("mobile:workspace-sync-active-env-ids"));
+
+  const sessionWorkspaceSync = createMobileSessionWorkspaceSyncRuntime({
+    registry: appAtomRegistry,
+    activeEnvironmentIdsAtom,
+    preferencesAtom: mobilePreferencesAtom,
+    readWorkspaces: () => appAtomRegistry.get(syncedMobileWorkspacesStateAtom).workspaces,
+    sessionStateAtom: (envId) => environmentSession.sessionStateAtom(envId),
+    canReadAccess: (envId) => readEnvironmentScope(envId, AuthAccessReadScope),
+    accessChangesAtom: (envId) =>
+      authEnvironment.accessChanges({ environmentId: envId, input: null }),
+    updatePreferences: (transform) => {
+      void runAtomCommand(
+        appAtomRegistry,
+        saveMobilePreferences,
+        { transform },
+        { reportFailure: false },
+      );
+    },
+  });
+
   const sessionUnsubscribes = new Map<EnvironmentId, () => void>();
   const syncSessionWatchers = () => {
     const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
@@ -830,6 +864,7 @@ export function installMobileWorkspaceProfilesSync(): () => void {
         ),
       );
     }
+    sessionWorkspaceSync.syncWatchers();
     controller.sync();
   };
 
@@ -842,6 +877,7 @@ export function installMobileWorkspaceProfilesSync(): () => void {
 
   return () => {
     controller.dispose();
+    sessionWorkspaceSync.dispose();
     for (const unsub of unsubscribes) unsub();
     for (const unsub of sessionUnsubscribes.values()) unsub();
     sessionUnsubscribes.clear();
@@ -858,9 +894,13 @@ registerActiveWorkspaceIdResolver((environmentId) => {
       : (config?.settings.workspaces ?? [DEFAULT_WORKSPACE_PROFILE]);
   const defaultWorkspaceId = config?.settings.defaultWorkspaceId ?? synced.defaultWorkspaceId;
   const preferencesResult = appAtomRegistry.get(mobilePreferencesAtom);
-  const preferred = AsyncResult.isSuccess(preferencesResult)
-    ? preferencesResult.value.activeWorkspaceId
-    : undefined;
+  const sessionWorkspaceId =
+    appAtomRegistry.get(environmentSession.sessionStateValueAtom(environmentId))
+      ?.workspaceProfileId ?? null;
+  const preferred =
+    (AsyncResult.isSuccess(preferencesResult)
+      ? preferencesResult.value.activeWorkspaceId
+      : undefined) ?? sessionWorkspaceId;
   if (
     getConcreteWorkspaceProfiles(workspaces).length <= 1 &&
     !isEverythingWorkspaceId(preferred) &&

@@ -1,27 +1,49 @@
+import { useAtomValue } from "@effect/atom-react";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
+import {
+  buildClientWorkspaceAssignmentTargets,
+  canDeleteWorkspaceProfile,
+  type ClientWorkspaceAssignmentTarget,
+} from "@t3tools/client-runtime/state/workspace-profiles";
+import {
+  AuthAccessReadScope,
+  AuthAccessWriteScope,
   WORKSPACE_PROFILE_NAME_MAX_LENGTH,
   getConcreteWorkspaceProfiles,
   isEverythingWorkspaceId,
   resolveDefaultConcreteWorkspaceId,
   sanitizeWorkspaceProfileName,
+  type AuthClientMetadataDeviceType,
   type T3WorkspaceProfile,
   type T3WorkspaceProfileId,
   type WorkspaceProfileDeleteUnsettledThreadsAction,
 } from "@t3tools/contracts";
-import { canDeleteWorkspaceProfile } from "@t3tools/client-runtime/state/workspace-profiles";
-import { T, useGT, Var, plural, part } from "gt-react";
+import { T, useGT, useMessages, Var, plural, part } from "gt-react";
 import {
+  BotIcon,
   CheckIcon,
+  GlobeIcon,
   LayoutGridIcon,
+  MonitorIcon,
   PencilIcon,
   PlusIcon,
+  SmartphoneIcon,
   StarIcon,
+  TabletIcon,
   Trash2Icon,
 } from "lucide-react";
 import { useState } from "react";
 
 import { useWorkspaceProfiles } from "../../hooks/useWorkspaceProfiles";
 import { cn } from "../../lib/utils";
+import { authEnvironment } from "../../state/auth";
+import { useEnvironments } from "../../state/environments";
+import { useEnvironmentsWithScope } from "../../state/session";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -33,6 +55,8 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { stackedThreadToast, toastManager } from "../ui/toast";
+import { DeviceWorkspaceSelect } from "./AuthorizedClientsSettings";
 
 interface CreateWorkspaceDialogProps {
   readonly open: boolean;
@@ -517,8 +541,24 @@ function DeleteWorkspaceDialog(props: DeleteWorkspaceDialogProps) {
   );
 }
 
+function ClientDeviceIcon({ deviceType }: { readonly deviceType: AuthClientMetadataDeviceType }) {
+  switch (deviceType) {
+    case "mobile":
+      return <SmartphoneIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />;
+    case "tablet":
+      return <TabletIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />;
+    case "desktop":
+      return <MonitorIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />;
+    case "bot":
+      return <BotIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />;
+    case "unknown":
+      return <GlobeIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />;
+  }
+}
+
 export function WorkspaceProfilesSettingsSection() {
   const gt = useGT();
+  const m = useMessages();
   const {
     environmentId,
     workspaces,
@@ -531,15 +571,83 @@ export function WorkspaceProfilesSettingsSection() {
     setDefaultWorkspace,
     countUnsettledThreads,
   } = useWorkspaceProfiles();
+  const { environments } = useEnvironments();
+  const connectedEnvironments = environments.filter(
+    (env) => env.connection.phase === "connected" && env.serverConfig !== undefined,
+  );
+  const accessReadableIds = useEnvironmentsWithScope(connectedEnvironments, AuthAccessReadScope);
+  const accessWritableIds = useEnvironmentsWithScope(connectedEnvironments, AuthAccessWriteScope);
+  const accessReadableKey = connectedEnvironments
+    .filter((env) => accessReadableIds.has(env.environmentId))
+    .map((env) => env.environmentId)
+    .join("\n");
+  const { snapshots: authAccessSnapshots, loading: authAccessLoading } = useAtomValue(
+    authEnvironment.accessSnapshots(accessReadableKey),
+  );
+  const setClientSessionWorkspace = useAtomCommand(authEnvironment.setClientSessionWorkspace, {
+    reportFailure: false,
+  });
+  const setConnectDeviceWorkspace = useAtomCommand(authEnvironment.setConnectDeviceWorkspace, {
+    reportFailure: false,
+  });
+  const clientTargets = buildClientWorkspaceAssignmentTargets(
+    connectedEnvironments.map((env) => ({
+      environmentId: env.environmentId,
+      environmentLabel: env.label,
+      defaultWorkspaceId: env.serverConfig?.settings.defaultWorkspaceId ?? defaultWorkspaceId,
+      writable: accessWritableIds.has(env.environmentId),
+      access: authAccessSnapshots.get(env.environmentId) ?? null,
+    })),
+    m,
+  );
   const [createOpen, setCreateOpen] = useState(false);
   const [renamingWorkspace, setRenamingWorkspace] = useState<T3WorkspaceProfile | null>(null);
   const [deletingWorkspace, setDeletingWorkspace] = useState<{
     readonly workspace: T3WorkspaceProfile;
     readonly unsettledCount: number;
   } | null>(null);
+  const [updatingClientKey, setUpdatingClientKey] = useState<string | null>(null);
 
   const concreteWorkspaces = getConcreteWorkspaceProfiles(workspaces);
   const disabled = environmentId === null;
+
+  const handleSetClientWorkspace = async (
+    target: ClientWorkspaceAssignmentTarget,
+    workspaceProfileId: T3WorkspaceProfileId | null,
+  ) => {
+    if (!target.writable) return;
+    setUpdatingClientKey(target.key);
+    const result =
+      target.mutation.kind === "connectDevice"
+        ? await setConnectDeviceWorkspace({
+            environmentId: target.environmentId,
+            input: {
+              proofKeyThumbprint: target.mutation.proofKeyThumbprint,
+              workspaceProfileId,
+            },
+          })
+        : await setClientSessionWorkspace({
+            environmentId: target.environmentId,
+            input: {
+              sessionId: target.mutation.sessionId,
+              workspaceProfileId,
+            },
+          });
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Could not update client workspace`,
+          description:
+            error instanceof Error
+              ? (thrownErrorMessage(error, m) ?? error.message)
+              : gt`Failed to update client workspace.`,
+        }),
+      );
+    }
+    setUpdatingClientKey(null);
+  };
 
   const handleDeleteClick = (workspace: T3WorkspaceProfile) => {
     const unsettledCount = countUnsettledThreads(workspace.id);
@@ -551,12 +659,12 @@ export function WorkspaceProfilesSettingsSection() {
   };
 
   return (
-    <div className="space-y-3" data-testid="workspace-profiles-settings">
+    <div className="space-y-4" data-testid="workspace-profiles-settings">
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs text-muted-foreground">
           <T>
-            Switch workspaces or choose which default workspace standard clients see on this
-            environment.
+            Switch workspaces, manage profiles, and assign a default workspace to each connected
+            client.
           </T>
         </p>
         <Button
@@ -604,7 +712,7 @@ export function WorkspaceProfilesSettingsSection() {
                 ) : null}
                 {isDefault ? (
                   <span className="rounded bg-muted px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
-                    <T>Default workspace</T>
+                    <T>Fallback default</T>
                   </span>
                 ) : null}
               </div>
@@ -631,7 +739,7 @@ export function WorkspaceProfilesSettingsSection() {
                     data-testid={`workspace-profile-set-default-${workspace.id}`}
                   >
                     <StarIcon className="size-3" aria-hidden />
-                    <T>Set default</T>
+                    <T>Set fallback</T>
                   </Button>
                 ) : null}
                 {!isBuiltIn ? (
@@ -663,6 +771,82 @@ export function WorkspaceProfilesSettingsSection() {
           );
         })}
       </div>
+
+      {accessReadableIds.size > 0 ? (
+        <div className="space-y-2" data-testid="workspace-client-defaults">
+          <div className="space-y-0.5">
+            <h4 className="text-xs font-medium text-foreground">
+              <T>Client default workspaces</T>
+            </h4>
+            <p className="text-xs text-muted-foreground">
+              <T>
+                Choose which workspace each connected client opens by default. Unassigned clients
+                use the fallback default.
+              </T>
+            </p>
+          </div>
+          <div className="divide-y divide-border rounded-lg border border-border">
+            {authAccessLoading && clientTargets.length === 0 ? (
+              <p className="px-3 py-2.5 text-xs text-muted-foreground">
+                <T>Loading connected clients…</T>
+              </p>
+            ) : clientTargets.length === 0 ? (
+              <p className="px-3 py-2.5 text-xs text-muted-foreground">
+                <T>No connected clients found.</T>
+              </p>
+            ) : (
+              clientTargets.map((target) => {
+                const subtitle = [
+                  connectedEnvironments.length > 1 ? target.environmentLabel : null,
+                  ...target.metadataParts,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                return (
+                  <div
+                    key={target.key}
+                    data-testid={`workspace-client-default-row-${target.key}`}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5"
+                  >
+                    <div
+                      data-broadcast-private
+                      className="flex min-w-0 flex-1 items-center gap-2.5"
+                    >
+                      <ClientDeviceIcon deviceType={target.deviceType} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {target.label}
+                          </span>
+                          {target.isCurrent ? (
+                            <span className="text-3xs shrink-0 rounded-md border border-border/50 bg-muted/50 px-1 py-0.5 text-muted-foreground/80">
+                              <T>This device</T>
+                            </span>
+                          ) : null}
+                        </div>
+                        {subtitle ? (
+                          <p className="truncate text-xs text-muted-foreground">{subtitle}</p>
+                        ) : null}
+                      </div>
+                    </div>
+                    <DeviceWorkspaceSelect
+                      workspaces={workspaces}
+                      defaultWorkspaceId={target.environmentDefaultWorkspaceId}
+                      value={target.workspaceProfileId}
+                      disabled={!target.writable || updatingClientKey === target.key}
+                      ariaLabel={gt`Default workspace for ${{ client: target.label }}`}
+                      testId={`workspace-client-default-select-${target.key}`}
+                      onChange={(nextWorkspaceId) =>
+                        void handleSetClientWorkspace(target, nextWorkspaceId)
+                      }
+                    />
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : null}
 
       <CreateWorkspaceDialog
         open={createOpen}

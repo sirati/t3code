@@ -142,18 +142,26 @@ export function closeThreadViewSwitcher(): void {
   appAtomRegistry.set(threadViewSwitcherStateAtom, CLOSED_THREAD_VIEW_SWITCHER_STATE);
 }
 
-type MobileMailboxAdvancePlanner = (threadRef: ScopedThreadRef) => () => boolean;
-let registeredMobileMailboxPlanner: MobileMailboxAdvancePlanner | null = null;
+type MobileMailboxAdvancePlanner = (
+  threadRef: ScopedThreadRef,
+  excludeKeys?: ReadonlySet<string>,
+) => () => boolean;
+const registeredMobileMailboxPlanners: MobileMailboxAdvancePlanner[] = [];
 
 export function registerMobileMailboxAdvance(planner: MobileMailboxAdvancePlanner): () => void {
-  registeredMobileMailboxPlanner = planner;
+  registeredMobileMailboxPlanners.push(planner);
   return () => {
-    if (registeredMobileMailboxPlanner === planner) registeredMobileMailboxPlanner = null;
+    const index = registeredMobileMailboxPlanners.lastIndexOf(planner);
+    if (index !== -1) registeredMobileMailboxPlanners.splice(index, 1);
   };
 }
 
-export function planMobileMailboxAdvance(threadRef: ScopedThreadRef): (() => boolean) | null {
-  return registeredMobileMailboxPlanner?.(threadRef) ?? null;
+export function planMobileMailboxAdvance(
+  threadRef: ScopedThreadRef,
+  excludeKeys?: ReadonlySet<string>,
+): (() => boolean) | null {
+  const planner = registeredMobileMailboxPlanners.at(-1);
+  return planner?.(threadRef, excludeKeys) ?? null;
 }
 
 const threadViewsSync = createDefaultMobileThreadViewsSyncRuntime({

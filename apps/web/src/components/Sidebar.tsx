@@ -3,6 +3,7 @@ import { type M, msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { useSearchQueryHistoryStore } from "../searchQueryHistoryStore";
 import { attachSidebarTree } from "../lib/sidebarTree";
 import {
+  isThreadUrgentInMailbox,
   type EnvironmentId,
   type ScopedProjectRef,
   type UrgentThreadMap,
@@ -42,10 +43,10 @@ import {
   isThreadWorking,
 } from "@t3tools/client-runtime/state/thread-inbox";
 import {
+  collectMailboxAdvanceCandidates,
   createMemoizedSettledThreadSorter,
   deriveThreadListShelves,
   isThreadHiddenInView,
-  isThreadInMailQueue,
   isThreadPinnedInView,
   isViewGroupingEnabled,
   isViewPinningEnabled,
@@ -55,7 +56,6 @@ import {
   resolveEffectiveGroupMode,
   resolveEffectivePinMode,
   resolveEffectiveWorkingVisibility,
-  resolveNextMailboxThread,
   resolveOlderSettledScopes,
   resolveThreadGroupInView,
   searchThreadList,
@@ -2289,6 +2289,66 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     };
   };
 
+  const planNextMailboxThreadForExclude = (
+    threadRef: ScopedThreadRef,
+    excludeKeys?: ReadonlySet<string>,
+    opts: { readonly validateLive?: boolean } = {},
+  ) => {
+    const currentKey = scopedThreadKey(threadRef);
+    const nowIso = new Date().toISOString();
+    const candidates = collectMailboxAdvanceCandidates({
+      pinnedThreads,
+      activeThreads,
+      mailboxSnoozedThreads,
+      now: nowIso,
+      currentThreadKey: currentKey,
+      excludeKeys,
+      deferrals: mailboxQueueDeferrals,
+      urgentThreads,
+      sentFromThreadKeys,
+    });
+    const candidateRefs = candidates.map((thread) =>
+      scopeThreadRef(thread.environmentId, thread.id),
+    );
+    return () => {
+      const now = new Date().toISOString();
+      const nextRef = opts.validateLive
+        ? (candidateRefs.find((ref) => {
+            const live = readThreadShell(ref);
+            return (
+              live !== null &&
+              (isThreadUrgentInMailbox(live, urgentThreads) ||
+                (live.settledOverride !== "settled" && !effectiveSnoozed(live, { now })))
+            );
+          }) ?? null)
+        : (candidateRefs[0] ?? null);
+      if (nextRef) {
+        void navigateToThread(nextRef);
+        return;
+      }
+      void router.navigate({ to: "/" });
+    };
+  };
+  const planNextMailboxThreadStable = useStableCallback((threadRef: ScopedThreadRef) =>
+    planNextMailboxThreadForExclude(threadRef),
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers this sidebar's mailbox queue order in the module-level advanceToNextThread registry
+  useEffect(
+    () => registerAdvanceToNextMailboxThread(planNextMailboxThreadStable),
+    [planNextMailboxThreadStable],
+  );
+  const planParkNavigation = (
+    threadRef: ScopedThreadRef,
+    coParkingKeys?: ReadonlySet<string>,
+  ): (() => void) | null => {
+    const threadKey = scopedThreadKey(threadRef);
+    if (readRouteThreadKey(router) !== threadKey) return null;
+    if (isMailboxViewMode) {
+      return planNextMailboxThreadForExclude(threadRef, coParkingKeys, { validateLive: true });
+    }
+    return planForwardNavigation(threadKey, coParkingKeys);
+  };
+
   const attemptSettle = (
     threadRef: ScopedThreadRef,
     opts: { coSettlingKeys?: ReadonlySet<string> } = {},
@@ -2297,7 +2357,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       const threadKey = scopedThreadKey(threadRef);
       if (settlingThreadKeysRef.current.has(threadKey)) return;
       settlingThreadKeysRef.current.add(threadKey);
-      const navigateAfterSettle = planForwardNavigation(threadKey, opts.coSettlingKeys);
+      const navigateAfterSettle = planParkNavigation(threadRef, opts.coSettlingKeys);
       if (navigateAfterSettle) departRouteThread(threadKey);
       const result = await settleThread(threadRef);
       settlingThreadKeysRef.current.delete(threadKey);
@@ -2340,46 +2400,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers this sidebar's list order in the module-level advanceToNextThread registry
   useEffect(() => registerAdvanceToNextThread(planNextThreadStable), [planNextThreadStable]);
-
-  const planNextMailboxThreadForExclude = (
-    threadRef: ScopedThreadRef,
-    excludeKeys?: ReadonlySet<string>,
-  ) => {
-    const currentKey = scopedThreadKey(threadRef);
-    const nowIso = new Date().toISOString();
-    const queue = [
-      ...pinnedThreads.filter((thread) =>
-        isThreadInMailQueue(thread, { now: nowIso, urgentThreads }),
-      ),
-      ...activeThreads,
-    ].filter((thread) => {
-      const key = threadShellKey(thread);
-      return key === currentKey || !excludeKeys?.has(key);
-    });
-    const nextThread =
-      resolveNextMailboxThread(queue, currentKey) ??
-      mailboxSnoozedThreads.find((thread) => {
-        const key = threadShellKey(thread);
-        return key !== currentKey && !excludeKeys?.has(key);
-      }) ??
-      null;
-    const nextRef = nextThread ? scopeThreadRef(nextThread.environmentId, nextThread.id) : null;
-    return () => {
-      if (nextRef) {
-        void navigateToThread(nextRef);
-        return;
-      }
-      void router.navigate({ to: "/" });
-    };
-  };
-  const planNextMailboxThreadStable = useStableCallback((threadRef: ScopedThreadRef) =>
-    planNextMailboxThreadForExclude(threadRef),
-  );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers this sidebar's mailbox queue order in the module-level advanceToNextThread registry
-  useEffect(
-    () => registerAdvanceToNextMailboxThread(planNextMailboxThreadStable),
-    [planNextMailboxThreadStable],
-  );
   const settleThreads = (threadKeys: readonly string[]) => {
     const coSettlingKeys = new Set(threadKeys);
     for (const threadKey of threadKeys) {
@@ -3328,7 +3348,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       switch (plan.kind) {
         case "settle": {
           settlingThreadKeysRef.current.add(activeKey);
-          const navigateAfterSettle = planForwardNavigation(activeKey);
+          const navigateAfterSettle = planParkNavigation(threadRef);
           if (navigateAfterSettle) departRouteThread(activeKey);
           const settled = await run(settleThread(threadRef), gt`Failed to settle thread`).finally(
             () => settlingThreadKeysRef.current.delete(activeKey),
@@ -3461,7 +3481,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       return { status: "skipped" } as const;
     }
     snoozingThreadKeysRef.current.add(threadKey);
-    const navigateAfterSnooze = planForwardNavigation(threadKey, opts.coSnoozingKeys);
+    const navigateAfterSnooze = planParkNavigation(threadRef, opts.coSnoozingKeys);
     if (navigateAfterSnooze) departRouteThread(threadKey);
     const result = await snoozeThread(threadRef, preset.snoozedUntil);
     snoozingThreadKeysRef.current.delete(threadKey);

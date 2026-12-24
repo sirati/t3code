@@ -491,9 +491,8 @@ export function partitionThreadList<T extends PartitionableThread>(
   const pinnedThreads = mailboxMode
     ? prioritizeUrgentMailboxThreads(orderedPinned, input.urgentThreads)
     : orderedPinned;
-  // Mailbox mode orders the unread mail queue strictly by urgent priority, return order, and global deferrals.
-  // When the non-snoozed queue empties, mailbox-snoozed threads auto-return immediately ordered by
-  // soonest snooze expiry (tie-breaking by oldest snoozed first).
+  // Mailbox mode orders the unread queue FIFO (oldest entry first; empty-Enter requeues at the
+  // back) with urgent threads on top, and auto-returns mailbox-snoozed threads when empty.
   // Project folders show flat rows, so hidden groups must not change send order.
   const activeThreads = mailboxMode
     ? autoReturnMailboxSnoozed
@@ -501,6 +500,7 @@ export function partitionThreadList<T extends PartitionableThread>(
       : sortMailboxQueueThreads(active, input.mailboxQueueDeferrals, input.inboxReturnAt, {
           now: input.now,
           context: visibleThreads,
+          mailboxSnoozes: input.mailboxSnoozes,
           urgentThreads: input.urgentThreads,
         })
     : input.sortActiveBySend

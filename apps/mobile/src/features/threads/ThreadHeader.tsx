@@ -19,7 +19,7 @@ import { AsyncResult } from "effect/reactivity";
 import * as Dialog from "../../components/ui/Dialog";
 import { serverEnvironment } from "../../state/server";
 import { shellEnvironment } from "../../state/shell";
-import { useMobileThreadViews } from "../../state/threadViews";
+import { planMobileMailboxAdvance, useMobileThreadViews } from "../../state/threadViews";
 import { resolveExplicitSendSourceWorkspaceId } from "@t3tools/client-runtime/state/workspace-profiles";
 import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import {
@@ -65,7 +65,7 @@ export function ThreadHeader(props: {
   const gt = useGT();
   const m = useMessages();
   const goBack = useWorkspaceBackNavigation();
-  const { toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
+  const { layout, toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
   const { panes } = useWorkspacePaneState();
   const gitMenu = useThreadGitMenuDefinition(props.gitControls);
   const terminalMenu = threadTerminalMenu(props.gitControls, m);
@@ -74,7 +74,25 @@ export function ThreadHeader(props: {
   const denied = useEnvironmentScopeDenied(environmentId, AuthOrchestrationOperateScope);
   const thread = !denied && serverConfig ? props.thread : undefined;
   const triage = useThreadListActions();
-  const { activeView: activeThreadView, setThreadPinned } = useMobileThreadViews();
+  const { activeView: activeThreadView, isMailboxMode, setThreadPinned } = useMobileThreadViews();
+  const runMailboxParkAction = async (
+    target: EnvironmentThreadShell,
+    action: () => Promise<boolean>,
+  ) => {
+    const mailboxAdvance = isMailboxMode
+      ? planMobileMailboxAdvance({
+          environmentId: target.environmentId,
+          threadId: target.id,
+        })
+      : null;
+    const succeeded = await action();
+    if (succeeded && mailboxAdvance !== null) {
+      const openedNext = mailboxAdvance();
+      if (!openedNext && !layout.usesSplitView) {
+        goBack();
+      }
+    }
+  };
   const { activeWorkspace, getThreadWorkspaceEntries, setThreadVisibility } = useMobileWorkspaces();
   const activeViewPinningEnabled = isViewPinningEnabled(activeThreadView);
   const activeViewUsesDefaultPins = usesDefaultViewPins(activeThreadView);
@@ -132,7 +150,8 @@ export function ThreadHeader(props: {
             ...item,
             onPress: () => {
               const until = pick();
-              if (until) void triage.snoozeThread(thread, until);
+              if (until)
+                void runMailboxParkAction(thread, () => triage.snoozeThread(thread, until));
               else
                 Dialog.alert(
                   gt`Could not snooze thread`,
@@ -158,7 +177,17 @@ export function ThreadHeader(props: {
               icon: "arrow.uturn.backward",
             }
           : { title: gt({ context: "verb, thread action" })`Settle`, icon: "checkmark" };
-    titleMenu.push({ id, ...action, onPress: () => void triage[id](thread) });
+    titleMenu.push({
+      id,
+      ...action,
+      onPress: () => {
+        if (id === "settleThread") {
+          void runMailboxParkAction(thread, () => triage.settleThread(thread));
+          return;
+        }
+        void triage[id](thread);
+      },
+    });
     const showInWorkspaceItem = buildMobileShowInWorkspaceAppBarItem(
       getThreadWorkspaceEntries(thread),
       (entry) => {
@@ -253,7 +282,9 @@ export function ThreadHeader(props: {
       <View style={{ position: "absolute", top: 0, left: 0, right: 0, height: 1 }}>
         <CustomSnoozeSheet
           onClose={() => setCustomFor(null)}
-          onSnooze={(until) => void triage.snoozeThread(thread, until)}
+          onSnooze={(until) =>
+            void runMailboxParkAction(thread, () => triage.snoozeThread(thread, until))
+          }
         />
       </View>
     </>

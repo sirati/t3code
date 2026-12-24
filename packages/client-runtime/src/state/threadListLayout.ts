@@ -70,6 +70,7 @@ import {
   type SnoozePreset,
 } from "./threadSettled.ts";
 import {
+  collectMailboxQueueThreads,
   createThreadViewGroupLookup,
   isThreadPinnedWithConfig,
   orderThreadsByPreferredKeys,
@@ -873,6 +874,10 @@ export interface ThreadListLayout {
   readonly contentOnlyThreadKeys: ReadonlySet<string>;
   /** In list order. */
   readonly groupHeadings?: ReadonlyArray<ThreadListGroupHeadingPlacement>;
+  /** Ordered unread mailbox queue threads (pinned mail-eligible threads + active FIFO queue). */
+  readonly mailboxQueueThreads?: ReadonlyArray<EnvironmentThreadShell>;
+  /** Threads temporarily snoozed inside the active mailbox view while other unread items remain. */
+  readonly mailboxSnoozedThreads?: ReadonlyArray<EnvironmentThreadShell>;
 }
 
 export interface ThreadListGroupListItem {
@@ -1507,6 +1512,18 @@ export function buildThreadListItems(input: {
     sortSections: sortSectionsReusingLast,
   });
 
+  const searchMailboxQueueThreads =
+    input.mailboxMode === true
+      ? collectMailboxQueueThreads({
+          pinnedThreads: partition.pinnedThreads,
+          activeThreads: partition.activeThreads,
+          now,
+          deferrals: input.mailboxQueueDeferrals,
+          urgentThreads: input.urgentThreads,
+          sentFromThreadKeys: input.sentFromThreadKeys,
+        })
+      : [];
+
   if (foldSearchQuery(input.searchQuery).length > 0) {
     // Searching lists every match by rank across shelves, as the palette and
     // the web sidebar do, then threads listed for their messages in the
@@ -1571,6 +1588,8 @@ export function buildThreadListItems(input: {
       hiddenShelfHeaderIndex: null,
       nextSnoozeWakeAt: partition.nextSnoozeWakeAt,
       contentOnlyThreadKeys,
+      mailboxQueueThreads: searchMailboxQueueThreads,
+      mailboxSnoozedThreads: partition.mailboxSnoozedThreads,
     };
   }
 
@@ -1705,6 +1724,17 @@ export function buildThreadListItems(input: {
   if (last) {
     items[items.length - 1] = { ...last, isLast: true };
   }
+  const mailboxQueueThreads =
+    input.mailboxMode === true
+      ? collectMailboxQueueThreads({
+          pinnedThreads: orderedPinned,
+          activeThreads: orderedActive,
+          now,
+          deferrals: input.mailboxQueueDeferrals,
+          urgentThreads: input.urgentThreads,
+          sentFromThreadKeys: input.sentFromThreadKeys,
+        })
+      : [];
   return {
     items,
     projectFolders: folders,
@@ -1725,5 +1755,7 @@ export function buildThreadListItems(input: {
     nextSnoozeWakeAt: partition.nextSnoozeWakeAt,
     contentOnlyThreadKeys: NO_CONTENT_ONLY_KEYS,
     groupHeadings,
+    mailboxQueueThreads,
+    mailboxSnoozedThreads: partition.mailboxSnoozedThreads,
   };
 }

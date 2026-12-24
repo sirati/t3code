@@ -17,6 +17,7 @@ import {
   buildThreadListRowItems,
   clearMailboxDeferral,
   clearMailboxViewSnooze,
+  collectMailboxAdvanceCandidates,
   createThreadViewId,
   deferMailboxThread,
   deleteThreadView,
@@ -227,7 +228,7 @@ describe("mailbox queue partitioning, deferrals, pinnedBehavior, and hidden shel
       hiddenThreadKeys: new Set([`${ENV_A}:hidden`]),
     });
 
-    expect(partition.activeThreads.map((t) => t.id)).toEqual(["unread", "approval"]);
+    expect(partition.activeThreads.map((t) => t.id)).toEqual(["approval", "unread"]);
     expect(partition.workingThreads.map((t) => t.id)).toEqual(["working"]);
     expect(partition.notSettledThreads.map((t) => t.id)).toEqual(["read-idle"]);
     expect(partition.settledThreads.map((t) => t.id)).toEqual(["settled"]);
@@ -281,6 +282,127 @@ describe("mailbox queue partitioning, deferrals, pinnedBehavior, and hidden shel
 
     const cleared = clearMailboxDeferral(deferrals, `${ENV_A}:second`);
     expect(cleared.map((entry) => entry.threadKey)).toEqual([`${ENV_A}:first`]);
+  });
+
+  it("orders mailbox queue strictly FIFO (oldest done first, newly finished at bottom, empty-Enter requeue at the end)", () => {
+    const olderDone = makeThread("older-done", {
+      createdAt: "2026-04-10T07:00:00.000Z",
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        requestedAt: "2026-04-10T08:50:00.000Z",
+        completedAt: "2026-04-10T09:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const middleDone = makeThread("middle-done", {
+      createdAt: "2026-04-10T07:00:00.000Z",
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        requestedAt: "2026-04-10T09:50:00.000Z",
+        completedAt: "2026-04-10T10:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    // Newly finished threads must enter at the bottom even if they carry an old manual activeOrderKey
+    // or belong to a group whose older sibling is earlier in the queue.
+    const newlyFinished1 = makeThread("newly-finished-1", {
+      createdAt: "2026-04-10T07:00:00.000Z",
+      activeOrderKey: "aaa",
+      activeOrderAt: "2026-04-10T11:50:00.000Z",
+      group: { id: "grp-1", name: "Group 1" },
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        requestedAt: "2026-04-10T10:55:00.000Z",
+        completedAt: "2026-04-10T11:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const newlyFinished2 = makeThread("newly-finished-2", {
+      createdAt: "2026-04-10T07:00:00.000Z",
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        requestedAt: "2026-04-10T10:58:00.000Z",
+        completedAt: "2026-04-10T11:05:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const askingQuestion = makeThread("asking-question", {
+      createdAt: "2026-04-10T07:00:00.000Z",
+      hasPendingUserInput: true,
+      pendingUserInputAt: "2026-04-10T11:08:00.000Z",
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+    });
+
+    const initialPartition = partitionThreadList({
+      threads: [newlyFinished2, middleDone, askingQuestion, newlyFinished1, olderDone],
+      now: NOW,
+      mailboxMode: true,
+      inboxReturnAt: (thread) =>
+        thread.id === "newly-finished-2" ? Date.parse("2026-04-10T11:05:00.000Z") : undefined,
+    });
+    expect(initialPartition.activeThreads.map((t) => t.id)).toEqual([
+      "older-done",
+      "middle-done",
+      "newly-finished-1",
+      "newly-finished-2",
+      "asking-question",
+    ]);
+
+    // Pressing Enter without a message requeues `older-done` at the very end behind all existing items.
+    const deferrals = deferMailboxThread([], olderDone, "2026-04-10T11:10:00.000Z");
+    const afterRequeue = partitionThreadList({
+      threads: [newlyFinished2, middleDone, askingQuestion, newlyFinished1, olderDone],
+      now: NOW,
+      mailboxMode: true,
+      mailboxQueueDeferrals: deferrals,
+    });
+    expect(afterRequeue.activeThreads.map((t) => t.id)).toEqual([
+      "middle-done",
+      "newly-finished-1",
+      "newly-finished-2",
+      "asking-question",
+      "older-done",
+    ]);
+
+    // A thread that finishes AFTER `older-done` was requeued enters strictly behind `older-done` (unified FIFO).
+    const finishedLater = makeThread("finished-later", {
+      createdAt: "2026-04-10T07:00:00.000Z",
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        requestedAt: "2026-04-10T11:11:00.000Z",
+        completedAt: "2026-04-10T11:15:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const wokeLater = makeThread("woke-later", {
+      createdAt: "2026-04-10T07:00:00.000Z",
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      snoozedAt: "2026-04-10T08:30:00.000Z",
+      snoozedUntil: "2026-04-10T11:12:00.000Z",
+    });
+    const afterLaterArrivals = partitionThreadList({
+      threads: [
+        finishedLater,
+        wokeLater,
+        newlyFinished2,
+        middleDone,
+        askingQuestion,
+        newlyFinished1,
+        olderDone,
+      ],
+      now: NOW,
+      mailboxMode: true,
+      mailboxQueueDeferrals: deferrals,
+    });
+    expect(afterLaterArrivals.activeThreads.map((t) => t.id)).toEqual([
+      "middle-done",
+      "newly-finished-1",
+      "newly-finished-2",
+      "asking-question",
+      "older-done",
+      "woke-later",
+      "finished-later",
+    ]);
   });
 
   it("supports pinnedBehavior top, follow-working, and ignore", () => {
@@ -524,14 +646,56 @@ describe("mailbox queue partitioning, deferrals, pinnedBehavior, and hidden shel
     expect(partitionAfterClear.workingThreads.map((t) => t.id)).toEqual(["working"]);
   });
 
-  it("resolves next mailbox thread and returns null at inbox zero", () => {
+  it("always advances to the top remaining mailbox thread (even from the middle) and returns null at inbox zero", () => {
     const a = makeThread("a");
     const b = makeThread("b");
     const c = makeThread("c");
-    expect(resolveNextMailboxThread([a, b, c], `${ENV_A}:a`)?.id).toBe("b");
-    expect(resolveNextMailboxThread([a, b, c], `${ENV_A}:c`)?.id).toBe("a");
+    const d = makeThread("d");
+    const snoozed = makeThread("snoozed", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T09:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    // From top -> next top (b)
+    expect(resolveNextMailboxThread([a, b, c, d], `${ENV_A}:a`)?.id).toBe("b");
+    // From middle (b or c) -> ALWAYS returns to top (a), never middle+1
+    expect(resolveNextMailboxThread([a, b, c, d], `${ENV_A}:b`)?.id).toBe("a");
+    expect(resolveNextMailboxThread([a, b, c, d], `${ENV_A}:c`)?.id).toBe("a");
+    // From bottom -> top (a)
+    expect(resolveNextMailboxThread([a, b, c, d], `${ENV_A}:d`)?.id).toBe("a");
+    // Unknown or null current -> top (a)
+    expect(resolveNextMailboxThread([a, b, c, d], `${ENV_A}:missing`)?.id).toBe("a");
+    expect(resolveNextMailboxThread([a, b, c, d], null)?.id).toBe("a");
+    // Bulk exclude (e.g. bulk settle/snooze/hide of top + middle) -> first remaining top thread (c)
+    expect(
+      resolveNextMailboxThread([a, b, c, d], `${ENV_A}:b`, new Set([`${ENV_A}:a`, `${ENV_A}:b`]))
+        ?.id,
+    ).toBe("c");
+    // Inbox zero
     expect(resolveNextMailboxThread([a], `${ENV_A}:a`)).toBeNull();
     expect(resolveNextMailboxThread([], `${ENV_A}:a`)).toBeNull();
+
+    // Candidate planner always orders from index 0 and falls back to mailbox-snoozed threads when active empties.
+    expect(
+      collectMailboxAdvanceCandidates({
+        pinnedThreads: [],
+        activeThreads: [a, b, c],
+        mailboxSnoozedThreads: [snoozed],
+        now: NOW,
+        currentThreadKey: `${ENV_A}:b`,
+      }).map((t) => t.id),
+    ).toEqual(["a", "c", "snoozed"]);
+    expect(
+      collectMailboxAdvanceCandidates({
+        pinnedThreads: [],
+        activeThreads: [a],
+        mailboxSnoozedThreads: [snoozed],
+        now: NOW,
+        currentThreadKey: `${ENV_A}:a`,
+      }).map((t) => t.id),
+    ).toEqual(["snoozed"]);
   });
 });
 

@@ -621,6 +621,7 @@ export const layerProduction = Layer.mergeAll(
   layerThreadCompactProvided,
   layerAsyncInboxProvided,
   layerUserMessageServiceProvided,
+  AgentCityStore.layer,
   layerAgentCityProvided,
   layerThreadWorkspaceServiceProvided,
   layerSecretRequestsProvided,

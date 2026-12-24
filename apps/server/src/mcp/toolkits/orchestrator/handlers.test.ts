@@ -471,4 +471,84 @@ describe("Orchestrator t3_thread_send async inbox routing", () => {
         }).pipe(Effect.provide(setup.fullLayer));
       }),
   );
+
+  it.effect(
+    "rejects direct t3_thread_send to postbox-base and postbox-triage threads even when an active async inbox listener exists",
+    () =>
+      Effect.gen(function* () {
+        const setup = makeTestSetup();
+        const postboxBaseThread = ThreadId.make("postbox-base:async-guarded");
+        const postboxTriageThread = ThreadId.make("postbox-triage:async-guarded");
+        setup.shells.set(
+          postboxBaseThread,
+          makeThreadShell(postboxBaseThread, "[Postbox] Guarded", RunId.make("run:base-active")),
+        );
+        setup.shells.set(
+          postboxTriageThread,
+          makeThreadShell(
+            postboxTriageThread,
+            "[Postbox Triage] Guarded",
+            RunId.make("run:triage-active"),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const handlers = yield* OrchestratorToolkit;
+          const asyncInbox = yield* AsyncInboxService.AsyncInboxService;
+          const senderScope = makeAgentScope(setup.senderThread);
+
+          const callSend = (params: Parameters<typeof handlers.handle<"t3_thread_send">>[1]) =>
+            handlers.handle("t3_thread_send", params).pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.map((parts) => parts.at(-1)!),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, senderScope),
+            );
+
+          const baseMint = yield* asyncInbox.mintListener({ threadId: postboxBaseThread });
+          const baseWait = yield* Effect.forkChild(
+            asyncInbox.handleWaitRequest({
+              threadId: postboxBaseThread,
+              token: baseMint!.token,
+              listenerId: baseMint!.listenerId,
+            }),
+          );
+          const triageMint = yield* asyncInbox.mintListener({ threadId: postboxTriageThread });
+          const triageWait = yield* Effect.forkChild(
+            asyncInbox.handleWaitRequest({
+              threadId: postboxTriageThread,
+              token: triageMint!.token,
+              listenerId: triageMint!.listenerId,
+            }),
+          );
+          yield* Effect.yieldNow;
+
+          const baseRes = yield* callSend({
+            threadId: postboxBaseThread,
+            message: "Direct send to postbox base",
+            mode: "auto",
+          });
+          expect(baseRes.isFailure).toBe(true);
+          expect(baseRes.result).toMatchObject({ code: "thread_not_sendable" });
+          expect((baseRes.result as { message: string }).message).toContain("t3_mailbox_instruct");
+
+          const triageRes = yield* callSend({
+            threadId: postboxTriageThread,
+            message: "Direct send to postbox triage",
+            mode: "auto",
+          });
+          expect(triageRes.isFailure).toBe(true);
+          expect(triageRes.result).toMatchObject({ code: "thread_not_sendable" });
+          expect((triageRes.result as { message: string }).message).toContain("t3_mailbox");
+
+          expect(setup.directMcpSendCalls).toHaveLength(0);
+          expect(setup.fallbackDispatches).toHaveLength(0);
+
+          yield* asyncInbox.unregisterThread(postboxBaseThread);
+          yield* asyncInbox.unregisterThread(postboxTriageThread);
+          yield* Fiber.join(baseWait);
+          yield* Fiber.join(triageWait);
+        }).pipe(Effect.provide(setup.fullLayer));
+      }),
+  );
 });

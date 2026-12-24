@@ -8,13 +8,16 @@ import {
   EventId,
   type ExecutionEnvironmentDescriptor,
   GitCommandError,
+  IsoDateTime,
   isLiveSubagentShell,
   MessageId,
   type ModelSelection,
   NodeId,
+  NonNegativeInt,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpThreadListResult,
+  PostboxId,
   type Project,
   OrchestratorMcpTarget,
   type OrchestrationV2ContextTransfer,
@@ -44,6 +47,7 @@ import {
 } from "@t3tools/contracts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -63,6 +67,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -5349,6 +5354,176 @@ describe("OrchestratorMcpService thread stop", () => {
           );
           assert.equal(childAfter.runs.find((run) => run.id === sent.runId)?.status, "cancelled");
           assert.isFalse(Orchestrator.threadHasUnfinishedWork(childAfter));
+        }).pipe(Effect.provide(layerTest));
+      }),
+  );
+
+  it.effect(
+    "t3_thread_send rejects postbox base threads and ephemeral postbox triage forks with actionable mailbox guidance",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("mcp-thread-send-postbox-guard");
+        const cityStoreLayer = AgentCityStore.layer.pipe(
+          Layer.provide(NodeSqliteClient.layer({ filename: ":memory:" })),
+        );
+        const isolatedBase = layerIsolatedMcpEnvironment({
+          name: "mcp-thread-send-postbox-guard",
+          adapters: [liveAdapter(cwd)],
+        });
+        const layerTest = OrchestratorMcpService.layer.pipe(
+          Layer.provideMerge(Layer.merge(isolatedBase, cityStoreLayer)),
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const cityStore = yield* AgentCityStore.AgentCityStore;
+
+          const projectId = ProjectId.make("project:mcp-postbox-guard");
+          const ownerThreadId = ThreadId.make("thread:mailbox-owner");
+          const postboxBaseId = ThreadId.make("postbox-base:mailbox-guard");
+          const cityPostboxBaseId = ThreadId.make("city-worker:postbox-guard");
+          const orphanPostboxBaseId = ThreadId.make("postbox-base:unregistered");
+          const triageForkId = ThreadId.make("postbox-triage:msg-guard");
+          const postboxId = PostboxId.make("postbox:mailbox-guard");
+          const cityPostboxId = PostboxId.make("postbox:city-guard");
+          const nowIso = IsoDateTime.make("2026-07-24T09:00:00.000Z");
+
+          const createThread = (
+            id: ThreadId,
+            title: string,
+            extra?: Partial<
+              Extract<OrchestrationV2ServerCommand, { readonly type: "thread.create" }>
+            >,
+          ) =>
+            orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`create:${id}`),
+              threadId: id,
+              projectId,
+              title,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "plan",
+              branch: null,
+              worktreePath: cwd,
+              createdBy: "agent",
+              creationSource: "mcp",
+              ...extra,
+            });
+
+          yield* createThread(ownerThreadId, "Mailbox Owner", { interactionMode: "default" });
+          yield* createThread(postboxBaseId, "[Postbox] Mailbox Owner", {
+            subagentParent: {
+              parentThreadId: ownerThreadId,
+              rootThreadId: ownerThreadId,
+            },
+          });
+          yield* createThread(cityPostboxBaseId, "[Postbox] City Worker", {
+            subagentParent: {
+              parentThreadId: ownerThreadId,
+              rootThreadId: ownerThreadId,
+            },
+          });
+          yield* createThread(orphanPostboxBaseId, "[Postbox] Orphan Base");
+          yield* orchestrator.dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make(`fork:${triageForkId}`),
+            sourceThreadId: postboxBaseId,
+            targetThreadId: triageForkId,
+            sourcePoint: { type: "latest_stable" },
+            title: "[Postbox Triage] msg-guard",
+            sideChat: true,
+            createdBy: "system",
+            creationSource: "server",
+          });
+
+          yield* cityStore.upsertMailbox({
+            postboxId,
+            ownerThreadId,
+            baseThreadId: postboxBaseId,
+            cityId: null,
+            harness: null,
+            modelSelection,
+            fallbackChain: [],
+            activeFallbackIndex: NonNegativeInt.make(0),
+            baseForkRunId: null,
+            additionalInstructions: [],
+            enabled: true,
+            now: nowIso,
+          });
+          yield* cityStore.upsertMailbox({
+            postboxId: cityPostboxId,
+            ownerThreadId: ThreadId.make("thread:city-owner"),
+            baseThreadId: cityPostboxBaseId,
+            cityId: null,
+            harness: null,
+            modelSelection,
+            fallbackChain: [],
+            activeFallbackIndex: NonNegativeInt.make(0),
+            baseForkRunId: null,
+            additionalInstructions: [],
+            enabled: true,
+            now: nowIso,
+          });
+
+          // 1. Registered postbox-base:* thread names ownerThreadId, postboxId, t3_mailbox, and t3_mailbox_instruct.
+          const baseErr = yield* service
+            .sendToThread(client, {
+              threadId: postboxBaseId,
+              message: "Please forward this",
+            })
+            .pipe(Effect.flip);
+          assert.equal(baseErr.code, "thread_not_sendable");
+          assert.include(baseErr.message, ownerThreadId);
+          assert.include(baseErr.message, postboxId);
+          assert.include(baseErr.message, "t3_mailbox");
+          assert.include(baseErr.message, "t3_mailbox_instruct");
+
+          // 2. Non-prefixed base thread registered in AgentCityStore is also blocked with owner/postbox hint.
+          const cityBaseErr = yield* service
+            .sendToThread(client, {
+              threadId: cityPostboxBaseId,
+              message: "Direct send to city postbox worker",
+            })
+            .pipe(Effect.flip);
+          assert.equal(cityBaseErr.code, "thread_not_sendable");
+          assert.include(cityBaseErr.message, "thread:city-owner");
+          assert.include(cityBaseErr.message, cityPostboxId);
+          assert.include(cityBaseErr.message, "t3_mailbox_instruct");
+
+          // 3. Unregistered postbox-base:* thread still blocked by prefix fallback.
+          const orphanErr = yield* service
+            .sendToThread(client, {
+              threadId: orphanPostboxBaseId,
+              message: "Direct send to orphan postbox base",
+            })
+            .pipe(Effect.flip);
+          assert.equal(orphanErr.code, "thread_not_sendable");
+          assert.include(orphanErr.message, "t3_mailbox");
+          assert.include(orphanErr.message, "t3_mailbox_instruct");
+
+          // 4. Ephemeral postbox-triage:* fork is blocked and points to t3_mailbox (action: "send") with owner/postbox hint.
+          const triageErr = yield* service
+            .sendToThread(client, {
+              threadId: triageForkId,
+              message: "Reply to triage fork",
+            })
+            .pipe(Effect.flip);
+          assert.equal(triageErr.code, "thread_not_sendable");
+          assert.include(triageErr.message, ownerThreadId);
+          assert.include(triageErr.message, postboxId);
+          assert.include(triageErr.message, "t3_mailbox");
+
+          // Verify zero messages were dispatched to any of the guarded threads.
+          for (const guardedId of [
+            postboxBaseId,
+            cityPostboxBaseId,
+            orphanPostboxBaseId,
+            triageForkId,
+          ]) {
+            const projection = yield* orchestrator.getThreadProjection(guardedId);
+            assert.deepEqual(projection.messages, []);
+          }
         }).pipe(Effect.provide(layerTest));
       }),
   );

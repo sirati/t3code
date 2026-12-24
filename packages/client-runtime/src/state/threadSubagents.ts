@@ -23,6 +23,7 @@ import {
   type SubagentWorkflowGroup,
 } from "./subagentRuntime.ts";
 import { selectLatestSubagentsByChildThread } from "./threadRelationships.ts";
+import { isPostboxManagedSubagent, isPostboxManagedThreadShell } from "./postbox.ts";
 import { resolveActiveThreadRun } from "./threadWorkflows.ts";
 import { mSource, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";
@@ -94,7 +95,8 @@ export function deriveThreadTurnSubagents(
   const eligible = projection.subagents.filter(
     (subagent) =>
       (subagent.runId === null || !rolledBackRunIds.has(subagent.runId)) &&
-      (shellIds === null || !isGoneChildSubagent(subagent, shellIds)),
+      (shellIds === null || !isGoneChildSubagent(subagent, shellIds)) &&
+      !isPostboxManagedSubagent(subagent),
   );
   const [first] = eligible;
   if (first === undefined) return null;
@@ -614,6 +616,7 @@ export function hasAnyThreadSubagents(input: {
     let shellIds: Set<ThreadId> | null = null;
     for (const subagent of projection.subagents) {
       if (subagent.runId !== null && rolledBackRunIds?.has(subagent.runId) === true) continue;
+      if (isPostboxManagedSubagent(subagent, input.currentThreadId)) continue;
       // Matches deriveThreadSubagentsOverview.
       if (input.childShellsComplete === true) {
         shellIds ??= new Set(input.shells.map((shell) => shell.id));
@@ -631,6 +634,7 @@ export function hasAnyThreadSubagents(input: {
     (shell) =>
       shell.id !== input.currentThreadId &&
       !rolledBackOnlyChildThreadIds.has(shell.id) &&
+      !isPostboxManagedThreadShell(shell, input.currentThreadId) &&
       shell.lineage.parentThreadId === input.currentThreadId &&
       shell.lineage.relationshipToParent === "subagent" &&
       shell.lineage.sideChat !== true,
@@ -727,6 +731,7 @@ export function deriveThreadSubagentsOverview(input: {
     shellsById.set(shell.id, shell);
     if (
       isHidden(shell.id) ||
+      isPostboxManagedThreadShell(shell, input.currentThreadId) ||
       shell.lineage.relationshipToParent !== "subagent" ||
       shell.lineage.sideChat === true
     ) {
@@ -784,7 +789,13 @@ export function deriveThreadSubagentsOverview(input: {
   }
 
   const visibleByChildThread = [...latestByChildThread].filter(
-    ([childThreadId]) => !isHidden(childThreadId),
+    ([childThreadId, subagent]) =>
+      !isHidden(childThreadId) &&
+      !isPostboxManagedSubagent(subagent, input.currentThreadId) &&
+      !(
+        shellsById.has(childThreadId) &&
+        isPostboxManagedThreadShell(shellsById.get(childThreadId)!, input.currentThreadId)
+      ),
   );
   // Only workflow-bearing subagents produce workflow groups; skip converting ordinary rows.
   const workflowCandidates: Subagent[] = [];

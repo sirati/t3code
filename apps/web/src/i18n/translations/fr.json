@@ -3458,6 +3458,20 @@
   "87bf9917a9349f91": [["hours"], " h ", ["minutes"], " min"],
   "16fdda75ed209332": "L’environnement n’a pas de session.",
   "73697a9ce78c8797": "L’environnement source n’est pas connecté.",
+  "8d716e8197d3250e": "Résumé",
+  "271a28a11cbd06f1": "Cité",
+  "5b02a4c0121d41a6": "Transmission intégrale",
+  "d8758957cb098f0d": "Escaladé",
+  "65976880d4e92766": "Réponse automatique",
+  "5adff87de14fc09f": "Retenu",
+  "f60f4ac2a07a3ab4": "Redirigé",
+  "25a48c0f9fa06098": "Ignoré",
+  "74fac7764b9c2c47": "Traitement",
+  "0ff95a3635f1bf8f": "Transmis",
+  "b0ae76162f260c5f": "Escaladé",
+  "bc66e8b2ca2ef064": "Répondu",
+  "847ef44efef88961": "Retenu",
+  "f66bf5f9f4c9c055": "Ignoré",
   "a4737907fab5726a": "Le dossier des fils sans projet n’est pas encore arrivé sur cet appareil. Réessayez.",
   "6a34c0d17c259cc9": "Aucun projet",
   "c4b7304c1507325a": [
@@ -9767,6 +9781,7 @@
   "5ccdfad88d67abce": "Fil d’Ariane du fil",
   "e250dd3ecc9f364a": ["Ouvrir le fil parent : ", ["title"]],
   "8db02b98d4297404": ["Actions du fil ", ["title"]],
+  "c21e35e0d39e40eb": "Agent boîte aux lettres",
   "6776c8c65bce6d94": [
     "Nouveau fil dans ",
     {
@@ -9781,6 +9796,21 @@
       "v": "v"
     },
     " via un environnement associé."
+  ],
+  "bab839738500357b": [
+    "Agent boîte aux lettres · ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " en cours"
+  ],
+  "13824d87fe73c0fd": [
+    "Agent boîte aux lettres · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
   ],
   "01b498bc46bc79d1": ["Aperçu de ", ["name"]],
   "8efcc803cb1c777c": "Aperçu de l’image",
@@ -11120,6 +11150,25 @@
   "70821a606b7a7b4f": "Arrêter tout le workflow",
   "14172f88d51d8511": "Échec",
   "2a61b633ec5035a5": "Pas encore d’agent",
+  "fc3f377d8e7ec0c6": "Détails du traitement",
+  "d512d593ab51caaa": "Ouvrir le fil du fork de triage",
+  "55654a1cd037eb85": "Ouvrir le fil redirigé",
+  "89c50f265bf60c5b": "Inspecter le fil de base de la boîte",
+  "c5d1771a84191f08": "Décision",
+  "d4f284fd250db268": "Orienté",
+  "9b5a40c9d69ae5b6": "Envoyé à l’agent",
+  "e7084b0e90a560cb": "Réponse envoyée à l’expéditeur",
+  "68e638471a3b5b33": "Actions et outils",
+  "f3b5566f1e7865a2": "Agent boîte aux lettres",
+  "1783ce1e95fcc13c": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " en cours"
+  ],
+  "6c355d17103ec3b0": "Aucun message dans la boîte",
+  "ca5ac19283049e58": "Les messages triés par l’agent boîte aux lettres de ce fil apparaissent ici un par un.",
   "46a1f59b084a6fbe": "Démarrage",
   "9d5919ee08628e3e": "En cours",
   "e5a415ec6e6134ad": "En file d’attente",
@@ -18427,6 +18476,32 @@
   "6d08f0285e2bbf34": "Ajouter un dossier",
   "b7820a37d8ff1918": "Les dépôts situés dans ce dossier font partie du projet dès qu’ils s’y trouvent. Ajoutez un dossier pour en intégrer un situé ailleurs.",
   "111a44209dc6e701": "Supprimer",
+  "0389d42c86fb02b6": ["Message de la boîte aux lettres de ", ["sender"]],
+  "010c305419bc7cab": "Ouvrir le fil de l’expéditeur",
+  "6b3b61d6d46b844d": "Ouvrir le fil de triage Postbox",
+  "6cea7d53f77a21b4": "Ouvrir le fil d’escalade",
+  "d5dccd00d81013e4": "Triage du message entrant…",
+  "fd033d0a001c2bc7": "Réduire l’aperçu du traitement",
+  "10fcc452260d0100": "Développer l’aperçu du traitement",
+  "0e102cf061908c6c": "Ouvrir le fork de triage",
+  "76794da30548a51e": "Boîte aux lettres",
+  "e387d930160bb8cb": [
+    "Postbox a escaladé depuis",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "f31fe921de05bd8c": [
+    "Message reçu de",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " : traitement en cours"
+  ],
   "daafb41c2b3c066f": "Dans le fichier d’espace de travail",
   "2c5c798252f91fdc": "Ajouter",
   "7e4d1ce9725c2327": "Suivez un dépôt ou un dossier situé n’importe où sur la machine de ce projet.",
@@ -24088,9 +24163,13 @@
   "0419a86dcbff1088": "beta popout détacher flottante indépendante fil fenêtre",
   "1157f537c401b4c1": "Afficher les sous-agents",
   "812a2837be6f89a7": "Ce fil n’a pas encore de sous-agents.",
+  "aab973c34a24e03c": "Ce fil n’a pas d’agent boîte aux lettres.",
   "af78759c2937cec5": "Aucun sous-agent dans ce fil pour le moment.",
+  "9fe7e36819189e11": "Aucun agent boîte aux lettres dans ce fil.",
   "9a471246c0b75e69": "Sous-agents",
   "87c43dba480dd8e0": "Suivez et ouvrez les sous-agents en cours pour ce fil.",
+  "c2166dda11a79bd0": "Boîte aux lettres",
+  "5046a4371351f315": "Afficher les messages reçus et triés par l’agent boîte aux lettres de ce fil.",
   "37369a29116b293b": "Retour aux sous-agents",
   "8d085c9ed0273724": "Arrêter tout le flux de travail",
   "e7f34f4a3a1ad8ad": "Arrêter le sous-agent",

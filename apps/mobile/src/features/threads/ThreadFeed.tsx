@@ -56,6 +56,7 @@ import {
   ThreadModelSwitchNote,
 } from "./thread-handoff-row";
 import { GuestBubbleTint, GuestMessageName } from "./guestMessageStyle";
+import { MobilePostboxDeliveredBubble, MobilePostboxTimelineOverlay } from "./PostboxFeedItems";
 import { ThreadGuestPendingMessage, useThreadGuestShare } from "./ThreadGuestShareBar";
 import { LinkRequestCard } from "./LinkRequestCard";
 import { FeedbackRequestCard } from "./FeedbackRequestCard";
@@ -84,6 +85,7 @@ import {
   splitUserMessageFileQuotes,
   withoutVoiceReferences,
 } from "@t3tools/client-runtime/user-message";
+import { selectTimelinePostboxItems } from "@t3tools/client-runtime/state/postbox";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import type { WorkflowOpening } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
@@ -91,6 +93,7 @@ import {
   idleCompactionOf,
   isOrchestrationV2WorkActive,
   type OrchestrationMessageContext,
+  type PostboxThreadState,
   type ReviewCommentContextRecord,
   type ThreadId,
   type ChatAttachment,
@@ -499,6 +502,7 @@ export interface ThreadFeedProps {
   readonly workspaceRoot?: string | null;
   readonly feed: ReadonlyArray<ThreadFeedEntry>;
   readonly pendingHandoff?: HandoffEndpoints | null;
+  readonly postboxState?: PostboxThreadState | null;
   /** Thread states that close the feed: background work, then snooze or settle. */
   readonly statusLines?: ReadonlyArray<ThreadStatusLineModel>;
   readonly footer?: ReactNode;
@@ -2765,6 +2769,18 @@ function renderFeedEntry(
           linkHandlers={props.markdownLinkHandlers}
           renderImage={props.renderMarkdownImage}
           onCancelPendingWorkRowCopy={props.onCancelPendingWorkRowCopy}
+          note={modelSwitchNote}
+        />
+      );
+    }
+    if (isUser && presentation.attribution === "postbox" && presentation.postbox !== undefined) {
+      return (
+        <MobilePostboxDeliveredBubble
+          environmentId={props.environmentId}
+          postbox={presentation.postbox}
+          fallbackText={renderedText}
+          timestampLabel={props.formatMessageTime(message.createdAt)}
+          bubbleMaxWidth={props.duoColumns ? "85%" : props.userBubbleMaxWidth}
           note={modelSwitchNote}
         />
       );
@@ -5466,6 +5482,40 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     );
   }
 
+  const timelinePostbox = selectTimelinePostboxItems(props.postboxState);
+  const hasTimelinePostbox =
+    timelinePostbox.processingItems.length > 0 || timelinePostbox.escalatedItems.length > 0;
+  const listFooter =
+    hasTimelinePostbox ||
+    props.pendingHandoff ||
+    props.statusLines?.length ||
+    gapSeamsByRow.has(null) ||
+    props.footer ? (
+      <>
+        {gapControls(null)}
+        {hasTimelinePostbox ? (
+          <MobilePostboxTimelineOverlay
+            environmentId={props.environmentId}
+            processingItems={timelinePostbox.processingItems}
+            escalatedItems={timelinePostbox.escalatedItems}
+          />
+        ) : null}
+        {props.pendingHandoff ? (
+          <ThreadHandoffDivider
+            environmentId={props.environmentId}
+            endpoints={props.pendingHandoff}
+            iconColor={iconSubtleColor}
+            surfaceColor={screenColor}
+            label={gt`Context handoff pending`}
+          />
+        ) : null}
+        {props.statusLines?.map((line) => (
+          <ThreadStatusLine key={line.key} line={line} iconColor={iconSubtleColor} />
+        ))}
+        {props.footer}
+      </>
+    ) : null;
+
   return (
     <PresentationSource identifier={fileShareSourceIdentifier} style={{ flex: 1 }}>
       <View ref={viewportRef} className="flex-1" onLayout={handleViewportLayout}>
@@ -5516,7 +5566,9 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                 return "message:assistant-progress";
               }
               const { attribution } = resolveUserMessagePresentation(entry.message);
-              return attribution === "automation" || attribution === "agent"
+              return attribution === "automation" ||
+                attribution === "agent" ||
+                attribution === "postbox"
                 ? `message:${attribution}`
                 : `message:${entry.message.role}`;
             }}
@@ -5589,29 +5641,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                 ) : null}
               </>
             }
-            ListFooterComponent={
-              props.pendingHandoff ||
-              props.statusLines?.length ||
-              gapSeamsByRow.has(null) ||
-              props.footer ? (
-                <>
-                  {gapControls(null)}
-                  {props.pendingHandoff ? (
-                    <ThreadHandoffDivider
-                      environmentId={props.environmentId}
-                      endpoints={props.pendingHandoff}
-                      iconColor={iconSubtleColor}
-                      surfaceColor={screenColor}
-                      label={gt`Context handoff pending`}
-                    />
-                  ) : null}
-                  {props.statusLines?.map((line) => (
-                    <ThreadStatusLine key={line.key} line={line} iconColor={iconSubtleColor} />
-                  ))}
-                  {props.footer}
-                </>
-              ) : null
-            }
+            ListFooterComponent={listFooter}
             contentContainerStyle={{
               ...(props.fitShortFeedToViewport ? { minHeight: "100%" } : {}),
               paddingTop: FEED_PADDING_TOP,
@@ -5621,6 +5651,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
           />
         </View>
         {presentedFeed.length === 0 &&
+        !hasTimelinePostbox &&
         !props.worktreeSetup &&
         props.activeWorkStartedAt === null &&
         props.contentPresentation.kind === "ready" ? (

@@ -43,6 +43,7 @@ import {
   EnvironmentId,
   isProviderNativeSubagentThread,
   MessageId,
+  type PostboxThreadState,
   type RunId,
   ThreadId,
   type ProjectScript,
@@ -110,6 +111,8 @@ import { draftRouteIdentity } from "./thread-route-state";
 import { NewTaskDraftRouteScreen, type NewTaskDraftRouteParams } from "./NewTaskDraftRouteScreen";
 import { GitOverviewSheet } from "./git/GitOverviewSheet";
 import { ThreadAgentsSheet, useThreadHasSubagents } from "./ThreadAgentsSheet";
+import { ThreadPostboxSheet } from "./ThreadPostboxSheet";
+import { postboxEnvironment } from "../../state/agent-city";
 import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useSelectedThreadGitActions } from "../../state/use-selected-thread-git-actions";
@@ -178,6 +181,7 @@ function firstRouteParam(value: string | string[] | undefined): string | null {
 
 const RECONNECT_ERROR_DELAY_MS = 5_000;
 const NO_ENVIRONMENT_ATOM = Atom.make(false);
+const NO_POSTBOX_STATE_ATOM = Atom.make<PostboxThreadState | null>(null);
 const AVAILABLE_CONNECTION_STATE_ATOM: Atom.Atom<{
   readonly connectionState: EnvironmentConnectionPhase;
 }> = Atom.make({ connectionState: "available" as const });
@@ -1031,6 +1035,14 @@ function ThreadRouteContent(
     setChosenInspectorMode("agents");
     showInspector();
   };
+  const handleOpenPostboxInspector = () => {
+    if (selectedThread === null) {
+      return;
+    }
+    navigation.setParams({ inspector: undefined });
+    setChosenInspectorMode("postbox");
+    showInspector();
+  };
   useHardwareKeyboardCommand(
     props.inspectorPresentation ? EMPTY_THREAD_KEYBOARD_COMMANDS : AGENTS_THREAD_KEYBOARD_COMMANDS,
     () => {
@@ -1063,6 +1075,15 @@ function ThreadRouteContent(
       <ThreadAgentsInspectorWhileVisible
         key={`${environmentId}:${threadId}`}
         active={inspectorMode === "agents"}
+        environmentId={environmentId}
+        threadId={ThreadId.make(threadId)}
+      />
+    ) : null;
+  const renderPostboxInspector = () =>
+    environmentId !== null && threadId !== null ? (
+      <ThreadPostboxInspectorWhileVisible
+        key={`${environmentId}:${threadId}`}
+        active={inspectorMode === "postbox"}
         environmentId={environmentId}
         threadId={ThreadId.make(threadId)}
       />
@@ -1128,6 +1149,7 @@ function ThreadRouteContent(
             { key: "files", render: renderFilesInspector, prewarm: true },
             { key: "git", render: renderGitInspector, prewarm: true },
             { key: "agents", render: renderAgentsInspector },
+            { key: "postbox", render: renderPostboxInspector },
             ...(props.renderInspector ? [{ key: "route", render: props.renderInspector }] : []),
           ],
         };
@@ -1586,6 +1608,14 @@ function ThreadRouteContent(
   const hasSubagents = useThreadHasSubagents(
     props.inspectorPresentation ? null : selectedThreadDetailRef,
   );
+  const postboxState = useAtomValue(
+    selectedThreadDetailRef !== null
+      ? postboxEnvironment.stateAtom(
+          selectedThreadDetailRef.environmentId,
+          selectedThreadDetailRef.threadId,
+        )
+      : NO_POSTBOX_STATE_ATOM,
+  );
   const activityItems: AppBarMenuItem[] = [];
   if (hasSubagents && !props.inspectorPresentation) {
     activityItems.push({
@@ -1676,6 +1706,16 @@ function ThreadRouteContent(
               inspectorMode={inspectorMode}
               onOpenFilesInspector={handleOpenFilesInspector}
               onReturnToThread={props.onReturnToThread}
+              postbox={
+                postboxState?.hasPostbox
+                  ? {
+                      hasPostbox: true,
+                      processingCount: postboxState.processingCount,
+                      totalCount: postboxState.totalCount,
+                      onOpen: handleOpenPostboxInspector,
+                    }
+                  : null
+              }
             />
           )
         }
@@ -1744,6 +1784,7 @@ function ThreadRouteContent(
         respondingUserInputId={requests.respondingUserInputId}
         connectionStateLabel={routeConnectionState}
         historyControls={historyControls}
+        postboxState={postboxState}
         activeThreadBusy={composer.activeThreadBusy}
         canStopThread={stopTarget !== null}
         queuedRunEdit={composer.queuedRunEdit}
@@ -1829,6 +1870,23 @@ function ThreadAgentsInspectorWhileVisible(props: {
     <ThreadAgentsSheet
       presentation="inspector"
       route={{ params: { environmentId: props.environmentId, threadId: props.threadId } }}
+    />
+  );
+}
+
+function ThreadPostboxInspectorWhileVisible(props: {
+  readonly active: boolean;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+}) {
+  const { panes } = useWorkspacePaneState();
+  const closeInspectorSheet = use(InspectorSheetContext);
+  if (!props.active || (!panes.auxiliaryPaneVisible && closeInspectorSheet === null)) return null;
+  return (
+    <ThreadPostboxSheet
+      presentation="inspector"
+      environmentId={props.environmentId}
+      threadId={props.threadId}
     />
   );
 }

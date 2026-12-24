@@ -4,7 +4,10 @@ import * as Schema from "effect/Schema";
 import {
   ContextTransferId,
   IsoDateTime,
+  MailboxMessageId,
+  MessageId,
   NonNegativeInt,
+  PostboxId,
   ProjectId,
   RunId,
   ThreadId,
@@ -19,11 +22,7 @@ import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 export const AgentCityId = TrimmedNonEmptyString.pipe(Schema.brand("AgentCityId"));
 export type AgentCityId = typeof AgentCityId.Type;
 
-export const PostboxId = TrimmedNonEmptyString.pipe(Schema.brand("PostboxId"));
-export type PostboxId = typeof PostboxId.Type;
-
-export const MailboxMessageId = TrimmedNonEmptyString.pipe(Schema.brand("MailboxMessageId"));
-export type MailboxMessageId = typeof MailboxMessageId.Type;
+export { PostboxId, MailboxMessageId };
 
 export const MailboxDeliveryId = TrimmedNonEmptyString.pipe(Schema.brand("MailboxDeliveryId"));
 export type MailboxDeliveryId = typeof MailboxDeliveryId.Type;
@@ -145,6 +144,106 @@ export const MailboxDeliveryMethod = Schema.Literals([
 ]);
 export type MailboxDeliveryMethod = typeof MailboxDeliveryMethod.Type;
 
+export const PostboxDeliveryMode = Schema.Literals([
+  "summary",
+  "quoted",
+  "passthrough",
+  "escalated",
+  "replied",
+  "held",
+  "redirected",
+  "dismissed",
+]);
+export type PostboxDeliveryMode = typeof PostboxDeliveryMode.Type;
+
+export const PostboxMessageStatus = Schema.Literals([
+  "processing",
+  "delivered",
+  "escalated",
+  "replied",
+  "held",
+  "dismissed",
+]);
+export type PostboxMessageStatus = typeof PostboxMessageStatus.Type;
+
+export const PostboxTriageActionSummary = Schema.Struct({
+  kind: Schema.Literals([
+    "tool",
+    "command",
+    "file_read",
+    "web_search",
+    "decision",
+    "reply",
+    "note",
+  ]),
+  label: Schema.String,
+  detail: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  status: Schema.optionalKey(Schema.Literals(["running", "completed", "failed"])),
+});
+export type PostboxTriageActionSummary = typeof PostboxTriageActionSummary.Type;
+
+export const PostboxLivePreview = Schema.Struct({
+  summary: Schema.String,
+  activeToolLabel: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  updatedAt: IsoDateTime,
+});
+export type PostboxLivePreview = typeof PostboxLivePreview.Type;
+
+export const PostboxMailItem = Schema.Struct({
+  id: MailboxMessageId,
+  postboxId: PostboxId,
+  ownerThreadId: ThreadId,
+  fromThreadId: Schema.NullOr(ThreadId),
+  senderTitle: Schema.String,
+  externalSource: Schema.NullOr(Schema.String),
+  subject: Schema.NullOr(Schema.String),
+  rawBody: Schema.String,
+  status: PostboxMessageStatus,
+  deliveryMode: Schema.NullOr(PostboxDeliveryMode),
+  triageAction: Schema.NullOr(MailboxTriageAction),
+  triageReason: Schema.NullOr(Schema.String),
+  compactSummary: Schema.NullOr(Schema.String),
+  forwardedBody: Schema.NullOr(Schema.String),
+  quotedSpans: Schema.Array(Schema.String),
+  replyToSenderText: Schema.NullOr(Schema.String),
+  actions: Schema.Array(PostboxTriageActionSummary),
+  triageForkThreadId: Schema.NullOr(ThreadId),
+  escalationThreadId: Schema.NullOr(ThreadId),
+  redirectedToThreadId: Schema.NullOr(ThreadId),
+  deliveredMessageId: Schema.NullOr(MessageId),
+  steered: Schema.NullOr(Schema.Boolean),
+  livePreview: Schema.NullOr(PostboxLivePreview),
+  createdAt: IsoDateTime,
+  deliveredAt: Schema.NullOr(IsoDateTime),
+  updatedAt: IsoDateTime,
+});
+export type PostboxMailItem = typeof PostboxMailItem.Type;
+
+export const PostboxThreadState = Schema.Struct({
+  ownerThreadId: ThreadId,
+  hasPostbox: Schema.Boolean,
+  postboxId: Schema.NullOr(PostboxId),
+  baseThreadId: Schema.NullOr(ThreadId),
+  enabled: Schema.Boolean,
+  processingCount: NonNegativeInt,
+  totalCount: NonNegativeInt,
+  items: Schema.Array(PostboxMailItem),
+  updatedAt: IsoDateTime,
+});
+export type PostboxThreadState = typeof PostboxThreadState.Type;
+
+export const PostboxGetStateInput = Schema.Struct({
+  ownerThreadId: ThreadId,
+  limit: Schema.optionalKey(NonNegativeInt),
+});
+export type PostboxGetStateInput = typeof PostboxGetStateInput.Type;
+
+export const PostboxSubscribeStateInput = Schema.Struct({
+  ownerThreadId: ThreadId,
+  limit: Schema.optionalKey(NonNegativeInt),
+});
+export type PostboxSubscribeStateInput = typeof PostboxSubscribeStateInput.Type;
+
 export const AgentMailbox = Schema.Struct({
   postboxId: PostboxId,
   ownerThreadId: ThreadId,
@@ -188,6 +287,13 @@ export const MailboxMessage = Schema.Struct({
   triageForkLink: Schema.optionalKey(Schema.NullOr(Schema.String)),
   reAuditCount: Schema.optionalKey(NonNegativeInt),
   updatedAt: Schema.optionalKey(IsoDateTime),
+  status: Schema.optionalKey(PostboxMessageStatus),
+  deliveryMode: Schema.optionalKey(Schema.NullOr(PostboxDeliveryMode)),
+  senderTitle: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  quotedSpans: Schema.optionalKey(Schema.Array(Schema.String)),
+  actions: Schema.optionalKey(Schema.Array(PostboxTriageActionSummary)),
+  replyToSenderText: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  deliveredMessageId: Schema.optionalKey(Schema.NullOr(MessageId)),
 });
 export type MailboxMessage = typeof MailboxMessage.Type;
 

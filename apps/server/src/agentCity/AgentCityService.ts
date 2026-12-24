@@ -37,8 +37,20 @@ import {
   MessageId,
   type ModelSelection,
   NonNegativeInt,
+  type OrchestrationMessageContext,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItem,
+  type PostboxDeliveryMode,
+  type PostboxGetStateInput,
   PostboxId,
+  type PostboxLivePreview,
+  type PostboxMailItem,
+  type PostboxMessageDeliveryMode,
+  type PostboxMessageStatus,
+  type PostboxSubscribeStateInput,
+  type PostboxThreadState,
+  type PostboxTriageActionSummary,
   type ProjectId,
   type ProviderInstanceId,
   type RunId,
@@ -57,12 +69,17 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Stream from "effect/Stream";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { forkParked } from "../serverActivation.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -77,10 +94,12 @@ import {
   buildPostboxRedirectText,
   buildPostboxSelfClarificationText,
   buildPostboxTriagePrompt,
+  buildPostboxTrimDisplayBody,
   buildPostboxTrimText,
   DEFAULT_CITY_ROLES,
   resolveLightweightModelSelection,
 } from "./AgentCityPresets.ts";
+import { VANILLA_POSTBOX_TITLE } from "./PostboxVanillaProjection.ts";
 import * as AgentCityStore from "./AgentCityStore.ts";
 import { isThreadBusy, MailboxBusyThreadForkHook } from "./MailboxForkHook.ts";
 import {
@@ -257,6 +276,7 @@ export interface ExecuteMailboxTriageInput {
   readonly clarification?: string | undefined;
   readonly unclearInstructionRef?: string | undefined;
   readonly reason?: string | undefined;
+  readonly replyToSender?: string | undefined;
   readonly environmentId?: EnvironmentId | undefined;
   readonly busyForkStrategy?: BusyForkStrategy | undefined;
   readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
@@ -278,9 +298,87 @@ interface ActiveTriageSession {
   readonly environmentId: EnvironmentId | null;
   readonly busyForkStrategy?: BusyForkStrategy | undefined;
   readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
+  readonly actionsById: Map<string, PostboxTriageActionSummary>;
+  livePreview: PostboxLivePreview | null;
+  lastPreviewPublishMs: number;
   summarySubmitted: string | null;
   decisionResult: MailboxTriageActionResult | null;
   selfClarified: boolean;
+}
+
+function compactPreviewSnippet(text: string, maxChars = 160): string {
+  const cleaned = text.replace(/\s+/gu, " ").trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function turnItemStatusToActionStatus(
+  status: OrchestrationV2TurnItem["status"],
+): "running" | "completed" | "failed" {
+  if (status === "failed") return "failed";
+  if (status === "completed") return "completed";
+  return "running";
+}
+
+function summarizeTurnItemForPostbox(item: OrchestrationV2TurnItem): {
+  readonly action?: PostboxTriageActionSummary;
+  readonly previewSummary?: string;
+  readonly activeToolLabel?: string | null;
+} {
+  const status = turnItemStatusToActionStatus(item.status);
+  switch (item.type) {
+    case "command_execution": {
+      const label = compactPreviewSnippet(item.description || item.input || "Run command", 84);
+      return {
+        action: {
+          kind: "command",
+          label,
+          detail: item.input ? compactPreviewSnippet(item.input, 160) : null,
+          status,
+        },
+        previewSummary: `Running command: ${label}`,
+        activeToolLabel: status === "running" ? label : null,
+      };
+    }
+    case "file_search": {
+      const label = item.pattern
+        ? `Search files: ${compactPreviewSnippet(item.pattern, 64)}`
+        : "Search files";
+      return {
+        action: { kind: "file_read", label, status },
+        previewSummary: label,
+        activeToolLabel: status === "running" ? label : null,
+      };
+    }
+    case "web_search": {
+      const query = item.patterns?.[0];
+      const label = query ? `Web search: ${compactPreviewSnippet(query, 64)}` : "Web search";
+      return {
+        action: { kind: "web_search", label, status },
+        previewSummary: label,
+        activeToolLabel: status === "running" ? label : null,
+      };
+    }
+    case "dynamic_tool": {
+      const rawName = item.toolName ?? item.title ?? "Tool call";
+      const label = compactPreviewSnippet(rawName, 84);
+      return {
+        action: { kind: "tool", label, status },
+        previewSummary: `Calling ${label}`,
+        activeToolLabel: status === "running" ? label : null,
+      };
+    }
+    case "assistant_message": {
+      const snippet = compactPreviewSnippet(item.text, 160);
+      return snippet.length > 0 ? { previewSummary: snippet, activeToolLabel: null } : {};
+    }
+    case "reasoning": {
+      const snippet = compactPreviewSnippet(item.text, 160);
+      return snippet.length > 0 ? { previewSummary: snippet, activeToolLabel: null } : {};
+    }
+    default:
+      return {};
+  }
 }
 
 export interface AgentCityServiceShape {
@@ -335,6 +433,20 @@ export interface AgentCityServiceShape {
   readonly routeUserMessage: (
     input: AgentCityRouteMessageInput,
   ) => Effect.Effect<AgentCityRouteDecision, AgentCityError>;
+  readonly getPostboxState: (
+    input: PostboxGetStateInput,
+  ) => Effect.Effect<PostboxThreadState, AgentCityError>;
+  readonly subscribePostboxState: (
+    input: PostboxSubscribeStateInput,
+  ) => Stream.Stream<PostboxThreadState, AgentCityError>;
+  readonly listPostboxBaseThreadMap: () => Effect.Effect<
+    ReadonlyMap<ThreadId, ThreadId>,
+    AgentCityError
+  >;
+  readonly observeTriageTurnItem: (
+    threadId: ThreadId,
+    item: OrchestrationV2TurnItem,
+  ) => Effect.Effect<void>;
 }
 
 export class AgentCityService extends Context.Service<AgentCityService, AgentCityServiceShape>()(
@@ -355,14 +467,192 @@ const make = Effect.gen(function* () {
   const defaultBusyForkHook = yield* MailboxBusyThreadForkHook;
   const inboxConfigOverride = yield* MailboxInboxConfigOverride;
   const serverEnvironmentOpt = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const orchestratorOpt = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
 
   const inboxBroker = makeMailboxInboxBroker(scope, inboxConfigOverride);
   const baseThreadLock = yield* KeyedLock.make<ThreadId>();
   const activeTriageSessionsByFork = new Map<ThreadId, ActiveTriageSession>();
+  const activeTriageSessionsByMessage = new Map<MailboxMessageId, ActiveTriageSession>();
+  const postboxStatePubSub = yield* PubSub.unbounded<ThreadId>();
+
+  const notifyPostboxOwner = (ownerThreadId: ThreadId) =>
+    PubSub.publish(postboxStatePubSub, ownerThreadId).pipe(Effect.asVoid);
 
   const newUuid = randomUuidV4.pipe(Effect.provideService(SecureRandom.SecureRandom, random));
   const nowIsoEffect = DateTime.now.pipe(
     Effect.map((utc) => IsoDateTime.make(DateTime.formatIso(utc))),
+  );
+
+  const observeTriageTurnItem: AgentCityServiceShape["observeTriageTurnItem"] = Effect.fnUntraced(
+    // Per-turn-item live preview hook; hot path on every streaming delta.
+    function* (threadId, item) {
+      const session = activeTriageSessionsByFork.get(threadId);
+      if (session === undefined) return;
+      const summarized = summarizeTurnItemForPostbox(item);
+      let changed = false;
+      if (summarized.action !== undefined) {
+        const prev = session.actionsById.get(item.id);
+        if (
+          prev === undefined ||
+          prev.status !== summarized.action.status ||
+          prev.label !== summarized.action.label
+        ) {
+          session.actionsById.set(item.id, summarized.action);
+          changed = true;
+        }
+      }
+      const nowUtc = yield* DateTime.now;
+      const nowMs = DateTime.toEpochMillis(nowUtc);
+      const nowIso = IsoDateTime.make(DateTime.formatIso(nowUtc));
+      if (summarized.previewSummary !== undefined) {
+        const nextPreview: PostboxLivePreview = {
+          summary: summarized.previewSummary,
+          ...(summarized.activeToolLabel === undefined
+            ? {}
+            : { activeToolLabel: summarized.activeToolLabel }),
+          updatedAt: nowIso,
+        };
+        if (
+          session.livePreview === null ||
+          session.livePreview.summary !== nextPreview.summary ||
+          session.livePreview.activeToolLabel !== nextPreview.activeToolLabel
+        ) {
+          session.livePreview = nextPreview;
+          changed = true;
+        }
+      }
+      if (changed && nowMs - session.lastPreviewPublishMs >= 120) {
+        session.lastPreviewPublishMs = nowMs;
+        yield* notifyPostboxOwner(session.ownerThreadId);
+      }
+    },
+  );
+
+  if (Option.isSome(orchestratorOpt)) {
+    const orchestrator = orchestratorOpt.value;
+    yield* forkParked(
+      Stream.runForEach(
+        orchestrator.streamReactorEvents("withTurnItems"),
+        (event: OrchestrationV2DomainEvent) =>
+          event.type === "turn-item.updated" && activeTriageSessionsByFork.has(event.threadId)
+            ? observeTriageTurnItem(event.threadId, event.payload).pipe(Effect.ignore)
+            : Effect.void,
+      ).pipe(Effect.ignore),
+    ).pipe(Effect.provideService(Scope.Scope, scope));
+  }
+
+  const collectForkActions = Effect.fn("AgentCityService.collectForkActions")(function* (input: {
+    readonly forkThreadId: ThreadId | null;
+    readonly session: ActiveTriageSession | undefined;
+    readonly decisionLabel: string;
+    readonly decisionDetail?: string | null | undefined;
+    readonly replySent?: boolean | undefined;
+  }): Effect.fn.Return<ReadonlyArray<PostboxTriageActionSummary>> {
+    const actionsByKey = new Map<string, PostboxTriageActionSummary>();
+    if (input.session !== undefined) {
+      for (const [id, action] of input.session.actionsById.entries()) {
+        actionsByKey.set(id, action);
+      }
+    }
+    const records =
+      input.forkThreadId === null
+        ? undefined
+        : yield* threads
+            .getThreadRecords(input.forkThreadId, ["turnItems"])
+            .pipe(Effect.orElseSucceed(() => undefined));
+    for (const item of records?.turnItems ?? []) {
+      const summarized = summarizeTurnItemForPostbox(item);
+      if (summarized.action !== undefined) {
+        actionsByKey.set(item.id, {
+          ...summarized.action,
+          status: summarized.action.status === "failed" ? "failed" : "completed",
+        });
+      }
+    }
+    const actions = Array.from(actionsByKey.values());
+    if (input.replySent) {
+      actions.push({
+        kind: "reply",
+        label: "Replied to sender",
+        status: "completed",
+      });
+    }
+    actions.push({
+      kind: "decision",
+      label: input.decisionLabel,
+      ...(input.decisionDetail ? { detail: compactPreviewSnippet(input.decisionDetail, 180) } : {}),
+      status: "completed",
+    });
+    return actions;
+  });
+
+  const buildPostboxDeliveryContext = (input: {
+    readonly messageId: MailboxMessageId;
+    readonly postboxId: PostboxId;
+    readonly deliveryMode: PostboxMessageDeliveryMode;
+    readonly fromThreadId: ThreadId | null;
+    readonly fromLabel: string;
+    readonly triageForkThreadId: ThreadId | null;
+    readonly escalationThreadId?: ThreadId | null | undefined;
+    readonly subject: string | null;
+    readonly displayBody: string;
+    readonly quotedSpans?: ReadonlyArray<string> | undefined;
+    readonly compactSummary: string | null;
+  }): OrchestrationMessageContext => ({
+    version: 1,
+    postbox: {
+      messageId: input.messageId,
+      postboxId: input.postboxId,
+      deliveryMode: input.deliveryMode,
+      senderThreadId: input.fromThreadId,
+      senderLabel: TrimmedNonEmptyString.make(input.fromLabel.trim() || "Agent"),
+      triageForkThreadId: input.triageForkThreadId,
+      ...(input.escalationThreadId === undefined
+        ? {}
+        : { escalationThreadId: input.escalationThreadId }),
+      ...(input.subject === null ? {} : { subject: input.subject }),
+      displayBody: input.displayBody,
+      ...(input.quotedSpans !== undefined && input.quotedSpans.length > 0
+        ? { quotedSpans: [...input.quotedSpans] }
+        : {}),
+      ...(input.compactSummary === null ? {} : { compactSummary: input.compactSummary }),
+    },
+    records: [],
+  });
+
+  const maybeSendReplyToSender = Effect.fn("AgentCityService.maybeSendReplyToSender")(
+    function* (input: {
+      readonly replyToSender?: string | undefined;
+      readonly fromThreadId: ThreadId | null;
+      readonly ownerThreadId: ThreadId;
+      readonly messageId: MailboxMessageId;
+    }): Effect.fn.Return<string | null> {
+      const trimmed = input.replyToSender?.trim() ?? "";
+      if (trimmed.length === 0) return null;
+      if (input.fromThreadId !== null) {
+        const senderShell = yield* threads
+          .getThreadShell(input.fromThreadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (senderShell !== null && senderShell.deletedAt === null) {
+          const uid = yield* newUuid;
+          yield* threads
+            .sendToThread({
+              projectId: senderShell.projectId,
+              commandId: CommandId.make(`postbox:reply:${input.messageId}:${uid}`),
+              threadId: input.fromThreadId,
+              messageId: MessageId.make(`postbox:reply-msg:${input.messageId}:${uid}`),
+              text: trimmed,
+              attachments: [],
+              mode: "queue",
+              senderThreadId: input.ownerThreadId,
+              createdBy: "agent",
+              creationSource: "mcp",
+            })
+            .pipe(Effect.ignore);
+        }
+      }
+      return trimmed;
+    },
   );
 
   const resolveEnvironmentId = Effect.fn("AgentCityService.resolveEnvironmentId")(function* (
@@ -692,6 +982,7 @@ const make = Effect.gen(function* () {
     readonly subject: string | null;
     readonly compactSummary: string | null;
     readonly deliveredText: string;
+    readonly context?: OrchestrationMessageContext | undefined;
     readonly triageAction: MailboxTriageAction;
     readonly steer: boolean;
     readonly isRedirect?: boolean | undefined;
@@ -701,6 +992,7 @@ const make = Effect.gen(function* () {
       readonly deliveryMethod: MailboxDeliveryMethod;
       readonly deliveredAt: IsoDateTime;
       readonly deliveredRunId: RunId | null;
+      readonly deliveredMessageId: MessageId | null;
     },
     AgentCityError
   > {
@@ -731,6 +1023,7 @@ const make = Effect.gen(function* () {
               `postbox:steer-fallback-msg:${delivery.messageId}:${fallbackUid}`,
             ),
             text: delivery.deliveredText,
+            ...(input.context === undefined ? {} : { context: input.context }),
             attachments: [],
             mode: "steer",
             ...(input.fromThreadId === null ? {} : { senderThreadId: input.fromThreadId }),
@@ -746,6 +1039,7 @@ const make = Effect.gen(function* () {
             steered: true,
             updatedAt: fallbackNow,
           });
+          yield* notifyPostboxOwner(input.targetThreadId);
         },
         Effect.catchCause((cause) =>
           Effect.logWarning("Postbox 1-minute steer fallback dispatch failed", {
@@ -764,18 +1058,21 @@ const make = Effect.gen(function* () {
         deliveryMethod: input.isRedirect ? "redirected" : "async_inbox",
         deliveredAt: now,
         deliveredRunId: null,
+        deliveredMessageId: null,
       };
     }
 
     const sendMode = outcome.mode === "requires_direct_steer" ? "steer" : "queue";
     const sendUid = yield* newUuid;
+    const deliveredMessageId = MessageId.make(`postbox:msg:${input.messageId}:${sendUid}`);
     const sent = yield* threads
       .sendToThread({
         projectId: input.targetProjectId,
         commandId: CommandId.make(`postbox:deliver:${input.messageId}:${sendUid}`),
         threadId: input.targetThreadId,
-        messageId: MessageId.make(`postbox:msg:${input.messageId}:${sendUid}`),
+        messageId: deliveredMessageId,
         text: input.deliveredText,
+        ...(input.context === undefined ? {} : { context: input.context }),
         attachments: [],
         mode: sendMode,
         ...(input.fromThreadId === null ? {} : { senderThreadId: input.fromThreadId }),
@@ -793,6 +1090,7 @@ const make = Effect.gen(function* () {
           : "chat_queue",
       deliveredAt: yield* nowIsoEffect,
       deliveredRunId: sent.run.id,
+      deliveredMessageId,
     };
   });
 
@@ -838,7 +1136,15 @@ const make = Effect.gen(function* () {
   const executeMailboxTriageAction: AgentCityServiceShape["executeMailboxTriageAction"] = Effect.fn(
     "AgentCityService.executeMailboxTriageAction",
   )(function* (input) {
-    const session = activeTriageSessionsByFork.get(input.callerThreadId);
+    const session =
+      (input.callerThreadId !== undefined
+        ? activeTriageSessionsByFork.get(input.callerThreadId)
+        : undefined) ??
+      (input.messageId !== undefined
+        ? Array.from(activeTriageSessionsByFork.values()).find(
+            (candidate) => candidate.messageId === input.messageId,
+          )
+        : undefined);
 
     // Self-clarification targets the unforked base postbox thread directly and updates the fork point.
     if (input.action === "self_clarify") {
@@ -974,7 +1280,12 @@ const make = Effect.gen(function* () {
             .pipe(Effect.orElseSucceed(() => null)))?.title ?? message.fromThreadId)
         : "external");
     const envId = input.environmentId ?? session?.environmentId ?? null;
-    const forkThreadId = session?.forkThreadId ?? input.callerThreadId;
+    const fromLink =
+      message.fromThreadId !== null
+        ? yield* buildClickableThreadLink(message.fromThreadId, fromLabel, envId)
+        : undefined;
+    const forkThreadId =
+      session?.forkThreadId ?? input.callerThreadId ?? message.triageForkThreadId ?? null;
     const incrementReAuditCount = session?.isReAudit === true;
     const now = yield* nowIsoEffect;
 
@@ -983,8 +1294,26 @@ const make = Effect.gen(function* () {
       const deliveredText = buildPostboxForwardText({
         messageId: message.id,
         fromLabel,
+        ...(fromLink === undefined ? {} : { fromLink }),
         subject: message.subject,
         rawBody: message.rawBody,
+      });
+      const replyToSenderText = yield* maybeSendReplyToSender({
+        replyToSender: input.replyToSender,
+        fromThreadId: message.fromThreadId,
+        ownerThreadId,
+        messageId: message.id,
+      });
+      const postboxContext = buildPostboxDeliveryContext({
+        messageId: message.id,
+        postboxId: message.postboxId,
+        deliveryMode: "passthrough",
+        fromThreadId: message.fromThreadId,
+        fromLabel,
+        triageForkThreadId: forkThreadId,
+        subject: message.subject,
+        displayBody: message.rawBody,
+        compactSummary,
       });
       const delivery = yield* deliverToRecipient({
         messageId: message.id,
@@ -997,14 +1326,23 @@ const make = Effect.gen(function* () {
         subject: message.subject,
         compactSummary,
         deliveredText,
+        context: postboxContext,
         triageAction: "forward",
         steer,
+      });
+      const triageReason = input.reason?.trim() || "Forwarded unmodified by Postbox.";
+      const actions = yield* collectForkActions({
+        forkThreadId,
+        session: session?.messageId === message.id ? session : undefined,
+        decisionLabel: "Forwarded full message",
+        decisionDetail: triageReason,
+        replySent: replyToSenderText !== null,
       });
       yield* store.updateMailboxTriage({
         id: message.id,
         triageAction: "forward",
         triageSummary: compactSummary,
-        triageReason: input.reason?.trim() || "Forwarded unmodified by Postbox.",
+        triageReason,
         deliveredAt: delivery.deliveredAt,
         deliveredRunId: delivery.deliveredRunId,
         compactSummary,
@@ -1012,6 +1350,13 @@ const make = Effect.gen(function* () {
         deliveredText,
         deliveryMethod: delivery.deliveryMethod,
         triageForkThreadId: forkThreadId,
+        status: "delivered",
+        deliveryMode: "passthrough",
+        senderTitle: fromLabel,
+        quotedSpans: [],
+        actions,
+        replyToSenderText,
+        deliveredMessageId: delivery.deliveredMessageId,
         incrementReAuditCount,
         updatedAt: now,
       });
@@ -1028,7 +1373,9 @@ const make = Effect.gen(function* () {
       };
       if (session !== undefined && session.messageId === message.id) {
         session.decisionResult = result;
+        session.livePreview = null;
       }
+      yield* notifyPostboxOwner(ownerThreadId);
       return result;
     }
 
@@ -1042,12 +1389,40 @@ const make = Effect.gen(function* () {
         });
       }
       const steer = input.steer ?? false;
+      const quotedSpans = (input.quotedSpans ?? [])
+        .map((span) => span.trim())
+        .filter((span) => span.length > 0);
+      const deliveryMode: PostboxMessageDeliveryMode =
+        quotedSpans.length > 0 ? "quoted" : "summary";
+      const displayBody = buildPostboxTrimDisplayBody({
+        trimmedSummary,
+        quotedSpans,
+      });
       const deliveredText = buildPostboxTrimText({
         messageId: message.id,
         fromLabel,
+        ...(fromLink === undefined ? {} : { fromLink }),
         subject: message.subject,
         trimmedSummary,
-        quotedSpans: input.quotedSpans,
+        quotedSpans,
+      });
+      const replyToSenderText = yield* maybeSendReplyToSender({
+        replyToSender: input.replyToSender,
+        fromThreadId: message.fromThreadId,
+        ownerThreadId,
+        messageId: message.id,
+      });
+      const postboxContext = buildPostboxDeliveryContext({
+        messageId: message.id,
+        postboxId: message.postboxId,
+        deliveryMode,
+        fromThreadId: message.fromThreadId,
+        fromLabel,
+        triageForkThreadId: forkThreadId,
+        subject: message.subject,
+        displayBody,
+        quotedSpans,
+        compactSummary,
       });
       const delivery = yield* deliverToRecipient({
         messageId: message.id,
@@ -1060,14 +1435,25 @@ const make = Effect.gen(function* () {
         subject: message.subject,
         compactSummary,
         deliveredText,
+        context: postboxContext,
         triageAction: "trim",
         steer,
+      });
+      const triageReason =
+        input.reason?.trim() || "Trimmed to essential summary and quotes by Postbox.";
+      const actions = yield* collectForkActions({
+        forkThreadId,
+        session: session?.messageId === message.id ? session : undefined,
+        decisionLabel:
+          deliveryMode === "quoted" ? "Delivered quoted excerpts" : "Delivered summary",
+        decisionDetail: triageReason,
+        replySent: replyToSenderText !== null,
       });
       yield* store.updateMailboxTriage({
         id: message.id,
         triageAction: "trim",
         triageSummary: trimmedSummary,
-        triageReason: input.reason?.trim() || "Trimmed to essential summary and quotes by Postbox.",
+        triageReason,
         deliveredAt: delivery.deliveredAt,
         deliveredRunId: delivery.deliveredRunId,
         compactSummary,
@@ -1075,6 +1461,13 @@ const make = Effect.gen(function* () {
         deliveredText,
         deliveryMethod: delivery.deliveryMethod,
         triageForkThreadId: forkThreadId,
+        status: "delivered",
+        deliveryMode,
+        senderTitle: fromLabel,
+        quotedSpans,
+        actions,
+        replyToSenderText,
+        deliveredMessageId: delivery.deliveredMessageId,
         incrementReAuditCount,
         updatedAt: now,
       });
@@ -1091,7 +1484,9 @@ const make = Effect.gen(function* () {
       };
       if (session !== undefined && session.messageId === message.id) {
         session.decisionResult = result;
+        session.livePreview = null;
       }
+      yield* notifyPostboxOwner(ownerThreadId);
       return result;
     }
 
@@ -1199,6 +1594,20 @@ const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(mapError("internal", "Could not dispatch escalation prompt")));
 
+      const replyToSenderText = yield* maybeSendReplyToSender({
+        replyToSender: input.replyToSender,
+        fromThreadId: message.fromThreadId,
+        ownerThreadId,
+        messageId: message.id,
+      });
+      const actions = yield* collectForkActions({
+        forkThreadId,
+        session: session?.messageId === message.id ? session : undefined,
+        decisionLabel: "Escalated to owner fork",
+        decisionDetail: escalationReason,
+        replySent: replyToSenderText !== null,
+      });
+
       yield* store.updateMailboxTriage({
         id: message.id,
         triageAction: "escalate",
@@ -1212,6 +1621,12 @@ const make = Effect.gen(function* () {
         deliveryMethod: "escalated",
         escalatedThreadId: escalationThreadId,
         triageForkThreadId: forkThreadId,
+        status: "escalated",
+        deliveryMode: "escalated",
+        senderTitle: fromLabel,
+        quotedSpans: [],
+        actions,
+        replyToSenderText,
         incrementReAuditCount,
         updatedAt: now,
       });
@@ -1230,7 +1645,9 @@ const make = Effect.gen(function* () {
       };
       if (session !== undefined && session.messageId === message.id) {
         session.decisionResult = result;
+        session.livePreview = null;
       }
+      yield* notifyPostboxOwner(ownerThreadId);
       return result;
     }
 
@@ -1271,11 +1688,29 @@ const make = Effect.gen(function* () {
         messageId: message.id,
         originalOwnerThreadLink,
         fromLabel,
+        ...(fromLink === undefined ? {} : { fromLink }),
         subject: message.subject,
         rawBody: message.rawBody,
         redirectReason,
       });
       const steer = input.steer ?? false;
+      const replyToSenderText = yield* maybeSendReplyToSender({
+        replyToSender: input.replyToSender,
+        fromThreadId: message.fromThreadId,
+        ownerThreadId,
+        messageId: message.id,
+      });
+      const postboxContext = buildPostboxDeliveryContext({
+        messageId: message.id,
+        postboxId: message.postboxId,
+        deliveryMode: "redirected",
+        fromThreadId: message.fromThreadId,
+        fromLabel,
+        triageForkThreadId: forkThreadId,
+        subject: message.subject,
+        displayBody: message.rawBody,
+        compactSummary,
+      });
       const delivery = yield* deliverToRecipient({
         messageId: message.id,
         postboxId: message.postboxId,
@@ -1287,9 +1722,17 @@ const make = Effect.gen(function* () {
         subject: message.subject,
         compactSummary,
         deliveredText: redirectedText,
+        context: postboxContext,
         triageAction: "redirect",
         steer,
         isRedirect: true,
+      });
+      const actions = yield* collectForkActions({
+        forkThreadId,
+        session: session?.messageId === message.id ? session : undefined,
+        decisionLabel: `Redirected to ${targetShell.title}`,
+        decisionDetail: redirectReason,
+        replySent: replyToSenderText !== null,
       });
 
       yield* store.updateMailboxTriage({
@@ -1305,6 +1748,13 @@ const make = Effect.gen(function* () {
         deliveryMethod: "redirected",
         redirectedToThreadId: input.targetThreadId,
         triageForkThreadId: forkThreadId,
+        status: "delivered",
+        deliveryMode: "redirected",
+        senderTitle: fromLabel,
+        quotedSpans: [],
+        actions,
+        replyToSenderText,
+        deliveredMessageId: delivery.deliveredMessageId,
         incrementReAuditCount,
         updatedAt: now,
       });
@@ -1322,12 +1772,29 @@ const make = Effect.gen(function* () {
       };
       if (session !== undefined && session.messageId === message.id) {
         session.decisionResult = result;
+        session.livePreview = null;
       }
+      yield* notifyPostboxOwner(ownerThreadId);
       return result;
     }
 
     // action === "withhold"
     const reason = input.reason?.trim() || "Archived in mailbox without disrupting the main agent.";
+    const replyToSenderText = yield* maybeSendReplyToSender({
+      replyToSender: input.replyToSender,
+      fromThreadId: message.fromThreadId,
+      ownerThreadId,
+      messageId: message.id,
+    });
+    const status: PostboxMessageStatus = replyToSenderText !== null ? "replied" : "held";
+    const deliveryMode: PostboxDeliveryMode = replyToSenderText !== null ? "replied" : "held";
+    const actions = yield* collectForkActions({
+      forkThreadId,
+      session: session?.messageId === message.id ? session : undefined,
+      decisionLabel: replyToSenderText !== null ? "Auto-replied to sender" : "Held in mailbox",
+      decisionDetail: reason,
+      replySent: replyToSenderText !== null,
+    });
     yield* store.updateMailboxTriage({
       id: message.id,
       triageAction: "withhold",
@@ -1340,6 +1807,12 @@ const make = Effect.gen(function* () {
       deliveredText: null,
       deliveryMethod: "withheld",
       triageForkThreadId: forkThreadId,
+      status,
+      deliveryMode,
+      senderTitle: fromLabel,
+      quotedSpans: [],
+      actions,
+      replyToSenderText,
       incrementReAuditCount,
       updatedAt: now,
     });
@@ -1356,7 +1829,9 @@ const make = Effect.gen(function* () {
     };
     if (session !== undefined && session.messageId === message.id) {
       session.decisionResult = result;
+      session.livePreview = null;
     }
+    yield* notifyPostboxOwner(ownerThreadId);
     return result;
   });
 
@@ -1463,7 +1938,7 @@ const make = Effect.gen(function* () {
                 title: TrimmedNonEmptyString.make(
                   `[Postbox Triage] ${input.message.id.slice(0, 8)}`,
                 ),
-                sideChat: true,
+                asSubagent: true,
                 createdBy: "system",
                 creationSource: "server",
               })
@@ -1492,6 +1967,14 @@ const make = Effect.gen(function* () {
         currentMailbox = prepared.mailbox;
         const activeKey = mailboxModelSelectionKey(prepared.activeSelection);
         const forkThreadId = prepared.forkThreadId;
+        const processingNow = yield* nowIsoEffect;
+
+        yield* store.markMailboxProcessing({
+          id: input.message.id,
+          triageForkThreadId: forkThreadId,
+          senderTitle: input.fromLabel,
+          now: processingNow,
+        });
 
         const session: ActiveTriageSession = {
           forkThreadId,
@@ -1511,11 +1994,20 @@ const make = Effect.gen(function* () {
             ? {}
             : { busyForkStrategy: input.busyForkStrategy }),
           ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
+          actionsById: new Map(),
+          livePreview: {
+            summary: `Reviewing message from ${input.fromLabel}…`,
+            activeToolLabel: null,
+            updatedAt: processingNow,
+          },
+          lastPreviewPublishMs: 0,
           summarySubmitted: input.isReAudit ? null : (input.message.compactSummary ?? null),
           decisionResult: null,
           selfClarified: false,
         };
         activeTriageSessionsByFork.set(forkThreadId, session);
+        activeTriageSessionsByMessage.set(input.message.id, session);
+        yield* notifyPostboxOwner(input.ownerShell.id);
 
         const triagePrompt = buildPostboxTriagePrompt({
           messageId: input.message.id,
@@ -1622,6 +2114,9 @@ const make = Effect.gen(function* () {
           Effect.ensuring(
             Effect.sync(() => {
               activeTriageSessionsByFork.delete(forkThreadId);
+              if (activeTriageSessionsByMessage.get(input.message.id) === session) {
+                activeTriageSessionsByMessage.delete(input.message.id);
+              }
               pinStore.clearPinnedAccount(forkThreadId);
               pinStore.forgetThread(forkThreadId);
             }),
@@ -1647,22 +2142,35 @@ const make = Effect.gen(function* () {
         // Safe fallback if the model finished all reminders without invoking an MCP triage tool.
         const fallbackSummary =
           session.summarySubmitted ?? "Incoming message archived by the postbox for later review.";
+        const fallbackReason =
+          "Postbox fork completed without choosing an explicit triage action; archived safely.";
+        const fallbackActions = yield* collectForkActions({
+          forkThreadId,
+          session,
+          decisionLabel: "Held in mailbox",
+          decisionDetail: fallbackReason,
+        });
         const now = yield* nowIsoEffect;
         const updatedMessage = yield* store.updateMailboxTriage({
           id: input.message.id,
           triageAction: "withhold",
           triageSummary: fallbackSummary,
-          triageReason:
-            "Postbox fork completed without choosing an explicit triage action; archived safely.",
+          triageReason: fallbackReason,
           deliveredAt: null,
           deliveredRunId: null,
           compactSummary: fallbackSummary,
           steered: false,
           deliveryMethod: "withheld",
           triageForkThreadId: forkThreadId,
+          status: "held",
+          deliveryMode: "held",
+          senderTitle: input.fromLabel,
+          quotedSpans: [],
+          actions: fallbackActions,
           incrementReAuditCount: input.isReAudit === true,
           updatedAt: now,
         });
+        yield* notifyPostboxOwner(input.ownerShell.id);
 
         return {
           message: updatedMessage,
@@ -1790,7 +2298,7 @@ const make = Effect.gen(function* () {
     const city = yield* store.getCityByThreadId(input.ownerThreadId);
     const postboxId = PostboxId.make(`postbox:${yield* newUuid}`);
     const baseThreadId = ThreadId.make(`postbox-base:${yield* newUuid}`);
-    const title = input.title ?? TrimmedNonEmptyString.make(`[Postbox] ${ownerShell.title}`);
+    const title = input.title ?? TrimmedNonEmptyString.make(VANILLA_POSTBOX_TITLE);
     const ownerThreadLink = yield* buildClickableThreadLink(
       ownerShell.id,
       ownerShell.title,
@@ -1892,6 +2400,7 @@ const make = Effect.gen(function* () {
       }
     }
 
+    yield* notifyPostboxOwner(input.ownerThreadId);
     return {
       mailbox,
       created: true,
@@ -2135,7 +2644,10 @@ const make = Effect.gen(function* () {
 
     for (const role of orderedRoles) {
       const spec = AGENT_CITY_ROLE_SPECS[role];
-      const threadId = ThreadId.make(`city-worker:${yield* newUuid}`);
+      const threadId =
+        role === "postbox"
+          ? ThreadId.make(`postbox-base:${yield* newUuid}`)
+          : ThreadId.make(`city-worker:${yield* newUuid}`);
       const commandId = CommandId.make(`city:create:${yield* newUuid}`);
       const parentRole = spec.defaultParent;
       const parentThreadId =
@@ -2143,7 +2655,8 @@ const make = Effect.gen(function* () {
           ? null
           : (threadIdByRole.get(parentRole) ?? threadIdByRole.get("main") ?? null);
       const rootThreadId = threadIdByRole.get("main") ?? threadId;
-      const title = `${spec.titlePrefix} ${input.name}`;
+      const title =
+        role === "postbox" ? VANILLA_POSTBOX_TITLE : `${spec.titlePrefix} ${input.name}`;
       const modelSelection =
         role === "postbox"
           ? postboxPlan.primary
@@ -2245,6 +2758,7 @@ const make = Effect.gen(function* () {
         enabled: true,
         now: nowIso,
       });
+      yield* notifyPostboxOwner(rootThreadId);
     }
 
     return created;
@@ -2360,18 +2874,35 @@ const make = Effect.gen(function* () {
       toThreadId: input.toThreadId,
       subject: input.subject ?? null,
       rawBody: input.body,
+      senderTitle: fromLabel,
       attemptedSteer,
       compactSummary: validatedInitialSummary,
       createdAt,
     });
+    const fromLink =
+      input.fromThreadId !== undefined && input.fromThreadId !== null
+        ? yield* buildClickableThreadLink(input.fromThreadId, fromLabel, options?.environmentId)
+        : undefined;
 
     // Direct delivery when triage is explicitly bypassed (e.g. escalation fork sending back to main).
     if (input.bypassTriage === true) {
       const deliveredText = buildPostboxForwardText({
         messageId,
         fromLabel,
+        ...(fromLink === undefined ? {} : { fromLink }),
         subject: input.subject ?? null,
         rawBody: input.body,
+      });
+      const postboxContext = buildPostboxDeliveryContext({
+        messageId,
+        postboxId,
+        deliveryMode: "passthrough",
+        fromThreadId: input.fromThreadId ?? null,
+        fromLabel,
+        triageForkThreadId: null,
+        subject: input.subject ?? null,
+        displayBody: input.body,
+        compactSummary: validatedInitialSummary,
       });
       const delivery = yield* deliverToRecipient({
         messageId,
@@ -2384,6 +2915,7 @@ const make = Effect.gen(function* () {
         subject: input.subject ?? null,
         compactSummary: validatedInitialSummary,
         deliveredText,
+        context: postboxContext,
         triageAction: "forward",
         steer: attemptedSteer,
       });
@@ -2398,8 +2930,22 @@ const make = Effect.gen(function* () {
         steered: attemptedSteer,
         deliveredText,
         deliveryMethod: delivery.deliveryMethod,
+        status: "delivered",
+        deliveryMode: "passthrough",
+        senderTitle: fromLabel,
+        quotedSpans: [],
+        actions: [
+          {
+            kind: "decision",
+            label: "Forwarded full message",
+            detail: "Bypassed postbox triage as requested.",
+            status: "completed",
+          },
+        ],
+        deliveredMessageId: delivery.deliveredMessageId,
         updatedAt: delivery.deliveredAt,
       });
+      yield* notifyPostboxOwner(input.toThreadId);
       return {
         message: updated,
         delivered: delivery.delivered,
@@ -2483,6 +3029,7 @@ const make = Effect.gen(function* () {
     let delivered = false;
     let deliveredAt: IsoDateTime | null = null;
     let deliveredRunId: RunId | null = null;
+    let deliveredMessageId: MessageId | null = null;
     let deliveryMethod: MailboxDeliveryMethod | null = null;
     let deliveredText: string | null = null;
     const isUrgent = triage.action === "urgent" || attemptedSteer;
@@ -2492,8 +3039,20 @@ const make = Effect.gen(function* () {
         messageId,
         action: triage.action,
         fromLabel,
+        ...(fromLink === undefined ? {} : { fromLink }),
         subject: input.subject ?? null,
         summary: triage.summary,
+      });
+      const postboxContext = buildPostboxDeliveryContext({
+        messageId,
+        postboxId,
+        deliveryMode: "summary",
+        fromThreadId: input.fromThreadId ?? null,
+        fromLabel,
+        triageForkThreadId: legacyTriageForkThreadId,
+        subject: input.subject ?? null,
+        displayBody: triage.summary.trim(),
+        compactSummary: validatedInitialSummary ?? triage.summary.trim(),
       });
       const delivery = yield* deliverToRecipient({
         messageId,
@@ -2506,12 +3065,14 @@ const make = Effect.gen(function* () {
         subject: input.subject ?? null,
         compactSummary: validatedInitialSummary,
         deliveredText,
+        context: postboxContext,
         triageAction: triage.action,
         steer: isUrgent,
       });
       delivered = delivery.delivered;
       deliveredAt = delivery.deliveredAt;
       deliveredRunId = delivery.deliveredRunId;
+      deliveredMessageId = delivery.deliveredMessageId;
       deliveryMethod = delivery.deliveryMethod;
     } else {
       deliveryMethod = "withheld";
@@ -2529,8 +3090,26 @@ const make = Effect.gen(function* () {
       deliveredText,
       deliveryMethod,
       triageForkThreadId: legacyTriageForkThreadId,
+      status: delivered ? "delivered" : triage.action === "drop" ? "dismissed" : "held",
+      deliveryMode: delivered ? "summary" : triage.action === "drop" ? "dismissed" : "held",
+      senderTitle: fromLabel,
+      quotedSpans: [],
+      actions: [
+        {
+          kind: "decision",
+          label: delivered
+            ? "Delivered summary"
+            : triage.action === "drop"
+              ? "Dismissed message"
+              : "Held in mailbox",
+          detail: triage.reason,
+          status: "completed",
+        },
+      ],
+      deliveredMessageId,
       updatedAt: deliveredAt ?? createdAt,
     });
+    yield* notifyPostboxOwner(input.toThreadId);
     const [updatedWithLink] = yield* attachTriageForkLinks([updated], options?.environmentId);
 
     return {
@@ -2640,6 +3219,123 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const getPostboxState: AgentCityServiceShape["getPostboxState"] = Effect.fn(
+    "AgentCityService.getPostboxState",
+  )(function* (input) {
+    const mailbox = yield* store.getMailboxByOwnerThreadId(input.ownerThreadId);
+    const route = mailbox === null ? yield* store.findRouteForRecipient(input.ownerThreadId) : null;
+    const postboxId = mailbox?.postboxId ?? route?.postboxId ?? null;
+    const baseThreadId = mailbox?.baseThreadId ?? route?.baseThreadId ?? null;
+    const hasPostbox = mailbox !== null || baseThreadId !== null;
+    const now = yield* nowIsoEffect;
+
+    if (!hasPostbox) {
+      return {
+        ownerThreadId: input.ownerThreadId,
+        hasPostbox: false,
+        postboxId: null,
+        baseThreadId: null,
+        enabled: false,
+        processingCount: NonNegativeInt.make(0),
+        totalCount: NonNegativeInt.make(0),
+        items: [],
+        updatedAt: now,
+      };
+    }
+
+    const rawMessages = yield* store.listMailboxMessages({
+      ...(postboxId === null ? { toThreadId: input.ownerThreadId } : { postboxId }),
+      limit: input.limit ?? 100,
+    });
+
+    const missingSenderTitleIds = Array.from(
+      new Set(
+        rawMessages.flatMap((message) =>
+          message.fromThreadId !== null && !message.senderTitle ? [message.fromThreadId] : [],
+        ),
+      ),
+    );
+    const resolvedTitles =
+      missingSenderTitleIds.length > 0 && typeof threads.getThreadTitles === "function"
+        ? yield* threads
+            .getThreadTitles(missingSenderTitleIds)
+            .pipe(Effect.orElseSucceed(() => ({}) as Record<ThreadId, string>))
+        : ({} as Record<ThreadId, string>);
+
+    const items: PostboxMailItem[] = rawMessages.map((message) => {
+      const activeSession = activeTriageSessionsByMessage.get(message.id);
+      const isLiveProcessing = activeSession !== undefined && activeSession.decisionResult === null;
+      const status: PostboxMessageStatus = isLiveProcessing
+        ? "processing"
+        : (message.status ?? (message.triageAction === null ? "processing" : "delivered"));
+      const liveActions =
+        isLiveProcessing && activeSession.actionsById.size > 0
+          ? Array.from(activeSession.actionsById.values())
+          : (message.actions ?? []);
+      const senderTitle =
+        message.senderTitle ??
+        activeSession?.fromLabel ??
+        message.externalSource ??
+        (message.fromThreadId !== null ? resolvedTitles[message.fromThreadId] : undefined) ??
+        message.fromThreadId ??
+        "Agent";
+
+      return {
+        id: message.id,
+        postboxId: message.postboxId,
+        ownerThreadId: message.toThreadId,
+        fromThreadId: message.fromThreadId,
+        senderTitle,
+        externalSource: message.externalSource ?? null,
+        subject: message.subject,
+        rawBody: message.rawBody,
+        status,
+        deliveryMode: isLiveProcessing ? null : (message.deliveryMode ?? null),
+        triageAction: message.triageAction,
+        triageReason: message.triageReason,
+        compactSummary: message.compactSummary ?? message.triageSummary,
+        forwardedBody: message.deliveredText ?? null,
+        quotedSpans: [...(message.quotedSpans ?? [])],
+        replyToSenderText: message.replyToSenderText ?? null,
+        actions: [...liveActions],
+        triageForkThreadId: activeSession?.forkThreadId ?? message.triageForkThreadId ?? null,
+        escalationThreadId: message.escalatedThreadId ?? null,
+        redirectedToThreadId: message.redirectedToThreadId ?? null,
+        deliveredMessageId: message.deliveredMessageId ?? null,
+        steered: message.steered ?? null,
+        livePreview: isLiveProcessing ? activeSession.livePreview : null,
+        createdAt: message.createdAt,
+        deliveredAt: message.deliveredAt,
+        updatedAt: message.updatedAt ?? message.createdAt,
+      };
+    });
+
+    const processingCount = items.filter((item) => item.status === "processing").length;
+    return {
+      ownerThreadId: input.ownerThreadId,
+      hasPostbox: true,
+      postboxId,
+      baseThreadId,
+      enabled: mailbox?.enabled ?? route?.enabled ?? true,
+      processingCount: NonNegativeInt.make(processingCount),
+      totalCount: NonNegativeInt.make(items.length),
+      items,
+      updatedAt: items[0]?.updatedAt ?? mailbox?.updatedAt ?? now,
+    };
+  });
+
+  const subscribePostboxState: AgentCityServiceShape["subscribePostboxState"] = (input) =>
+    Stream.concat(
+      Stream.fromEffect(getPostboxState(input)),
+      Stream.fromPubSub(postboxStatePubSub).pipe(
+        Stream.filter((changedOwnerThreadId) => changedOwnerThreadId === input.ownerThreadId),
+        Stream.mapEffect(() => getPostboxState(input)),
+      ),
+    );
+
+  const listPostboxBaseThreadMap: AgentCityServiceShape["listPostboxBaseThreadMap"] = () =>
+    store.listPostboxBaseThreadMap();
+
   return AgentCityService.of({
     createCity,
     getCity,
@@ -2655,6 +3351,10 @@ const make = Effect.gen(function* () {
     searchMailboxMessages,
     receiveMailboxMessages,
     routeUserMessage,
+    getPostboxState,
+    subscribePostboxState,
+    listPostboxBaseThreadMap,
+    observeTriageTurnItem,
   });
 });
 

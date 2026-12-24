@@ -310,6 +310,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.workspaceProfilesSetThreadVisibility]: "workspaceProfiles",
   [WS_METHODS.workspaceProfilesListThreadStates]: "workspaceProfiles",
   [WS_METHODS.workspaceProfilesSubscribeThreadStates]: "workspaceProfiles",
+  [WS_METHODS.agentCityPostboxGetState]: "agentCity",
+  [WS_METHODS.agentCityPostboxSubscribe]: "agentCity",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 const RPC_SPAN_PREFIX = "ws.rpc";

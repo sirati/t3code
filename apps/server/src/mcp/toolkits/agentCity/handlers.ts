@@ -344,6 +344,7 @@ export const layerMailboxTools = McpToolAccess.toLayer(AgentCityMailboxToolkit, 
             ? {}
             : { unclearInstructionRef: input.unclearInstructionRef }),
           ...(input.reason === undefined ? {} : { reason: input.reason }),
+          ...(input.replyToSender === undefined ? {} : { replyToSender: input.replyToSender }),
           ...(input.busyForkStrategy === undefined
             ? {}
             : { busyForkStrategy: input.busyForkStrategy }),

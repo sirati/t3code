@@ -8041,6 +8041,20 @@
   "87bf9917a9349f91": [["hours"], " h ", ["minutes"], " min"],
   "16fdda75ed209332": "L’environnement n’a pas de session.",
   "73697a9ce78c8797": "L’environnement source n’est pas connecté.",
+  "8d716e8197d3250e": "Résumé",
+  "271a28a11cbd06f1": "Cité",
+  "5b02a4c0121d41a6": "Transmission intégrale",
+  "d8758957cb098f0d": "Escaladé",
+  "65976880d4e92766": "Réponse automatique",
+  "5adff87de14fc09f": "Retenu",
+  "f60f4ac2a07a3ab4": "Redirigé",
+  "25a48c0f9fa06098": "Ignoré",
+  "74fac7764b9c2c47": "Traitement",
+  "0ff95a3635f1bf8f": "Transmis",
+  "b0ae76162f260c5f": "Escaladé",
+  "bc66e8b2ca2ef064": "Répondu",
+  "847ef44efef88961": "Retenu",
+  "f66bf5f9f4c9c055": "Ignoré",
   "a4737907fab5726a": "Le dossier des fils sans projet n’est pas encore arrivé sur cet appareil. Réessayez.",
   "c4b7304c1507325a": [
     [
@@ -13175,6 +13189,22 @@
   "14e81fc5c0d311d9": "Réduire la saisie demandée",
   "d6b5637818cf8693": "Sélectionnez toutes les réponses qui s’appliquent",
   "545e67cafc32dc6b": "Cette connexion ne peut pas envoyer de réponses.",
+  "294866b8cbd89ef5": "Ouvrir le fork de triage Postbox",
+  "1691b541b9c24445": "L’agent de triage Postbox examine ce message…",
+  "63378c6a7e8a04a0": "Fork",
+  "b1104fef49836387": "Traité par Postbox",
+  "a9c066cef5fcce4c": "Postbox a escaladé depuis",
+  "36151ddfccbb65e9": "Ouvrir le fil d’escalade",
+  "d1b3fe1e2a072580": [
+    "Message reçu de ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " : traitement en cours"
+  ],
+  "7a67e61edaf6c666": "De",
+  "c07ed55a2ab9ad12": "Ouvrir le fork de triage",
   "24072b0c95f5549b": [
     "Clonage de ",
     {
@@ -13312,6 +13342,7 @@
   "f174b5d3c91658f9": "Le fil est déplacé avec sa conversation et son code, y compris les commits non poussés et les modifications non commitées. Cette copie passe en lecture seule.",
   "a87c05459518cd4a": "Un message attend encore d’être envoyé depuis cet appareil. Envoyez-le ou supprimez-le d’abord.",
   "7fa8a4d836b4d075": "Cette machine n’a aucune machine associée. Associez-en une dans les Paramètres de l’app de bureau ou du web.",
+  "c21e35e0d39e40eb": "Agent boîte aux lettres",
   "195408eb265c7db4": "Fermer les fichiers",
   "895fa5806e9d7771": ["Audio · ", ["size"]],
   "b25c8e5689b78802": "Audio",
@@ -13329,6 +13360,36 @@
   "5576fbfe6ee82d77": "Chargement des fils…",
   "234faf7d865dd9e7": "Impossible de rechercher dans les messages des fils",
   "de4527462589ccca": ["Aucun fil dans ", ["project"]],
+  "0e102cf061908c6c": "Ouvrir le fork de triage",
+  "9ec33de9150d1c53": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " en cours"],
+        "other": [["count"], " en cours"]
+      }
+    ]
+  ],
+  "555b6cd70adc9a09": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " message"],
+        "other": [["count"], " messages"]
+      }
+    ]
+  ],
+  "b4f2c211859787f5": "Détails du traitement",
+  "c5d1771a84191f08": "Décision",
+  "9b5a40c9d69ae5b6": "Envoyé à l’agent",
+  "e7084b0e90a560cb": "Réponse envoyée à l’expéditeur",
+  "4438b0c263d55906": "Actions effectuées",
+  "5f08ad8d878fec27": "Ouvrir l’escalade",
+  "63a0ed09fa804199": "Ouvrir le fil redirigé",
+  "a8a01b8a08fd9401": "Aucun message reçu",
+  "3be71694b48d9b4d": "Les messages entrants entre agents traités par cette boîte apparaissent ici un par un.",
   "660cc8dae49b790d": "Impossible d’envoyer le message en file d’attente",
   "5d10a3131a8d5949": "Automatisation",
   "4fb2612d7b539d95": "Impossible de reprendre la file d’attente",

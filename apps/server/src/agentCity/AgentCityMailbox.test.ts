@@ -5,12 +5,17 @@ import {
   ContextTransferId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  MailboxMessageId,
   MessageId,
   type ModelSelection,
+  NodeId,
+  type OrchestrationMessageContext,
   type OrchestrationV2Actor,
   type OrchestrationV2AppThread,
   type OrchestrationV2CreationSource,
   type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
+  type PostboxThreadState,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -40,6 +45,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentCityService from "./AgentCityService.ts";
 import * as AgentCityStore from "./AgentCityStore.ts";
+import * as PostboxVanillaProjection from "./PostboxVanillaProjection.ts";
 import { type BusyThreadForkInput, MailboxBusyThreadForkHook } from "./MailboxForkHook.ts";
 import * as ThreadCompactService from "./ThreadCompactService.ts";
 
@@ -74,6 +80,7 @@ interface RecordedSend {
   readonly text: string;
   readonly mode: string;
   readonly runId: RunId;
+  readonly context?: OrchestrationMessageContext | undefined;
 }
 
 interface RecordedDispatch {
@@ -278,6 +285,7 @@ function makeMailboxTestHarness(options?: {
               targetThreadId: targetId,
               ...(typeof command.title === "string" ? { title: command.title } : {}),
               ...(command.sideChat === true ? { sideChat: true } : {}),
+              ...(command.asSubagent === true ? { asSubagent: true } : {}),
               createdBy: (command.createdBy as OrchestrationV2Actor | undefined) ?? "system",
               creationSource:
                 (command.creationSource as OrchestrationV2CreationSource | undefined) ?? "server",
@@ -323,11 +331,18 @@ function makeMailboxTestHarness(options?: {
       readonly threadId: ThreadId;
       readonly text: string;
       readonly mode: string;
+      readonly context?: OrchestrationMessageContext | undefined;
     }) =>
       Effect.gen(function* () {
         runSeq += 1;
         const id = RunId.make(`run:${runSeq}`);
-        sent.push({ threadId: input.threadId, text: input.text, mode: input.mode, runId: id });
+        sent.push({
+          threadId: input.threadId,
+          text: input.text,
+          mode: input.mode,
+          runId: id,
+          ...(input.context === undefined ? {} : { context: input.context }),
+        });
         const shell = shells.get(input.threadId)!;
         shell.latestRunId = id;
         shell.lastError = null;
@@ -820,7 +835,10 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
             { environmentId: EnvironmentId.make("env:prod") },
           );
           expect(trimRes.message.triageAction).toBe("trim");
-          expect(trimRes.message.deliveredText).toContain("[Postbox Trimmed");
+          expect(trimRes.message.deliveredText).toContain("sent by deploy-bot, handled by Postbox");
+          expect(trimRes.message.deliveredText?.toLowerCase()).not.toContain(
+            "sent by the postbox agent",
+          );
           expect(trimRes.message.deliveredText).toContain(
             "> Should we auto-rollback if health checks fail?",
           );
@@ -1142,9 +1160,8 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
           expect(pinnedOnFork).toBe("acct-postbox-1");
           expect(triageForkShell?.lineage).toEqual({
             parentThreadId: setup.mailbox.baseThreadId,
-            relationshipToParent: "fork",
+            relationshipToParent: "subagent",
             rootThreadId: ownerThread,
-            sideChat: true,
           });
 
           // `t3_mailbox_instruct` (`additional_instructions` and `re_audit_mail`) continue working.
@@ -1196,6 +1213,255 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
             postboxId: setup.mailbox.postboxId,
           });
           expect(messagesAfter).toHaveLength(messagesBefore.length);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "enforces sub-agent postbox lineage, vanilla [postbox] projection, rich delivery metadata, and live processing state",
+    () =>
+      Effect.gen(function* () {
+        let mode: "summary" | "quoted" | "passthrough" | "escalate" = "quoted";
+        let observedProcessingState: PostboxThreadState | null = null;
+        let activeForkThreadId: ThreadId | null = null;
+
+        const harness = makeMailboxTestHarness({
+          onSend: ({ threadId, text, service }) =>
+            Effect.gen(function* () {
+              if (!threadId.startsWith("postbox-triage:")) return;
+              activeForkThreadId = threadId;
+              const match = text.match(/messageId:\s*([0-9a-f-]+)/i);
+              if (!match?.[1]) return;
+              const messageId = MailboxMessageId.make(match[1]);
+              const svc = service();
+
+              // Simulate live triage tool call while processing.
+              const nowUtc = DateTime.makeUnsafe("2026-12-24T12:00:00.000Z");
+              const toolItem: OrchestrationV2TurnItem = {
+                id: NodeId.make("item-tool-1"),
+                threadId,
+                runId: RunId.make("run:triage-live"),
+                attemptId: null,
+                ordinal: 1,
+                type: "dynamic_tool",
+                status: "running",
+                startedAt: nowUtc,
+                completedAt: null,
+                updatedAt: nowUtc,
+                toolName: "git_diff",
+                title: "Inspecting changed files",
+                input: null,
+                output: null,
+              } as unknown as OrchestrationV2TurnItem;
+              yield* svc.observeTriageTurnItem(threadId, toolItem);
+              observedProcessingState = yield* svc.getPostboxState({
+                ownerThreadId: subAgentThread,
+              });
+
+              if (mode === "summary") {
+                yield* svc.executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  messageId,
+                  action: "trim",
+                  compactSummary: "Release build green.",
+                  trimmedSummary: "Build passed all checks and is ready to merge.",
+                  reason: "Condensed verbose CI output.",
+                  replyToSender: "Thanks, forwarded the summary.",
+                });
+                return;
+              }
+              if (mode === "quoted") {
+                yield* svc.executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  messageId,
+                  action: "trim",
+                  compactSummary: "Question on retry policy.",
+                  trimmedSummary: "Sender asked about retry backoff.",
+                  quotedSpans: ["Should retries back off exponentially up to 30s?"],
+                  reason: "Kept only the exact question quote.",
+                });
+                return;
+              }
+              if (mode === "passthrough") {
+                yield* svc.executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  messageId,
+                  action: "forward",
+                  compactSummary: "Full incident handoff.",
+                  reason: "Every detail matters verbatim.",
+                });
+                return;
+              }
+              yield* svc.executeMailboxTriageAction({
+                callerThreadId: threadId,
+                messageId,
+                action: "escalate",
+                compactSummary: "Needs architecture decision.",
+                escalationReason: "Schema change requires owner judgment.",
+              });
+            }),
+        });
+
+        const rootThread = ThreadId.make("thread:main-root");
+        const subAgentThread = ThreadId.make("thread:child-subagent");
+        const senderThread = ThreadId.make("thread:peer-sender");
+        harness.registerThread({ id: rootThread, title: "Main Root" });
+        harness.registerThread({ id: subAgentThread, title: "Feature Subagent" });
+        const subShell = harness.shells.get(subAgentThread)!;
+        subShell.lineage = {
+          parentThreadId: rootThread,
+          relationshipToParent: "subagent",
+          rootThreadId: rootThread,
+        };
+        harness.registerThread({ id: senderThread, title: "QA Agent" });
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentCityService.AgentCityService;
+          harness.setCapturedService(svc);
+
+          // Sub-agent starts its OWN postbox.
+          const setup = yield* svc.setupMailbox(
+            { ownerThreadId: subAgentThread },
+            { environmentId: EnvironmentId.make("env:local") },
+          );
+          const postboxBaseId = setup.mailbox.baseThreadId;
+          const postboxBaseShell = harness.shells.get(postboxBaseId)!;
+
+          // Lineage: postbox base is a direct child sub-agent of Feature Subagent (NOT Main Root).
+          expect(postboxBaseShell.title).toBe("[postbox]");
+          expect(postboxBaseShell.lineage.parentThreadId).toBe(subAgentThread);
+          expect(postboxBaseShell.lineage.relationshipToParent).toBe("subagent");
+          expect(postboxBaseShell.lineage.rootThreadId).toBe(rootThread);
+
+          // 1. Quoted delivery + live processing preview observation
+          mode = "quoted";
+          const quotedRes = yield* svc.sendThroughPostbox(
+            {
+              fromThreadId: senderThread,
+              toThreadId: subAgentThread,
+              subject: "Retry policy",
+              body: "Long logs...\nShould retries back off exponentially up to 30s?",
+            },
+            { environmentId: EnvironmentId.make("env:local") },
+          );
+          const procState = observedProcessingState as PostboxThreadState | null;
+          expect(procState?.hasPostbox).toBe(true);
+          expect(procState?.processingCount).toBe(1);
+          expect(procState?.items[0]?.status).toBe("processing");
+          expect(procState?.items[0]?.livePreview?.activeToolLabel).toBe("git_diff");
+          expect(procState?.items[0]?.livePreview?.summary).toContain("Calling git_diff");
+
+          // Triage fork is a sub-agent of [postbox] (sub-sub-agent of Feature Subagent).
+          const triageForkId = activeForkThreadId!;
+          const triageShell = harness.shells.get(triageForkId)!;
+          expect(triageShell.lineage.parentThreadId).toBe(postboxBaseId);
+          expect(triageShell.lineage.relationshipToParent).toBe("subagent");
+          expect(triageShell.lineage.sideChat).toBeUndefined();
+
+          // Vanilla projection rules:
+          const postboxBaseToOwner = yield* svc.listPostboxBaseThreadMap();
+          const allShells = [...harness.shells.values()] as unknown as ReadonlyArray<
+            Parameters<
+              typeof PostboxVanillaProjection.projectShellsForVanillaPostbox
+            >[0]["shells"][number]
+          >;
+
+          // (a) Global shell snapshot hides sub-agent's [postbox] AND all triage forks!
+          const globalVanilla = PostboxVanillaProjection.projectShellsForVanillaPostbox({
+            shells: allShells,
+            baseThreads: postboxBaseToOwner,
+          });
+          expect(globalVanilla.map((s) => s.id)).not.toContain(postboxBaseId);
+          expect(globalVanilla.map((s) => s.id)).not.toContain(triageForkId);
+
+          // (b) Entering Main Root family MUST NOT show Feature Subagent's [postbox] or triage forks!
+          const rootFamilyVanilla = PostboxVanillaProjection.projectShellsForVanillaPostbox({
+            shells: allShells,
+            baseThreads: postboxBaseToOwner,
+            requestedFamilyThreadId: rootThread,
+          });
+          expect(rootFamilyVanilla.map((s) => s.id)).not.toContain(postboxBaseId);
+          expect(rootFamilyVanilla.map((s) => s.id)).not.toContain(triageForkId);
+
+          // (c) Entering Feature Subagent family DOES show its [postbox] named strictly "[postbox]",
+          //     and STILL hides triage forks until entering [postbox]!
+          const subFamilyVanilla = PostboxVanillaProjection.projectShellsForVanillaPostbox({
+            shells: allShells,
+            baseThreads: postboxBaseToOwner,
+            requestedFamilyThreadId: subAgentThread,
+          });
+          const projectedPostbox = subFamilyVanilla.find((s) => s.id === postboxBaseId);
+          expect(projectedPostbox?.title).toBe("[postbox]");
+          expect(subFamilyVanilla.map((s) => s.id)).not.toContain(triageForkId);
+
+          // (d) Entering [postbox] family DOES show its triage forks!
+          const postboxFamilyVanilla = PostboxVanillaProjection.projectShellsForVanillaPostbox({
+            shells: allShells,
+            baseThreads: postboxBaseToOwner,
+            requestedFamilyThreadId: postboxBaseId,
+          });
+          expect(postboxFamilyVanilla.map((s) => s.id)).toContain(triageForkId);
+
+          // Vanilla attribution text & structured context.postbox:
+          const quotedSent = harness.sent.find(
+            (entry) => entry.threadId === subAgentThread && entry.text.includes("QA Agent"),
+          );
+          expect(quotedSent?.text).toContain(
+            `sent by [QA Agent](t3-thread://v2/env:local/${senderThread}), handled by Postbox`,
+          );
+          expect(quotedSent?.text.toLowerCase()).not.toContain("sent by the postbox agent");
+          expect(quotedSent?.context?.postbox).toMatchObject({
+            messageId: quotedRes.message.id,
+            deliveryMode: "quoted",
+            senderThreadId: senderThread,
+            senderLabel: "QA Agent",
+            triageForkThreadId: triageForkId,
+            quotedSpans: ["Should retries back off exponentially up to 30s?"],
+          });
+
+          // Vanilla projection strips context.postbox while keeping vanilla text intact.
+          const strippedContext = PostboxVanillaProjection.withoutPostboxMessageContext(
+            quotedSent?.context,
+          );
+          expect(strippedContext?.postbox).toBeUndefined();
+
+          // 2. Summary (with replyToSender) & 3. Full pass-through & 4. Escalation
+          mode = "summary";
+          const summaryRes = yield* svc.sendThroughPostbox(
+            { fromThreadId: senderThread, toThreadId: subAgentThread, body: "CI logs..." },
+            { environmentId: EnvironmentId.make("env:local") },
+          );
+          expect(summaryRes.message.deliveryMode).toBe("summary");
+          expect(summaryRes.message.replyToSenderText).toBe("Thanks, forwarded the summary.");
+
+          mode = "passthrough";
+          const passthroughRes = yield* svc.sendThroughPostbox(
+            { fromThreadId: senderThread, toThreadId: subAgentThread, body: "Verbatim handoff." },
+            { environmentId: EnvironmentId.make("env:local") },
+          );
+          expect(passthroughRes.message.deliveryMode).toBe("passthrough");
+
+          mode = "escalate";
+          const escalateRes = yield* svc.sendThroughPostbox(
+            { fromThreadId: senderThread, toThreadId: subAgentThread, body: "Migrate DB?" },
+            { environmentId: EnvironmentId.make("env:local") },
+          );
+          expect(escalateRes.message.status).toBe("escalated");
+          expect(escalateRes.message.deliveryMode).toBe("escalated");
+          expect(escalateRes.message.escalatedThreadId).not.toBeNull();
+
+          // Post-processing state has 0 processing items and all 4 items with actions & metadata.
+          const finalState = yield* svc.getPostboxState({ ownerThreadId: subAgentThread });
+          expect(finalState.hasPostbox).toBe(true);
+          expect(finalState.baseThreadId).toBe(postboxBaseId);
+          expect(finalState.processingCount).toBe(0);
+          expect(finalState.totalCount).toBe(4);
+          expect(
+            finalState.items.find((item) => item.id === summaryRes.message.id)?.actions.length,
+          ).toBeGreaterThan(0);
+          expect(
+            finalState.items.find((item) => item.id === escalateRes.message.id)?.escalationThreadId,
+          ).toBe(escalateRes.message.escalatedThreadId);
         }).pipe(Effect.provide(harness.layer));
       }),
   );

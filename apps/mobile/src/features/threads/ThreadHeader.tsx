@@ -60,6 +60,12 @@ export function ThreadHeader(props: {
   readonly cwd: string | null;
   readonly inspectorMode: ThreadInspectorMode | null;
   readonly onOpenFilesInspector: () => void;
+  readonly postbox?: {
+    readonly hasPostbox: boolean;
+    readonly processingCount: number;
+    readonly totalCount: number;
+    readonly onOpen: () => void;
+  } | null;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -180,7 +186,17 @@ export function ThreadHeader(props: {
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
+  const postboxVisible = props.inspectorMode === "postbox" && panes.auxiliaryPaneVisible;
   const actions: AppBarAction[] = [];
+  if (props.postbox?.hasPostbox) {
+    actions.push({
+      accessibilityLabel: gt`Mailbox agent`,
+      icon: props.postbox.processingCount > 0 ? "envelope.badge" : "envelope",
+      selected: postboxVisible,
+      separateBackground: false,
+      onPress: postboxVisible ? toggleAuxiliaryPane : props.postbox.onOpen,
+    });
+  }
   if (props.hasThreadCwd) {
     actions.push({
       accessibilityLabel: filesVisible ? gt`Close files` : gt`Open files`,

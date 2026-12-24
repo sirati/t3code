@@ -137,7 +137,7 @@ export const AGENT_CITY_ROLE_SPECS: Readonly<Record<AgentCityRole, AgentCityRole
   postbox: {
     role: "postbox",
     shortLabel: "Postbox",
-    titlePrefix: "[Postbox]",
+    titlePrefix: "[postbox]",
     defaultParent: "main",
     usesTriageModel: true,
     description:
@@ -181,18 +181,25 @@ export function buildForkHandoffPrelude(input: {
   ].join(" ");
 }
 
+export function buildPostboxAttributionLine(senderDisplay: string): string {
+  return `sent by ${senderDisplay}, handled by Postbox`;
+}
+
 export function buildPostboxDeliveredText(input: {
   readonly messageId: string;
   readonly action: "urgent" | "digest";
   readonly fromLabel: string;
+  readonly fromLink?: string | undefined;
   readonly subject: string | null;
   readonly summary: string;
 }): string {
-  const tag = input.action === "urgent" ? "Postbox URGENT" : "Postbox Digest";
-  const subjectPart = input.subject ? ` | subject: ${input.subject}` : "";
+  const senderDisplay = input.fromLink ?? input.fromLabel;
+  const subjectLine = input.subject ? `Subject: ${input.subject}\n\n` : "";
   return [
-    `[${tag} | from: ${input.fromLabel}${subjectPart} | ref: ${input.messageId}]`,
-    input.summary.trim(),
+    buildPostboxAttributionLine(senderDisplay),
+    "",
+    `${subjectLine}${input.summary.trim()}`,
+    "",
     `(Call t3_mailbox with action "read" and messageId "${input.messageId}" if you need the full original message.)`,
   ].join("\n");
 }
@@ -308,24 +315,21 @@ export function buildPostboxTriagePrompt(input: {
 export function buildPostboxForwardText(input: {
   readonly messageId: string;
   readonly fromLabel: string;
+  readonly fromLink?: string | undefined;
   readonly subject: string | null;
   readonly rawBody: string;
 }): string {
-  const subjectPart = input.subject ? ` | subject: ${input.subject}` : "";
-  return [
-    `[Postbox Forwarded | from: ${input.fromLabel}${subjectPart} | ref: ${input.messageId}]`,
-    input.rawBody,
-  ].join("\n");
+  const senderDisplay = input.fromLink ?? input.fromLabel;
+  const subjectLine = input.subject ? `Subject: ${input.subject}\n\n` : "";
+  return [buildPostboxAttributionLine(senderDisplay), "", `${subjectLine}${input.rawBody}`].join(
+    "\n",
+  );
 }
 
-export function buildPostboxTrimText(input: {
-  readonly messageId: string;
-  readonly fromLabel: string;
-  readonly subject: string | null;
+export function buildPostboxTrimDisplayBody(input: {
   readonly trimmedSummary: string;
   readonly quotedSpans?: ReadonlyArray<string> | undefined;
 }): string {
-  const subjectPart = input.subject ? ` | subject: ${input.subject}` : "";
   const quotes = (input.quotedSpans ?? [])
     .map((span) => span.trim())
     .filter((span) => span.length > 0);
@@ -333,7 +337,6 @@ export function buildPostboxTrimText(input: {
     quotes.length > 0
       ? [
           "",
-          "Quoted excerpts from original:",
           ...quotes.map((span) =>
             span
               .split(/\r?\n/)
@@ -342,13 +345,31 @@ export function buildPostboxTrimText(input: {
           ),
         ].join("\n")
       : "";
+  return [input.trimmedSummary.trim(), quoteSection].filter(Boolean).join("\n");
+}
+
+export function buildPostboxTrimText(input: {
+  readonly messageId: string;
+  readonly fromLabel: string;
+  readonly fromLink?: string | undefined;
+  readonly subject: string | null;
+  readonly trimmedSummary: string;
+  readonly quotedSpans?: ReadonlyArray<string> | undefined;
+}): string {
+  const senderDisplay = input.fromLink ?? input.fromLabel;
+  const subjectLine = input.subject ? `Subject: ${input.subject}\n\n` : "";
+  const body = buildPostboxTrimDisplayBody({
+    trimmedSummary: input.trimmedSummary,
+    quotedSpans: input.quotedSpans,
+  });
   return [
-    `[Postbox Trimmed | from: ${input.fromLabel}${subjectPart} | ref: ${input.messageId}]`,
-    input.trimmedSummary.trim(),
-    quoteSection,
+    buildPostboxAttributionLine(senderDisplay),
+    "",
+    `${subjectLine}${body}`,
+    "",
     `(Call t3_mailbox with action "read" and messageId "${input.messageId}" for the full original message.)`,
   ]
-    .filter(Boolean)
+    .filter((part, index) => index === 1 || part.length > 0)
     .join("\n");
 }
 
@@ -407,16 +428,18 @@ export function buildPostboxRedirectText(input: {
   readonly messageId: string;
   readonly originalOwnerThreadLink: string;
   readonly fromLabel: string;
+  readonly fromLink?: string | undefined;
   readonly subject: string | null;
   readonly rawBody: string;
   readonly redirectReason: string;
 }): string {
+  const senderDisplay = input.fromLink ?? input.fromLabel;
   const subjectPart = input.subject ? `\nSubject: ${input.subject}` : "";
   return [
-    `[Postbox Redirect | ref: ${input.messageId}]`,
-    `The Postbox agent decided this message, originally addressed to ${input.originalOwnerThreadLink}, should be redirected to you because the Postbox thought you are more likely to handle it.`,
-    `Reason: ${input.redirectReason.trim()}`,
-    `From: ${input.fromLabel}${subjectPart}`,
+    buildPostboxAttributionLine(senderDisplay),
+    "",
+    `Redirected from ${input.originalOwnerThreadLink} because Postbox determined you are more likely to handle it.`,
+    `Reason: ${input.redirectReason.trim()}${subjectPart}`,
     "",
     input.rawBody,
   ].join("\n");

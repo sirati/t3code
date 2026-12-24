@@ -3,6 +3,7 @@ import { translatableDetail } from "../errors/translatable.ts";
 import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
+  POSTBOX_UI_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -55,6 +56,7 @@ export function appendOrchestrationProtocol(socketUrl: string): string {
       HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
       PROXY_LIMIT_RECOVERY_CAPABILITY,
       WORKSPACE_PROFILES_CAPABILITY,
+      POSTBOX_UI_CAPABILITY,
     ].join(","),
   );
   return url.toString();

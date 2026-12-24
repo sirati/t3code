@@ -7,6 +7,11 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import type { ThreadStructure } from "./models.ts";
+import {
+  isPostboxBaseThreadId,
+  isPostboxManagedThreadShell,
+  isPostboxTriageThreadId,
+} from "./postbox.ts";
 
 export type ThreadRelationshipKind = "parent" | "fork" | "subagent" | "transfer";
 
@@ -184,6 +189,35 @@ export function immediateThreadRelationships(
   }
 
   return rows;
+}
+
+export function filterPostboxManagedRelationshipRows(input: {
+  readonly graph: ThreadRelationshipGraph;
+  readonly rows: ReadonlyArray<ThreadRelationshipWalkRow>;
+  readonly currentThreadId: ThreadId;
+  readonly postboxBaseThreadId?: ThreadId | null | undefined;
+}): ReadonlyArray<ThreadRelationshipWalkRow> {
+  return input.rows.filter((row) => {
+    if (isParentThreadRelationship(row.edge, input.currentThreadId)) return true;
+    const node = input.graph.nodes.get(row.threadId);
+    if (node?.thread) {
+      return !isPostboxManagedThreadShell(
+        node.thread,
+        input.currentThreadId,
+        input.postboxBaseThreadId,
+      );
+    }
+    if (
+      isPostboxBaseThreadId(row.threadId) ||
+      (input.postboxBaseThreadId != null && row.threadId === input.postboxBaseThreadId)
+    ) {
+      return false;
+    }
+    if (isPostboxTriageThreadId(row.threadId) && !isPostboxBaseThreadId(input.currentThreadId)) {
+      return false;
+    }
+    return true;
+  });
 }
 
 export function isParentThreadRelationship(

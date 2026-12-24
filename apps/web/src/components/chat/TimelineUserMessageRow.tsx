@@ -68,6 +68,7 @@ import {
   SnapShotAttachmentDetails,
 } from "./SnapShotAttachmentDetails";
 import { GuestMessageName, guestBubbleClassName } from "./guestMessageStyle";
+import { PostboxDeliveredMessageRow } from "./PostboxTimelineRows";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { promptLinkFor } from "../promptLinks/copyPromptLink";
 import { PierreEntryIcon } from "./PierreEntryIcon";
@@ -406,6 +407,7 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
         toEnvironmentId={ctx.activeThreadEnvironmentId}
       />
     ) : null;
+  const presentation = resolveUserMessagePresentation(row.message);
   return (
     <>
       {item?.type === "user_message" && item.freshContext ? <FreshSessionRow /> : null}
@@ -414,8 +416,10 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
           {specialRow}
           {note ? <div className="flex justify-end pe-1 pt-1">{note}</div> : null}
         </>
-      ) : resolveUserMessagePresentation(row.message).attribution === "automation" ? (
+      ) : presentation.attribution === "automation" ? (
         <AutomationMessageRow row={row} note={note} />
+      ) : presentation.attribution === "postbox" ? (
+        <PostboxDeliveredMessageRow row={row} note={note} />
       ) : (
         <UserTimelineRow row={row} note={note} />
       )}

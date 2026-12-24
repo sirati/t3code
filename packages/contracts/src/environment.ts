@@ -32,6 +32,8 @@ export const HTTP_USAGE_LIMIT_SOURCES_CAPABILITY = "httpUsageLimitSources";
 export const PROXY_LIMIT_RECOVERY_CAPABILITY = "proxyLimitRecovery";
 /** Client supports workspace profile projection directly; older clients receive default-workspace projection. */
 export const WORKSPACE_PROFILES_CAPABILITY = "workspaceProfiles";
+/** Client supports native Postbox UI (mail icon, Postbox view, rich delivered/processing/escalation timeline items). */
+export const POSTBOX_UI_CAPABILITY = "postboxUi";
 
 export const ExecutionEnvironmentPlatformOs = Schema.Literals([
   "darwin",

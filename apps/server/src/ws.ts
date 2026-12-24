@@ -96,6 +96,7 @@ import {
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
+  POSTBOX_UI_CAPABILITY,
   PROXY_LIMIT_RECOVERY_CAPABILITY,
   QUIC_RPC_STREAM_PATH,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
@@ -194,6 +195,7 @@ import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
 import * as AgentCityService from "./agentCity/AgentCityService.ts";
+import * as PostboxVanillaProjection from "./agentCity/PostboxVanillaProjection.ts";
 import * as ThreadCompactService from "./agentCity/ThreadCompactService.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
@@ -1461,6 +1463,7 @@ function readSettingsClient(url: URL) {
     secretReferences: capabilities.includes(SETTINGS_SECRET_REFERENCES_CAPABILITY),
     httpUsageLimitSources: capabilities.includes(HTTP_USAGE_LIMIT_SOURCES_CAPABILITY),
     workspaceProfiles: capabilities.includes(WORKSPACE_PROFILES_CAPABILITY),
+    postboxUi: capabilities.includes(POSTBOX_UI_CAPABILITY),
   };
 }
 
@@ -1583,10 +1586,19 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       readonly acceptHistoryGap?: boolean;
       readonly snapshotPolicy?: ThreadHistoryPagePolicy;
       readonly snapshotRowLimit?: number;
+      readonly postboxUi?: boolean;
     },
     preloadAdapter?: ProviderRegistry.ProviderRegistry["Service"]["preloadAdapter"],
   ) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+    const agentCityOption = yield* Effect.serviceOption(AgentCityService.AgentCityService);
+    const projectPostboxVanilla = input.postboxUi !== true;
+    const loadPostboxBaseThreads = () =>
+      projectPostboxVanilla && Option.isSome(agentCityOption)
+        ? agentCityOption.value
+            .listPostboxBaseThreadMap()
+            .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()))
+        : Effect.succeed(new Map<ThreadId, ThreadId>());
     const dedupeBodies = input.acceptDedupedBodies === true;
     const textDeltas = input.acceptTextDeltas === true;
     const compactItemBodies = input.acceptCompactItemBodies === true;
@@ -1651,10 +1663,18 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         );
         if (preloadAdapter)
           yield* preloadAdapter(snapshot.projection.thread.modelSelection.instanceId);
+        const baseThreads = projectPostboxVanilla ? yield* loadPostboxBaseThreads() : undefined;
+        const normalizedProjection = projectPostboxVanilla
+          ? PostboxVanillaProjection.projectThreadProjectionForVanillaPostbox(
+              snapshot.projection,
+              baseThreads,
+            )
+          : snapshot.projection;
         const { snapshotSequence } = snapshot;
         const snapshotItem: OrchestrationV2ThreadStreamItem = useBoundedSnapshot
           ? buildBoundedThreadStreamSnapshot({
               ...snapshot,
+              projection: normalizedProjection,
               compactTurnItems: input.acceptCompactTurnItems === true,
               dedupeBodies,
               compactIds: input.acceptCompactIds === true,
@@ -1663,7 +1683,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               policy: snapshotPolicy,
             })
           : (() => {
-              const projection = projectThreadProjectionForWire(snapshot.projection, {
+              const projection = projectThreadProjectionForWire(normalizedProjection, {
                 compactItemBodies,
               });
               return {
@@ -1910,6 +1930,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     readonly compactIds?: boolean;
     readonly acceptShellDeltas?: boolean;
     readonly workspaceProfiles?: boolean;
+    readonly postboxUi?: boolean;
     readonly currentSessionId?: AuthSessionId;
   }) {
     const sql = yield* SqlClient.SqlClient;
@@ -1921,9 +1942,17 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     const workspaceProfilesOption = yield* Effect.serviceOption(
       WorkspaceProfileService.WorkspaceProfileService,
     );
+    const agentCityOption = yield* Effect.serviceOption(AgentCityService.AgentCityService);
     const serverAuthOption = yield* Effect.serviceOption(EnvironmentAuth.EnvironmentAuth);
     const projectVanilla =
       input.workspaceProfiles !== true && Option.isSome(workspaceProfilesOption);
+    const projectPostboxVanilla = input.postboxUi !== true;
+    const loadPostboxBaseThreads = () =>
+      projectPostboxVanilla && Option.isSome(agentCityOption)
+        ? agentCityOption.value
+            .listPostboxBaseThreadMap()
+            .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()))
+        : Effect.succeed(new Map<ThreadId, ThreadId>());
     const currentSessionWorkspaceId = () =>
       resolveSessionWorkspaceProfileId(serverAuthOption, input.currentSessionId);
     let subagentThreadIds = new Set<string>();
@@ -1964,12 +1993,21 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       });
       subagentThreadIds = forSubscriber.subagentThreadIds;
       const sessionWorkspaceId = projectVanilla ? yield* currentSessionWorkspaceId() : null;
-      const projectedThreads = projectVanilla
+      const workspaceProjectedThreads = projectVanilla
         ? (yield* workspaceProfilesOption.value.projectShellsForVanilla(
             forSubscriber.snapshot.threads,
             sessionWorkspaceId,
           )).filter((thread) => thread.archivedAt === null)
         : forSubscriber.snapshot.threads;
+      const projectedThreads = projectPostboxVanilla
+        ? PostboxVanillaProjection.projectShellsForVanillaPostbox({
+            shells: workspaceProjectedThreads,
+            baseThreads: yield* loadPostboxBaseThreads(),
+            subagentOwnerThreadIds: new Set(
+              Array.from(subagentThreadIds, (id) => ThreadId.make(id)),
+            ),
+          })
+        : workspaceProjectedThreads;
       const enriched = yield* enrichProjectShells(forSubscriber.snapshot.projects);
       return {
         snapshot: {
@@ -2062,7 +2100,10 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         }
       }
       const sessionWorkspaceId = projectVanilla ? yield* currentSessionWorkspaceId() : null;
-      const items: ReadonlyArray<ShellLiveItem> = yield* Effect.forEach(
+      const postboxBaseThreads = projectPostboxVanilla
+        ? yield* loadPostboxBaseThreads()
+        : undefined;
+      const rawItems = yield* Effect.forEach(
         coalesced,
         (stored) =>
           Effect.gen(function* () {
@@ -2070,16 +2111,44 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
               return yield* projectItem(stored);
             }
             const shell = yield* shellReads.get(stored.event)!;
-            const projectedShell =
+            const workspaceProjected =
               projectVanilla && shell !== null
                 ? yield* workspaceProfilesOption.value.projectShellForVanilla(
                     shell,
                     sessionWorkspaceId,
                   )
                 : shell;
-            return shellStreamItemFromThreadShell({ stored, shell: projectedShell });
+            if (projectPostboxVanilla && workspaceProjected !== null) {
+              const ownerId =
+                postboxBaseThreads?.get(workspaceProjected.id) ??
+                workspaceProjected.lineage.parentThreadId;
+              const ownerIsSubagent =
+                ownerId !== null &&
+                (subagentThreadIds.has(ownerId) ||
+                  (PostboxVanillaProjection.isPostboxBaseThreadId(
+                    workspaceProjected.id,
+                    postboxBaseThreads,
+                  ) &&
+                    (yield* threadManagement.getThreadShell(ownerId).pipe(
+                      Effect.map((s) => s?.lineage.relationshipToParent === "subagent"),
+                      Effect.orElseSucceed(() => false),
+                    ))));
+              const postboxProjected = PostboxVanillaProjection.projectSingleShellForVanillaPostbox(
+                {
+                  shell: workspaceProjected,
+                  baseThreads: postboxBaseThreads,
+                  ownerIsSubagent,
+                },
+              );
+              if (!postboxProjected.visible) return null;
+              return shellStreamItemFromThreadShell({ stored, shell: postboxProjected.shell });
+            }
+            return shellStreamItemFromThreadShell({ stored, shell: workspaceProjected });
           }),
         { concurrency: 8 },
+      );
+      const items: ReadonlyArray<ShellLiveItem> = rawItems.flatMap((item): ShellLiveItem[] =>
+        item === null ? [] : [item],
       );
       return items;
     });
@@ -3400,6 +3469,7 @@ export const layerOrchestrationReadWsRpcForClient = (
   OrchestrationReadWsRpcGroup.toLayer(
     Effect.gen(function* () {
       const workspaceProfiles = settingsClient.workspaceProfiles === true;
+      const postboxUi = settingsClient.postboxUi === true;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
@@ -3409,7 +3479,14 @@ export const layerOrchestrationReadWsRpcForClient = (
       const workspaceProfilesOption = yield* Effect.serviceOption(
         WorkspaceProfileService.WorkspaceProfileService,
       );
+      const agentCityOption = yield* Effect.serviceOption(AgentCityService.AgentCityService);
       const serverAuthOption = yield* Effect.serviceOption(EnvironmentAuth.EnvironmentAuth);
+      const loadPostboxBaseThreads = () =>
+        !postboxUi && Option.isSome(agentCityOption)
+          ? agentCityOption.value
+              .listPostboxBaseThreadMap()
+              .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()))
+          : Effect.succeed(new Map<ThreadId, ThreadId>());
       // Rows the shell can omit, read with the same snapshot sequence the shell uses.
       const readOmittableShellRows = Effect.fn("ws.orchestrationV2.readOmittableShellRows")(
         function* (
@@ -3426,13 +3503,20 @@ export const layerOrchestrationReadWsRpcForClient = (
           const sessionWorkspaceId = !workspaceProfiles
             ? yield* resolveSessionWorkspaceProfileId(serverAuthOption, currentSessionId)
             : null;
-          const projected =
+          const workspaceProjected =
             !workspaceProfiles && Option.isSome(workspaceProfilesOption)
               ? yield* workspaceProfilesOption.value.projectShellsForVanilla(
                   raw,
                   sessionWorkspaceId,
                 )
               : raw;
+          const projected = !postboxUi
+            ? PostboxVanillaProjection.projectShellsForVanillaPostbox({
+                shells: workspaceProjected,
+                requestedFamilyThreadId: options.familyOf,
+                baseThreads: yield* loadPostboxBaseThreads(),
+              })
+            : workspaceProjected;
           return { snapshotSequence, threads: projected };
         },
         (effect, _options, message) =>
@@ -3516,21 +3600,30 @@ export const layerOrchestrationReadWsRpcForClient = (
                         : undefined,
                     )
                     .pipe(
-                      Effect.flatMap((records) => {
-                        if (records.thread.deletedAt !== null) {
-                          return Effect.fail(
-                            new ProjectionStoreThreadNotFoundError({ threadId: input.threadId }),
-                          );
-                        }
-                        const sliced = sliceProjection(records);
-                        return Effect.succeed(
-                          projectThreadProjectionForWire(
+                      Effect.flatMap((records) =>
+                        Effect.gen(function* () {
+                          if (records.thread.deletedAt !== null) {
+                            return yield* new ProjectionStoreThreadNotFoundError({
+                              threadId: input.threadId,
+                            });
+                          }
+                          const sliced = sliceProjection(records);
+                          const baseThreads = !postboxUi
+                            ? yield* loadPostboxBaseThreads()
+                            : undefined;
+                          const normalized = postboxUi
+                            ? sliced
+                            : PostboxVanillaProjection.projectThreadProjectionForVanillaPostbox(
+                                sliced,
+                                baseThreads,
+                              );
+                          return projectThreadProjectionForWire(
                             omitCheckpointFiles
-                              ? omitProjectionCheckpointFilesForWire(sliced)
-                              : sliced,
-                          ),
-                        );
-                      }),
+                              ? omitProjectionCheckpointFilesForWire(normalized)
+                              : normalized,
+                          );
+                        }),
+                      ),
                     )
                 : // Bound compatibility snapshots so pre-pagination clients cannot materialize unlimited transcripts.
                   threadManagement
@@ -3539,17 +3632,28 @@ export const layerOrchestrationReadWsRpcForClient = (
                       pruneOffWindowMessages,
                     })
                     .pipe(
-                      Effect.map((snapshot) => {
-                        const projected = projectThreadProjectionForWire(snapshot.projection);
-                        const bounded = buildBoundedThreadProjection({
-                          projection: omitCheckpointFiles
-                            ? omitProjectionCheckpointFilesForWire(projected)
-                            : projected,
-                          snapshotSequence: snapshot.snapshotSequence,
-                          pruneOffWindowMessages,
-                        }).projection;
-                        return input.fields !== undefined ? sliceProjection(bounded) : bounded;
-                      }),
+                      Effect.flatMap((snapshot) =>
+                        Effect.gen(function* () {
+                          const baseThreads = !postboxUi
+                            ? yield* loadPostboxBaseThreads()
+                            : undefined;
+                          const normalized = postboxUi
+                            ? snapshot.projection
+                            : PostboxVanillaProjection.projectThreadProjectionForVanillaPostbox(
+                                snapshot.projection,
+                                baseThreads,
+                              );
+                          const projected = projectThreadProjectionForWire(normalized);
+                          const bounded = buildBoundedThreadProjection({
+                            projection: omitCheckpointFiles
+                              ? omitProjectionCheckpointFilesForWire(projected)
+                              : projected,
+                            snapshotSequence: snapshot.snapshotSequence,
+                            pruneOffWindowMessages,
+                          }).projection;
+                          return input.fields !== undefined ? sliceProjection(bounded) : bounded;
+                        }),
+                      ),
                     )
               ).pipe(
                 Effect.mapError(
@@ -3569,6 +3673,7 @@ export const layerOrchestrationReadWsRpcForClient = (
             subscribeOrchestrationV2Shell({
               ...input,
               workspaceProfiles,
+              postboxUi,
               ...(currentSessionId !== undefined ? { currentSessionId } : {}),
             }),
           ),
@@ -3582,10 +3687,11 @@ export const layerOrchestrationReadWsRpcForClient = (
                 linkProfile?.shouldUseCompactSnapshots()
                   ? {
                       ...input,
+                      postboxUi,
                       snapshotPolicy: REMOTE_THREAD_HISTORY_PAGE_POLICY,
                       snapshotRowLimit: REMOTE_THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
                     }
-                  : input,
+                  : { ...input, postboxUi },
                 providers.preloadAdapter,
               );
             }),
@@ -4152,6 +4258,15 @@ const layerWsRpc = (
                 sessionWorkspaceId,
               )).filter((thread) => thread.archivedAt !== null);
             }
+            if (settingsClient.postboxUi !== true && Option.isSome(agentCityServiceOpt)) {
+              const postboxBaseToOwner = yield* agentCityServiceOpt.value
+                .listPostboxBaseThreadMap()
+                .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()));
+              archivedThreads = PostboxVanillaProjection.projectShellsForVanillaPostbox({
+                shells: archivedThreads,
+                baseThreads: postboxBaseToOwner,
+              });
+            }
             const enriched = yield* enrichProjectShells(projects);
             return {
               schemaVersion: threads.schemaVersion,
@@ -4302,19 +4417,31 @@ const layerWsRpc = (
                   threadManagement.readShellSnapshot({ location: "active", threadIds }),
                 latestSequence: applicationEvents.latestApplicationSequence,
               });
-              if (!isVanillaClient || Option.isNone(workspaceProfilesOption) || !result.threads) {
+              if (!result.threads) {
                 return result;
               }
-              const sessionWorkspaceId =
-                serverAuth.getSessionWorkspaceProfileId !== undefined
-                  ? yield* serverAuth
-                      .getSessionWorkspaceProfileId(currentSessionId)
-                      .pipe(Effect.orElseSucceed(() => null))
-                  : null;
-              const threads = yield* workspaceProfilesOption.value.projectShellsForVanilla(
-                result.threads,
-                sessionWorkspaceId,
-              );
+              let threads = result.threads;
+              if (isVanillaClient && Option.isSome(workspaceProfilesOption)) {
+                const sessionWorkspaceId =
+                  serverAuth.getSessionWorkspaceProfileId !== undefined
+                    ? yield* serverAuth
+                        .getSessionWorkspaceProfileId(currentSessionId)
+                        .pipe(Effect.orElseSucceed(() => null))
+                    : null;
+                threads = yield* workspaceProfilesOption.value.projectShellsForVanilla(
+                  threads,
+                  sessionWorkspaceId,
+                );
+              }
+              if (settingsClient.postboxUi !== true && Option.isSome(agentCityServiceOpt)) {
+                const postboxBaseToOwner = yield* agentCityServiceOpt.value
+                  .listPostboxBaseThreadMap()
+                  .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()));
+                threads = PostboxVanillaProjection.projectShellsForVanillaPostbox({
+                  shells: threads,
+                  baseThreads: postboxBaseToOwner,
+                });
+              }
               return { ...result, threads };
             },
             Effect.mapError(
@@ -4337,16 +4464,30 @@ const layerWsRpc = (
                   }),
               ),
             ),
-          [ORCHESTRATION_V2_WS_METHODS.getThreadTitles]: (input) =>
-            threadManagement.getThreadTitles(input.threadIds).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new OrchestrationV2GetShellSnapshotError({
-                    message: "Failed to load thread titles",
-                    cause,
-                  }),
-              ),
+          [ORCHESTRATION_V2_WS_METHODS.getThreadTitles]: Effect.fn(
+            "ws.orchestrationV2.getThreadTitles",
+          )(
+            function* (input) {
+              const titles = yield* threadManagement.getThreadTitles(input.threadIds);
+              if (settingsClient.postboxUi === true) return titles;
+              const baseThreads = Option.isSome(agentCityServiceOpt)
+                ? yield* agentCityServiceOpt.value
+                    .listPostboxBaseThreadMap()
+                    .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()))
+                : undefined;
+              return PostboxVanillaProjection.projectThreadTitlesForVanillaPostbox(
+                titles,
+                baseThreads,
+              );
+            },
+            Effect.mapError(
+              (cause) =>
+                new OrchestrationV2GetShellSnapshotError({
+                  message: "Failed to load thread titles",
+                  cause,
+                }),
             ),
+          ),
           [ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads]: Effect.fn(
             "ws.orchestrationV2.getOlderSettledThreads",
           )(
@@ -4687,6 +4828,14 @@ const layerWsRpc = (
             ),
           [WS_METHODS.agentCityForkLoopRun]: (input) =>
             requireThreadCompact().pipe(Effect.flatMap((service) => service.runForkLoop(input))),
+          [WS_METHODS.agentCityPostboxGetState]: (input) =>
+            requireAgentCity().pipe(Effect.flatMap((service) => service.getPostboxState(input))),
+          [WS_METHODS.agentCityPostboxSubscribe]: (input) =>
+            Stream.unwrap(
+              requireAgentCity().pipe(
+                Effect.map((service) => service.subscribePostboxState(input)),
+              ),
+            ),
           [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
             scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
           [WS_METHODS.scheduledTasksUpsert]: (input) => scheduledTasks.upsert(input),
@@ -5913,11 +6062,17 @@ export const makeWsRoute = <E, R>(
         yield* startRpcServer(connection).pipe(
           Effect.provideService(
             RpcServer.Protocol,
-            withOutputWindow(ProxyLimitRecoveryWire.forClientUrl(url.value, protocol), {
-              ackWindow,
-              isRemoteClient,
-              onLinkStateChange: linkState.update,
-            }),
+            withOutputWindow(
+              PostboxVanillaProjection.forClientUrl(
+                url.value,
+                ProxyLimitRecoveryWire.forClientUrl(url.value, protocol),
+              ),
+              {
+                ackWindow,
+                isRemoteClient,
+                onLinkStateChange: linkState.update,
+              },
+            ),
           ),
           Effect.provideService(CurrentClientLinkProfile, linkState.profile),
           Effect.forkScoped,
@@ -6041,7 +6196,7 @@ export const makeWsRoute = <E, R>(
           const session = authResult.success;
 
           const settingsClient = readSettingsClient(url.value);
-          const settingsClientKey = `${settingsClient.secretReferences ? 1 : 0}:${settingsClient.httpUsageLimitSources ? 1 : 0}:${settingsClient.workspaceProfiles ? 1 : 0}`;
+          const settingsClientKey = `${settingsClient.secretReferences ? 1 : 0}:${settingsClient.httpUsageLimitSources ? 1 : 0}:${settingsClient.workspaceProfiles ? 1 : 0}:${settingsClient.postboxUi ? 1 : 0}`;
           const proxyLimitRecovery =
             url.value.searchParams
               .getAll(CLIENT_CAPABILITIES_QUERY_PARAM)
@@ -6082,7 +6237,10 @@ export const makeWsRoute = <E, R>(
               yield* startRpcServer(connection).pipe(
                 Effect.provideService(
                   RpcServer.Protocol,
-                  ProxyLimitRecoveryWire.forClientUrl(url.value, protocol),
+                  PostboxVanillaProjection.forClientUrl(
+                    url.value,
+                    ProxyLimitRecoveryWire.forClientUrl(url.value, protocol),
+                  ),
                 ),
                 Effect.provideService(CurrentClientLinkProfile, linkState.profile),
                 Effect.provide(RpcSerialization.layerNdjson),

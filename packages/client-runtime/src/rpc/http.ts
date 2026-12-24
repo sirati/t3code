@@ -4,6 +4,7 @@ import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
+  POSTBOX_UI_CAPABILITY,
   PROXY_LIMIT_RECOVERY_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   type EnvironmentAuthInvalidError,
@@ -119,6 +120,7 @@ const isOrchestrationRequest = (url: string) => url.includes("/api/orchestration
 const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [
   PROXY_LIMIT_RECOVERY_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
+  POSTBOX_UI_CAPABILITY,
 ] as const;
 
 /** The URL an orchestration request sends, for signing; other URLs are returned as is. */

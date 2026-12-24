@@ -1,4 +1,5 @@
 import {
+  CLIENT_CAPABILITIES_HEADER,
   ORCHESTRATION_PROTOCOL_HEADER,
   T3_BULK_COMPRESSION_HEADER,
   T3_BULK_PRIORITY_HEADER,
@@ -18,6 +19,7 @@ export const browserApiCorsAllowedHeaders = [
   // Disk-image previews probe with a suffix range (`bytes=-512`), which is not CORS-safelisted.
   "range",
   ORCHESTRATION_PROTOCOL_HEADER,
+  CLIENT_CAPABILITIES_HEADER,
   T3_TRANSPORT_CLASS_HEADER,
   T3_BULK_PRIORITY_HEADER,
   T3_BULK_COMPRESSION_HEADER,

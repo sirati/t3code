@@ -3,6 +3,7 @@ import {
   AuthThreadNotifyScope,
   AuthThreadTitleReadScope,
   CLIENT_CAPABILITIES_HEADER,
+  CLIENT_CAPABILITIES_QUERY_PARAM,
   EnvironmentHttpApi,
   WORKSPACE_PROFILES_CAPABILITY,
   OrchestrationV2ThreadBoundedSnapshot,
@@ -353,9 +354,15 @@ export const layer = HttpApiBuilder.group(
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           yield* stampSemanticBulkSnapshot("0");
-          const capabilities =
+          const headerCapabilities =
             args.headers[CLIENT_CAPABILITIES_HEADER]?.split(",").map((entry) => entry.trim()) ?? [];
-          const workspaceProfiles = capabilities.includes(WORKSPACE_PROFILES_CAPABILITY);
+          const queryCapabilities =
+            URL.parse(args.request.url, "http://localhost")
+              ?.searchParams.getAll(CLIENT_CAPABILITIES_QUERY_PARAM)
+              .flatMap((entry) => entry.split(",").map((part) => part.trim())) ?? [];
+          const workspaceProfiles =
+            headerCapabilities.includes(WORKSPACE_PROFILES_CAPABILITY) ||
+            queryCapabilities.includes(WORKSPACE_PROFILES_CAPABILITY);
           return yield* answerShellSnapshot(args.query, workspaceProfiles).pipe(
             traceLocalHandlerWork,
             Effect.catch((cause) =>

@@ -5,6 +5,7 @@ import {
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
   PROXY_LIMIT_RECOVERY_CAPABILITY,
+  WORKSPACE_PROFILES_CAPABILITY,
   type EnvironmentAuthInvalidError,
   type EnvironmentConnectApprovalPendingError,
   type EnvironmentInternalError,
@@ -115,21 +116,28 @@ const remoteApiBaseUrl = (httpBaseUrl: string): string => {
 // outside the CORS allowlist fails the preflight to other servers.
 const isOrchestrationRequest = (url: string) => url.includes("/api/orchestration/");
 
-/** The URL an orchestration request sends, for signing; other URLs are returned as is. */
-export const withProxyLimitRecoveryCapability = (url: string): string =>
-  isOrchestrationRequest(url)
-    ? `${url}${url.includes("?") ? "&" : "?"}${CLIENT_CAPABILITIES_QUERY_PARAM}=${PROXY_LIMIT_RECOVERY_CAPABILITY}`
-    : url;
+const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [
+  PROXY_LIMIT_RECOVERY_CAPABILITY,
+  WORKSPACE_PROFILES_CAPABILITY,
+] as const;
 
-const declareProxyLimitRecovery = HttpClient.mapRequest((request) =>
-  isOrchestrationRequest(request.url)
-    ? HttpClientRequest.appendUrlParam(
-        request,
-        CLIENT_CAPABILITIES_QUERY_PARAM,
-        PROXY_LIMIT_RECOVERY_CAPABILITY,
-      )
-    : request,
-);
+/** The URL an orchestration request sends, for signing; other URLs are returned as is. */
+export const withProxyLimitRecoveryCapability = (url: string): string => {
+  if (!isOrchestrationRequest(url)) return url;
+  const suffix = HTTP_ORCHESTRATION_CLIENT_CAPABILITIES.map(
+    (capability) => `${CLIENT_CAPABILITIES_QUERY_PARAM}=${capability}`,
+  ).join("&");
+  return `${url}${url.includes("?") ? "&" : "?"}${suffix}`;
+};
+
+const declareProxyLimitRecovery = HttpClient.mapRequest((request) => {
+  if (!isOrchestrationRequest(request.url)) return request;
+  let next = request;
+  for (const capability of HTTP_ORCHESTRATION_CLIENT_CAPABILITIES) {
+    next = HttpClientRequest.appendUrlParam(next, CLIENT_CAPABILITIES_QUERY_PARAM, capability);
+  }
+  return next;
+});
 
 export const makeEnvironmentHttpApiClient = (httpBaseUrl: string) =>
   HttpApiClient.make(EnvironmentHttpApi, {

@@ -77,6 +77,24 @@ function createThreadListShelfAnchorStore(): ThreadListShelfAnchorStore {
   };
 }
 
+function applyShelfSpacerHeight(
+  syncingRef: RefObject<boolean>,
+  store: ThreadListShelfAnchorStore,
+  list: LegendListRef,
+  measuredSpacer: number | undefined,
+  nextHeight: number,
+): void {
+  syncingRef.current = true;
+  try {
+    store.setHeight(nextHeight);
+    if (measuredSpacer !== nextHeight) {
+      list.setItemSize(THREAD_LIST_SHELF_SPACER_KEY, { width: 0, height: nextHeight });
+    }
+  } finally {
+    syncingRef.current = false;
+  }
+}
+
 function measureShelvesItemsHeight(
   state: LegendListState,
   spacerIndex: number,
@@ -292,15 +310,7 @@ export function useThreadListShelfAnchor<
 
     const nextHeight = metrics.spacerHeight;
     if (measuredSpacer === nextHeight && store.getSnapshot() === nextHeight) return;
-    syncingRef.current = true;
-    try {
-      store.setHeight(nextHeight);
-      if (measuredSpacer !== nextHeight) {
-        list.setItemSize(THREAD_LIST_SHELF_SPACER_KEY, { width: 0, height: nextHeight });
-      }
-    } finally {
-      syncingRef.current = false;
-    }
+    applyShelfSpacerHeight(syncingRef, store, list, measuredSpacer, nextHeight);
   });
 
   const flushPendingRevealScroll = useStableCallback(() => {

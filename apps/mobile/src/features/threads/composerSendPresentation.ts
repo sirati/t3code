@@ -2,6 +2,7 @@ import {
   alternateComposerDispatchAction,
   type ActiveTurnComposerAction,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import { canShowMailboxComposerRequeue } from "@t3tools/client-runtime/state/thread-list";
 import { mSource, msg, type Msg } from "gt-react-native";
 
 import type { MessageResolver } from "../../i18n/messages";
@@ -66,4 +67,28 @@ export function resolveComposerSendPresentation(
     alternate: input.canSteer ? alternate : null,
     offersFollowUpChoice: input.canSteer,
   };
+}
+
+export type ComposerRequeueMode = "hidden" | "primary-pill" | "primary-icon" | "beside-primary";
+
+const REQUEUE_PILL_MIN_ROW_WIDTH = 320;
+
+export function resolveComposerRequeueMode(input: {
+  readonly isMailboxMode: boolean;
+  readonly isDraft: boolean;
+  readonly queueable: boolean;
+  readonly hasContent: boolean;
+  readonly editingQueuedMessage: boolean;
+  readonly dictationActive: boolean;
+  readonly pendingInput: boolean;
+  readonly interactionLocked: boolean;
+  readonly primaryActionOccupied: boolean;
+  readonly compactRowWidth: number;
+}): ComposerRequeueMode {
+  if (!canShowMailboxComposerRequeue(input)) return "hidden";
+  if (input.primaryActionOccupied) return "beside-primary";
+  if (input.compactRowWidth > 0 && input.compactRowWidth < REQUEUE_PILL_MIN_ROW_WIDTH) {
+    return "primary-icon";
+  }
+  return "primary-pill";
 }

@@ -3,9 +3,17 @@ import {
   deferMailboxThread,
   resolveNextMailboxThread,
 } from "@t3tools/client-runtime/state/thread-list";
-import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import {
+  DEFAULT_THREAD_VIEW,
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  type ThreadView,
+} from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
 
+import { planMobileMailboxAdvanceTarget } from "./mobileMailboxAdvance";
 import { buildThreadListItems, buildThreadListRowItems, isThreadListRowItem } from "./threadList";
 
 const ENV = EnvironmentId.make("env-mobile");
@@ -362,5 +370,116 @@ describe("mobile threadList views, mailbox Not Settled, and Hidden shelves", () 
       "just-finished",
       "done-old",
     ]);
+  });
+
+  it("advances to the top of the unfiltered FIFO mailbox queue and closes search even when opened from search", () => {
+    const mailboxView: ThreadView = {
+      ...DEFAULT_THREAD_VIEW,
+      id: "view-mailbox",
+      name: "Inbox",
+      mode: "mailbox",
+    };
+    const topUnread = makeShell("top-unread", {
+      title: "Alpha Urgent Fix",
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T09:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const secondUnread = makeShell("second-unread", {
+      title: "Beta Follow-up",
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T10:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const searchedThread = makeShell("searched-settled", {
+      title: "Zebra Search Match",
+      settledOverride: "settled",
+      settledAt: "2026-04-10T09:30:00.000Z",
+    });
+
+    // Even when the rendered list is filtered to a search query matching only `searched-settled`,
+    // `mailboxQueueThreads` stays populated with the unfiltered mailbox queue.
+    const searchedLayout = buildThreadListItems({
+      threads: [secondUnread, searchedThread, topUnread],
+      environmentId: null,
+      projectRefs: null,
+      searchQuery: "Zebra",
+      now: NOW,
+      mailboxMode: true,
+    });
+    expect(searchedLayout.items.map((item) => item.thread.id)).toEqual(["searched-settled"]);
+    expect(searchedLayout.mailboxQueueThreads?.map((thread) => thread.id)).toEqual([
+      "top-unread",
+      "second-unread",
+    ]);
+
+    const onClearSearch = vi.fn();
+    const onSelectThread = vi.fn();
+    const advanceFromSearch = planMobileMailboxAdvanceTarget({
+      activeView: mailboxView,
+      mailboxQueueDeferrals: [],
+      threads: [secondUnread, searchedThread, topUnread],
+      environmentId: null,
+      projectRefs: null,
+      now: NOW,
+      otherWorkspaceThreadKeys: new Set(),
+      sentFromThreadKeys: new Set(),
+      queuedThreadKeys: new Set(),
+      threadRef: { environmentId: ENV, threadId: searchedThread.id },
+      onClearSearch,
+      onSelectThread,
+    });
+
+    expect(advanceFromSearch()).toBe(true);
+    expect(onClearSearch).toHaveBeenCalledTimes(1);
+    expect(onSelectThread).toHaveBeenCalledTimes(1);
+    expect(onSelectThread.mock.calls[0]?.[0]?.id).toBe("top-unread");
+
+    // Requeuing the top thread closes search and advances to the next remaining thread (`second-unread`).
+    const deferrals = deferMailboxThread([], topUnread, "2026-04-10T11:30:00.000Z");
+    const onClearAfterRequeue = vi.fn();
+    const onSelectAfterRequeue = vi.fn();
+    const advanceAfterRequeue = planMobileMailboxAdvanceTarget({
+      activeView: mailboxView,
+      mailboxQueueDeferrals: deferrals,
+      threads: [secondUnread, searchedThread, topUnread],
+      environmentId: null,
+      projectRefs: null,
+      now: NOW,
+      otherWorkspaceThreadKeys: new Set(),
+      sentFromThreadKeys: new Set(),
+      queuedThreadKeys: new Set(),
+      threadRef: { environmentId: ENV, threadId: topUnread.id },
+      onClearSearch: onClearAfterRequeue,
+      onSelectThread: onSelectAfterRequeue,
+    });
+    expect(advanceAfterRequeue()).toBe(true);
+    expect(onClearAfterRequeue).toHaveBeenCalledTimes(1);
+    expect(onSelectAfterRequeue.mock.calls[0]?.[0]?.id).toBe("second-unread");
+
+    // At inbox zero (only the current thread left), advancing still closes search and returns false.
+    const onClearAtZero = vi.fn();
+    const onSelectAtZero = vi.fn();
+    const advanceAtZero = planMobileMailboxAdvanceTarget({
+      activeView: mailboxView,
+      mailboxQueueDeferrals: [],
+      threads: [topUnread],
+      environmentId: null,
+      projectRefs: null,
+      now: NOW,
+      otherWorkspaceThreadKeys: new Set(),
+      sentFromThreadKeys: new Set(),
+      queuedThreadKeys: new Set(),
+      threadRef: { environmentId: ENV, threadId: topUnread.id },
+      onClearSearch: onClearAtZero,
+      onSelectThread: onSelectAtZero,
+    });
+    expect(advanceAtZero()).toBe(false);
+    expect(onClearAtZero).toHaveBeenCalledTimes(1);
+    expect(onSelectAtZero).not.toHaveBeenCalled();
   });
 });

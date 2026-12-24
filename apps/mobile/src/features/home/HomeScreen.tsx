@@ -10,7 +10,6 @@ import {
   resolveEffectiveGroupMode,
   resolveEffectivePinMode,
   resolveEffectiveWorkingVisibility,
-  resolveNextMailboxThread,
   threadGroupHeadingPermissions,
   threadViewHiddenKeysSet,
   threadViewPinnedKeysSet,
@@ -20,7 +19,8 @@ import {
   usesDefaultViewPins,
 } from "@t3tools/client-runtime/state/thread-list";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { registerMobileMailboxAdvance, useMobileThreadViews } from "../../state/threadViews";
+import { useMobileThreadViews } from "../../state/threadViews";
+import { useMobileMailboxAdvanceRegistration } from "../threads/useMobileMailboxAdvance";
 import { useStableCallback } from "../../lib/useStableCallback";
 import { useGT, useMessages } from "gt-react-native";
 
@@ -198,6 +198,7 @@ interface HomeScreenProps {
   readonly selectedProjectKey: string | null;
   readonly projectSortOrder: HomeProjectSortOrder;
   readonly projectGroupingMode: SidebarProjectGroupingMode;
+  readonly onClearSearch?: () => void;
   readonly onSearchQueryChange: (query: string) => void;
   readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
   readonly onProjectChange: (projectKey: string | null) => void;
@@ -518,6 +519,7 @@ export function HomeScreen(props: HomeScreenProps) {
     statesByEnvironment: workspaceStatesByEnvironment,
     isThreadInOtherWorkspaces,
     shouldArchiveEverywhere,
+    projectThreadForActiveWorkspace,
     getVisibleWorkspaceIds,
     getThreadWorkspaceEntries,
     getBulkThreadWorkspaceEntries,
@@ -765,42 +767,19 @@ export function HomeScreen(props: HomeScreenProps) {
   });
   // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
   // props object, which is new on every render of Home's parent.
-  const { onSelectThread, onNewThreadInProject } = props;
-  const planMobileMailboxAdvanceStable = useStableCallback(
-    (
-      threadRef: {
-        readonly environmentId: EnvironmentId;
-        readonly threadId: EnvironmentThreadShell["id"];
-      },
-      excludeKeys?: ReadonlySet<string>,
-    ) => {
-      if (!isMailboxViewMode) return () => false;
-      const currentKey = scopedThreadKey(threadRef.environmentId, threadRef.threadId);
-      const nextThread =
-        resolveNextMailboxThread(
-          threadListLayout.mailboxQueueThreads ?? [],
-          currentKey,
-          excludeKeys,
-        ) ??
-        resolveNextMailboxThread(
-          threadListLayout.mailboxSnoozedThreads ?? [],
-          currentKey,
-          excludeKeys,
-        );
-      return () => {
-        if (nextThread) {
-          onSelectThread(nextThread);
-          return true;
-        }
-        return false;
-      };
-    },
-  );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the active mailbox queue order for ThreadDetailScreen send and triage auto-advance
-  useEffect(
-    () => registerMobileMailboxAdvance(planMobileMailboxAdvanceStable),
-    [planMobileMailboxAdvanceStable],
-  );
+  const { onSelectThread, onNewThreadInProject, onClearSearch } = props;
+  const planMobileMailboxAdvanceStable = useMobileMailboxAdvanceRegistration({
+    fallbackThreads: props.threads,
+    environmentId: props.selectedEnvironmentId,
+    fallbackProjectRefs: scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs,
+    queuedThreadKeys,
+    projectThreadForActiveWorkspace,
+    isThreadInOtherWorkspaces,
+    getRowSentFromLabel,
+    resolveMessages: m,
+    onClearSearch,
+    onSelectThread,
+  });
   const viewSettleThread = useStableCallback(async (thread: EnvironmentThreadShell) => {
     const key = scopedThreadKey(thread.environmentId, thread.id);
     const advance =

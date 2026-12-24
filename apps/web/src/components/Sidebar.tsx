@@ -2110,6 +2110,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
     changeThreadSearch("");
   };
+  const closeThreadSearchOnMailboxAdvance = useStableCallback(() => {
+    if (threadSearchQuery.length > 0) {
+      clearThreadSearch();
+    }
+    if (searchFocused) {
+      setSearchFocused(false);
+    }
+    threadSearchInputRef.current?.blur();
+  });
   const selectThreadSearchResult = (thread: EnvironmentThreadShell) => {
     useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
     const ref = scopeThreadRef(thread.environmentId, thread.id);
@@ -2319,6 +2328,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     return {
       nextThreadKey: firstRef ? scopedThreadKey(firstRef) : null,
       navigate: () => {
+        closeThreadSearchOnMailboxAdvance();
         const now = new Date().toISOString();
         const nextRef = opts.validateLive
           ? (candidateRefs.find((ref) => {

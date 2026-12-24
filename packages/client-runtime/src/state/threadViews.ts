@@ -1,6 +1,7 @@
 import {
   DEFAULT_THREAD_VIEW,
   DEFAULT_THREAD_VIEW_ID,
+  isListedThreadLineage,
   isThreadUrgentInMailbox,
   MAILBOX_REMINDER_SNIPPET_MAX_LENGTH,
   MAILBOX_VIEW_SNOOZE_DURATION_MS,
@@ -12,6 +13,7 @@ import {
   sameThreadGroup,
   sanitizeMailboxAnchorSnippet,
   type MailboxQueueDeferral,
+  type MessageId,
   type ThreadGroup,
   type ThreadView,
   type ThreadViewGroupAssignment,
@@ -721,6 +723,118 @@ export interface DeferMailboxThreadOptions {
   readonly requeuedWhileWorking?: boolean | undefined;
   readonly anchorMessageId?: string | null | undefined;
   readonly anchorMessageText?: string | null | undefined;
+}
+
+export interface MailboxUserMessageAnchor {
+  readonly id: MessageId;
+  readonly text: string;
+}
+
+interface MailboxUserMessageTurnItemLike {
+  readonly item:
+    | {
+        readonly type: "user_message";
+        readonly messageId: MessageId;
+        readonly text: string;
+        readonly senderThreadId?: unknown;
+      }
+    | { readonly type: string };
+}
+
+interface MailboxUserMessageRecordLike {
+  readonly id: MessageId;
+  readonly role: string;
+  readonly text: string;
+  readonly senderThreadId?: unknown;
+}
+
+/**
+ * Resolves the last user message on a thread for anchoring a working-requeue reminder.
+ * Prefers user-authored messages (`senderThreadId === undefined`) over delegated/system turns,
+ * checking optimistic sends first so requeuing right after sending still captures it.
+ */
+export function findLastUserMessageAnchor(input: {
+  readonly optimisticUserMessages?:
+    | ReadonlyArray<Pick<MailboxUserMessageRecordLike, "id" | "text">>
+    | undefined;
+  readonly visibleTurnItems?: ReadonlyArray<MailboxUserMessageTurnItemLike> | undefined;
+  readonly projectionMessages?: ReadonlyArray<MailboxUserMessageRecordLike> | undefined;
+}): MailboxUserMessageAnchor | null {
+  const optimistic = input.optimisticUserMessages?.at(-1);
+  if (optimistic) {
+    return { id: optimistic.id, text: optimistic.text };
+  }
+  if (input.visibleTurnItems && input.visibleTurnItems.length > 0) {
+    let fallback: MailboxUserMessageAnchor | null = null;
+    for (let index = input.visibleTurnItems.length - 1; index >= 0; index -= 1) {
+      const item = input.visibleTurnItems[index]?.item;
+      if (!item || item.type !== "user_message" || !("messageId" in item)) continue;
+      const anchor = { id: item.messageId, text: item.text };
+      if (item.senderThreadId === undefined) return anchor;
+      fallback ??= anchor;
+    }
+    if (fallback !== null) return fallback;
+  }
+  if (input.projectionMessages && input.projectionMessages.length > 0) {
+    let fallback: MailboxUserMessageAnchor | null = null;
+    for (let index = input.projectionMessages.length - 1; index >= 0; index -= 1) {
+      const message = input.projectionMessages[index];
+      if (!message || message.role !== "user") continue;
+      const anchor = { id: message.id, text: message.text };
+      if (message.senderThreadId === undefined) return anchor;
+      fallback ??= anchor;
+    }
+    if (fallback !== null) return fallback;
+  }
+  return null;
+}
+
+export function buildMailboxDeferralOptions(input: {
+  readonly isWorking: boolean;
+  readonly anchorMessage?: MailboxUserMessageAnchor | null | undefined;
+}): DeferMailboxThreadOptions | undefined {
+  if (!input.isWorking) return undefined;
+  return {
+    requeuedWhileWorking: true,
+    anchorMessageId: input.anchorMessage?.id ?? null,
+    anchorMessageText: input.anchorMessage?.text ?? null,
+  };
+}
+
+export function isThreadMailboxQueueable(
+  thread: Pick<EnvironmentThreadShell, "archivedAt" | "lineage"> & {
+    readonly delegatedFrom?: EnvironmentThreadShell["delegatedFrom"] | undefined;
+    readonly handoff?: EnvironmentThreadShell["handoff"] | undefined;
+  },
+): boolean {
+  return (
+    thread.archivedAt === null &&
+    thread.delegatedFrom == null &&
+    thread.handoff?.state !== "departed" &&
+    isListedThreadLineage(thread.lineage)
+  );
+}
+
+export function canShowMailboxComposerRequeue(input: {
+  readonly isMailboxMode: boolean;
+  readonly isDraft: boolean;
+  readonly queueable: boolean;
+  readonly hasContent: boolean;
+  readonly editingQueuedMessage: boolean;
+  readonly dictationActive: boolean;
+  readonly pendingInput: boolean;
+  readonly interactionLocked: boolean;
+}): boolean {
+  return (
+    input.isMailboxMode &&
+    !input.isDraft &&
+    input.queueable &&
+    !input.hasContent &&
+    !input.editingQueuedMessage &&
+    !input.dictationActive &&
+    !input.pendingInput &&
+    !input.interactionLocked
+  );
 }
 
 export function isMailboxWorkingRequeueActive(deferral: MailboxQueueDeferral | undefined): boolean {

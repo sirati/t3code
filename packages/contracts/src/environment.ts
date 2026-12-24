@@ -32,6 +32,8 @@ export const HTTP_USAGE_LIMIT_SOURCES_CAPABILITY = "httpUsageLimitSources";
 export const PROXY_LIMIT_RECOVERY_CAPABILITY = "proxyLimitRecovery";
 /** Client supports workspace profile projection directly; older clients receive default-workspace projection. */
 export const WORKSPACE_PROFILES_CAPABILITY = "workspaceProfiles";
+/** Client renders clickable inter-agent sender links directly in the folded message header. */
+export const CLICKABLE_AGENT_SENDER_CAPABILITY = "clickableAgentSender";
 
 export const ExecutionEnvironmentPlatformOs = Schema.Literals([
   "darwin",

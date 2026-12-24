@@ -1,6 +1,7 @@
 import { MarkedText, markedTextEnglish, translatableMessage } from "../errors/translatable.ts";
 import { msg } from "gt-i18n";
 import {
+  CLICKABLE_AGENT_SENDER_CAPABILITY,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
@@ -119,6 +120,7 @@ const isOrchestrationRequest = (url: string) => url.includes("/api/orchestration
 const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [
   PROXY_LIMIT_RECOVERY_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
+  CLICKABLE_AGENT_SENDER_CAPABILITY,
 ] as const;
 
 /** The URL an orchestration request sends, for signing; other URLs are returned as is. */

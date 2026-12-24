@@ -6,12 +6,15 @@ import {
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
 import { queuedRunMoves } from "@t3tools/client-runtime/state/thread-workflows";
 import {
+  canOpenInterAgentSender,
+  resolveInterAgentSenderTarget,
   resolveUserMessagePresentation,
   withoutVoiceReferences,
 } from "@t3tools/client-runtime/user-message";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
+  type OrchestrationV2LinkedSender,
   type RunId,
   type ScheduledTaskId,
   type ThreadId,
@@ -36,6 +39,8 @@ import { useEffect, useRef, useState } from "react";
 import { renderRoot, Text, View, ViewController } from "nitro-ui-renderer";
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
+import { openAppLink } from "../../navigation/rootNavigation.ts";
+import { environmentPresentations } from "../../state/environments.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { useEnvironmentScope, useScheduledTaskTitle } from "../../state/server.ts";
 import {
@@ -64,6 +69,80 @@ type QueueTarget = { readonly environmentId: EnvironmentId; readonly threadId: T
 type QueueAction = "steer" | "edit" | "moveUp" | "moveDown" | "remove";
 
 const targetAtom = Atom.make<QueueTarget | null>(null).pipe(Atom.keepAlive);
+const NO_THREAD_SHELL_ATOM = Atom.make<{ readonly title: string } | null>(null);
+const NO_PRESENTATIONS_ATOM: typeof environmentPresentations.presentationsAtom = Atom.make(
+  new Map(),
+);
+const selectShellTitle = (shell: { readonly title: string } | null) =>
+  shell === null ? null : shell.title.trim();
+
+interface QueuedAgentSenderMessage {
+  readonly senderThreadId?: ThreadId | undefined;
+  readonly linkedSender?: OrchestrationV2LinkedSender | undefined;
+}
+
+function QueuedAgentSender(props: {
+  readonly environmentId: EnvironmentId;
+  readonly message: QueuedAgentSenderMessage;
+}) {
+  const theme = useTheme();
+  const m = useMessages();
+  const sender = resolveInterAgentSenderTarget(props.environmentId, props.message);
+  const senderShellTitle = useAtomValue(
+    sender ? environmentThreadShells.quietThreadShellAtom(sender.ref) : NO_THREAD_SHELL_ATOM,
+    selectShellTitle,
+  );
+  const hasLinkedEnvironment = useAtomValue(
+    sender?.linked ? environmentPresentations.presentationsAtom : NO_PRESENTATIONS_ATOM,
+    (presentations) => (sender?.linked ? presentations.has(sender.ref.environmentId) : false),
+  );
+  const canOpenSender = canOpenInterAgentSender(sender, hasLinkedEnvironment);
+  const label = senderShellTitle || sender?.fallbackTitle || m(msg("Agent"));
+  if (canOpenSender) {
+    return (
+      <Pressable
+        onPress={() => {
+          uikit().dismissSheet();
+          openAppLink({
+            kind: "thread",
+            environmentId: sender.ref.environmentId,
+            threadId: sender.ref.threadId,
+          });
+        }}
+        layout={{ alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 4 }}
+      >
+        <Icon name="bubble.left.and.bubble.right" size={11} color={theme.muted} />
+        <View layout={{ flexShrink: 1 }}>
+          <Text
+            fontSize={11}
+            fontWeight="medium"
+            color={theme.muted}
+            numberOfLines={1}
+            iosRenderer="label"
+          >
+            {label}
+          </Text>
+          <View layout={{ height: 1 }} style={{ background: theme.muted }} />
+        </View>
+      </Pressable>
+    );
+  }
+  return (
+    <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+      <Icon name="bubble.left.and.bubble.right" size={11} color={theme.muted} />
+      <Text
+        fontSize={11}
+        fontWeight="medium"
+        color={theme.muted}
+        numberOfLines={1}
+        iosRenderer="label"
+        layout={{ flexShrink: 1 }}
+      >
+        {label}
+      </Text>
+    </View>
+  );
+}
 
 function QueuedAutomationSender(props: {
   readonly environmentId: EnvironmentId;
@@ -293,6 +372,8 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
                       environmentId={target.environmentId}
                       scheduledTaskId={presentation?.scheduledTaskId}
                     />
+                  ) : attribution === "agent" && message ? (
+                    <QueuedAgentSender environmentId={target.environmentId} message={message} />
                   ) : attribution === "t3code" ? (
                     <Text fontSize={11} fontWeight="medium" color={theme.muted}>
                       {m(msg("Sent by T3 Code"))}

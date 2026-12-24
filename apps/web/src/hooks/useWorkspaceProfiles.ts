@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   DEFAULT_WORKSPACE_PROFILE_ID,
   createWorkspaceProfileId,
@@ -16,6 +16,7 @@ import {
 import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
   countUnsettledThreadsInWorkspace,
+  isSubthreadWithoutWorkspaceAffinity,
   isThreadSeenByWorkspace,
   isThreadVisibleInWorkspace,
   projectThreadShellForWorkspace,
@@ -25,18 +26,22 @@ import {
   resolveThreadRowSentFromLabel,
   resolveThreadVisibleWorkspaceIds,
   resolveThreadWorkspacePlacement,
+  resolveWorkspaceAffinityOwner,
   shouldLabelArchiveEverywhere,
   type EnvironmentWorkspaceThreadStates,
   type ProjectableWorkspaceThreadShell,
   type ThreadWorkspacePlacement,
+  type WorkspaceAffinityThreadNode,
 } from "@t3tools/client-runtime/state/workspace-profiles";
 import { Atom } from "effect/reactivity";
 import { mSource, type M } from "gt-react";
+import { useContext } from "react";
 
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { environmentSummaries } from "../state/presentation";
 import { environmentServerConfigsAtom } from "../state/server";
 import { environmentSession } from "../state/session";
+import { environmentThreadShells } from "../state/threads";
 import { useAtomCommand } from "../state/use-atom-command";
 import {
   activeWorkspaceIdAtom,
@@ -70,6 +75,7 @@ export function useEnvironmentWorkspaceThreadStatesMap(
 }
 
 export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null) {
+  const registry = useContext(RegistryContext);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const environmentIds = useAtomValue(environmentSummaries.environmentIdsAtom);
   const syncedState = useAtomValue(syncedWorkspacesStateAtom);
@@ -146,43 +152,108 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
     return effectiveEnvironmentId !== null ? [effectiveEnvironmentId] : [];
   };
 
+  const lookupThreadShell = (ref: {
+    readonly environmentId?: EnvironmentId | undefined;
+    readonly threadId: ThreadId;
+  }): WorkspaceAffinityThreadNode | null => {
+    if (ref.environmentId === undefined) return null;
+    return registry.get(
+      environmentThreadShells.threadShellAtom({
+        environmentId: ref.environmentId,
+        threadId: ref.threadId,
+      }),
+    );
+  };
+
+  const resolveAffinity = (
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "lineage" | "delegatedFrom"
+    > & {
+      readonly archivedAt?: string | null | undefined;
+      readonly settledOverride?: "settled" | "active" | null | undefined;
+    },
+  ) =>
+    resolveWorkspaceAffinityOwner(thread, {
+      findThread: lookupThreadShell,
+      hasStatesForThread: (ref) =>
+        ref.environmentId !== undefined &&
+        (statesByEnvironment.get(ref.environmentId)?.statesByThreadId.get(ref.threadId)?.length ??
+          0) > 0,
+    });
+
+  const resolveAffinityThreadRef = (
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "lineage" | "delegatedFrom"
+    >,
+  ): ScopedThreadRef => {
+    const owner = resolveAffinity(thread);
+    return {
+      environmentId: owner.environmentId ?? thread.environmentId,
+      threadId: owner.threadId,
+    };
+  };
+
   const getThreadStates = (
     environmentId: EnvironmentId,
     threadId: ThreadId,
-  ): ReadonlyArray<ThreadWorkspaceStateEntry> =>
-    statesByEnvironment.get(environmentId)?.statesByThreadId.get(threadId) ?? [];
+  ): ReadonlyArray<ThreadWorkspaceStateEntry> => {
+    const shell = lookupThreadShell({ environmentId, threadId });
+    if (shell !== null) {
+      const owner = resolveAffinity({
+        environmentId,
+        id: threadId,
+        lineage: shell.lineage,
+        delegatedFrom: shell.delegatedFrom,
+      });
+      const ownerEnvId = owner.environmentId ?? environmentId;
+      return statesByEnvironment.get(ownerEnvId)?.statesByThreadId.get(owner.threadId) ?? [];
+    }
+    return statesByEnvironment.get(environmentId)?.statesByThreadId.get(threadId) ?? [];
+  };
 
   const isThreadSeenByActiveWorkspace = (
-    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id">,
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "lineage" | "delegatedFrom"
+    >,
   ): boolean => {
+    const owner = resolveAffinity(thread);
+    const ownerEnvId = owner.environmentId ?? thread.environmentId;
     const {
       activeWorkspace: envActiveWorkspace,
       defaultWorkspaceId,
       statesForEnv,
-    } = resolveEnvWorkspaces(thread.environmentId);
+    } = resolveEnvWorkspaces(ownerEnvId);
     return isThreadSeenByWorkspace({
       workspaceId: envActiveWorkspace.id,
       defaultWorkspaceId,
-      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      statesForThread: statesForEnv.statesByThreadId.get(owner.threadId) ?? [],
       statesLoaded: statesForEnv.loaded,
     });
   };
 
   const isThreadVisibleInActiveWorkspace = (
-    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id" | "archivedAt">,
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "archivedAt" | "lineage" | "delegatedFrom"
+    >,
   ): boolean => {
+    const owner = resolveAffinity(thread);
+    const ownerEnvId = owner.environmentId ?? thread.environmentId;
     const {
       workspaces,
       activeWorkspace: envActiveWorkspace,
       defaultWorkspaceId,
       statesForEnv,
-    } = resolveEnvWorkspaces(thread.environmentId);
+    } = resolveEnvWorkspaces(ownerEnvId);
     return isThreadVisibleInWorkspace({
       workspaceId: envActiveWorkspace.id,
       defaultWorkspaceId,
-      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      statesForThread: statesForEnv.statesByThreadId.get(owner.threadId) ?? [],
       statesLoaded: statesForEnv.loaded,
-      archivedAt: thread.archivedAt,
+      archivedAt: owner.isSubthread ? (owner.ownerThread?.archivedAt ?? null) : thread.archivedAt,
       workspaces,
     });
   };
@@ -190,50 +261,62 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
   const getThreadPlacement = (
     thread: Pick<
       ProjectableWorkspaceThreadShell,
-      "environmentId" | "id" | "archivedAt" | "settledOverride"
+      "environmentId" | "id" | "archivedAt" | "settledOverride" | "lineage" | "delegatedFrom"
     >,
   ): ThreadWorkspacePlacement => {
+    const owner = resolveAffinity(thread);
+    const ownerEnvId = owner.environmentId ?? thread.environmentId;
     const {
       workspaces,
       activeWorkspace: envActiveWorkspace,
       defaultWorkspaceId,
       statesForEnv,
-    } = resolveEnvWorkspaces(thread.environmentId);
+    } = resolveEnvWorkspaces(ownerEnvId);
     return resolveThreadWorkspacePlacement({
       activeWorkspaceId: envActiveWorkspace.id,
       workspaces,
       defaultWorkspaceId,
-      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      statesForThread: statesForEnv.statesByThreadId.get(owner.threadId) ?? [],
       statesLoaded: statesForEnv.loaded,
-      threadArchivedAt: thread.archivedAt,
-      threadSettledOverride: thread.settledOverride,
+      threadArchivedAt: owner.isSubthread
+        ? (owner.ownerThread?.archivedAt ?? null)
+        : thread.archivedAt,
+      threadSettledOverride: owner.isSubthread
+        ? (owner.ownerThread?.settledOverride ?? null)
+        : thread.settledOverride,
     });
   };
 
   const isThreadInOtherWorkspaces = (
     thread: Pick<
       ProjectableWorkspaceThreadShell,
-      "environmentId" | "id" | "archivedAt" | "settledOverride"
+      "environmentId" | "id" | "archivedAt" | "settledOverride" | "lineage" | "delegatedFrom"
     >,
   ): boolean => getThreadPlacement(thread) === "otherWorkspaces";
 
   const getVisibleWorkspaceIds = (
-    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id" | "archivedAt">,
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "archivedAt" | "lineage" | "delegatedFrom"
+    >,
   ): ReadonlySet<T3WorkspaceProfileId> => {
-    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvWorkspaces(
-      thread.environmentId,
-    );
+    const owner = resolveAffinity(thread);
+    const ownerEnvId = owner.environmentId ?? thread.environmentId;
+    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvWorkspaces(ownerEnvId);
     return resolveThreadVisibleWorkspaceIds({
       workspaces,
       defaultWorkspaceId,
-      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
-      archivedAt: thread.archivedAt,
+      statesForThread: statesForEnv.statesByThreadId.get(owner.threadId) ?? [],
+      archivedAt: owner.isSubthread ? (owner.ownerThread?.archivedAt ?? null) : thread.archivedAt,
     });
   };
 
   const projectThreadForActiveWorkspace = <T extends ProjectableWorkspaceThreadShell>(
     thread: T,
   ): T => {
+    if (isSubthreadWithoutWorkspaceAffinity(thread)) {
+      return thread;
+    }
     const {
       workspaces,
       activeWorkspace: envActiveWorkspace,
@@ -250,32 +333,40 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
   };
 
   const getOtherOwnerNames = (
-    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id">,
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "lineage" | "delegatedFrom"
+    >,
   ): ReadonlyArray<string> => {
+    const owner = resolveAffinity(thread);
+    const ownerEnvId = owner.environmentId ?? thread.environmentId;
     const {
       workspaces,
       activeWorkspace: envActiveWorkspace,
       defaultWorkspaceId,
       statesForEnv,
-    } = resolveEnvWorkspaces(thread.environmentId);
+    } = resolveEnvWorkspaces(ownerEnvId);
     return resolveOtherOwnerWorkspaceNames({
       activeWorkspaceId: envActiveWorkspace.id,
       defaultWorkspaceId,
       workspaces,
-      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      statesForThread: statesForEnv.statesByThreadId.get(owner.threadId) ?? [],
     });
   };
 
   const getThreadOriginWorkspace = (
-    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id">,
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "lineage" | "delegatedFrom"
+    >,
   ): { readonly id: T3WorkspaceProfileId; readonly name: string } | null => {
-    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvWorkspaces(
-      thread.environmentId,
-    );
+    const owner = resolveAffinity(thread);
+    const ownerEnvId = owner.environmentId ?? thread.environmentId;
+    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvWorkspaces(ownerEnvId);
     return resolveThreadOriginWorkspace({
       defaultWorkspaceId,
       workspaces,
-      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      statesForThread: statesForEnv.statesByThreadId.get(owner.threadId) ?? [],
     });
   };
 
@@ -284,9 +375,13 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
    * concrete workspace has an unread explicit share (`sentFromWorkspaceId`) from another workspace.
    */
   const getSentFromLabel = (
-    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id">,
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "lineage" | "delegatedFrom"
+    >,
     resolve: M = mSource,
   ): string | null => {
+    if (isSubthreadWithoutWorkspaceAffinity(thread)) return null;
     const {
       workspaces,
       activeWorkspace: envActiveWorkspace,
@@ -305,9 +400,10 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
   const shouldArchiveEverywhere = (
     thread: Pick<
       ProjectableWorkspaceThreadShell,
-      "environmentId" | "id" | "archivedAt" | "settledOverride"
+      "environmentId" | "id" | "archivedAt" | "settledOverride" | "lineage" | "delegatedFrom"
     >,
   ): boolean => {
+    if (isSubthreadWithoutWorkspaceAffinity(thread)) return false;
     const {
       workspaces,
       activeWorkspace: envActiveWorkspace,
@@ -339,6 +435,7 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
     activeWorkspaceId: activeWorkspace.id,
     hasMultipleWorkspaces: concreteWorkspaces.length > 1,
     statesByEnvironment,
+    resolveAffinityThreadRef,
     getThreadStates,
     getThreadPlacement,
     isThreadInOtherWorkspaces,
@@ -461,10 +558,20 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
       readonly visible: boolean;
       readonly sentFromWorkspaceId?: T3WorkspaceProfileId | null | undefined;
     }): Promise<boolean> => {
+      const shell = lookupThreadShell(input.threadRef);
+      const targetRef =
+        shell !== null && isSubthreadWithoutWorkspaceAffinity(shell)
+          ? resolveAffinityThreadRef({
+              environmentId: input.threadRef.environmentId,
+              id: input.threadRef.threadId,
+              lineage: shell.lineage,
+              delegatedFrom: shell.delegatedFrom,
+            })
+          : input.threadRef;
       const result = await setThreadVisibilityCmd({
-        environmentId: input.threadRef.environmentId,
+        environmentId: targetRef.environmentId,
         input: {
-          threadId: input.threadRef.threadId,
+          threadId: targetRef.threadId,
           workspaceId: input.workspaceId,
           visible: input.visible,
           ...(input.sentFromWorkspaceId !== undefined

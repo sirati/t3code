@@ -747,6 +747,7 @@ function ThreadRouteContent(
   } = useThreadSelection();
   const {
     activeWorkspace: activeMobileWorkspace,
+    resolveAffinityThreadRef,
     isThreadInOtherWorkspaces,
     projectThreadForActiveWorkspace,
     setThreadVisibility,
@@ -931,6 +932,17 @@ function ThreadRouteContent(
   const routeConnectionError = routeEnvironmentRuntime
     ? runtimeConnectionErrorText(routeEnvironmentRuntime, m)
     : null;
+  const selectedWorkspaceAffinityRef =
+    selectedThread !== null ? resolveAffinityThreadRef(selectedThread) : null;
+  const selectedWorkspaceInheritedOwnerRef =
+    selectedWorkspaceAffinityRef !== null &&
+    selectedThread !== null &&
+    (selectedWorkspaceAffinityRef.environmentId !== selectedThread.environmentId ||
+      selectedWorkspaceAffinityRef.threadId !== selectedThread.id)
+      ? selectedWorkspaceAffinityRef
+      : null;
+  // Keep workspace placement reactive while viewing a subthread if its owning parent changes.
+  useQuietThreadShell(selectedWorkspaceInheritedOwnerRef);
   const projectedSelectedThread =
     selectedThread && selectedThreadListed
       ? projectThreadForActiveWorkspace(selectedThread)
@@ -944,15 +956,19 @@ function ThreadRouteContent(
       }
     : null;
   const selectedThreadInOtherWorkspaces = Boolean(
-    selectedThread && selectedThreadListed && isThreadInOtherWorkspaces(selectedThread),
+    selectedThread && selectedThreadCreation === null && isThreadInOtherWorkspaces(selectedThread),
   );
   const handleActivateInActiveWorkspace = useStableCallback(async () => {
     if (!selectedThread) return;
     const key = scopedThreadKey(selectedThread.environmentId, selectedThread.id);
     if (activatingWorkspaceThreadKey === key) return;
     setActivatingWorkspaceThreadKey(key);
+    const targetRef = selectedWorkspaceInheritedOwnerRef ?? {
+      environmentId: selectedThread.environmentId,
+      threadId: selectedThread.id,
+    };
     const succeeded = await setThreadVisibility({
-      threadRef: { environmentId: selectedThread.environmentId, threadId: selectedThread.id },
+      threadRef: targetRef,
       workspaceId: activeMobileWorkspace.id,
       visible: true,
     });

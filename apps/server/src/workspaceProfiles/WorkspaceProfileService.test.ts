@@ -166,7 +166,7 @@ function makeMockShell(row: MockThreadRow): OrchestrationV2ThreadShell {
     branch: null,
     worktreePath: null,
     activeProviderThreadId: null,
-    lineage: {
+    lineage: row.lineage ?? {
       rootThreadId: row.id,
       parentThreadId: null,
       relationshipToParent: null,
@@ -1561,6 +1561,529 @@ describe("WorkspaceProfileService (SQLite)", () => {
           afterRecipientVisit.find((entry) => entry.workspaceId === work.workspace.id)
             ?.sentFromWorkspaceId,
         );
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "rejects setThreadVisibility on subthreads and preserves direct subagent settling/archiving parity without touching parent workspace rows",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+
+        const work = yield* service.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+
+        const parentId = ThreadId.make("t-parity-parent");
+        const subagentId = ThreadId.make("t-parity-subagent");
+        const nestedSubagentId = ThreadId.make("t-parity-nested-subagent");
+        const sideChatId = ThreadId.make("t-parity-sidechat");
+        const createdSubagentId = ThreadId.make("t-parity-created-subagent");
+
+        yield* insertMockThread({
+          id: parentId,
+          createdAt: "2026-04-10T10:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: subagentId,
+          createdAt: "2026-04-10T10:01:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: parentId,
+            relationshipToParent: "subagent",
+          },
+        });
+        yield* insertMockThread({
+          id: nestedSubagentId,
+          createdAt: "2026-04-10T10:02:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: subagentId,
+            relationshipToParent: "subagent",
+          },
+        });
+        yield* insertMockThread({
+          id: sideChatId,
+          createdAt: "2026-04-10T10:03:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: parentId,
+            relationshipToParent: "fork",
+            sideChat: true,
+          },
+        });
+
+        // Parent is active in BOTH default and Work (multi-workspace consensus applies to parent).
+        yield* service.recordThreadCreated({ threadId: parentId, workspaceProfileId: "default" });
+        yield* service.setThreadVisibility({
+          threadId: parentId,
+          workspaceId: work.workspace.id,
+          visible: true,
+        });
+
+        // setThreadVisibility MUST reject every subthread kind and create ZERO rows.
+        for (const nonListedId of [subagentId, nestedSubagentId, sideChatId]) {
+          const exit = yield* Effect.exit(
+            service.setThreadVisibility({
+              threadId: nonListedId,
+              workspaceId: work.workspace.id,
+              visible: true,
+            }),
+          );
+          assert.isTrue(Exit.isFailure(exit));
+          assert.deepStrictEqual(yield* store.listByThreadId(nonListedId), []);
+        }
+
+        const dispatched: OrchestrationV2Command[] = [];
+        let seq = 1;
+        const dispatchGlobal = (command: OrchestrationV2Command) =>
+          Effect.gen(function* () {
+            dispatched.push(command);
+            if (command.type === "thread.create") {
+              yield* insertMockThread({
+                id: command.threadId,
+                createdAt: "2026-04-10T10:05:00.000Z",
+                settledOverride: null,
+                settledAt: null,
+                archivedAt: null,
+                pinnedAt: null,
+                group: null,
+                lineage: {
+                  rootThreadId: parentId,
+                  parentThreadId: parentId,
+                  relationshipToParent: "subagent",
+                },
+              });
+            }
+            seq += 1;
+            return { sequence: seq, replayed: false };
+          });
+
+        // thread.create with subagentParent never writes workspace state rows.
+        yield* service.dispatchCommand(
+          {
+            type: "thread.create",
+            commandId: CommandId.make("cmd-create-subagent-direct"),
+            createdBy: "agent",
+            creationSource: "mcp",
+            workspaceProfileId: work.workspace.id,
+            threadId: createdSubagentId,
+            projectId: PROJECT_ID,
+            title: "Subagent",
+            modelSelection: { instanceId: PROVIDER_ID, model: "gpt-5" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            subagentParent: {
+              rootThreadId: parentId,
+              parentThreadId: parentId,
+            },
+          },
+          dispatchGlobal,
+        );
+        assert.deepStrictEqual(yield* store.listByThreadId(createdSubagentId), []);
+
+        // Subagent settle, unsettle, auto-settle, archive, and unarchive bypass workspace consensus
+        // completely across custom workspace, default, and Everything, never create rows, and never
+        // alter the parent's workspace state rows.
+        const parentBefore = yield* store.listByThreadId(parentId);
+        for (const wsId of [work.workspace.id, "default", EVERYTHING_WORKSPACE_PROFILE_ID]) {
+          yield* service.dispatchCommand(
+            {
+              type: "thread.settle",
+              commandId: CommandId.make(`cmd-sub-settle-${wsId}`),
+              threadId: subagentId,
+              workspaceProfileId: wsId,
+            },
+            dispatchGlobal,
+          );
+          yield* service.dispatchCommand(
+            {
+              type: "thread.unsettle",
+              commandId: CommandId.make(`cmd-sub-unsettle-${wsId}`),
+              threadId: subagentId,
+              workspaceProfileId: wsId,
+              reason: "user",
+            },
+            dispatchGlobal,
+          );
+        }
+        yield* service.dispatchCommand(
+          {
+            type: "thread.auto-settle",
+            commandId: CommandId.make("cmd-sub-autosettle"),
+            threadId: subagentId,
+            snapshotAt: DateTime.makeUnsafe("2026-04-10T10:10:00.000Z"),
+          },
+          dispatchGlobal,
+        );
+        yield* service.dispatchCommand(
+          {
+            type: "thread.archive",
+            commandId: CommandId.make("cmd-sub-archive"),
+            threadId: subagentId,
+            workspaceProfileId: work.workspace.id,
+          },
+          dispatchGlobal,
+        );
+        yield* service.dispatchCommand(
+          {
+            type: "thread.unarchive",
+            commandId: CommandId.make("cmd-sub-unarchive"),
+            threadId: subagentId,
+            workspaceProfileId: work.workspace.id,
+          },
+          dispatchGlobal,
+        );
+
+        assert.strictEqual(dispatched.filter((c) => c.type === "thread.settle").length, 3);
+        assert.strictEqual(dispatched.filter((c) => c.type === "thread.unsettle").length, 3);
+        assert.strictEqual(dispatched.filter((c) => c.type === "thread.auto-settle").length, 1);
+        assert.strictEqual(dispatched.filter((c) => c.type === "thread.archive").length, 1);
+        assert.strictEqual(dispatched.filter((c) => c.type === "thread.unarchive").length, 1);
+        assert.deepStrictEqual(yield* store.listByThreadId(subagentId), []);
+        assert.deepStrictEqual(yield* store.listByThreadId(parentId), parentBefore);
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "projects subthreads for vanilla clients using ancestor workspace visibility while preserving subthread settle/archive state",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+
+        const work = yield* service.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+
+        const workParentId = ThreadId.make("t-van-work-parent");
+        const workSubId = ThreadId.make("t-van-work-sub");
+        const workNestedSubId = ThreadId.make("t-van-work-nested-sub");
+        const legacyParentId = ThreadId.make("t-van-legacy-parent");
+        const legacySubId = ThreadId.make("t-van-legacy-sub");
+
+        const workParentRow: MockThreadRow = {
+          id: workParentId,
+          createdAt: "2026-04-11T10:00:00.000Z",
+          settledOverride: "settled",
+          settledAt: "2026-04-11T11:00:00.000Z",
+          archivedAt: null,
+          pinnedAt: "2026-04-11T10:05:00.000Z",
+          group: { id: "g-work", name: "Work Group" },
+        };
+        const workSubRow: MockThreadRow = {
+          id: workSubId,
+          createdAt: "2026-04-11T10:01:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: workParentId,
+            parentThreadId: workParentId,
+            relationshipToParent: "subagent",
+          },
+        };
+        const workNestedSubRow: MockThreadRow = {
+          id: workNestedSubId,
+          createdAt: "2026-04-11T10:02:00.000Z",
+          settledOverride: "settled",
+          settledAt: "2026-04-11T12:00:00.000Z",
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: workParentId,
+            parentThreadId: workSubId,
+            relationshipToParent: "subagent",
+          },
+        };
+        const legacyParentRow: MockThreadRow = {
+          id: legacyParentId,
+          createdAt: "2026-04-11T10:03:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        };
+        const legacySubRow: MockThreadRow = {
+          id: legacySubId,
+          createdAt: "2026-04-11T10:04:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: legacyParentId,
+            parentThreadId: legacyParentId,
+            relationshipToParent: "subagent",
+          },
+        };
+
+        for (const row of [
+          workParentRow,
+          workSubRow,
+          workNestedSubRow,
+          legacyParentRow,
+          legacySubRow,
+        ]) {
+          yield* insertMockThread(row);
+        }
+        // Only workParentId has explicit Work row; legacyParentId stays unmaterialized (default).
+        yield* service.recordThreadCreated({
+          threadId: workParentId,
+          workspaceProfileId: work.workspace.id,
+        });
+        yield* service.dispatchCommand(
+          {
+            type: "thread.settle",
+            commandId: CommandId.make("cmd-settle-van-parent"),
+            threadId: workParentId,
+            workspaceProfileId: work.workspace.id,
+          },
+          () => Effect.succeed({ sequence: 1, replayed: false }),
+        );
+
+        // Project ONLY the subagent shells (without passing parent shells in the array) to test ancestor DB lookup!
+        const subShells = [
+          makeMockShell(workSubRow),
+          makeMockShell(workNestedSubRow),
+          makeMockShell(legacySubRow),
+        ];
+
+        const inWork = yield* service.projectShellsForVanilla(subShells, work.workspace.id);
+        const workSubInWork = inWork.find((s) => s.id === workSubId)!;
+        const workNestedInWork = inWork.find((s) => s.id === workNestedSubId)!;
+        const legacySubInWork = inWork.find((s) => s.id === legacySubId)!;
+
+        // Work subagents stay visible (unarchived) in Work and keep their OWN settledOverride/pinned/group.
+        assert.isNull(workSubInWork.archivedAt);
+        assert.isNull(workSubInWork.settledOverride);
+        assert.isNull(workSubInWork.pinnedAt);
+        assert.isNull(workSubInWork.group);
+        assert.isNull(workNestedInWork.archivedAt);
+        assert.strictEqual(workNestedInWork.settledOverride, "settled");
+        // Legacy default parent's subagent is archived when viewing Work.
+        assert.isNotNull(legacySubInWork.archivedAt);
+
+        // In default workspace, Work's subagents are archived while legacy default parent's subagent is visible.
+        const inDefault = yield* service.projectShellsForVanilla(subShells, "default");
+        assert.isNotNull(inDefault.find((s) => s.id === workSubId)?.archivedAt);
+        assert.isNotNull(inDefault.find((s) => s.id === workNestedSubId)?.archivedAt);
+        assert.isNull(inDefault.find((s) => s.id === legacySubId)?.archivedAt);
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "copyThreadWorkspacesOnPromote copies all accessible workspaces from former top-level ancestor (explicit and legacy) and clearSubthreadWorkspaceStates removes stray rows",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+
+        const work = yield* service.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+        const side = yield* service.createWorkspace({
+          name: "Side",
+          includeExistingThreads: false,
+        });
+
+        const multiParentId = ThreadId.make("t-promote-multi-parent");
+        const midSubId = ThreadId.make("t-promote-mid-sub");
+        const promotedId = ThreadId.make("t-promote-target");
+        const legacyParentId = ThreadId.make("t-promote-legacy-parent");
+        const promotedFromLegacyId = ThreadId.make("t-promote-from-legacy");
+
+        yield* insertMockThread({
+          id: multiParentId,
+          createdAt: "2026-04-12T10:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: midSubId,
+          createdAt: "2026-04-12T10:01:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: multiParentId,
+            parentThreadId: multiParentId,
+            relationshipToParent: "subagent",
+          },
+        });
+        // Promoted thread is already listed after reparent mutation and happens to be settled itself.
+        yield* insertMockThread({
+          id: promotedId,
+          createdAt: "2026-04-12T10:02:00.000Z",
+          settledOverride: "settled",
+          settledAt: "2026-04-12T10:30:00.000Z",
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: legacyParentId,
+          createdAt: "2026-04-12T10:03:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: promotedFromLegacyId,
+          createdAt: "2026-04-12T10:04:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+
+        // multiParentId accesses default (settled) + Work (active), and is archived in Side.
+        yield* store.upsertMany([
+          {
+            threadId: multiParentId,
+            workspaceId: "default",
+            seenAt: IsoDateTime.make("2026-04-12T10:00:00.000Z"),
+            lastSentAt: IsoDateTime.make("2026-04-12T10:00:00.000Z"),
+            sentFromWorkspaceId: null,
+            settledAt: IsoDateTime.make("2026-04-12T10:15:00.000Z"),
+            archivedAt: null,
+            pinnedAt: IsoDateTime.make("2026-04-12T10:05:00.000Z"),
+            group: { id: "g1", name: "Parent Group" },
+          },
+          {
+            threadId: multiParentId,
+            workspaceId: work.workspace.id,
+            seenAt: IsoDateTime.make("2026-04-12T10:00:00.000Z"),
+            lastSentAt: null,
+            sentFromWorkspaceId: "default",
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+          {
+            threadId: multiParentId,
+            workspaceId: side.workspace.id,
+            seenAt: IsoDateTime.make("2026-04-12T10:00:00.000Z"),
+            lastSentAt: null,
+            sentFromWorkspaceId: null,
+            settledAt: null,
+            archivedAt: IsoDateTime.make("2026-04-12T10:20:00.000Z"),
+            pinnedAt: null,
+            group: null,
+          },
+        ]);
+
+        // Watch stream events during promotion from nested midSubId -> resolves through multiParentId!
+        const eventFiber = yield* service
+          .subscribeThreadStates()
+          .pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
+        yield* Effect.yieldNow;
+
+        const copied = yield* service.copyThreadWorkspacesOnPromote({
+          sourceThreadId: midSubId,
+          promotedThreadId: promotedId,
+        });
+        assert.deepStrictEqual(
+          copied.map((entry) => entry.workspaceId).toSorted(),
+          ["default", work.workspace.id].toSorted(),
+        );
+        for (const entry of copied) {
+          assert.isNull(entry.archivedAt);
+          assert.isNull(entry.pinnedAt);
+          assert.isNull(entry.group);
+          assert.isNull(entry.sentFromWorkspaceId);
+          assert.strictEqual(entry.settledAt, IsoDateTime.make("2026-04-12T10:30:00.000Z"));
+        }
+
+        const events = Array.from(yield* Fiber.join(eventFiber));
+        assert.strictEqual(events[1]?.kind, "upsert");
+        if (events[1]?.kind === "upsert") {
+          assert.deepStrictEqual(
+            events[1].entries.map((entry) => entry.workspaceId).toSorted(),
+            ["default", work.workspace.id].toSorted(),
+          );
+        }
+
+        // Legacy unmaterialized parent (0 rows) falls back to default concrete workspace.
+        const copiedFromLegacy = yield* service.copyThreadWorkspacesOnPromote({
+          sourceThreadId: legacyParentId,
+          promotedThreadId: promotedFromLegacyId,
+        });
+        assert.deepStrictEqual(
+          copiedFromLegacy.map((entry) => entry.workspaceId),
+          ["default"],
+        );
+        assert.isNull(copiedFromLegacy[0]?.settledAt);
+
+        // clearSubthreadWorkspaceStates cleans up any stray rows and emits thread.states.replaced.
+        yield* store.upsertMany([
+          {
+            threadId: midSubId,
+            workspaceId: work.workspace.id,
+            seenAt: IsoDateTime.make("2026-04-12T10:01:00.000Z"),
+            lastSentAt: null,
+            sentFromWorkspaceId: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+        ]);
+        const clearEventFiber = yield* service
+          .subscribeThreadStates()
+          .pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
+        yield* Effect.yieldNow;
+
+        yield* service.clearSubthreadWorkspaceStates(midSubId);
+        assert.deepStrictEqual(yield* store.listByThreadId(midSubId), []);
+        const clearEvents = Array.from(yield* Fiber.join(clearEventFiber));
+        assert.strictEqual(clearEvents[1]?.kind, "thread.states.replaced");
+        if (clearEvents[1]?.kind === "thread.states.replaced") {
+          assert.strictEqual(clearEvents[1].threadId, midSubId);
+          assert.deepStrictEqual(clearEvents[1].entries, []);
+        }
       }).pipe(Effect.provide(makeTestLayer())),
   );
 });

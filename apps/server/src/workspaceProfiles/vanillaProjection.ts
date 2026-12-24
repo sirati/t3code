@@ -1,5 +1,6 @@
 import {
   isEverythingWorkspaceId,
+  isListedThreadLineage,
   type EnvironmentId,
   type OrchestrationV2ThreadShell,
   type T3WorkspaceProfile,
@@ -10,11 +11,14 @@ import * as DateTime from "effect/DateTime";
 
 export interface VanillaThreadShellProjectionInput {
   readonly defaultWorkspaceId: T3WorkspaceProfileId;
+  readonly defaultConcreteWorkspaceId?: T3WorkspaceProfileId | undefined;
   readonly defaultWorkspaceProfile?: T3WorkspaceProfile | undefined;
   readonly targetWorkspaceId?: T3WorkspaceProfileId | undefined;
   readonly targetWorkspaceProfile?: T3WorkspaceProfile | undefined;
   readonly environmentId?: EnvironmentId | undefined;
   readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
+  /** Set for subthreads when the owning top-level thread is archived globally. */
+  readonly ownerArchivedAt?: DateTime.Utc | string | null | undefined;
 }
 
 function parseIsoOrFallback(iso: string | null | undefined, fallback: DateTime.Utc): DateTime.Utc {
@@ -35,12 +39,46 @@ export function projectThreadShellForVanillaWorkspace(
   input: VanillaThreadShellProjectionInput,
 ): OrchestrationV2ThreadShell {
   const targetWorkspaceId = input.targetWorkspaceId ?? input.defaultWorkspaceId;
+  const defaultConcreteWorkspaceId = input.defaultConcreteWorkspaceId ?? input.defaultWorkspaceId;
   const profile = input.targetWorkspaceProfile ?? input.defaultWorkspaceProfile;
   const scopedKey =
     input.environmentId !== undefined ? `${input.environmentId}:${shell.id}` : undefined;
   const states = input.statesForThread.filter(
     (entry) => !isEverythingWorkspaceId(entry.workspaceId),
   );
+
+  // Subthreads inherit workspace visibility from their owning top-level thread without ever
+  // inheriting its settled/archived/pinned/group state.
+  if (
+    shell.delegatedFrom != null ||
+    (shell.lineage !== undefined && !isListedThreadLineage(shell.lineage))
+  ) {
+    const ownerGloballyArchived = (input.ownerArchivedAt ?? null) !== null;
+    let ownerVisibleInTarget: boolean;
+    if (ownerGloballyArchived) {
+      ownerVisibleInTarget = false;
+    } else if (isEverythingWorkspaceId(targetWorkspaceId)) {
+      ownerVisibleInTarget =
+        states.length === 0 || states.some((entry) => entry.archivedAt === null);
+    } else if (states.length === 0) {
+      ownerVisibleInTarget = targetWorkspaceId === defaultConcreteWorkspaceId;
+    } else {
+      const targetState = states.find((entry) => entry.workspaceId === targetWorkspaceId);
+      ownerVisibleInTarget = targetState !== undefined && targetState.archivedAt === null;
+    }
+    if (ownerVisibleInTarget) {
+      return shell;
+    }
+    return {
+      ...shell,
+      archivedAt: shell.archivedAt ?? shell.createdAt ?? shell.updatedAt,
+      pinnedAt: null,
+      pinOrderKey: null,
+      group: null,
+      snoozedUntil: null,
+      snoozedAt: null,
+    };
+  }
 
   if (isEverythingWorkspaceId(targetWorkspaceId)) {
     const activeStates = states.filter((entry) => entry.archivedAt === null);

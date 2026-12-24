@@ -29,6 +29,7 @@ import {
   createWorkspaceProfileEnvironmentAtoms,
   createWorkspaceProfilesConvergenceController,
   isMultiWorkspaceSnapshot,
+  isSubthreadWithoutWorkspaceAffinity,
   nextWorkspacesUpdatedAt,
   registerActiveWorkspaceIdResolver,
   resolveActiveWorkspaceForEnvironment,
@@ -58,6 +59,7 @@ import {
   serverEnvironment,
 } from "./server";
 import { environmentSession, readEnvironmentScope, readEnvironmentScopeDenied } from "./session";
+import { environmentThreadShells } from "./threads";
 
 export const workspaceProfileEnvironment =
   createWorkspaceProfileEnvironmentAtoms(connectionAtomRuntime);
@@ -536,6 +538,10 @@ export function readThreadWorkspaceMenuEntries(
   threadRef: ScopedThreadRef,
   archivedAt?: string | null,
 ): ReadonlyArray<ThreadWorkspaceMenuEntry> {
+  const shell = appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef));
+  if (shell !== null && isSubthreadWithoutWorkspaceAffinity(shell)) {
+    return [];
+  }
   const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
   const serverConfig = appAtomRegistry
     .get(environmentServerConfigsAtom)
@@ -598,6 +604,10 @@ export function readShouldLabelArchiveEverywhere(
   archivedAt?: string | null,
   settledOverride?: "settled" | "active" | null,
 ): boolean {
+  const shell = appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef));
+  if (shell !== null && isSubthreadWithoutWorkspaceAffinity(shell)) {
+    return false;
+  }
   const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
   const serverConfig = appAtomRegistry
     .get(environmentServerConfigsAtom)

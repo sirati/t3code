@@ -343,31 +343,28 @@ export type OrchestratorMcpTaskCancelResult = typeof OrchestratorMcpTaskCancelRe
 export const OrchestratorMcpTaskReparentInput = Schema.Struct({
   taskId: Schema.optional(
     NodeId.annotate({
-      description:
-        "Delegated task id to move (from `delegate_task` or `t3_thread_send`). Provide `taskId` or `childThreadId`.",
+      description: "Delegated task id to move (provide `taskId` or `childThreadId`).",
     }),
   ),
   childThreadId: Schema.optional(
     ThreadId.annotate({
-      description:
-        "Subagent thread id to move. Provide `childThreadId` or `taskId`; if both are passed they must identify the same subagent.",
+      description: "Subagent thread id to move (provide `childThreadId` or `taskId`).",
     }),
   ),
-  targetParentThreadId: ThreadId.annotate({
-    description:
-      "Destination parent thread id. May be another delegated subagent or another top-level thread.",
+  targetParentThreadId: Schema.NullOr(ThreadId).annotate({
+    description: "Destination parent thread id or null to promote to a top-level thread.",
   }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
 export type OrchestratorMcpTaskReparentInput = typeof OrchestratorMcpTaskReparentInput.Type;
 
 export const OrchestratorMcpTaskReparentResult = Schema.Struct({
-  taskId: NodeId,
+  taskId: Schema.NullOr(NodeId),
   previousTaskIds: Schema.Array(NodeId),
   childThreadId: ThreadId,
   link: Schema.optional(Schema.String),
   previousParentThreadId: ThreadId,
-  targetParentThreadId: ThreadId,
+  targetParentThreadId: Schema.NullOr(ThreadId),
   targetParentLink: Schema.optional(Schema.String),
   status: OrchestratorMcpDelegatedTaskStatus,
   workState: Schema.Literals([

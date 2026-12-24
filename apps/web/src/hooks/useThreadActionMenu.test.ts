@@ -22,6 +22,15 @@ const state = vi.hoisted(() => ({
   granted: new Set<string>(),
   effects: [] as string[],
   latestRun: null as { readonly status: string; readonly completedAt: string | null } | null,
+  lineage: { relationshipToParent: null as "subagent" | "fork" | null, sideChat: false },
+  workspaceMenuEntries: [] as ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly visible: boolean;
+    readonly disabled: boolean;
+  }>,
+  archiveEverywhere: false,
+  setThreadWorkspaceVisibility: vi.fn(async () => AsyncResult.success(undefined)),
   completed: deferred<void>(),
   show: vi.fn<
     (
@@ -72,7 +81,7 @@ vi.mock("../state/entities", () => ({
     title: "Thread",
     branch: "main",
     worktreePath: null,
-    lineage: { relationshipToParent: null },
+    lineage: state.lineage,
     runtime: null,
     latestRun: state.latestRun,
   }),
@@ -93,9 +102,9 @@ vi.mock("../state/threadViews", () => ({
 }));
 vi.mock("../state/workspaceProfiles", () => ({
   readActiveWorkspaceForEnvironment: () => ({ id: "default", name: "Default" }),
-  readShouldLabelArchiveEverywhere: () => false,
-  readThreadWorkspaceMenuEntries: () => [],
-  setThreadWorkspaceVisibilityImperative: vi.fn(async () => AsyncResult.success(undefined)),
+  readShouldLabelArchiveEverywhere: () => state.archiveEverywhere,
+  readThreadWorkspaceMenuEntries: () => state.workspaceMenuEntries,
+  setThreadWorkspaceVisibilityImperative: () => state.setThreadWorkspaceVisibility(),
 }));
 vi.mock("../state/environments", () => ({ usePrimaryEnvironmentId: () => "primary" }));
 vi.mock("../state/threads", () => ({ threadEnvironment: { updateMetadata: "metadata" } }));
@@ -201,6 +210,10 @@ beforeEach(() => {
   state.granted = new Set(["primary"]);
   state.effects = [];
   state.latestRun = null;
+  state.lineage = { relationshipToParent: null, sideChat: false };
+  state.workspaceMenuEntries = [];
+  state.archiveEverywhere = false;
+  state.setThreadWorkspaceVisibility.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.completed = deferred<void>();
   state.show.mockReset().mockResolvedValue(null);
 });
@@ -271,5 +284,28 @@ describe("thread menu snooze", () => {
     createMenu().openMenu(position);
     await state.completed.promise;
     expect(state.effects).toEqual(["snoozeThread"]);
+  });
+});
+
+describe("thread menu workspaces", () => {
+  it("hides Show in workspace and Archive everywhere on subthreads while showing them on top-level threads", () => {
+    state.granted.add("secondary");
+    state.workspaceMenuEntries = [
+      { id: "default", name: "Default", visible: true, disabled: false },
+      { id: "work", name: "Work", visible: true, disabled: false },
+    ];
+    state.archiveEverywhere = true;
+
+    createMenu().openMenu(position);
+    const topLevelItems = state.show.mock.calls[0]?.[0] ?? [];
+    expect(topLevelItems.some((item) => item.id === "show-in-workspace")).toBe(true);
+    expect(topLevelItems.find((item) => item.id === "archive")?.label).toBe("Archive everywhere");
+
+    state.show.mockReset().mockResolvedValue(null);
+    state.lineage = { relationshipToParent: "subagent", sideChat: false };
+    createMenu().openMenu(position);
+    const subagentItems = state.show.mock.calls[0]?.[0] ?? [];
+    expect(subagentItems.some((item) => item.id === "show-in-workspace")).toBe(false);
+    expect(subagentItems.find((item) => item.id === "archive")?.label).toBe("Archive thread");
   });
 });

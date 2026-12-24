@@ -194,6 +194,9 @@ const make = Effect.gen(function* () {
           );
           return;
         }
+        if (event.payload.targetParentThreadId === null || event.payload.newTaskId === null) {
+          return;
+        }
         const targetParent = yield* projections.getThreadRecords(
           event.payload.targetParentThreadId,
           ["subagents"],

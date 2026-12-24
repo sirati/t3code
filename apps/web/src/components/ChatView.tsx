@@ -2250,10 +2250,23 @@ export default function ChatView(props: ChatViewProps) {
     turnDiffSummaries.some((summary) => summary.repositories !== undefined);
   const {
     activeWorkspace,
+    resolveAffinityThreadRef,
     isThreadInOtherWorkspaces,
     projectThreadForActiveWorkspace,
     setThreadVisibility,
   } = useWorkspaceProfiles(environmentId);
+  const activeWorkspaceAffinityRef =
+    activeThreadShell !== null ? resolveAffinityThreadRef(activeThreadShell) : null;
+  const activeWorkspaceInheritedOwnerRef =
+    activeWorkspaceAffinityRef !== null &&
+    activeThreadShell !== null &&
+    (activeWorkspaceAffinityRef.environmentId !== activeThreadShell.environmentId ||
+      activeWorkspaceAffinityRef.threadId !== activeThreadShell.id)
+      ? activeWorkspaceAffinityRef
+      : null;
+  // Subscribe to the owning top-level thread's quiet shell while viewing a subthread so workspace
+  // placement stays reactive if the parent's archived/settled state changes.
+  useQuietThreadShell(activeWorkspaceInheritedOwnerRef);
   const projectedActiveThreadShell =
     activeThreadShell !== null ? projectThreadForActiveWorkspace(activeThreadShell) : null;
   const activeThreadInOtherWorkspaces =
@@ -2267,7 +2280,7 @@ export default function ChatView(props: ChatViewProps) {
     if (!activeThreadRef || !activeThreadKey || isActivatingInWorkspace) return;
     setActivatingWorkspaceThreadKey(activeThreadKey);
     const succeeded = await setThreadVisibility({
-      threadRef: activeThreadRef,
+      threadRef: activeWorkspaceInheritedOwnerRef ?? activeThreadRef,
       workspaceId: activeWorkspace.id,
       visible: true,
     });

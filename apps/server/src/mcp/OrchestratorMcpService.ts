@@ -76,6 +76,7 @@ import {
   type ServerProviderModel,
   type ServerSettings as ServerSettingsValue,
   ThreadId,
+  isListedThreadLineage,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   orchestratorMcpThreadReadOnly,
@@ -189,6 +190,7 @@ import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlTo
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -1717,6 +1719,9 @@ const make = Effect.gen(function* () {
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const agentCityStore = Option.getOrUndefined(
     yield* Effect.serviceOption(AgentCityStore.AgentCityStore),
+  );
+  const workspaceProfiles = Option.getOrUndefined(
+    yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
   );
 
   const requireProject = (projectId: ProjectId) =>
@@ -3967,13 +3972,75 @@ const make = Effect.gen(function* () {
         return false;
       });
 
+      const resolveTopLevelWorkspaceOwnerThreadId = Effect.fnUntraced(function* (
+        startThreadId: ThreadId,
+      ) {
+        const seen = new Set<ThreadId>();
+        let current: ThreadId = startThreadId;
+        while (!seen.has(current)) {
+          seen.add(current);
+          const shell: OrchestrationV2ThreadShell | null = yield* getShellOrNull(current);
+          if (shell === null || shell.deletedAt !== null || isListedThreadLineage(shell.lineage)) {
+            return current;
+          }
+          if (shell.lineage.parentThreadId !== null && !seen.has(shell.lineage.parentThreadId)) {
+            current = shell.lineage.parentThreadId;
+            continue;
+          }
+          if (shell.lineage.rootThreadId !== current && !seen.has(shell.lineage.rootThreadId)) {
+            current = shell.lineage.rootThreadId;
+            continue;
+          }
+          return current;
+        }
+        return startThreadId;
+      });
+
       const formatResult = Effect.fnUntraced(function* (moved: {
-        readonly taskId: NodeId;
+        readonly taskId: NodeId | null;
         readonly previousTaskIds: ReadonlyArray<NodeId>;
         readonly childThreadId: ThreadId;
         readonly previousParentThreadId: ThreadId;
-        readonly targetParentThreadId: ThreadId;
+        readonly targetParentThreadId: ThreadId | null;
       }) {
+        if (moved.targetParentThreadId === null || moved.taskId === null) {
+          const childControls = yield* threadManagement
+            .getThreadRecords(
+              moved.childThreadId,
+              [
+                "runs",
+                "messages",
+                "contextTransfers",
+                "subagents",
+                "providerThreads",
+                "providerTurns",
+                "runtimeRequests",
+                "nodes",
+              ],
+              { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
+            )
+            .pipe(Effect.mapError(threadManagementFailure));
+          const progress = delegatedTaskProgress(childControls, { unsettled: true });
+          const latestChildRun = childControls.runs.toSorted((a, b) => b.ordinal - a.ordinal)[0];
+          const runStatus = taskStatusForRun(progress.resultRun ?? latestChildRun);
+          const workState = progress.state;
+          const status =
+            workState === "result_available"
+              ? runStatus
+              : runStatus === "queued" || runStatus === "starting"
+                ? runStatus
+                : "running";
+          return {
+            taskId: null,
+            previousTaskIds: [...moved.previousTaskIds],
+            childThreadId: moved.childThreadId,
+            link: threadLinkFor(scope, childControls.thread.id, childControls.thread.title),
+            previousParentThreadId: moved.previousParentThreadId,
+            targetParentThreadId: null,
+            status,
+            workState,
+          } satisfies OrchestratorMcpTaskReparentResult;
+        }
         const targetReadScope: McpThreadInvocationScope = {
           ...scope,
           thread: { ...scope.thread, threadId: moved.targetParentThreadId },
@@ -4054,6 +4121,26 @@ const make = Effect.gen(function* () {
         resolvedChildThreadId = input.childThreadId!;
       }
 
+      // If this is an idempotent retry where the subagent already moved (or promoted to top-level)
+      // via the same clientRequestId, replay the accepted receipt before checking current lineage/ownership.
+      if (
+        input.clientRequestId !== undefined &&
+        (yield* threadManagement.hasReceipt(commandId).pipe(Effect.orElseSucceed(() => false)))
+      ) {
+        const existingReplay = yield* threadManagement
+          .reparentDelegatedTask({
+            commandId,
+            childThreadId: resolvedChildThreadId,
+            targetParentThreadId: input.targetParentThreadId,
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(Effect.option);
+        if (Option.isSome(existingReplay) && existingReplay.value.replayed === true) {
+          return yield* formatResult(existingReplay.value);
+        }
+      }
+
       const childShell = yield* getShellOrNull(resolvedChildThreadId);
       if (childShell === null || childShell.deletedAt !== null) {
         return yield* threadNotFound(
@@ -4076,26 +4163,6 @@ const make = Effect.gen(function* () {
       const previousParentThreadId =
         resolvedPreviousParentThreadId ?? childShell.lineage.parentThreadId;
 
-      // If this is an idempotent retry where the subagent already moved via the same clientRequestId,
-      // replay the accepted receipt before checking current ownership.
-      if (
-        input.clientRequestId !== undefined &&
-        (yield* threadManagement.hasReceipt(commandId).pipe(Effect.orElseSucceed(() => false)))
-      ) {
-        const existingReplay = yield* threadManagement
-          .reparentDelegatedTask({
-            commandId,
-            childThreadId: resolvedChildThreadId,
-            targetParentThreadId: input.targetParentThreadId,
-            createdBy: "agent",
-            creationSource: "mcp",
-          })
-          .pipe(Effect.option);
-        if (Option.isSome(existingReplay) && existingReplay.value.replayed === true) {
-          return yield* formatResult(existingReplay.value);
-        }
-      }
-
       const callerOwnsSubagent =
         previousParentThreadId === scope.thread.threadId ||
         (yield* isStrictAncestor(scope.thread.threadId, resolvedChildThreadId));
@@ -4106,15 +4173,6 @@ const make = Effect.gen(function* () {
         );
       }
 
-      const targetParentShell = yield* getShellOrNull(input.targetParentThreadId);
-      if (targetParentShell === null || targetParentShell.deletedAt !== null) {
-        return yield* threadNotFound(
-          threadManagement,
-          scope,
-          input.targetParentThreadId,
-          `Target parent thread ${input.targetParentThreadId} was not found.`,
-        );
-      }
       const previousParentShell = yield* getShellOrNull(previousParentThreadId);
       if (previousParentShell === null || previousParentShell.deletedAt !== null) {
         return yield* failure(
@@ -4125,22 +4183,39 @@ const make = Effect.gen(function* () {
 
       yield* assertTargetWithinLimits(callerLimits, previousParentShell);
       yield* assertSameLink(callerLinkContext, previousParentShell);
-      yield* assertTargetWithinLimits(callerLimits, targetParentShell);
-      yield* assertSameLink(callerLinkContext, targetParentShell);
       yield* assertTargetWithinLimits(callerLimits, childShell);
       yield* assertSameLink(callerLinkContext, childShell);
 
-      yield* resolveRuntimeMode(targetParentShell.runtimeMode, childShell.runtimeMode).pipe(
-        Effect.andThen(
-          resolveInteractionMode(targetParentShell.interactionMode, childShell.interactionMode),
-        ),
-        Effect.mapError((error) =>
-          failure(
-            error.code,
-            `Target parent thread ${targetParentShell.id} runs in ${targetParentShell.runtimeMode}/${targetParentShell.interactionMode}, narrower than subagent ${childShell.id} (${childShell.runtimeMode}/${childShell.interactionMode}).`,
+      if (input.targetParentThreadId !== null) {
+        const targetParentShell = yield* getShellOrNull(input.targetParentThreadId);
+        if (targetParentShell === null || targetParentShell.deletedAt !== null) {
+          return yield* threadNotFound(
+            threadManagement,
+            scope,
+            input.targetParentThreadId,
+            `Target parent thread ${input.targetParentThreadId} was not found.`,
+          );
+        }
+
+        yield* assertTargetWithinLimits(callerLimits, targetParentShell);
+        yield* assertSameLink(callerLinkContext, targetParentShell);
+
+        yield* resolveRuntimeMode(targetParentShell.runtimeMode, childShell.runtimeMode).pipe(
+          Effect.andThen(
+            resolveInteractionMode(targetParentShell.interactionMode, childShell.interactionMode),
           ),
-        ),
-      );
+          Effect.mapError((error) =>
+            failure(
+              error.code,
+              `Target parent thread ${targetParentShell.id} runs in ${targetParentShell.runtimeMode}/${targetParentShell.interactionMode}, narrower than subagent ${childShell.id} (${childShell.runtimeMode}/${childShell.interactionMode}).`,
+            ),
+          ),
+        );
+      }
+
+      // Capture the former top-level workspace owner BEFORE reparenting mutates lineage.
+      const formerWorkspaceOwnerThreadId =
+        yield* resolveTopLevelWorkspaceOwnerThreadId(previousParentThreadId);
 
       const moved = yield* threadManagement
         .reparentDelegatedTask({
@@ -4168,6 +4243,34 @@ const make = Effect.gen(function* () {
             );
           }),
         );
+
+      if (workspaceProfiles !== undefined && moved.replayed !== true) {
+        if (moved.targetParentThreadId === null) {
+          yield* workspaceProfiles
+            .copyThreadWorkspacesOnPromote({
+              sourceThreadId: formerWorkspaceOwnerThreadId,
+              promotedThreadId: moved.childThreadId,
+            })
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to copy workspace affinity onto promoted thread", {
+                  sourceThreadId: formerWorkspaceOwnerThreadId,
+                  promotedThreadId: moved.childThreadId,
+                  cause,
+                }),
+              ),
+            );
+        } else {
+          yield* workspaceProfiles.clearSubthreadWorkspaceStates(moved.childThreadId).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to clear stale workspace state for reparented subagent", {
+                childThreadId: moved.childThreadId,
+                cause,
+              }),
+            ),
+          );
+        }
+      }
 
       return yield* formatResult(moved);
     }),

@@ -72,7 +72,7 @@ const handlers = {
     }),
   ),
   task_reparent: McpToolAccess.writesThreads(
-    (input) => [input.childThreadId, input.targetParentThreadId],
+    (input) => [input.childThreadId, input.targetParentThreadId ?? undefined],
     (input) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;

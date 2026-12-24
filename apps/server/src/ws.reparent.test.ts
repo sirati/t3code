@@ -584,16 +584,18 @@ describe("subagent reparent vanilla client stream compatibility", () => {
           );
 
           // Verify vanilla B state: A's subagent card is present with newTaskId!
+          assert.isNotNull(moved.taskId);
+          const movedTaskId = moved.taskId!;
           assert.deepStrictEqual(
             bVanilla.projection!.subagents.map((s) => ({
               id: s.id,
               childThreadId: s.childThreadId,
             })),
-            [{ id: moved.taskId, childThreadId: threadA }],
+            [{ id: movedTaskId, childThreadId: threadA }],
           );
           assert.isTrue(
             bVanilla.projection!.turnItems.some(
-              (item) => item.type === "subagent" && item.subagentId === moved.taskId,
+              (item) => item.type === "subagent" && item.subagentId === movedTaskId,
             ),
           );
 
@@ -606,7 +608,7 @@ describe("subagent reparent vanilla client stream compatibility", () => {
           assert.strictEqual(aVanilla.projection!.thread.lineage.parentThreadId, threadB);
           assert.deepStrictEqual(aVanilla.projection!.thread.forkedFrom, {
             type: "node",
-            nodeId: moved.taskId,
+            nodeId: movedTaskId,
           });
           assert.strictEqual(aVanilla.projection!.messages.length, aMessageCountBefore);
 

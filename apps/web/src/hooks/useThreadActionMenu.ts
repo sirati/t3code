@@ -62,7 +62,10 @@ import {
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { readLocalApi } from "../localApi";
 import { readActiveThreadView, setThreadPinnedInViewImperative } from "../state/threadViews";
-import { resolveExplicitSendSourceWorkspaceId } from "@t3tools/client-runtime/state/workspace-profiles";
+import {
+  isSubthreadWithoutWorkspaceAffinity,
+  resolveExplicitSendSourceWorkspaceId,
+} from "@t3tools/client-runtime/state/workspace-profiles";
 import {
   readActiveWorkspaceForEnvironment,
   readShouldLabelArchiveEverywhere,
@@ -167,12 +170,13 @@ export function useThreadActionMenu(input: {
     const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId, m);
     const effectiveGroup = resolveThreadGroupInView(activeView, threadKey, thread.group);
     const groups = joinableGroups([thread]);
-    const workspaces = readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt);
-    const archiveEverywhere = readShouldLabelArchiveEverywhere(
-      threadRef,
-      thread.archivedAt,
-      thread.settledOverride,
-    );
+    const isSubthread = isSubthreadWithoutWorkspaceAffinity(thread);
+    const workspaces = isSubthread
+      ? []
+      : readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt);
+    const archiveEverywhere = isSubthread
+      ? false
+      : readShouldLabelArchiveEverywhere(threadRef, thread.archivedAt, thread.settledOverride);
     // The menu item the user reads decides the action, also when the pop-out closes meanwhile.
     const wasPoppedOut = isThreadPoppedOut(threadRef);
     const items = buildThreadActionMenuItems(
@@ -248,6 +252,7 @@ export function useThreadActionMenu(input: {
         return;
       }
       if (action.startsWith("workspace:")) {
+        if (isSubthread) return;
         const workspaceId = T3WorkspaceProfileId.make(action.slice("workspace:".length));
         const currentEntry = readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt).find(
           (entry) => entry.id === workspaceId,

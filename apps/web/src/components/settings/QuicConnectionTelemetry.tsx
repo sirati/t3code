@@ -1,8 +1,11 @@
-import type {
-  DesktopQuicTelemetrySample,
-  DesktopQuicTunnelStatus,
-  QuicRedundancyMode,
-  QuicTransportClass,
+import {
+  QUIC_RPC_LANE_PRIORITIES,
+  QUIC_RPC_LANES,
+  type DesktopQuicTelemetrySample,
+  type DesktopQuicTunnelStatus,
+  type QuicRedundancyMode,
+  type QuicRpcLane,
+  type QuicTransportClass,
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { useEffect, useRef, useState } from "react";
@@ -788,6 +791,71 @@ function TelemetryGraph({
   );
 }
 
+function rpcLaneDisplayName(lane: QuicRpcLane, gt: GtFn): string {
+  switch (lane) {
+    case "rpc-actions":
+      return gt`Actions`;
+    case "rpc-config":
+      return gt`Config`;
+    case "rpc-shell":
+      return gt`Shell`;
+    case "rpc-thread":
+      return gt`Threads`;
+    case "rpc-terminal":
+      return gt`Terminal`;
+    case "rpc-reads":
+      return gt`Reads`;
+    case "rpc-telemetry":
+      return gt`Telemetry`;
+  }
+}
+
+function RpcLanesStrip({ tunnel }: { readonly tunnel: DesktopQuicTunnelStatus }) {
+  const gt = useGT();
+  const streams = tunnel.rpcLaneStreams;
+  const bytes = tunnel.rpcLaneBytes;
+  const active = tunnel.rpcLaneActiveStreams;
+  if (!streams && !bytes) return null;
+  const totalStreams = (streams ?? []).reduce((sum, count) => sum + count, 0);
+  if (totalStreams === 0 && isLegacySession(tunnel)) return null;
+
+  return (
+    <div className="space-y-1.5 rounded-md border border-border/50 bg-background/50 p-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
+        <span className="font-medium text-foreground">{gt`Logical QUIC RPC streams`}</span>
+        <span className="font-mono text-muted-foreground">
+          {gt`${{ count: totalStreams }} streams across ${{ lanes: QUIC_RPC_LANES.length }} isolated lanes`}
+        </span>
+      </div>
+      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-7">
+        {QUIC_RPC_LANES.map((lane, idx) => {
+          const count = streams?.[idx] ?? 0;
+          const activeCount = active?.[idx] ?? 0;
+          const laneBytes = bytes?.[idx] ?? 0;
+          const priority = QUIC_RPC_LANE_PRIORITIES[lane];
+          return (
+            <div
+              key={lane}
+              className="rounded border border-border/40 bg-muted/20 px-2 py-1.5 text-2xs"
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="font-medium text-foreground">{rpcLaneDisplayName(lane, gt)}</span>
+                <span className="font-mono text-muted-foreground">{`P${priority}`}</span>
+              </div>
+              <div className="mt-0.5 font-mono text-muted-foreground">
+                {activeCount > 0
+                  ? gt`${{ active: activeCount }} active · ${{ total: count }}`
+                  : gt`${{ count }} streams`}
+              </div>
+              <div className="font-mono text-muted-foreground">{formatBytes(laneBytes)}</div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function TrafficClassTable({
   rows,
   onToggleClass,
@@ -950,6 +1018,7 @@ function TunnelTelemetryCard({
       </div>
 
       <TrafficClassTable rows={rows} onToggleClass={onToggleClass} />
+      <RpcLanesStrip tunnel={tunnel} />
     </div>
   );
 }

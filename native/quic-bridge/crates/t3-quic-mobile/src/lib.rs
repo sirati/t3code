@@ -6,11 +6,11 @@
 //! - On iOS: linked statically (`libt3_quic_mobile.a`) using the C-ABI functions below.
 
 use std::ffi::{CStr, CString, c_char};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use t3_quic_core::client::{
-    DirectFileDownloadRequest, DirectFileUploadRequest, QuicClientManager, TunnelBulkBatchRequest,
-    TunnelEnsureRequest,
+    DirectFileDownloadRequest, DirectFileUploadRequest, QuicClientManager,
+    QuicRpcStreamOpenRequest, TunnelBulkBatchRequest, TunnelEnsureRequest,
 };
 use t3_quic_core::redundancy::RedundancyMode;
 
@@ -83,6 +83,19 @@ fn fetch_bulk_batch_json_inner(request_json: &str) -> Result<String, String> {
         .map_err(|e| format!("invalid bulk batch request: {e}"))?;
     let res = st.runtime.block_on(st.manager.fetch_bulk_batch(req))?;
     serde_json::to_string(&res).map_err(|e| format!("serialize error: {e}"))
+}
+
+fn open_rpc_stream_json_inner(request_json: &str) -> Result<u64, String> {
+    let st = state()?;
+    let req: QuicRpcStreamOpenRequest = serde_json::from_str(request_json)
+        .map_err(|e| format!("invalid QUIC RPC stream request: {e}"))?;
+    st.runtime.block_on(st.manager.open_rpc_stream(req))
+}
+
+fn close_rpc_stream_inner(stream_id: u64) {
+    if let Ok(st) = state() {
+        st.manager.close_rpc_stream(stream_id);
+    }
 }
 
 // ============================================================================
@@ -241,6 +254,50 @@ pub extern "C" fn t3_quic_free_string(ptr: *mut c_char) {
             let _ = CString::from_raw(ptr);
         }
     }
+}
+
+pub type T3QuicRpcEventCallback = extern "C" fn(*const c_char);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn t3_quic_set_rpc_event_callback(callback: Option<T3QuicRpcEventCallback>) -> bool {
+    let Ok(st) = state() else {
+        return false;
+    };
+    match callback {
+        Some(cb) => {
+            st.manager.set_rpc_event_callback(Some(Arc::new(move |event| {
+                if let Ok(json) = serde_json::to_string(&event)
+                    && let Ok(cstr) = CString::new(json)
+                {
+                    cb(cstr.as_ptr());
+                }
+            })));
+        }
+        None => {
+            st.manager.set_rpc_event_callback(None);
+        }
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn t3_quic_open_rpc_stream(request_json: *const c_char) -> i64 {
+    if request_json.is_null() {
+        return -1;
+    }
+    let raw = unsafe { CStr::from_ptr(request_json) };
+    let Ok(text) = raw.to_str() else {
+        return -1;
+    };
+    match open_rpc_stream_json_inner(text) {
+        Ok(id) => id as i64,
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn t3_quic_close_rpc_stream(stream_id: u64) {
+    close_rpc_stream_inner(stream_id);
 }
 
 // ============================================================================
@@ -432,5 +489,79 @@ pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeC
 ) {
     if let Ok(st) = state() {
         st.manager.close_all();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeSetRpcEventHandler<
+    'local,
+>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    handler: jni::objects::JObject<'local>,
+) -> jni::sys::jboolean {
+    let Ok(st) = state() else {
+        return 0;
+    };
+    if handler.is_null() {
+        st.manager.set_rpc_event_callback(None);
+        return 1;
+    }
+    let Ok(jvm) = env.get_java_vm() else {
+        return 0;
+    };
+    let Ok(global_ref) = env.new_global_ref(handler) else {
+        return 0;
+    };
+    st.manager.set_rpc_event_callback(Some(Arc::new(move |event| {
+        let Ok(json) = serde_json::to_string(&event) else {
+            return;
+        };
+        let Ok(mut attach) = jvm.attach_current_thread() else {
+            return;
+        };
+        if let Ok(jstr) = attach.new_string(&json) {
+            let _ = attach.call_method(
+                global_ref.as_obj(),
+                "onNativeRpcEvent",
+                "(Ljava/lang/String;)V",
+                &[jni::objects::JValue::Object(&jstr)],
+            );
+        }
+    })));
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeOpenRpcStream<
+    'local,
+>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    request_json: jni::objects::JString<'local>,
+) -> jni::sys::jstring {
+    let Ok(raw) = env.get_string(&request_json) else {
+        return std::ptr::null_mut();
+    };
+    let text: String = raw.into();
+    let json = match open_rpc_stream_json_inner(&text) {
+        Ok(stream_id) => serde_json::json!({ "streamId": stream_id }).to_string(),
+        Err(err) => error_json(&err),
+    };
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeCloseRpcStream<
+    'local,
+>(
+    _env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    stream_id: jni::sys::jlong,
+) {
+    if stream_id >= 0 {
+        close_rpc_stream_inner(stream_id as u64);
     }
 }

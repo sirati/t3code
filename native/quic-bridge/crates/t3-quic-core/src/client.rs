@@ -37,7 +37,8 @@ use crate::http_proxy::{
     DirectFileDownloadResult, DirectFileUploadResult, QuicClientSession, ReconnectPrefetchCache,
     ReconnectPrefetchRequest, STREAM_KIND_CONTROL, SessionRefreshFn, bridge_quic_and_tcp_metered,
     bridge_tcp_to_direct, client_download_file_to_path_with_progress, client_execute_bulk_batch,
-    client_read_reconnect_prefetch, client_upload_file_from_path, client_write_reconnect_prefetch,
+    client_read_reconnect_prefetch, client_read_rpc_stream_chunk, client_read_rpc_stream_head,
+    client_upload_file_from_path, client_write_reconnect_prefetch, client_write_rpc_stream_req,
     handle_client_tcp_v2,
 };
 use crate::preview_video::{
@@ -45,7 +46,7 @@ use crate::preview_video::{
 };
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, client_redundancy_config};
 use crate::semantic::{
-    BulkPriority, DisabledClassesAtomic, SemanticMetricsAtomic, SemanticMetricsSnapshot,
+    BulkPriority, DisabledClassesAtomic, RpcLane, SemanticMetricsAtomic, SemanticMetricsSnapshot,
     TransportClass,
 };
 use crate::telemetry::{TelemetryRawCounters, TelemetrySample, TunnelTelemetryHistory};
@@ -117,6 +118,7 @@ pub struct TunnelEnsureRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelEnsureResult {
+    pub tunnel_key: String,
     pub local_http_base_url: String,
     pub local_ws_base_url: String,
     pub remote_addr: String,
@@ -126,6 +128,96 @@ pub struct TunnelEnsureResult {
     pub bulk_pipeline_depth: u32,
     /// ALPN the server picked for the interactive session (`t3-quic/2` or legacy `t3-quic/1`).
     pub negotiated_alpn: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuicRpcStreamOpenRequest {
+    pub tunnel_key: String,
+    pub lane: RpcLane,
+    pub path: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QuicRpcStreamEvent {
+    #[serde(rename_all = "camelCase")]
+    Open {
+        stream_id: u64,
+        status: u16,
+        headers: HashMap<String, String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Data {
+        stream_id: u64,
+        data: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    End {
+        stream_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Error {
+        stream_id: u64,
+        error: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+    },
+    #[serde(rename_all = "camelCase")]
+    TunnelClosed {
+        tunnel_key: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+pub type RpcEventCallback = Arc<dyn Fn(QuicRpcStreamEvent) + Send + Sync>;
+type SharedRpcEventCallback = Arc<std::sync::RwLock<Option<RpcEventCallback>>>;
+
+fn emit_rpc_event(slot: &SharedRpcEventCallback, event: QuicRpcStreamEvent) {
+    let cb = slot.read().ok().and_then(|guard| guard.clone());
+    if let Some(cb) = cb {
+        cb(event);
+    }
+}
+
+fn drain_valid_utf8(pending: &mut Vec<u8>) -> Option<String> {
+    if pending.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pending.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&pending[..valid_len]) {
+                        out.push_str(prefix);
+                    }
+                    pending.drain(..valid_len);
+                }
+                match err.error_len() {
+                    None => break,
+                    Some(invalid_len) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..invalid_len.min(pending.len()));
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -214,10 +306,12 @@ pub struct TunnelStatusSnapshot {
 }
 
 struct SessionHandle {
+    tunnel_key: String,
     conn: quinn::Connection,
     is_v2: bool,
     bulk: Option<Arc<BulkPlane>>,
     video_router: Option<Arc<PreviewVideoRouter>>,
+    semantic_metrics: Arc<SemanticMetricsAtomic>,
 }
 
 enum TunnelActorMsg {
@@ -280,21 +374,50 @@ impl Drop for ActiveDownloadGuard {
     }
 }
 
+struct RpcStreamCleanupGuard {
+    stream_id: u64,
+    lane: RpcLane,
+    metrics: Arc<SemanticMetricsAtomic>,
+    active_streams: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+}
+
+impl Drop for RpcStreamCleanupGuard {
+    fn drop(&mut self) {
+        self.metrics.record_rpc_stream_close(self.lane);
+        if let Ok(mut guard) = self.active_streams.lock() {
+            guard.remove(&self.stream_id);
+        }
+    }
+}
+
 /// Thread-safe, lock-free handle to the in-process QUIC client tunnel manager.
 #[derive(Clone)]
 pub struct QuicClientManager {
     tx: mpsc::Sender<ManagerMsg>,
     active_downloads: Arc<std::sync::Mutex<HashMap<String, Arc<DirectDownloadProgress>>>>,
+    rpc_event_callback: SharedRpcEventCallback,
+    next_rpc_stream_id: Arc<AtomicU64>,
+    active_rpc_streams: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 }
 
 impl QuicClientManager {
     /// Spawn the manager actor on the given Tokio runtime handle.
     pub fn spawn(handle: &tokio::runtime::Handle) -> Self {
         let (tx, rx) = mpsc::channel(128);
-        handle.spawn(run_manager_actor(rx));
+        let rpc_event_callback: SharedRpcEventCallback = Arc::new(std::sync::RwLock::new(None));
+        handle.spawn(run_manager_actor(rx, Arc::clone(&rpc_event_callback)));
         Self {
             tx,
             active_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            rpc_event_callback,
+            next_rpc_stream_id: Arc::new(AtomicU64::new(1)),
+            active_rpc_streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn set_rpc_event_callback(&self, cb: Option<RpcEventCallback>) {
+        if let Ok(mut guard) = self.rpc_event_callback.write() {
+            *guard = cb;
         }
     }
 
@@ -341,7 +464,191 @@ impl QuicClientManager {
     }
 
     pub fn close_all(&self) {
+        if let Ok(mut guard) = self.active_rpc_streams.lock() {
+            for (_, cancel_tx) in guard.drain() {
+                let _ = cancel_tx.send(());
+            }
+        }
         let _ = self.tx.try_send(ManagerMsg::CloseAll);
+    }
+
+    /// Open a dedicated logical QUIC bidirectional stream (`STREAM_KIND_RPC_STREAM = 0x07`)
+    /// directly on the live `quinn::Connection` with exact `RpcLane` priority isolation.
+    pub async fn open_rpc_stream(&self, req: QuicRpcStreamOpenRequest) -> Result<u64, String> {
+        let session = self
+            .resolve_session(Some(req.tunnel_key.clone()), None)
+            .await?;
+        if !session.is_v2 {
+            return Err("QUIC tunnel negotiated legacy t3-quic/1 without multi-stream RPC".to_string());
+        }
+        let (mut send, mut recv, active_conn, metrics) = match session.conn.open_bi().await {
+            Ok((send, recv)) => (send, recv, session.conn, session.semantic_metrics),
+            Err(_) => {
+                let refreshed = self
+                    .resolve_session(Some(req.tunnel_key.clone()), None)
+                    .await?;
+                if !refreshed.is_v2 {
+                    return Err(
+                        "QUIC tunnel negotiated legacy t3-quic/1 without multi-stream RPC"
+                            .to_string(),
+                    );
+                }
+                let (send, recv) = refreshed
+                    .conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| format!("failed to open QUIC RPC stream: {e}"))?;
+                (send, recv, refreshed.conn, refreshed.semantic_metrics)
+            }
+        };
+
+        let lane = req.lane;
+        let up_bytes =
+            client_write_rpc_stream_req(&mut send, lane, &req.path, &req.headers, req.body.as_bytes())
+                .await?;
+        metrics.record_rpc_stream_open(lane);
+        metrics.record_rpc_bytes(lane, up_bytes, 0);
+
+        let stream_id = self.next_rpc_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        if let Ok(mut guard) = self.active_rpc_streams.lock() {
+            guard.insert(stream_id, cancel_tx);
+        }
+
+        let callback = Arc::clone(&self.rpc_event_callback);
+        let active_streams = Arc::clone(&self.active_rpc_streams);
+        let tunnel_key = session.tunnel_key;
+
+        tokio::spawn(async move {
+            let _guard = RpcStreamCleanupGuard {
+                stream_id,
+                lane,
+                metrics: Arc::clone(&metrics),
+                active_streams,
+            };
+
+            let head_res = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    let _ = send.reset(0u32.into());
+                    let _ = recv.stop(0u32.into());
+                    return;
+                }
+                res = client_read_rpc_stream_head(&mut recv) => res,
+            };
+
+            let (head, head_bytes) = match head_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let msg = err.to_string();
+                    emit_rpc_event(
+                        &callback,
+                        QuicRpcStreamEvent::Error {
+                            stream_id,
+                            error: msg.clone(),
+                            status: None,
+                        },
+                    );
+                    if active_conn.close_reason().is_some() {
+                        emit_rpc_event(
+                            &callback,
+                            QuicRpcStreamEvent::TunnelClosed {
+                                tunnel_key,
+                                error: Some(msg),
+                            },
+                        );
+                    }
+                    return;
+                }
+            };
+            metrics.record_rpc_bytes(lane, 0, head_bytes);
+            emit_rpc_event(
+                &callback,
+                QuicRpcStreamEvent::Open {
+                    stream_id,
+                    status: head.status,
+                    headers: head.headers,
+                },
+            );
+
+            let mut pending_utf8 = Vec::<u8>::new();
+            loop {
+                let chunk_res = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        let _ = send.reset(0u32.into());
+                        let _ = recv.stop(0u32.into());
+                        return;
+                    }
+                    res = client_read_rpc_stream_chunk(&mut recv) => res,
+                };
+                match chunk_res {
+                    Ok(Some(chunk)) => {
+                        metrics.record_rpc_bytes(lane, 0, 4 + chunk.len() as u64);
+                        pending_utf8.extend_from_slice(&chunk);
+                        if let Some(text) = drain_valid_utf8(&mut pending_utf8) {
+                            emit_rpc_event(
+                                &callback,
+                                QuicRpcStreamEvent::Data {
+                                    stream_id,
+                                    data: text,
+                                },
+                            );
+                        }
+                    }
+                    Ok(None) => {
+                        if !pending_utf8.is_empty() {
+                            let tail = String::from_utf8_lossy(&pending_utf8).into_owned();
+                            emit_rpc_event(
+                                &callback,
+                                QuicRpcStreamEvent::Data {
+                                    stream_id,
+                                    data: tail,
+                                },
+                            );
+                        }
+                        emit_rpc_event(&callback, QuicRpcStreamEvent::End { stream_id });
+                        return;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        emit_rpc_event(
+                            &callback,
+                            QuicRpcStreamEvent::Error {
+                                stream_id,
+                                error: msg.clone(),
+                                status: None,
+                            },
+                        );
+                        if active_conn.close_reason().is_some() {
+                            emit_rpc_event(
+                                &callback,
+                                QuicRpcStreamEvent::TunnelClosed {
+                                    tunnel_key,
+                                    error: Some(msg),
+                                },
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(stream_id)
+    }
+
+    /// Immediately cancel an active QUIC RPC stream, resetting its QUIC stream so the server
+    /// aborts only that single RPC fiber.
+    pub fn close_rpc_stream(&self, stream_id: u64) {
+        let cancel_tx = self
+            .active_rpc_streams
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&stream_id));
+        if let Some(tx) = cancel_tx {
+            let _ = tx.send(());
+        }
     }
 
     async fn resolve_session(
@@ -757,6 +1064,7 @@ async fn spawn_tunnel(
     default_mode: RedundancyMode,
     disabled_classes: Arc<DisabledClassesAtomic>,
     ticket_store: TunnelTicketStore,
+    rpc_event_callback: SharedRpcEventCallback,
 ) -> Result<ManagedTunnel, String> {
     let direct_fallback_addr = req
         .direct_fallback_addr
@@ -862,6 +1170,7 @@ async fn spawn_tunnel(
         .unwrap_or(0);
 
     let result = TunnelEnsureResult {
+        tunnel_key: key.clone(),
         local_http_base_url: local_http_base_url.clone(),
         local_ws_base_url,
         remote_addr: remote_addr.to_string(),
@@ -1161,6 +1470,8 @@ async fn spawn_tunnel(
             }
         };
 
+        let mut was_connected = true;
+
         loop {
             tokio::select! {
                 _ = handover_ticker.tick() => {
@@ -1190,6 +1501,18 @@ async fn spawn_tunnel(
                     let path_stalled = stall_ticks >= STALL_CONSECUTIVE_LOSS_TICKS;
                     let alive = current_conn.close_reason().is_none();
                     let connected = alive && last_rx_at.elapsed() < path_silence_limit;
+                    if was_connected && !connected {
+                        emit_rpc_event(
+                            &rpc_event_callback,
+                            QuicRpcStreamEvent::TunnelClosed {
+                                tunnel_key: key.clone(),
+                                error: last_reconnect_error.clone().or_else(|| {
+                                    current_conn.close_reason().map(|r| r.to_string())
+                                }),
+                            },
+                        );
+                    }
+                    was_connected = connected;
 
                     // Heal a dead session on our own once the backoff expires, so traffic moves
                     // back from the direct HTTPS fallback to QUIC without waiting for a request.
@@ -1348,10 +1671,12 @@ async fn spawn_tunnel(
                             if alive && (!silent || (backing_off && direct_fallback_addr.is_none())) {
                                 let bulk = current_bulk.as_ref().filter(|b| b.is_alive()).cloned();
                                 let _ = reply.send(Ok(SessionHandle {
+                                    tunnel_key: key.clone(),
                                     conn: current_conn.clone(),
                                     is_v2: current_is_v2,
                                     bulk,
                                     video_router: current_video_router.clone(),
+                                    semantic_metrics: Arc::clone(&semantic_metrics),
                                 }));
                             } else if backing_off {
                                 let _ = reply.send(Err(last_reconnect_error
@@ -1383,7 +1708,14 @@ async fn spawn_tunnel(
                                 .await
                                 {
                                     Ok(dial) => {
-                                        feeder_handle.abort();
+                                        emit_rpc_event(
+            &rpc_event_callback,
+            QuicRpcStreamEvent::TunnelClosed {
+                tunnel_key: key.clone(),
+                error: Some("tunnel shutdown".to_string()),
+            },
+        );
+        feeder_handle.abort();
                                         current_conn = dial.conn;
                                         current_is_v2 = is_v2_connection(&current_conn);
                                         if current_is_v2 {
@@ -1427,10 +1759,12 @@ async fn spawn_tunnel(
                                         last_reconnect_error = None;
                                         last_rx_at = tokio::time::Instant::now();
                                         let _ = reply.send(Ok(SessionHandle {
+                                            tunnel_key: key.clone(),
                                             conn: current_conn.clone(),
                                             is_v2: current_is_v2,
                                             bulk: None,
                                             video_router: current_video_router.clone(),
+                                            semantic_metrics: Arc::clone(&semantic_metrics),
                                         }));
                                     }
                                     Err(err) => {
@@ -1444,10 +1778,12 @@ async fn spawn_tunnel(
                                                 .filter(|b| b.is_alive())
                                                 .cloned();
                                             let _ = reply.send(Ok(SessionHandle {
+                                                tunnel_key: key.clone(),
                                                 conn: current_conn.clone(),
                                                 is_v2: current_is_v2,
                                                 bulk,
                                                 video_router: current_video_router.clone(),
+                                                semantic_metrics: Arc::clone(&semantic_metrics),
                                             }));
                                         } else {
                                             let _ = reply.send(Err(err));
@@ -1492,6 +1828,13 @@ async fn spawn_tunnel(
             }
         }
 
+        emit_rpc_event(
+            &rpc_event_callback,
+            QuicRpcStreamEvent::TunnelClosed {
+                tunnel_key: key.clone(),
+                error: Some("tunnel shutdown".to_string()),
+            },
+        );
         feeder_handle.abort();
         if let Some(plane) = current_bulk {
             plane.connection().close(0u32.into(), b"shutdown");
@@ -1507,7 +1850,10 @@ async fn spawn_tunnel(
     })
 }
 
-async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
+async fn run_manager_actor(
+    mut rx: mpsc::Receiver<ManagerMsg>,
+    rpc_event_callback: SharedRpcEventCallback,
+) {
     let mut tunnels: HashMap<String, ManagedTunnel> = HashMap::new();
     let mut ticket_stores: HashMap<String, TunnelTicketStore> = HashMap::new();
     let mut default_mode = RedundancyMode::Auto;
@@ -1585,6 +1931,7 @@ async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
                     default_mode,
                     Arc::clone(&disabled_classes),
                     ticket_store,
+                    Arc::clone(&rpc_event_callback),
                 )
                 .await
                 {
@@ -3548,6 +3895,296 @@ mod tests {
         mgr.close_all();
         server.shutdown();
         q_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn multi_stream_rpc_isolates_lanes_priorities_cancellation_and_telemetry() {
+        let temp_dir = temp_cert_dir("multistream-rpc");
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+
+        let (stalled_cancelled_tx, stalled_cancelled_rx) = oneshot::channel::<()>();
+        let stalled_cancelled_tx = Arc::new(std::sync::Mutex::new(Some(stalled_cancelled_tx)));
+        let (thread_second_chunk_tx, thread_second_chunk_rx) = oneshot::channel::<()>();
+        let thread_second_chunk_rx = Arc::new(tokio::sync::Mutex::new(Some(thread_second_chunk_rx)));
+
+        let stalled_cancel_clone = Arc::clone(&stalled_cancelled_tx);
+        let thread_trigger_clone = Arc::clone(&thread_second_chunk_rx);
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = upstream.accept().await {
+                let stalled_cancel = Arc::clone(&stalled_cancel_clone);
+                let thread_trigger = Arc::clone(&thread_trigger_clone);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = tcp.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.is_err() {
+                        return;
+                    }
+                    let mut headers = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let content_len: usize = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 && reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let body_str = String::from_utf8_lossy(&body);
+                    let lane_header = headers.get("x-t3-rpc-lane").cloned().unwrap_or_default();
+
+                    if req_line.contains("mode=stalled") {
+                        // Emit HTTP 200 chunked headers + one chunk, then stall waiting for client cancel.
+                        let _ = write_half
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/ndjson\r\nTransfer-Encoding: chunked\r\n\r\n",
+                            )
+                            .await;
+                        let first = format!("{{\"lane\":\"{lane_header}\",\"seq\":1}}\n");
+                        let chunk = format!("{:x}\r\n{first}\r\n", first.len());
+                        let _ = write_half.write_all(chunk.as_bytes()).await;
+                        let _ = write_half.flush().await;
+                        // Wait until QUIC server drops TCP on client reset.
+                        let mut drain = [0u8; 64];
+                        loop {
+                            match reader.read(&mut drain).await {
+                                Ok(0) | Err(_) => {
+                                    if let Ok(mut slot) = stalled_cancel.lock()
+                                        && let Some(tx) = slot.take()
+                                    {
+                                        let _ = tx.send(());
+                                    }
+                                    break;
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                    } else if req_line.contains("mode=thread") {
+                        // Streaming subscription that stays open while sibling stalled stream is cancelled.
+                        let _ = write_half
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/ndjson\r\nTransfer-Encoding: chunked\r\n\r\n",
+                            )
+                            .await;
+                        let c1 = "{\"event\":\"chunk1-🚀\"}\n";
+                        let _ = write_half
+                            .write_all(format!("{:x}\r\n{c1}\r\n", c1.len()).as_bytes())
+                            .await;
+                        let _ = write_half.flush().await;
+
+                        if let Some(rx) = thread_trigger.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        let c2 = "{\"event\":\"chunk2-after-cancel\"}\n";
+                        let _ = write_half
+                            .write_all(format!("{:x}\r\n{c2}\r\n0\r\n\r\n", c2.len()).as_bytes())
+                            .await;
+                        let _ = write_half.flush().await;
+                    } else {
+                        // Fast unary rpc-actions echo proving zero HOL blocking from stalled read stream.
+                        let auth = headers.get("authorization").cloned().unwrap_or_default();
+                        let resp_body = format!(
+                            "{{\"lane\":\"{lane_header}\",\"auth\":\"{auth}\",\"echo\":{body_str}}}\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = write_half.write_all(resp.as_bytes()).await;
+                        let _ = write_half.flush().await;
+                    }
+                });
+            }
+        });
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Off,
+        )
+        .expect("start quic server");
+        assert!(server.ready.quic_rpc_streams);
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<QuicRpcStreamEvent>();
+        mgr.set_rpc_event_callback(Some(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        })));
+
+        let ensured = mgr
+            .ensure_tunnel(TunnelEnsureRequest {
+                remote_host: "127.0.0.1".into(),
+                quic_port: server.ready.port,
+                fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+                alpn: Some(DEFAULT_ALPN.into()),
+                redundancy_mode: Some(RedundancyMode::Off),
+                connect_timeout_ms: Some(2_000),
+                direct_fallback_addr: None,
+                disabled_classes: None,
+                path_silence_fallback_ms: None,
+                prefetch_paths: Vec::new(),
+            })
+            .await
+            .expect("ensure tunnel");
+        assert!(!ensured.tunnel_key.is_empty());
+
+        // 1. Open stalled rpc-reads stream + streaming rpc-thread subscription.
+        let stalled_id = mgr
+            .open_rpc_stream(QuicRpcStreamOpenRequest {
+                tunnel_key: ensured.tunnel_key.clone(),
+                lane: RpcLane::RpcReads,
+                path: "/api/rpc/quic?mode=stalled".into(),
+                headers: HashMap::new(),
+                body: "{\"tag\":\"read\"}".into(),
+            })
+            .await
+            .expect("open stalled read stream");
+
+        let thread_id = mgr
+            .open_rpc_stream(QuicRpcStreamOpenRequest {
+                tunnel_key: ensured.tunnel_key.clone(),
+                lane: RpcLane::RpcThread,
+                path: "/api/rpc/quic?mode=thread".into(),
+                headers: HashMap::new(),
+                body: "{\"tag\":\"thread\"}".into(),
+            })
+            .await
+            .expect("open thread stream");
+
+        // Wait for first chunks on both streams.
+        let mut saw_stalled_chunk = false;
+        let mut saw_thread_chunk1 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !(saw_stalled_chunk && saw_thread_chunk1) {
+            let ev = tokio::time::timeout_at(deadline, ev_rx.recv())
+                .await
+                .expect("initial chunks timeout")
+                .expect("event channel open");
+            if let QuicRpcStreamEvent::Data { stream_id, data } = ev {
+                if stream_id == stalled_id && data.contains("\"lane\":\"rpc-reads\"") {
+                    saw_stalled_chunk = true;
+                } else if stream_id == thread_id && data.contains("chunk1-🚀") {
+                    saw_thread_chunk1 = true;
+                }
+            }
+        }
+
+        // 2. While stalled_id is stuck, open high-priority rpc-actions stream; it MUST complete immediately.
+        let mut action_headers = HashMap::new();
+        action_headers.insert("Authorization".into(), "Bearer test-token".into());
+        let action_id = mgr
+            .open_rpc_stream(QuicRpcStreamOpenRequest {
+                tunnel_key: ensured.tunnel_key.clone(),
+                lane: RpcLane::RpcActions,
+                path: "/api/rpc/quic?mode=action".into(),
+                headers: action_headers,
+                body: "{\"ok\":true}".into(),
+            })
+            .await
+            .expect("open action stream");
+
+        let mut action_body = String::new();
+        let mut action_ended = false;
+        let action_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !action_ended {
+            let ev = tokio::time::timeout_at(action_deadline, ev_rx.recv())
+                .await
+                .expect("action stream must not be blocked by stalled read stream")
+                .expect("event channel open");
+            match ev {
+                QuicRpcStreamEvent::Data { stream_id, data } if stream_id == action_id => {
+                    action_body.push_str(&data);
+                }
+                QuicRpcStreamEvent::End { stream_id } if stream_id == action_id => {
+                    action_ended = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(action_body.contains("\"lane\":\"rpc-actions\""), "body={action_body}");
+        assert!(action_body.contains("\"auth\":\"Bearer test-token\""), "body={action_body}");
+        assert!(action_body.contains("\"ok\":true"), "body={action_body}");
+
+        // 3. Cancel ONLY the stalled rpc-reads stream; upstream TCP must abort promptly while thread_id survives.
+        mgr.close_rpc_stream(stalled_id);
+        tokio::time::timeout(Duration::from_secs(2), stalled_cancelled_rx)
+            .await
+            .expect("server must drop upstream TCP promptly when client cancels QUIC RPC stream")
+            .expect("cancel signal");
+
+        // Trigger second chunk on sibling rpc-thread stream and verify clean delivery + End.
+        let _ = thread_second_chunk_tx.send(());
+        let mut saw_thread_chunk2 = false;
+        let mut thread_ended = false;
+        let thread_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !thread_ended {
+            let ev = tokio::time::timeout_at(thread_deadline, ev_rx.recv())
+                .await
+                .expect("sibling thread stream must stay alive after stalled stream cancellation")
+                .expect("event channel open");
+            match ev {
+                QuicRpcStreamEvent::Data { stream_id, data } if stream_id == thread_id => {
+                    if data.contains("chunk2-after-cancel") {
+                        saw_thread_chunk2 = true;
+                    }
+                }
+                QuicRpcStreamEvent::End { stream_id } if stream_id == thread_id => {
+                    thread_ended = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_thread_chunk2);
+
+        // 4. Verify per-lane priority order and telemetry snapshot counts.
+        assert!(
+            RpcLane::RpcActions.quic_stream_priority() > RpcLane::RpcConfig.quic_stream_priority()
+        );
+        assert!(
+            RpcLane::RpcConfig.quic_stream_priority() > RpcLane::RpcShell.quic_stream_priority()
+        );
+        assert!(
+            RpcLane::RpcShell.quic_stream_priority() > RpcLane::RpcThread.quic_stream_priority()
+        );
+        assert!(
+            RpcLane::RpcThread.quic_stream_priority() > RpcLane::RpcTerminal.quic_stream_priority()
+        );
+        assert!(
+            RpcLane::RpcTerminal.quic_stream_priority() > RpcLane::RpcReads.quic_stream_priority()
+        );
+        assert!(
+            RpcLane::RpcReads.quic_stream_priority() > RpcLane::RpcTelemetry.quic_stream_priority()
+        );
+
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        let statuses = mgr.get_statuses().await;
+        assert_eq!(statuses.len(), 1);
+        let sem = &statuses[0].semantic;
+        assert_eq!(sem.rpc_lane_streams[usize::from(RpcLane::RpcActions.to_wire_byte())], 1);
+        assert_eq!(sem.rpc_lane_streams[usize::from(RpcLane::RpcReads.to_wire_byte())], 1);
+        assert_eq!(sem.rpc_lane_streams[usize::from(RpcLane::RpcThread.to_wire_byte())], 1);
+        assert!(sem.rpc_lane_bytes[usize::from(RpcLane::RpcActions.to_wire_byte())] > 0);
+        assert!(sem.rpc_lane_bytes[usize::from(RpcLane::RpcThread.to_wire_byte())] > 0);
+        assert_eq!(sem.rpc_lane_active_streams, [0; crate::semantic::RPC_LANE_COUNT]);
+
+        mgr.close_all();
+        server.shutdown();
+        upstream_task.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

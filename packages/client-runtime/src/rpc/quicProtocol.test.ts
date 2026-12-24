@@ -1,0 +1,515 @@
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ORCHESTRATION_PROTOCOL_VERSION,
+  QUIC_RPC_STREAM_PATH,
+  type QuicRpcStreamEvent,
+  type QuicRpcStreamOpenRequest,
+  type ServerConfig,
+  ServerConfigStreamEvent,
+  type TerminalAttachStreamEvent,
+  ThreadId,
+  WS_METHODS,
+  WsRpcGroup,
+} from "@t3tools/contracts";
+import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as HttpClient from "effect/http/HttpClient";
+import * as Rpc from "effect/rpc/Rpc";
+import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcGroup from "effect/rpc/RpcGroup";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
+import * as Socket from "effect/socket/Socket";
+
+import {
+  AVAILABLE_CONNECTION_STATE,
+  BearerConnectionTarget,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
+import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import * as ClientCapabilities from "../platform/capabilities.ts";
+import { subscribeDedicatedTerminalWithFallback } from "../state/terminalSocket.ts";
+import { makeProtocolQuicStreams } from "./quicProtocol.ts";
+import * as RpcSession from "./session.ts";
+
+const ENVIRONMENT_ID = EnvironmentId.make("env-quic-proto");
+const TUNNEL_KEY = `papa.example.ts.net:3773:${"a".repeat(64)}`;
+const encodeConfigEvent = Schema.encodeSync(Schema.toCodecJson(ServerConfigStreamEvent));
+
+const TestRpcGroup = RpcGroup.make(
+  Rpc.make(WS_METHODS.serverProbe, {
+    payload: Schema.Struct({}),
+    success: Schema.Struct({ ok: Schema.Boolean }),
+  }),
+  Rpc.make(WS_METHODS.projectsReadFile, {
+    payload: Schema.Struct({ path: Schema.String }),
+    success: Schema.Struct({ content: Schema.String }),
+  }),
+  Rpc.make(WS_METHODS.subscribeServerConfig, {
+    payload: Schema.Struct({}),
+    success: Schema.Struct({ rev: Schema.Number }),
+    stream: true,
+  }),
+  Rpc.make(WS_METHODS.terminalAttach, {
+    payload: Schema.Struct({ id: Schema.String }),
+    success: Schema.Struct({ chunk: Schema.String }),
+    stream: true,
+  }),
+);
+
+const PREPARED_QUIC_CONNECTION: PreparedConnection = {
+  environmentId: ENVIRONMENT_ID,
+  label: "Papa",
+  target: new BearerConnectionTarget({
+    environmentId: ENVIRONMENT_ID,
+    label: "Papa",
+    connectionId: "conn-quic",
+  }),
+  httpBaseUrl: "http://127.0.0.1:41234",
+  socketUrl: `ws://127.0.0.1:41234/ws?orchestrationProtocol=${ORCHESTRATION_PROTOCOL_VERSION}`,
+  httpAuthorization: { _tag: "Bearer", token: "secret-token" },
+  quicRpc: {
+    tunnelKey: TUNNEL_KEY,
+    httpBaseUrl: "https://papa.example.ts.net",
+  },
+  descriptor: {
+    environmentId: ENVIRONMENT_ID,
+    label: "Papa",
+    platform: { os: "linux", arch: "x64" },
+    serverVersion: "0.1.18",
+    orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+    capabilities: {
+      repositoryIdentity: true,
+      dedicatedTerminalStream: true,
+      quicTransport: {
+        port: 3773,
+        fingerprintSha256: "a".repeat(64),
+        alpn: "t3-quic/2",
+        adaptiveRedundancy: true,
+        quicRpcStreams: true,
+      },
+    },
+  },
+};
+
+const makeFakeQuicTransport = Effect.fn("test.makeFakeQuicTransport")(function* () {
+  let nextStreamId = 1;
+  const listeners = new Set<(event: QuicRpcStreamEvent) => void>();
+  const opened: Array<{
+    readonly streamId: number;
+    readonly request: QuicRpcStreamOpenRequest;
+    readonly decodedBody: { readonly _tag: string; readonly id: string; readonly tag?: string };
+  }> = [];
+  const openedQueue = yield* Queue.unbounded<number>();
+  const closedStreamIds: Array<number> = [];
+
+  const emit = (event: QuicRpcStreamEvent) => {
+    for (const listener of listeners) {
+      listener(event);
+    }
+  };
+
+  const emitNdjson = (streamId: number, payload: unknown) => {
+    emit({
+      kind: "data",
+      streamId,
+      data: `${JSON.stringify(payload)}\n`,
+    });
+  };
+
+  const transport: ClientCapabilities.QuicRpcTransportService = {
+    available: true,
+    openStream: (request) =>
+      Effect.sync(() => {
+        const streamId = nextStreamId++;
+        const firstLine = request.body.trim().split("\n")[0] ?? "{}";
+        opened.push({
+          streamId,
+          request,
+          decodedBody: JSON.parse(firstLine) as {
+            readonly _tag: string;
+            readonly id: string;
+            readonly tag?: string;
+          },
+        });
+        Queue.offerUnsafe(openedQueue, streamId);
+        return streamId;
+      }),
+    closeStream: (streamId) =>
+      Effect.sync(() => {
+        closedStreamIds.push(streamId);
+      }),
+    subscribeEvents: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+
+  const awaitOpenedCount = Effect.fn("fakeQuicTransport.awaitOpenedCount")(function* (
+    count: number,
+  ) {
+    while (opened.length < count) {
+      yield* Queue.take(openedQueue);
+    }
+  });
+
+  return { transport, opened, closedStreamIds, emit, emitNdjson, awaitOpenedCount };
+});
+
+describe("makeProtocolQuicStreams", () => {
+  it.effect(
+    "isolates concurrent logical lanes, lets actions finish while reads stall, and cancels only the interrupted stream",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeQuicTransport();
+        let disconnects = 0;
+        const disconnectedDeferred = yield* Deferred.make<void>();
+        let inboundFrames = 0;
+        let requestsSent = 0;
+
+        const protocolLayer = Layer.effect(
+          RpcClient.Protocol,
+          makeProtocolQuicStreams({
+            connection: PREPARED_QUIC_CONNECTION,
+            tunnelKey: TUNNEL_KEY,
+            transport: fake.transport,
+            signer: Option.none(),
+            remoteAuthorization: Option.none(),
+            hooks: {
+              onConnect: Effect.void,
+              onDisconnect: Effect.sync(() => {
+                disconnects += 1;
+              }).pipe(Effect.andThen(Deferred.succeed(disconnectedDeferred, undefined))),
+            },
+            onInboundFrame: () => {
+              inboundFrames += 1;
+            },
+            onRequestSent: () => {
+              requestsSent += 1;
+            },
+          }),
+        );
+
+        const protocolContext = yield* Layer.build(protocolLayer);
+        const client = yield* RpcClient.make(TestRpcGroup).pipe(Effect.provide(protocolContext));
+
+        // 1. Start a slow read on rpc-reads that intentionally stalls.
+        const slowReadFiber = yield* Effect.forkChild(
+          client[WS_METHODS.projectsReadFile]({ path: "/slow.txt" }),
+        );
+        yield* fake.awaitOpenedCount(1);
+        expect(fake.opened).toHaveLength(1);
+        const readStream = fake.opened[0]!;
+        expect(readStream.request.lane).toBe("rpc-reads");
+        expect(readStream.request.path.startsWith(`${QUIC_RPC_STREAM_PATH}?`)).toBe(true);
+        expect(readStream.request.headers.authorization).toBe("Bearer secret-token");
+        expect(readStream.request.headers.host).toBe("papa.example.ts.net");
+        expect(readStream.request.headers["x-forwarded-proto"]).toBe("https");
+
+        // 2. Send a high-priority action on rpc-actions while the read is still blocked.
+        const actionFiber = yield* Effect.forkChild(client[WS_METHODS.serverProbe]({}));
+        yield* fake.awaitOpenedCount(2);
+        expect(fake.opened).toHaveLength(2);
+        const actionStream = fake.opened[1]!;
+        expect(actionStream.request.lane).toBe("rpc-actions");
+        expect(actionStream.streamId).not.toBe(readStream.streamId);
+
+        // Complete ONLY the action stream; it finishes immediately without waiting for the stalled read.
+        fake.emit({ kind: "open", streamId: actionStream.streamId, status: 200 });
+        fake.emitNdjson(actionStream.streamId, {
+          _tag: "Exit",
+          requestId: actionStream.decodedBody.id,
+          exit: { _tag: "Success", value: { ok: true } },
+        });
+        fake.emit({ kind: "end", streamId: actionStream.streamId });
+
+        expect(yield* Fiber.join(actionFiber)).toEqual({ ok: true });
+        expect(inboundFrames).toBeGreaterThanOrEqual(1);
+        expect(requestsSent).toBe(2);
+
+        // Now complete the slow read independently.
+        fake.emit({ kind: "open", streamId: readStream.streamId, status: 200 });
+        fake.emitNdjson(readStream.streamId, {
+          _tag: "Exit",
+          requestId: readStream.decodedBody.id,
+          exit: { _tag: "Success", value: { content: "loaded" } },
+        });
+        fake.emit({ kind: "end", streamId: readStream.streamId });
+        expect(yield* Fiber.join(slowReadFiber)).toEqual({ content: "loaded" });
+
+        // 3. Open two independent streaming subscriptions (rpc-config + rpc-terminal).
+        const configReceived = yield* Queue.unbounded<number>();
+        const terminalReceived = yield* Queue.unbounded<string>();
+
+        const configFiber = yield* client[WS_METHODS.subscribeServerConfig]({}).pipe(
+          Stream.runForEach((item) => Queue.offer(configReceived, item.rev)),
+          Effect.forkChild,
+        );
+        const terminalFiber = yield* client[WS_METHODS.terminalAttach]({ id: "t-1" }).pipe(
+          Stream.runForEach((item) => Queue.offer(terminalReceived, item.chunk)),
+          Effect.forkChild,
+        );
+        yield* fake.awaitOpenedCount(4);
+
+        expect(fake.opened).toHaveLength(4);
+        const configStream = fake.opened[2]!;
+        const terminalStream = fake.opened[3]!;
+        expect(configStream.request.lane).toBe("rpc-config");
+        expect(terminalStream.request.lane).toBe("rpc-terminal");
+
+        fake.emit({ kind: "open", streamId: configStream.streamId, status: 200 });
+        fake.emit({ kind: "open", streamId: terminalStream.streamId, status: 200 });
+
+        fake.emitNdjson(configStream.streamId, {
+          _tag: "Chunk",
+          requestId: configStream.decodedBody.id,
+          values: [{ rev: 1 }],
+        });
+        fake.emitNdjson(terminalStream.streamId, {
+          _tag: "Chunk",
+          requestId: terminalStream.decodedBody.id,
+          values: [{ chunk: "hello" }],
+        });
+
+        expect(yield* Queue.take(configReceived)).toBe(1);
+        expect(yield* Queue.take(terminalReceived)).toBe("hello");
+
+        // Interrupt ONLY the terminal stream -> closeStream called only for terminalStream.
+        yield* Fiber.interrupt(terminalFiber);
+        expect(fake.closedStreamIds).toEqual([terminalStream.streamId]);
+
+        // Sibling config stream continues receiving chunks cleanly.
+        fake.emitNdjson(configStream.streamId, {
+          _tag: "Chunk",
+          requestId: configStream.decodedBody.id,
+          values: [{ rev: 2 }],
+        });
+        expect(yield* Queue.take(configReceived)).toBe(2);
+
+        // 4. Tunnel closed fails active streams and invokes onDisconnect.
+        const configExitFiber = yield* Effect.forkChild(Fiber.await(configFiber));
+        fake.emit({
+          kind: "tunnel_closed",
+          tunnelKey: TUNNEL_KEY,
+          error: "network path lost",
+        });
+        const configExit = yield* Fiber.join(configExitFiber);
+        expect(Exit.isFailure(configExit)).toBe(true);
+        yield* Deferred.await(disconnectedDeferred);
+        expect(disconnects).toBe(1);
+      }).pipe(Effect.scoped),
+  );
+});
+
+describe("RpcSessionFactory zero-WebSocket QUIC transport", () => {
+  it.effect("uses QUIC RPC streams with zero WebSocket creation when quicRpc is active", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeQuicTransport();
+      let webSocketCalls = 0;
+
+      const wsCtorLayer = Layer.succeed(Socket.WebSocketConstructor, () => {
+        webSocketCalls += 1;
+        throw new Error("WebSocket must NOT be constructed when QUIC RPC is active");
+      });
+
+      const openedConfig = yield* Deferred.make<{
+        readonly streamId: number;
+        readonly requestId: string;
+      }>();
+
+      const fakeWithHook: ClientCapabilities.QuicRpcTransportService = {
+        ...fake.transport,
+        openStream: (request) =>
+          fake.transport.openStream(request).pipe(
+            Effect.tap((streamId) => {
+              const entry = fake.opened.find((item) => item.streamId === streamId);
+              if (entry?.decodedBody.tag === WS_METHODS.subscribeServerConfig) {
+                return Deferred.succeed(openedConfig, {
+                  streamId,
+                  requestId: entry.decodedBody.id,
+                });
+              }
+              return Effect.void;
+            }),
+          ),
+      };
+
+      const factoryLayer = RpcSession.layer({}).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            wsCtorLayer,
+            Layer.succeed(ClientCapabilities.QuicRpcTransport, fakeWithHook),
+          ),
+        ),
+      );
+
+      const session = yield* Effect.gen(function* () {
+        const factory = yield* RpcSession.RpcSessionFactory;
+        return yield* factory.connect(PREPARED_QUIC_CONNECTION);
+      }).pipe(Effect.provide(factoryLayer));
+
+      const initialConfigFiber = yield* Effect.forkChild(session.initialConfig);
+      const { streamId, requestId } = yield* Deferred.await(openedConfig);
+
+      const snapshotConfig: ServerConfig = {
+        environment: PREPARED_QUIC_CONNECTION.descriptor!,
+        auth: {
+          policy: "loopback-browser",
+          bootstrapMethods: ["one-time-token"],
+          sessionMethods: ["bearer-access-token"],
+          sessionCookieName: "t3_session",
+        },
+        cwd: "/repo",
+        keybindingsConfigPath: "/repo/keybindings.json",
+        keybindings: [],
+        issues: [],
+        providers: [],
+        availableEditors: [],
+        observability: {
+          logsDirectoryPath: "/repo/logs",
+          localTracingEnabled: false,
+          otlpTracesEnabled: false,
+          otlpMetricsEnabled: false,
+          otlpLogsEnabled: false,
+        },
+        settings: DEFAULT_SERVER_SETTINGS,
+      };
+      fake.emit({ kind: "open", streamId, status: 200 });
+      fake.emitNdjson(streamId, {
+        _tag: "Chunk",
+        requestId,
+        values: [
+          encodeConfigEvent({
+            version: 1,
+            type: "snapshot",
+            config: snapshotConfig,
+          }),
+        ],
+      });
+
+      const config = yield* Fiber.join(initialConfigFiber);
+      expect(config.cwd).toBe("/repo");
+      expect(webSocketCalls).toBe(0);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("falls back to WebSocket when quicRpc is absent on PreparedConnection", () =>
+    Effect.gen(function* () {
+      let webSocketCalls = 0;
+      const wsAttempted = yield* Deferred.make<void>();
+      const wsCtorLayer = Layer.succeed(Socket.WebSocketConstructor, (url) => {
+        webSocketCalls += 1;
+        Deferred.doneUnsafe(wsAttempted, Exit.void);
+        throw new Error(`ws fallback attempted: ${url}`);
+      });
+
+      const factoryLayer = RpcSession.layer({}).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            wsCtorLayer,
+            Layer.succeed(
+              ClientCapabilities.QuicRpcTransport,
+              ClientCapabilities.QuicRpcTransport.defaultValue(),
+            ),
+          ),
+        ),
+      );
+
+      const { quicRpc: _quicRpc, ...wsOnlyConnection }: PreparedConnection =
+        PREPARED_QUIC_CONNECTION;
+
+      const connectFiber = yield* Effect.gen(function* () {
+        const factory = yield* RpcSession.RpcSessionFactory;
+        return yield* factory.connect(wsOnlyConnection);
+      }).pipe(Effect.provide(factoryLayer), Effect.forkChild);
+
+      yield* Deferred.await(wsAttempted);
+      yield* Fiber.interrupt(connectFiber);
+      expect(webSocketCalls).toBe(1);
+    }).pipe(Effect.scoped),
+  );
+});
+
+describe("subscribeDedicatedTerminalWithFallback under QUIC RPC", () => {
+  it.effect("skips /api/terminals/ws and uses the rpc-terminal QUIC RPC fallback", () =>
+    Effect.gen(function* () {
+      let httpCalls = 0;
+      let fallbackCalls = 0;
+      const state = yield* SubscriptionRef.make<SupervisorConnectionState>(
+        AVAILABLE_CONNECTION_STATE,
+      );
+      const session = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+        Option.none(),
+      );
+      const prepared = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
+        Option.some(PREPARED_QUIC_CONNECTION),
+      );
+
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target: PREPARED_QUIC_CONNECTION.target,
+        state,
+        session,
+        prepared,
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      });
+
+      const httpClient = HttpClient.make(() => {
+        httpCalls += 1;
+        return Effect.die("must not mint /api/terminals/ws ticket when QUIC RPC is active");
+      });
+
+      const expectedEvent: TerminalAttachStreamEvent = {
+        type: "output",
+        threadId: ThreadId.make("thread-1"),
+        terminalId: "term-1",
+        data: "via-quic-rpc",
+      };
+
+      const collected = yield* subscribeDedicatedTerminalWithFallback({
+        mode: "attach",
+        sessionKey: "env:thread-1:term-1",
+        makeInput: () =>
+          Effect.succeed({
+            threadId: ThreadId.make("thread-1"),
+            terminalId: "term-1",
+            cols: 80,
+            rows: 24,
+          }),
+        fallback: () => {
+          fallbackCalls += 1;
+          return Stream.succeed([null, expectedEvent] as const);
+        },
+      }).pipe(
+        Stream.runCollect,
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+            Layer.succeed(HttpClient.HttpClient, httpClient),
+          ),
+        ),
+      );
+
+      expect(httpCalls).toBe(0);
+      expect(fallbackCalls).toBe(1);
+      expect(collected).toEqual([[null, expectedEvent]]);
+    }),
+  );
+});
+
+// Keep WsRpcGroup referenced to ensure schema/contract alignment stays intact.
+void WsRpcGroup;
+void RpcSerialization;

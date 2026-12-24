@@ -136,6 +136,9 @@ pub fn build_interactive_transport_config() -> TransportConfig {
     // Enable RFC 9221 unreliable QUIC DATAGRAMs on `t3-quic/2` for live browser preview video.
     transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     transport.datagram_send_buffer_size(4 * 1024 * 1024);
+    // Support dozens/hundreds of simultaneous logical RPC streams (actions, reads, threads,
+    // terminals, subscriptions) without blocking on MAX_STREAMS.
+    transport.max_concurrent_bidi_streams(1024u32.into());
     transport
 }
 
@@ -235,6 +238,10 @@ mod tests {
         );
         assert!(
             dbg.contains("keep_alive_interval: Some(10s)"),
+            "unexpected debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("max_concurrent_bidi_streams: 1024"),
             "unexpected debug: {dbg}"
         );
     }

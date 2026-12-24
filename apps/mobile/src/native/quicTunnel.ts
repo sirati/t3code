@@ -1,8 +1,13 @@
-import type {
-  DesktopQuicTunnelStatus,
-  QuicRedundancyMode,
-  QuicTransportClass,
+import {
+  QuicRpcStreamEventSchema,
+  type DesktopQuicTunnelStatus,
+  type QuicRedundancyMode,
+  type QuicRpcStreamEvent,
+  type QuicRpcStreamOpenRequest,
+  type QuicTransportClass,
 } from "@t3tools/contracts";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { requireOptionalNativeModule } from "expo";
 
 export interface MobileQuicTunnelEnsureInput {
@@ -16,6 +21,7 @@ export interface MobileQuicTunnelEnsureInput {
 }
 
 export interface MobileQuicTunnelEnsureResult {
+  readonly tunnelKey?: string;
   readonly localHttpBaseUrl: string;
   readonly localWsBaseUrl: string;
   readonly remoteAddr: string;
@@ -90,6 +96,10 @@ export interface MobileQuicBulkBatchResult {
   readonly goodputMbps: number;
 }
 
+interface NativeEventSubscription {
+  remove(): void;
+}
+
 interface NativeT3QuicTunnelModule {
   isAvailable(): boolean;
   ensureTunnel(requestJson: string): Promise<string | null>;
@@ -101,12 +111,75 @@ interface NativeT3QuicTunnelModule {
   downloadFileToPath?(requestJson: string): Promise<string | null>;
   uploadFileFromPath?(requestJson: string): Promise<string | null>;
   fetchBulkBatch?(requestJson: string): Promise<string | null>;
+  openRpcStream?(requestJson: string): Promise<string | null>;
+  closeRpcStream?(streamId: number): void;
+  addListener?(
+    eventName: "onQuicRpcEvent",
+    listener: (event: { readonly payload?: unknown }) => void,
+  ): NativeEventSubscription;
 }
+
+const decodeRpcStreamEventJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(QuicRpcStreamEventSchema),
+);
 
 const nativeModule = requireOptionalNativeModule<NativeT3QuicTunnelModule>("T3QuicTunnel");
 
 export function isMobileQuicAvailable(): boolean {
   return nativeModule?.isAvailable() === true;
+}
+
+export function isMobileQuicRpcSupported(): boolean {
+  return (
+    nativeModule?.isAvailable() === true &&
+    typeof nativeModule.openRpcStream === "function" &&
+    typeof nativeModule.closeRpcStream === "function" &&
+    typeof nativeModule.addListener === "function"
+  );
+}
+
+export async function openMobileQuicRpcStream(input: QuicRpcStreamOpenRequest): Promise<number> {
+  if (!nativeModule?.isAvailable() || !nativeModule.openRpcStream) {
+    throw new Error("Mobile QUIC RPC stream API is unavailable.");
+  }
+  const raw = await nativeModule.openRpcStream(JSON.stringify(input));
+  if (!raw) {
+    throw new Error("Mobile QUIC RPC stream open returned empty response.");
+  }
+  const parsed = JSON.parse(raw) as { readonly streamId?: unknown; readonly error?: unknown };
+  if (typeof parsed.error === "string") {
+    throw new Error(parsed.error);
+  }
+  if (typeof parsed.streamId !== "number" || !Number.isFinite(parsed.streamId)) {
+    throw new Error("Mobile QUIC RPC stream open returned invalid streamId.");
+  }
+  return parsed.streamId;
+}
+
+export function closeMobileQuicRpcStream(streamId: number): void {
+  try {
+    nativeModule?.closeRpcStream?.(streamId);
+  } catch {
+    // Ignore native stream close errors.
+  }
+}
+
+export function subscribeMobileQuicRpcEvents(
+  listener: (event: QuicRpcStreamEvent) => void,
+): () => void {
+  if (!nativeModule?.addListener) {
+    return () => {};
+  }
+  const subscription = nativeModule.addListener("onQuicRpcEvent", (envelope) => {
+    if (typeof envelope?.payload !== "string") return;
+    const parsed = decodeRpcStreamEventJson(envelope.payload);
+    if (Option.isSome(parsed)) {
+      listener(parsed.value);
+    }
+  });
+  return () => {
+    subscription.remove();
+  };
 }
 
 export async function ensureMobileQuicTunnel(

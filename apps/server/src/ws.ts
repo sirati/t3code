@@ -26,10 +26,12 @@ import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 
 import type * as Arr from "effect/Array";
+import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Base64 from "effect/encoding/Base64";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -38,7 +40,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
 import { subscribeChatGptHandoff } from "./provider/CodexChatGptHandoff.ts";
@@ -90,9 +92,12 @@ import {
   type OrchestrationV2ThreadProjection,
   OrchestrationGetTurnDiffError,
   ORCHESTRATION_V2_WS_METHODS,
+  ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
+  PROXY_LIMIT_RECOVERY_CAPABILITY,
+  QUIC_RPC_STREAM_PATH,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -5776,6 +5781,32 @@ export interface WsConnectionContext {
   readonly middleware: Layer.Layer<RpcScopeAuthorization | RpcInstrumentation.RpcInstrumentation>;
 }
 
+const QUIC_RPC_SESSION_IDLE_TTL_MS = 60_000;
+
+interface CachedQuicRpcSession {
+  readonly key: string;
+  readonly sessionId: AuthSessionId;
+  readonly scope: Scope.Closeable;
+  readonly httpEffect: Effect.Effect<
+    HttpServerResponse.HttpServerResponse,
+    never,
+    Scope.Scope | HttpServerRequest.HttpServerRequest
+  >;
+  activeStreams: number;
+  idleEvictFiber: Fiber.Fiber<void, never> | undefined;
+  closed: boolean;
+}
+
+function hasCompatibleRpcHttpProtocol(
+  url: URL,
+  request: HttpServerRequest.HttpServerRequest,
+): boolean {
+  return (
+    hasCompatibleOrchestrationProtocol(url) ||
+    request.headers[ORCHESTRATION_PROTOCOL_HEADER] === String(ORCHESTRATION_PROTOCOL_VERSION)
+  );
+}
+
 export const makeWsRoute = <E, R>(
   startRpcServer: (
     connection: WsConnectionContext,
@@ -5784,8 +5815,54 @@ export const makeWsRoute = <E, R>(
     E,
     R | RpcServer.Protocol | RpcSerialization.RpcSerialization | Scope.Scope
   >,
-) =>
-  HttpRouter.add(
+) => {
+  const buildConnectionContext = (
+    request: HttpServerRequest.HttpServerRequest,
+    url: URL,
+    session: EnvironmentAuth.AuthenticatedSession,
+    analytics: AnalyticsService.AnalyticsService["Service"],
+  ) => {
+    const clientAnalyticsProps = readClientAnalyticsProps(request);
+    const isRemoteClient = session.subject !== "desktop-bootstrap";
+    const linkState = makeClientLinkProfile(isRemoteClient);
+    const middleware = Layer.merge(
+      RpcAuthorization.layer(session.scopes, (method, payload) => {
+        // Anonymous product signal: the feature and its enum variant,
+        // credited to the connecting client's surface only.
+        const usage = featureUsage(method, payload);
+        return usage === undefined
+          ? Effect.void
+          : analytics
+              .record("feature.used", {
+                ...usage,
+                ...(clientAnalyticsProps.surface === undefined
+                  ? {}
+                  : { surface: clientAnalyticsProps.surface }),
+              })
+              .pipe(Effect.ignore);
+      }),
+      RpcInstrumentation.makeRpcInstrumentationLayer({
+        userAgent: request.headers["user-agent"],
+        surface: clientAnalyticsProps.surface,
+      }),
+    );
+    const connection: WsConnectionContext = {
+      session,
+      clientAnalyticsProps,
+      settingsClient: readSettingsClient(url),
+      directFileAttachments: isDirectRouteRequest(request)
+        ? {
+            maxUploadBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
+            ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
+          }
+        : undefined,
+      linkProfile: linkState.profile,
+      middleware,
+    };
+    return { connection, linkState, isRemoteClient };
+  };
+
+  const wsGetRoute = HttpRouter.add(
     "GET",
     "/ws",
     Effect.gen(function* () {
@@ -5820,48 +5897,17 @@ export const makeWsRoute = <E, R>(
       if (session.subject === "desktop-bootstrap") {
         delete NodeHttpServerRequest.toIncomingMessage(request).headers["sec-websocket-extensions"];
       }
-      const clientAnalyticsProps = readClientAnalyticsProps(request);
       yield* analytics.recordOwners(readClientOwners(request), "client");
       const ackWindow = Math.min(
         parseSocketAckWindow(url.value.searchParams.get(SOCKET_ACK_WINDOW_QUERY_PARAM)),
         SERVER_ADVERTISED_SOCKET_ACK_WINDOW,
       );
-      const isRemoteClient = session.subject !== "desktop-bootstrap";
-      const linkState = makeClientLinkProfile(isRemoteClient);
-      const middleware = Layer.merge(
-        RpcAuthorization.layer(session.scopes, (method, payload) => {
-          // Anonymous product signal: the feature and its enum variant,
-          // credited to the connecting client's surface only.
-          const usage = featureUsage(method, payload);
-          return usage === undefined
-            ? Effect.void
-            : analytics
-                .record("feature.used", {
-                  ...usage,
-                  ...(clientAnalyticsProps.surface === undefined
-                    ? {}
-                    : { surface: clientAnalyticsProps.surface }),
-                })
-                .pipe(Effect.ignore);
-        }),
-        RpcInstrumentation.makeRpcInstrumentationLayer({
-          userAgent: request.headers["user-agent"],
-          surface: clientAnalyticsProps.surface,
-        }),
-      );
-      const connection: WsConnectionContext = {
+      const { connection, linkState, isRemoteClient } = buildConnectionContext(
+        request,
+        url.value,
         session,
-        clientAnalyticsProps,
-        settingsClient: readSettingsClient(url.value),
-        directFileAttachments: isDirectRouteRequest(request)
-          ? {
-              maxUploadBytes: PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
-              ...(isTailscalePeerRequest(request) ? { tailscalePeer: true as const } : {}),
-            }
-          : undefined,
-        linkProfile: linkState.profile,
-        middleware,
-      };
+        analytics,
+      );
       const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
         const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
         yield* startRpcServer(connection).pipe(
@@ -5923,6 +5969,199 @@ export const makeWsRoute = <E, R>(
       }),
     ),
   );
+
+  // Per-session cached NDJSON HTTP RPC endpoint for multi-stream QUIC (`STREAM_KIND_RPC_STREAM`).
+  // One cached `RpcServer` per session serves unlimited concurrent streams with independent cancellation.
+  const quicRpcPostRoute = Layer.unwrap(
+    Effect.gen(function* () {
+      const cachedSessions = new Map<string, CachedQuicRpcSession>();
+      const pendingSessions = new Map<string, Deferred.Deferred<CachedQuicRpcSession, E>>();
+
+      const evictAndClose = Effect.fn("Ws.quicRpc.evictAndClose")(function* (
+        key: string,
+        expected?: CachedQuicRpcSession,
+      ) {
+        const entry = cachedSessions.get(key);
+        if (entry === undefined || (expected !== undefined && entry !== expected)) {
+          return;
+        }
+        cachedSessions.delete(key);
+        const idleFiber = entry.idleEvictFiber;
+        entry.idleEvictFiber = undefined;
+        if (idleFiber !== undefined) {
+          yield* Fiber.interrupt(idleFiber);
+        }
+        if (entry.closed) return;
+        entry.closed = true;
+        yield* Scope.close(entry.scope, Exit.void).pipe(Effect.ignore);
+      });
+
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach(Array.from(cachedSessions.keys()), (key) => evictAndClose(key), {
+          concurrency: "unbounded",
+          discard: true,
+        }),
+      );
+
+      return HttpRouter.add(
+        "POST",
+        QUIC_RPC_STREAM_PATH,
+        Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          const url = requestUrl(request);
+          if (Option.isNone(url) || !hasCompatibleRpcHttpProtocol(url.value, request)) {
+            return HttpServerResponse.jsonUnsafe(
+              {
+                code: "orchestration_protocol_incompatible",
+                message: `Update this client to one that supports orchestration protocol ${ORCHESTRATION_PROTOCOL_VERSION}.`,
+                orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+              },
+              { status: 426 },
+            );
+          }
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const analytics = yield* AnalyticsService.AnalyticsService;
+          const authResult = yield* serverAuth.authenticateHttpRequest(request).pipe(
+            Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
+              failEnvironmentAuthInvalid(
+                EnvironmentAuth.serverAuthCredentialReason(error),
+                EnvironmentAuth.serverAuthDpopFailureReason(error),
+                EnvironmentAuth.serverAuthCredentialFailureReason(error),
+              ),
+            ),
+            Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+              failEnvironmentInternal("internal_error", error),
+            ),
+            Effect.result,
+          );
+          if (authResult._tag === "Failure") {
+            return yield* HttpServerRespondable.toResponse(authResult.failure);
+          }
+          const session = authResult.success;
+
+          const settingsClient = readSettingsClient(url.value);
+          const settingsClientKey = `${settingsClient.secretReferences ? 1 : 0}:${settingsClient.httpUsageLimitSources ? 1 : 0}:${settingsClient.workspaceProfiles ? 1 : 0}`;
+          const proxyLimitRecovery =
+            url.value.searchParams
+              .getAll(CLIENT_CAPABILITIES_QUERY_PARAM)
+              .some((raw) => raw.split(",").includes(PROXY_LIMIT_RECOVERY_CAPABILITY)) === true;
+          const directKey = isDirectRouteRequest(request)
+            ? isTailscalePeerRequest(request)
+              ? "ts"
+              : "dir"
+            : "none";
+          const cacheKey = `${session.sessionId}\0${settingsClientKey}\0${session.proofKeyThumbprint ?? ""}\0${proxyLimitRecovery ? "1" : "0"}\0${directKey}`;
+
+          const getOrCreateSession = Effect.fn("Ws.quicRpc.getOrCreateSession")(function* () {
+            const existing = cachedSessions.get(cacheKey);
+            if (existing !== undefined && !existing.closed) {
+              return existing;
+            }
+            const inflight = pendingSessions.get(cacheKey);
+            if (inflight !== undefined) {
+              return yield* Deferred.await(inflight);
+            }
+            const deferred = yield* Deferred.make<CachedQuicRpcSession, E>();
+            pendingSessions.set(cacheKey, deferred);
+            return yield* Effect.gen(function* () {
+              yield* analytics.recordOwners(readClientOwners(request), "client");
+              const { connection, linkState } = buildConnectionContext(
+                request,
+                url.value,
+                session,
+                analytics,
+              );
+              const sessionScope = yield* Scope.make();
+              const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffect({
+                streamBufferSize: 64,
+              }).pipe(
+                Effect.provide(RpcSerialization.layerNdjson),
+                Effect.provideService(Scope.Scope, sessionScope),
+              );
+              yield* startRpcServer(connection).pipe(
+                Effect.provideService(
+                  RpcServer.Protocol,
+                  ProxyLimitRecoveryWire.forClientUrl(url.value, protocol),
+                ),
+                Effect.provideService(CurrentClientLinkProfile, linkState.profile),
+                Effect.provide(RpcSerialization.layerNdjson),
+                Effect.forkIn(sessionScope, { startImmediately: true }),
+              );
+              const entry: CachedQuicRpcSession = {
+                key: cacheKey,
+                sessionId: session.sessionId,
+                scope: sessionScope,
+                httpEffect,
+                activeStreams: 0,
+                idleEvictFiber: undefined,
+                closed: false,
+              };
+              cachedSessions.set(cacheKey, entry);
+              yield* sessions
+                .awaitInvalidation(session.sessionId, session.proofKeyThumbprint)
+                .pipe(
+                  Effect.ignore,
+                  Effect.andThen(evictAndClose(cacheKey, entry)),
+                  Effect.forkIn(sessionScope),
+                );
+              return entry;
+            }).pipe(
+              Effect.tap((entry) => Deferred.succeed(deferred, entry)),
+              Effect.onError((cause) => Deferred.failCause(deferred, cause)),
+              Effect.ensuring(Effect.sync(() => pendingSessions.delete(cacheKey))),
+            );
+          });
+
+          let cached = yield* getOrCreateSession();
+          if (cached.closed) {
+            cached = yield* getOrCreateSession();
+          }
+
+          const existingIdleFiber = cached.idleEvictFiber;
+          if (existingIdleFiber !== undefined) {
+            cached.idleEvictFiber = undefined;
+            yield* Fiber.interrupt(existingIdleFiber);
+          }
+          const wasIdle = cached.activeStreams === 0;
+          cached.activeStreams += 1;
+          if (wasIdle) {
+            yield* sessions.markConnected(session.sessionId);
+          }
+
+          yield* Effect.addFinalizer(() =>
+            Effect.gen(function* () {
+              cached.activeStreams = Math.max(0, cached.activeStreams - 1);
+              if (cached.activeStreams > 0) {
+                return;
+              }
+              if (!cached.closed && cached.idleEvictFiber === undefined) {
+                cached.idleEvictFiber = yield* Effect.sleep(
+                  Duration.millis(QUIC_RPC_SESSION_IDLE_TTL_MS),
+                ).pipe(
+                  Effect.andThen(
+                    Effect.suspend(() => {
+                      cached.idleEvictFiber = undefined;
+                      return cached.activeStreams === 0 && !cached.closed
+                        ? evictAndClose(cached.key, cached)
+                        : Effect.void;
+                    }),
+                  ),
+                  Effect.forkIn(cached.scope),
+                );
+              }
+              yield* sessions.markDisconnected(session.sessionId);
+            }),
+          );
+
+          return yield* cached.httpEffect;
+        }),
+      );
+    }),
+  );
+
+  return Layer.merge(wsGetRoute, quicRpcPostRoute);
+};
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {

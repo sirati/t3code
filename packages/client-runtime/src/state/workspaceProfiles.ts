@@ -62,12 +62,14 @@ export function resolveActiveWorkspaceForEnvironment(
   activeWorkspaceIdByEnvironment: Readonly<Record<string, T3WorkspaceProfileId>> | undefined,
   environmentId: EnvironmentId | string | null | undefined,
   activeWorkspaceId?: T3WorkspaceProfileId | null,
+  sessionWorkspaceProfileId?: T3WorkspaceProfileId | null,
 ): T3WorkspaceProfile {
   const workspaces = settings?.workspaces ?? [DEFAULT_WORKSPACE_PROFILE];
   const defaultWorkspaceId = settings?.defaultWorkspaceId ?? DEFAULT_WORKSPACE_PROFILE_ID;
   const preferred =
     activeWorkspaceId ??
-    (environmentId ? activeWorkspaceIdByEnvironment?.[environmentId] : undefined);
+    (environmentId ? activeWorkspaceIdByEnvironment?.[environmentId] : undefined) ??
+    sessionWorkspaceProfileId;
   return resolveWorkspaceProfile(workspaces, preferred, defaultWorkspaceId);
 }
 

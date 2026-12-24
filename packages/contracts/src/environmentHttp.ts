@@ -49,6 +49,11 @@ import {
   AuthApproveConnectDeviceResult,
   AuthRevokeConnectDeviceInput,
   AuthRevokeConnectDeviceResult,
+  AuthSetClientSessionWorkspaceParams,
+  AuthSetClientSessionWorkspacePayload,
+  AuthSetClientSessionWorkspaceResult,
+  AuthSetConnectDeviceWorkspaceInput,
+  AuthSetConnectDeviceWorkspaceResult,
   AuthEnvironmentScope,
   AuthTokenExchangeRequest,
   AuthSessionState,
@@ -155,6 +160,7 @@ export const EnvironmentRequestInvalidReason = Schema.Literals([
   "speech_unavailable",
   "speech_busy",
   "session_key_required",
+  "invalid_workspace",
 ]);
 export type EnvironmentRequestInvalidReason = typeof EnvironmentRequestInvalidReason.Type;
 
@@ -194,6 +200,8 @@ export const EnvironmentInternalErrorReason = Schema.Literals([
   "client_session_revoke_failed",
   "connect_device_approve_failed",
   "connect_device_revoke_failed",
+  "client_session_workspace_update_failed",
+  "connect_device_workspace_update_failed",
   "project_snapshot_failed",
   "project_mutation_failed",
   "orchestration_notification_failed",
@@ -456,6 +464,11 @@ const EnvironmentPairingCredentialErrors = [
 const EnvironmentSessionRevokeErrors = [
   EnvironmentScopeRequiredError,
   EnvironmentOperationForbiddenError,
+  EnvironmentInternalError,
+] as const;
+const EnvironmentSessionWorkspaceErrors = [
+  EnvironmentRequestInvalidError,
+  EnvironmentScopeRequiredError,
   EnvironmentInternalError,
 ] as const;
 const EnvironmentProjectSnapshotErrors = [
@@ -721,6 +734,23 @@ class EnvironmentAuthHttpApi extends HttpApiGroup.make("auth")
       headers: OptionalBearerHeaders,
       success: AuthOtherClientSessionsRevokeResult,
       error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("setClientSessionWorkspace", "/api/auth/clients/:sessionId/workspace", {
+      headers: OptionalBearerHeaders,
+      params: AuthSetClientSessionWorkspaceParams,
+      payload: AuthSetClientSessionWorkspacePayload,
+      success: AuthSetClientSessionWorkspaceResult,
+      error: EnvironmentSessionWorkspaceErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("setConnectDeviceWorkspace", "/api/auth/connect-devices/workspace", {
+      headers: OptionalBearerHeaders,
+      payload: AuthSetConnectDeviceWorkspaceInput,
+      success: AuthSetConnectDeviceWorkspaceResult,
+      error: EnvironmentSessionWorkspaceErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   ) {}
 

@@ -5,8 +5,15 @@ import {
   threadViewNameError,
 } from "@t3tools/client-runtime/state/thread-list";
 import {
+  editedThreadGroup,
+  groupIconColorLabels,
+  groupIconNames,
+} from "@t3tools/client-runtime/thread-group-editor";
+import {
   DEFAULT_THREAD_VIEW_ID,
+  ProjectIconColor,
   THREAD_VIEW_NAME_MAX_LENGTH,
+  type ProjectIconOverride,
   type ThreadView,
   type ThreadViewGroupMode,
   type ThreadViewMode,
@@ -14,7 +21,9 @@ import {
   type ThreadViewPinnedBehavior,
   type ThreadViewWorkingVisibility,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react-native";
+import { PROJECT_ICON_COLORS } from "@t3tools/shared/mobileTheme";
+import { projectMonogram } from "@t3tools/shared/projectMonogram";
+import { T, useGT, useMessages } from "gt-react-native";
 import { useEffect, useState } from "react";
 import {
   BackHandler,
@@ -29,6 +38,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView } from "../../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
+import { SegmentedControl } from "../../../components/ui/SegmentedControl";
 import { ThemedSwitch } from "../../../components/ui/ThemedSwitch";
 import { cn } from "../../../lib/cn";
 import { rootNavigationRef } from "../../../lib/rootNavigation";
@@ -42,6 +52,7 @@ import {
 } from "../../../state/threadViews";
 import { useMobileWorkspaces } from "../../../state/workspaceProfiles";
 import { openSettings } from "../../settings/settings-navigation";
+import { ThreadGroupIcon } from "../../threads/ThreadGroupEditSheet";
 import { ThreadViewPopupMenu } from "./ThreadViewPopupMenu";
 
 export function ThreadViewSwitcherHost() {
@@ -130,8 +141,28 @@ function MobileViewEditorOverlay(props: {
 }) {
   const { onCancel } = props;
   const gt = useGT();
+  const m = useMessages();
   const insets = useSafeAreaInsets();
+  const initialIcon = props.initialView?.icon;
   const [name, setName] = useState(props.initialView?.name ?? "");
+  const [iconMode, setIconMode] = useState<ProjectIconOverride["kind"]>(
+    initialIcon?.kind ?? "lucide",
+  );
+  const [iconColor, setIconColor] = useState<ProjectIconColor>(
+    initialIcon && initialIcon.kind !== "emoji" ? initialIcon.color : "blue",
+  );
+  const [iconName, setIconName] = useState<string | undefined>(
+    initialIcon?.kind === "lucide" ? initialIcon.name : undefined,
+  );
+  const [iconEmoji, setIconEmoji] = useState(
+    initialIcon?.kind === "emoji" ? initialIcon.emoji : "",
+  );
+  const [iconLetters, setIconLetters] = useState(
+    initialIcon?.kind === "monogram"
+      ? initialIcon.text
+      : projectMonogram(props.initialView?.name ?? "View"),
+  );
+  const [iconSearch, setIconSearch] = useState("");
   const [mode, setMode] = useState<ThreadViewMode>(props.initialView?.mode ?? "standard");
   const [selectedProjects, setSelectedProjects] = useState<ReadonlySet<string>>(
     () => new Set(props.initialView?.projectKeys ?? []),
@@ -162,15 +193,37 @@ function MobileViewEditorOverlay(props: {
 
   const error = threadViewNameError(name, props.existingViews, props.initialView?.id ?? null);
   const listedProjects = props.projects.filter((project) => !project.isScratch);
+  const resolvedIconResult = editedThreadGroup({
+    id: "view-icon",
+    originalName: "View",
+    originalIcon: initialIcon,
+    name: "View",
+    mode: iconMode,
+    color: iconColor,
+    iconName,
+    emoji: iconEmoji,
+    letters: iconLetters,
+  });
+  const resolvedIcon = resolvedIconResult?.icon;
+  const hasCustomIcon = iconMode !== "lucide" || iconName !== undefined;
+  const iconModes = [
+    { value: "lucide", label: gt`Icon` },
+    { value: "emoji", label: gt`Emoji` },
+    { value: "monogram", label: gt`Monogram` },
+  ] as const;
+  const iconInputLabel =
+    iconMode === "lucide" ? gt`Search` : iconMode === "emoji" ? gt`Emoji` : gt`Letters`;
+  const iconNames = iconMode === "lucide" ? groupIconNames(iconSearch) : [];
 
   const handleSave = () => {
     setSubmitted(true);
-    if (error !== null) return;
+    if (error !== null || resolvedIconResult === null) return;
     const sanitizedName = sanitizeThreadViewName(name);
     const id = props.initialView?.id ?? createThreadViewId(sanitizedName, props.existingViews);
     props.onSave({
       id,
       name: sanitizedName,
+      ...(resolvedIcon ? { icon: resolvedIcon } : {}),
       mode,
       projectKeys: [...selectedProjects],
       hiddenThreadKeys: props.initialView?.hiddenThreadKeys ?? [],
@@ -419,6 +472,126 @@ function MobileViewEditorOverlay(props: {
               </View>
             </View>
           ) : null}
+
+          <View className="gap-2">
+            <View className="flex-row items-center justify-between">
+              <Text className="text-xs font-t3-medium text-foreground-muted">
+                <T>Icon & color</T>
+              </Text>
+              {hasCustomIcon ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setIconMode("lucide");
+                    setIconName(undefined);
+                  }}
+                >
+                  <Text className="text-xs font-t3-medium text-danger-foreground">
+                    <T>Reset to default</T>
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+            <View className="gap-3 rounded-xl border border-border-subtle bg-card p-3">
+              <View className="flex-row items-center gap-2.5">
+                {resolvedIcon ? (
+                  <ThreadGroupIcon icon={resolvedIcon} size={20} />
+                ) : (
+                  <SymbolView
+                    name={mode === "mailbox" ? "envelope.badge" : "square.grid.2x2"}
+                    size={20}
+                    tintColorClassName={
+                      mode === "mailbox" ? "accent-primary" : "accent-foreground-muted"
+                    }
+                  />
+                )}
+                <Text
+                  numberOfLines={1}
+                  className="min-w-0 flex-1 text-sm font-t3-medium text-foreground"
+                >
+                  {name.trim() || gt`Untitled view`}
+                </Text>
+              </View>
+              <SegmentedControl options={iconModes} selected={iconMode} onSelect={setIconMode} />
+              <AppTextInput
+                key={iconMode}
+                autoCorrect={false}
+                autoCapitalize="none"
+                accessibilityLabel={iconInputLabel}
+                placeholder={iconInputLabel}
+                value={
+                  iconMode === "lucide"
+                    ? iconSearch
+                    : iconMode === "emoji"
+                      ? iconEmoji
+                      : iconLetters
+                }
+                onChangeText={(value) => {
+                  if (iconMode === "lucide") setIconSearch(value);
+                  else if (iconMode === "emoji") setIconEmoji(value);
+                  else setIconLetters(value);
+                }}
+                className="min-h-11 rounded-xl bg-subtle px-3.5 text-sm text-foreground"
+              />
+              {iconMode !== "emoji" ? (
+                <View className="flex-row flex-wrap">
+                  {ProjectIconColor.literals.map((color) => (
+                    <Pressable
+                      key={color}
+                      accessibilityRole="button"
+                      accessibilityLabel={m(groupIconColorLabels[color])}
+                      accessibilityState={{ selected: iconColor === color }}
+                      className="size-[40px] items-center justify-center"
+                      onPress={() => {
+                        setIconColor(color);
+                        if (iconMode === "lucide" && iconName === undefined) {
+                          setIconName("folder-code");
+                        }
+                      }}
+                    >
+                      <View
+                        className="size-7 items-center justify-center rounded-full"
+                        style={{
+                          borderColor: PROJECT_ICON_COLORS[color],
+                          borderWidth: iconColor === color ? 2 : 0,
+                        }}
+                      >
+                        <View
+                          className="size-5 rounded-full"
+                          style={{ backgroundColor: PROJECT_ICON_COLORS[color] }}
+                        />
+                      </View>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : null}
+              {iconMode === "lucide" ? (
+                <View className="flex-row flex-wrap">
+                  {iconNames.length === 0 ? (
+                    <Text className="text-xs text-foreground-muted">{gt`No results`}</Text>
+                  ) : null}
+                  {iconNames.map((optionName) => (
+                    <Pressable
+                      key={optionName}
+                      accessibilityRole="button"
+                      accessibilityLabel={optionName}
+                      accessibilityState={{ selected: iconName === optionName }}
+                      className={cn(
+                        "size-[40px] items-center justify-center rounded-xl",
+                        iconName === optionName && "bg-subtle",
+                      )}
+                      onPress={() => setIconName(optionName)}
+                    >
+                      <ThreadGroupIcon
+                        icon={{ kind: "lucide", name: optionName, color: iconColor }}
+                        size={20}
+                      />
+                    </Pressable>
+                  ))}
+                </View>
+              ) : null}
+            </View>
+          </View>
 
           {props.onDelete ? (
             <Pressable

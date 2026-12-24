@@ -96,6 +96,9 @@ export class WorkspaceProfileStore extends Context.Service<
     readonly listByThreadId: (
       threadId: ThreadId,
     ) => Effect.Effect<ReadonlyArray<ThreadWorkspaceStateEntry>, PersistenceSqlError>;
+    readonly listByWorkspaceId: (
+      workspaceId: T3WorkspaceProfileId,
+    ) => Effect.Effect<ReadonlyArray<ThreadWorkspaceStateEntry>, PersistenceSqlError>;
     readonly listByThreadIds: (
       threadIds: ReadonlyArray<ThreadId>,
     ) => Effect.Effect<
@@ -161,6 +164,17 @@ const make = Effect.gen(function* () {
       FROM thread_workspace_state
       WHERE thread_id = ${threadId}
     `.pipe(wrapError("WorkspaceProfileStore.listByThreadId"));
+    return rows.map(mapStateRow);
+  });
+
+  const listByWorkspaceId = Effect.fn("WorkspaceProfileStore.listByWorkspaceId")(function* (
+    workspaceId: T3WorkspaceProfileId,
+  ) {
+    const rows = yield* sql<RawThreadWorkspaceStateRow>`
+      SELECT thread_id, workspace_id, seen_at, last_sent_at, settled_at, archived_at, pinned_at, group_json
+      FROM thread_workspace_state
+      WHERE workspace_id = ${workspaceId}
+    `.pipe(wrapError("WorkspaceProfileStore.listByWorkspaceId"));
     return rows.map(mapStateRow);
   });
 
@@ -353,6 +367,7 @@ const make = Effect.gen(function* () {
   return {
     listAll,
     listByThreadId,
+    listByWorkspaceId,
     listByThreadIds,
     listArchivedOrHiddenThreadIdsForWorkspace,
     listExistingNonDeletedThreads,

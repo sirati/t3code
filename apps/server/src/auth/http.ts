@@ -21,6 +21,8 @@ import {
   EnvironmentAuthenticatedAuth,
   EnvironmentAuthenticatedPrincipal,
   mcpClientScopes,
+  normalizeWorkspaceProfiles,
+  type T3WorkspaceProfileId,
 } from "@t3tools/contracts";
 import type { AuthEnvironmentScope, DpopFailureReason } from "@t3tools/contracts";
 import { parseOAuthScope } from "@t3tools/shared/oauthScope";
@@ -39,6 +41,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
 import { deriveAuthClientMetadata } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
@@ -296,6 +299,28 @@ export const layer = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
+    const serverSettingsOption = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+
+    const validateWorkspaceProfileId = Effect.fn("environment.auth.validateWorkspaceProfileId")(
+      function* (workspaceProfileId: T3WorkspaceProfileId | null) {
+        if (workspaceProfileId === null) return;
+        if (Option.isNone(serverSettingsOption)) {
+          return yield* failEnvironmentInvalidRequest("invalid_workspace");
+        }
+        const settings = yield* serverSettingsOption.value.getSettings.pipe(
+          Effect.catch((error) =>
+            failEnvironmentInternal("client_session_workspace_update_failed", error),
+          ),
+        );
+        const normalized = normalizeWorkspaceProfiles(
+          settings.workspaces,
+          settings.defaultWorkspaceId,
+        );
+        if (!normalized.workspaces.some((workspace) => workspace.id === workspaceProfileId)) {
+          return yield* failEnvironmentInvalidRequest("invalid_workspace");
+        }
+      },
+    );
 
     return handlers
       .handle(
@@ -628,6 +653,46 @@ export const layer = HttpApiBuilder.group(
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
             failEnvironmentInternal("client_session_revoke_failed", error),
+          ),
+        ),
+      )
+      .handle(
+        "setClientSessionWorkspace",
+        Effect.fn("environment.auth.setClientSessionWorkspace")(
+          function* (args) {
+            yield* annotateEnvironmentRequest(args.endpoint.identifier);
+            yield* requireEnvironmentScope(AuthAccessWriteScope);
+            yield* validateWorkspaceProfileId(args.payload.workspaceProfileId);
+            const updated = serverAuth.setClientSessionWorkspace
+              ? yield* serverAuth.setClientSessionWorkspace(
+                  args.params.sessionId,
+                  args.payload.workspaceProfileId,
+                )
+              : false;
+            return { updated, workspaceProfileId: args.payload.workspaceProfileId };
+          },
+          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+            failEnvironmentInternal("client_session_workspace_update_failed", error),
+          ),
+        ),
+      )
+      .handle(
+        "setConnectDeviceWorkspace",
+        Effect.fn("environment.auth.setConnectDeviceWorkspace")(
+          function* (args) {
+            yield* annotateEnvironmentRequest(args.endpoint.identifier);
+            yield* requireEnvironmentScope(AuthAccessWriteScope);
+            yield* validateWorkspaceProfileId(args.payload.workspaceProfileId);
+            const updated = serverAuth.setConnectDeviceWorkspace
+              ? yield* serverAuth.setConnectDeviceWorkspace(
+                  args.payload.proofKeyThumbprint,
+                  args.payload.workspaceProfileId,
+                )
+              : false;
+            return { updated, workspaceProfileId: args.payload.workspaceProfileId };
+          },
+          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+            failEnvironmentInternal("connect_device_workspace_update_failed", error),
           ),
         ),
       );

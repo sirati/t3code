@@ -556,10 +556,11 @@ const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "workspaces",
+    targetId: "workspaces",
     title: msg("Workspaces"),
     to: "/settings/general",
     searchTerms: [
-      msg("workspaces default workspace switch workspace create workspace views inbox"),
+      msg("workspace workspaces profiles default switch workspace create workspace views inbox"),
     ],
   },
   {

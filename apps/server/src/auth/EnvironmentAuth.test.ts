@@ -1,6 +1,10 @@
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AuthAdministrativeClientScopes, connectDeviceVerificationCode } from "@t3tools/contracts";
+import {
+  AuthAdministrativeClientScopes,
+  T3WorkspaceProfileId,
+  connectDeviceVerificationCode,
+} from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -1092,6 +1096,82 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       }).pipe(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
       ),
+    );
+
+    it.effect(
+      "persists per-device and per-session workspaceProfileId, inherits across trusted connect device sessions, and clears on deletion",
+      () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const workId = T3WorkspaceProfileId.make("work");
+          const personalId = T3WorkspaceProfileId.make("personal");
+
+          // Plain session without proof key
+          const plain = yield* serverAuth.issueSession({ label: "Desktop Web" });
+          expect(yield* serverAuth.getSessionWorkspaceProfileId!(plain.sessionId)).toBeNull();
+          expect(yield* serverAuth.setClientSessionWorkspace!(plain.sessionId, workId)).toBe(true);
+          expect(yield* serverAuth.getSessionWorkspaceProfileId!(plain.sessionId)).toBe(workId);
+          const listedPlain = yield* serverAuth.listClientSessions(plain.sessionId);
+          expect(listedPlain.find((s) => s.sessionId === plain.sessionId)?.workspaceProfileId).toBe(
+            workId,
+          );
+
+          // Approved T3 Connect device: workspace syncs across device + sessions and inherits into new sessions
+          const deviceKey = "Kq3vZ8sYbTn0eW1pLr5uXc7dHf9gJm2aQs4tVw6yBzE";
+          const exchange = (credential: string) =>
+            serverAuth.exchangeBootstrapCredentialForAccessToken(
+              credential,
+              undefined,
+              requestMetadata,
+              { proofKeyThumbprint: deviceKey },
+            );
+
+          const requested = yield* serverAuth.issueConnectCredential({
+            proofKeyThumbprint: deviceKey,
+            requireApproval: true,
+          });
+          expect((yield* exchange(requested.credential).pipe(Effect.flip))._tag).toBe(
+            "ServerAuthConnectApprovalPendingError",
+          );
+          const [approvalRequest] = (yield* serverAuth.listPairingLinks()).filter(
+            (link) => link.connectDeviceRequest !== undefined,
+          );
+          expect(approvalRequest).toBeDefined();
+          expect(yield* serverAuth.approveConnectDevice(approvalRequest!.id)).toBe(true);
+
+          const firstConnect = yield* exchange(requested.credential);
+          const firstSession = yield* sessions.verify(firstConnect.access_token);
+          expect(yield* serverAuth.setConnectDeviceWorkspace!(deviceKey, personalId)).toBe(true);
+          expect(yield* serverAuth.getSessionWorkspaceProfileId!(firstSession.sessionId)).toBe(
+            personalId,
+          );
+          const devices = yield* serverAuth.listConnectDevices();
+          expect(devices.find((d) => d.proofKeyThumbprint === deviceKey)?.workspaceProfileId).toBe(
+            personalId,
+          );
+
+          // Subsequent session issued for the same trusted device inherits personalId
+          const refreshed = yield* serverAuth.issueConnectCredential({
+            proofKeyThumbprint: deviceKey,
+            requireApproval: true,
+          });
+          const secondConnect = yield* exchange(refreshed.credential);
+          const secondSession = yield* sessions.verify(secondConnect.access_token);
+          expect(yield* serverAuth.getSessionWorkspaceProfileId!(secondSession.sessionId)).toBe(
+            personalId,
+          );
+
+          // Clearing deleted workspace resets both device and session assignments to null
+          yield* serverAuth.clearWorkspaceProfileId!(personalId);
+          expect(
+            yield* serverAuth.getSessionWorkspaceProfileId!(secondSession.sessionId),
+          ).toBeNull();
+          const devicesAfterClear = yield* serverAuth.listConnectDevices();
+          expect(
+            devicesAfterClear.find((d) => d.proofKeyThumbprint === deviceKey)?.workspaceProfileId,
+          ).toBeNull();
+        }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
   },
 );

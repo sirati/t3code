@@ -114,6 +114,15 @@ export const WorkspaceProfileCreateInput = Schema.Struct({
   id: Schema.optional(T3WorkspaceProfileId),
   name: T3WorkspaceProfileName,
   includeExistingThreads: Schema.Boolean,
+  sourceWorkspaceId: Schema.optional(T3WorkspaceProfileId),
+  initialThreadViews: Schema.optional(ThreadViews),
+  initialMailboxQueueDeferrals: Schema.optional(MailboxQueueDeferrals),
+  initialDefaultViewPinnedThreadKeys: Schema.optional(
+    Schema.Array(ScopedThreadKeyEntry).check(
+      Schema.isMaxLength(MAX_DEFAULT_VIEW_PINNED_THREAD_KEYS),
+    ),
+  ),
+  initialDefaultViewGroups: Schema.optional(Schema.Record(ScopedThreadKeyEntry, ThreadGroup)),
 });
 export type WorkspaceProfileCreateInput = typeof WorkspaceProfileCreateInput.Type;
 

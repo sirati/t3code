@@ -12,6 +12,7 @@ import {
   AuthEnvironmentScopes,
   AuthSessionId,
   ServerAuthSessionMethod,
+  T3WorkspaceProfileId,
 } from "@t3tools/contracts";
 
 import {
@@ -41,6 +42,7 @@ export const AuthSessionRecord = Schema.Struct({
   expiresAt: Schema.DateTimeUtcFromString,
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   revokedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
 });
 export type AuthSessionRecord = typeof AuthSessionRecord.Type;
 
@@ -53,6 +55,7 @@ export const CreateAuthSessionInput = Schema.Struct({
   issuedAt: Schema.DateTimeUtcFromString,
   expiresAt: Schema.DateTimeUtcFromString,
   proofKeyThumbprint: Schema.optionalKey(Schema.String),
+  workspaceProfileId: Schema.optionalKey(Schema.NullOr(T3WorkspaceProfileId)),
 });
 export type CreateAuthSessionInput = typeof CreateAuthSessionInput.Type;
 
@@ -108,6 +111,25 @@ export const SetAuthSessionLastConnectedAtInput = Schema.Struct({
 });
 export type SetAuthSessionLastConnectedAtInput = typeof SetAuthSessionLastConnectedAtInput.Type;
 
+export const SetAuthSessionWorkspaceProfileInput = Schema.Struct({
+  sessionId: AuthSessionId,
+  workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
+});
+export type SetAuthSessionWorkspaceProfileInput = typeof SetAuthSessionWorkspaceProfileInput.Type;
+
+export const SetAuthSessionsWorkspaceByProofKeyInput = Schema.Struct({
+  proofKeyThumbprint: Schema.String,
+  workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
+});
+export type SetAuthSessionsWorkspaceByProofKeyInput =
+  typeof SetAuthSessionsWorkspaceByProofKeyInput.Type;
+
+export const ClearAuthSessionsWorkspaceProfileInput = Schema.Struct({
+  workspaceProfileId: T3WorkspaceProfileId,
+});
+export type ClearAuthSessionsWorkspaceProfileInput =
+  typeof ClearAuthSessionsWorkspaceProfileInput.Type;
+
 export class AuthSessionRepository extends Context.Service<
   AuthSessionRepository,
   {
@@ -145,6 +167,15 @@ export class AuthSessionRepository extends Context.Service<
     readonly revokeByProofKey: (
       input: RevokeAuthSessionsByProofKeyInput,
     ) => Effect.Effect<ReadonlyArray<AuthSessionId>, AuthSessionRepositoryError>;
+    readonly setWorkspaceProfileId: (
+      input: SetAuthSessionWorkspaceProfileInput,
+    ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
+    readonly setWorkspaceProfileIdByProofKey: (
+      input: SetAuthSessionsWorkspaceByProofKeyInput,
+    ) => Effect.Effect<ReadonlyArray<AuthSessionId>, AuthSessionRepositoryError>;
+    readonly clearWorkspaceProfileId: (
+      input: ClearAuthSessionsWorkspaceProfileInput,
+    ) => Effect.Effect<ReadonlyArray<AuthSessionId>, AuthSessionRepositoryError>;
   }
 >()("t3/persistence/AuthSessions/AuthSessionRepository") {}
 
@@ -163,6 +194,7 @@ const AuthSessionDbRow = Schema.Struct({
   expiresAt: Schema.DateTimeUtcFromString,
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   revokedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
 });
 
 const AuthSessionRawDbRow = Schema.Struct({
@@ -180,6 +212,7 @@ const AuthSessionRawDbRow = Schema.Struct({
   expiresAt: Schema.Unknown,
   lastConnectedAt: Schema.Unknown,
   revokedAt: Schema.Unknown,
+  workspaceProfileId: Schema.Unknown,
 });
 
 const decodeAuthSessionDbRow = Schema.decodeUnknownEffect(AuthSessionDbRow);
@@ -202,6 +235,7 @@ function toAuthSessionRecord(row: typeof AuthSessionDbRow.Type): AuthSessionReco
     expiresAt: row.expiresAt,
     lastConnectedAt: row.lastConnectedAt,
     revokedAt: row.revokedAt,
+    workspaceProfileId: row.workspaceProfileId,
   };
 }
 
@@ -243,7 +277,8 @@ export const make = Effect.gen(function* () {
           issued_at,
           expires_at,
           revoked_at,
-          proof_key_thumbprint
+          proof_key_thumbprint,
+          workspace_profile_id
         )
         VALUES (
           ${input.sessionId},
@@ -259,7 +294,8 @@ export const make = Effect.gen(function* () {
           ${input.issuedAt},
           ${input.expiresAt},
           NULL,
-          ${input.proofKeyThumbprint ?? null}
+          ${input.proofKeyThumbprint ?? null},
+          ${input.workspaceProfileId ?? null}
         )
         ${ignoreExisting ? sql`ON CONFLICT(session_id) DO NOTHING` : sql``}
       `,
@@ -286,7 +322,8 @@ export const make = Effect.gen(function* () {
           issued_at AS "issuedAt",
           expires_at AS "expiresAt",
           last_connected_at AS "lastConnectedAt",
-          revoked_at AS "revokedAt"
+          revoked_at AS "revokedAt",
+          workspace_profile_id AS "workspaceProfileId"
         FROM auth_sessions
         WHERE session_id = ${sessionId}
       `,
@@ -294,7 +331,10 @@ export const make = Effect.gen(function* () {
 
   const revokeActiveSessionsForReplacement = SqlSchema.findAll({
     Request: CreateReplacingActiveAuthSessionInput,
-    Result: Schema.Struct({ sessionId: AuthSessionId }),
+    Result: Schema.Struct({
+      sessionId: AuthSessionId,
+      workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
+    }),
     execute: ({ session, revokedAt, replaceSessionId }) =>
       sql`
         UPDATE auth_sessions
@@ -307,7 +347,9 @@ export const make = Effect.gen(function* () {
           AND method = ${session.method}
           AND revoked_at IS NULL
           AND expires_at > ${revokedAt}
-        RETURNING session_id AS "sessionId"
+        RETURNING
+          session_id AS "sessionId",
+          workspace_profile_id AS "workspaceProfileId"
       `,
   });
 
@@ -330,7 +372,8 @@ export const make = Effect.gen(function* () {
           issued_at AS "issuedAt",
           expires_at AS "expiresAt",
           last_connected_at AS "lastConnectedAt",
-          revoked_at AS "revokedAt"
+          revoked_at AS "revokedAt",
+          workspace_profile_id AS "workspaceProfileId"
         FROM auth_sessions
         WHERE revoked_at IS NULL
           AND (expires_at > ${now} OR ${sql.in("session_id", connectedSessionIds)})
@@ -415,6 +458,49 @@ export const make = Effect.gen(function* () {
       `,
   });
 
+  const setWorkspaceProfileIdRows = SqlSchema.findAll({
+    Request: SetAuthSessionWorkspaceProfileInput,
+    Result: Schema.Struct({ sessionId: AuthSessionId }),
+    execute: ({ sessionId, workspaceProfileId }) =>
+      sql`
+        UPDATE auth_sessions
+        SET workspace_profile_id = ${workspaceProfileId}
+        WHERE session_id = ${sessionId}
+          AND revoked_at IS NULL
+        RETURNING session_id AS "sessionId"
+      `,
+  });
+
+  const setWorkspaceProfileIdByProofKeyRows = SqlSchema.findAll({
+    Request: SetAuthSessionsWorkspaceByProofKeyInput,
+    Result: Schema.Struct({ sessionId: AuthSessionId }),
+    execute: ({ proofKeyThumbprint, workspaceProfileId }) =>
+      sql`
+        UPDATE auth_sessions
+        SET workspace_profile_id = ${workspaceProfileId}
+        WHERE proof_key_thumbprint = ${proofKeyThumbprint}
+          AND revoked_at IS NULL
+        RETURNING session_id AS "sessionId"
+      `,
+  });
+
+  const clearWorkspaceProfileIdRows = SqlSchema.findAll({
+    Request: ClearAuthSessionsWorkspaceProfileInput,
+    Result: Schema.Struct({
+      sessionId: AuthSessionId,
+      revokedAt: Schema.NullOr(Schema.String),
+    }),
+    execute: ({ workspaceProfileId }) =>
+      sql`
+        UPDATE auth_sessions
+        SET workspace_profile_id = NULL
+        WHERE workspace_profile_id = ${workspaceProfileId}
+        RETURNING
+          session_id AS "sessionId",
+          revoked_at AS "revokedAt"
+      `,
+  });
+
   const create: AuthSessionRepository["Service"]["create"] = (input) =>
     createSessionRow(input).pipe(
       Effect.mapError(
@@ -432,11 +518,17 @@ export const make = Effect.gen(function* () {
     sql
       .withTransaction(
         revokeActiveSessionsForReplacement(input).pipe(
-          Effect.flatMap((revokedRows) =>
-            createSessionRow(input.session).pipe(
-              Effect.as(revokedRows.map((row) => row.sessionId)),
-            ),
-          ),
+          Effect.flatMap((revokedRows) => {
+            const inheritedWorkspaceProfileId =
+              input.session.workspaceProfileId !== undefined
+                ? input.session.workspaceProfileId
+                : (revokedRows.find((row) => row.workspaceProfileId !== null)?.workspaceProfileId ??
+                  null);
+            return createSessionRow({
+              ...input.session,
+              workspaceProfileId: inheritedWorkspaceProfileId,
+            }).pipe(Effect.as(revokedRows.map((row) => row.sessionId)));
+          }),
         ),
       )
       .pipe(
@@ -586,6 +678,47 @@ export const make = Effect.gen(function* () {
       Effect.map((rows) => rows.map((row) => row.sessionId)),
     );
 
+  const setWorkspaceProfileId: AuthSessionRepository["Service"]["setWorkspaceProfileId"] = (
+    input,
+  ) =>
+    setWorkspaceProfileIdRows(input).pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "AuthSessionRepository.setWorkspaceProfileId:query",
+          "AuthSessionRepository.setWorkspaceProfileId:decodeRows",
+          { sessionId: input.sessionId },
+        ),
+      ),
+      Effect.map((rows) => rows.length > 0),
+    );
+
+  const setWorkspaceProfileIdByProofKey: AuthSessionRepository["Service"]["setWorkspaceProfileIdByProofKey"] =
+    (input) =>
+      setWorkspaceProfileIdByProofKeyRows(input).pipe(
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "AuthSessionRepository.setWorkspaceProfileIdByProofKey:query",
+            "AuthSessionRepository.setWorkspaceProfileIdByProofKey:decodeRows",
+          ),
+        ),
+        Effect.map((rows) => rows.map((row) => row.sessionId)),
+      );
+
+  const clearWorkspaceProfileId: AuthSessionRepository["Service"]["clearWorkspaceProfileId"] = (
+    input,
+  ) =>
+    clearWorkspaceProfileIdRows(input).pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "AuthSessionRepository.clearWorkspaceProfileId:query",
+          "AuthSessionRepository.clearWorkspaceProfileId:decodeRows",
+        ),
+      ),
+      Effect.map((rows) =>
+        rows.filter((row) => row.revokedAt === null).map((row) => row.sessionId),
+      ),
+    );
+
   return {
     create,
     createReplacingActive,
@@ -598,6 +731,9 @@ export const make = Effect.gen(function* () {
     setLastConnectedAt,
     getProofKeyThumbprint,
     revokeByProofKey,
+    setWorkspaceProfileId,
+    setWorkspaceProfileIdByProofKey,
+    clearWorkspaceProfileId,
   } satisfies AuthSessionRepository["Service"];
 });
 

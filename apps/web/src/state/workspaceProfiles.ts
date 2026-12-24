@@ -1,4 +1,5 @@
 import {
+  AuthAccessReadScope,
   AuthSettingsWriteScope,
   DEFAULT_WORKSPACE_PROFILE,
   DEFAULT_WORKSPACE_PROFILE_ID,
@@ -37,6 +38,7 @@ import {
   updateClientSettings,
 } from "../hooks/useSettings";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { authEnvironment } from "./auth";
 import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
 import {
   environmentServerConfigsAtom,
@@ -135,11 +137,17 @@ export const syncedWorkspacesStateAtom = Atom.make((get) => {
       : primarySettings.defaultWorkspaceId) ??
     DEFAULT_WORKSPACE_PROFILE_ID;
   const normalized = normalizeWorkspaceProfiles(converged.workspaces, preferredDefault);
+  const primarySessionWorkspaceId =
+    primaryEnvironmentId !== null
+      ? (get(environmentSession.sessionStateValueAtom(primaryEnvironmentId))?.workspaceProfileId ??
+        null)
+      : null;
   const activeWorkspace = resolveActiveWorkspaceForEnvironment(
     { workspaces: normalized.workspaces, defaultWorkspaceId: normalized.defaultWorkspaceId },
     activeMap,
     primaryEnvironmentId,
     localActiveWorkspaceId,
+    primarySessionWorkspaceId,
   );
   return {
     environmentId:
@@ -164,11 +172,18 @@ export function readActiveWorkspaceForEnvironment(
     ? appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)
     : undefined;
   const defaultWorkspaceId = serverConfig?.settings.defaultWorkspaceId ?? synced.defaultWorkspaceId;
+  const targetEnvId = environmentId ?? synced.environmentId;
+  const sessionWorkspaceId =
+    targetEnvId !== null
+      ? (appAtomRegistry.get(environmentSession.sessionStateValueAtom(targetEnvId))
+          ?.workspaceProfileId ?? null)
+      : null;
   return resolveActiveWorkspaceForEnvironment(
     { workspaces: synced.workspaces, defaultWorkspaceId },
     clientSettings.activeWorkspaceIdByEnvironment,
-    environmentId ?? synced.environmentId,
+    targetEnvId,
     clientSettings.activeWorkspaceId,
+    sessionWorkspaceId,
   );
 }
 
@@ -294,6 +309,53 @@ export function startWorkspaceProfilesSync(): () => void {
   });
 
   const sessionUnsubscribes = new Map<EnvironmentId, () => void>();
+  const accessUnsubscribes = new Map<EnvironmentId, () => void>();
+  const lastObservedSessionWorkspaceByEnv = new Map<EnvironmentId, T3WorkspaceProfileId | null>();
+
+  const observeSessionWorkspace = (
+    envId: EnvironmentId,
+    observed: T3WorkspaceProfileId | null | undefined,
+  ) => {
+    if (observed === undefined) return;
+    if (!lastObservedSessionWorkspaceByEnv.has(envId)) {
+      lastObservedSessionWorkspaceByEnv.set(envId, observed);
+      return;
+    }
+    const previous = lastObservedSessionWorkspaceByEnv.get(envId) ?? null;
+    if (previous === observed) return;
+    lastObservedSessionWorkspaceByEnv.set(envId, observed);
+    if (observed === null) return;
+    const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+    if (synced.workspaces.some((workspace) => workspace.id === observed)) {
+      void selectActiveWorkspaceForEnvironment(observed, envId);
+    }
+  };
+
+  const syncAccessWatcher = (envId: EnvironmentId) => {
+    const canReadAccess = readEnvironmentScope(envId, AuthAccessReadScope);
+    if (!canReadAccess) {
+      const existing = accessUnsubscribes.get(envId);
+      if (existing) {
+        existing();
+        accessUnsubscribes.delete(envId);
+      }
+      return;
+    }
+    if (accessUnsubscribes.has(envId)) return;
+    const atom = authEnvironment.accessChanges({ environmentId: envId, input: null });
+    const checkAccess = () => {
+      const result = appAtomRegistry.get(atom);
+      const event = AsyncResult.getOrElse(result, () => null);
+      if (event?.type !== "snapshot") return;
+      const current = event.payload.clientSessions.find((session) => session.current);
+      if (current !== undefined) {
+        observeSessionWorkspace(envId, current.workspaceProfileId);
+      }
+    };
+    accessUnsubscribes.set(envId, appAtomRegistry.subscribe(atom, checkAccess));
+    checkAccess();
+  };
+
   const syncSessionWatchers = () => {
     const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
     const activeIds = new Set(serverConfigs.keys());
@@ -301,16 +363,28 @@ export function startWorkspaceProfilesSync(): () => void {
       if (!activeIds.has(envId)) {
         unsub();
         sessionUnsubscribes.delete(envId);
+        lastObservedSessionWorkspaceByEnv.delete(envId);
+      }
+    }
+    for (const [envId, unsub] of accessUnsubscribes) {
+      if (!activeIds.has(envId)) {
+        unsub();
+        accessUnsubscribes.delete(envId);
       }
     }
     for (const envId of activeIds) {
       if (sessionUnsubscribes.has(envId)) continue;
-      sessionUnsubscribes.set(
-        envId,
-        appAtomRegistry.subscribe(environmentSession.sessionStateAtom(envId), () =>
-          controller.sync(),
-        ),
-      );
+      const sessionAtom = environmentSession.sessionStateAtom(envId);
+      const onSessionUpdate = () => {
+        const state = AsyncResult.getOrElse(appAtomRegistry.get(sessionAtom), () => null);
+        if (state?.authenticated) {
+          observeSessionWorkspace(envId, state.workspaceProfileId);
+        }
+        syncAccessWatcher(envId);
+        controller.sync();
+      };
+      sessionUnsubscribes.set(envId, appAtomRegistry.subscribe(sessionAtom, onSessionUpdate));
+      onSessionUpdate();
     }
     controller.sync();
   };
@@ -326,6 +400,9 @@ export function startWorkspaceProfilesSync(): () => void {
     for (const unsub of unsubscribes) unsub();
     for (const unsub of sessionUnsubscribes.values()) unsub();
     sessionUnsubscribes.clear();
+    for (const unsub of accessUnsubscribes.values()) unsub();
+    accessUnsubscribes.clear();
+    lastObservedSessionWorkspaceByEnv.clear();
   };
 }
 
@@ -420,8 +497,12 @@ registerActiveWorkspaceIdResolver((environmentId) => {
     return defaultWorkspaceId;
   }
   const clientSettings = getClientSettings();
+  const sessionWorkspaceId =
+    appAtomRegistry.get(environmentSession.sessionStateValueAtom(environmentId))
+      ?.workspaceProfileId ?? null;
   const preferred =
     clientSettings.activeWorkspaceId ??
-    clientSettings.activeWorkspaceIdByEnvironment[environmentId];
+    clientSettings.activeWorkspaceIdByEnvironment[environmentId] ??
+    sessionWorkspaceId;
   return resolveWorkspaceProfile(workspaces, preferred, defaultWorkspaceId).id;
 });

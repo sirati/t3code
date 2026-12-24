@@ -9,6 +9,7 @@ import {
   AuthWebSocketTicketUse,
   RuntimeMode,
   type ServerAuthSessionMethod,
+  type T3WorkspaceProfileId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -19,6 +20,7 @@ import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
 
@@ -65,6 +67,7 @@ export interface VerifiedSession {
   readonly runtimeModeCeiling?: RuntimeMode;
   /** An MCP client that is another T3 Code environment's peer link. */
   readonly peerLink?: true;
+  readonly workspaceProfileId?: T3WorkspaceProfileId | null;
 }
 
 export interface VerifiedWebSocketTicket extends VerifiedSession {
@@ -370,12 +373,24 @@ export class OtherSessionsRevocationError extends Schema.TaggedError<OtherSessio
 export class ProofKeySessionsError extends Schema.TaggedError<ProofKeySessionsError>()(
   "ProofKeySessionsError",
   {
-    operation: Schema.Literals(["lookup", "revoke"]),
+    operation: Schema.Literals(["lookup", "revoke", "workspace"]),
     ...sessionCredentialInternalErrorContext,
   },
 ) {
   override get message(): string {
     return `Failed to ${this.operation} sessions by proof key.`;
+  }
+}
+
+export class SessionWorkspaceUpdateError extends Schema.TaggedError<SessionWorkspaceUpdateError>()(
+  "SessionWorkspaceUpdateError",
+  {
+    sessionId: Schema.optional(AuthSessionId),
+    ...sessionCredentialInternalErrorContext,
+  },
+) {
+  override get message(): string {
+    return "Failed to update session workspace profile.";
   }
 }
 
@@ -389,6 +404,7 @@ export const SessionCredentialInternalError = Schema.Union([
   SessionRevocationError,
   OtherSessionsRevocationError,
   ProofKeySessionsError,
+  SessionWorkspaceUpdateError,
 ]);
 export type SessionCredentialInternalError = typeof SessionCredentialInternalError.Type;
 
@@ -414,6 +430,7 @@ export class SessionStore extends Context.Service<
       readonly peerLink?: boolean;
       readonly replaceActiveForSubjectAndMethod?: boolean;
       readonly replaceSessionId?: AuthSessionId;
+      readonly workspaceProfileId?: T3WorkspaceProfileId | null;
       /** Keeps the session alive this long past each renewal; `ttl` then bounds only the token. */
       readonly renewalWindow?: Duration.Duration;
     }) => Effect.Effect<IssuedSession, SessionCredentialInternalError>;
@@ -469,6 +486,25 @@ export class SessionStore extends Context.Service<
       SessionCredentialInternalError
     >;
     readonly streamChanges: Stream.Stream<SessionCredentialChange>;
+    readonly subscribeChanges: Effect.Effect<
+      Stream.Stream<SessionCredentialChange>,
+      never,
+      Scope.Scope
+    >;
+    readonly getSessionWorkspaceProfileId: (
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<T3WorkspaceProfileId | null, SessionCredentialInternalError>;
+    readonly setWorkspaceProfileId: (
+      sessionId: AuthSessionId,
+      workspaceProfileId: T3WorkspaceProfileId | null,
+    ) => Effect.Effect<boolean, SessionCredentialInternalError>;
+    readonly setWorkspaceProfileIdByProofKey: (
+      proofKeyThumbprint: string,
+      workspaceProfileId: T3WorkspaceProfileId | null,
+    ) => Effect.Effect<ReadonlyArray<AuthSessionId>, SessionCredentialInternalError>;
+    readonly clearWorkspaceProfileId: (
+      workspaceProfileId: T3WorkspaceProfileId,
+    ) => Effect.Effect<ReadonlyArray<AuthSessionId>, SessionCredentialInternalError>;
     /** Completes when a live socket's session is revoked or expires without a renewal for its DPoP key. */
     readonly awaitInvalidation: (
       sessionId: AuthSessionId,
@@ -646,6 +682,7 @@ const make = Effect.gen(function* () {
         expiresAt: row.value.expiresAt,
         lastConnectedAt: row.value.lastConnectedAt,
         connected,
+        workspaceProfileId: row.value.workspaceProfileId,
       }),
     );
   });
@@ -775,6 +812,9 @@ const make = Effect.gen(function* () {
         issuedAt,
         expiresAt: sessionExpiresAt,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+        ...(input?.workspaceProfileId !== undefined
+          ? { workspaceProfileId: input.workspaceProfileId }
+          : {}),
       } satisfies AuthSessions.CreateAuthSessionInput;
       const replacedSessionIds = yield* (
         input?.replaceSessionId !== undefined || input?.replaceActiveForSubjectAndMethod
@@ -801,6 +841,20 @@ const make = Effect.gen(function* () {
           discard: true,
         });
       }
+      const persistedWorkspaceProfileId =
+        input?.workspaceProfileId !== undefined
+          ? input.workspaceProfileId
+          : replacedSessionIds.length > 0
+            ? Option.match(
+                yield* authSessions
+                  .getById({ sessionId })
+                  .pipe(Effect.orElseSucceed(() => Option.none())),
+                {
+                  onNone: () => null,
+                  onSome: (row) => row.workspaceProfileId,
+                },
+              )
+            : null;
       yield* emitUpsert(
         toAuthClientSession({
           sessionId,
@@ -812,6 +866,7 @@ const make = Effect.gen(function* () {
           expiresAt: sessionExpiresAt,
           lastConnectedAt: null,
           connected: false,
+          workspaceProfileId: persistedWorkspaceProfileId,
         }),
       );
 
@@ -863,6 +918,7 @@ const make = Effect.gen(function* () {
           expiresAt: row.value.expiresAt,
           subject: row.value.subject,
           scopes: row.value.scopes,
+          workspaceProfileId: row.value.workspaceProfileId,
         } satisfies VerifiedSession;
       }
       const [encodedPayload, signature, extra] = token.split(".");
@@ -932,6 +988,7 @@ const make = Effect.gen(function* () {
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
         ...(claims.rtc ? { runtimeModeCeiling: claims.rtc } : {}),
         ...(claims.plk === 1 ? { peerLink: true as const } : {}),
+        workspaceProfileId: row.value.workspaceProfileId,
       } satisfies VerifiedSession;
     },
   );
@@ -1180,6 +1237,7 @@ const make = Effect.gen(function* () {
       scopes: row.value.scopes,
       ...(claims.aud ? { audience: claims.aud } : {}),
       ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+      workspaceProfileId: row.value.workspaceProfileId,
     } satisfies VerifiedWebSocketTicket;
   });
 
@@ -1203,6 +1261,7 @@ const make = Effect.gen(function* () {
           expiresAt: row.expiresAt,
           lastConnectedAt: row.lastConnectedAt,
           connected: connectedSessions.has(row.sessionId),
+          workspaceProfileId: row.workspaceProfileId,
         }),
       );
     },
@@ -1249,6 +1308,73 @@ const make = Effect.gen(function* () {
     });
     yield* Effect.forEach(revokedSessionIds, emitRemoved, { discard: true });
     return revokedSessionIds.length;
+  });
+
+  const getSessionWorkspaceProfileId: SessionStore["Service"]["getSessionWorkspaceProfileId"] =
+    Effect.fn("SessionStore.getSessionWorkspaceProfileId")(function* (sessionId) {
+      const row = yield* authSessions
+        .getById({ sessionId })
+        .pipe(
+          Effect.mapError((cause) => new SessionCredentialVerificationError({ sessionId, cause })),
+        );
+      if (Option.isNone(row) || row.value.revokedAt !== null) {
+        return null;
+      }
+      return row.value.workspaceProfileId;
+    });
+
+  const emitActiveSessionUpserts = (sessionIds: ReadonlyArray<AuthSessionId>) =>
+    Effect.forEach(
+      sessionIds,
+      (sessionId) =>
+        loadActiveSession(sessionId).pipe(
+          Effect.flatMap((session) =>
+            Option.isSome(session) ? emitUpsert(session.value) : Effect.void,
+          ),
+          Effect.ignore,
+        ),
+      { concurrency: "unbounded", discard: true },
+    );
+
+  const setWorkspaceProfileId: SessionStore["Service"]["setWorkspaceProfileId"] = Effect.fn(
+    "SessionStore.setWorkspaceProfileId",
+  )(function* (sessionId, workspaceProfileId) {
+    const updated = yield* authSessions
+      .setWorkspaceProfileId({ sessionId, workspaceProfileId })
+      .pipe(Effect.mapError((cause) => new SessionWorkspaceUpdateError({ sessionId, cause })));
+    if (updated) {
+      yield* emitActiveSessionUpserts([sessionId]);
+    }
+    return updated;
+  });
+
+  const setWorkspaceProfileIdByProofKey: SessionStore["Service"]["setWorkspaceProfileIdByProofKey"] =
+    Effect.fn("SessionStore.setWorkspaceProfileIdByProofKey")(
+      function* (proofKeyThumbprint, workspaceProfileId) {
+        const updatedSessionIds = yield* authSessions
+          .setWorkspaceProfileIdByProofKey({ proofKeyThumbprint, workspaceProfileId })
+          .pipe(
+            Effect.mapError(
+              (cause) => new ProofKeySessionsError({ operation: "workspace", cause }),
+            ),
+          );
+        if (updatedSessionIds.length > 0) {
+          yield* emitActiveSessionUpserts(updatedSessionIds);
+        }
+        return updatedSessionIds;
+      },
+    );
+
+  const clearWorkspaceProfileId: SessionStore["Service"]["clearWorkspaceProfileId"] = Effect.fn(
+    "SessionStore.clearWorkspaceProfileId",
+  )(function* (workspaceProfileId) {
+    const affectedSessionIds = yield* authSessions
+      .clearWorkspaceProfileId({ workspaceProfileId })
+      .pipe(Effect.mapError((cause) => new SessionWorkspaceUpdateError({ cause })));
+    if (affectedSessionIds.length > 0) {
+      yield* emitActiveSessionUpserts(affectedSessionIds);
+    }
+    return affectedSessionIds;
   });
 
   const revokeAllExcept: SessionStore["Service"]["revokeAllExcept"] = Effect.fn(
@@ -1381,6 +1507,15 @@ const make = Effect.gen(function* () {
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);
     },
+    get subscribeChanges() {
+      return PubSub.subscribe(changesPubSub).pipe(
+        Effect.map((subscription) => Stream.fromSubscription(subscription)),
+      );
+    },
+    getSessionWorkspaceProfileId,
+    setWorkspaceProfileId,
+    setWorkspaceProfileIdByProofKey,
+    clearWorkspaceProfileId,
     revoke,
     revokeAllExcept,
     proofKeyThumbprintOf,

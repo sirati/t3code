@@ -528,7 +528,7 @@ export function deferMailboxThreadImperative(
 export function __resetLocalThreadViewsFallbackForTests(): void {
   localFallbackSnapshot = EMPTY_THREAD_VIEWS_LOCAL_FALLBACK;
   webThreadViewsSync.reset();
-  fallbackListeners.clear();
+  emitFallbackChange();
   if (typeof window !== "undefined") {
     try {
       window.localStorage.removeItem(LOCAL_THREAD_VIEWS_STORAGE_KEY);

@@ -4,6 +4,7 @@ import {
   EnvironmentId,
   IsoDateTime,
   ThreadId,
+  normalizeThreadViews,
   type T3WorkspaceProfile,
   type ThreadView,
   type ThreadWorkspaceStateEntry,
@@ -625,5 +626,32 @@ describe("workspaceProfiles client-runtime state", () => {
     });
     expect(hiddenSearchResultLabel).toBe("Sent from Work");
     expect(hiddenSearchResultLabel?.toLowerCase()).not.toContain("workspace");
+  });
+
+  it("defaults to sessionWorkspaceProfileId before defaultWorkspaceId when no local override exists and preserves ThreadView.icon", () => {
+    const resolvedFromSession = resolveActiveWorkspaceForEnvironment(
+      { workspaces: [PERSONAL, WORK], defaultWorkspaceId: "personal" },
+      {},
+      ENV_ID,
+      null,
+      "work",
+    );
+    expect(resolvedFromSession.id).toBe("work");
+
+    const resolvedLocalWins = resolveActiveWorkspaceForEnvironment(
+      { workspaces: [PERSONAL, WORK], defaultWorkspaceId: "personal" },
+      { [ENV_ID]: "personal" },
+      ENV_ID,
+      null,
+      "work",
+    );
+    expect(resolvedLocalWins.id).toBe("personal");
+
+    const viewWithIcon: ThreadView = {
+      ...makeView("reviews", "Reviews"),
+      icon: { kind: "lucide", name: "bug", color: "rose" },
+    };
+    const normalized = normalizeThreadViews([viewWithIcon]);
+    expect(normalized[0]?.icon).toEqual({ kind: "lucide", name: "bug", color: "rose" });
   });
 });

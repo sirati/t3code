@@ -25,7 +25,9 @@ import {
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
   normalizeWorkspaceProfiles,
+  resolveWorkspaceProfile,
   type SecretReference,
+  type T3WorkspaceProfileId,
   withIdleCompaction,
 } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
@@ -259,6 +261,8 @@ export interface SettingsClient {
   readonly secretReferences: boolean;
   readonly httpUsageLimitSources?: boolean;
   readonly workspaceProfiles?: boolean;
+  /** Session-scoped workspace override for vanilla clients (absent/null uses defaultWorkspaceId). */
+  readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
 }
 
 export function redactServerSettingsForClient(
@@ -276,8 +280,22 @@ export function redactServerSettingsForClient(
     : mapSettingsSecretValues(redacted, (value) =>
         isSecretReference(value) ? SECRET_REDACTED : value,
       );
+  const vanillaWorkspace =
+    client.workspaceProfiles !== true
+      ? resolveWorkspaceProfile(
+          shaped.workspaces,
+          client.workspaceProfileId,
+          shaped.defaultWorkspaceId,
+        )
+      : null;
   return redactMcpServerSecrets({
     ...shaped,
+    ...(vanillaWorkspace !== null
+      ? {
+          threadViews: vanillaWorkspace.threadViews,
+          mailboxQueueDeferrals: vanillaWorkspace.mailboxQueueDeferrals,
+        }
+      : {}),
     observability: mapObservabilityUrls(shaped.observability, redactConfiguredUrl),
     secretProviders: withoutUnknownSecretProviderConfigs(shaped),
     // Older clients decode only "cliproxy" sources and reject the whole settings payload otherwise.

@@ -204,6 +204,7 @@ impl TransportClass {
             || clean == "/api/pull-requests/diff"
             || (clean.starts_with("/api/orchestration/threads/")
                 && (clean.ends_with("/bounded")
+                    || clean.ends_with("/snapshot")
                     || clean.ends_with("/history")
                     || clean.ends_with("/diff")
                     || clean.ends_with("/transcript")))
@@ -559,6 +560,10 @@ mod tests {
         );
         assert_eq!(
             TransportClass::classify_path("/api/orchestration/threads/t1/diff?toTurnCount=3"),
+            TransportClass::BulkSnapshot
+        );
+        assert_eq!(
+            TransportClass::classify_path("/api/orchestration/threads/t1/snapshot"),
             TransportClass::BulkSnapshot
         );
         assert!(

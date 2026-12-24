@@ -23,8 +23,10 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 
@@ -284,7 +286,7 @@ export class DesktopQuicTunnel extends Context.Service<
     ) => Effect.Effect<number, DesktopQuicRpcStreamError>;
     readonly closeRpcStream: (streamId: number) => Effect.Effect<void>;
     readonly subscribeRpcStreamEvents: (
-      listener: (event: QuicRpcStreamEvent) => void,
+      listener: (event: QuicRpcStreamEvent) => Effect.Effect<void>,
     ) => Effect.Effect<void, never, Scope.Scope>;
   }
 >()("@t3tools/desktop/quic/DesktopQuicTunnel") {}
@@ -363,8 +365,16 @@ function loadNativeManager(
   const addonPath = resolveDesktopQuicAddonPath(env, platform, arch);
   if (!addonPath) return undefined;
   try {
-    const req = NodeModule.createRequire(import.meta.url);
-    const mod = req(addonPath) as Partial<NativeQuicAddon>;
+    let mod: Partial<NativeQuicAddon>;
+    if (addonPath.endsWith(".node")) {
+      const req = NodeModule.createRequire(import.meta.url);
+      mod = req(addonPath) as Partial<NativeQuicAddon>;
+    } else {
+      // `require()` treats `.so`/`.dylib`/`.dll` as JS; load debug/shared builds via `dlopen`.
+      const dlopenModule = { exports: {} as Partial<NativeQuicAddon> };
+      process.dlopen(dlopenModule, addonPath);
+      mod = dlopenModule.exports;
+    }
     if (typeof mod.QuicTunnelManager !== "function") return undefined;
     return new mod.QuicTunnelManager();
   } catch {
@@ -501,7 +511,18 @@ export const makeDesktopQuicTunnel = Effect.fn("DesktopQuicTunnel.make")(functio
         return null;
       }
       failedCooldownUntil.delete(key);
-      return yield* decodeEnsureResultJson(raw).pipe(Effect.orElseSucceed(() => null));
+      const decoded = yield* decodeEnsureResultJson(raw).pipe(Effect.orElseSucceed(() => null));
+      if (decoded === null) {
+        return null;
+      }
+      const nativeRpcSupported =
+        typeof nativeManager.openRpcStream === "function" &&
+        typeof nativeManager.setRpcEventCallback === "function" &&
+        decoded.negotiatedAlpn !== "t3-quic/1";
+      return {
+        ...decoded,
+        quicRpcStreams: nativeRpcSupported,
+      };
     }),
     getTunnelStatuses: Effect.gen(function* () {
       const nativeManager = ensureNativeManager();
@@ -634,14 +655,24 @@ export const makeDesktopQuicTunnel = Effect.fn("DesktopQuicTunnel.make")(functio
     }),
     subscribeRpcStreamEvents: Effect.fn("DesktopQuicTunnel.subscribeRpcStreamEvents")(
       function* (listener) {
+        const queue = yield* Queue.unbounded<QuicRpcStreamEvent>();
+        const enqueue = (event: QuicRpcStreamEvent) => {
+          Queue.offerUnsafe(queue, event);
+        };
         yield* Effect.acquireRelease(
           Effect.sync(() => {
-            rpcEventListeners.add(listener);
+            rpcEventListeners.add(enqueue);
           }),
           () =>
             Effect.sync(() => {
-              rpcEventListeners.delete(listener);
+              rpcEventListeners.delete(enqueue);
+              Queue.shutdownUnsafe(queue);
             }),
+        );
+        yield* Stream.fromQueue(queue).pipe(
+          Stream.runForEach(listener),
+          Effect.ignoreCause,
+          Effect.forkScoped({ startImmediately: true }),
         );
       },
     ),

@@ -736,6 +736,16 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
     },
   );
 
+  const quicRpcStreamsOption = (
+    ensured: { readonly quicRpcStreams?: boolean; readonly negotiatedAlpn?: string },
+    cap: QuicTransportCapability,
+  ): { readonly quicRpcStreams?: boolean } => {
+    if (ensured.quicRpcStreams === false || ensured.negotiatedAlpn === "t3-quic/1") {
+      return { quicRpcStreams: false };
+    }
+    return cap.quicRpcStreams === true ? { quicRpcStreams: true } : {};
+  };
+
   return {
     resolvePinned: Effect.fn("web.connectionPlatform.quic.resolvePinned")(function* (input: {
       readonly httpBaseUrl: string;
@@ -759,7 +769,7 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
         httpBaseUrl: direct.localHttpBaseUrl,
         wsBaseUrl: direct.localWsBaseUrl,
         tunnelKey: direct.tunnelKey ?? desktopQuicTunnelKey(ctx.remoteHost, savedPin),
-        ...(savedPin.quicRpcStreams === true ? { quicRpcStreams: true } : {}),
+        ...quicRpcStreamsOption(direct, savedPin),
       });
     }),
     resolve: Effect.fn("web.connectionPlatform.quic.resolve")(function* (input: {
@@ -786,7 +796,7 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
             httpBaseUrl: direct.localHttpBaseUrl,
             wsBaseUrl: direct.localWsBaseUrl,
             tunnelKey: direct.tunnelKey ?? desktopQuicTunnelKey(ctx.remoteHost, savedPin),
-            ...(savedPin.quicRpcStreams === true ? { quicRpcStreams: true } : {}),
+            ...quicRpcStreamsOption(direct, savedPin),
           });
         }
       }
@@ -824,7 +834,7 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
         httpBaseUrl: ensured.localHttpBaseUrl,
         wsBaseUrl: ensured.localWsBaseUrl,
         tunnelKey: ensured.tunnelKey ?? desktopQuicTunnelKey(ctx.remoteHost, advertised),
-        ...(advertised.quicRpcStreams === true ? { quicRpcStreams: true } : {}),
+        ...quicRpcStreamsOption(ensured, advertised),
       });
     }),
   };

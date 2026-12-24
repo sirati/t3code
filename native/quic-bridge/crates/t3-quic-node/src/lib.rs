@@ -97,8 +97,11 @@ impl QuicTunnelManager {
 
     #[napi]
     pub fn set_rpc_event_callback(&self, callback: Function<'_, String, ()>) -> napi::Result<()> {
-        let tsfn: ThreadsafeFunction<String, (), String, napi::Status, false> =
-            callback.build_threadsafe_function().build()?;
+        let tsfn: ThreadsafeFunction<String, (), String, napi::Status, false, true> = callback
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
         self.manager.set_rpc_event_callback(Some(Arc::new(move |event| {
             if let Ok(json) = serde_json::to_string(&event) {
                 let _ = tsfn.call(json, ThreadsafeFunctionCallMode::NonBlocking);

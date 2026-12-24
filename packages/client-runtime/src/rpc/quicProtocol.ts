@@ -6,7 +6,10 @@ import {
   type QuicRpcLane,
   type QuicRpcStreamEvent,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as RpcClient from "effect/rpc/RpcClient";
@@ -112,15 +115,29 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
       const activeByRequestKey = new Map<string, ActiveQuicStream>();
       const activeByStreamId = new Map<number, ActiveQuicStream>();
       const earlyEventsByStreamId = new Map<number, Array<QuicRpcStreamEvent>>();
+      const cancelledRequestKeys = new Set<string>();
       const activeClientIds = new Set<number>();
       let disconnectNotified = false;
       let closed = false;
 
-      const eventQueue = yield* Queue.unbounded<QuicRpcStreamEvent>();
+      type ProtocolQueueItem =
+        | { readonly _tag: "Event"; readonly event: QuicRpcStreamEvent }
+        | {
+            readonly _tag: "Register";
+            readonly entry: ActiveQuicStream;
+            readonly done: Deferred.Deferred<void>;
+          }
+        | {
+            readonly _tag: "Unregister";
+            readonly requestKey: string;
+            readonly done: Deferred.Deferred<void>;
+          };
+
+      const eventQueue = yield* Queue.unbounded<ProtocolQueueItem>();
 
       const unsubscribe = options.transport.subscribeEvents((event) => {
         if (closed) return;
-        Queue.offerUnsafe(eventQueue, event);
+        Queue.offerUnsafe(eventQueue, { _tag: "Event", event });
       });
 
       const notifyDisconnect = () =>
@@ -219,13 +236,59 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
         }
       });
 
-      const processEvent = Effect.fnUntraced(function* (event: QuicRpcStreamEvent) {
+      const processQueueItem = Effect.fnUntraced(function* (item: ProtocolQueueItem) {
+        if (item._tag === "Register") {
+          const { entry, done } = item;
+          try {
+            if (closed || cancelledRequestKeys.delete(entry.requestKey)) {
+              earlyEventsByStreamId.delete(entry.streamId);
+              yield* options.transport.closeStream(entry.streamId).pipe(Effect.ignore);
+              return;
+            }
+            activeByStreamId.set(entry.streamId, entry);
+            activeByRequestKey.set(entry.requestKey, entry);
+            const early = earlyEventsByStreamId.get(entry.streamId);
+            if (early !== undefined) {
+              earlyEventsByStreamId.delete(entry.streamId);
+              for (const buffered of early) {
+                if (
+                  buffered.kind !== "tunnel_closed" &&
+                  activeByStreamId.get(entry.streamId) === entry
+                ) {
+                  yield* handleStreamEvent(entry, buffered);
+                }
+              }
+            }
+          } finally {
+            Deferred.doneUnsafe(done, Exit.void);
+          }
+          return;
+        }
+
+        if (item._tag === "Unregister") {
+          try {
+            const entry = activeByRequestKey.get(item.requestKey);
+            if (entry !== undefined) {
+              removeStream(entry);
+              earlyEventsByStreamId.delete(entry.streamId);
+              yield* options.transport.closeStream(entry.streamId).pipe(Effect.ignore);
+            } else if (!closed) {
+              cancelledRequestKeys.add(item.requestKey);
+            }
+          } finally {
+            Deferred.doneUnsafe(item.done, Exit.void);
+          }
+          return;
+        }
+
+        const event = item.event;
         if (event.kind === "tunnel_closed") {
           if (event.tunnelKey !== options.tunnelKey) return;
           const entries = Array.from(activeByStreamId.values());
           activeByStreamId.clear();
           activeByRequestKey.clear();
           earlyEventsByStreamId.clear();
+          cancelledRequestKeys.clear();
           const message = event.error
             ? `QUIC tunnel closed: ${event.error}`
             : "QUIC tunnel closed.";
@@ -269,9 +332,9 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
       });
 
       yield* Stream.fromQueue(eventQueue).pipe(
-        Stream.runForEach(processEvent),
+        Stream.runForEach(processQueueItem),
         Effect.ignoreCause,
-        Effect.forkScoped,
+        Effect.forkScoped({ startImmediately: true }),
       );
 
       yield* Effect.addFinalizer(() =>
@@ -282,6 +345,7 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
           activeByStreamId.clear();
           activeByRequestKey.clear();
           earlyEventsByStreamId.clear();
+          cancelledRequestKeys.clear();
           Queue.shutdownUnsafe(eventQueue);
           yield* Effect.forEach(
             streamIds,
@@ -365,15 +429,19 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
         return headers;
       });
 
+      const protocolScope = yield* Effect.scope;
+
       const send: RpcClient.Protocol["Service"]["send"] = Effect.fnUntraced(
         function* (clientId, request) {
           activeClientIds.add(clientId);
           if (request._tag === "Interrupt") {
-            const key = String(request.requestId);
-            const entry = activeByRequestKey.get(key);
-            if (entry === undefined) return;
-            removeStream(entry);
-            yield* options.transport.closeStream(entry.streamId).pipe(Effect.ignore);
+            const requestKey = String(request.requestId);
+            if (closed) return;
+            const done = yield* Deferred.make<void>();
+            if (!Queue.offerUnsafe(eventQueue, { _tag: "Unregister", requestKey, done })) {
+              return;
+            }
+            yield* Deferred.await(done);
             return;
           }
           if (request._tag !== "Request") {
@@ -394,22 +462,52 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
                 ? ""
                 : new TextDecoder().decode(encoded);
           const headers = yield* buildRequestHeaders();
-          const streamId = yield* options.transport
-            .openStream({
-              tunnelKey: options.tunnelKey,
-              lane,
-              path: rpcPath,
-              headers,
-              body,
-            })
-            .pipe(
-              Effect.mapError((cause) =>
-                makeRpcDefectError(
-                  `Failed to open QUIC RPC stream (${request.tag} on ${lane}): ${cause.message}`,
-                  cause,
+
+          const streamId = yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              const openFiber = yield* Effect.forkIn(
+                options.transport.openStream({
+                  tunnelKey: options.tunnelKey,
+                  lane,
+                  path: rpcPath,
+                  headers,
+                  body,
+                }),
+                protocolScope,
+                { startImmediately: true },
+              );
+              const exit = yield* restore(Fiber.await(openFiber)).pipe(
+                Effect.onInterrupt(() =>
+                  // If the caller interrupts while native openStream is in flight over IPC,
+                  // close the native stream once it resolves so it never leaks.
+                  Fiber.await(openFiber).pipe(
+                    Effect.flatMap((lateExit) =>
+                      Exit.isSuccess(lateExit)
+                        ? options.transport.closeStream(lateExit.value).pipe(Effect.ignore)
+                        : Effect.void,
+                    ),
+                    Effect.forkIn(protocolScope),
+                  ),
                 ),
-              ),
-            );
+              );
+              if (Exit.isFailure(exit)) {
+                return yield* Effect.failCause(exit.cause).pipe(
+                  Effect.mapError((cause) =>
+                    makeRpcDefectError(
+                      `Failed to open QUIC RPC stream (${request.tag} on ${lane}): ${cause.message}`,
+                      cause,
+                    ),
+                  ),
+                );
+              }
+              return exit.value;
+            }),
+          );
+
+          if (closed) {
+            yield* options.transport.closeStream(streamId).pipe(Effect.ignore);
+            return yield* makeRpcDefectError("QUIC RPC protocol is closed.");
+          }
 
           const requestKey = String(request.id);
           const entry: ActiveQuicStream = {
@@ -424,18 +522,12 @@ export const makeProtocolQuicStreams = (options: MakeProtocolQuicStreamsOptions)
             receivedExit: false,
             errorBody: "",
           };
-          activeByStreamId.set(streamId, entry);
-          activeByRequestKey.set(requestKey, entry);
-
-          const early = earlyEventsByStreamId.get(streamId);
-          if (early !== undefined) {
-            earlyEventsByStreamId.delete(streamId);
-            for (const buffered of early) {
-              if (buffered.kind !== "tunnel_closed") {
-                yield* handleStreamEvent(entry, buffered);
-              }
-            }
+          const done = yield* Deferred.make<void>();
+          if (!Queue.offerUnsafe(eventQueue, { _tag: "Register", entry, done })) {
+            yield* options.transport.closeStream(streamId).pipe(Effect.ignore);
+            return yield* makeRpcDefectError("QUIC RPC protocol is closed.");
           }
+          yield* Deferred.await(done);
         },
       );
 

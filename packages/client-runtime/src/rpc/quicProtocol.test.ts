@@ -311,6 +311,81 @@ describe("makeProtocolQuicStreams", () => {
         expect(disconnects).toBe(1);
       }).pipe(Effect.scoped),
   );
+
+  it.effect(
+    "preserves strict FIFO ordering for early native events and closes streams interrupted mid-open",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeQuicTransport();
+        const releaseOpen1 = yield* Deferred.make<void>();
+        const releaseOpen2 = yield* Deferred.make<void>();
+        const open2Started = yield* Deferred.make<void>();
+        let callIndex = 0;
+
+        const delayedTransport: ClientCapabilities.QuicRpcTransportService = {
+          ...fake.transport,
+          openStream: (request) =>
+            Effect.gen(function* () {
+              const idx = ++callIndex;
+              const streamId = yield* fake.transport.openStream(request);
+              const entry = fake.opened.find((item) => item.streamId === streamId)!;
+              if (idx === 1) {
+                // Emit open + split NDJSON chunk BEFORE openStream resolves, then wait.
+                const full = `${JSON.stringify({
+                  _tag: "Exit",
+                  requestId: entry.decodedBody.id,
+                  exit: { _tag: "Success", value: { ok: true } },
+                })}\n`;
+                const split = Math.floor(full.length / 2);
+                fake.emit({ kind: "open", streamId, status: 200 });
+                fake.emit({ kind: "data", streamId, data: full.slice(0, split) });
+                yield* Deferred.await(releaseOpen1);
+                // Immediately enqueue the second half + end while Register runs.
+                fake.emit({ kind: "data", streamId, data: full.slice(split) });
+                fake.emit({ kind: "end", streamId });
+              } else if (idx === 2) {
+                yield* Deferred.succeed(open2Started, undefined);
+                yield* Deferred.await(releaseOpen2);
+              }
+              return streamId;
+            }),
+        };
+
+        const protocolLayer = Layer.effect(
+          RpcClient.Protocol,
+          makeProtocolQuicStreams({
+            connection: PREPARED_QUIC_CONNECTION,
+            tunnelKey: TUNNEL_KEY,
+            transport: delayedTransport,
+            signer: Option.none(),
+            remoteAuthorization: Option.none(),
+            hooks: { onConnect: Effect.void, onDisconnect: Effect.void },
+          }),
+        );
+
+        const protocolContext = yield* Layer.build(protocolLayer);
+        const client = yield* RpcClient.make(TestRpcGroup).pipe(Effect.provide(protocolContext));
+
+        // 1. Early split NDJSON chunk + post-resolve tail must decode in exact FIFO order.
+        const firstFiber = yield* Effect.forkChild(client[WS_METHODS.serverProbe]({}));
+        yield* fake.awaitOpenedCount(1);
+        yield* Deferred.succeed(releaseOpen1, undefined);
+        expect(yield* Fiber.join(firstFiber)).toEqual({ ok: true });
+
+        // 2. Interrupting while openStream is still pending must close the native stream once it resolves.
+        const secondFiber = yield* Effect.forkChild(
+          client[WS_METHODS.projectsReadFile]({ path: "/cancelled.txt" }),
+        );
+        yield* Deferred.await(open2Started);
+        const stream2Id = fake.opened[1]!.streamId;
+        yield* Fiber.interrupt(secondFiber);
+        yield* Deferred.succeed(releaseOpen2, undefined);
+        // Yield to let the late-open cleanup fiber run closeStream.
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        expect(fake.closedStreamIds).toContain(stream2Id);
+      }).pipe(Effect.scoped),
+  );
 });
 
 describe("RpcSessionFactory zero-WebSocket QUIC transport", () => {

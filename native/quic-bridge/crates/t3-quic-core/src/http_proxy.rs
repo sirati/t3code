@@ -1476,11 +1476,18 @@ pub async fn handle_client_tcp_v2(
             break;
         }
 
-        let keep_alive =
-            match receive_client_http_response(&mut recv, &mut tcp_w, effective_bulk).await {
-                Ok(ka) => ka && !req.connection_close,
-                Err(_) => false,
-            };
+        let keep_alive = match receive_client_http_response(
+            &mut recv,
+            &mut tcp_w,
+            effective_bulk,
+            req_class,
+            &meter,
+        )
+        .await
+        {
+            Ok(ka) => ka && !req.connection_close,
+            Err(_) => false,
+        };
         let _ = tcp_w.flush().await;
         if !keep_alive {
             break;
@@ -1606,9 +1613,15 @@ async fn send_client_http_request<R: AsyncRead + Unpin>(
         send.write_all(&req.raw).await?;
         send.write_all(&transfer_id.to_be_bytes()).await?;
         send.write_all(&body_len.to_be_bytes()).await?;
-        bulk.send_spooled(transfer_id, spooled, body_len, priority)
-            .await
-            .map_err(io::Error::other)?;
+        bulk.send_spooled_classified(
+            transfer_id,
+            spooled,
+            body_len,
+            priority,
+            req_class == TransportClass::BulkFile,
+        )
+        .await
+        .map_err(io::Error::other)?;
         return Ok(());
     }
 
@@ -1626,15 +1639,21 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
     recv: &mut quinn::RecvStream,
     tcp_w: &mut W,
     bulk_plane: Option<&BulkPlane>,
+    req_class: TransportClass,
+    meter: &ByteMeter,
 ) -> io::Result<bool> {
     let mode = read_u8(recv).await?;
     match mode {
         FRAME_INLINE_FIXED => {
             let headers = read_header_bytes(recv).await?;
             let body_len = read_u64(recv).await?;
-            let close = parse_http_head(headers.clone(), false)
-                .map(|p| p.connection_close)
-                .unwrap_or(true);
+            let parsed = parse_http_head(headers.clone(), false);
+            let close = parsed.as_ref().map(|p| p.connection_close).unwrap_or(true);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            meter.set_class(resp_class);
             tcp_w.write_all(&headers).await?;
             if body_len > 0 {
                 copy_exact_bytes(recv, tcp_w, body_len).await?;
@@ -1643,9 +1662,13 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
         }
         FRAME_INLINE_CHUNKED => {
             let headers = read_header_bytes(recv).await?;
-            let close = parse_http_head(headers.clone(), false)
-                .map(|p| p.connection_close)
-                .unwrap_or(true);
+            let parsed = parse_http_head(headers.clone(), false);
+            let close = parsed.as_ref().map(|p| p.connection_close).unwrap_or(true);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            meter.set_class(resp_class);
             tcp_w.write_all(&headers).await?;
             forward_framed_chunks_to_async(recv, tcp_w).await?;
             Ok(!close)
@@ -1654,13 +1677,26 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
             let headers = read_header_bytes(recv).await?;
             let transfer_id = read_u32(recv).await?;
             let body_len = read_u64(recv).await?;
-            let close = parse_http_head(headers.clone(), false)
-                .map(|p| p.connection_close)
-                .unwrap_or(true);
+            let parsed = parse_http_head(headers.clone(), false);
+            let close = parsed.as_ref().map(|p| p.connection_close).unwrap_or(true);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            let resp_priority = parsed
+                .as_ref()
+                .map(|p| p.effective_bulk_priority(resp_class))
+                .unwrap_or_else(|| resp_class.default_bulk_priority());
+            meter.set_class(resp_class);
             let bulk = bulk_plane
                 .ok_or_else(|| io::Error::other("bulk response received without bulk sidecar"))?;
             let (mut file, got_len, _stats) = bulk
-                .receive_spooled(transfer_id, body_len)
+                .receive_spooled_classified(
+                    transfer_id,
+                    body_len,
+                    resp_priority,
+                    resp_class == TransportClass::BulkFile,
+                )
                 .await
                 .map_err(io::Error::other)?;
             if got_len != body_len {
@@ -1675,6 +1711,12 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
         }
         FRAME_INLINE_CLOSE_DELIMITED => {
             let headers = read_header_bytes(recv).await?;
+            let parsed = parse_http_head(headers.clone(), false);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            meter.set_class(resp_class);
             tcp_w.write_all(&headers).await?;
             tokio::io::copy(recv, tcp_w).await?;
             Ok(false)
@@ -2397,8 +2439,19 @@ pub async fn client_execute_bulk_batch(
         .filter(|m| m.error.is_none())
         .map(|m| m.object_id)
         .collect();
+    let highest_priority = req
+        .items
+        .iter()
+        .map(|i| BulkPriority(i.priority.min(2)))
+        .min()
+        .unwrap_or(BulkPriority::INTERACTIVE);
     let (mut files, stats) = bulk
-        .receive_batch_spooled(transfer_id, &expected_ids, MAX_BULK_OBJECT_BYTES)
+        .receive_batch_spooled_with_priority(
+            transfer_id,
+            &expected_ids,
+            MAX_BULK_OBJECT_BYTES,
+            highest_priority,
+        )
         .await?;
 
     let mut out_items = Vec::with_capacity(meta.items.len());
@@ -2833,9 +2886,10 @@ pub async fn client_download_file_to_path_with_progress(
     }
 
     let (stats, blake3_hash) = bulk
-        .receive_file_path_with_progress(
+        .receive_file_path_with_priority_and_progress(
             transfer_id,
             dest_path,
+            priority,
             progress.as_ref().map(|p| Arc::clone(&p.bytes_downloaded)),
         )
         .await?;

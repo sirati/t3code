@@ -35,8 +35,8 @@ export function createDefaultMobileThreadViewsSyncRuntime(input: {
     savePreferences: (patch) => {
       void runAtomCommand(appAtomRegistry, saveMobilePreferences, patch, { reportFailure: false });
     },
-    sendUpdateSettings: (environmentId, patch, label) => {
-      void runAtomCommand(
+    sendUpdateSettings: (environmentId, patch, label) =>
+      runAtomCommand(
         appAtomRegistry,
         input.updateSettings,
         {
@@ -44,7 +44,9 @@ export function createDefaultMobileThreadViewsSyncRuntime(input: {
           input: { patch },
         },
         { label, reportFailure: false, reportDefect: false },
-      );
-    },
+      ).then(
+        (result) => result._tag === "Success",
+        () => false,
+      ),
   });
 }

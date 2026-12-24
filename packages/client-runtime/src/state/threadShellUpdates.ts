@@ -1,17 +1,26 @@
 import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 
 import type {
   DeleteThreadInput,
+  DismissThreadUserInputInput,
   PinThreadInput,
   ReorderActiveThreadInput,
   ReorderPinnedThreadInput,
+  ResolveGuestMessageInput,
+  RespondToThreadApprovalInput,
+  RespondToThreadUserInputInput,
   SetThreadAutoSettleInput,
   SetThreadGroupInput,
   SnoozeThreadInput,
+  StartThreadTurnInput,
   UnsettleThreadInput,
   UpdateThreadMetadataInput,
+  VisitThreadInput,
 } from "../operations/commands.ts";
 import type { ThreadShellUpdate } from "./threadCommandQueue.ts";
+
+const ACTIVE_SHELL_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 
 /** What each thread command does to the thread's shell row, shown before the server answers. */
 
@@ -128,6 +137,105 @@ export const markUnread: ThreadShellUpdate = (thread, now) =>
           ? { snoozedUntil: null, snoozedAt: null }
           : {}),
       };
+
+export const visit =
+  (input: Pick<VisitThreadInput, "visitedAt">): ThreadShellUpdate =>
+  (thread) => {
+    if (thread.lastVisitedAt === undefined) return thread;
+    const parsed = DateTime.make(input.visitedAt);
+    if (Option.isNone(parsed)) return thread;
+    if (
+      thread.lastVisitedAt !== null &&
+      DateTime.toEpochMillis(thread.lastVisitedAt) >= DateTime.toEpochMillis(parsed.value)
+    ) {
+      return thread;
+    }
+    return {
+      ...thread,
+      lastVisitedAt: parsed.value,
+    };
+  };
+
+export const startTurn =
+  (input: Pick<StartThreadTurnInput, "bootstrap" | "createdAt">): ThreadShellUpdate =>
+  (thread, now) => {
+    if (input.bootstrap?.createThread !== undefined) return thread;
+    const messageAt =
+      (input.createdAt === undefined
+        ? undefined
+        : Option.getOrUndefined(DateTime.make(input.createdAt))) ?? now;
+    const alreadyActive = ACTIVE_SHELL_STATUSES.has(thread.status);
+    return {
+      ...thread,
+      ...(alreadyActive
+        ? {}
+        : {
+            status: "queued" as const,
+            activityRunStatus: thread.latestRunId === null ? ("starting" as const) : null,
+            latestRunRequestedAt: messageAt,
+            latestRunCompletedAt: null,
+            lastError: null,
+            lastErrorClass: null,
+            lastErrorCode: null,
+            usageLimitResetAt: null,
+          }),
+      latestUserMessageAt: messageAt,
+      ...(thread.latestUserAuthoredMessageAt === undefined
+        ? {}
+        : { latestUserAuthoredMessageAt: messageAt }),
+      hasActionableProposedPlan: false,
+      ...(thread.settledOverride === "settled"
+        ? { settledOverride: null, settledAt: null, unsettledAt: now }
+        : {}),
+      snoozedAt: null,
+      snoozedUntil: null,
+    };
+  };
+
+export const respondToApproval =
+  (input: Pick<RespondToThreadApprovalInput, "requestId">): ThreadShellUpdate =>
+  (thread) =>
+    thread.pendingRuntimeRequest?.id === input.requestId
+      ? { ...thread, pendingRuntimeRequest: null }
+      : thread;
+
+export const respondToUserInput =
+  (input: Pick<RespondToThreadUserInputInput, "requestId">): ThreadShellUpdate =>
+  (thread, now) => {
+    if (thread.pendingRuntimeRequest?.id !== input.requestId) return thread;
+    const alreadyActive = ACTIVE_SHELL_STATUSES.has(thread.status);
+    return {
+      ...thread,
+      pendingRuntimeRequest: null,
+      ...(alreadyActive
+        ? {}
+        : {
+            status: "queued" as const,
+            activityRunStatus: thread.latestRunId === null ? ("starting" as const) : null,
+            latestRunRequestedAt: now,
+            latestRunCompletedAt: null,
+          }),
+    };
+  };
+
+export const dismissUserInput =
+  (input: Pick<DismissThreadUserInputInput, "requestId">): ThreadShellUpdate =>
+  (thread) =>
+    thread.pendingRuntimeRequest?.id === input.requestId
+      ? { ...thread, pendingRuntimeRequest: null }
+      : thread;
+
+export const resolveGuestMessage =
+  (input: Pick<ResolveGuestMessageInput, "decision">): ThreadShellUpdate =>
+  (thread, now) => {
+    const remaining = Math.max(0, (thread.pendingGuestMessageCount ?? 0) - 1);
+    const base =
+      thread.pendingGuestMessageCount === undefined
+        ? thread
+        : { ...thread, pendingGuestMessageCount: remaining };
+    if (input.decision !== "send" || remaining > 0) return base;
+    return startTurn({})(base, now, false);
+  };
 
 export const setGroup =
   (input: Pick<SetThreadGroupInput, "group">): ThreadShellUpdate =>

@@ -56,6 +56,7 @@ function createHarness() {
   const updateCalls: Array<{
     readonly environmentId: EnvironmentId;
     readonly patch: ServerSettingsPatch;
+    readonly resolve: (succeeded: boolean) => void;
   }> = [];
 
   const connectionAtomFor = (environmentId: EnvironmentId) => {
@@ -89,16 +90,25 @@ function createHarness() {
       const existing = AsyncResult.isSuccess(current) ? current.value : {};
       registry.set(preferencesAtom, AsyncResult.success({ ...existing, ...patch }));
     },
-    sendUpdateSettings: (environmentId, patch) => {
-      updateCalls.push({ environmentId, patch });
-    },
+    sendUpdateSettings: (environmentId, patch) =>
+      new Promise<boolean>((resolve) => {
+        updateCalls.push({ environmentId, patch, resolve });
+      }),
   });
+
+  const setConnection = (
+    environmentId: EnvironmentId,
+    phase: "connected" | "reconnecting" | "offline" | "disconnected",
+    generation = 1,
+  ): void => {
+    registry.set(connectionAtomFor(environmentId), AsyncResult.success({ phase, generation }));
+  };
 
   const setEnvironments = (
     entries: ReadonlyArray<{
       readonly environmentId: EnvironmentId;
       readonly settings: Partial<ServerSettings>;
-      readonly phase?: "connected" | "disconnected";
+      readonly phase?: "connected" | "reconnecting" | "offline" | "disconnected";
       readonly generation?: number;
       readonly canWriteSettings?: boolean;
     }>,
@@ -108,19 +118,13 @@ function createHarness() {
       configs.set(entry.environmentId, {
         settings: { ...DEFAULT_SERVER_SETTINGS, ...entry.settings },
       });
-      registry.set(
-        connectionAtomFor(entry.environmentId),
-        AsyncResult.success({
-          phase: entry.phase ?? "connected",
-          generation: entry.generation ?? 1,
-        }),
-      );
+      setConnection(entry.environmentId, entry.phase ?? "connected", entry.generation ?? 1);
       registry.set(writableAtomFor(entry.environmentId), entry.canWriteSettings ?? true);
     }
     registry.set(serverConfigsAtom, configs);
   };
 
-  return { registry, runtime, preferencesAtom, updateCalls, setEnvironments };
+  return { registry, runtime, preferencesAtom, updateCalls, setEnvironments, setConnection };
 }
 
 describe("mobile cross-environment threadViews sync", () => {
@@ -154,15 +158,14 @@ describe("mobile cross-environment threadViews sync", () => {
     const stop = runtime.install();
     try {
       expect(registry.get(runtime.convergedStateAtom).threadViews).toEqual([inboxView]);
-      expect(updateCalls).toEqual([
-        {
-          environmentId: envPapa,
-          patch: {
-            threadViews: [inboxView],
-            threadViewsUpdatedAt: "2026-12-23T14:00:00.000Z",
-          },
+      expect(updateCalls).toHaveLength(1);
+      expect(updateCalls[0]).toMatchObject({
+        environmentId: envPapa,
+        patch: {
+          threadViews: [inboxView],
+          threadViewsUpdatedAt: "2026-12-23T14:00:00.000Z",
         },
-      ]);
+      });
 
       // Mutation fans out to both laptop and papa with a strictly newer timestamp.
       updateCalls.length = 0;
@@ -215,15 +218,98 @@ describe("mobile cross-environment threadViews sync", () => {
         "view-inbox",
       );
       expect(activeView.id).toBe("view-inbox");
-      expect(updateCalls).toEqual([
-        {
-          environmentId: envPapa,
-          patch: {
-            threadViews: [inboxView],
-            threadViewsUpdatedAt: "2026-12-23T14:10:00.000Z",
-          },
+      expect(updateCalls).toHaveLength(1);
+      expect(updateCalls[0]).toMatchObject({
+        environmentId: envPapa,
+        patch: {
+          threadViews: [inboxView],
+          threadViewsUpdatedAt: "2026-12-23T14:10:00.000Z",
         },
-      ]);
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  it("applies mailbox defer, snooze, and hide optimistically while connected and rolls back immediately on connection drop or RPC failure", async () => {
+    const { registry, runtime, preferencesAtom, updateCalls, setEnvironments, setConnection } =
+      createHarness();
+    setEnvironments([
+      {
+        environmentId: envPapa,
+        settings: {
+          threadViews: [inboxView],
+          threadViewsUpdatedAt: "2026-12-23T14:00:00.000Z",
+          mailboxQueueDeferrals: [],
+          mailboxQueueDeferralsUpdatedAt: "2026-12-23T14:00:00.000Z",
+        },
+      },
+    ]);
+
+    const deferral = {
+      threadKey: "env-papa:t-1",
+      deferredAt: "2026-12-23T14:05:00.000Z",
+      runCompletedAt: null,
+      requeuedWhileWorking: false,
+      anchorMessageId: null,
+      anchorMessageSnippet: null,
+    } as const;
+
+    const stop = runtime.install();
+    try {
+      expect(
+        runtime.persistPatch(
+          { mailboxQueueDeferrals: [deferral] },
+          { subjectEnvironmentIds: [envPapa] },
+        ),
+      ).toBe(true);
+      expect(registry.get(runtime.convergedStateAtom).mailboxQueueDeferrals).toEqual([deferral]);
+      const prefsBeforeDrop = AsyncResult.getOrElse(
+        registry.get(preferencesAtom),
+        (): Preferences => ({}),
+      );
+      expect(prefsBeforeDrop.localMailboxQueueDeferrals ?? []).toEqual([]);
+
+      // Connection drops before server ack -> immediate rollback.
+      setConnection(envPapa, "offline", 1);
+      expect(registry.get(runtime.convergedStateAtom).mailboxQueueDeferrals).toEqual([]);
+
+      // Disconnected mailbox hide does not apply optimistically or send an RPC.
+      const callsBeforeOffline = updateCalls.length;
+      expect(
+        runtime.persistPatch(
+          { threadViews: [{ ...inboxView, hiddenThreadKeys: ["env-papa:t-1"] }] },
+          { subjectEnvironmentIds: [envPapa] },
+        ),
+      ).toBe(false);
+      expect(registry.get(runtime.convergedStateAtom).threadViews[0]?.hiddenThreadKeys).toEqual([]);
+      expect(updateCalls).toHaveLength(callsBeforeOffline);
+
+      // Reconnected: RPC failure rolls back immediately; RPC success confirms into preferences.
+      setConnection(envPapa, "connected", 2);
+      const hiddenView: ThreadView = { ...inboxView, hiddenThreadKeys: ["env-papa:t-1"] };
+      expect(
+        runtime.persistPatch({ threadViews: [hiddenView] }, { subjectEnvironmentIds: [envPapa] }),
+      ).toBe(true);
+      expect(registry.get(runtime.convergedStateAtom).threadViews).toEqual([hiddenView]);
+      updateCalls.at(-1)!.resolve(false);
+      await Promise.resolve();
+      expect(registry.get(runtime.convergedStateAtom).threadViews).toEqual([inboxView]);
+
+      expect(
+        runtime.persistPatch(
+          { mailboxQueueDeferrals: [deferral] },
+          { subjectEnvironmentIds: [envPapa] },
+        ),
+      ).toBe(true);
+      updateCalls.at(-1)!.resolve(true);
+      await Promise.resolve();
+      const prefsAfterConfirm = AsyncResult.getOrElse(
+        registry.get(preferencesAtom),
+        (): Preferences => ({}),
+      );
+      expect(prefsAfterConfirm.localMailboxQueueDeferrals).toEqual([deferral]);
+      expect(registry.get(runtime.convergedStateAtom).mailboxQueueDeferrals).toEqual([deferral]);
     } finally {
       stop();
     }

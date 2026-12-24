@@ -82,6 +82,7 @@ import { planAdvanceToNextMailboxThread, planAdvanceToNextThread } from "../../a
 import {
   clearMailboxDeferralImperative,
   isActiveThreadViewMailboxMode,
+  isWebEnvironmentConnectedForMailbox,
 } from "../../state/threadViews";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { readPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
@@ -1935,10 +1936,14 @@ export function useComposerSend(input: ComposerSendInput) {
         },
       });
       const startPromise = finishProjectCheck ? launch.finally(finishProjectCheck) : launch;
+      const canAdvanceMailboxOptimistically =
+        mailboxAutoAdvance !== null &&
+        (!appAtomRegistry.get(environmentServerConfigsAtom).has(environmentId) ||
+          isWebEnvironmentConnectedForMailbox(environmentId));
       if (!isLocalDraftThread) {
         clearMailboxDeferralImperative(routeThreadKey);
       }
-      if (mailboxAutoAdvance !== null) {
+      if (canAdvanceMailboxOptimistically) {
         mailboxAutoAdvance();
       }
       if (backgroundThreadRef) {
@@ -2028,7 +2033,9 @@ export function useComposerSend(input: ComposerSendInput) {
           }
         } else if (currentRouteThreadKeyRef.current === routeThreadKey) {
           if (submissionIntent === "background") handleNewThreadInActiveProject();
-          else advanceToNextThread?.();
+          else if (mailboxAutoAdvance !== null && !canAdvanceMailboxOptimistically) {
+            mailboxAutoAdvance();
+          } else advanceToNextThread?.();
         }
         void recordPromptSent(environmentId);
       }

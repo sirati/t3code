@@ -187,6 +187,7 @@ import {
   registerAdvanceToNextThread,
 } from "../advanceToNextThread";
 import { useThreadViews } from "../hooks/useThreadViews";
+import { isWebEnvironmentConnectedForMailbox } from "../state/threadViews";
 import { useWorkspaceProfiles } from "../hooks/useWorkspaceProfiles";
 import { useArchivedThreadSnapshots } from "../lib/archivedThreadsState";
 import {
@@ -957,7 +958,11 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     sortActiveBySend,
   } = input;
   const preciseNow = new Date().toISOString();
-  const inboxObservation = inboxReturns.observe(workingShelfEnabled ? threads : null);
+  // Mailbox mode drops the 2s Working-shelf exit grace so completed threads enter the queue at once.
+  const inboxObservation = inboxReturns.observe(
+    workingShelfEnabled ? threads : null,
+    mailboxMode ? { exitGraceMs: 0 } : undefined,
+  );
   // Availability gates dragging only; sorting stays consistent across clients.
   const partition = partitionThreadList({
     threads,
@@ -2289,7 +2294,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     };
   };
 
-  const planNextMailboxThreadForExclude = (
+  const planNextMailboxThreadTarget = (
     threadRef: ScopedThreadRef,
     excludeKeys?: ReadonlySet<string>,
     opts: { readonly validateLive?: boolean } = {},
@@ -2310,25 +2315,34 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const candidateRefs = candidates.map((thread) =>
       scopeThreadRef(thread.environmentId, thread.id),
     );
-    return () => {
-      const now = new Date().toISOString();
-      const nextRef = opts.validateLive
-        ? (candidateRefs.find((ref) => {
-            const live = readThreadShell(ref);
-            return (
-              live !== null &&
-              (isThreadUrgentInMailbox(live, urgentThreads) ||
-                (live.settledOverride !== "settled" && !effectiveSnoozed(live, { now })))
-            );
-          }) ?? null)
-        : (candidateRefs[0] ?? null);
-      if (nextRef) {
-        void navigateToThread(nextRef);
-        return;
-      }
-      void router.navigate({ to: "/" });
+    const firstRef = candidateRefs[0] ?? null;
+    return {
+      nextThreadKey: firstRef ? scopedThreadKey(firstRef) : null,
+      navigate: () => {
+        const now = new Date().toISOString();
+        const nextRef = opts.validateLive
+          ? (candidateRefs.find((ref) => {
+              const live = readThreadShell(ref);
+              return (
+                live !== null &&
+                (isThreadUrgentInMailbox(live, urgentThreads) ||
+                  (live.settledOverride !== "settled" && !effectiveSnoozed(live, { now })))
+              );
+            }) ?? null)
+          : firstRef;
+        if (nextRef) {
+          void navigateToThread(nextRef);
+          return;
+        }
+        void router.navigate({ to: "/" });
+      },
     };
   };
+  const planNextMailboxThreadForExclude = (
+    threadRef: ScopedThreadRef,
+    excludeKeys?: ReadonlySet<string>,
+    opts?: { readonly validateLive?: boolean },
+  ) => planNextMailboxThreadTarget(threadRef, excludeKeys, opts).navigate;
   const planNextMailboxThreadStable = useStableCallback((threadRef: ScopedThreadRef) =>
     planNextMailboxThreadForExclude(threadRef),
   );
@@ -2357,12 +2371,36 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       const threadKey = scopedThreadKey(threadRef);
       if (settlingThreadKeysRef.current.has(threadKey)) return;
       settlingThreadKeysRef.current.add(threadKey);
-      const navigateAfterSettle = planParkNavigation(threadRef, opts.coSettlingKeys);
+      const isRouteThread = readRouteThreadKey(router) === threadKey;
+      const threadBefore = readThreadShell(threadRef);
+      const optimisticMailboxAdvance =
+        isMailboxViewMode &&
+        isRouteThread &&
+        isWebEnvironmentConnectedForMailbox(threadRef.environmentId) &&
+        threadBefore !== null &&
+        !threadBefore.hasPendingApprovals &&
+        !threadBefore.hasPendingUserInput &&
+        threadBefore.pendingSubagentRequest == null &&
+        !isThreadWorking(threadBefore)
+          ? planNextMailboxThreadTarget(threadRef, opts.coSettlingKeys)
+          : null;
+      const navigateAfterSettle =
+        optimisticMailboxAdvance?.navigate ?? planParkNavigation(threadRef, opts.coSettlingKeys);
       if (navigateAfterSettle) departRouteThread(threadKey);
-      const result = await settleThread(threadRef);
+      const settlePromise = settleThread(threadRef);
+      if (optimisticMailboxAdvance !== null) {
+        optimisticMailboxAdvance.navigate();
+      }
+      const result = await settlePromise;
       settlingThreadKeysRef.current.delete(threadKey);
       if (result._tag === "Failure") {
         stayOnRouteThread(threadKey);
+        if (
+          optimisticMailboxAdvance !== null &&
+          readRouteThreadKey(router) === optimisticMailboxAdvance.nextThreadKey
+        ) {
+          void navigateToThread(threadRef);
+        }
         if (!isAtomCommandInterrupted(result)) {
           const error = squashAtomCommandFailure(result);
           toastManager.add(
@@ -2375,18 +2413,20 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         }
         return;
       }
-      if (
-        shouldNavigateAfterThreadPark({
-          threadKey,
-          currentThreadKey: readRouteThreadKey(router),
-          action: "settle",
-          now: new Date().toISOString(),
-          thread: readThreadShell(threadRef),
-        })
-      ) {
-        navigateAfterSettle?.();
-      } else {
-        stayOnRouteThread(threadKey);
+      if (optimisticMailboxAdvance === null) {
+        if (
+          shouldNavigateAfterThreadPark({
+            threadKey,
+            currentThreadKey: readRouteThreadKey(router),
+            action: "settle",
+            now: new Date().toISOString(),
+            thread: readThreadShell(threadRef),
+          })
+        ) {
+          navigateAfterSettle?.();
+        } else {
+          stayOnRouteThread(threadKey);
+        }
       }
     })();
   };
@@ -2400,6 +2440,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers this sidebar's list order in the module-level advanceToNextThread registry
   useEffect(() => registerAdvanceToNextThread(planNextThreadStable), [planNextThreadStable]);
+
   const settleThreads = (threadKeys: readonly string[]) => {
     const coSettlingKeys = new Set(threadKeys);
     for (const threadKey of threadKeys) {
@@ -3481,28 +3522,51 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       return { status: "skipped" } as const;
     }
     snoozingThreadKeysRef.current.add(threadKey);
-    const navigateAfterSnooze = planParkNavigation(threadRef, opts.coSnoozingKeys);
+    const isRouteThread = readRouteThreadKey(router) === threadKey;
+    const threadBefore = readThreadShell(threadRef);
+    const optimisticMailboxAdvance =
+      isMailboxViewMode &&
+      isRouteThread &&
+      isWebEnvironmentConnectedForMailbox(threadRef.environmentId) &&
+      threadBefore !== null &&
+      canSnooze(threadBefore, { now: new Date().toISOString() })
+        ? planNextMailboxThreadTarget(threadRef, opts.coSnoozingKeys)
+        : null;
+    const navigateAfterSnooze =
+      optimisticMailboxAdvance?.navigate ?? planParkNavigation(threadRef, opts.coSnoozingKeys);
     if (navigateAfterSnooze) departRouteThread(threadKey);
-    const result = await snoozeThread(threadRef, preset.snoozedUntil);
+    const snoozePromise = snoozeThread(threadRef, preset.snoozedUntil);
+    if (optimisticMailboxAdvance !== null) {
+      optimisticMailboxAdvance.navigate();
+    }
+    const result = await snoozePromise;
     snoozingThreadKeysRef.current.delete(threadKey);
     if (result._tag === "Failure") {
       stayOnRouteThread(threadKey);
+      if (
+        optimisticMailboxAdvance !== null &&
+        readRouteThreadKey(router) === optimisticMailboxAdvance.nextThreadKey
+      ) {
+        void navigateToThread(threadRef);
+      }
       return isAtomCommandInterrupted(result)
         ? ({ status: "interrupted" } as const)
         : ({ status: "failure", error: squashAtomCommandFailure(result) } as const);
     }
-    if (
-      shouldNavigateAfterThreadPark({
-        threadKey,
-        currentThreadKey: readRouteThreadKey(router),
-        action: "snooze",
-        now: new Date().toISOString(),
-        thread: readThreadShell(threadRef),
-      })
-    ) {
-      navigateAfterSnooze?.();
-    } else {
-      stayOnRouteThread(threadKey);
+    if (optimisticMailboxAdvance === null) {
+      if (
+        shouldNavigateAfterThreadPark({
+          threadKey,
+          currentThreadKey: readRouteThreadKey(router),
+          action: "snooze",
+          now: new Date().toISOString(),
+          thread: readThreadShell(threadRef),
+        })
+      ) {
+        navigateAfterSnooze?.();
+      } else {
+        stayOnRouteThread(threadKey);
+      }
     }
     return { status: "success" } as const;
   };
@@ -4374,8 +4438,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               isMailboxViewMode && threadKey === routeThreadKey
                 ? planNextMailboxThreadStable(threadRef)
                 : null;
-            setThreadHiddenInView(activeThreadView.id, threadKey, true);
-            advanceAfterHide?.();
+            if (setThreadHiddenInView(activeThreadView.id, threadKey, true)) {
+              advanceAfterHide?.();
+            }
             return;
           }
           case "unhide-from-view":

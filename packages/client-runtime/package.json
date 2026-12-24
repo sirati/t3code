@@ -536,6 +536,10 @@
       "types": "./src/state/syncedSettingConvergence.ts",
       "default": "./src/state/syncedSettingConvergence.ts"
     },
+    "./state/optimistic-synced-settings": {
+      "types": "./src/state/optimisticSyncedSettings.ts",
+      "default": "./src/state/optimisticSyncedSettings.ts"
+    },
     "./state/thread-views-sync": {
       "types": "./src/state/threadViewsSync.ts",
       "default": "./src/state/threadViewsSync.ts"

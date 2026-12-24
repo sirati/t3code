@@ -20,7 +20,9 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
+import type { SupervisorConnectionState } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
+import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { settleThread, snoozeThread, withCommandDispatch } from "../operations/commands.ts";
 import type {
   PendingThreadTriage,
@@ -28,6 +30,7 @@ import type {
   ThreadTriageOutboxStorageError,
 } from "../platform/threadTriageOutboxStore.ts";
 import { request } from "../rpc/client.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import * as EnvironmentShells from "./environmentShells.ts";
 import { type ShellCommandDispatch, shellCommandHistoryInvalidated } from "./environmentShells.ts";
 import {
@@ -106,7 +109,7 @@ export class ThreadCommandQueue extends Context.Service<
      * keeps it until the environment's shell reaches the command's sequence, or the shell rewinds
      * (a restored backup) past the event log the reply refers to.
      */
-    readonly optimistic: <A extends { readonly sequence: number }, E, R>(
+    readonly optimistic: <A extends { readonly sequence?: number | undefined }, E, R>(
       thread: ScopedThreadRef,
       update: ThreadShellUpdate,
       effect: Effect.Effect<A, E, R>,
@@ -179,19 +182,49 @@ const make = Effect.gen(function* () {
     );
   };
 
+  const isConnectionHealthy = (
+    state: SupervisorConnectionState,
+    session: Option.Option<RpcSession>,
+  ) => state.phase === "connected" && Option.isSome(session);
+
+  const checkConnected = (environmentId: EnvironmentId) =>
+    registry
+      .run(
+        environmentId,
+        Effect.gen(function* () {
+          const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+          const [state, session] = yield* Effect.all([
+            SubscriptionRef.get(supervisor.state),
+            SubscriptionRef.get(supervisor.session),
+          ]);
+          return isConnectionHealthy(state, session);
+        }),
+      )
+      .pipe(Effect.orElseSucceed(() => false));
+
   const optimistic = Effect.fn("ThreadCommandQueue.optimistic")(function* <
-    A extends { readonly sequence: number },
+    A extends { readonly sequence?: number | undefined },
     E,
     R,
   >(thread: ScopedThreadRef, update: ThreadShellUpdate, effect: Effect.Effect<A, E, R>) {
+    // Only apply optimistic state while the target environment has a live connected transport.
+    if (!(yield* checkConnected(thread.environmentId))) {
+      return yield* effect;
+    }
     const now = yield* DateTime.now;
     const shown: PendingThreadUpdate = {
       threadId: thread.threadId,
       apply: (row) => update(row, now, false),
       sequence: undefined,
     };
+    let rolledBack = false;
     const remove = (entry: PendingThreadUpdate) =>
       updatePending(thread.environmentId, (pending) => pending.filter((item) => item !== entry));
+    const rollbackShown = Effect.suspend(() => {
+      if (rolledBack) return Effect.void;
+      rolledBack = true;
+      return remove(shown);
+    });
     yield* updatePending(thread.environmentId, (pending) => [...pending, shown]);
     let shell = EnvironmentShells.EMPTY_SHELL_STATE;
     let latestSequence = -Infinity;
@@ -204,8 +237,28 @@ const make = Effect.gen(function* () {
             shell = state;
           }).pipe(Effect.andThen(Deferred.succeed(followed, undefined))),
         ),
-        Effect.forkChild,
+        Effect.forkChild({ startImmediately: true }),
       );
+      // Roll back unconfirmed optimistic overlays immediately the moment the connection drops.
+      const connectionWatcher = yield* registry
+        .followStream(
+          thread.environmentId,
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+              return Stream.zipLatest(
+                SubscriptionRef.changes(supervisor.state),
+                SubscriptionRef.changes(supervisor.session),
+              );
+            }),
+          ),
+        )
+        .pipe(
+          Stream.filter(([state, session]) => !isConnectionHealthy(state, session)),
+          Stream.runHead,
+          Effect.andThen(rollbackShown),
+          Effect.forkChild({ startImmediately: true }),
+        );
       return yield* Deferred.await(followed).pipe(
         Effect.andThen(
           Effect.sync(() => {
@@ -215,7 +268,9 @@ const make = Effect.gen(function* () {
         Effect.andThen(
           withCommandDispatch(effect, (session) => ({ session, history: shell.commandHistory })),
         ),
-        Effect.ensuring(Fiber.interrupt(follower)),
+        Effect.ensuring(
+          Fiber.interrupt(follower).pipe(Effect.andThen(Fiber.interrupt(connectionWatcher))),
+        ),
       );
     });
     const confirm = Effect.fn("ThreadCommandQueue.confirm")(function* (
@@ -253,7 +308,7 @@ const make = Effect.gen(function* () {
     });
     return yield* sendFollowingShell.pipe(
       Effect.onExit((exit) =>
-        Exit.isSuccess(exit)
+        Exit.isSuccess(exit) && !rolledBack && exit.value.value.sequence !== undefined
           ? confirm(exit.value.value.sequence, exit.value.dispatched)
           : remove(shown),
       ),

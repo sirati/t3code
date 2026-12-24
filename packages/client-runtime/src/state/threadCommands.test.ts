@@ -2,8 +2,10 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  GuestMessageId,
   MessageId,
   RunId,
+  RuntimeRequestId,
   ORCHESTRATION_V2_WS_METHODS,
   ProjectId,
   ProviderInstanceId,
@@ -244,6 +246,7 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
     reconciled,
     connection,
     connectionFollowed,
+    session,
   };
 });
 
@@ -540,6 +543,278 @@ describe("remote thread lifecycle commands", () => {
       h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), { ...SNAPSHOT, snapshotSequence: 4 });
       expect(h.registry.get(h.visibleAtom)?.threads[0]?.settledOverride).toBeNull();
     }),
+  );
+
+  it.effect(
+    "shows optimistic visit, startTurn, approval/user-input responses, and guest resolution immediately while connected and rolls back on failure",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const completedAt = DateTime.makeUnsafe("2026-09-12T10:05:00.000Z");
+        const visitedAt = "2026-09-12T10:06:00.000Z";
+        const requestId = RuntimeRequestId.make("req-1");
+        const baseSnapshot: OrchestrationV2ShellSnapshot = {
+          ...SNAPSHOT,
+          threads: [
+            {
+              ...SNAPSHOT.threads[0]!,
+              status: "completed",
+              latestRunId: RunId.make("run-1"),
+              latestRunCompletedAt: completedAt,
+              lastVisitedAt: null,
+              pendingRuntimeRequest: {
+                id: requestId,
+                kind: "user_input",
+                createdAt: completedAt,
+              },
+              pendingGuestMessageCount: 1,
+            },
+          ],
+        };
+        h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), baseSnapshot);
+
+        // 1. Optimistic visit updates lastVisitedAt before server reply and rolls back on failure.
+        const visitFiber = yield* Effect.forkChild(
+          Effect.exit(
+            h.commands.visit.run(h.registry, {
+              environmentId: ENVIRONMENT_ID,
+              input: { threadId: THREAD_ID, visitedAt },
+            }),
+          ),
+          { startImmediately: true },
+        );
+        const visitReq = yield* Queue.take(h.requests);
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.lastVisitedAt).toEqual(
+          DateTime.makeUnsafe(visitedAt),
+        );
+        yield* Deferred.fail(visitReq.reply, new Error("visit rejected"));
+        expect((yield* Fiber.join(visitFiber))._tag).toBe("Failure");
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.lastVisitedAt).toBeNull();
+
+        // 2. Optimistic startTurn marks the thread queued immediately before server reply.
+        const sendFiber = yield* Effect.forkChild(
+          Effect.exit(
+            h.commands.startTurn.run(h.registry, {
+              environmentId: ENVIRONMENT_ID,
+              input: {
+                threadId: THREAD_ID,
+                message: {
+                  messageId: MessageId.make("msg-opt"),
+                  role: "user",
+                  text: "Answer from mailbox",
+                  attachments: [],
+                },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                dispatchMode: "start",
+              },
+            }),
+          ),
+          { startImmediately: true },
+        );
+        const sendReq = yield* Queue.take(h.requests);
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.status).toBe("queued");
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.latestRunCompletedAt).toBeNull();
+        yield* Deferred.fail(sendReq.reply, new Error("send rejected"));
+        expect((yield* Fiber.join(sendFiber))._tag).toBe("Failure");
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.status).toBe("completed");
+
+        // 3. Optimistic respondToUserInput clears pendingRuntimeRequest and moves to queued.
+        const answerFiber = yield* Effect.forkChild(
+          Effect.exit(
+            h.commands.respondToUserInput.run(h.registry, {
+              environmentId: ENVIRONMENT_ID,
+              input: { threadId: THREAD_ID, requestId, answers: { q: "yes" } },
+            }),
+          ),
+          { startImmediately: true },
+        );
+        const answerReq = yield* Queue.take(h.requests);
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.pendingRuntimeRequest).toBeNull();
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.status).toBe("queued");
+        yield* Deferred.fail(answerReq.reply, new Error("answer rejected"));
+        expect((yield* Fiber.join(answerFiber))._tag).toBe("Failure");
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.pendingRuntimeRequest?.id).toBe(
+          requestId,
+        );
+
+        // 4. Optimistic dismissUserInput clears pendingRuntimeRequest immediately.
+        const dismissFiber = yield* Effect.forkChild(
+          Effect.exit(
+            h.commands.dismissUserInput.run(h.registry, {
+              environmentId: ENVIRONMENT_ID,
+              input: { threadId: THREAD_ID, requestId },
+            }),
+          ),
+          { startImmediately: true },
+        );
+        const dismissReq = yield* Queue.take(h.requests);
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.pendingRuntimeRequest).toBeNull();
+        yield* Deferred.fail(dismissReq.reply, new Error("dismiss rejected"));
+        expect((yield* Fiber.join(dismissFiber))._tag).toBe("Failure");
+
+        // 5. Optimistic respondToApproval clears approval request immediately.
+        const approvalSnapshot: OrchestrationV2ShellSnapshot = {
+          ...baseSnapshot,
+          threads: [
+            {
+              ...baseSnapshot.threads[0]!,
+              status: "waiting",
+              pendingRuntimeRequest: {
+                id: requestId,
+                kind: "permission",
+                createdAt: completedAt,
+              },
+            },
+          ],
+        };
+        h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), approvalSnapshot);
+        const approvalFiber = yield* Effect.forkChild(
+          Effect.exit(
+            h.commands.respondToApproval.run(h.registry, {
+              environmentId: ENVIRONMENT_ID,
+              input: { threadId: THREAD_ID, requestId, decision: "accept" },
+            }),
+          ),
+          { startImmediately: true },
+        );
+        const approvalReq = yield* Queue.take(h.requests);
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.pendingRuntimeRequest).toBeNull();
+        yield* Deferred.fail(approvalReq.reply, new Error("approval rejected"));
+        expect((yield* Fiber.join(approvalFiber))._tag).toBe("Failure");
+
+        // 6. Optimistic resolveGuestMessage decrements pendingGuestMessageCount and queues on send.
+        const guestFiber = yield* Effect.forkChild(
+          Effect.exit(
+            h.commands.resolveGuestMessage.run(h.registry, {
+              environmentId: ENVIRONMENT_ID,
+              input: {
+                threadId: THREAD_ID,
+                guestMessageId: GuestMessageId.make("guest-1"),
+                decision: "send",
+              },
+            }),
+          ),
+          { startImmediately: true },
+        );
+        const guestReq = yield* Queue.take(h.requests);
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.pendingGuestMessageCount).toBe(0);
+        yield* Deferred.fail(guestReq.reply, new Error("guest rejected"));
+        expect((yield* Fiber.join(guestFiber))._tag).toBe("Failure");
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.pendingGuestMessageCount).toBe(1);
+      }),
+  );
+
+  it.effect.each(["backoff", "offline", "session-lost"] as const)(
+    "immediately rolls back in-flight optimistic visit and startTurn on %s without waiting for RPC failure",
+    (dropKind) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const completedAt = DateTime.makeUnsafe("2026-09-12T10:05:00.000Z");
+        const visitedAt = "2026-09-12T10:06:00.000Z";
+        h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), {
+          ...SNAPSHOT,
+          threads: [
+            {
+              ...SNAPSHOT.threads[0]!,
+              status: "completed",
+              latestRunId: RunId.make("run-1"),
+              latestRunCompletedAt: completedAt,
+              lastVisitedAt: null,
+            },
+          ],
+        });
+
+        const visitFiber = yield* Effect.forkChild(
+          Effect.exit(
+            h.commands.visit.run(h.registry, {
+              environmentId: ENVIRONMENT_ID,
+              input: { threadId: THREAD_ID, visitedAt },
+            }),
+          ),
+          { startImmediately: true },
+        );
+        const visitReq = yield* Queue.take(h.requests);
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.lastVisitedAt).toEqual(
+          DateTime.makeUnsafe(visitedAt),
+        );
+
+        // Connection drops while the RPC promise is still unresolved.
+        if (dropKind === "session-lost") {
+          yield* SubscriptionRef.set(h.session, Option.none());
+        } else {
+          yield* SubscriptionRef.set(h.connection, {
+            ...AVAILABLE_CONNECTION_STATE,
+            desired: dropKind === "backoff",
+            phase: dropKind,
+          });
+        }
+
+        // Optimistic preview snaps back to server-confirmed state immediately, before RPC settles.
+        yield* waitFor(
+          h.registry,
+          h.visibleAtom,
+          (visible) => visible?.threads[0]?.lastVisitedAt === null,
+        );
+
+        // Even if the stale in-flight RPC resolves later, a rolled-back entry does not resurrect.
+        yield* Deferred.succeed(visitReq.reply, { sequence: 2 });
+        yield* Fiber.join(visitFiber);
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.lastVisitedAt).toBeNull();
+      }),
+  );
+
+  it.effect(
+    "does not apply optimistic shell updates when the environment is already disconnected",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const completedAt = DateTime.makeUnsafe("2026-09-12T10:05:00.000Z");
+        h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), {
+          ...SNAPSHOT,
+          threads: [
+            {
+              ...SNAPSHOT.threads[0]!,
+              status: "completed",
+              latestRunId: RunId.make("run-1"),
+              latestRunCompletedAt: completedAt,
+              lastVisitedAt: null,
+            },
+          ],
+        });
+        yield* SubscriptionRef.set(h.connection, {
+          ...AVAILABLE_CONNECTION_STATE,
+          desired: true,
+          phase: "backoff" as const,
+        });
+
+        const sendFiber = yield* Effect.forkChild(
+          Effect.exit(
+            h.commands.startTurn.run(h.registry, {
+              environmentId: ENVIRONMENT_ID,
+              input: {
+                threadId: THREAD_ID,
+                message: {
+                  messageId: MessageId.make("msg-offline"),
+                  role: "user",
+                  text: "Attempt while reconnecting",
+                  attachments: [],
+                },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                dispatchMode: "start",
+              },
+            }),
+          ),
+          { startImmediately: true },
+        );
+        const sendReq = yield* Queue.take(h.requests);
+        // Because the connection is not healthy, visibleAtom must stay at last server-confirmed state.
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.status).toBe("completed");
+        yield* Deferred.fail(sendReq.reply, new Error("connection lost"));
+        yield* Fiber.join(sendFiber);
+        expect(h.registry.get(h.visibleAtom)?.threads[0]?.status).toBe("completed");
+      }),
   );
 });
 

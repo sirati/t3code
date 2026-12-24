@@ -17,6 +17,11 @@ import {
   type ThreadWorkspaceStateEntry,
   type WorkspaceProfileDeleteUnsettledThreadsAction,
 } from "@t3tools/contracts";
+import {
+  createOptimisticSyncedSettingsOverlay,
+  isEnvironmentConnectionHealthy,
+  resolveOptimisticSyncedValue,
+} from "@t3tools/client-runtime/state/optimistic-synced-settings";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
@@ -24,6 +29,7 @@ import {
   buildThreadWorkspaceVisibilityEntries,
   buildWorkspaceSettingsPatchForEnvironment,
   canDeleteWorkspaceProfile,
+  canonicalWorkspaceProfilesSignature,
   countUnsettledThreadsInWorkspace,
   createWorkspaceProfileEnvironmentAtoms,
   createWorkspaceProfilesConvergenceController,
@@ -102,6 +108,25 @@ export function isMobileMultiWorkspaceMode(): boolean {
   return appAtomRegistry.get(isMobileMultiWorkspaceModeAtom);
 }
 
+const sameWorkspacesValue = (
+  left: ReadonlyArray<T3WorkspaceProfile>,
+  right: ReadonlyArray<T3WorkspaceProfile>,
+): boolean =>
+  canonicalWorkspaceProfilesSignature(left) === canonicalWorkspaceProfilesSignature(right);
+
+const mobileWorkspacesOptimisticOverlay = createOptimisticSyncedSettingsOverlay<
+  ReadonlyArray<T3WorkspaceProfile>
+>({
+  registry: appAtomRegistry,
+  connectionStateAtom: environmentCatalog.stateAtom,
+  sameValue: sameWorkspacesValue,
+  label: "mobile:optimistic-workspaces",
+});
+
+export function __resetMobileWorkspacesOptimisticOverlayForTests(): void {
+  mobileWorkspacesOptimisticOverlay.reset();
+}
+
 /**
  * Converged workspace profiles across ALL connected environments + local offline cache,
  * paired with this mobile device's local `activeWorkspaceId` selection (never synced across devices).
@@ -124,11 +149,17 @@ export const syncedMobileWorkspacesStateAtom = Atom.make((get) => {
     sources.push({ environmentId: null, settings: localFallback });
   }
   const converged = resolveConvergedWorkspacesState(sources);
+  const optimistic = resolveOptimisticSyncedValue(
+    get(mobileWorkspacesOptimisticOverlay.entriesAtom),
+    converged.workspaces,
+    converged.workspacesUpdatedAt || null,
+    sameWorkspacesValue,
+  );
   const preferredDefault =
     (serverConfigs.size > 0
       ? Array.from(serverConfigs.values())[0]?.settings.defaultWorkspaceId
       : undefined) ?? DEFAULT_WORKSPACE_PROFILE_ID;
-  const normalized = normalizeWorkspaceProfiles(converged.workspaces, preferredDefault);
+  const normalized = normalizeWorkspaceProfiles(optimistic.value, preferredDefault);
   const activeWorkspace = resolveWorkspaceProfile(
     normalized.workspaces,
     preferences.activeWorkspaceId,
@@ -137,7 +168,7 @@ export const syncedMobileWorkspacesStateAtom = Atom.make((get) => {
   return {
     hasConnectedServer: serverConfigs.size > 0,
     workspaces: normalized.workspaces,
-    workspacesUpdatedAt: converged.workspacesUpdatedAt,
+    workspacesUpdatedAt: optimistic.updatedAt ?? converged.workspacesUpdatedAt,
     defaultWorkspaceId: normalized.defaultWorkspaceId,
     activeWorkspace,
   };
@@ -588,6 +619,11 @@ export function readConnectedWritableEnvironmentIds(): ReadonlyArray<Environment
   const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
   const writable: EnvironmentId[] = [];
   for (const environmentId of serverConfigs.keys()) {
+    if (
+      !isEnvironmentConnectionHealthy(appAtomRegistry, environmentCatalog.stateAtom, environmentId)
+    ) {
+      continue;
+    }
     if (readEnvironmentScope(environmentId, AuthSettingsWriteScope)) {
       writable.push(environmentId);
     } else if (!readEnvironmentScopeDenied(environmentId, AuthSettingsWriteScope)) {
@@ -602,37 +638,73 @@ export function readConnectedWritableEnvironmentIds(): ReadonlyArray<Environment
 
 /**
  * Persists updated workspaces (including per-workspace views/pins/groups/deferrals) with a
- * monotonic `workspacesUpdatedAt` timestamp to ALL connected writable environments and updates
- * the device's offline cache.
+ * monotonic `workspacesUpdatedAt` timestamp to ALL connected writable environments, applying
+ * immediately through the optimistic overlay and rolling back on connection drop or error.
  */
 export function persistMobileWorkspacesToConnectedEnvironments(
   nextWorkspaces: ReadonlyArray<T3WorkspaceProfile>,
   nowIso = new Date().toISOString(),
-): void {
+  options?: { readonly subjectEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined },
+): ReadonlyArray<EnvironmentId> {
   const synced = appAtomRegistry.get(syncedMobileWorkspacesStateAtom);
   const nextUpdatedAt = nextWorkspacesUpdatedAt(synced.workspacesUpdatedAt, nowIso);
   const normalized = normalizeWorkspaceProfiles(nextWorkspaces, synced.defaultWorkspaceId);
-  const activeWorkspace = resolveWorkspaceProfile(
-    normalized.workspaces,
-    synced.activeWorkspace.id,
-    normalized.defaultWorkspaceId,
-  );
-  void runAtomCommand(
-    appAtomRegistry,
-    saveMobilePreferences,
-    {
-      localWorkspaces: normalized.workspaces,
-      localWorkspacesUpdatedAt: nextUpdatedAt,
-      localThreadViews: activeWorkspace.threadViews,
-      localThreadViewsUpdatedAt: nextUpdatedAt,
-      localMailboxQueueDeferrals: activeWorkspace.mailboxQueueDeferrals,
-      localMailboxQueueDeferralsUpdatedAt: nextUpdatedAt,
-    },
-    { reportFailure: false },
-  );
-
   const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
-  for (const environmentId of readConnectedWritableEnvironmentIds()) {
+
+  const mirrorConfirmedToPreferences = (
+    workspaces: ReadonlyArray<T3WorkspaceProfile>,
+    revisionAt: string,
+  ): void => {
+    const preferencesResult = appAtomRegistry.get(mobilePreferencesAtom);
+    const currentUpdatedAt = AsyncResult.isSuccess(preferencesResult)
+      ? (preferencesResult.value.localWorkspacesUpdatedAt ?? "")
+      : "";
+    if (currentUpdatedAt !== "" && currentUpdatedAt > revisionAt) return;
+    const preferredActiveId = AsyncResult.isSuccess(preferencesResult)
+      ? preferencesResult.value.activeWorkspaceId
+      : synced.activeWorkspace.id;
+    const activeWorkspace = resolveWorkspaceProfile(
+      workspaces,
+      preferredActiveId,
+      synced.defaultWorkspaceId,
+    );
+    void runAtomCommand(
+      appAtomRegistry,
+      saveMobilePreferences,
+      {
+        localWorkspaces: workspaces,
+        localWorkspacesUpdatedAt: revisionAt,
+        localThreadViews: activeWorkspace.threadViews,
+        localThreadViewsUpdatedAt: revisionAt,
+        localMailboxQueueDeferrals: activeWorkspace.mailboxQueueDeferrals,
+        localMailboxQueueDeferralsUpdatedAt: revisionAt,
+      },
+      { reportFailure: false },
+    );
+  };
+
+  if (serverConfigs.size === 0) {
+    mirrorConfirmedToPreferences(normalized.workspaces, nextUpdatedAt);
+    return [];
+  }
+
+  const plan = mobileWorkspacesOptimisticOverlay.planTargets({
+    targetEnvironmentIds: readConnectedWritableEnvironmentIds(),
+    subjectEnvironmentIds: options?.subjectEnvironmentIds,
+  });
+  if (plan === null) {
+    return [];
+  }
+
+  const entryId = mobileWorkspacesOptimisticOverlay.begin({
+    value: normalized.workspaces,
+    revisionAt: nextUpdatedAt,
+    plan,
+    onConfirmed: mirrorConfirmedToPreferences,
+  });
+
+  const activeTargets = [...plan.targets.keys()];
+  for (const environmentId of activeTargets) {
     const envSettings = serverConfigs.get(environmentId)?.settings;
     const patch = buildWorkspaceSettingsPatchForEnvironment(
       envSettings,
@@ -647,8 +719,17 @@ export function persistMobileWorkspacesToConnectedEnvironments(
         input: { patch },
       },
       { reportFailure: false },
+    ).then(
+      (result) =>
+        mobileWorkspacesOptimisticOverlay.settleTarget(
+          entryId,
+          environmentId,
+          result._tag === "Success",
+        ),
+      () => mobileWorkspacesOptimisticOverlay.settleTarget(entryId, environmentId, false),
     );
   }
+  return activeTargets;
 }
 
 /**
@@ -715,6 +796,24 @@ export function installMobileWorkspaceProfilesSync(): () => void {
   const sessionUnsubscribes = new Map<EnvironmentId, () => void>();
   const syncSessionWatchers = () => {
     const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
+    const preferencesResult = appAtomRegistry.get(mobilePreferencesAtom);
+    const preferences = AsyncResult.isSuccess(preferencesResult) ? preferencesResult.value : {};
+    const sources: WorkspaceSyncSource[] = Array.from(
+      serverConfigs.entries(),
+      ([environmentId, config]) => ({
+        environmentId,
+        settings: config.settings,
+      }),
+    );
+    const localFallback = localFallbackFromPreferences(preferences);
+    if (localFallback !== null) {
+      sources.push({ environmentId: null, settings: localFallback });
+    }
+    const converged = resolveConvergedWorkspacesState(sources);
+    mobileWorkspacesOptimisticOverlay.pruneConfirmed(
+      converged.workspaces,
+      converged.workspacesUpdatedAt || null,
+    );
     const activeIds = new Set(serverConfigs.keys());
     for (const [envId, unsub] of sessionUnsubscribes) {
       if (!activeIds.has(envId)) {

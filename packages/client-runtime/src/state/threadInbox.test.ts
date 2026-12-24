@@ -17,6 +17,7 @@ import {
   isThreadWorking,
   sortInboxThreadsByReturn,
 } from "./threadInbox.ts";
+import { partitionThreadList } from "./threadList.ts";
 import { resolveThreadListStatus } from "./threadStatus.ts";
 
 const environmentId = EnvironmentId.make("environment-1");
@@ -173,6 +174,85 @@ describe("createInboxReturnTracker", () => {
       "b",
       "a",
     ]);
+  });
+
+  it("releases finished threads at 0ms when exitGraceMs is 0 (mailbox mode) and enters the mail queue immediately", () => {
+    const tracker = createInboxReturnTracker();
+    const notify = vi.fn();
+    const unsubscribe = tracker.subscribe(notify);
+    const completedAt = "2026-06-01T00:05:00.000Z";
+    const running = {
+      ...thread("mail-1", true),
+      projectId: ProjectId.make("project-1"),
+      archivedAt: null,
+      handoff: null,
+      lineage: {
+        rootThreadId: ThreadId.make("mail-1"),
+        parentThreadId: null,
+        relationshipToParent: null,
+      },
+      latestUserMessageAt: "2026-06-01T00:00:00.000Z",
+      pinOrderKey: null,
+      pinnedAt: null,
+      settledAt: null,
+      settledOverride: null,
+      snoozedAt: null,
+      snoozedUntil: null,
+      updatedAt: "2026-06-01T00:00:00.000Z",
+      activeOrderKey: null,
+      lastVisitedAt: "2026-06-01T00:00:00.000Z",
+    };
+    const done = {
+      ...running,
+      runtime: {
+        ...running.runtime!,
+        status: "completed" as const,
+        updatedAt: completedAt,
+      },
+      latestRun: {
+        runId: RunId.make("run-1"),
+        status: "completed" as const,
+        assistantMessageId: null,
+        requestedAt: "2026-06-01T00:00:00.000Z",
+        startedAt: "2026-06-01T00:00:01.000Z",
+        completedAt,
+      },
+      updatedAt: completedAt,
+    };
+
+    const first = tracker.observe([running], { exitGraceMs: 0 });
+    expect(first.isWorking(running)).toBe(true);
+
+    const second = tracker.observe([done], { exitGraceMs: 0 });
+    expect(second.isWorking(done)).toBe(false);
+    expect(second.returnedAt(done)).toBe(Date.parse(completedAt));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(notify).not.toHaveBeenCalled();
+
+    const partition = partitionThreadList({
+      threads: [done],
+      now: completedAt,
+      mailboxMode: true,
+      workingShelfEnabled: true,
+      isWorking: second.isWorking,
+      inboxReturnAt: second.returnedAt,
+    });
+    expect(partition.workingThreads).toEqual([]);
+    expect(partition.activeThreads.map((entry) => entry.id)).toEqual([done.id]);
+    unsubscribe();
+  });
+
+  it("immediately flushes a thread held in exit grace when switching to exitGraceMs 0", () => {
+    const tracker = createInboxReturnTracker();
+    tracker.observe([thread("a", true)]);
+    const held = tracker.observe([thread("a", false)]);
+    expect(held.isWorking(thread("a", false))).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+
+    const flushed = tracker.observe([thread("a", false)], { exitGraceMs: 0 });
+    expect(flushed.isWorking(thread("a", false))).toBe(false);
+    expect(flushed.returnedAt(thread("a", false))).toBe(10_000);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

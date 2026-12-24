@@ -32,6 +32,13 @@ import {
   type ThreadViewGroupChange,
 } from "@t3tools/client-runtime/state/thread-list";
 import {
+  createOptimisticSyncedSettingsOverlay,
+  isEnvironmentConnectionHealthy,
+  resolveOptimisticSyncedValue,
+  subjectEnvironmentIdsFromThreadKeys,
+} from "@t3tools/client-runtime/state/optimistic-synced-settings";
+import { parseSyncedSettingTimestampMs } from "@t3tools/client-runtime/state/synced-setting-convergence";
+import {
   createThreadViewsSyncController,
   createThreadViewsSyncEnvironmentsAtom,
   EMPTY_THREAD_VIEWS_LOCAL_FALLBACK,
@@ -58,6 +65,7 @@ import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { environmentSession, sessionHasScope } from "./session";
 import {
+  __resetWebWorkspacesOptimisticOverlayForTests,
   isWebMultiWorkspaceMode,
   isWebMultiWorkspaceModeAtom,
   persistWorkspacesToConnectedEnvironments,
@@ -169,10 +177,22 @@ export function createWebThreadViewsSyncRuntime(input: {
     environmentId: EnvironmentId,
     patch: ServerSettingsPatch,
     label: string,
-  ) => void;
+  ) => Promise<boolean> | void;
   readonly shouldSuspendConvergence?: () => boolean;
 }) {
   const controller = createThreadViewsSyncController();
+  const viewsOverlay = createOptimisticSyncedSettingsOverlay<ReadonlyArray<ThreadView>>({
+    registry: input.registry,
+    connectionStateAtom: input.connectionStateAtom,
+    label: "web-optimistic-thread-views",
+  });
+  const deferralsOverlay = createOptimisticSyncedSettingsOverlay<
+    ReadonlyArray<MailboxQueueDeferral>
+  >({
+    registry: input.registry,
+    connectionStateAtom: input.connectionStateAtom,
+    label: "web-optimistic-mailbox-deferrals",
+  });
 
   const syncEnvironmentsAtom = createThreadViewsSyncEnvironmentsAtom({
     serverConfigsAtom: input.serverConfigsAtom,
@@ -186,42 +206,161 @@ export function createWebThreadViewsSyncRuntime(input: {
     return input.getLocalFallback();
   }).pipe(Atom.withEquality(sameData), Atom.withLabel("web-local-thread-views-fallback"));
 
-  const convergedStateAtom = Atom.make((get) =>
-    resolveConvergedThreadViewsState(
+  const convergedStateAtom = Atom.make((get) => {
+    const base = resolveConvergedThreadViewsState(
       get(syncEnvironmentsAtom),
       get(localFallbackAtom),
       get(input.primaryEnvironmentIdAtom),
-    ),
-  ).pipe(Atom.withEquality(sameData), Atom.withLabel("web-converged-thread-views"));
+    );
+    const effectiveViews = resolveOptimisticSyncedValue(
+      get(viewsOverlay.entriesAtom),
+      base.threadViews,
+      base.threadViewsUpdatedAt,
+    );
+    const effectiveDeferrals = resolveOptimisticSyncedValue(
+      get(deferralsOverlay.entriesAtom),
+      base.mailboxQueueDeferrals,
+      base.mailboxQueueDeferralsUpdatedAt,
+    );
+    if (!effectiveViews.optimistic && !effectiveDeferrals.optimistic) {
+      return base;
+    }
+    return {
+      ...base,
+      threadViews: effectiveViews.value,
+      threadViewsUpdatedAt: effectiveViews.updatedAt,
+      mailboxQueueDeferrals: effectiveDeferrals.value,
+      mailboxQueueDeferralsUpdatedAt: effectiveDeferrals.updatedAt,
+    };
+  }).pipe(Atom.withEquality(sameData), Atom.withLabel("web-converged-thread-views"));
 
-  const persistPatch = (patch: {
-    readonly threadViews?: ReadonlyArray<ThreadView> | undefined;
-    readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
-  }): void => {
+  const persistPatch = (
+    patch: {
+      readonly threadViews?: ReadonlyArray<ThreadView> | undefined;
+      readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+    },
+    options?: { readonly subjectEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined },
+  ): boolean => {
+    const environments = input.registry.get(syncEnvironmentsAtom);
+    if (environments.length === 0) {
+      const plan = controller.planMutation({
+        environments,
+        local: input.getLocalFallback(),
+        threadViews: patch.threadViews,
+        mailboxQueueDeferrals: patch.mailboxQueueDeferrals,
+      });
+      input.writeLocalFallback(plan.nextLocal);
+      return true;
+    }
+    const candidateTargetIds = environments
+      .filter((environment) => environment.generation !== null && environment.canWriteSettings)
+      .map((environment) => environment.environmentId);
+    const targetPlan = viewsOverlay.planTargets({
+      targetEnvironmentIds: candidateTargetIds,
+      subjectEnvironmentIds: options?.subjectEnvironmentIds,
+    });
+    if (targetPlan === null) {
+      return false;
+    }
     const plan = controller.planMutation({
-      environments: input.registry.get(syncEnvironmentsAtom),
+      environments,
       local: input.getLocalFallback(),
       threadViews: patch.threadViews,
       mailboxQueueDeferrals: patch.mailboxQueueDeferrals,
     });
-    input.writeLocalFallback(plan.nextLocal);
+    const viewsEntryId =
+      patch.threadViews !== undefined && plan.threadViewsUpdatedAt !== null
+        ? viewsOverlay.begin({
+            value: plan.nextLocal.threadViews,
+            revisionAt: plan.threadViewsUpdatedAt,
+            plan: targetPlan,
+            onConfirmed: (confirmedViews, revisionAt) => {
+              const currentFallback = input.getLocalFallback();
+              const currentMs = parseSyncedSettingTimestampMs(currentFallback.threadViewsUpdatedAt);
+              const nextMs = parseSyncedSettingTimestampMs(revisionAt);
+              if (currentMs !== null && nextMs !== null && currentMs > nextMs) return;
+              input.writeLocalFallback({
+                ...currentFallback,
+                threadViews: confirmedViews,
+                threadViewsUpdatedAt: revisionAt,
+              });
+            },
+          })
+        : null;
+    const deferralsEntryId =
+      patch.mailboxQueueDeferrals !== undefined && plan.mailboxQueueDeferralsUpdatedAt !== null
+        ? deferralsOverlay.begin({
+            value: plan.nextLocal.mailboxQueueDeferrals,
+            revisionAt: plan.mailboxQueueDeferralsUpdatedAt,
+            plan: targetPlan,
+            onConfirmed: (confirmedDeferrals, revisionAt) => {
+              const currentFallback = input.getLocalFallback();
+              const currentMs = parseSyncedSettingTimestampMs(
+                currentFallback.mailboxQueueDeferralsUpdatedAt,
+              );
+              const nextMs = parseSyncedSettingTimestampMs(revisionAt);
+              if (currentMs !== null && nextMs !== null && currentMs > nextMs) return;
+              input.writeLocalFallback({
+                ...currentFallback,
+                mailboxQueueDeferrals: confirmedDeferrals,
+                mailboxQueueDeferralsUpdatedAt: revisionAt,
+              });
+            },
+          })
+        : null;
+
     for (const write of plan.writes) {
-      input.sendUpdateSettings(write.environmentId, write.patch, "update thread views");
+      if (!targetPlan.targets.has(write.environmentId)) continue;
+      const result = input.sendUpdateSettings(
+        write.environmentId,
+        write.patch,
+        "update thread views",
+      );
+      if (result && typeof result.then === "function") {
+        void result.then(
+          (succeeded) => {
+            if (viewsEntryId !== null) {
+              viewsOverlay.settleTarget(viewsEntryId, write.environmentId, succeeded);
+            }
+            if (deferralsEntryId !== null) {
+              deferralsOverlay.settleTarget(deferralsEntryId, write.environmentId, succeeded);
+            }
+          },
+          () => {
+            if (viewsEntryId !== null) {
+              viewsOverlay.settleTarget(viewsEntryId, write.environmentId, false);
+            }
+            if (deferralsEntryId !== null) {
+              deferralsOverlay.settleTarget(deferralsEntryId, write.environmentId, false);
+            }
+          },
+        );
+      }
     }
+    return true;
   };
 
   const syncAcrossEnvironments = (): void => {
+    const environments = input.registry.get(syncEnvironmentsAtom);
+    const local = input.getLocalFallback();
+    const preferredEnvironmentId = input.registry.get(input.primaryEnvironmentIdAtom);
+    const confirmed = resolveConvergedThreadViewsState(environments, local, preferredEnvironmentId);
+    viewsOverlay.pruneConfirmed(confirmed.threadViews, confirmed.threadViewsUpdatedAt);
+    deferralsOverlay.pruneConfirmed(
+      confirmed.mailboxQueueDeferrals,
+      confirmed.mailboxQueueDeferralsUpdatedAt,
+    );
     if (input.shouldSuspendConvergence?.()) return;
     const plan = controller.planConvergence({
-      environments: input.registry.get(syncEnvironmentsAtom),
-      local: input.getLocalFallback(),
-      preferredEnvironmentId: input.registry.get(input.primaryEnvironmentIdAtom),
+      environments,
+      local,
+      preferredEnvironmentId,
     });
     if (plan.nextLocal !== null) {
       input.writeLocalFallback(plan.nextLocal);
     }
     for (const write of plan.writes) {
-      input.sendUpdateSettings(write.environmentId, write.patch, "sync thread views");
+      void input.sendUpdateSettings(write.environmentId, write.patch, "sync thread views");
     }
   };
 
@@ -259,7 +398,11 @@ export function createWebThreadViewsSyncRuntime(input: {
     persistPatch,
     syncAcrossEnvironments,
     start,
-    reset: () => controller.reset(),
+    reset: () => {
+      viewsOverlay.reset();
+      deferralsOverlay.reset();
+      controller.reset();
+    },
   };
 }
 
@@ -272,8 +415,8 @@ const webThreadViewsSync = createWebThreadViewsSyncRuntime({
   getLocalFallback: getLocalThreadViewsFallbackSnapshot,
   writeLocalFallback: writeLocalThreadViewsFallback,
   subscribeLocalFallback: subscribeLocalThreadViewsFallback,
-  sendUpdateSettings: (environmentId, patch, label) => {
-    void runAtomCommand(
+  sendUpdateSettings: (environmentId, patch, label) =>
+    runAtomCommand(
       appAtomRegistry,
       serverEnvironment.updateSettings,
       {
@@ -281,10 +424,20 @@ const webThreadViewsSync = createWebThreadViewsSyncRuntime({
         input: { patch },
       },
       { label, reportFailure: false, reportDefect: false },
-    );
-  },
+    ).then(
+      (result) => result._tag === "Success",
+      () => false,
+    ),
   shouldSuspendConvergence: isWebMultiWorkspaceMode,
 });
+
+export function isWebEnvironmentConnectedForMailbox(environmentId: EnvironmentId): boolean {
+  return isEnvironmentConnectionHealthy(
+    appAtomRegistry,
+    environmentCatalog.stateAtom,
+    environmentId,
+  );
+}
 
 export const convergedThreadViewsStateAtom = webThreadViewsSync.convergedStateAtom;
 
@@ -344,10 +497,13 @@ export function selectActiveThreadView(viewId: string): Promise<void> {
   return updateClientSettings({ activeThreadViewId: viewId || DEFAULT_THREAD_VIEW_ID });
 }
 
-export function persistThreadViewsPatch(patch: {
-  readonly threadViews?: ReadonlyArray<ThreadView> | undefined;
-  readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
-}): void {
+export function persistThreadViewsPatch(
+  patch: {
+    readonly threadViews?: ReadonlyArray<ThreadView> | undefined;
+    readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+  },
+  options?: { readonly subjectEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined },
+): boolean {
   if (isWebMultiWorkspaceMode()) {
     const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
     const nowIso = IsoDateTime.make(new Date().toISOString());
@@ -370,8 +526,11 @@ export function persistThreadViewsPatch(patch: {
         updatedAt: nowIso,
       },
     );
-    const targets = persistWorkspacesToConnectedEnvironments(updated.workspaces, nowIso);
-    if (targets.length === 0) {
+    const targets = persistWorkspacesToConnectedEnvironments(updated.workspaces, nowIso, options);
+    if (targets.length > 0) {
+      return true;
+    }
+    if (appAtomRegistry.get(environmentServerConfigsAtom).size === 0) {
       const currentFallback = getLocalThreadViewsFallbackSnapshot();
       writeLocalThreadViewsFallback({
         threadViews:
@@ -389,10 +548,11 @@ export function persistThreadViewsPatch(patch: {
             ? nowIso
             : currentFallback.mailboxQueueDeferralsUpdatedAt,
       });
+      return true;
     }
-    return;
+    return false;
   }
-  webThreadViewsSync.persistPatch(patch);
+  return webThreadViewsSync.persistPatch(patch, options);
 }
 
 /** Keeps thread views and mailbox deferrals converged across all connected writable environments. */
@@ -411,53 +571,72 @@ export function setThreadsHiddenInViewImperative(
   viewId: string,
   threadKeys: ReadonlyArray<string>,
   hidden: boolean,
-): void {
+): boolean {
   const current = readPersistedThreadViews();
   const next = setThreadsHiddenInView(current, viewId, threadKeys, hidden);
-  if (next === current) return;
-  persistThreadViewsPatch({ threadViews: next });
+  if (next === current) return false;
+  return persistThreadViewsPatch(
+    { threadViews: next },
+    { subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys(threadKeys) },
+  );
 }
 
 export function setThreadPinnedInViewImperative(
   viewId: string,
   threadKey: string,
   pinned: boolean,
-): void {
+): boolean {
   const current = readPersistedThreadViews();
   const next = setThreadPinnedInView(current, viewId, threadKey, pinned);
-  if (next === current) return;
-  persistThreadViewsPatch({ threadViews: next });
+  if (next === current) return false;
+  return persistThreadViewsPatch(
+    { threadViews: next },
+    { subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys([threadKey]) },
+  );
 }
 
 export function setThreadsPinnedInViewImperative(
   viewId: string,
   threadKeys: ReadonlyArray<string>,
   pinned: boolean,
-): void {
+): boolean {
   const current = readPersistedThreadViews();
   const next = setThreadsPinnedInView(current, viewId, threadKeys, pinned);
-  if (next === current) return;
-  persistThreadViewsPatch({ threadViews: next });
+  if (next === current) return false;
+  return persistThreadViewsPatch(
+    { threadViews: next },
+    { subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys(threadKeys) },
+  );
 }
 
 export function reorderPinnedThreadsInViewImperative(
   viewId: string,
   orderedPinnedKeys: ReadonlyArray<string>,
-): void {
+): boolean {
   const current = readPersistedThreadViews();
   const next = reorderPinnedThreadsInView(current, viewId, orderedPinnedKeys);
-  if (next === current) return;
-  persistThreadViewsPatch({ threadViews: next });
+  if (next === current) return false;
+  return persistThreadViewsPatch(
+    { threadViews: next },
+    { subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys(orderedPinnedKeys) },
+  );
 }
 
 export function setThreadGroupsInViewImperative(
   viewId: string,
   changes: ReadonlyArray<ThreadViewGroupChange>,
-): void {
+): boolean {
   const current = readPersistedThreadViews();
   const next = setThreadGroupsInView(current, viewId, changes);
-  if (next === current) return;
-  persistThreadViewsPatch({ threadViews: next });
+  if (next === current) return false;
+  return persistThreadViewsPatch(
+    { threadViews: next },
+    {
+      subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys(
+        changes.map((change) => change.threadKey),
+      ),
+    },
+  );
 }
 
 export function editThreadGroupInViewImperative(
@@ -465,18 +644,21 @@ export function editThreadGroupInViewImperative(
   groupId: string,
   nextGroup: ThreadGroup | null,
   loadedThreads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">>,
-): void {
+): boolean {
   const current = readPersistedThreadViews();
   const next = editThreadGroupInView(current, viewId, groupId, nextGroup, loadedThreads);
-  if (next === current) return;
-  persistThreadViewsPatch({ threadViews: next });
+  if (next === current) return false;
+  return persistThreadViewsPatch({ threadViews: next });
 }
 
-export function clearMailboxViewSnoozeImperative(threadKey: string, viewId?: string): void {
+export function clearMailboxViewSnoozeImperative(threadKey: string, viewId?: string): boolean {
   const current = readPersistedThreadViews();
   const next = clearMailboxViewSnooze(current, threadKey, viewId);
-  if (next === current) return;
-  persistThreadViewsPatch({ threadViews: next });
+  if (next === current) return false;
+  return persistThreadViewsPatch(
+    { threadViews: next },
+    { subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys([threadKey]) },
+  );
 }
 
 export function snoozeThreadInMailboxViewImperative(
@@ -484,30 +666,36 @@ export function snoozeThreadInMailboxViewImperative(
   thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
   snoozedAt = new Date().toISOString(),
   durationMs?: number,
-): void {
+): boolean {
   const current = readPersistedThreadViews();
   const next = snoozeThreadInMailboxView(current, viewId, thread, snoozedAt, durationMs);
-  if (next === current) return;
-  persistThreadViewsPatch({ threadViews: next });
+  if (next === current) return false;
+  return persistThreadViewsPatch(
+    { threadViews: next },
+    { subjectEnvironmentIds: [thread.environmentId] },
+  );
 }
 
-export function clearMailboxDeferralImperative(threadKey: string): void {
+export function clearMailboxDeferralImperative(threadKey: string): boolean {
   const currentDeferrals = readMailboxQueueDeferrals();
   const nextDeferrals = clearMailboxDeferral(currentDeferrals, threadKey);
   const currentViews = readPersistedThreadViews();
   const nextViews = clearMailboxViewSnooze(currentViews, threadKey);
-  if (nextDeferrals === currentDeferrals && nextViews === currentViews) return;
-  persistThreadViewsPatch({
-    ...(nextDeferrals !== currentDeferrals ? { mailboxQueueDeferrals: nextDeferrals } : {}),
-    ...(nextViews !== currentViews ? { threadViews: nextViews } : {}),
-  });
+  if (nextDeferrals === currentDeferrals && nextViews === currentViews) return false;
+  return persistThreadViewsPatch(
+    {
+      ...(nextDeferrals !== currentDeferrals ? { mailboxQueueDeferrals: nextDeferrals } : {}),
+      ...(nextViews !== currentViews ? { threadViews: nextViews } : {}),
+    },
+    { subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys([threadKey]) },
+  );
 }
 
 export function deferMailboxThreadImperative(
   thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
   deferredAt = new Date().toISOString(),
   options?: DeferMailboxThreadOptions,
-): void {
+): boolean {
   const nextDeferrals = deferMailboxThread(
     readMailboxQueueDeferrals(),
     thread,
@@ -519,15 +707,19 @@ export function deferMailboxThreadImperative(
     currentViews,
     scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
   );
-  persistThreadViewsPatch({
-    mailboxQueueDeferrals: nextDeferrals,
-    ...(nextViews !== currentViews ? { threadViews: nextViews } : {}),
-  });
+  return persistThreadViewsPatch(
+    {
+      mailboxQueueDeferrals: nextDeferrals,
+      ...(nextViews !== currentViews ? { threadViews: nextViews } : {}),
+    },
+    { subjectEnvironmentIds: [thread.environmentId] },
+  );
 }
 
 export function __resetLocalThreadViewsFallbackForTests(): void {
   localFallbackSnapshot = EMPTY_THREAD_VIEWS_LOCAL_FALLBACK;
   webThreadViewsSync.reset();
+  __resetWebWorkspacesOptimisticOverlayForTests();
   emitFallbackChange();
   if (typeof window !== "undefined") {
     try {

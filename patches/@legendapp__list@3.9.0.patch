@@ -1,5 +1,5 @@
 diff --git a/react-native.js b/react-native.js
-index 785118ab1ac204e831ea6167331a6e8dbc34ed98..6716f967020436c59ed4626c3096e73d1ef217fd 100644
+index 785118ab1ac204e831ea6167331a6e8dbc34ed98..af4c1aac247c9f3600c7326c41c6854f131fa3d4 100644
 --- a/react-native.js
 +++ b/react-native.js
 @@ -1344,7 +1344,8 @@ function checkAtBottom(ctx, allowedEdge, allowGateCreatedInCurrentCheck) {
@@ -12,7 +12,140 @@ index 785118ab1ac204e831ea6167331a6e8dbc34ed98..6716f967020436c59ed4626c3096e73d
      const isAtEnd = isContentLess || distanceFromEnd <= EDGE_POSITION_EPSILON;
      const deferEndExit = !isAtEnd && state.measuringContainersInLayout && (maintainingScrollAtEnd === "pending-instant" || maintainingScrollAtEnd === "pending-animated") && !state.endFollowInterrupted && peek$(ctx, "isAtEnd");
      if (!deferEndExit) set$(ctx, "isAtEnd", isAtEnd);
-@@ -7486,6 +7487,10 @@ function handleLayout(ctx, layoutParam, setCanRender) {
+@@ -1877,6 +1878,16 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+   const prevScroll = state.scroll;
+   const prevTotalSize = getContentSize(ctx);
+   if (shouldMVCP) {
++    let prependAnchorId;
++    let prependAnchorPrevPosition;
++    if (dataChanged && state.previousData && state.previousData.length > 0 && state.didContainersLayout && props.keyExtractor) {
++      const prevFirstId = props.keyExtractor(state.previousData[0], 0);
++      const nextFirstIndex = indexByKey.get(prevFirstId);
++      if (previousIndexByKey.get(prevFirstId) === 0 && nextFirstIndex !== void 0 && nextFirstIndex > 0) {
++        prependAnchorId = prevFirstId;
++        prependAnchorPrevPosition = positions[0];
++      }
++    }
+     if (!isWeb && state.pendingNativeMVCPAdjust && scrollTarget === void 0) {
+       maybeApplyPredictedNativeMVCPAdjust(ctx);
+       return void 0;
+@@ -2014,6 +2025,26 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         positionDiff
+       });
+       const follow = state.props.maintainScrollAtEnd;
++      // T3 patch: switching from animated to instant end-following (e.g. during history prepends)
++      // cancels any in-flight/pending animated scrollToEnd so shouldMaintainEnd snaps synchronously.
++      if (follow && !follow.animated && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (Platform.OS === "web") {
++            const observed = getObservedScrollOffset(ctx, state.scroll);
++            state.scroll = observed;
++            stopScrollAnimation(ctx, observed);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++      }
+       const shouldMaintainEnd = follow && !follow.animated && (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" ? follow.onItemLayout : adjustmentSource === "layout" && follow.onLayout) && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.scrollingTo && !((_a4 = ctx.scrollRequestTracker) == null ? void 0 : _a4.isWaitingToRun()) && peek$(ctx, "isFollowingEnd");
+       if (shouldMaintainEnd) {
+         const endOffset = getScrollRangeEnd(ctx);
+@@ -2042,7 +2073,45 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         maybeApplyPredictedNativeMVCPAdjust(ctx);
+         return;
+       }
+-      if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
++      // T3 patch: prepending rows while animated end-following is active shifts scroll
++      // instantaneously by the prepended height instead of jumping to the top and smooth-scrolling back.
++      let prependShift = 0;
++      if (prependAnchorId !== void 0 && prependAnchorPrevPosition !== void 0 && follow && follow.animated && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        const nextFirstIndex = indexByKey.get(prependAnchorId);
++        const nextFirstPosition = nextFirstIndex !== void 0 ? positions[nextFirstIndex] : void 0;
++        if (nextFirstPosition !== void 0) {
++          prependShift = nextFirstPosition - prependAnchorPrevPosition;
++        }
++      }
++      if (Math.abs(prependShift) > MVCP_POSITION_EPSILON) {
++        const hadAnimatedEndScroll = !!(state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated);
++        const baseScroll = Platform.OS === "web" ? getObservedScrollOffset(ctx, state.scroll) : state.scroll;
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (hadAnimatedEndScroll && Platform.OS === "web") {
++            state.scroll = baseScroll;
++            stopScrollAnimation(ctx, baseScroll);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++        const minOffset = 0 - getContentInsetTop(ctx);
++        const endOffset = getScrollRangeEnd(ctx);
++        const targetScroll = Math.max(minOffset, Math.min(baseScroll + prependShift, endOffset));
++        const clampedShift = targetScroll - baseScroll;
++        if (Math.abs(clampedShift) > MVCP_POSITION_EPSILON) {
++          requestAdjust(ctx, clampedShift, "data");
++        }
++        if (endOffset - targetScroll <= EDGE_POSITION_EPSILON) {
++          state.skipNextAnimatedMaintainAtEnd = true;
++        }
++      } else if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
+         const shouldSkipAdjustForMaintainedEnd = (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") && peek$(ctx, "isWithinMaintainScrollAtEndThreshold") || // Web following retains ownership between animation requests, even when
+         // streaming growth moves the end beyond the threshold before the next frame.
+         isWeb && ((_b2 = props.maintainScrollAtEnd) == null ? void 0 : _b2.animated) && (state.pendingMaintainScrollAtEnd || (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" && props.maintainScrollAtEnd.onItemLayout)) && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !((_c2 = ctx.scrollRequestTracker) == null ? void 0 : _c2.isWaitingToRun());
+@@ -2452,6 +2521,20 @@ function doMaintainScrollAtEnd(ctx, options) {
+   if (contentSize < state.scrollLength) {
+     state.scroll = clampScrollOffset(ctx, 0);
+   }
++  if (!maintainScrollAtEnd.animated && (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated")) {
++    state.maintainingScrollAtEnd = void 0;
++    state.scheduledWork.cancel("maintainScrollAtEnd");
++  }
++  if (state.skipNextAnimatedMaintainAtEnd) {
++    state.skipNextAnimatedMaintainAtEnd = false;
++    if (maintainScrollAtEnd.animated && !state.scrollingTo && !state.pendingScrollResolve && !state.pendingMaintainScrollAtEnd) {
++      const endOffset = getScrollRangeEnd(ctx, contentSize);
++      if (endOffset - state.scroll <= EDGE_POSITION_EPSILON && (Platform.OS !== "web" || endOffset - getObservedScrollOffset(ctx) <= EDGE_POSITION_EPSILON)) {
++        finishMaintainScrollAtEnd(ctx);
++        return false;
++      }
++    }
++  }
+   if (!state.maintainingScrollAtEnd || immediate && (state.maintainingScrollAtEnd === "pending-instant" || state.maintainingScrollAtEnd === "instant")) {
+     const pendingState = maintainScrollAtEnd.animated ? "pending-animated" : "pending-instant";
+     const activeState = maintainScrollAtEnd.animated ? "animated" : "instant";
+@@ -2467,13 +2550,17 @@ function doMaintainScrollAtEnd(ctx, options) {
+       } else if (state.scrollingTo || state.pendingScrollResolve) {
+         state.pendingMaintainScrollAtEnd = true;
+         state.maintainingScrollAtEnd = void 0;
++      } else if (!state.props.maintainScrollAtEnd) {
++        finishMaintainScrollAtEnd(ctx);
+       } else {
+-        state.maintainingScrollAtEnd = activeState;
++        const liveAnimated = !!state.props.maintainScrollAtEnd.animated;
++        const liveActiveState = liveAnimated ? "animated" : "instant";
++        state.maintainingScrollAtEnd = liveActiveState;
+         const scrollPromise = getScrollRequestTracker(ctx).runNowIfIdle(
+-          () => ctx.scrollToEnd({ animated: maintainScrollAtEnd.animated })
++          () => ctx.scrollToEnd({ animated: liveAnimated })
+         );
+         void scrollPromise.then(() => {
+-          if (state.maintainingScrollAtEnd === activeState && !state.scrollingTo && !state.pendingScrollResolve) {
++          if (state.maintainingScrollAtEnd === liveActiveState && !state.scrollingTo && !state.pendingScrollResolve) {
+             if (state.pendingMaintainScrollAtEnd) {
+               state.maintainingScrollAtEnd = void 0;
+               doMaintainScrollAtEnd(ctx);
+@@ -7486,6 +7573,10 @@ function handleLayout(ctx, layoutParam, setCanRender) {
      if (state) {
        const crossAxisPadding = state.props.horizontal ? (state.props.stylePaddingTop || 0) + (state.props.stylePaddingBottom || 0) : (state.props.stylePaddingLeft || 0) + (state.props.stylePaddingRight || 0);
        state.needsOtherAxisSize = otherAxisSize - crossAxisPadding < 10;
@@ -23,7 +156,7 @@ index 785118ab1ac204e831ea6167331a6e8dbc34ed98..6716f967020436c59ed4626c3096e73d
      }
      if (IS_DEV && measuredLength === 0) {
        warnDevOnce(
-@@ -8288,7 +8293,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+@@ -8288,7 +8379,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
        contentLength: getContentSize(ctx),
        data: state.props.data,
        dataKey: state.props.dataKey,
@@ -36,7 +169,7 @@ index 785118ab1ac204e831ea6167331a6e8dbc34ed98..6716f967020436c59ed4626c3096e73d
          var _a3;
          return (_a3 = ctx.viewRefs.get(findContainerId(ctx, getId(state, index)))) == null ? void 0 : _a3.current;
 diff --git a/react-native.mjs b/react-native.mjs
-index 8aae009e1fcd890150e5f216c488ef8ee1747940..ab32020e23a18cddeb06730786cd6d4ada6bb3cb 100644
+index 8aae009e1fcd890150e5f216c488ef8ee1747940..a49dec922c58db6f45d386f0b6e8460555f73e20 100644
 --- a/react-native.mjs
 +++ b/react-native.mjs
 @@ -1323,7 +1323,8 @@ function checkAtBottom(ctx, allowedEdge, allowGateCreatedInCurrentCheck) {
@@ -49,7 +182,140 @@ index 8aae009e1fcd890150e5f216c488ef8ee1747940..ab32020e23a18cddeb06730786cd6d4a
      const isAtEnd = isContentLess || distanceFromEnd <= EDGE_POSITION_EPSILON;
      const deferEndExit = !isAtEnd && state.measuringContainersInLayout && (maintainingScrollAtEnd === "pending-instant" || maintainingScrollAtEnd === "pending-animated") && !state.endFollowInterrupted && peek$(ctx, "isAtEnd");
      if (!deferEndExit) set$(ctx, "isAtEnd", isAtEnd);
-@@ -7465,6 +7466,10 @@ function handleLayout(ctx, layoutParam, setCanRender) {
+@@ -1856,6 +1857,16 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+   const prevScroll = state.scroll;
+   const prevTotalSize = getContentSize(ctx);
+   if (shouldMVCP) {
++    let prependAnchorId;
++    let prependAnchorPrevPosition;
++    if (dataChanged && state.previousData && state.previousData.length > 0 && state.didContainersLayout && props.keyExtractor) {
++      const prevFirstId = props.keyExtractor(state.previousData[0], 0);
++      const nextFirstIndex = indexByKey.get(prevFirstId);
++      if (previousIndexByKey.get(prevFirstId) === 0 && nextFirstIndex !== void 0 && nextFirstIndex > 0) {
++        prependAnchorId = prevFirstId;
++        prependAnchorPrevPosition = positions[0];
++      }
++    }
+     if (!isWeb && state.pendingNativeMVCPAdjust && scrollTarget === void 0) {
+       maybeApplyPredictedNativeMVCPAdjust(ctx);
+       return void 0;
+@@ -1993,6 +2004,26 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         positionDiff
+       });
+       const follow = state.props.maintainScrollAtEnd;
++      // T3 patch: switching from animated to instant end-following (e.g. during history prepends)
++      // cancels any in-flight/pending animated scrollToEnd so shouldMaintainEnd snaps synchronously.
++      if (follow && !follow.animated && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (Platform.OS === "web") {
++            const observed = getObservedScrollOffset(ctx, state.scroll);
++            state.scroll = observed;
++            stopScrollAnimation(ctx, observed);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++      }
+       const shouldMaintainEnd = follow && !follow.animated && (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" ? follow.onItemLayout : adjustmentSource === "layout" && follow.onLayout) && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.scrollingTo && !((_a4 = ctx.scrollRequestTracker) == null ? void 0 : _a4.isWaitingToRun()) && peek$(ctx, "isFollowingEnd");
+       if (shouldMaintainEnd) {
+         const endOffset = getScrollRangeEnd(ctx);
+@@ -2021,7 +2052,45 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         maybeApplyPredictedNativeMVCPAdjust(ctx);
+         return;
+       }
+-      if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
++      // T3 patch: prepending rows while animated end-following is active shifts scroll
++      // instantaneously by the prepended height instead of jumping to the top and smooth-scrolling back.
++      let prependShift = 0;
++      if (prependAnchorId !== void 0 && prependAnchorPrevPosition !== void 0 && follow && follow.animated && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        const nextFirstIndex = indexByKey.get(prependAnchorId);
++        const nextFirstPosition = nextFirstIndex !== void 0 ? positions[nextFirstIndex] : void 0;
++        if (nextFirstPosition !== void 0) {
++          prependShift = nextFirstPosition - prependAnchorPrevPosition;
++        }
++      }
++      if (Math.abs(prependShift) > MVCP_POSITION_EPSILON) {
++        const hadAnimatedEndScroll = !!(state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated);
++        const baseScroll = Platform.OS === "web" ? getObservedScrollOffset(ctx, state.scroll) : state.scroll;
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (hadAnimatedEndScroll && Platform.OS === "web") {
++            state.scroll = baseScroll;
++            stopScrollAnimation(ctx, baseScroll);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++        const minOffset = 0 - getContentInsetTop(ctx);
++        const endOffset = getScrollRangeEnd(ctx);
++        const targetScroll = Math.max(minOffset, Math.min(baseScroll + prependShift, endOffset));
++        const clampedShift = targetScroll - baseScroll;
++        if (Math.abs(clampedShift) > MVCP_POSITION_EPSILON) {
++          requestAdjust(ctx, clampedShift, "data");
++        }
++        if (endOffset - targetScroll <= EDGE_POSITION_EPSILON) {
++          state.skipNextAnimatedMaintainAtEnd = true;
++        }
++      } else if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
+         const shouldSkipAdjustForMaintainedEnd = (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") && peek$(ctx, "isWithinMaintainScrollAtEndThreshold") || // Web following retains ownership between animation requests, even when
+         // streaming growth moves the end beyond the threshold before the next frame.
+         isWeb && ((_b2 = props.maintainScrollAtEnd) == null ? void 0 : _b2.animated) && (state.pendingMaintainScrollAtEnd || (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" && props.maintainScrollAtEnd.onItemLayout)) && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !((_c2 = ctx.scrollRequestTracker) == null ? void 0 : _c2.isWaitingToRun());
+@@ -2431,6 +2500,20 @@ function doMaintainScrollAtEnd(ctx, options) {
+   if (contentSize < state.scrollLength) {
+     state.scroll = clampScrollOffset(ctx, 0);
+   }
++  if (!maintainScrollAtEnd.animated && (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated")) {
++    state.maintainingScrollAtEnd = void 0;
++    state.scheduledWork.cancel("maintainScrollAtEnd");
++  }
++  if (state.skipNextAnimatedMaintainAtEnd) {
++    state.skipNextAnimatedMaintainAtEnd = false;
++    if (maintainScrollAtEnd.animated && !state.scrollingTo && !state.pendingScrollResolve && !state.pendingMaintainScrollAtEnd) {
++      const endOffset = getScrollRangeEnd(ctx, contentSize);
++      if (endOffset - state.scroll <= EDGE_POSITION_EPSILON && (Platform.OS !== "web" || endOffset - getObservedScrollOffset(ctx) <= EDGE_POSITION_EPSILON)) {
++        finishMaintainScrollAtEnd(ctx);
++        return false;
++      }
++    }
++  }
+   if (!state.maintainingScrollAtEnd || immediate && (state.maintainingScrollAtEnd === "pending-instant" || state.maintainingScrollAtEnd === "instant")) {
+     const pendingState = maintainScrollAtEnd.animated ? "pending-animated" : "pending-instant";
+     const activeState = maintainScrollAtEnd.animated ? "animated" : "instant";
+@@ -2446,13 +2529,17 @@ function doMaintainScrollAtEnd(ctx, options) {
+       } else if (state.scrollingTo || state.pendingScrollResolve) {
+         state.pendingMaintainScrollAtEnd = true;
+         state.maintainingScrollAtEnd = void 0;
++      } else if (!state.props.maintainScrollAtEnd) {
++        finishMaintainScrollAtEnd(ctx);
+       } else {
+-        state.maintainingScrollAtEnd = activeState;
++        const liveAnimated = !!state.props.maintainScrollAtEnd.animated;
++        const liveActiveState = liveAnimated ? "animated" : "instant";
++        state.maintainingScrollAtEnd = liveActiveState;
+         const scrollPromise = getScrollRequestTracker(ctx).runNowIfIdle(
+-          () => ctx.scrollToEnd({ animated: maintainScrollAtEnd.animated })
++          () => ctx.scrollToEnd({ animated: liveAnimated })
+         );
+         void scrollPromise.then(() => {
+-          if (state.maintainingScrollAtEnd === activeState && !state.scrollingTo && !state.pendingScrollResolve) {
++          if (state.maintainingScrollAtEnd === liveActiveState && !state.scrollingTo && !state.pendingScrollResolve) {
+             if (state.pendingMaintainScrollAtEnd) {
+               state.maintainingScrollAtEnd = void 0;
+               doMaintainScrollAtEnd(ctx);
+@@ -7465,6 +7552,10 @@ function handleLayout(ctx, layoutParam, setCanRender) {
      if (state) {
        const crossAxisPadding = state.props.horizontal ? (state.props.stylePaddingTop || 0) + (state.props.stylePaddingBottom || 0) : (state.props.stylePaddingLeft || 0) + (state.props.stylePaddingRight || 0);
        state.needsOtherAxisSize = otherAxisSize - crossAxisPadding < 10;
@@ -60,7 +326,7 @@ index 8aae009e1fcd890150e5f216c488ef8ee1747940..ab32020e23a18cddeb06730786cd6d4a
      }
      if (IS_DEV && measuredLength === 0) {
        warnDevOnce(
-@@ -8267,7 +8272,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+@@ -8267,7 +8358,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
        contentLength: getContentSize(ctx),
        data: state.props.data,
        dataKey: state.props.dataKey,
@@ -73,10 +339,143 @@ index 8aae009e1fcd890150e5f216c488ef8ee1747940..ab32020e23a18cddeb06730786cd6d4a
          var _a3;
          return (_a3 = ctx.viewRefs.get(findContainerId(ctx, getId(state, index)))) == null ? void 0 : _a3.current;
 diff --git a/react-native.web.js b/react-native.web.js
-index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..43db6848f3303fe6628e2402ce6d7df6c1b06c53 100644
+index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..8da15d90f9ac1f0088f52862a6a58f9a04a94571 100644
 --- a/react-native.web.js
 +++ b/react-native.web.js
-@@ -9024,7 +9024,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+@@ -1834,6 +1834,16 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+   const prevScroll = state.scroll;
+   getContentSize(ctx);
+   if (shouldMVCP) {
++    let prependAnchorId;
++    let prependAnchorPrevPosition;
++    if (dataChanged && state.previousData && state.previousData.length > 0 && state.didContainersLayout && props.keyExtractor) {
++      const prevFirstId = props.keyExtractor(state.previousData[0], 0);
++      const nextFirstIndex = indexByKey.get(prevFirstId);
++      if (previousIndexByKey.get(prevFirstId) === 0 && nextFirstIndex !== void 0 && nextFirstIndex > 0) {
++        prependAnchorId = prevFirstId;
++        prependAnchorPrevPosition = positions[0];
++      }
++    }
+     if (explicitAnchor && scrollTarget === void 0) {
+       targetId = explicitAnchor.key;
+       prevPosition = state.scroll - explicitAnchor.offset;
+@@ -1964,6 +1974,26 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         positionDiff
+       });
+       const follow = state.props.maintainScrollAtEnd;
++      // T3 patch: switching from animated to instant end-following (e.g. during history prepends)
++      // cancels any in-flight/pending animated scrollToEnd so shouldMaintainEnd snaps synchronously.
++      if (follow && !follow.animated && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (Platform.OS === "web") {
++            const observed = getObservedScrollOffset(ctx, state.scroll);
++            state.scroll = observed;
++            stopScrollAnimation(ctx, observed);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++      }
+       const shouldMaintainEnd = follow && !follow.animated && (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" ? follow.onItemLayout : adjustmentSource === "layout" && follow.onLayout) && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.scrollingTo && !((_a4 = ctx.scrollRequestTracker) == null ? void 0 : _a4.isWaitingToRun()) && peek$(ctx, "isFollowingEnd");
+       if (shouldMaintainEnd) {
+         const endOffset = getScrollRangeEnd(ctx);
+@@ -1983,7 +2013,45 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         maybeApplyPredictedNativeMVCPAdjust(ctx);
+         return;
+       }
+-      if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
++      // T3 patch: prepending rows while animated end-following is active shifts scroll
++      // instantaneously by the prepended height instead of jumping to the top and smooth-scrolling back.
++      let prependShift = 0;
++      if (prependAnchorId !== void 0 && prependAnchorPrevPosition !== void 0 && follow && follow.animated && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        const nextFirstIndex = indexByKey.get(prependAnchorId);
++        const nextFirstPosition = nextFirstIndex !== void 0 ? positions[nextFirstIndex] : void 0;
++        if (nextFirstPosition !== void 0) {
++          prependShift = nextFirstPosition - prependAnchorPrevPosition;
++        }
++      }
++      if (Math.abs(prependShift) > MVCP_POSITION_EPSILON) {
++        const hadAnimatedEndScroll = !!(state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated);
++        const baseScroll = Platform.OS === "web" ? getObservedScrollOffset(ctx, state.scroll) : state.scroll;
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (hadAnimatedEndScroll && Platform.OS === "web") {
++            state.scroll = baseScroll;
++            stopScrollAnimation(ctx, baseScroll);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++        const minOffset = 0 - getContentInsetTop(ctx);
++        const endOffset = getScrollRangeEnd(ctx);
++        const targetScroll = Math.max(minOffset, Math.min(baseScroll + prependShift, endOffset));
++        const clampedShift = targetScroll - baseScroll;
++        if (Math.abs(clampedShift) > MVCP_POSITION_EPSILON) {
++          requestAdjust(ctx, clampedShift, "data");
++        }
++        if (endOffset - targetScroll <= EDGE_POSITION_EPSILON) {
++          state.skipNextAnimatedMaintainAtEnd = true;
++        }
++      } else if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
+         const shouldSkipAdjustForMaintainedEnd = (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") && peek$(ctx, "isWithinMaintainScrollAtEndThreshold") || // Web following retains ownership between animation requests, even when
+         // streaming growth moves the end beyond the threshold before the next frame.
+         ((_b2 = props.maintainScrollAtEnd) == null ? void 0 : _b2.animated) && (state.pendingMaintainScrollAtEnd || (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" && props.maintainScrollAtEnd.onItemLayout)) && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !((_c2 = ctx.scrollRequestTracker) == null ? void 0 : _c2.isWaitingToRun());
+@@ -2396,6 +2464,20 @@ function doMaintainScrollAtEnd(ctx, options) {
+   if (contentSize < state.scrollLength) {
+     state.scroll = clampScrollOffset(ctx, 0);
+   }
++  if (!maintainScrollAtEnd.animated && (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated")) {
++    state.maintainingScrollAtEnd = void 0;
++    state.scheduledWork.cancel("maintainScrollAtEnd");
++  }
++  if (state.skipNextAnimatedMaintainAtEnd) {
++    state.skipNextAnimatedMaintainAtEnd = false;
++    if (maintainScrollAtEnd.animated && !state.scrollingTo && !state.pendingScrollResolve && !state.pendingMaintainScrollAtEnd) {
++      const endOffset = getScrollRangeEnd(ctx, contentSize);
++      if (endOffset - state.scroll <= EDGE_POSITION_EPSILON && (Platform.OS !== "web" || endOffset - getObservedScrollOffset(ctx) <= EDGE_POSITION_EPSILON)) {
++        finishMaintainScrollAtEnd(ctx);
++        return false;
++      }
++    }
++  }
+   if (!state.maintainingScrollAtEnd || immediate && (state.maintainingScrollAtEnd === "pending-instant" || state.maintainingScrollAtEnd === "instant")) {
+     const pendingState = maintainScrollAtEnd.animated ? "pending-animated" : "pending-instant";
+     const activeState = maintainScrollAtEnd.animated ? "animated" : "instant";
+@@ -2411,13 +2493,17 @@ function doMaintainScrollAtEnd(ctx, options) {
+       } else if (state.scrollingTo || state.pendingScrollResolve) {
+         state.pendingMaintainScrollAtEnd = true;
+         state.maintainingScrollAtEnd = void 0;
++      } else if (!state.props.maintainScrollAtEnd) {
++        finishMaintainScrollAtEnd(ctx);
+       } else {
+-        state.maintainingScrollAtEnd = activeState;
++        const liveAnimated = !!state.props.maintainScrollAtEnd.animated;
++        const liveActiveState = liveAnimated ? "animated" : "instant";
++        state.maintainingScrollAtEnd = liveActiveState;
+         const scrollPromise = getScrollRequestTracker(ctx).runNowIfIdle(
+-          () => ctx.scrollToEnd({ animated: maintainScrollAtEnd.animated })
++          () => ctx.scrollToEnd({ animated: liveAnimated })
+         );
+         void scrollPromise.then(() => {
+-          if (state.maintainingScrollAtEnd === activeState && !state.scrollingTo && !state.pendingScrollResolve) {
++          if (state.maintainingScrollAtEnd === liveActiveState && !state.scrollingTo && !state.pendingScrollResolve) {
+             if (state.pendingMaintainScrollAtEnd) {
+               state.maintainingScrollAtEnd = void 0;
+               doMaintainScrollAtEnd(ctx);
+@@ -9024,7 +9110,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
        contentLength: getContentSize(ctx),
        data: state.props.data,
        dataKey: state.props.dataKey,
@@ -89,10 +488,143 @@ index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..43db6848f3303fe6628e2402ce6d7df6
          var _a3;
          return (_a3 = ctx.viewRefs.get(findContainerId(ctx, getId(state, index)))) == null ? void 0 : _a3.current;
 diff --git a/react-native.web.mjs b/react-native.web.mjs
-index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..590710611f4ceb3b77d84883d2ac196adb3ba5c0 100644
+index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..06f3aa4868e14f52dd737bfde458c7d9e703f59e 100644
 --- a/react-native.web.mjs
 +++ b/react-native.web.mjs
-@@ -9003,7 +9003,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+@@ -1813,6 +1813,16 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+   const prevScroll = state.scroll;
+   getContentSize(ctx);
+   if (shouldMVCP) {
++    let prependAnchorId;
++    let prependAnchorPrevPosition;
++    if (dataChanged && state.previousData && state.previousData.length > 0 && state.didContainersLayout && props.keyExtractor) {
++      const prevFirstId = props.keyExtractor(state.previousData[0], 0);
++      const nextFirstIndex = indexByKey.get(prevFirstId);
++      if (previousIndexByKey.get(prevFirstId) === 0 && nextFirstIndex !== void 0 && nextFirstIndex > 0) {
++        prependAnchorId = prevFirstId;
++        prependAnchorPrevPosition = positions[0];
++      }
++    }
+     if (explicitAnchor && scrollTarget === void 0) {
+       targetId = explicitAnchor.key;
+       prevPosition = state.scroll - explicitAnchor.offset;
+@@ -1943,6 +1953,26 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         positionDiff
+       });
+       const follow = state.props.maintainScrollAtEnd;
++      // T3 patch: switching from animated to instant end-following (e.g. during history prepends)
++      // cancels any in-flight/pending animated scrollToEnd so shouldMaintainEnd snaps synchronously.
++      if (follow && !follow.animated && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (Platform.OS === "web") {
++            const observed = getObservedScrollOffset(ctx, state.scroll);
++            state.scroll = observed;
++            stopScrollAnimation(ctx, observed);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++      }
+       const shouldMaintainEnd = follow && !follow.animated && (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" ? follow.onItemLayout : adjustmentSource === "layout" && follow.onLayout) && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.scrollingTo && !((_a4 = ctx.scrollRequestTracker) == null ? void 0 : _a4.isWaitingToRun()) && peek$(ctx, "isFollowingEnd");
+       if (shouldMaintainEnd) {
+         const endOffset = getScrollRangeEnd(ctx);
+@@ -1962,7 +1992,45 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         maybeApplyPredictedNativeMVCPAdjust(ctx);
+         return;
+       }
+-      if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
++      // T3 patch: prepending rows while animated end-following is active shifts scroll
++      // instantaneously by the prepended height instead of jumping to the top and smooth-scrolling back.
++      let prependShift = 0;
++      if (prependAnchorId !== void 0 && prependAnchorPrevPosition !== void 0 && follow && follow.animated && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        const nextFirstIndex = indexByKey.get(prependAnchorId);
++        const nextFirstPosition = nextFirstIndex !== void 0 ? positions[nextFirstIndex] : void 0;
++        if (nextFirstPosition !== void 0) {
++          prependShift = nextFirstPosition - prependAnchorPrevPosition;
++        }
++      }
++      if (Math.abs(prependShift) > MVCP_POSITION_EPSILON) {
++        const hadAnimatedEndScroll = !!(state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated);
++        const baseScroll = Platform.OS === "web" ? getObservedScrollOffset(ctx, state.scroll) : state.scroll;
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (hadAnimatedEndScroll && Platform.OS === "web") {
++            state.scroll = baseScroll;
++            stopScrollAnimation(ctx, baseScroll);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++        const minOffset = 0 - getContentInsetTop(ctx);
++        const endOffset = getScrollRangeEnd(ctx);
++        const targetScroll = Math.max(minOffset, Math.min(baseScroll + prependShift, endOffset));
++        const clampedShift = targetScroll - baseScroll;
++        if (Math.abs(clampedShift) > MVCP_POSITION_EPSILON) {
++          requestAdjust(ctx, clampedShift, "data");
++        }
++        if (endOffset - targetScroll <= EDGE_POSITION_EPSILON) {
++          state.skipNextAnimatedMaintainAtEnd = true;
++        }
++      } else if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
+         const shouldSkipAdjustForMaintainedEnd = (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") && peek$(ctx, "isWithinMaintainScrollAtEndThreshold") || // Web following retains ownership between animation requests, even when
+         // streaming growth moves the end beyond the threshold before the next frame.
+         ((_b2 = props.maintainScrollAtEnd) == null ? void 0 : _b2.animated) && (state.pendingMaintainScrollAtEnd || (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" && props.maintainScrollAtEnd.onItemLayout)) && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !((_c2 = ctx.scrollRequestTracker) == null ? void 0 : _c2.isWaitingToRun());
+@@ -2375,6 +2443,20 @@ function doMaintainScrollAtEnd(ctx, options) {
+   if (contentSize < state.scrollLength) {
+     state.scroll = clampScrollOffset(ctx, 0);
+   }
++  if (!maintainScrollAtEnd.animated && (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated")) {
++    state.maintainingScrollAtEnd = void 0;
++    state.scheduledWork.cancel("maintainScrollAtEnd");
++  }
++  if (state.skipNextAnimatedMaintainAtEnd) {
++    state.skipNextAnimatedMaintainAtEnd = false;
++    if (maintainScrollAtEnd.animated && !state.scrollingTo && !state.pendingScrollResolve && !state.pendingMaintainScrollAtEnd) {
++      const endOffset = getScrollRangeEnd(ctx, contentSize);
++      if (endOffset - state.scroll <= EDGE_POSITION_EPSILON && (Platform.OS !== "web" || endOffset - getObservedScrollOffset(ctx) <= EDGE_POSITION_EPSILON)) {
++        finishMaintainScrollAtEnd(ctx);
++        return false;
++      }
++    }
++  }
+   if (!state.maintainingScrollAtEnd || immediate && (state.maintainingScrollAtEnd === "pending-instant" || state.maintainingScrollAtEnd === "instant")) {
+     const pendingState = maintainScrollAtEnd.animated ? "pending-animated" : "pending-instant";
+     const activeState = maintainScrollAtEnd.animated ? "animated" : "instant";
+@@ -2390,13 +2472,17 @@ function doMaintainScrollAtEnd(ctx, options) {
+       } else if (state.scrollingTo || state.pendingScrollResolve) {
+         state.pendingMaintainScrollAtEnd = true;
+         state.maintainingScrollAtEnd = void 0;
++      } else if (!state.props.maintainScrollAtEnd) {
++        finishMaintainScrollAtEnd(ctx);
+       } else {
+-        state.maintainingScrollAtEnd = activeState;
++        const liveAnimated = !!state.props.maintainScrollAtEnd.animated;
++        const liveActiveState = liveAnimated ? "animated" : "instant";
++        state.maintainingScrollAtEnd = liveActiveState;
+         const scrollPromise = getScrollRequestTracker(ctx).runNowIfIdle(
+-          () => ctx.scrollToEnd({ animated: maintainScrollAtEnd.animated })
++          () => ctx.scrollToEnd({ animated: liveAnimated })
+         );
+         void scrollPromise.then(() => {
+-          if (state.maintainingScrollAtEnd === activeState && !state.scrollingTo && !state.pendingScrollResolve) {
++          if (state.maintainingScrollAtEnd === liveActiveState && !state.scrollingTo && !state.pendingScrollResolve) {
+             if (state.pendingMaintainScrollAtEnd) {
+               state.maintainingScrollAtEnd = void 0;
+               doMaintainScrollAtEnd(ctx);
+@@ -9003,7 +9089,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
        contentLength: getContentSize(ctx),
        data: state.props.data,
        dataKey: state.props.dataKey,
@@ -105,10 +637,143 @@ index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..590710611f4ceb3b77d84883d2ac196a
          var _a3;
          return (_a3 = ctx.viewRefs.get(findContainerId(ctx, getId(state, index)))) == null ? void 0 : _a3.current;
 diff --git a/react.js b/react.js
-index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..05a943fa9e56cfcdfbba8e89fc37ee5981322d28 100644
+index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..c1bcd9ce8141338e33a0d3b426e105c735c3fa94 100644
 --- a/react.js
 +++ b/react.js
-@@ -6415,7 +6415,8 @@ function useOnLayoutSync({
+@@ -1834,6 +1834,16 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+   const prevScroll = state.scroll;
+   getContentSize(ctx);
+   if (shouldMVCP) {
++    let prependAnchorId;
++    let prependAnchorPrevPosition;
++    if (dataChanged && state.previousData && state.previousData.length > 0 && state.didContainersLayout && props.keyExtractor) {
++      const prevFirstId = props.keyExtractor(state.previousData[0], 0);
++      const nextFirstIndex = indexByKey.get(prevFirstId);
++      if (previousIndexByKey.get(prevFirstId) === 0 && nextFirstIndex !== void 0 && nextFirstIndex > 0) {
++        prependAnchorId = prevFirstId;
++        prependAnchorPrevPosition = positions[0];
++      }
++    }
+     if (explicitAnchor && scrollTarget === void 0) {
+       targetId = explicitAnchor.key;
+       prevPosition = state.scroll - explicitAnchor.offset;
+@@ -1964,6 +1974,26 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         positionDiff
+       });
+       const follow = state.props.maintainScrollAtEnd;
++      // T3 patch: switching from animated to instant end-following (e.g. during history prepends)
++      // cancels any in-flight/pending animated scrollToEnd so shouldMaintainEnd snaps synchronously.
++      if (follow && !follow.animated && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (Platform.OS === "web") {
++            const observed = getObservedScrollOffset(ctx, state.scroll);
++            state.scroll = observed;
++            stopScrollAnimation(ctx, observed);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++      }
+       const shouldMaintainEnd = follow && !follow.animated && (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" ? follow.onItemLayout : adjustmentSource === "layout" && follow.onLayout) && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.scrollingTo && !((_a4 = ctx.scrollRequestTracker) == null ? void 0 : _a4.isWaitingToRun()) && peek$(ctx, "isFollowingEnd");
+       if (shouldMaintainEnd) {
+         const endOffset = getScrollRangeEnd(ctx);
+@@ -1983,7 +2013,45 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         maybeApplyPredictedNativeMVCPAdjust(ctx);
+         return;
+       }
+-      if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
++      // T3 patch: prepending rows while animated end-following is active shifts scroll
++      // instantaneously by the prepended height instead of jumping to the top and smooth-scrolling back.
++      let prependShift = 0;
++      if (prependAnchorId !== void 0 && prependAnchorPrevPosition !== void 0 && follow && follow.animated && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        const nextFirstIndex = indexByKey.get(prependAnchorId);
++        const nextFirstPosition = nextFirstIndex !== void 0 ? positions[nextFirstIndex] : void 0;
++        if (nextFirstPosition !== void 0) {
++          prependShift = nextFirstPosition - prependAnchorPrevPosition;
++        }
++      }
++      if (Math.abs(prependShift) > MVCP_POSITION_EPSILON) {
++        const hadAnimatedEndScroll = !!(state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated);
++        const baseScroll = Platform.OS === "web" ? getObservedScrollOffset(ctx, state.scroll) : state.scroll;
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (hadAnimatedEndScroll && Platform.OS === "web") {
++            state.scroll = baseScroll;
++            stopScrollAnimation(ctx, baseScroll);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++        const minOffset = 0 - getContentInsetTop(ctx);
++        const endOffset = getScrollRangeEnd(ctx);
++        const targetScroll = Math.max(minOffset, Math.min(baseScroll + prependShift, endOffset));
++        const clampedShift = targetScroll - baseScroll;
++        if (Math.abs(clampedShift) > MVCP_POSITION_EPSILON) {
++          requestAdjust(ctx, clampedShift, "data");
++        }
++        if (endOffset - targetScroll <= EDGE_POSITION_EPSILON) {
++          state.skipNextAnimatedMaintainAtEnd = true;
++        }
++      } else if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
+         const shouldSkipAdjustForMaintainedEnd = (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") && peek$(ctx, "isWithinMaintainScrollAtEndThreshold") || // Web following retains ownership between animation requests, even when
+         // streaming growth moves the end beyond the threshold before the next frame.
+         ((_b2 = props.maintainScrollAtEnd) == null ? void 0 : _b2.animated) && (state.pendingMaintainScrollAtEnd || (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" && props.maintainScrollAtEnd.onItemLayout)) && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !((_c2 = ctx.scrollRequestTracker) == null ? void 0 : _c2.isWaitingToRun());
+@@ -2396,6 +2464,20 @@ function doMaintainScrollAtEnd(ctx, options) {
+   if (contentSize < state.scrollLength) {
+     state.scroll = clampScrollOffset(ctx, 0);
+   }
++  if (!maintainScrollAtEnd.animated && (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated")) {
++    state.maintainingScrollAtEnd = void 0;
++    state.scheduledWork.cancel("maintainScrollAtEnd");
++  }
++  if (state.skipNextAnimatedMaintainAtEnd) {
++    state.skipNextAnimatedMaintainAtEnd = false;
++    if (maintainScrollAtEnd.animated && !state.scrollingTo && !state.pendingScrollResolve && !state.pendingMaintainScrollAtEnd) {
++      const endOffset = getScrollRangeEnd(ctx, contentSize);
++      if (endOffset - state.scroll <= EDGE_POSITION_EPSILON && (Platform.OS !== "web" || endOffset - getObservedScrollOffset(ctx) <= EDGE_POSITION_EPSILON)) {
++        finishMaintainScrollAtEnd(ctx);
++        return false;
++      }
++    }
++  }
+   if (!state.maintainingScrollAtEnd || immediate && (state.maintainingScrollAtEnd === "pending-instant" || state.maintainingScrollAtEnd === "instant")) {
+     const pendingState = maintainScrollAtEnd.animated ? "pending-animated" : "pending-instant";
+     const activeState = maintainScrollAtEnd.animated ? "animated" : "instant";
+@@ -2411,13 +2493,17 @@ function doMaintainScrollAtEnd(ctx, options) {
+       } else if (state.scrollingTo || state.pendingScrollResolve) {
+         state.pendingMaintainScrollAtEnd = true;
+         state.maintainingScrollAtEnd = void 0;
++      } else if (!state.props.maintainScrollAtEnd) {
++        finishMaintainScrollAtEnd(ctx);
+       } else {
+-        state.maintainingScrollAtEnd = activeState;
++        const liveAnimated = !!state.props.maintainScrollAtEnd.animated;
++        const liveActiveState = liveAnimated ? "animated" : "instant";
++        state.maintainingScrollAtEnd = liveActiveState;
+         const scrollPromise = getScrollRequestTracker(ctx).runNowIfIdle(
+-          () => ctx.scrollToEnd({ animated: maintainScrollAtEnd.animated })
++          () => ctx.scrollToEnd({ animated: liveAnimated })
+         );
+         void scrollPromise.then(() => {
+-          if (state.maintainingScrollAtEnd === activeState && !state.scrollingTo && !state.pendingScrollResolve) {
++          if (state.maintainingScrollAtEnd === liveActiveState && !state.scrollingTo && !state.pendingScrollResolve) {
+             if (state.pendingMaintainScrollAtEnd) {
+               state.maintainingScrollAtEnd = void 0;
+               doMaintainScrollAtEnd(ctx);
+@@ -6415,7 +6501,8 @@ function useOnLayoutSync({
    onLayoutProp,
    onLayoutChange,
    webLayoutResync,
@@ -118,7 +783,7 @@ index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..05a943fa9e56cfcdfbba8e89fc37ee59
  }, deps) {
    const callbacks = useLatestRef({ onLayoutChange, onLayoutProp, webLayoutResync });
    const onExternalLayout = React3.useCallback(
-@@ -6448,7 +6449,7 @@ function useOnLayoutSync({
+@@ -6448,7 +6535,7 @@ function useOnLayoutSync({
        emit(toLayout(rect), true);
        prevRect = rect;
      }
@@ -127,7 +792,7 @@ index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..05a943fa9e56cfcdfbba8e89fc37ee59
        var _a4, _b2, _c;
        const target = entry.target instanceof HTMLElement ? entry.target : void 0;
        const borderBoxSize = Array.isArray(entry.borderBoxSize) ? entry.borderBoxSize[0] : entry.borderBoxSize;
-@@ -6466,7 +6467,30 @@ function useOnLayoutSync({
+@@ -6466,7 +6553,30 @@ function useOnLayoutSync({
          emit(toLayout(rectObserved), false);
        }
      });
@@ -159,7 +824,7 @@ index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..05a943fa9e56cfcdfbba8e89fc37ee59
    return webExternalScroll ? { onLayout: onExternalLayout } : {};
  }
  function toLayout(rect) {
-@@ -7842,10 +7866,10 @@ function useStableRenderComponent(renderComponent, mapProps) {
+@@ -7842,10 +7952,10 @@ function useStableRenderComponent(renderComponent, mapProps) {
      [mapPropsRef, renderComponentRef]
    );
  }
@@ -172,7 +837,7 @@ index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..05a943fa9e56cfcdfbba8e89fc37ee59
    return /* @__PURE__ */ React3__namespace.createElement("div", { ...rest, ref }, children);
  };
  var subscribeScreenReader = () => () => {
-@@ -7922,6 +7946,16 @@ var ListComponent = typedMemo(function ListComponent2({
+@@ -7922,6 +8032,16 @@ var ListComponent = typedMemo(function ListComponent2({
    );
    const ScrollComponent = renderScrollComponent ? CustomScrollComponent : ListComponentScrollView;
    const SnapOrScroll = snapToIndices ? SnapWrapper : ScrollComponent;
@@ -189,7 +854,7 @@ index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..05a943fa9e56cfcdfbba8e89fc37ee59
    const updateFooterSize = React3.useCallback(
      (size, afterSizeUpdate) => {
        var _a4;
-@@ -7976,7 +8010,7 @@ var ListComponent = typedMemo(function ListComponent2({
+@@ -7976,7 +8096,7 @@ var ListComponent = typedMemo(function ListComponent2({
      },
      [horizontal, onLayoutFooter, updateFooterSize]
    );
@@ -198,7 +863,7 @@ index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..05a943fa9e56cfcdfbba8e89fc37ee59
    const renderRows = canRender && !ListEmptyComponent;
    const extentFooter = void 0;
    return /* @__PURE__ */ React3__namespace.createElement(
-@@ -8000,7 +8034,7 @@ var ListComponent = typedMemo(function ListComponent2({
+@@ -8000,7 +8120,7 @@ var ListComponent = typedMemo(function ListComponent2({
        style: autoOtherAxisStyle ? [autoOtherAxisStyle, style] : style
      },
      Platform.OS !== "web",
@@ -207,7 +872,7 @@ index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..05a943fa9e56cfcdfbba8e89fc37ee59
      ListEmptyComponent && getComponent(ListEmptyComponent),
      shouldRenderAlignItemsAtEndSpacer && /* @__PURE__ */ React3__namespace.createElement(AlignItemsAtEndSpacer, { horizontal }),
      (renderRows || extentFooter) && /* @__PURE__ */ React3__namespace.createElement(
-@@ -8909,7 +8943,12 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+@@ -8909,7 +9029,12 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
          runScrollRequest(
            pendingScroll.token,
            state.pendingScrollResolve,
@@ -221,7 +886,7 @@ index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..05a943fa9e56cfcdfbba8e89fc37ee59
            () => isScrollToIndexReady(state.props.data.length - 1, true)
          );
        }
-@@ -9024,7 +9063,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+@@ -9024,7 +9149,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
        contentLength: getContentSize(ctx),
        data: state.props.data,
        dataKey: state.props.dataKey,
@@ -234,10 +899,143 @@ index ca0217afce6086dcd0bb6d50492abd7a624cd2ae..05a943fa9e56cfcdfbba8e89fc37ee59
          var _a3;
          return (_a3 = ctx.viewRefs.get(findContainerId(ctx, getId(state, index)))) == null ? void 0 : _a3.current;
 diff --git a/react.mjs b/react.mjs
-index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..a1c3fac58ca702836252bf774e8ccc533c597599 100644
+index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..a6a3e1d5cb7ef9ce0735574a3efe806edd76e19c 100644
 --- a/react.mjs
 +++ b/react.mjs
-@@ -6394,7 +6394,8 @@ function useOnLayoutSync({
+@@ -1813,6 +1813,16 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+   const prevScroll = state.scroll;
+   getContentSize(ctx);
+   if (shouldMVCP) {
++    let prependAnchorId;
++    let prependAnchorPrevPosition;
++    if (dataChanged && state.previousData && state.previousData.length > 0 && state.didContainersLayout && props.keyExtractor) {
++      const prevFirstId = props.keyExtractor(state.previousData[0], 0);
++      const nextFirstIndex = indexByKey.get(prevFirstId);
++      if (previousIndexByKey.get(prevFirstId) === 0 && nextFirstIndex !== void 0 && nextFirstIndex > 0) {
++        prependAnchorId = prevFirstId;
++        prependAnchorPrevPosition = positions[0];
++      }
++    }
+     if (explicitAnchor && scrollTarget === void 0) {
+       targetId = explicitAnchor.key;
+       prevPosition = state.scroll - explicitAnchor.offset;
+@@ -1943,6 +1953,26 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         positionDiff
+       });
+       const follow = state.props.maintainScrollAtEnd;
++      // T3 patch: switching from animated to instant end-following (e.g. during history prepends)
++      // cancels any in-flight/pending animated scrollToEnd so shouldMaintainEnd snaps synchronously.
++      if (follow && !follow.animated && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (Platform.OS === "web") {
++            const observed = getObservedScrollOffset(ctx, state.scroll);
++            state.scroll = observed;
++            stopScrollAnimation(ctx, observed);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++      }
+       const shouldMaintainEnd = follow && !follow.animated && (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" ? follow.onItemLayout : adjustmentSource === "layout" && follow.onLayout) && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.scrollingTo && !((_a4 = ctx.scrollRequestTracker) == null ? void 0 : _a4.isWaitingToRun()) && peek$(ctx, "isFollowingEnd");
+       if (shouldMaintainEnd) {
+         const endOffset = getScrollRangeEnd(ctx);
+@@ -1962,7 +1992,45 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         maybeApplyPredictedNativeMVCPAdjust(ctx);
+         return;
+       }
+-      if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
++      // T3 patch: prepending rows while animated end-following is active shifts scroll
++      // instantaneously by the prepended height instead of jumping to the top and smooth-scrolling back.
++      let prependShift = 0;
++      if (prependAnchorId !== void 0 && prependAnchorPrevPosition !== void 0 && follow && follow.animated && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !(ctx.scrollRequestTracker && ctx.scrollRequestTracker.isWaitingToRun())) {
++        const nextFirstIndex = indexByKey.get(prependAnchorId);
++        const nextFirstPosition = nextFirstIndex !== void 0 ? positions[nextFirstIndex] : void 0;
++        if (nextFirstPosition !== void 0) {
++          prependShift = nextFirstPosition - prependAnchorPrevPosition;
++        }
++      }
++      if (Math.abs(prependShift) > MVCP_POSITION_EPSILON) {
++        const hadAnimatedEndScroll = !!(state.scrollingTo && state.scrollingTo.isScrollToEnd && state.scrollingTo.animated);
++        const baseScroll = Platform.OS === "web" ? getObservedScrollOffset(ctx, state.scroll) : state.scroll;
++        if (state.scrollingTo && state.scrollingTo.isScrollToEnd) {
++          cancelImperativeScroll(state);
++          syncScrollActive(ctx);
++          state.scrollAdjustHandler.pendingAdjust = 0;
++          state.scrollAdjustHandler.supersededAdjust = 0;
++          set$(ctx, "scrollAdjustPending", 0);
++          if (hadAnimatedEndScroll && Platform.OS === "web") {
++            state.scroll = baseScroll;
++            stopScrollAnimation(ctx, baseScroll);
++          }
++        }
++        if (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") {
++          state.maintainingScrollAtEnd = void 0;
++          state.scheduledWork.cancel("maintainScrollAtEnd");
++        }
++        const minOffset = 0 - getContentInsetTop(ctx);
++        const endOffset = getScrollRangeEnd(ctx);
++        const targetScroll = Math.max(minOffset, Math.min(baseScroll + prependShift, endOffset));
++        const clampedShift = targetScroll - baseScroll;
++        if (Math.abs(clampedShift) > MVCP_POSITION_EPSILON) {
++          requestAdjust(ctx, clampedShift, "data");
++        }
++        if (endOffset - targetScroll <= EDGE_POSITION_EPSILON) {
++          state.skipNextAnimatedMaintainAtEnd = true;
++        }
++      } else if (Math.abs(positionDiff) > MVCP_POSITION_EPSILON) {
+         const shouldSkipAdjustForMaintainedEnd = (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated") && peek$(ctx, "isWithinMaintainScrollAtEndThreshold") || // Web following retains ownership between animation requests, even when
+         // streaming growth moves the end beyond the threshold before the next frame.
+         ((_b2 = props.maintainScrollAtEnd) == null ? void 0 : _b2.animated) && (state.pendingMaintainScrollAtEnd || (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" && props.maintainScrollAtEnd.onItemLayout)) && state.didFinishInitialScroll && !state.endFollowInterrupted && peek$(ctx, "isFollowingEnd") && (!state.scrollingTo || state.scrollingTo.isScrollToEnd) && !((_c2 = ctx.scrollRequestTracker) == null ? void 0 : _c2.isWaitingToRun());
+@@ -2375,6 +2443,20 @@ function doMaintainScrollAtEnd(ctx, options) {
+   if (contentSize < state.scrollLength) {
+     state.scroll = clampScrollOffset(ctx, 0);
+   }
++  if (!maintainScrollAtEnd.animated && (state.maintainingScrollAtEnd === "pending-animated" || state.maintainingScrollAtEnd === "animated")) {
++    state.maintainingScrollAtEnd = void 0;
++    state.scheduledWork.cancel("maintainScrollAtEnd");
++  }
++  if (state.skipNextAnimatedMaintainAtEnd) {
++    state.skipNextAnimatedMaintainAtEnd = false;
++    if (maintainScrollAtEnd.animated && !state.scrollingTo && !state.pendingScrollResolve && !state.pendingMaintainScrollAtEnd) {
++      const endOffset = getScrollRangeEnd(ctx, contentSize);
++      if (endOffset - state.scroll <= EDGE_POSITION_EPSILON && (Platform.OS !== "web" || endOffset - getObservedScrollOffset(ctx) <= EDGE_POSITION_EPSILON)) {
++        finishMaintainScrollAtEnd(ctx);
++        return false;
++      }
++    }
++  }
+   if (!state.maintainingScrollAtEnd || immediate && (state.maintainingScrollAtEnd === "pending-instant" || state.maintainingScrollAtEnd === "instant")) {
+     const pendingState = maintainScrollAtEnd.animated ? "pending-animated" : "pending-instant";
+     const activeState = maintainScrollAtEnd.animated ? "animated" : "instant";
+@@ -2390,13 +2472,17 @@ function doMaintainScrollAtEnd(ctx, options) {
+       } else if (state.scrollingTo || state.pendingScrollResolve) {
+         state.pendingMaintainScrollAtEnd = true;
+         state.maintainingScrollAtEnd = void 0;
++      } else if (!state.props.maintainScrollAtEnd) {
++        finishMaintainScrollAtEnd(ctx);
+       } else {
+-        state.maintainingScrollAtEnd = activeState;
++        const liveAnimated = !!state.props.maintainScrollAtEnd.animated;
++        const liveActiveState = liveAnimated ? "animated" : "instant";
++        state.maintainingScrollAtEnd = liveActiveState;
+         const scrollPromise = getScrollRequestTracker(ctx).runNowIfIdle(
+-          () => ctx.scrollToEnd({ animated: maintainScrollAtEnd.animated })
++          () => ctx.scrollToEnd({ animated: liveAnimated })
+         );
+         void scrollPromise.then(() => {
+-          if (state.maintainingScrollAtEnd === activeState && !state.scrollingTo && !state.pendingScrollResolve) {
++          if (state.maintainingScrollAtEnd === liveActiveState && !state.scrollingTo && !state.pendingScrollResolve) {
+             if (state.pendingMaintainScrollAtEnd) {
+               state.maintainingScrollAtEnd = void 0;
+               doMaintainScrollAtEnd(ctx);
+@@ -6394,7 +6480,8 @@ function useOnLayoutSync({
    onLayoutProp,
    onLayoutChange,
    webLayoutResync,
@@ -247,7 +1045,7 @@ index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..a1c3fac58ca702836252bf774e8ccc53
  }, deps) {
    const callbacks = useLatestRef({ onLayoutChange, onLayoutProp, webLayoutResync });
    const onExternalLayout = useCallback(
-@@ -6427,7 +6428,7 @@ function useOnLayoutSync({
+@@ -6427,7 +6514,7 @@ function useOnLayoutSync({
        emit(toLayout(rect), true);
        prevRect = rect;
      }
@@ -256,7 +1054,7 @@ index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..a1c3fac58ca702836252bf774e8ccc53
        var _a4, _b2, _c;
        const target = entry.target instanceof HTMLElement ? entry.target : void 0;
        const borderBoxSize = Array.isArray(entry.borderBoxSize) ? entry.borderBoxSize[0] : entry.borderBoxSize;
-@@ -6445,7 +6446,30 @@ function useOnLayoutSync({
+@@ -6445,7 +6532,30 @@ function useOnLayoutSync({
          emit(toLayout(rectObserved), false);
        }
      });
@@ -288,7 +1086,7 @@ index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..a1c3fac58ca702836252bf774e8ccc53
    return webExternalScroll ? { onLayout: onExternalLayout } : {};
  }
  function toLayout(rect) {
-@@ -7821,10 +7845,10 @@ function useStableRenderComponent(renderComponent, mapProps) {
+@@ -7821,10 +7931,10 @@ function useStableRenderComponent(renderComponent, mapProps) {
      [mapPropsRef, renderComponentRef]
    );
  }
@@ -301,7 +1099,7 @@ index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..a1c3fac58ca702836252bf774e8ccc53
    return /* @__PURE__ */ React3.createElement("div", { ...rest, ref }, children);
  };
  var subscribeScreenReader = () => () => {
-@@ -7901,6 +7925,16 @@ var ListComponent = typedMemo(function ListComponent2({
+@@ -7901,6 +8011,16 @@ var ListComponent = typedMemo(function ListComponent2({
    );
    const ScrollComponent = renderScrollComponent ? CustomScrollComponent : ListComponentScrollView;
    const SnapOrScroll = snapToIndices ? SnapWrapper : ScrollComponent;
@@ -318,7 +1116,7 @@ index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..a1c3fac58ca702836252bf774e8ccc53
    const updateFooterSize = useCallback(
      (size, afterSizeUpdate) => {
        var _a4;
-@@ -7955,7 +7989,7 @@ var ListComponent = typedMemo(function ListComponent2({
+@@ -7955,7 +8075,7 @@ var ListComponent = typedMemo(function ListComponent2({
      },
      [horizontal, onLayoutFooter, updateFooterSize]
    );
@@ -327,7 +1125,7 @@ index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..a1c3fac58ca702836252bf774e8ccc53
    const renderRows = canRender && !ListEmptyComponent;
    const extentFooter = void 0;
    return /* @__PURE__ */ React3.createElement(
-@@ -7979,7 +8013,7 @@ var ListComponent = typedMemo(function ListComponent2({
+@@ -7979,7 +8099,7 @@ var ListComponent = typedMemo(function ListComponent2({
        style: autoOtherAxisStyle ? [autoOtherAxisStyle, style] : style
      },
      Platform.OS !== "web",
@@ -336,7 +1134,7 @@ index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..a1c3fac58ca702836252bf774e8ccc53
      ListEmptyComponent && getComponent(ListEmptyComponent),
      shouldRenderAlignItemsAtEndSpacer && /* @__PURE__ */ React3.createElement(AlignItemsAtEndSpacer, { horizontal }),
      (renderRows || extentFooter) && /* @__PURE__ */ React3.createElement(
-@@ -8888,7 +8922,12 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+@@ -8888,7 +9008,12 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
          runScrollRequest(
            pendingScroll.token,
            state.pendingScrollResolve,
@@ -350,7 +1148,7 @@ index 801cd3d7ab65c0abe63f7ceedac69a524d283fe8..a1c3fac58ca702836252bf774e8ccc53
            () => isScrollToIndexReady(state.props.data.length - 1, true)
          );
        }
-@@ -9003,7 +9042,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+@@ -9003,7 +9128,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
        contentLength: getContentSize(ctx),
        data: state.props.data,
        dataKey: state.props.dataKey,

@@ -13,6 +13,7 @@ use t3_quic_core::client::{
     QuicRpcStreamOpenRequest, TunnelBulkBatchRequest, TunnelEnsureRequest,
 };
 use t3_quic_core::redundancy::RedundancyMode;
+use t3_quic_core::update_profile::extract_transfer_id_from_map;
 
 struct GlobalMobileState {
     runtime: tokio::runtime::Runtime,
@@ -55,8 +56,29 @@ fn download_file_json_inner(request_json: &str) -> Result<String, String> {
     let st = state()?;
     let req: DirectFileDownloadRequest = serde_json::from_str(request_json)
         .map_err(|e| format!("invalid direct download request: {e}"))?;
-    let res = st.runtime.block_on(st.manager.download_file_to_path(req))?;
-    serde_json::to_string(&res).map_err(|e| format!("serialize error: {e}"))
+    let transfer_id = extract_transfer_id_from_map(&req.headers);
+    match st.runtime.block_on(st.manager.download_file_to_path(req)) {
+        Ok(res) => serde_json::to_string(&res).map_err(|e| format!("serialize error: {e}")),
+        Err(err) => {
+            if let Some(tid) = transfer_id
+                && let Some(profile) = st.manager.peek_transfer_profile(&tid)
+            {
+                return Ok(serde_json::json!({
+                    "error": err,
+                    "transferId": tid,
+                    "profile": profile,
+                })
+                .to_string());
+            }
+            Err(err)
+        }
+    }
+}
+
+fn take_transfer_profile_json_inner(transfer_id: &str) -> Option<String> {
+    let st = state().ok()?;
+    let profile = st.manager.take_transfer_profile(transfer_id)?;
+    serde_json::to_string(&profile).ok()
 }
 
 fn error_json(err: &str) -> String {
@@ -186,6 +208,23 @@ pub extern "C" fn t3_quic_get_download_progress_json(dest_path: *const c_char) -
         return std::ptr::null_mut();
     };
     match get_download_progress_json_inner(text) {
+        Some(json) => CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn t3_quic_take_transfer_profile_json(transfer_id: *const c_char) -> *mut c_char {
+    if transfer_id.is_null() {
+        return std::ptr::null_mut();
+    }
+    let raw = unsafe { CStr::from_ptr(transfer_id) };
+    let Ok(text) = raw.to_str() else {
+        return std::ptr::null_mut();
+    };
+    match take_transfer_profile_json_inner(text) {
         Some(json) => CString::new(json)
             .map(CString::into_raw)
             .unwrap_or(std::ptr::null_mut()),
@@ -430,6 +469,27 @@ pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeG
     };
     let text: String = raw.into();
     match get_download_progress_json_inner(&text) {
+        Some(json) => env
+            .new_string(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeTakeTransferProfile<
+    'local,
+>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    transfer_id: jni::objects::JString<'local>,
+) -> jni::sys::jstring {
+    let Ok(raw) = env.get_string(&transfer_id) else {
+        return std::ptr::null_mut();
+    };
+    let text: String = raw.into();
+    match take_transfer_profile_json_inner(&text) {
         Some(json) => env
             .new_string(json)
             .map(|s| s.into_raw())

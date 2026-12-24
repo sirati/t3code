@@ -87,6 +87,7 @@ export * from "./settingsSecretValue.ts";
 export * from "./clientRpcPermissions.ts";
 
 export * from "./quicTransport.ts";
+export * from "./androidUpdateProfile.ts";
 export * from "./readAloud.ts";
 export * from "./cliproxyAccountAffinity.ts";
 export * from "./turnCompletionVerifier.ts";

@@ -12,6 +12,7 @@ import {
   type CheckedAndroidUpdate,
   checkAndroidSelfUpdate,
   downloadAndroidSelfUpdate,
+  flushPendingAndroidUpdateProfiles,
   getAndroidSelfUpdateConfig,
   getCachedAndroidSelfUpdate,
   installCachedAndroidSelfUpdate,
@@ -572,6 +573,7 @@ export function installAndroidSelfUpdateCoordinator(): () => void {
       const cameOnline = previouslyConnectedCount === 0 && nextCount > 0;
       previouslyConnectedCount = nextCount;
       if (!cameOnline || AppState.currentState !== "active") return;
+      void flushPendingAndroidUpdateProfiles(config.allowedHosts[0]);
       const current = getState();
       if (
         current.lastCheckedAtMs === null ||

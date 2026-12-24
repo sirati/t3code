@@ -13,6 +13,14 @@ pub const HEADER_BULK_PRIORITY: &str = "x-t3-bulk-priority";
 pub const HEADER_BULK_COMPRESSION: &str = "x-t3-bulk-compression";
 pub const HEADER_QUIC_BULK_ACTIVE: &str = "x-t3-quic-bulk";
 pub const HEADER_RPC_LANE: &str = "x-t3-rpc-lane";
+pub const HEADER_UPDATE_TRANSFER_ID: &str = "x-t3-update-transfer-id";
+pub const HEADER_QUIC_SERVER_PROFILE: &str = "x-t3-quic-server-profile";
+
+/// Returns true only for Android APK self-update download paths.
+pub fn is_android_apk_update_path(path: &str) -> bool {
+    let clean = path.split('?').next().unwrap_or(path);
+    clean == "/api/mobile/android/apk" || clean == "/android.apk"
+}
 
 /// Number of [`TransportClass`] variants; per-class arrays are indexed by `to_wire_byte()`.
 pub const TRANSPORT_CLASS_COUNT: usize = 7;

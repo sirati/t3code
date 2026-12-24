@@ -2,6 +2,13 @@ import { requireOptionalNativeModule } from "expo";
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 
+import {
+  type PendingAndroidUpdateProfileEntry,
+  deriveUploadBaseUrl,
+  flushPendingAndroidUpdateProfilesWithDeps,
+  runProfiledAndroidDownloadWithDeps,
+  uploadOrQueueAndroidUpdateProfileWithDeps,
+} from "./androidSelfUpdateProfile";
 import { resolveUpdateTransportBaseUrlWithDeps } from "./androidSelfUpdateTransport";
 import { ensureMobileQuicTunnel, isMobileQuicAvailable } from "./quicTunnel";
 
@@ -68,6 +75,10 @@ interface NativeT3AndroidSelfUpdateModule {
   getSelfUpdateConfig(): string;
   getQuicLocalBaseUrl(host: string): string | null;
   openInstallPermissionSettings(): boolean;
+  takeTransferProfile?(transferId: string): string | null;
+  savePendingProfile?(transferId: string, payloadJson: string): boolean;
+  listPendingProfiles?(): string;
+  deletePendingProfile?(transferId: string): boolean;
   getCachedUpdate(): Promise<string | null>;
   downloadApk(requestJson: string): Promise<string>;
   installCachedApk(expectedSha256: string | null): Promise<string>;
@@ -193,8 +204,62 @@ export interface CheckedAndroidUpdate {
   readonly manifest: AndroidServerApkManifest;
   readonly transport: AndroidSelfUpdateTransport;
   readonly downloadUrl: string;
+  readonly baseUrl?: string;
   readonly viaQuic: boolean;
   readonly isNewer: boolean;
+  readonly ensureTunnelStartMs?: number;
+  readonly ensureTunnelDoneMs?: number;
+}
+
+let activeProfileFlushPromise: Promise<void> | null = null;
+
+function nativeProfileStorageDeps() {
+  return {
+    fetchFn: fetch,
+    savePendingProfile: (transferId: string, payloadJson: string) =>
+      nativeUpdater?.savePendingProfile?.(transferId, payloadJson) ?? false,
+    listPendingProfiles: (): ReadonlyArray<PendingAndroidUpdateProfileEntry> => {
+      const raw = nativeUpdater?.listPendingProfiles?.();
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (!Array.isArray(parsed)) return [];
+        return parsed.filter(
+          (entry): entry is PendingAndroidUpdateProfileEntry =>
+            typeof entry === "object" &&
+            entry !== null &&
+            typeof (entry as { readonly transferId?: unknown }).transferId === "string" &&
+            typeof (entry as { readonly payloadJson?: unknown }).payloadJson === "string",
+        );
+      } catch {
+        return [];
+      }
+    },
+    deletePendingProfile: (transferId: string) =>
+      nativeUpdater?.deletePendingProfile?.(transferId) ?? false,
+  };
+}
+
+export function flushPendingAndroidUpdateProfiles(
+  originHost?: string,
+  preferredBaseUrl?: string,
+): Promise<void> {
+  if (!nativeUpdater) return Promise.resolve();
+  if (activeProfileFlushPromise !== null) return activeProfileFlushPromise;
+  const promise = flushPendingAndroidUpdateProfilesWithDeps({
+    ...(originHost ? { originHost } : {}),
+    ...(preferredBaseUrl ? { preferredBaseUrl } : {}),
+    deps: nativeProfileStorageDeps(),
+  })
+    .then(() => undefined)
+    .catch(() => undefined)
+    .finally(() => {
+      if (activeProfileFlushPromise === promise) {
+        activeProfileFlushPromise = null;
+      }
+    });
+  activeProfileFlushPromise = promise;
+  return promise;
 }
 
 export async function checkAndroidSelfUpdate(
@@ -208,7 +273,11 @@ export async function checkAndroidSelfUpdate(
     throw new Error(`Host "${targetHost}" is not in the compile-time self-update allowlist.`);
   }
 
+  const ensureStart = Date.now();
   const { baseUrl, viaQuic } = await resolveUpdateTransportBaseUrl(targetHost);
+  const ensureDurationMs = Math.max(0, Date.now() - ensureStart);
+  void flushPendingAndroidUpdateProfiles(targetHost, baseUrl);
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8_000);
   const res = await fetch(`${baseUrl}/api/mobile/android/update`, {
@@ -237,21 +306,12 @@ export async function checkAndroidSelfUpdate(
     manifest,
     transport: viaQuic ? (manifest.quinnBulk ? "quic-bulk" : "quic") : "https",
     downloadUrl: `${baseUrl}${downloadPath}`,
+    baseUrl,
     viaQuic,
     isNewer: manifest.versionCode > config.installedVersionCode,
+    ensureTunnelStartMs: 0,
+    ensureTunnelDoneMs: ensureDurationMs,
   };
-}
-
-function buildDownloadRequestPayload(checked: CheckedAndroidUpdate): string {
-  return JSON.stringify({
-    originHost: checked.originHost,
-    downloadUrl: checked.downloadUrl,
-    expectedSha256: checked.manifest.sha256,
-    expectedVersionCode: checked.manifest.versionCode,
-    expectedVersionName: checked.manifest.versionName,
-    expectedSizeBytes: checked.manifest.sizeBytes,
-    viaQuic: checked.viaQuic,
-  });
 }
 
 export async function downloadAndroidSelfUpdate(
@@ -260,18 +320,50 @@ export async function downloadAndroidSelfUpdate(
   if (!nativeUpdater) {
     throw new Error("Android self-updater native module is unavailable.");
   }
-  const raw = await nativeUpdater.downloadApk(buildDownloadRequestPayload(checked));
-  const parsed = JSON.parse(raw) as Record<string, unknown>;
-  const meta = parseCachedUpdate(parsed);
-  if (!meta) {
-    throw new Error("Invalid native self-update download response.");
-  }
-  return {
-    ...meta,
-    status: parsed.status === "already_cached" ? "already_cached" : "downloaded",
-    bytesDownloaded:
-      typeof parsed.bytesDownloaded === "number" ? parsed.bytesDownloaded : meta.sizeBytes,
-  };
+  const config = getAndroidSelfUpdateConfig();
+  const updater = nativeUpdater;
+  return runProfiledAndroidDownloadWithDeps({
+    originHost: checked.originHost,
+    downloadUrl: checked.downloadUrl,
+    baseUrl: checked.baseUrl ?? deriveUploadBaseUrl(checked.downloadUrl, checked.originHost),
+    transport: checked.transport,
+    expectedSha256: checked.manifest.sha256,
+    expectedVersionCode: checked.manifest.versionCode,
+    expectedVersionName: checked.manifest.versionName,
+    expectedSizeBytes: checked.manifest.sizeBytes,
+    viaQuic: checked.viaQuic,
+    ...(checked.ensureTunnelStartMs !== undefined
+      ? { ensureTunnelStartMs: checked.ensureTunnelStartMs }
+      : {}),
+    ...(checked.ensureTunnelDoneMs !== undefined
+      ? { ensureTunnelDoneMs: checked.ensureTunnelDoneMs }
+      : {}),
+    fromVersionCode: config.installedVersionCode,
+    fromVersionName: config.installedVersionName,
+    executeNative: (requestJson) => updater.downloadApk(requestJson),
+    takeNativeProfile: (transferId) => updater.takeTransferProfile?.(transferId) ?? null,
+    shouldSkipProfileUpload: (parsed) => parsed.status === "already_cached",
+    parseSuccess: (parsed) => {
+      const meta = parseCachedUpdate(parsed);
+      if (!meta) {
+        throw new Error("Invalid native self-update download response.");
+      }
+      return {
+        ...meta,
+        status: parsed.status === "already_cached" ? "already_cached" : "downloaded",
+        bytesDownloaded:
+          typeof parsed.bytesDownloaded === "number" ? parsed.bytesDownloaded : meta.sizeBytes,
+      };
+    },
+    scheduleProfileUpload: ({ originHost, baseUrl, profile }) => {
+      void uploadOrQueueAndroidUpdateProfileWithDeps({
+        originHost,
+        baseUrl,
+        profile,
+        deps: nativeProfileStorageDeps(),
+      });
+    },
+  });
 }
 
 export async function installCachedAndroidSelfUpdate(
@@ -290,6 +382,36 @@ export async function downloadAndInstallAndroidSelfUpdate(
   if (!nativeUpdater) {
     throw new Error("Android self-updater native module is unavailable.");
   }
-  const raw = await nativeUpdater.downloadAndInstallApk(buildDownloadRequestPayload(checked));
-  return JSON.parse(raw) as AndroidSelfUpdateInstallResult;
+  const config = getAndroidSelfUpdateConfig();
+  const updater = nativeUpdater;
+  return runProfiledAndroidDownloadWithDeps({
+    originHost: checked.originHost,
+    downloadUrl: checked.downloadUrl,
+    baseUrl: checked.baseUrl ?? deriveUploadBaseUrl(checked.downloadUrl, checked.originHost),
+    transport: checked.transport,
+    expectedSha256: checked.manifest.sha256,
+    expectedVersionCode: checked.manifest.versionCode,
+    expectedVersionName: checked.manifest.versionName,
+    expectedSizeBytes: checked.manifest.sizeBytes,
+    viaQuic: checked.viaQuic,
+    ...(checked.ensureTunnelStartMs !== undefined
+      ? { ensureTunnelStartMs: checked.ensureTunnelStartMs }
+      : {}),
+    ...(checked.ensureTunnelDoneMs !== undefined
+      ? { ensureTunnelDoneMs: checked.ensureTunnelDoneMs }
+      : {}),
+    fromVersionCode: config.installedVersionCode,
+    fromVersionName: config.installedVersionName,
+    executeNative: (requestJson) => updater.downloadAndInstallApk(requestJson),
+    takeNativeProfile: (transferId) => updater.takeTransferProfile?.(transferId) ?? null,
+    parseSuccess: (parsed) => parsed as unknown as AndroidSelfUpdateInstallResult,
+    scheduleProfileUpload: ({ originHost, baseUrl, profile }) => {
+      void uploadOrQueueAndroidUpdateProfileWithDeps({
+        originHost,
+        baseUrl,
+        profile,
+        deps: nativeProfileStorageDeps(),
+      });
+    },
+  });
 }

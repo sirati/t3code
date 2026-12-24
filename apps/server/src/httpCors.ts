@@ -5,6 +5,7 @@ import {
   T3_BULK_PRIORITY_HEADER,
   T3_RPC_LANE_HEADER,
   T3_TRANSPORT_CLASS_HEADER,
+  T3_UPDATE_TRANSFER_ID_HEADER,
 } from "@t3tools/contracts";
 
 export const browserApiCorsAllowedMethods = ["GET", "POST", "OPTIONS"] as const;
@@ -25,6 +26,7 @@ export const browserApiCorsAllowedHeaders = [
   T3_BULK_PRIORITY_HEADER,
   T3_BULK_COMPRESSION_HEADER,
   T3_RPC_LANE_HEADER,
+  T3_UPDATE_TRANSFER_ID_HEADER,
 ] as const;
 export const browserApiCorsExposedHeaders = [
   "etag",
@@ -33,6 +35,7 @@ export const browserApiCorsExposedHeaders = [
   T3_TRANSPORT_CLASS_HEADER,
   T3_BULK_PRIORITY_HEADER,
   T3_BULK_COMPRESSION_HEADER,
+  T3_UPDATE_TRANSFER_ID_HEADER,
 ] as const;
 
 export const DESKTOP_RENDERER_ORIGINS = ["t3code://app", "t3code-dev://app"] as const;

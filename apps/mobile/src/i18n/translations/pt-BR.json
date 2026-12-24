@@ -13183,6 +13183,8 @@
   "c3ae82e703d6e80b": "Nada em execução em segundo plano.",
   "67fcf7c0cfe9aba4": "Limites de uso indisponíveis",
   "a4e5eb542d6e1711": "Anexando texto colado",
+  "5ba313567bb67676": "Reenfileirar",
+  "bb7df4e9853d9236": "Reenfileirar thread",
   "84f52e0e6608a31c": ["O próximo envio mantém todos os ", ["tokens"], " tokens do histórico"],
   "1c9e3260a1638d53": ["O próximo envio compacta ", ["tokens"], " tokens do histórico primeiro"],
   "efecdbff3e0124d7": "Compacta primeiro",

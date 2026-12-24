@@ -422,6 +422,7 @@ import { isWebEnvironmentConnectedForMailbox } from "../../state/threadViews";
 import { useMarkThreadVisited } from "../../hooks/useThreadActions";
 import { planAdvanceToNextMailboxThread } from "../../advanceToNextThread";
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import { buildMailboxDeferralOptions } from "@t3tools/client-runtime/state/thread-list";
 import { threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
 import { environmentThreadDetails } from "../../state/threads";
 import {
@@ -3347,7 +3348,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       composerEditorRef.current?.isCaretOnVisualEdge(edge) === true,
   );
 
-  const isComposerEmptyForMailbox =
+  const readIsComposerEmptyForMailbox = () =>
     promptRef.current.trim().length === 0 &&
     composerImagesRef.current.length === 0 &&
     composerFilesRef.current.length === 0 &&
@@ -3384,13 +3385,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         latestRun: shell?.latestRun ?? activeThread?.latestRun ?? null,
       },
       undefined,
-      threadIsWorking
-        ? {
-            requeuedWhileWorking: true,
-            anchorMessageId: lastUserMessage?.id ?? null,
-            anchorMessageText: lastUserMessage?.text ?? null,
-          }
-        : undefined,
+      buildMailboxDeferralOptions({
+        isWorking: threadIsWorking,
+        anchorMessage: lastUserMessage,
+      }),
     );
     if (applied) {
       advanceMailboxFromComposer();
@@ -3491,7 +3489,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       promptSuggestion: offeredPromptSuggestion,
       dismissPromptSuggestion,
       mailboxMode: isMailboxMode,
-      isComposerEmpty: isComposerEmptyForMailbox,
+      isComposerEmpty: readIsComposerEmptyForMailbox(),
       isMac: isMacPlatform(navigator.platform),
       onMailboxDefer: handleMailboxDefer,
       onMailboxMarkRead: handleMailboxMarkRead,

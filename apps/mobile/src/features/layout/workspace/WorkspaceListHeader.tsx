@@ -26,13 +26,21 @@ function SidebarColumnHeader(
   const { search, sidebar } = props;
   const searchBarRef = useRef<SearchBarCommands>(null);
   const lastNativeQueryRef = useRef(search.value);
+  const wasSearchActiveRef = useRef(Boolean(search.active || search.value.length > 0));
   const rememberSearch = useRememberThreadSearch();
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes externally selected recent searches into the native UISearchBar
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes externally selected recent searches or external search close into the native UISearchBar
   useEffect(() => {
-    if (search.value === lastNativeQueryRef.current) return;
-    lastNativeQueryRef.current = search.value;
-    searchBarRef.current?.setText(search.value);
-  }, [search.value]);
+    const isActive = Boolean(search.active || search.value.length > 0);
+    if (search.value !== lastNativeQueryRef.current) {
+      lastNativeQueryRef.current = search.value;
+      searchBarRef.current?.setText(search.value);
+    }
+    if (wasSearchActiveRef.current && !isActive && search.active === false) {
+      searchBarRef.current?.cancelSearch();
+      searchBarRef.current?.blur();
+    }
+    wasSearchActiveRef.current = isActive;
+  }, [search.active, search.value]);
   useHardwareKeyboardCommand("focusSearch", () => {
     const focus = () => searchBarRef.current?.focus();
     if (!sidebar.visible) {
@@ -81,6 +89,7 @@ function SidebarColumnHeader(
           onCancelButtonPress: () => {
             rememberSearch(search.value);
             lastNativeQueryRef.current = "";
+            wasSearchActiveRef.current = false;
             search.onChangeText("");
             search.onActiveChange?.(false);
           },

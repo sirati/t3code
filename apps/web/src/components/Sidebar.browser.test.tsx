@@ -2177,5 +2177,29 @@ describe("sidebar custom views: pinMode, groupMode, and bulk hide", () => {
     await expect
       .poll(() => router.state.location.pathname)
       .toBe(`/${proj.environmentId}/${oldest.id}`);
+
+    // Open sidebar search, filter to Newest Done, then trigger mailbox advance from it:
+    // search must clear and advance to the top of the unfiltered FIFO mailbox queue (oldest).
+    const searchInput = screen.getByRole("combobox", { name: "Search threads" });
+    await userEvent.fill(searchInput, "Newest");
+    const searchResults = screen.getByRole("listbox", { name: "Thread search results" });
+    await expect.element(searchResults.getByRole("option")).toHaveLength(1);
+    await searchResults.getByRole("option", { name: /Newest Done/ }).click();
+    await expect
+      .poll(() => router.state.location.pathname)
+      .toBe(`/${proj.environmentId}/${newest.id}`);
+
+    const advanceFromSearch = planAdvanceToNextMailboxThread(
+      scopeThreadRef(newest.environmentId, newest.id),
+    );
+    expect(advanceFromSearch).not.toBeNull();
+    await act(async () => {
+      advanceFromSearch?.();
+    });
+    await expect
+      .poll(() => router.state.location.pathname)
+      .toBe(`/${proj.environmentId}/${oldest.id}`);
+    await expect.element(searchInput).toHaveValue("");
+    await expect.element(screen.getByText("Oldest Done")).toBeVisible();
   });
 });

@@ -13,8 +13,10 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentThreadShell } from "./models.ts";
 import {
+  buildMailboxDeferralOptions,
   buildThreadListItems,
   buildThreadListRowItems,
+  canShowMailboxComposerRequeue,
   clearMailboxDeferral,
   clearMailboxViewSnooze,
   collectMailboxAdvanceCandidates,
@@ -22,10 +24,12 @@ import {
   deferMailboxThread,
   deleteThreadView,
   editThreadGroupInView,
+  findLastUserMessageAnchor,
   findMailboxWorkingRequeueReminder,
   isMailboxDeferralActive,
   isMailboxViewSnoozeActive,
   isThreadInMailQueue,
+  isThreadMailboxQueueable,
   isThreadPinnedInView,
   MAILBOX_VIEW_SNOOZE_DURATION_MS,
   partitionThreadList,
@@ -1223,5 +1227,79 @@ describe("per-view 4h mailbox snooze with empty-queue auto-return", () => {
     expect(clearedPartition.activeThreads.map((t) => t.id)).toEqual(["unread", "deferred-urgent"]);
     expect(clearedPartition.workingThreads.map((t) => t.id)).toEqual(["working-urgent"]);
     expect(clearedPartition.notSettledThreads.map((t) => t.id)).toEqual(["read-idle-urgent"]);
+  });
+
+  it("builds working-requeue deferral metadata and gates empty-composer mailbox requeue eligibility", () => {
+    const anchor = findLastUserMessageAnchor({
+      visibleTurnItems: [
+        {
+          item: {
+            type: "user_message",
+            messageId: MessageId.make("user-1"),
+            text: "Check retry behavior",
+          },
+        },
+        {
+          item: {
+            type: "user_message",
+            messageId: MessageId.make("delegated-1"),
+            text: "Child task update",
+            senderThreadId: ThreadId.make("child-1"),
+          },
+        },
+      ],
+    });
+    expect(anchor).toEqual({ id: MessageId.make("user-1"), text: "Check retry behavior" });
+
+    expect(
+      buildMailboxDeferralOptions({ isWorking: false, anchorMessage: anchor }),
+    ).toBeUndefined();
+    expect(buildMailboxDeferralOptions({ isWorking: true, anchorMessage: anchor })).toEqual({
+      requeuedWhileWorking: true,
+      anchorMessageId: MessageId.make("user-1"),
+      anchorMessageText: "Check retry behavior",
+    });
+
+    const topLevel = makeThread("top-level");
+    const archived = makeThread("archived", { archivedAt: NOW });
+    const delegated = makeThread("delegated", {
+      delegatedFrom: {
+        environmentId: ENV_A,
+        threadId: topLevel.id,
+        title: "Parent",
+      } as EnvironmentThreadShell["delegatedFrom"],
+    });
+    const subagent = makeThread("subagent", {
+      lineage: {
+        parentThreadId: topLevel.id,
+        relationshipToParent: "subagent",
+        rootThreadId: topLevel.id,
+      } as EnvironmentThreadShell["lineage"],
+    });
+
+    expect(isThreadMailboxQueueable(topLevel)).toBe(true);
+    expect(isThreadMailboxQueueable(archived)).toBe(false);
+    expect(isThreadMailboxQueueable(delegated)).toBe(false);
+    expect(isThreadMailboxQueueable(subagent)).toBe(false);
+
+    const eligible = {
+      isMailboxMode: true,
+      isDraft: false,
+      queueable: true,
+      hasContent: false,
+      editingQueuedMessage: false,
+      dictationActive: false,
+      pendingInput: false,
+      interactionLocked: false,
+    } as const;
+    expect(canShowMailboxComposerRequeue(eligible)).toBe(true);
+    expect(canShowMailboxComposerRequeue({ ...eligible, isMailboxMode: false })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, isDraft: true })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, queueable: false })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, hasContent: true })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, editingQueuedMessage: true })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, dictationActive: true })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, pendingInput: true })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, interactionLocked: true })).toBe(false);
   });
 });

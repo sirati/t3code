@@ -914,6 +914,7 @@ export function buildThreadListItems(input: {
           activeThreads: partition.activeThreads,
           now,
           deferrals: input.mailboxQueueDeferrals,
+          sentFromThreadKeys: input.sentFromThreadKeys,
         })
       : [];
 
@@ -1129,6 +1130,7 @@ export function buildThreadListItems(input: {
           activeThreads: orderedActive,
           now,
           deferrals: input.mailboxQueueDeferrals,
+          sentFromThreadKeys: input.sentFromThreadKeys,
         })
       : [];
   return {

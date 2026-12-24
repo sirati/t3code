@@ -287,59 +287,98 @@ export function ComposerToolbarScroller(props: {
 export function ComposerActionButton(props: {
   readonly size?: "regular" | "large";
   readonly accessibilityLabel: string;
+  readonly label?: string | undefined;
+  readonly testID?: string | undefined;
   readonly disabled?: boolean;
   readonly icon: ComponentProps<typeof SymbolView>["name"];
   readonly onPress: () => void;
-  readonly variant?: "primary" | "danger";
+  readonly variant?: "primary" | "secondary" | "danger";
   // Menu injects onLongPress on Android and onTouchStart/onPress on iOS.
   readonly onLongPress?: PressableProps["onLongPress"];
   readonly onTouchStart?: PressableProps["onTouchStart"];
 }) {
   const { scale, smallIconSize } = useAndroidControlSizing();
   const circleSize = Math.round((props.size === "large" ? 44 : 30) * scale);
+  const hasLabel = props.label !== undefined && props.label.length > 0;
   const fadeIcon = props.disabled === true && props.variant !== "danger";
+  const iconTintClassName =
+    props.variant === "danger"
+      ? "accent-danger-foreground"
+      : props.variant === "secondary" || props.disabled
+        ? "accent-foreground"
+        : "accent-primary-foreground";
   return (
     <Pressable
+      testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
       accessibilityRole="button"
       accessibilityState={{ disabled: props.disabled }}
-      className="size-[44px] shrink-0 items-center justify-center active:opacity-70"
-      style={props.size === "large" ? { width: 62 } : undefined}
+      className={cn(
+        "h-[44px] shrink-0 items-center justify-center active:opacity-70",
+        hasLabel ? "px-1.5" : "w-[44px]",
+      )}
+      style={!hasLabel && props.size === "large" ? { width: 62 } : undefined}
       disabled={props.disabled}
       onPress={props.onPress}
       onLongPress={props.onLongPress}
       onTouchStart={props.onTouchStart}
     >
       <View
-        style={{ width: circleSize, height: circleSize }}
+        style={hasLabel ? { height: circleSize } : { width: circleSize, height: circleSize }}
         className={cn(
           "items-center justify-center rounded-full",
+          hasLabel && (props.size === "large" ? "px-4" : "px-3"),
           props.variant === "danger"
             ? "bg-danger"
-            : props.disabled
-              ? "bg-foreground/12"
-              : "bg-primary",
+            : props.variant === "secondary"
+              ? props.disabled
+                ? "bg-foreground/8"
+                : "bg-subtle-strong"
+              : props.disabled
+                ? "bg-foreground/12"
+                : "bg-primary",
         )}
       >
         {/* Fade the icon as one layer: a translucent tint, or opacity on a Tabler icon (which
             copies it onto every path), stacks where the SVG strokes overlap. */}
         <View
-          className={fadeIcon ? "opacity-38" : undefined}
+          className={cn(
+            hasLabel && "flex-row items-center gap-1.5",
+            fadeIcon ? "opacity-38" : undefined,
+          )}
           needsOffscreenAlphaCompositing={fadeIcon}
         >
           <SymbolView
             name={props.icon}
-            size={props.size === "large" ? Math.round(20 * scale) : smallIconSize}
-            weight="semibold"
-            tintColorClassName={
-              props.variant === "danger"
-                ? "accent-danger-foreground"
-                : props.disabled
-                  ? "accent-foreground"
-                  : "accent-primary-foreground"
+            size={
+              hasLabel
+                ? props.size === "large"
+                  ? Math.round(16 * scale)
+                  : Math.round(14 * scale)
+                : props.size === "large"
+                  ? Math.round(20 * scale)
+                  : smallIconSize
             }
+            weight="semibold"
+            tintColorClassName={iconTintClassName}
             type="monochrome"
           />
+          {hasLabel ? (
+            <Text
+              numberOfLines={1}
+              className={cn(
+                props.size === "large" ? "text-sm" : "text-xs",
+                "font-t3-semibold",
+                props.variant === "danger"
+                  ? "text-danger-foreground"
+                  : props.variant === "secondary" || props.disabled
+                    ? "text-foreground"
+                    : "text-primary-foreground",
+              )}
+            >
+              {props.label}
+            </Text>
+          ) : null}
         </View>
       </View>
     </Pressable>

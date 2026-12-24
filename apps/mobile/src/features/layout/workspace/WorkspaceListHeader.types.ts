@@ -7,6 +7,7 @@ export interface WorkspaceListHeaderProps {
   /** The connection status beside the brand opens environment settings. */
   readonly onOpenEnvironments: () => void;
   readonly search: {
+    readonly active?: boolean;
     readonly value: string;
     readonly onChangeText: (value: string) => void;
     readonly onActiveChange?: (active: boolean) => void;

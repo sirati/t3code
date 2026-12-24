@@ -27,11 +27,15 @@ export function WorkspaceListHeader(props: WorkspaceListHeaderProps) {
   const onSearchQueryChange = search.onChangeText;
   const searchInputRef = useRef<TextInputInstance>(null);
   const rememberSearch = useRememberThreadSearch();
-  const [searchOpen, setSearchOpen] = useState(() => search.value.length > 0);
+  const controlled = search.active !== undefined;
+  const [uncontrolledSearchOpen, setUncontrolledSearchOpen] = useState(
+    () => search.value.length > 0,
+  );
+  const searchOpen = controlled ? search.active : uncontrolledSearchOpen;
   const searching = searchOpen || search.value.length > 0;
   const openSearch = () => {
     sidebar?.onRequestVisibility();
-    setSearchOpen(true);
+    if (!controlled) setUncontrolledSearchOpen(true);
     search.onActiveChange?.(true);
     return true;
   };
@@ -40,7 +44,7 @@ export function WorkspaceListHeader(props: WorkspaceListHeaderProps) {
   const closeSearch = () => {
     rememberSearch(search.value);
     onSearchQueryChange("");
-    setSearchOpen(false);
+    if (!controlled) setUncontrolledSearchOpen(false);
     search.onActiveChange?.(false);
     Keyboard.dismiss();
   };
@@ -78,7 +82,7 @@ export function WorkspaceListHeader(props: WorkspaceListHeaderProps) {
         value: search.value,
         onChangeText: (value) => {
           if (searching && !searchOpen) {
-            setSearchOpen(true);
+            if (!controlled) setUncontrolledSearchOpen(true);
             search.onActiveChange?.(true);
           }
           onSearchQueryChange(value);
@@ -91,7 +95,7 @@ export function WorkspaceListHeader(props: WorkspaceListHeaderProps) {
         onSubmit: () => rememberSearch(search.value),
         onClear: () => {
           rememberSearch(search.value);
-          setSearchOpen(true);
+          if (!controlled) setUncontrolledSearchOpen(true);
           search.onActiveChange?.(true);
         },
       }}

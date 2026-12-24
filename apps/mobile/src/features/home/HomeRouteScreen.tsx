@@ -4,7 +4,7 @@ import { use } from "react";
 import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
 import { useNavigation } from "@react-navigation/native";
 import { useMemo, useState } from "react";
-import { Platform } from "react-native";
+import { Keyboard, Platform } from "react-native";
 import { useGT, useMessages } from "gt-react-native";
 
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -93,10 +93,10 @@ export function HomeRouteScreen() {
     selectWorkspace: selectMobileWorkspace,
     projectThreadForActiveWorkspace,
   } = useMobileWorkspaces();
-  const threads = useMemo(() => {
-    if (searching) return rawThreads;
-    return rawThreads.map(projectThreadForActiveWorkspace);
-  }, [rawThreads, searching, projectThreadForActiveWorkspace]);
+  const threads = useMemo(
+    () => rawThreads.map(projectThreadForActiveWorkspace),
+    [rawThreads, projectThreadForActiveWorkspace],
+  );
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
   const navigation = useNavigation();
   const selectTab = useSelectWorkspaceTab();
@@ -109,6 +109,18 @@ export function HomeRouteScreen() {
     else setLocalSearchQuery(query);
   };
   const rememberQuery = useRememberThreadSearch();
+  const clearSearch = () => {
+    if (searchQuery.trim().length > 0) rememberQuery(searchQuery);
+    if (Platform.OS === "android") {
+      setPrimarySidebarSearchQuery("");
+      setAndroidSearchActive(false);
+    } else if (workspace) {
+      workspace.cancelSearch("threads");
+    } else {
+      setLocalSearchQuery("");
+    }
+    Keyboard.dismiss();
+  };
   // Split layouts keep the query; only the stacked layout opens the thread over the list.
   // Android's search field keeps its own open state, which a cleared query would leave open.
   const clearsSearchOnOpen = Platform.OS !== "android" && !layout.usesSplitView;
@@ -228,6 +240,7 @@ export function HomeRouteScreen() {
         accessibilityLabel={gt`T3 Code, Threads`}
         onOpenEnvironments={() => openSettings(navigation, "SettingsEnvironments")}
         search={{
+          active: Platform.OS === "android" ? androidSearchActive : undefined,
           value: searchQuery,
           onChangeText: setSearchQuery,
           onActiveChange: setAndroidSearchActive,
@@ -290,6 +303,7 @@ export function HomeRouteScreen() {
         onProjectChange={setSelectedProjectKey}
         onOpenSettings={() => selectTab("settings")}
         onOpenThread={selectThreadRoute}
+        onClearSearch={clearSearch}
         onSearchQueryChange={setSearchQuery}
         onSelectThread={handleSelectThread}
         onSelectPendingTask={openPendingTask}

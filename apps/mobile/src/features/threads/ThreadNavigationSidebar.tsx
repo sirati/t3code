@@ -10,7 +10,6 @@ import {
   resolveEffectiveGroupMode,
   resolveEffectivePinMode,
   resolveEffectiveWorkingVisibility,
-  resolveNextMailboxThread,
   threadGroupHeadingPermissions,
   threadViewHiddenKeysSet,
   threadViewPinnedKeysSet,
@@ -21,7 +20,8 @@ import {
 } from "@t3tools/client-runtime/state/thread-list";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { EnvironmentId, ProjectId, type T3WorkspaceProfileId } from "@t3tools/contracts";
-import { registerMobileMailboxAdvance, useMobileThreadViews } from "../../state/threadViews";
+import { useMobileThreadViews } from "../../state/threadViews";
+import { useMobileMailboxAdvanceRegistration } from "./useMobileMailboxAdvance";
 import {
   planBulkThreadWorkspaceVisibilityChange,
   resolveExplicitSendSourceWorkspaceId,
@@ -53,8 +53,9 @@ import type { LegendListRef } from "@legendapp/list/react-native";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "./threadListAnimations";
 import { useAtomValue } from "@effect/atom-react";
-import { use, useEffect, useMemo, useRef, useState } from "react";
+import { use, useMemo, useRef, useState } from "react";
 import {
+  Keyboard,
   Platform,
   StyleSheet,
   View,
@@ -238,10 +239,10 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     getRowSentFromLabel,
     setThreadVisibility,
   } = useMobileWorkspaces();
-  const threads = useMemo(() => {
-    if (searching) return rawThreads;
-    return rawThreads.map(projectThreadForActiveWorkspace);
-  }, [rawThreads, searching, projectThreadForActiveWorkspace]);
+  const threads = useMemo(
+    () => rawThreads.map(projectThreadForActiveWorkspace),
+    [rawThreads, projectThreadForActiveWorkspace],
+  );
   const { otherWorkspaceThreadKeys, sentFromThreadKeys } = useMemo(() => {
     const other = new Set<string>();
     const sentFrom = new Set<string>();
@@ -606,42 +607,29 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     selectedThreadKey,
     toggledGroupKeys,
   });
-  const { onSelectThread: onSelectThreadProp } = props;
-  const planMobileMailboxAdvanceStable = useStableCallback(
-    (
-      threadRef: {
-        readonly environmentId: EnvironmentId;
-        readonly threadId: EnvironmentThreadShell["id"];
-      },
-      excludeKeys?: ReadonlySet<string>,
-    ) => {
-      if (!isMailboxViewMode) return () => false;
-      const currentKey = scopedThreadKey(threadRef.environmentId, threadRef.threadId);
-      const nextThread =
-        resolveNextMailboxThread(
-          threadListLayout.mailboxQueueThreads ?? [],
-          currentKey,
-          excludeKeys,
-        ) ??
-        resolveNextMailboxThread(
-          threadListLayout.mailboxSnoozedThreads ?? [],
-          currentKey,
-          excludeKeys,
-        );
-      return () => {
-        if (nextThread) {
-          onSelectThreadProp(nextThread);
-          return true;
-        }
-        return false;
-      };
-    },
-  );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the active mailbox queue order for split-view ThreadDetailScreen send and triage auto-advance
-  useEffect(
-    () => registerMobileMailboxAdvance(planMobileMailboxAdvanceStable),
-    [planMobileMailboxAdvanceStable],
-  );
+  const { onSelectThread: onSelectThreadProp, onSearchQueryChange } = props;
+  const clearSearch = useStableCallback(() => {
+    if (props.searchQuery.trim().length > 0) {
+      rememberSearch(props.searchQuery);
+    }
+    if (props.searchQuery.length > 0) {
+      onSearchQueryChange("");
+    }
+    setSearchActive(false);
+    Keyboard.dismiss();
+  });
+  const planMobileMailboxAdvanceStable = useMobileMailboxAdvanceRegistration({
+    fallbackThreads: launchingThreads,
+    environmentId: options.selectedEnvironmentId,
+    fallbackProjectRefs: selectedProjectScope === null ? null : selectedProjectScope.projectRefs,
+    queuedThreadKeys,
+    projectThreadForActiveWorkspace,
+    isThreadInOtherWorkspaces,
+    getRowSentFromLabel,
+    resolveMessages: messages,
+    onClearSearch: clearSearch,
+    onSelectThread: onSelectThreadProp,
+  });
   const viewSettleThread = useStableCallback(async (thread: EnvironmentThreadShell) => {
     const key = scopedThreadKey(thread.environmentId, thread.id);
     const advance =
@@ -1298,6 +1286,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       onOpenEnvironments={props.onOpenEnvironmentSettings}
       onOpenSettings={props.onOpenSettings}
       search={{
+        active: searchActive,
         value: props.searchQuery,
         onChangeText: props.onSearchQueryChange,
         onActiveChange: setSearchActive,

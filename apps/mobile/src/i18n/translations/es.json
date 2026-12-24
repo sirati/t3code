@@ -13196,6 +13196,8 @@
   "c3ae82e703d6e80b": "No hay nada ejecutándose en segundo plano.",
   "67fcf7c0cfe9aba4": "Límites de uso no disponibles",
   "a4e5eb542d6e1711": "Adjuntando texto pegado",
+  "5ba313567bb67676": "Reencolar",
+  "bb7df4e9853d9236": "Reencolar hilo",
   "84f52e0e6608a31c": ["El próximo envío conserva los ", ["tokens"], " tokens del historial"],
   "1c9e3260a1638d53": ["El próximo envío compacta primero ", ["tokens"], " tokens del historial"],
   "efecdbff3e0124d7": "Compacta primero",

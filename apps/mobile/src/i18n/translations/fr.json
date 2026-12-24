@@ -13243,6 +13243,8 @@
   "c3ae82e703d6e80b": "Rien ne s’exécute en arrière-plan.",
   "67fcf7c0cfe9aba4": "Limites d’utilisation indisponibles",
   "a4e5eb542d6e1711": "Ajout du texte collé",
+  "5ba313567bb67676": "Remettre en file",
+  "bb7df4e9853d9236": "Remettre le fil en file",
   "84f52e0e6608a31c": ["Le prochain envoi conserve les ", ["tokens"], " tokens d’historique"],
   "1c9e3260a1638d53": ["Le prochain envoi compacte d’abord ", ["tokens"], " tokens d’historique"],
   "efecdbff3e0124d7": "Compacte d’abord",

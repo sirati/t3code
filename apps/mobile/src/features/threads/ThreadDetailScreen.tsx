@@ -21,7 +21,13 @@ import * as Dialog from "../../components/ui/Dialog";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { planMobileMailboxAdvance, useMobileThreadViews } from "../../state/threadViews";
-import { findMailboxWorkingRequeueReminder } from "@t3tools/client-runtime/state/thread-list";
+import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import {
+  buildMailboxDeferralOptions,
+  findLastUserMessageAnchor,
+  findMailboxWorkingRequeueReminder,
+  isThreadMailboxQueueable,
+} from "@t3tools/client-runtime/state/thread-list";
 import { MailboxWorkingReminderNotice } from "./MailboxWorkingReminderNotice";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
@@ -1521,33 +1527,99 @@ function ThreadDetailBody(
     }
   };
   const showContent = props.showContent ?? true;
-  const { isMailboxMode, mailboxQueueDeferrals, clearThreadDeferral } = useMobileThreadViews();
+  const { isMailboxMode, mailboxQueueDeferrals, deferThreadInMailbox, clearThreadDeferral } =
+    useMobileThreadViews();
   const activeWorkingRequeueReminder = !props.draftMode
     ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, selectedThreadKey)
     : null;
+  const readLastUserMessageForMailbox = () => {
+    const optimisticUserMessages = [
+      ...(props.pendingCreationMessage
+        ? [
+            {
+              id: props.pendingCreationMessage.messageId,
+              text: props.pendingCreationMessage.text,
+            },
+          ]
+        : []),
+      ...props.queuedMessages.map((entry) => ({
+        id: entry.messageId,
+        text: entry.text,
+      })),
+    ];
+    const visibleTurnItems =
+      props.selectedThreadDetailRef !== null
+        ? appAtomRegistry.get(
+            environmentThreadDetails.quietVisibleTurnItemsAtom(props.selectedThreadDetailRef),
+          )
+        : quietVisibleTurnItems;
+    const projectionMessages =
+      selectedThreadFeed !== undefined
+        ? selectedThreadFeed.flatMap((entry) =>
+            entry.type === "message"
+              ? [
+                  {
+                    id: entry.message.id,
+                    role: entry.message.role,
+                    text: entry.message.text,
+                  },
+                ]
+              : [],
+          )
+        : props.selectedThreadDetailRef !== null
+          ? appAtomRegistry.get(
+              environmentThreadDetails.quietThreadAtom(props.selectedThreadDetailRef),
+            )?.projection.messages
+          : undefined;
+    return findLastUserMessageAnchor({
+      optimisticUserMessages,
+      visibleTurnItems,
+      projectionMessages,
+    });
+  };
   const handleJumpToWorkingReminderMessage = () => {
     const anchoredId = activeWorkingRequeueReminder?.anchorMessageId
       ? MessageId.make(activeWorkingRequeueReminder.anchorMessageId)
       : null;
-    const fallbackLastUserMessageId = (() => {
-      if (selectedThreadFeed !== undefined) {
-        for (let index = selectedThreadFeed.length - 1; index >= 0; index -= 1) {
-          const entry = selectedThreadFeed[index];
-          if (entry?.type === "message" && entry.message.role === "user") {
-            return entry.message.id;
-          }
-        }
-      }
-      for (let index = quietVisibleTurnItems.length - 1; index >= 0; index -= 1) {
-        const item = quietVisibleTurnItems[index]?.item;
-        if (item?.type === "user_message") return item.messageId;
-      }
-      return props.pendingCreationMessage?.messageId ?? null;
-    })();
-    const targetMessageId = anchoredId ?? fallbackLastUserMessageId;
+    const targetMessageId = anchoredId ?? readLastUserMessageForMailbox()?.id ?? null;
     if (targetMessageId === null) return;
     Keyboard.dismiss();
     requestThreadMessageJump(selectedThreadKey, targetMessageId);
+  };
+  const canMailboxRequeue =
+    !props.draftMode && isMailboxMode && isThreadMailboxQueueable(props.selectedThread);
+  const handleMailboxRequeue = () => {
+    if (!canMailboxRequeue || props.connectionStateLabel !== "connected") return;
+    const threadRef = {
+      environmentId: props.environmentId,
+      threadId: props.selectedThread.id,
+    };
+    const shell =
+      appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef)) ??
+      props.selectedThread;
+    const threadIsWorking =
+      props.activePendingApprovals.length === 0 &&
+      (props.activeThreadBusy || isThreadWorking(shell));
+    const lastUserMessage = threadIsWorking ? readLastUserMessageForMailbox() : null;
+    const applied = deferThreadInMailbox(
+      {
+        environmentId: threadRef.environmentId,
+        id: threadRef.threadId,
+        latestRun: shell.latestRun,
+      },
+      undefined,
+      buildMailboxDeferralOptions({
+        isWorking: threadIsWorking,
+        anchorMessage: lastUserMessage,
+      }),
+    );
+    if (!applied) return;
+    Keyboard.dismiss();
+    const mailboxAdvance = planMobileMailboxAdvance(threadRef);
+    const openedNext = mailboxAdvance?.() ?? false;
+    if (!openedNext && !isSplitLayout && navigation.canGoBack()) {
+      navigation.goBack();
+    }
   };
   // Showing the thread counts as viewing it unless in mailbox mode, where threads stay unread until acted on.
   useAtomMount(
@@ -2490,6 +2562,8 @@ function ThreadDetailBody(
                         onRemoveDraftImage={props.onRemoveDraftImage}
                         onStopThread={props.onStopThread}
                         onResumeQueue={props.onResumeQueue}
+                        onMailboxRequeue={canMailboxRequeue ? handleMailboxRequeue : undefined}
+                        mailboxRequeueDisabled={props.connectionStateLabel !== "connected"}
                         onSendMessage={handleSendMessage}
                         onShowUsageLimits={showUsageLimits}
                         canSwitchProvider={props.canSwitchThreadProvider}

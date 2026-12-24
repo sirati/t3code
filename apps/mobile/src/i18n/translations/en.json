@@ -12978,6 +12978,8 @@
   "c3ae82e703d6e80b": "Nothing running in the background.",
   "67fcf7c0cfe9aba4": "Usage limits unavailable",
   "a4e5eb542d6e1711": "Attaching pasted text",
+  "5ba313567bb67676": "Requeue",
+  "bb7df4e9853d9236": "Requeue thread",
   "84f52e0e6608a31c": ["Next send keeps all ", ["tokens"], " tokens of history"],
   "1c9e3260a1638d53": ["Next send compacts ", ["tokens"], " tokens of history first"],
   "efecdbff3e0124d7": "Compacts first",

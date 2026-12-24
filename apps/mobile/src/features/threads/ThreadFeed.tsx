@@ -79,6 +79,7 @@ import type { HandoffEndpoints } from "@t3tools/client-runtime/handoff";
 import {
   IDLE_COMPACTING_LABELS,
   fileQuotePreview,
+  resolveInterAgentSenderTarget,
   resolveUserMessageFileCards,
   resolveUserMessagePresentation,
   splitUserMessageFileQuotes,
@@ -368,7 +369,6 @@ import {
   resolveThreadLink,
   useEnvironmentPreviewTunnelOff,
   useLiveThreadLinkLabels,
-  useQuietThreadShellSelector,
 } from "../../state/entities";
 import { useThreadChipIcons } from "./useThreadChipIcons";
 import { useEnvironmentPresentation } from "../../state/presentation";
@@ -413,6 +413,7 @@ import { getReviewSectionIdForCheckpoint } from "../review/reviewModel";
 import { setReviewSelectedSectionIdForThread } from "../review/reviewState";
 import { mediaLibraryKind } from "../../lib/saveToMediaLibrary";
 import { useFileChipShare } from "./useFileChipShare";
+import { AgentMessageFoldHeader } from "./AgentMessageFoldHeader";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import { useOpenThreadLink } from "./useOpenThreadLink";
 import {
@@ -1797,67 +1798,6 @@ function useMarkdownStyles(): MarkdownStyleSets {
   };
 }
 
-const selectShellTitle = (shell: { readonly title: string } | null) =>
-  shell === null ? null : shell.title.trim();
-
-/** Messages from other agents fold to one line so the user's own messages stay easy to find. */
-function AgentMessageFoldHeader(props: {
-  readonly environmentId: EnvironmentId;
-  readonly senderThreadId?: ThreadId;
-  /** A linked environment's sender title, for when this client cannot reach it. */
-  readonly senderTitle?: string;
-  readonly summary: string;
-  readonly expanded: boolean;
-  readonly onToggle: () => void;
-  readonly iconSubtleColor: ColorValue;
-}) {
-  const senderShellTitle = useQuietThreadShellSelector(
-    props.senderThreadId ? scopeThreadRef(props.environmentId, props.senderThreadId) : null,
-    selectShellTitle,
-  );
-  const gt = useGT();
-  const label = senderShellTitle || props.senderTitle?.trim() || gt`Agent`;
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={gt`${{ label }}: ${{ summary: props.summary }}`}
-      accessibilityHint={
-        props.expanded ? gt`Double tap to hide the message.` : gt`Double tap to show the message.`
-      }
-      accessibilityState={{ expanded: props.expanded }}
-      hitSlop={4}
-      className="min-h-10 flex-row items-center gap-1.5 px-3.5 py-2"
-      onPress={() => {
-        void Haptics.selectionAsync();
-        props.onToggle();
-      }}
-    >
-      <SymbolView
-        name="bubble.left.and.bubble.right"
-        size={14}
-        weight="medium"
-        tintColorClassName="accent-user-bubble-foreground-muted"
-        type="monochrome"
-      />
-      <Text
-        numberOfLines={1}
-        className="max-w-[50%] shrink-0 font-t3-medium text-sm text-user-bubble-foreground-muted"
-      >
-        {label}
-      </Text>
-      <Text numberOfLines={1} className="min-w-0 shrink text-sm text-user-bubble-foreground">
-        {props.summary}
-      </Text>
-      <ThreadDisclosureChevron
-        expanded={props.expanded}
-        collapsedDirection="down"
-        size={11}
-        tintColor={props.iconSubtleColor}
-      />
-    </Pressable>
-  );
-}
-
 function OpenSenderThreadButton(props: {
   readonly environmentId: EnvironmentId;
   readonly senderThreadId: ThreadId;
@@ -2774,11 +2714,8 @@ function renderFeedEntry(
       const bubbleContentMaxWidth = props.userBubbleMaxWidth - USER_BUBBLE_HORIZONTAL_PADDING * 2;
       const foldRowId = presentation.attribution === "agent" ? `agent:${message.id}` : null;
       // A linked environment's agent sent it from a thread there.
-      const senderRef =
-        message.linkedSender ??
-        (message.senderThreadId
-          ? scopeThreadRef(props.environmentId, message.senderThreadId)
-          : null);
+      const sender = resolveInterAgentSenderTarget(props.environmentId, message);
+      const senderRef = sender?.ref ?? null;
       const foldExpanded = foldRowId !== null && (props.expandedWorkRows[foldRowId] ?? false);
       const bubbleBodyVisible = foldRowId === null || foldExpanded;
       const intentBadge = entry.userMessageGrouping.continuesSteer
@@ -2908,7 +2845,8 @@ function renderFeedEntry(
                 <AgentMessageFoldHeader
                   environmentId={senderRef?.environmentId ?? props.environmentId}
                   senderThreadId={senderRef?.threadId}
-                  {...(message.linkedSender ? { senderTitle: message.linkedSender.title } : {})}
+                  linked={sender?.linked === true}
+                  {...(sender?.fallbackTitle ? { senderTitle: sender.fallbackTitle } : {})}
                   summary={composerFileLinksToPlainText(
                     replaceComposerContextReferences(renderedText, (ref) => ref.label)
                       .split(/\r?\n/)
@@ -3048,7 +2986,7 @@ function renderFeedEntry(
                 <OpenSenderThreadButton
                   environmentId={senderRef.environmentId}
                   senderThreadId={senderRef.threadId}
-                  linked={message.linkedSender !== undefined}
+                  linked={sender?.linked === true}
                 />
               ) : null}
               {intentBadge ? (

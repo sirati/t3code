@@ -94,6 +94,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  CLICKABLE_AGENT_SENDER_CAPABILITY,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
   PROXY_LIMIT_RECOVERY_CAPABILITY,
@@ -254,6 +255,12 @@ import {
   projectThreadProjectionForWire,
   threadStreamEventItem,
 } from "./orchestration-v2/WireProjection.ts";
+import {
+  collectSameEnvSenderThreadIdsFromTurnItems,
+  decorateProjectionForVanillaAgentSenders,
+  decorateThreadStreamItemForVanillaAgentSenders,
+  resolveSenderTitlesForVanilla,
+} from "./orchestration-v2/VanillaAgentSenderWire.ts";
 import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
@@ -1461,6 +1468,7 @@ function readSettingsClient(url: URL) {
     secretReferences: capabilities.includes(SETTINGS_SECRET_REFERENCES_CAPABILITY),
     httpUsageLimitSources: capabilities.includes(HTTP_USAGE_LIMIT_SOURCES_CAPABILITY),
     workspaceProfiles: capabilities.includes(WORKSPACE_PROFILES_CAPABILITY),
+    clickableAgentSender: capabilities.includes(CLICKABLE_AGENT_SENDER_CAPABILITY),
   };
 }
 
@@ -1581,21 +1589,60 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       readonly acceptCompactItemBodies?: boolean;
       readonly acceptPrunedOffWindowMessages?: boolean;
       readonly acceptHistoryGap?: boolean;
+      readonly decorateVanillaAgentSender?: boolean;
       readonly snapshotPolicy?: ThreadHistoryPagePolicy;
       readonly snapshotRowLimit?: number;
     },
     preloadAdapter?: ProviderRegistry.ProviderRegistry["Service"]["preloadAdapter"],
   ) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+    const serverEnvOption = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+    const serverEnvIdentityOption = yield* Effect.serviceOption(
+      ServerEnvironment.ServerEnvironmentIdentity,
+    );
+    const hostEnvironmentId = Option.isSome(serverEnvOption)
+      ? yield* serverEnvOption.value.getEnvironmentId
+      : Option.isSome(serverEnvIdentityOption)
+        ? yield* serverEnvIdentityOption.value.getEnvironmentId
+        : null;
+    const decorateVanillaAgentSender = input.decorateVanillaAgentSender === true;
     const dedupeBodies = input.acceptDedupedBodies === true;
     const textDeltas = input.acceptTextDeltas === true;
     const compactItemBodies = input.acceptCompactItemBodies === true;
     const pruneOffWindowMessages =
       input.acceptBoundedSnapshot === true && input.acceptPrunedOffWindowMessages === true;
+    const withVanillaAgentSender = <E, R>(
+      stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>,
+    ) =>
+      decorateVanillaAgentSender
+        ? stream.pipe(
+            Stream.mapEffect((streamItem) => {
+              if (
+                streamItem.kind !== "event" ||
+                streamItem.event.type !== "turn-item.updated" ||
+                streamItem.event.payload.type !== "user_message"
+              ) {
+                return Effect.succeed(streamItem);
+              }
+              const senderIds = collectSameEnvSenderThreadIdsFromTurnItems([
+                streamItem.event.payload,
+              ]);
+              return resolveSenderTitlesForVanilla(senderIds, threadManagement.getThreadShell).pipe(
+                Effect.map((senderTitles) =>
+                  decorateThreadStreamItemForVanillaAgentSenders(streamItem, {
+                    hostEnvironmentId,
+                    senderTitles,
+                  }),
+                ),
+              );
+            }),
+          )
+        : stream;
     // Replay, snapshot, and live tail share one encoder and deduper: each must see every delivered record.
     // Compact after delta encoding: a settling item's final chunk must match its full streamed text.
     const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) => {
-      const withDeltas = textDeltas ? withLiveTextDeltas(stream) : stream;
+      const decorated = withVanillaAgentSender(stream);
+      const withDeltas = textDeltas ? withLiveTextDeltas(decorated) : decorated;
       const compacted = compactItemBodies
         ? Stream.map(withDeltas, compactThreadStreamItemForWire)
         : withDeltas;
@@ -1651,10 +1698,23 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         );
         if (preloadAdapter)
           yield* preloadAdapter(snapshot.projection.thread.modelSelection.instanceId);
+        const decoratedProjection = decorateVanillaAgentSender
+          ? decorateProjectionForVanillaAgentSenders(snapshot.projection, {
+              hostEnvironmentId,
+              senderTitles: yield* resolveSenderTitlesForVanilla(
+                collectSameEnvSenderThreadIdsFromTurnItems([
+                  ...snapshot.projection.turnItems,
+                  ...snapshot.projection.visibleTurnItems.map((row) => row.item),
+                ]),
+                threadManagement.getThreadShell,
+              ),
+            })
+          : snapshot.projection;
         const { snapshotSequence } = snapshot;
         const snapshotItem: OrchestrationV2ThreadStreamItem = useBoundedSnapshot
           ? buildBoundedThreadStreamSnapshot({
               ...snapshot,
+              projection: decoratedProjection,
               compactTurnItems: input.acceptCompactTurnItems === true,
               dedupeBodies,
               compactIds: input.acceptCompactIds === true,
@@ -1663,7 +1723,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               policy: snapshotPolicy,
             })
           : (() => {
-              const projection = projectThreadProjectionForWire(snapshot.projection, {
+              const projection = projectThreadProjectionForWire(decoratedProjection, {
                 compactItemBodies,
               });
               return {
@@ -3394,14 +3454,27 @@ class CurrentClientLinkProfile extends Context.Reference<ClientLinkProfile | und
 ) {}
 
 export const layerOrchestrationReadWsRpcForClient = (
-  settingsClient: ServerSettings.SettingsClient = { secretReferences: false },
+  settingsClient: ServerSettings.SettingsClient = {
+    secretReferences: false,
+    clickableAgentSender: true,
+  },
   currentSessionId?: AuthSessionId,
 ) =>
   OrchestrationReadWsRpcGroup.toLayer(
     Effect.gen(function* () {
       const workspaceProfiles = settingsClient.workspaceProfiles === true;
+      const decorateVanillaAgentSender = settingsClient.clickableAgentSender !== true;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const serverEnvOption = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+      const serverEnvIdentityOption = yield* Effect.serviceOption(
+        ServerEnvironment.ServerEnvironmentIdentity,
+      );
+      const hostEnvironmentId = Option.isSome(serverEnvOption)
+        ? yield* serverEnvOption.value.getEnvironmentId
+        : Option.isSome(serverEnvIdentityOption)
+          ? yield* serverEnvIdentityOption.value.getEnvironmentId
+          : null;
       const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
       const threadViewers = yield* ThreadViewers.ThreadViewers;
       const providers = yield* ProviderRegistry.ProviderRegistry;
@@ -3539,17 +3612,31 @@ export const layerOrchestrationReadWsRpcForClient = (
                       pruneOffWindowMessages,
                     })
                     .pipe(
-                      Effect.map((snapshot) => {
-                        const projected = projectThreadProjectionForWire(snapshot.projection);
-                        const bounded = buildBoundedThreadProjection({
-                          projection: omitCheckpointFiles
-                            ? omitProjectionCheckpointFilesForWire(projected)
-                            : projected,
-                          snapshotSequence: snapshot.snapshotSequence,
-                          pruneOffWindowMessages,
-                        }).projection;
-                        return input.fields !== undefined ? sliceProjection(bounded) : bounded;
-                      }),
+                      Effect.flatMap((snapshot) =>
+                        Effect.gen(function* () {
+                          const decorated = decorateVanillaAgentSender
+                            ? decorateProjectionForVanillaAgentSenders(snapshot.projection, {
+                                hostEnvironmentId,
+                                senderTitles: yield* resolveSenderTitlesForVanilla(
+                                  collectSameEnvSenderThreadIdsFromTurnItems([
+                                    ...snapshot.projection.turnItems,
+                                    ...snapshot.projection.visibleTurnItems.map((row) => row.item),
+                                  ]),
+                                  threadManagement.getThreadShell,
+                                ),
+                              })
+                            : snapshot.projection;
+                          const projected = projectThreadProjectionForWire(decorated);
+                          const bounded = buildBoundedThreadProjection({
+                            projection: omitCheckpointFiles
+                              ? omitProjectionCheckpointFilesForWire(projected)
+                              : projected,
+                            snapshotSequence: snapshot.snapshotSequence,
+                            pruneOffWindowMessages,
+                          }).projection;
+                          return input.fields !== undefined ? sliceProjection(bounded) : bounded;
+                        }),
+                      ),
                     )
               ).pipe(
                 Effect.mapError(
@@ -3582,10 +3669,11 @@ export const layerOrchestrationReadWsRpcForClient = (
                 linkProfile?.shouldUseCompactSnapshots()
                   ? {
                       ...input,
+                      decorateVanillaAgentSender,
                       snapshotPolicy: REMOTE_THREAD_HISTORY_PAGE_POLICY,
                       snapshotRowLimit: REMOTE_THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
                     }
-                  : input,
+                  : { ...input, decorateVanillaAgentSender },
                 providers.preloadAdapter,
               );
             }),
@@ -6041,7 +6129,7 @@ export const makeWsRoute = <E, R>(
           const session = authResult.success;
 
           const settingsClient = readSettingsClient(url.value);
-          const settingsClientKey = `${settingsClient.secretReferences ? 1 : 0}:${settingsClient.httpUsageLimitSources ? 1 : 0}:${settingsClient.workspaceProfiles ? 1 : 0}`;
+          const settingsClientKey = `${settingsClient.secretReferences ? 1 : 0}:${settingsClient.httpUsageLimitSources ? 1 : 0}:${settingsClient.workspaceProfiles ? 1 : 0}:${settingsClient.clickableAgentSender ? 1 : 0}`;
           const proxyLimitRecovery =
             url.value.searchParams
               .getAll(CLIENT_CAPABILITIES_QUERY_PARAM)

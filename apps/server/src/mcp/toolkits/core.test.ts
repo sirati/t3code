@@ -1251,7 +1251,16 @@ it.effect("replays an attachment send after the client loses the reply", () => {
       message: input.message,
       attachments: records.messages[0]!.attachments,
     };
-    const other = clientScope("full-access", "other");
+    const otherBase = clientScope("full-access", "other");
+    const linkedSender = {
+      environmentId: EnvironmentId.make("env:linked-sender"),
+      threadId: ThreadId.make("thread:linked-sender"),
+      title: "Linked designer",
+    };
+    const other = {
+      ...otherBase,
+      client: { ...otherBase.client!, senderThread: linkedSender },
+    };
     expect((yield* send({ ...fresh, clientRequestId: input.clientRequestId }, other)).isError).toBe(
       false,
     );
@@ -1260,6 +1269,10 @@ it.effect("replays an attachment send after the client loses the reply", () => {
     expect((yield* send(fresh)).isError).toBe(false);
     const after = yield* threads.getThreadRecords(threadId, ["messages"]);
     expect(after.messages.filter((message) => message.createdBy === "agent")).toHaveLength(5);
+    expect(
+      after.messages.find((message) => message.linkedSender?.threadId === linkedSender.threadId)
+        ?.linkedSender,
+    ).toEqual(linkedSender);
 
     // A send dispatch rejected replays that rejection on a retry with the same key.
     const quote = `[Assistant quote](${formatAssistantCitationHref({

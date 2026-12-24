@@ -14,11 +14,13 @@ import {
   type ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  canOpenInterAgentSender,
+  resolveInterAgentSenderTarget,
   resolveUserMessagePresentation,
   splitUserMessageFileQuotes,
 } from "@t3tools/client-runtime/user-message";
+import { SideThreadsOpenContext } from "../../hooks/useSideThreadTrigger";
 import { Link } from "@tanstack/react-router";
 import { useQuietThreadShellSelector } from "../../state/entities";
 import { useEnvironmentLabel, useEnvironmentMachine } from "../../state/environments";
@@ -586,11 +588,68 @@ export function FoldedMessageHeader(props: {
   label: string;
   /** A generic label (not a thread title) never truncates, whatever its length in the UI language. */
   fitLabel?: boolean;
+  /** Opens the sender's thread when clicked; omitted when the sender cannot be opened. */
+  onOpenLabel?: (() => void) | undefined;
+  /** Tooltip and accessible label for the clickable sender trigger. */
+  openLabelTooltip?: string | undefined;
   summary: string;
   expanded: boolean;
   onToggle: () => void;
 }) {
   const Icon = props.icon;
+  const normalizedSummary = props.summary.normalize("NFC");
+  if (props.onOpenLabel !== undefined) {
+    const senderButton = (
+      <button
+        type="button"
+        data-sender-thread-link=""
+        data-scroll-anchor-ignore
+        aria-label={props.openLabelTooltip}
+        onClick={props.onOpenLabel}
+        className={cn(
+          "group/sender-link inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+          props.fitLabel !== true && "max-w-1/2",
+        )}
+      >
+        <Icon aria-hidden="true" className="size-4 shrink-0 stroke-2" />
+        <span
+          className="truncate underline decoration-muted-foreground/40 underline-offset-2 group-hover/sender-link:decoration-current"
+          dir={props.fitLabel === true ? undefined : textDirection(props.label)}
+        >
+          {props.label}
+        </span>
+      </button>
+    );
+    return (
+      <div className="flex w-full min-w-0 items-center gap-1.5 rounded-2xl px-3 py-2 text-sm">
+        {props.openLabelTooltip ? (
+          <SharedTooltipTrigger render={senderButton} label={props.openLabelTooltip} />
+        ) : (
+          senderButton
+        )}
+        <button
+          type="button"
+          aria-expanded={props.expanded}
+          aria-label={normalizedSummary ? undefined : props.label}
+          data-scroll-anchor-ignore
+          onClick={props.onToggle}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-sm text-left focus-visible:outline-2 focus-visible:outline-ring"
+        >
+          {/* Mentioned macOS paths can be NFD; compose them like the chips in the body. */}
+          <span className="min-w-0 flex-1 truncate" dir={textDirection(props.summary)}>
+            {normalizedSummary}
+          </span>
+          <ChevronDownIcon
+            aria-hidden="true"
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground transition-transform",
+              props.expanded && "rotate-180",
+            )}
+          />
+        </button>
+      </div>
+    );
+  }
   return (
     <button
       type="button"
@@ -599,7 +658,7 @@ export function FoldedMessageHeader(props: {
       onClick={props.onToggle}
       className="flex w-full min-w-0 items-center gap-1.5 rounded-2xl px-3 py-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring"
     >
-      <Icon className="size-4 shrink-0 stroke-2 text-muted-foreground" />
+      <Icon aria-hidden="true" className="size-4 shrink-0 stroke-2 text-muted-foreground" />
       <span
         className={cn(
           "shrink-0 text-muted-foreground",
@@ -611,9 +670,10 @@ export function FoldedMessageHeader(props: {
       </span>
       {/* Mentioned macOS paths can be NFD; compose them like the chips in the body. */}
       <span className="min-w-0 flex-1 truncate" dir={textDirection(props.summary)}>
-        {props.summary.normalize("NFC")}
+        {normalizedSummary}
       </span>
       <ChevronDownIcon
+        aria-hidden="true"
         className={cn(
           "size-3.5 shrink-0 text-muted-foreground transition-transform",
           props.expanded && "rotate-180",
@@ -652,13 +712,11 @@ function UserTimelineRow({
   const gt = useGT();
   const m = useMessages();
   const { onImageExpand, onFileOpen } = ctx;
+  const canOpenThreads = use(SideThreadsOpenContext);
   const coarsePointer = useMediaQuery({ pointer: "coarse" });
   // A linked environment's agent sent it from a thread there.
-  const senderRef =
-    row.message.linkedSender ??
-    (row.message.senderThreadId === undefined
-      ? null
-      : scopeThreadRef(ctx.activeThreadEnvironmentId, row.message.senderThreadId));
+  const sender = resolveInterAgentSenderTarget(ctx.activeThreadEnvironmentId, row.message);
+  const senderRef = sender?.ref ?? null;
   const resources = selectMessageImageResources(row.message.attachments);
   const previewUrls = useAssetUrls(ctx.activeThreadEnvironmentId, resources);
   const [projectPreviews] = useState(createMessageAttachmentPreviewProjector);
@@ -694,14 +752,14 @@ function UserTimelineRow({
   const [expanded, setExpanded] = useState(false);
   const revealFoldRef = findRevealRef(() => setExpanded(true));
   const senderShellTitle = useQuietThreadShellSelector(folded ? senderRef : null, selectShellTitle);
-  const senderTitle = senderShellTitle || row.message.linkedSender?.title.trim();
+  const senderTitle = senderShellTitle || sender?.fallbackTitle;
   const senderLabel =
     senderTitle || gt({ context: "sender of a message from another agent" })`Agent`;
   // Only an environment this client is connected to can open the sender's thread there.
-  const linkedSenderEnvironmentId = row.message.linkedSender?.environmentId ?? null;
+  const linkedSenderEnvironmentId = sender?.linked ? sender.ref.environmentId : null;
   const hasLinkedSenderEnvironment = useEnvironmentLabel(linkedSenderEnvironmentId) !== null;
   const canOpenSender =
-    senderRef !== null && (linkedSenderEnvironmentId === null || hasLinkedSenderEnvironment);
+    canOpenThreads && canOpenInterAgentSender(sender, hasLinkedSenderEnvironment);
   const resolvedContext = resolveUserMessageContext({ ...row.message, text: userMessage.text });
   const body = splitUserMessageFileQuotes(resolvedContext.text, resolvedContext.records);
   const annotationImages = new Map(
@@ -1217,6 +1275,12 @@ function UserTimelineRow({
             icon={MessagesSquareIcon}
             label={senderLabel}
             fitLabel={!senderTitle}
+            onOpenLabel={
+              canOpenSender && senderRef
+                ? () => ctx.onOpenThread(senderRef.threadId, senderRef.environmentId)
+                : undefined
+            }
+            openLabelTooltip={canOpenSender ? gt`Open ${{ title: senderLabel }}` : undefined}
             summary={foldSummary}
             expanded={expanded}
             onToggle={() => setExpanded((value) => !value)}

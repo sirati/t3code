@@ -14,6 +14,8 @@ import {
   subagentThreadTarget,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import {
+  canOpenInterAgentSender,
+  resolveInterAgentSenderTarget,
   resolveUserMessageFileCards,
   resolveUserMessagePresentation,
   splitUserMessageFileQuotes,
@@ -63,6 +65,7 @@ import {
   collectAssistantCitations,
 } from "@t3tools/shared/assistantCitations";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "@t3tools/shared/proposedPlanText";
 import { hostedThreadLink } from "@t3tools/shared/threadLinks";
@@ -79,6 +82,7 @@ import { openScheduledTask } from "../../navigation/rootNavigation.ts";
 import { copyText, openUrl } from "../../platform/native.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import type { DraftAttachment } from "../../state/composerAttachments.ts";
+import { environmentPresentations } from "../../state/environments.ts";
 import { orchestrationEnvironment } from "../../state/orchestration.ts";
 import { projectEnvironment } from "../../state/projects.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
@@ -342,6 +346,27 @@ const AUTOMATION_LINK_LAYOUT = {
   minHeight: 28,
   justifyContent: "center",
 } as const;
+const AGENT_SENDER_LINK_LAYOUT = {
+  maxWidth: "50%",
+  flexShrink: 0,
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 6,
+} as const;
+const AGENT_TOGGLE_LAYOUT = {
+  flex: 1,
+  minWidth: 0,
+  flexDirection: "row",
+  alignItems: "center",
+  gap: 6,
+} as const;
+const AGENT_UNDERLINE_LAYOUT = { height: 1 } as const;
+const NO_THREAD_SHELL_ATOM = Atom.make<{ readonly title: string } | null>(null);
+const NO_PRESENTATIONS_ATOM: typeof environmentPresentations.presentationsAtom = Atom.make(
+  new Map(),
+);
+const selectShellTitle = (shell: { readonly title: string } | null) =>
+  shell === null ? null : shell.title.trim();
 const USER_META_LAYOUT = {
   flexDirection: "row",
   alignItems: "center",
@@ -480,6 +505,20 @@ export function isAutomationMessage(
     message.role === "user" &&
     !isThreadMoveMessage(message) &&
     resolveUserMessagePresentation(message).attribution === "automation"
+  );
+}
+
+export function agentRowId(messageId: string): string {
+  return `agent:${messageId}`;
+}
+
+export function isAgentMessage(
+  message: Extract<ThreadFeedEntry, { type: "message" }>["message"],
+): boolean {
+  return (
+    message.role === "user" &&
+    !isThreadMoveMessage(message) &&
+    resolveUserMessagePresentation(message).attribution === "agent"
   );
 }
 
@@ -696,6 +735,193 @@ const AutomationMessage = memo(function AutomationMessage(props: {
               >
                 <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
                   {m(msg("Open automation"))}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
+              {formatMessageTime(message.createdAt)}
+            </Text>
+            {copied.trim().length > 0 ? <CopyButton text={copied} /> : null}
+          </View>
+        ) : null}
+      </View>
+    </View>
+  );
+});
+
+/** Messages from other agents fold to one line with a tappable sender name to enter their thread. */
+const AgentMessage = memo(function AgentMessage(props: {
+  readonly entry: Extract<ThreadFeedEntry, { type: "message" }>;
+  readonly expanded: boolean;
+}) {
+  const theme = useTheme();
+  const styles = getTimelineThemeStyles(theme);
+  const m = useMessages();
+  const { threadRef, toggleRow } = useActions();
+  const openAgentThread = useOpenAgentThread();
+  const { message } = props.entry;
+  const mediaWidth = Math.max(0, useTimelineEmbedWidth() - 40);
+  const bubbleViews = useState(() => new Map<string, NativeView>())[0];
+  const modelSwitch =
+    message.projectedItem?.item.type === "user_message"
+      ? message.projectedItem.item.modelSwitch
+      : undefined;
+  const presentation = resolveUserMessagePresentation(message);
+  const sender = resolveInterAgentSenderTarget(threadRef.environmentId, message);
+  const senderShellTitle = useAtomValue(
+    sender ? environmentThreadShells.quietThreadShellAtom(sender.ref) : NO_THREAD_SHELL_ATOM,
+    selectShellTitle,
+  );
+  const hasLinkedEnvironment = useAtomValue(
+    sender?.linked ? environmentPresentations.presentationsAtom : NO_PRESENTATIONS_ATOM,
+    (presentations) => (sender?.linked ? presentations.has(sender.ref.environmentId) : false),
+  );
+  const canOpenSender = canOpenInterAgentSender(sender, hasLinkedEnvironment);
+  const senderLabel = senderShellTitle || sender?.fallbackTitle || m(msg("Agent"));
+  const body = splitUserMessageFileQuotes(
+    withSecretNames(presentation.text),
+    message.context?.records,
+  );
+  const citations = collectAssistantCitations(body.text);
+  const withoutRefs = replaceComposerContextReferences(
+    body.text,
+    (reference) => reference.label || reference.kind,
+  );
+  const copied = citations.length > 0 ? assistantCitationsToPlainText(withoutRefs) : withoutRefs;
+  const shown = citations.length > 0 ? withoutAssistantCitations(withoutRefs) : withoutRefs;
+  const text = shown.trim();
+  const markdown = text.length > 0 ? userMessageMarkdown(body.text, shown) : null;
+  const attachments = message.attachments ?? [];
+  const inlineAttachmentIds = inlineReferencedAttachmentIds(message);
+  const summary = composerFileLinksToPlainText(
+    withoutRefs
+      .split(/\r?\n/)
+      .find((line) => line.trim().length > 0)
+      ?.trim() ?? "",
+  )
+    .trim()
+    .normalize("NFC");
+  const hasBody =
+    text.length > 0 || attachments.length > 0 || citations.length > 0 || body.quotes.length > 0;
+  const rowId = agentRowId(message.id);
+  const openSender = () => {
+    if (!canOpenSender) return;
+    openAgentThread(sender.ref, senderLabel);
+  };
+
+  return (
+    <View>
+      <View layout={USER_OUTER_LAYOUT}>
+        <View
+          layout={
+            props.expanded ? AUTOMATION_BUBBLE_EXPANDED_LAYOUT : AUTOMATION_BUBBLE_COLLAPSED_LAYOUT
+          }
+          style={styles.userBubble}
+        >
+          {canOpenSender ? (
+            <View layout={AUTOMATION_HEADER_LAYOUT}>
+              <Pressable onPress={openSender} layout={AGENT_SENDER_LINK_LAYOUT}>
+                <Icon
+                  name="bubble.left.and.bubble.right"
+                  size={14}
+                  color={theme.userBubbleForegroundMuted}
+                />
+                <View layout={FLEX_SHRINK_MIN_ZERO}>
+                  <Text
+                    fontSize={14}
+                    fontWeight="medium"
+                    color={theme.userBubbleForegroundMuted}
+                    numberOfLines={1}
+                    iosRenderer="label"
+                  >
+                    {senderLabel}
+                  </Text>
+                  <View
+                    layout={AGENT_UNDERLINE_LAYOUT}
+                    style={{ background: theme.userBubbleForegroundMuted }}
+                  />
+                </View>
+              </Pressable>
+              <Pressable onPress={() => toggleRow(rowId)} layout={AGENT_TOGGLE_LAYOUT}>
+                {summary.length > 0 ? (
+                  <Text
+                    fontSize={14}
+                    color={theme.userBubbleForeground}
+                    numberOfLines={1}
+                    iosRenderer="label"
+                    layout={props.expanded ? FLEX_ONE_MIN_ZERO : FLEX_SHRINK_MIN_ZERO}
+                  >
+                    {summary}
+                  </Text>
+                ) : props.expanded ? (
+                  <View layout={FLEX_ONE} />
+                ) : null}
+                <Chevron expanded={props.expanded} collapsed="down" size={11} />
+              </Pressable>
+            </View>
+          ) : (
+            <Pressable onPress={() => toggleRow(rowId)} layout={AUTOMATION_HEADER_LAYOUT}>
+              <Icon
+                name="bubble.left.and.bubble.right"
+                size={14}
+                color={theme.userBubbleForegroundMuted}
+              />
+              <Text
+                fontSize={14}
+                fontWeight="medium"
+                color={theme.userBubbleForegroundMuted}
+                numberOfLines={1}
+                iosRenderer="label"
+                layout={NO_SHRINK}
+              >
+                {senderLabel}
+              </Text>
+              {summary.length > 0 ? (
+                <Text
+                  fontSize={14}
+                  color={theme.userBubbleForeground}
+                  numberOfLines={1}
+                  iosRenderer="label"
+                  layout={props.expanded ? FLEX_ONE_MIN_ZERO : FLEX_SHRINK_MIN_ZERO}
+                >
+                  {summary}
+                </Text>
+              ) : props.expanded ? (
+                <View layout={FLEX_ONE} />
+              ) : null}
+              <Chevron expanded={props.expanded} collapsed="down" size={11} />
+            </Pressable>
+          )}
+          {props.expanded && hasBody ? (
+            <View layout={AUTOMATION_BODY_LAYOUT}>
+              <UserMessageBubbleContent
+                threadRef={threadRef}
+                citations={citations}
+                bubbleAttachments={attachments}
+                inlineAttachmentIds={inlineAttachmentIds}
+                bubbleViews={bubbleViews}
+                mediaWidth={mediaWidth}
+                markdown={markdown}
+                text={text}
+                shown={shown}
+                quotes={body.quotes}
+                reply={message.projectedItem}
+              />
+            </View>
+          ) : null}
+        </View>
+        {modelSwitch ? (
+          <ThreadModelSwitchNote
+            environmentId={threadRef.environmentId}
+            modelSwitch={modelSwitch}
+          />
+        ) : null}
+        {props.expanded ? (
+          <View layout={AUTOMATION_META_LAYOUT}>
+            {canOpenSender ? (
+              <Pressable onPress={openSender} layout={AUTOMATION_LINK_LAYOUT}>
+                <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
+                  {m(msg("Open thread"))}
                 </Text>
               </Pressable>
             ) : null}
@@ -2029,6 +2255,14 @@ function TimelineEntryContent(props: { readonly row: TimelineRow }) {
           <AutomationMessage
             entry={entry}
             expanded={props.row.expandedRowIds.includes(automationRowId(entry.message.id))}
+          />
+        );
+      }
+      if (isAgentMessage(entry.message)) {
+        return (
+          <AgentMessage
+            entry={entry}
+            expanded={props.row.expandedRowIds.includes(agentRowId(entry.message.id))}
           />
         );
       }

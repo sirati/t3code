@@ -266,6 +266,8 @@ export interface SettingsClient {
   readonly secretReferences: boolean;
   readonly httpUsageLimitSources?: boolean;
   readonly workspaceProfiles?: boolean;
+  /** Client renders clickable inter-agent sender links directly in the folded message header. */
+  readonly clickableAgentSender?: boolean;
   /** Session-scoped workspace override for vanilla clients (absent/null uses defaultWorkspaceId). */
   readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
 }

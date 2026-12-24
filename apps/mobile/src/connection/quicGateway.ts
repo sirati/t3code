@@ -25,6 +25,8 @@ export interface MobileQuicTunnelEnsureResultLike {
   readonly tunnelKey?: string;
   readonly localHttpBaseUrl: string;
   readonly localWsBaseUrl: string;
+  readonly negotiatedAlpn?: string;
+  readonly quicRpcStreams?: boolean;
 }
 
 function mobileQuicTunnelKey(remoteHost: string, cap: QuicTransportCapability): string {
@@ -146,6 +148,15 @@ export function createMobileQuicTunnelGateway(deps: MobileQuicGatewayDependencie
         Effect.ensuring(Effect.sync(() => inFlightPinRefreshes.delete(pinKey))),
       );
     }).pipe(Effect.forkDetach);
+  const quicRpcStreamsOption = (
+    ensured: MobileQuicTunnelEnsureResultLike,
+    cap: QuicTransportCapability,
+  ): { readonly quicRpcStreams?: boolean } => {
+    if (ensured.quicRpcStreams === false || ensured.negotiatedAlpn === "t3-quic/1") {
+      return { quicRpcStreams: false };
+    }
+    return cap.quicRpcStreams === true ? { quicRpcStreams: true } : {};
+  };
   return {
     resolvePinned: Effect.fn("mobile.connectionPlatform.quic.resolvePinned")(function* (input: {
       readonly httpBaseUrl: string;
@@ -170,7 +181,7 @@ export function createMobileQuicTunnelGateway(deps: MobileQuicGatewayDependencie
         httpBaseUrl: direct.localHttpBaseUrl,
         wsBaseUrl: direct.localWsBaseUrl,
         tunnelKey: direct.tunnelKey ?? mobileQuicTunnelKey(ctx.remoteHost, saved),
-        ...(saved.quicRpcStreams === true ? { quicRpcStreams: true } : {}),
+        ...quicRpcStreamsOption(direct, saved),
       });
     }),
     resolve: Effect.fn("mobile.connectionPlatform.quic.resolve")(function* (input: {
@@ -195,7 +206,7 @@ export function createMobileQuicTunnelGateway(deps: MobileQuicGatewayDependencie
             httpBaseUrl: direct.localHttpBaseUrl,
             wsBaseUrl: direct.localWsBaseUrl,
             tunnelKey: direct.tunnelKey ?? mobileQuicTunnelKey(ctx.remoteHost, saved),
-            ...(saved.quicRpcStreams === true ? { quicRpcStreams: true } : {}),
+            ...quicRpcStreamsOption(direct, saved),
           });
         }
       }
@@ -232,7 +243,7 @@ export function createMobileQuicTunnelGateway(deps: MobileQuicGatewayDependencie
         httpBaseUrl: ensured.localHttpBaseUrl,
         wsBaseUrl: ensured.localWsBaseUrl,
         tunnelKey: ensured.tunnelKey ?? mobileQuicTunnelKey(ctx.remoteHost, advertised),
-        ...(advertised.quicRpcStreams === true ? { quicRpcStreams: true } : {}),
+        ...quicRpcStreamsOption(ensured, advertised),
       });
     }),
   };

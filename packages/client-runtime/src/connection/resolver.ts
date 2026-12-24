@@ -129,6 +129,9 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
 
 const QUIC_PIN_HEAD_START_MS = 100;
 const QUIC_PREFERENCE_GRACE_MS = 300;
+// High-RTT WAN links (e.g. 300ms+ RTT with packet loss) need >1 RTT beyond a warm HTTPS probe
+// for a fresh QUIC handshake to finish without silently falling back to direct HTTPS/WSS.
+const QUIC_ADVERTISED_PREFERENCE_GRACE_MS = 2_000;
 const PARALLEL_HTTP_PROBE_TIMEOUT_MS = 2_500;
 
 const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")(function* () {
@@ -145,10 +148,11 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       wsBaseUrl: string,
       tunneled: boolean,
       quicTunnelKey?: string,
+      quicRpcEligible = true,
     ) {
       const target = entry.target;
       const quicRpc =
-        tunneled && quicTunnelKey !== undefined
+        tunneled && quicTunnelKey !== undefined && quicRpcEligible
           ? { tunnelKey: quicTunnelKey, httpBaseUrl }
           : undefined;
       if (profile.authorization === "t3-connect") {
@@ -252,6 +256,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         tunneled.wsBaseUrl,
         true,
         tunneled.tunnelKey,
+        tunneled.quicRpcStreams !== false,
       ).pipe(
         // Only fall back to direct TCP when direct TCP is actually reachable; if TCP already
         // failed or does not answer a bounded probe, preserve the QUIC error without stalling.
@@ -388,30 +393,52 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         Option.some(descriptor),
         keepsItsHost,
       );
-      // If pinned QUIC is nearly ready right behind HTTPS, prefer QUIC within a brief grace window.
+      const advertisesQuic = descriptor.capabilities.quicTransport !== undefined;
+      const graceMs = advertisesQuic
+        ? QUIC_ADVERTISED_PREFERENCE_GRACE_MS
+        : QUIC_PREFERENCE_GRACE_MS;
       const gracedQuic = yield* Fiber.join(quicFiber).pipe(
+        Effect.map((tunneled) => ({ _tag: "Resolved" as const, tunneled })),
         Effect.timeoutOrElse({
-          duration: QUIC_PREFERENCE_GRACE_MS,
-          orElse: () => Effect.succeedNone,
+          duration: graceMs,
+          orElse: () => Effect.succeed({ _tag: "TimedOut" as const }),
         }),
       );
-      if (Option.isSome(gracedQuic)) {
+      if (gracedQuic._tag === "Resolved" && Option.isSome(gracedQuic.tunneled)) {
         yield* remote.rememberCheckedDescriptor(
-          gracedQuic.value.httpBaseUrl,
+          gracedQuic.tunneled.value.httpBaseUrl,
           Option.some(descriptor),
           true,
         );
-        return yield* authorizeQuicWithFallback(gracedQuic.value, false);
+        return yield* authorizeQuicWithFallback(gracedQuic.tunneled.value, false);
       }
-      yield* Fiber.interrupt(quicFiber);
-      if (descriptor.capabilities.quicTransport !== undefined) {
-        // Warm up / refresh the QUIC pin in the background so subsequent reconnects dial 0-RTT QUIC.
-        yield* quicGateway
-          .resolve({
+      if (gracedQuic._tag === "Resolved") {
+        // Pinned dial failed (e.g. rotated cert/port or no pin yet); dial the advertised pin now.
+        if (advertisesQuic) {
+          const discovered = yield* quicGateway.resolve({
             httpBaseUrl: profile.httpBaseUrl,
             wsBaseUrl: profile.wsBaseUrl,
-          })
-          .pipe(Effect.ignore, Effect.forkDetach);
+          });
+          if (Option.isSome(discovered)) {
+            yield* remote.rememberCheckedDescriptor(
+              discovered.value.httpBaseUrl,
+              Option.some(descriptor),
+              true,
+            );
+            return yield* authorizeQuicWithFallback(discovered.value, false);
+          }
+        }
+      } else {
+        yield* Fiber.interrupt(quicFiber);
+        if (advertisesQuic) {
+          // Warm up / refresh the QUIC pin in the background so the live session upgrades.
+          yield* quicGateway
+            .resolve({
+              httpBaseUrl: profile.httpBaseUrl,
+              wsBaseUrl: profile.wsBaseUrl,
+            })
+            .pipe(Effect.ignore, Effect.forkDetach);
+        }
       }
       return yield* authorizeWithEndpoint(
         entry,

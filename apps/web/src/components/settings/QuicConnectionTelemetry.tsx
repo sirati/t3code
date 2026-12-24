@@ -189,10 +189,11 @@ function buildTrafficClassRows(
   const bulkDepth = tunnel?.bulkPipelineDepth ?? 0;
   const bulkSent = tunnel?.bulkTransfersSent ?? 0;
   const bulkRecv = tunnel?.bulkTransfersReceived ?? 0;
-  const bulkBytes = (tunnel?.bulkBytesSent ?? 0) + (tunnel?.bulkBytesReceived ?? 0);
   const bulkP0 = tunnel?.bulkPriority0Transfers ?? 0;
   const bulkBatches = tunnel?.bulkBatchTransfers ?? 0;
   const directFiles = tunnel?.directFileTransfers ?? 0;
+  const bulkFileTransfers =
+    tunnel?.bulkFileTransfers ?? Math.max(directFiles, bulkSent + bulkRecv - bulkP0);
   const mdsParities = tunnel?.bulkMdsParitiesSent ?? 0;
   const videoDelivered = tunnel?.videoFramesDelivered ?? 0;
   const videoDropped = tunnel?.videoFramesDropped ?? 0;
@@ -340,7 +341,7 @@ function buildTrafficClassRows(
       healthLabel: blkH.label,
       healthTone: blkH.tone,
       detail: tunnel
-        ? gt`${{ total: bulkSent + bulkRecv }} objects (${{ direct: directFiles }} direct) · ${{ size: formatBytes(tunnel.bytesBulkFile ?? bulkBytes) }}`
+        ? gt`${{ total: bulkFileTransfers }} objects (${{ direct: directFiles }} direct) · ${{ size: formatBytes(tunnel.bytesBulkFile ?? 0) }}`
         : gt`Attachments, files & updates`,
     },
   ];

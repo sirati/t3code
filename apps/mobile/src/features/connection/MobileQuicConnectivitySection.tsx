@@ -525,7 +525,16 @@ export function MobileQuicConnectivitySection({
       id: "bulk-file",
       title: gt`Bulk File`,
       detail: tunnel
-        ? gt`${{ total: (tunnel.bulkTransfersSent ?? 0) + (tunnel.bulkTransfersReceived ?? 0) }} objects (${{ direct: tunnel.directFileTransfers ?? 0 }} direct) · ${{ size: formatBytes(tunnel.bytesBulkFile ?? 0) }}`
+        ? gt`${{
+            total:
+              tunnel.bulkFileTransfers ??
+              Math.max(
+                tunnel.directFileTransfers ?? 0,
+                (tunnel.bulkTransfersSent ?? 0) +
+                  (tunnel.bulkTransfersReceived ?? 0) -
+                  (tunnel.bulkPriority0Transfers ?? 0),
+              ),
+          }} objects (${{ direct: tunnel.directFileTransfers ?? 0 }} direct) · ${{ size: formatBytes(tunnel.bytesBulkFile ?? 0) }}`
         : gt`Attachments & updates`,
     },
   ];

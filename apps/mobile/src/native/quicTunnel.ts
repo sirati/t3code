@@ -29,6 +29,7 @@ export interface MobileQuicTunnelEnsureResult {
   readonly redundancyFactor: number;
   readonly bulkSidecar?: boolean;
   readonly bulkPipelineDepth?: number;
+  readonly negotiatedAlpn?: string;
 }
 
 export interface MobileQuicDirectFileDownloadInput {

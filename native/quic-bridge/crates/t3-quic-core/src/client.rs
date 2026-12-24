@@ -325,6 +325,9 @@ enum TunnelActorMsg {
         plane: Arc<BulkPlane>,
         _dcid_reg: Arc<BulkDcidRegistration>,
     },
+    BulkSidecarFailed {
+        generation: u64,
+    },
     Migrate,
     SetRedundancy(RedundancyMode),
     Shutdown,
@@ -335,6 +338,11 @@ struct ManagedTunnel {
     result: TunnelEnsureResult,
     actor_tx: mpsc::Sender<TunnelActorMsg>,
     status_rx: watch::Receiver<TunnelStatusSnapshot>,
+    bulk_metrics: Arc<BulkMetricsAtomic>,
+    semantic_metrics: Arc<SemanticMetricsAtomic>,
+    video_metrics: Arc<PreviewVideoMetricsAtomic>,
+    telemetry: Arc<TunnelTelemetryHistory>,
+    disabled_classes: Arc<DisabledClassesAtomic>,
 }
 
 enum ManagerMsg {
@@ -342,9 +350,15 @@ enum ManagerMsg {
         req: TunnelEnsureRequest,
         reply: oneshot::Sender<Result<TunnelEnsureResult, String>>,
     },
+    SpawnCompleted {
+        key: String,
+        manager_generation: u64,
+        outcome: Result<ManagedTunnel, String>,
+    },
     GetSession {
         tunnel_key: Option<String>,
         remote_host: Option<String>,
+        stale_conn_stable_id: Option<usize>,
         reply: oneshot::Sender<Result<SessionHandle, String>>,
     },
     GetStatuses {
@@ -405,7 +419,11 @@ impl QuicClientManager {
     pub fn spawn(handle: &tokio::runtime::Handle) -> Self {
         let (tx, rx) = mpsc::channel(128);
         let rpc_event_callback: SharedRpcEventCallback = Arc::new(std::sync::RwLock::new(None));
-        handle.spawn(run_manager_actor(rx, Arc::clone(&rpc_event_callback)));
+        handle.spawn(run_manager_actor(
+            tx.clone(),
+            rx,
+            Arc::clone(&rpc_event_callback),
+        ));
         Self {
             tx,
             active_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -476,7 +494,7 @@ impl QuicClientManager {
     /// directly on the live `quinn::Connection` with exact `RpcLane` priority isolation.
     pub async fn open_rpc_stream(&self, req: QuicRpcStreamOpenRequest) -> Result<u64, String> {
         let session = self
-            .resolve_session(Some(req.tunnel_key.clone()), None)
+            .resolve_session(Some(req.tunnel_key.clone()), None, None)
             .await?;
         if !session.is_v2 {
             return Err("QUIC tunnel negotiated legacy t3-quic/1 without multi-stream RPC".to_string());
@@ -484,8 +502,9 @@ impl QuicClientManager {
         let (mut send, mut recv, active_conn, metrics) = match session.conn.open_bi().await {
             Ok((send, recv)) => (send, recv, session.conn, session.semantic_metrics),
             Err(_) => {
+                let stale_id = session.conn.stable_id();
                 let refreshed = self
-                    .resolve_session(Some(req.tunnel_key.clone()), None)
+                    .resolve_session(Some(req.tunnel_key.clone()), None, Some(stale_id))
                     .await?;
                 if !refreshed.is_v2 {
                     return Err(
@@ -655,12 +674,14 @@ impl QuicClientManager {
         &self,
         tunnel_key: Option<String>,
         remote_host: Option<String>,
+        stale_conn_stable_id: Option<usize>,
     ) -> Result<SessionHandle, String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ManagerMsg::GetSession {
                 tunnel_key,
                 remote_host,
+                stale_conn_stable_id,
                 reply: reply_tx,
             })
             .await
@@ -675,14 +696,14 @@ impl QuicClientManager {
         tunnel_key: Option<String>,
         remote_host: Option<String>,
         op_name: &str,
-    ) -> Result<(quinn::Connection, Arc<BulkPlane>), String> {
+    ) -> Result<(quinn::Connection, Arc<BulkPlane>, Arc<SemanticMetricsAtomic>), String> {
         let deadline = tokio::time::Instant::now() + BULK_SIDECAR_CONNECT_TIMEOUT;
         loop {
             let session = self
-                .resolve_session(tunnel_key.clone(), remote_host.clone())
+                .resolve_session(tunnel_key.clone(), remote_host.clone(), None)
                 .await?;
             if let Some(bulk) = session.bulk.filter(|b| b.is_alive()) {
-                return Ok((session.conn, bulk));
+                return Ok((session.conn, bulk, session.semantic_metrics));
             }
             if !session.is_v2 {
                 return Err(format!(
@@ -719,11 +740,11 @@ impl QuicClientManager {
             key: req.dest_path.clone(),
             entry: Arc::clone(&progress),
         };
-        let (conn, bulk) = self
+        let (conn, bulk, semantic_metrics) = self
             .resolve_bulk_session(req.tunnel_key, req.remote_host, "direct file download")
             .await?;
         let dest = PathBuf::from(&req.dest_path);
-        client_download_file_to_path_with_progress(
+        let result = client_download_file_to_path_with_progress(
             &conn,
             &bulk,
             req.path,
@@ -732,7 +753,9 @@ impl QuicClientManager {
             BulkPriority(req.priority.min(2)),
             Some(progress),
         )
-        .await
+        .await?;
+        semantic_metrics.record_bytes(TransportClass::BulkFile, 0, result.bytes_written);
+        Ok(result)
     }
 
     /// Upload a local file directly from disk via `quinn_bulk::FileBulkSender` to a remote T3 HTTP route.
@@ -740,11 +763,11 @@ impl QuicClientManager {
         &self,
         req: DirectFileUploadRequest,
     ) -> Result<DirectFileUploadResult, String> {
-        let (conn, bulk) = self
+        let (conn, bulk, semantic_metrics) = self
             .resolve_bulk_session(req.tunnel_key, req.remote_host, "direct file upload")
             .await?;
         let src = PathBuf::from(&req.src_path);
-        client_upload_file_from_path(
+        let result = client_upload_file_from_path(
             &conn,
             &bulk,
             req.method,
@@ -753,7 +776,9 @@ impl QuicClientManager {
             &src,
             BulkPriority(req.priority.min(2)),
         )
-        .await
+        .await?;
+        semantic_metrics.record_bytes(TransportClass::BulkFile, result.bytes_sent, 0);
+        Ok(result)
     }
 
     /// Fetch multiple T3 HTTP resources in ONE coordinated `quinn_bulk::BatchBulkSender` DAG transfer
@@ -762,10 +787,13 @@ impl QuicClientManager {
         &self,
         req: TunnelBulkBatchRequest,
     ) -> Result<BulkBatchResult, String> {
-        let (conn, bulk) = self
+        let (conn, bulk, semantic_metrics) = self
             .resolve_bulk_session(req.tunnel_key, req.remote_host, "DAG batch fetch")
             .await?;
-        client_execute_bulk_batch(&conn, &bulk, BulkBatchRequest { items: req.items }).await
+        let result =
+            client_execute_bulk_batch(&conn, &bulk, BulkBatchRequest { items: req.items }).await?;
+        semantic_metrics.record_bytes(TransportClass::BulkSnapshot, 0, result.total_bytes);
+        Ok(result)
     }
 }
 
@@ -1129,28 +1157,66 @@ async fn spawn_tunnel(
         None
     };
 
-    // Attempt fast parallel bulk sidecar setup immediately if v2 was negotiated (short 1.5s budget
-    // so ensure_tunnel returns quickly even if bulk finishes asynchronously in the background).
-    let (initial_bulk, initial_dcid_reg) = if initial_is_v2 {
-        match tokio::time::timeout(
-            Duration::from_millis(1_500),
-            establish_bulk_sidecar(
-                endpoint.clone(),
-                initial_conn.clone(),
-                Arc::clone(&initial_socket),
+    let (actor_tx, mut actor_rx) = mpsc::channel::<TunnelActorMsg>(256);
+
+    // Spawn the v2 bulk sidecar without blocking high-RTT ensure_tunnel calls: on low-RTT links
+    // (<80 ms) wait up to 1.5s inline so LAN/local tests see bulk_sidecar=true immediately; on
+    // WAN links return right after interactive QUIC connects while the sidecar finishes in the
+    // background without cancelling its in-flight handshake.
+    let (initial_bulk, initial_dcid_reg, initial_bulk_inflight) = if initial_is_v2 {
+        let (bulk_init_tx, bulk_init_rx) =
+            oneshot::channel::<Option<(Arc<BulkPlane>, Arc<BulkDcidRegistration>)>>();
+        let bg_ep = endpoint.clone();
+        let bg_conn = initial_conn.clone();
+        let bg_sock = Arc::clone(&initial_socket);
+        let bg_metrics = Arc::clone(&bulk_metrics);
+        let bg_tls = Arc::clone(&bulk_tls);
+        let bg_actor_tx = actor_tx.clone();
+        let pre_registered = initial_dial.pre_registered_bulk;
+        tokio::spawn(async move {
+            match establish_bulk_sidecar(
+                bg_ep,
+                bg_conn,
+                bg_sock,
                 remote_addr,
-                Arc::clone(&bulk_metrics),
-                Arc::clone(&bulk_tls),
-                initial_dial.pre_registered_bulk,
-            ),
-        )
-        .await
-        {
-            Ok(Ok((plane, reg))) => (Some(plane), Some(reg)),
-            _ => (None, None),
+                bg_metrics,
+                bg_tls,
+                pre_registered,
+            )
+            .await
+            {
+                Ok((plane, reg)) => {
+                    if let Err(Some((plane, reg))) = bulk_init_tx.send(Some((plane, reg))) {
+                        let _ = bg_actor_tx
+                            .send(TunnelActorMsg::BulkSidecarReady {
+                                generation: 1,
+                                plane,
+                                _dcid_reg: reg,
+                            })
+                            .await;
+                    }
+                }
+                Err(_) => {
+                    if bulk_init_tx.send(None).is_err() {
+                        let _ = bg_actor_tx
+                            .send(TunnelActorMsg::BulkSidecarFailed { generation: 1 })
+                            .await;
+                    }
+                }
+            }
+        });
+        let inline_budget = if initial_rtt_ms < 80.0 {
+            Duration::from_millis(1_500)
+        } else {
+            Duration::from_millis(50)
+        };
+        match tokio::time::timeout(inline_budget, bulk_init_rx).await {
+            Ok(Ok(Some((plane, reg)))) => (Some(plane), Some(reg), false),
+            Ok(Ok(None)) | Ok(Err(_)) => (None, None, false),
+            Err(_) => (None, None, true),
         }
     } else {
-        (None, None)
+        (None, None, false)
     };
 
     let tcp_listener = TcpListener::bind("127.0.0.1:0")
@@ -1238,7 +1304,6 @@ async fn spawn_tunnel(
     };
 
     let (status_tx, status_rx) = watch::channel(initial_status);
-    let (actor_tx, mut actor_rx) = mpsc::channel::<TunnelActorMsg>(256);
 
     // Local loopback TCP accept loop dispatching HTTP/1.1 requests onto v2 interactive+bulk
     // or legacy raw TCP streams.
@@ -1357,8 +1422,11 @@ async fn spawn_tunnel(
     // Single-owner per-tunnel actor managing interactive + bulk lifecycle, handover migration,
     // stall watchdog, and live status publishing.
     let actor_tx_bg = actor_tx.clone();
+    let actor_bulk_metrics = Arc::clone(&bulk_metrics);
+    let actor_semantic_metrics = Arc::clone(&semantic_metrics);
     let actor_video_metrics = Arc::clone(&video_metrics);
     let actor_telemetry = Arc::clone(&telemetry);
+    let actor_disabled_classes = Arc::clone(&disabled_classes);
     let actor_prefetch_cache = Arc::clone(&prefetch_cache);
     let actor_zero_rtt_attempts = Arc::clone(&zero_rtt_attempts);
     let actor_zero_rtt_accepted = Arc::clone(&zero_rtt_accepted);
@@ -1373,7 +1441,7 @@ async fn spawn_tunnel(
         let mut _current_dcid_reg = initial_dcid_reg;
         let mut current_remote = remote_addr;
         let mut session_gen: u64 = 1;
-        let mut bulk_dial_inflight = false;
+        let mut bulk_dial_inflight = initial_bulk_inflight;
 
         let mut last_route_ip: Option<IpAddr> = probe_route_local_ip(current_remote);
         let mut feeder_handle =
@@ -1416,7 +1484,7 @@ async fn spawn_tunnel(
             let metrics = Arc::clone(metrics);
             let b_tls = Arc::clone(&actor_bulk_tls);
             tokio::spawn(async move {
-                if let Ok((plane, reg)) = establish_bulk_sidecar(
+                match establish_bulk_sidecar(
                     ep,
                     conn,
                     sock,
@@ -1427,19 +1495,26 @@ async fn spawn_tunnel(
                 )
                 .await
                 {
-                    let _ = tx
-                        .send(TunnelActorMsg::BulkSidecarReady {
-                            generation,
-                            plane,
-                            _dcid_reg: reg,
-                        })
-                        .await;
+                    Ok((plane, reg)) => {
+                        let _ = tx
+                            .send(TunnelActorMsg::BulkSidecarReady {
+                                generation,
+                                plane,
+                                _dcid_reg: reg,
+                            })
+                            .await;
+                    }
+                    Err(_) => {
+                        let _ = tx
+                            .send(TunnelActorMsg::BulkSidecarFailed { generation })
+                            .await;
+                    }
                 }
             });
         };
 
-        // If initial v2 bulk sidecar didn't finish in the 1.5s bootstrap budget, retry in background.
-        if current_is_v2 && current_bulk.is_none() {
+        // If initial v2 bulk sidecar failed inline (not already in flight), retry in background.
+        if current_is_v2 && current_bulk.is_none() && !bulk_dial_inflight {
             bulk_dial_inflight = true;
             spawn_bulk_redial(
                 &endpoint,
@@ -1448,7 +1523,7 @@ async fn spawn_tunnel(
                 current_remote,
                 session_gen,
                 &actor_tx_bg,
-                &bulk_metrics,
+                &actor_bulk_metrics,
                 None,
             );
         }
@@ -1564,7 +1639,7 @@ async fn spawn_tunnel(
                             current_remote,
                             session_gen,
                             &actor_tx_bg,
-                            &bulk_metrics,
+                            &actor_bulk_metrics,
                             None,
                         );
                     }
@@ -1578,9 +1653,9 @@ async fn spawn_tunnel(
                     };
                     let bulk_snap = match current_bulk.as_ref() {
                         Some(plane) => plane.metrics(),
-                        None => bulk_metrics.snapshot(false, 0),
+                        None => actor_bulk_metrics.snapshot(false, 0),
                     };
-                    let sem_snap = semantic_metrics.snapshot();
+                    let sem_snap = actor_semantic_metrics.snapshot();
                     let video_snap = actor_video_metrics.snapshot();
                     let (history_5m, history_1h) = actor_telemetry.snapshot();
                     let _ = status_tx.send(TunnelStatusSnapshot {
@@ -1606,7 +1681,7 @@ async fn spawn_tunnel(
                         bulk: bulk_snap,
                         semantic: sem_snap,
                         video: video_snap,
-                        disabled_classes: disabled_classes.as_names(),
+                        disabled_classes: actor_disabled_classes.as_names(),
                         direct_fallback_available: direct_fallback_addr.is_some(),
                         last_reconnect_error: last_reconnect_error.clone(),
                         history_5m,
@@ -1624,9 +1699,9 @@ async fn spawn_tunnel(
                     };
                     let bulk_snap = match current_bulk.as_ref() {
                         Some(plane) => plane.metrics(),
-                        None => bulk_metrics.snapshot(false, 0),
+                        None => actor_bulk_metrics.snapshot(false, 0),
                     };
-                    let sem_snap = semantic_metrics.snapshot();
+                    let sem_snap = actor_semantic_metrics.snapshot();
                     let video_snap = actor_video_metrics.snapshot();
                     actor_telemetry.record(TelemetryRawCounters {
                         connected,
@@ -1676,7 +1751,7 @@ async fn spawn_tunnel(
                                     is_v2: current_is_v2,
                                     bulk,
                                     video_router: current_video_router.clone(),
-                                    semantic_metrics: Arc::clone(&semantic_metrics),
+                                    semantic_metrics: Arc::clone(&actor_semantic_metrics),
                                 }));
                             } else if backing_off {
                                 let _ = reply.send(Err(last_reconnect_error
@@ -1708,14 +1783,19 @@ async fn spawn_tunnel(
                                 .await
                                 {
                                     Ok(dial) => {
-                                        emit_rpc_event(
-            &rpc_event_callback,
-            QuicRpcStreamEvent::TunnelClosed {
-                tunnel_key: key.clone(),
-                error: Some("tunnel shutdown".to_string()),
-            },
-        );
-        feeder_handle.abort();
+                                        if was_connected {
+                                            emit_rpc_event(
+                                                &rpc_event_callback,
+                                                QuicRpcStreamEvent::TunnelClosed {
+                                                    tunnel_key: key.clone(),
+                                                    error: Some(
+                                                        "QUIC session reconnected".to_string(),
+                                                    ),
+                                                },
+                                            );
+                                        }
+                                        was_connected = true;
+                                        feeder_handle.abort();
                                         current_conn = dial.conn;
                                         current_is_v2 = is_v2_connection(&current_conn);
                                         if current_is_v2 {
@@ -1745,7 +1825,7 @@ async fn spawn_tunnel(
                                                 current_remote,
                                                 session_gen,
                                                 &actor_tx_bg,
-                                                &bulk_metrics,
+                                                &actor_bulk_metrics,
                                                 dial.pre_registered_bulk,
                                             );
                                         }
@@ -1764,7 +1844,7 @@ async fn spawn_tunnel(
                                             is_v2: current_is_v2,
                                             bulk: None,
                                             video_router: current_video_router.clone(),
-                                            semantic_metrics: Arc::clone(&semantic_metrics),
+                                            semantic_metrics: Arc::clone(&actor_semantic_metrics),
                                         }));
                                     }
                                     Err(err) => {
@@ -1783,7 +1863,9 @@ async fn spawn_tunnel(
                                                 is_v2: current_is_v2,
                                                 bulk,
                                                 video_router: current_video_router.clone(),
-                                                semantic_metrics: Arc::clone(&semantic_metrics),
+                                                semantic_metrics: Arc::clone(
+                                                    &actor_semantic_metrics,
+                                                ),
                                             }));
                                         } else {
                                             let _ = reply.send(Err(err));
@@ -1797,12 +1879,19 @@ async fn spawn_tunnel(
                             plane,
                             _dcid_reg,
                         } => {
-                            bulk_dial_inflight = false;
+                            if generation == session_gen {
+                                bulk_dial_inflight = false;
+                            }
                             if generation == session_gen && current_conn.close_reason().is_none() {
                                 current_bulk = Some(plane);
                                 _current_dcid_reg = Some(_dcid_reg);
                             } else {
                                 plane.connection().close(0u32.into(), b"stale sidecar");
+                            }
+                        }
+                        TunnelActorMsg::BulkSidecarFailed { generation } => {
+                            if generation == session_gen {
+                                bulk_dial_inflight = false;
                             }
                         }
                         TunnelActorMsg::Migrate => {
@@ -1847,14 +1936,24 @@ async fn spawn_tunnel(
         result,
         actor_tx,
         status_rx,
+        bulk_metrics,
+        semantic_metrics,
+        video_metrics,
+        telemetry,
+        disabled_classes,
     })
 }
 
+type EnsureReply = oneshot::Sender<Result<TunnelEnsureResult, String>>;
+
 async fn run_manager_actor(
+    self_tx: mpsc::Sender<ManagerMsg>,
     mut rx: mpsc::Receiver<ManagerMsg>,
     rpc_event_callback: SharedRpcEventCallback,
 ) {
     let mut tunnels: HashMap<String, ManagedTunnel> = HashMap::new();
+    let mut in_flight_spawns: HashMap<String, (u64, Vec<EnsureReply>)> = HashMap::new();
+    let mut manager_generation: u64 = 1;
     let mut ticket_stores: HashMap<String, TunnelTicketStore> = HashMap::new();
     let mut default_mode = RedundancyMode::Auto;
     let disabled_classes = Arc::new(DisabledClassesAtomic::default());
@@ -1898,6 +1997,10 @@ async fn run_manager_actor(
                     }
                     tunnels.remove(&key);
                 }
+                if let Some((_, waiters)) = in_flight_spawns.get_mut(&key) {
+                    waiters.push(reply);
+                    continue;
+                }
                 let expected_fp = match decode_fingerprint_hex(&req.fingerprint_sha256) {
                     Ok(fp) => fp,
                     Err(err) => {
@@ -1925,29 +2028,65 @@ async fn run_manager_actor(
                         }
                     }
                 };
-                match spawn_tunnel(
-                    req,
-                    key.clone(),
-                    default_mode,
-                    Arc::clone(&disabled_classes),
-                    ticket_store,
-                    Arc::clone(&rpc_event_callback),
-                )
-                .await
-                {
+                let spawn_gen = manager_generation;
+                in_flight_spawns.insert(key.clone(), (spawn_gen, vec![reply]));
+                let spawn_tx = self_tx.clone();
+                let spawn_disabled = Arc::clone(&disabled_classes);
+                let spawn_cb = Arc::clone(&rpc_event_callback);
+                let spawn_mode = default_mode;
+                tokio::spawn(async move {
+                    let outcome = spawn_tunnel(
+                        req,
+                        key.clone(),
+                        spawn_mode,
+                        spawn_disabled,
+                        ticket_store,
+                        spawn_cb,
+                    )
+                    .await;
+                    let _ = spawn_tx
+                        .send(ManagerMsg::SpawnCompleted {
+                            key,
+                            manager_generation: spawn_gen,
+                            outcome,
+                        })
+                        .await;
+                });
+            }
+            ManagerMsg::SpawnCompleted {
+                key,
+                manager_generation: spawn_gen,
+                outcome,
+            } => {
+                if spawn_gen != manager_generation {
+                    if let Ok(managed) = outcome {
+                        let _ = managed.actor_tx.try_send(TunnelActorMsg::Shutdown);
+                    }
+                    continue;
+                }
+                let waiters = in_flight_spawns
+                    .remove(&key)
+                    .map(|(_, w)| w)
+                    .unwrap_or_default();
+                match outcome {
                     Ok(managed) => {
                         let res = managed.result.clone();
                         tunnels.insert(key, managed);
-                        let _ = reply.send(Ok(res));
+                        for waiter in waiters {
+                            let _ = waiter.send(Ok(res.clone()));
+                        }
                     }
                     Err(err) => {
-                        let _ = reply.send(Err(err));
+                        for waiter in waiters {
+                            let _ = waiter.send(Err(err.clone()));
+                        }
                     }
                 }
             }
             ManagerMsg::GetSession {
                 tunnel_key,
                 remote_host,
+                stale_conn_stable_id,
                 reply,
             } => {
                 let target = if let Some(ref k) = tunnel_key {
@@ -1970,7 +2109,7 @@ async fn run_manager_actor(
                     if tx
                         .send(TunnelActorMsg::GetSession {
                             force_dial: true,
-                            stale_conn_stable_id: None,
+                            stale_conn_stable_id,
                             reply: s_tx,
                         })
                         .await
@@ -1988,7 +2127,19 @@ async fn run_manager_actor(
             ManagerMsg::GetStatuses { reply } => {
                 let snapshots = tunnels
                     .values()
-                    .map(|t| t.status_rx.borrow().clone())
+                    .map(|t| {
+                        let mut snap = t.status_rx.borrow().clone();
+                        snap.bulk = t
+                            .bulk_metrics
+                            .snapshot(snap.bulk.bulk_ready, snap.bulk.bulk_pipeline_depth as usize);
+                        snap.semantic = t.semantic_metrics.snapshot();
+                        snap.video = t.video_metrics.snapshot();
+                        let (h5m, h1h) = t.telemetry.snapshot();
+                        snap.history_5m = h5m;
+                        snap.history_1h = h1h;
+                        snap.disabled_classes = t.disabled_classes.as_names();
+                        snap
+                    })
                     .collect();
                 let _ = reply.send(snapshots);
             }
@@ -2007,6 +2158,12 @@ async fn run_manager_actor(
                 disabled_classes.set_from_names(&classes);
             }
             ManagerMsg::CloseAll => {
+                manager_generation = manager_generation.wrapping_add(1);
+                for (_, (_, waiters)) in in_flight_spawns.drain() {
+                    for waiter in waiters {
+                        let _ = waiter.send(Err("QUIC manager closed".to_string()));
+                    }
+                }
                 for (_, t) in tunnels.drain() {
                     let _ = t.actor_tx.try_send(TunnelActorMsg::Shutdown);
                 }
@@ -2014,6 +2171,11 @@ async fn run_manager_actor(
         }
     }
 
+    for (_, (_, waiters)) in in_flight_spawns.drain() {
+        for waiter in waiters {
+            let _ = waiter.send(Err("QUIC manager closed".to_string()));
+        }
+    }
     for (_, t) in tunnels.drain() {
         let _ = t.actor_tx.try_send(TunnelActorMsg::Shutdown);
     }
@@ -4185,6 +4347,343 @@ mod tests {
         mgr.close_all();
         server.shutdown();
         upstream_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn all_seven_rpc_lanes_bulk_snapshot_direct_file_and_throughput_telemetry() {
+        let temp_dir = temp_cert_dir("all-lanes-and-stats");
+        let snapshot_payload = "S".repeat(32 * 1024);
+        let batch_payload = "B".repeat(24 * 1024);
+        let file_payload = vec![0x5Au8; 48 * 1024];
+        let upload_payload = vec![0xA5u8; 40 * 1024];
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let snap_clone = snapshot_payload.clone();
+        let batch_clone = batch_payload.clone();
+        let file_clone = file_payload.clone();
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = upstream.accept().await {
+                let snap = snap_clone.clone();
+                let batch = batch_clone.clone();
+                let file = file_clone.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = tcp.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut headers = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let content_len: usize = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 && reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+
+                    if req_line.starts_with("POST /api/rpc/quic") {
+                        let lane = headers.get("x-t3-rpc-lane").cloned().unwrap_or_default();
+                        let resp_body = format!("{{\"lane\":\"{lane}\",\"ok\":true}}\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = write_half.write_all(resp.as_bytes()).await;
+                    } else if req_line.starts_with("GET /api/orchestration/threads/t1/snapshot") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-T3-Transport-Class: bulk-snapshot\r\nX-T3-Bulk-Priority: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{snap}",
+                            snap.len()
+                        );
+                        let _ = write_half.write_all(resp.as_bytes()).await;
+                    } else if req_line.starts_with("GET /api/orchestration/shell") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{batch}",
+                            batch.len()
+                        );
+                        let _ = write_half.write_all(resp.as_bytes()).await;
+                    } else if req_line.starts_with("GET /api/assets/test.bin") {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-T3-Transport-Class: bulk-file\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            file.len()
+                        );
+                        let _ = write_half.write_all(head.as_bytes()).await;
+                        let _ = write_half.write_all(&file).await;
+                    } else if req_line.starts_with("POST /api/attachments/upload/t1") {
+                        let resp_body = format!("{{\"received\":{}}}", body.len());
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = write_half.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = write_half.flush().await;
+                });
+            }
+        });
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Off,
+        )
+        .expect("start quic server");
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<QuicRpcStreamEvent>();
+        mgr.set_rpc_event_callback(Some(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        })));
+
+        let ensured = mgr
+            .ensure_tunnel(TunnelEnsureRequest {
+                remote_host: "127.0.0.1".into(),
+                quic_port: server.ready.port,
+                fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+                alpn: Some(DEFAULT_ALPN.into()),
+                redundancy_mode: Some(RedundancyMode::Off),
+                connect_timeout_ms: Some(2_000),
+                direct_fallback_addr: None,
+                disabled_classes: None,
+                path_silence_fallback_ms: None,
+                prefetch_paths: Vec::new(),
+            })
+            .await
+            .expect("ensure tunnel");
+        assert!(ensured.bulk_sidecar);
+
+        // 1. Open and complete one RPC stream on EVERY SINGLE ONE of the 7 logical lanes.
+        let mut pending_end = std::collections::HashSet::new();
+        for lane in RpcLane::ALL {
+            let id = mgr
+                .open_rpc_stream(QuicRpcStreamOpenRequest {
+                    tunnel_key: ensured.tunnel_key.clone(),
+                    lane,
+                    path: "/api/rpc/quic?orchestrationProtocol=2".into(),
+                    headers: HashMap::new(),
+                    body: format!("{{\"lane\":\"{}\"}}\n", lane.as_str()),
+                })
+                .await
+                .expect("open lane stream");
+            pending_end.insert(id);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !pending_end.is_empty() {
+            let ev = tokio::time::timeout_at(deadline, ev_rx.recv())
+                .await
+                .expect("rpc lane completion timeout")
+                .expect("event channel");
+            if let QuicRpcStreamEvent::End { stream_id } = ev {
+                pending_end.remove(&stream_id);
+            }
+        }
+
+        // 2. Fetch P0 thread snapshot over loopback HTTP -> promoted to bulk sidecar.
+        let local_port: u16 = ensured
+            .local_http_base_url
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .expect("connect loopback");
+        tcp.write_all(
+            b"GET /api/orchestration/threads/t1/snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp_bytes = Vec::new();
+        tcp.read_to_end(&mut resp_bytes).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert!(resp_str.contains(&snapshot_payload));
+
+        // 3. Direct-to-disk download, direct-from-disk upload, and P0 DAG bulk batch.
+        let download_dest = temp_dir.join("downloaded.bin");
+        let dl = mgr
+            .download_file_to_path(DirectFileDownloadRequest {
+                tunnel_key: Some(ensured.tunnel_key.clone()),
+                remote_host: None,
+                path: "/api/assets/test.bin".into(),
+                headers: HashMap::new(),
+                dest_path: download_dest.display().to_string(),
+                priority: 1,
+            })
+            .await
+            .expect("direct download");
+        assert_eq!(dl.bytes_written, file_payload.len() as u64);
+
+        let upload_src = temp_dir.join("upload.bin");
+        std::fs::write(&upload_src, &upload_payload).unwrap();
+        let ul = mgr
+            .upload_file_from_path(DirectFileUploadRequest {
+                tunnel_key: Some(ensured.tunnel_key.clone()),
+                remote_host: None,
+                method: "POST".into(),
+                path: "/api/attachments/upload/t1".into(),
+                headers: HashMap::new(),
+                src_path: upload_src.display().to_string(),
+                priority: 1,
+            })
+            .await
+            .expect("direct upload");
+        assert_eq!(ul.bytes_sent, upload_payload.len() as u64);
+
+        let batch_res = mgr
+            .fetch_bulk_batch(TunnelBulkBatchRequest {
+                tunnel_key: Some(ensured.tunnel_key.clone()),
+                remote_host: None,
+                items: vec![crate::http_proxy::BulkBatchItemRequest {
+                    object_id: 1,
+                    method: "GET".into(),
+                    path: "/api/orchestration/shell".into(),
+                    headers: HashMap::new(),
+                    priority: 0,
+                    deps: Vec::new(),
+                }],
+            })
+            .await
+            .expect("dag batch");
+        assert_eq!(batch_res.total_bytes, batch_payload.len() as u64);
+
+        // Immediately verify live status overlay (without waiting for 2s handover ticker).
+        let live = mgr.get_statuses().await;
+        assert_eq!(live.len(), 1);
+        let sem = &live[0].semantic;
+        let bulk = &live[0].bulk;
+        for lane in RpcLane::ALL {
+            let idx = usize::from(lane.to_wire_byte());
+            assert_eq!(sem.rpc_lane_streams[idx], 1, "lane {} missing stream count", lane.as_str());
+            assert!(sem.rpc_lane_bytes[idx] > 0, "lane {} missing bytes", lane.as_str());
+        }
+        assert!(sem.streams_control >= 6);
+        assert_eq!(sem.streams_terminal, 1);
+        assert!(sem.bytes_control > 0);
+        assert!(sem.bytes_terminal > 0);
+        assert!(sem.bytes_bulk_snapshot >= (snapshot_payload.len() + batch_payload.len()) as u64);
+        assert!(sem.bytes_bulk_file >= (file_payload.len() + upload_payload.len()) as u64);
+        assert!(sem.bytes_up >= upload_payload.len() as u64);
+        assert!(sem.bytes_down >= (snapshot_payload.len() + file_payload.len() + batch_payload.len()) as u64);
+        assert_eq!(bulk.bulk_priority_0_transfers, 2);
+        assert_eq!(bulk.bulk_batch_transfers, 1);
+        assert_eq!(bulk.direct_file_transfers, 2);
+        assert_eq!(bulk.bulk_file_transfers, 2);
+
+        // Wait for one 2s telemetry tick and confirm non-zero throughput & class rate buckets.
+        tokio::time::sleep(Duration::from_millis(2_200)).await;
+        let after_tick = mgr.get_statuses().await;
+        assert!(
+            after_tick[0]
+                .history_5m
+                .iter()
+                .any(|s| s.down_bytes_per_sec > 0 && s.up_bytes_per_sec > 0),
+            "5m history must record non-zero up/down throughput: {:?}",
+            after_tick[0].history_5m
+        );
+        assert!(
+            after_tick[0]
+                .history_1h
+                .iter()
+                .any(|s| s.down_bytes_per_sec > 0 && s.up_bytes_per_sec > 0),
+            "1h history must reflect live non-zero throughput"
+        );
+        assert!(after_tick[0].history_5m.iter().any(|s| {
+            s.class_bytes_per_sec[usize::from(TransportClass::Control.to_wire_byte())] > 0
+                && s.class_bytes_per_sec[usize::from(TransportClass::Terminal.to_wire_byte())] > 0
+                && s.class_bytes_per_sec[usize::from(TransportClass::BulkSnapshot.to_wire_byte())]
+                    > 0
+                && s.class_bytes_per_sec[usize::from(TransportClass::BulkFile.to_wire_byte())] > 0
+        }));
+
+        mgr.close_all();
+        server.shutdown();
+        upstream_task.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_ensure_tunnel_coalesces_and_high_rtt_does_not_block_on_bulk_sidecar() {
+        let temp_dir = temp_cert_dir("high-rtt-coalesce");
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+
+        let server = start_quic_server(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream_addr,
+            &temp_dir,
+            DEFAULT_ALPN.to_string(),
+            RedundancyMode::Auto,
+        )
+        .expect("start quic server");
+
+        // Simulate a 160ms+ WAN link (80ms each way) with 5% packet loss.
+        let bridge = LossyUdpBridge::start(
+            format!("127.0.0.1:{}", server.ready.port).parse().unwrap(),
+            LossSimConfig::with_jitter(0.05, 80, 10, 202624),
+        )
+        .await
+        .expect("start high-RTT UDP bridge");
+
+        let mgr = QuicClientManager::spawn(&tokio::runtime::Handle::current());
+        let make_req = || TunnelEnsureRequest {
+            remote_host: "127.0.0.1".into(),
+            quic_port: bridge.client_facing_addr().port(),
+            fingerprint_sha256: server.ready.fingerprint_sha256.clone(),
+            alpn: Some(DEFAULT_ALPN.into()),
+            redundancy_mode: Some(RedundancyMode::Auto),
+            connect_timeout_ms: Some(5_000),
+            direct_fallback_addr: None,
+            disabled_classes: None,
+            path_silence_fallback_ms: None,
+            prefetch_paths: Vec::new(),
+        };
+
+        let started = std::time::Instant::now();
+        let (first, second) = tokio::join!(mgr.ensure_tunnel(make_req()), mgr.ensure_tunnel(make_req()));
+        let elapsed = started.elapsed();
+        let r1 = first.expect("first ensure");
+        let r2 = second.expect("second ensure");
+        assert_eq!(r1.tunnel_key, r2.tunnel_key);
+        assert_eq!(r1.local_http_base_url, r2.local_http_base_url);
+        assert!(r1.rtt_ms >= 80.0, "expected WAN RTT >= 80ms, got {}", r1.rtt_ms);
+        assert!(
+            elapsed < Duration::from_millis(2_000),
+            "high-RTT ensure_tunnel must not stall behind bulk sidecar (took {elapsed:?})"
+        );
+
+        // Background bulk sidecar must still finish attaching without being cancelled.
+        let bulk_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut bulk_ready = false;
+        while tokio::time::Instant::now() < bulk_deadline {
+            let statuses = mgr.get_statuses().await;
+            if statuses.first().is_some_and(|s| s.bulk.bulk_ready) {
+                bulk_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(bulk_ready, "background bulk sidecar should attach on high-RTT link");
+
+        mgr.close_all();
+        server.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

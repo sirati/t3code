@@ -2,10 +2,15 @@ import * as NodeNet from "node:net";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 
 import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
+import * as ElectronWindow from "../electron/ElectronWindow.ts";
+import * as IpcChannels from "../ipc/channels.ts";
+import { installQuicEventForwarding } from "../ipc/methods/quicTunnel.ts";
 import {
   DesktopQuicTunnel,
   makeDesktopQuicTunnel,
@@ -147,79 +152,131 @@ describe("DesktopQuicTunnel", () => {
         }).pipe(Effect.provide(layer), Effect.scoped);
 
         expect(result?.localHttpBaseUrl).toBe("http://127.0.0.1:41234");
+        expect(result?.quicRpcStreams).toBe(false);
         expect(payloads).toHaveLength(1);
         expect(payloads[0]?.disabledClasses).toEqual([]);
         expect(typeof payloads[0]?.directFallbackAddr).toBe("string");
       }),
   );
 
-  it.live("forwards openRpcStream, closeRpcStream, and native RPC stream events", () =>
-    Effect.gen(function* () {
-      let nativeCallback: ((eventJson: string) => void) | undefined;
-      const openedPayloads: Array<Record<string, unknown>> = [];
-      const closedIds: Array<number> = [];
-      const fakeNative: NativeQuicTunnelManager = {
-        ensureTunnel: async () => "{}",
-        getTunnelStatuses: async () => "[]",
-        migrateTunnels: () => {},
-        setRedundancyMode: () => {},
-        setDisabledClasses: () => {},
-        closeAllTunnels: () => {},
-        setRpcEventCallback: (callback) => {
-          nativeCallback = callback;
-        },
-        openRpcStream: async (requestJson: string) => {
-          openedPayloads.push(JSON.parse(requestJson) as Record<string, unknown>);
-          return 42;
-        },
-        closeRpcStream: (streamId: number) => {
-          closedIds.push(streamId);
-        },
-      };
+  it.live(
+    "forwards openRpcStream, closeRpcStream, and executes effectful RPC stream event listeners via IPC",
+    () =>
+      Effect.gen(function* () {
+        let nativeCallback: ((eventJson: string) => void) | undefined;
+        const openedPayloads: Array<Record<string, unknown>> = [];
+        const closedIds: Array<number> = [];
+        const fakeNative: NativeQuicTunnelManager = {
+          ensureTunnel: async () =>
+            JSON.stringify({
+              tunnelKey: "papa:3773:fp",
+              localHttpBaseUrl: "http://127.0.0.1:41234",
+              localWsBaseUrl: "ws://127.0.0.1:41234",
+              remoteAddr: "100.64.0.5:3773",
+              rttMs: 12,
+              redundancyFactor: 1,
+              negotiatedAlpn: "t3-quic/2",
+            }),
+          getTunnelStatuses: async () => "[]",
+          migrateTunnels: () => {},
+          setRedundancyMode: () => {},
+          setDisabledClasses: () => {},
+          closeAllTunnels: () => {},
+          setRpcEventCallback: (callback) => {
+            nativeCallback = callback;
+          },
+          openRpcStream: async (requestJson: string) => {
+            openedPayloads.push(JSON.parse(requestJson) as Record<string, unknown>);
+            return 42;
+          },
+          closeRpcStream: (streamId: number) => {
+            closedIds.push(streamId);
+          },
+        };
 
-      const layer = Layer.effect(
-        DesktopQuicTunnel,
-        makeDesktopQuicTunnel({ loadManager: () => fakeNative }),
-      ).pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            Layer.succeed(HostProcess.Environment, {}),
-            Layer.succeed(HostProcess.Platform, "linux"),
-            Layer.succeed(HostProcess.Architecture, "x64"),
-            Layer.succeed(ElectronPowerMonitor.ElectronPowerMonitor, makeTestPowerMonitor()),
+        const sentIpc: Array<{ readonly channel: string; readonly args: ReadonlyArray<unknown> }> =
+          [];
+        const allDelivered = yield* Deferred.make<void>();
+        const fakeWindow = ElectronWindow.ElectronWindow.of({
+          create: () => Effect.never,
+          main: Effect.succeedNone,
+          currentMainOrFirst: Effect.succeedNone,
+          focusedMainOrFirst: Effect.succeedNone,
+          setMain: () => Effect.void,
+          clearMain: () => Effect.void,
+          prepareReveal: () => Effect.succeed(false),
+          reveal: () => Effect.void,
+          sendAll: (channel, ...args) =>
+            Effect.sync(() => {
+              sentIpc.push({ channel, args });
+              if (sentIpc.length === 3) {
+                Deferred.doneUnsafe(allDelivered, Exit.void);
+              }
+            }),
+          destroyAll: Effect.void,
+          syncAllAppearance: () => Effect.void,
+        });
+
+        const layer = Layer.mergeAll(
+          Layer.effect(
+            DesktopQuicTunnel,
+            makeDesktopQuicTunnel({ loadManager: () => fakeNative }),
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(HostProcess.Environment, {}),
+                Layer.succeed(HostProcess.Platform, "linux"),
+                Layer.succeed(HostProcess.Architecture, "x64"),
+                Layer.succeed(ElectronPowerMonitor.ElectronPowerMonitor, makeTestPowerMonitor()),
+              ),
+            ),
           ),
-        ),
-      );
+          Layer.succeed(ElectronWindow.ElectronWindow, fakeWindow),
+        );
 
-      const received: Array<unknown> = [];
-      const streamId = yield* Effect.gen(function* () {
-        const quic = yield* DesktopQuicTunnel;
-        yield* quic.subscribeRpcStreamEvents((event) => {
-          received.push(event);
-        });
-        const id = yield* quic.openRpcStream({
-          tunnelKey: "papa:3773:fp",
-          lane: "rpc-actions",
-          path: "/api/rpc/quic?orchestrationProtocol=2",
-          headers: { authorization: "Bearer tok" },
-          body: '{"_tag":"Request"}\n',
-        });
-        nativeCallback?.(JSON.stringify({ kind: "open", streamId: id, status: 200 }));
-        nativeCallback?.(JSON.stringify({ kind: "data", streamId: id, data: '{"ok":true}\n' }));
-        nativeCallback?.(JSON.stringify({ kind: "end", streamId: id }));
-        yield* quic.closeRpcStream(id);
-        return id;
-      }).pipe(Effect.provide(layer), Effect.scoped);
+        const { ensured, streamId } = yield* Effect.gen(function* () {
+          yield* installQuicEventForwarding();
+          const quic = yield* DesktopQuicTunnel;
+          const ensuredResult = yield* quic.ensureTunnel({
+            remoteHost: "papa.example.ts.net",
+            quicPort: 3773,
+            fingerprintSha256: "a".repeat(64),
+            alpn: "t3-quic/2",
+          });
+          const id = yield* quic.openRpcStream({
+            tunnelKey: "papa:3773:fp",
+            lane: "rpc-actions",
+            path: "/api/rpc/quic?orchestrationProtocol=2",
+            headers: { authorization: "Bearer tok" },
+            body: '{"_tag":"Request"}\n',
+          });
+          nativeCallback?.(JSON.stringify({ kind: "open", streamId: id, status: 200 }));
+          nativeCallback?.(JSON.stringify({ kind: "data", streamId: id, data: '{"ok":true}\n' }));
+          nativeCallback?.(JSON.stringify({ kind: "end", streamId: id }));
+          yield* Deferred.await(allDelivered);
+          yield* quic.closeRpcStream(id);
+          return { ensured: ensuredResult, streamId: id };
+        }).pipe(Effect.provide(layer), Effect.scoped);
 
-      expect(streamId).toBe(42);
-      expect(openedPayloads).toHaveLength(1);
-      expect(openedPayloads[0]?.lane).toBe("rpc-actions");
-      expect(closedIds).toEqual([42]);
-      expect(received).toEqual([
-        { kind: "open", streamId: 42, status: 200 },
-        { kind: "data", streamId: 42, data: '{"ok":true}\n' },
-        { kind: "end", streamId: 42 },
-      ]);
-    }),
+        expect(ensured?.quicRpcStreams).toBe(true);
+        expect(streamId).toBe(42);
+        expect(openedPayloads).toHaveLength(1);
+        expect(openedPayloads[0]?.lane).toBe("rpc-actions");
+        expect(closedIds).toEqual([42]);
+        expect(sentIpc).toEqual([
+          {
+            channel: IpcChannels.QUIC_RPC_STREAM_EVENT_CHANNEL,
+            args: [{ kind: "open", streamId: 42, status: 200 }],
+          },
+          {
+            channel: IpcChannels.QUIC_RPC_STREAM_EVENT_CHANNEL,
+            args: [{ kind: "data", streamId: 42, data: '{"ok":true}\n' }],
+          },
+          {
+            channel: IpcChannels.QUIC_RPC_STREAM_EVENT_CHANNEL,
+            args: [{ kind: "end", streamId: 42 }],
+          },
+        ]);
+      }),
   );
 });

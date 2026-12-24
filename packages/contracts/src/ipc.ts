@@ -1379,6 +1379,7 @@ export const DesktopQuicTunnelEnsureResultSchema = Schema.Struct({
   bulkSidecar: Schema.optionalKey(Schema.Boolean),
   bulkPipelineDepth: Schema.optionalKey(Schema.Int),
   negotiatedAlpn: Schema.optionalKey(Schema.String),
+  quicRpcStreams: Schema.optionalKey(Schema.Boolean),
 });
 export type DesktopQuicTunnelEnsureResult = typeof DesktopQuicTunnelEnsureResultSchema.Type;
 
@@ -1447,6 +1448,7 @@ export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   bulkPriority0Transfers: Schema.optionalKey(Schema.Number),
   bulkBatchTransfers: Schema.optionalKey(Schema.Number),
   directFileTransfers: Schema.optionalKey(Schema.Number),
+  bulkFileTransfers: Schema.optionalKey(Schema.Number),
   streamsControl: Schema.optionalKey(Schema.Number),
   streamsTerminal: Schema.optionalKey(Schema.Number),
   streamsRealtimeAudio: Schema.optionalKey(Schema.Number),

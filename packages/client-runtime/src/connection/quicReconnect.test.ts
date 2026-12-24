@@ -4,11 +4,14 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
@@ -21,6 +24,7 @@ import {
   BearerConnectionProfile,
   type ConnectionCatalogEntry,
 } from "./catalog.ts";
+import * as Connectivity from "./connectivity.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import * as ConnectionDriver from "./driver.ts";
 import {
@@ -30,6 +34,8 @@ import {
 } from "./model.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import * as ConnectionResolver from "./resolver.ts";
+import * as EnvironmentSupervisor from "./supervisor.ts";
+import * as ConnectionWakeups from "./wakeups.ts";
 import * as RpcSession from "../rpc/session.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("env-quic-race");
@@ -585,5 +591,268 @@ describe("parallel QUIC + HTTP reconnect", () => {
         }).pipe(Effect.provide(makeWithRpcDescriptor(true, false)));
         expect(noServerSupport.quicRpc).toBeUndefined();
       }),
+  );
+
+  it.effect(
+    "waits for a high-RTT QUIC dial (650ms) behind a fast HTTPS probe (150ms) when the server advertises QUIC",
+    () =>
+      Effect.gen(function* () {
+        const tunnelKey = `papa.example.ts.net:3773:${"a".repeat(64)}`;
+        const descriptorWithRpcStreams: ExecutionEnvironmentDescriptor = {
+          ...DESCRIPTOR,
+          capabilities: {
+            ...DESCRIPTOR.capabilities,
+            quicTransport: {
+              ...DESCRIPTOR.capabilities.quicTransport!,
+              quicRpcStreams: true,
+            },
+          },
+        };
+        const httpClient = HttpClient.make((req) =>
+          Effect.sleep(req.url.startsWith(REMOTE_HTTP) ? "150 millis" : "10 millis").pipe(
+            Effect.as(
+              HttpClientResponse.fromWeb(
+                req,
+                new Response(encodeDescriptor(descriptorWithRpcStreams), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              ),
+            ),
+          ),
+        );
+
+        const { layer } = makeTestLayers({
+          httpClient,
+          descriptor: descriptorWithRpcStreams,
+          quicGateway: {
+            resolvePinned: () =>
+              Effect.sleep("650 millis").pipe(
+                Effect.as(
+                  Option.some({
+                    httpBaseUrl: QUIC_LOCAL_HTTP,
+                    wsBaseUrl: QUIC_LOCAL_WS,
+                    tunnelKey,
+                    quicRpcStreams: true,
+                  }),
+                ),
+              ),
+            resolve: () => Effect.succeedNone,
+          },
+          quicRpcTransport: {
+            available: true,
+            openStream: () => Effect.succeed(1),
+            closeStream: () => Effect.void,
+            subscribeEvents: () => () => {},
+          },
+        });
+
+        const fiber = yield* Effect.forkChild(
+          Effect.gen(function* () {
+            const resolver = yield* ConnectionResolver.ConnectionResolver;
+            return yield* resolver.prepare(ENTRY);
+          }).pipe(Effect.provide(layer)),
+        );
+
+        yield* TestClock.adjust("1 second");
+        const prepared = yield* Fiber.join(fiber);
+
+        expect(prepared.httpBaseUrl).toBe(QUIC_LOCAL_HTTP);
+        expect(prepared.quicRpc).toEqual({
+          tunnelKey,
+          httpBaseUrl: QUIC_LOCAL_HTTP,
+        });
+      }),
+  );
+
+  it.effect(
+    "dials advertised QUIC via resolve() immediately when resolvePinned() misses after a cert rotation",
+    () =>
+      Effect.gen(function* () {
+        const tunnelKey = `papa.example.ts.net:3773:${"b".repeat(64)}`;
+        const descriptorWithRpcStreams: ExecutionEnvironmentDescriptor = {
+          ...DESCRIPTOR,
+          capabilities: {
+            ...DESCRIPTOR.capabilities,
+            quicTransport: {
+              port: 3773,
+              fingerprintSha256: "b".repeat(64),
+              alpn: "t3-quic/2",
+              adaptiveRedundancy: true,
+              quicRpcStreams: true,
+            },
+          },
+        };
+        const httpClient = HttpClient.make((req) =>
+          Effect.sleep("50 millis").pipe(
+            Effect.as(
+              HttpClientResponse.fromWeb(
+                req,
+                new Response(encodeDescriptor(descriptorWithRpcStreams), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              ),
+            ),
+          ),
+        );
+
+        const { layer } = makeTestLayers({
+          httpClient,
+          descriptor: descriptorWithRpcStreams,
+          quicGateway: {
+            // Fails after the 100ms head-start (e.g. rotated cert pin rejected during handshake).
+            resolvePinned: () => Effect.sleep("200 millis").pipe(Effect.as(Option.none())),
+            resolve: () =>
+              Effect.succeedSome({
+                httpBaseUrl: QUIC_LOCAL_HTTP,
+                wsBaseUrl: QUIC_LOCAL_WS,
+                tunnelKey,
+                quicRpcStreams: true,
+              }),
+          },
+          quicRpcTransport: {
+            available: true,
+            openStream: () => Effect.succeed(1),
+            closeStream: () => Effect.void,
+            subscribeEvents: () => () => {},
+          },
+        });
+
+        const fiber = yield* Effect.forkChild(
+          Effect.gen(function* () {
+            const resolver = yield* ConnectionResolver.ConnectionResolver;
+            return yield* resolver.prepare(ENTRY);
+          }).pipe(Effect.provide(layer)),
+        );
+
+        yield* TestClock.adjust("500 millis");
+        const prepared = yield* Fiber.join(fiber);
+        expect(prepared.httpBaseUrl).toBe(QUIC_LOCAL_HTTP);
+        expect(prepared.quicRpc).toEqual({
+          tunnelKey,
+          httpBaseUrl: QUIC_LOCAL_HTTP,
+        });
+      }),
+  );
+
+  it.effect(
+    "supervisor upgrades a direct HTTPS bearer session to QUIC seamlessly once QUIC becomes ready",
+    () =>
+      Effect.gen(function* () {
+        let quicReady = false;
+        const tunnelKey = `papa.example.ts.net:3773:${"a".repeat(64)}`;
+        const descriptorWithRpcStreams: ExecutionEnvironmentDescriptor = {
+          ...DESCRIPTOR,
+          capabilities: {
+            ...DESCRIPTOR.capabilities,
+            quicTransport: {
+              ...DESCRIPTOR.capabilities.quicTransport!,
+              quicRpcStreams: true,
+            },
+          },
+        };
+
+        const makeDummySession = (): RpcSession.RpcSession =>
+          ({
+            ready: Effect.void,
+            closed: Effect.never,
+            probe: Effect.void,
+            inboundFrames: Effect.succeed(1),
+            awaitingReply: Effect.succeed(false),
+            initialConfig: Effect.never,
+            client: {} as RpcSession.RpcSession["client"],
+            subscribeServerConfig: () => Stream.empty,
+          }) as unknown as RpcSession.RpcSession;
+
+        const connectedUrls: Array<string> = [];
+        const upgraded = yield* Deferred.make<void>();
+        const driver = ConnectionDriver.ConnectionDriver.of({
+          connect: (_entry, reportProgress) =>
+            Effect.gen(function* () {
+              const useQuic = quicReady;
+              const prepared = {
+                environmentId: ENVIRONMENT_ID,
+                label: "Papa",
+                httpBaseUrl: useQuic ? QUIC_LOCAL_HTTP : REMOTE_HTTP,
+                socketUrl: useQuic ? `${QUIC_LOCAL_WS}/ws` : `${REMOTE_WS}/ws`,
+                httpAuthorization: { _tag: "Bearer" as const, token: "tok" },
+                target: ENTRY.target,
+                descriptor: descriptorWithRpcStreams,
+                ...(useQuic ? { quicRpc: { tunnelKey, httpBaseUrl: QUIC_LOCAL_HTTP } } : {}),
+              };
+              connectedUrls.push(prepared.httpBaseUrl);
+              const session = makeDummySession();
+              yield* reportProgress({ stage: "opening", prepared });
+              yield* reportProgress({ stage: "synchronizing", prepared, session });
+              return { prepared, session, refusedRouteIds: [] };
+            }),
+          preflight: () => Effect.succeed("ready"),
+          checkHost: () => Effect.succeed("answered"),
+        });
+
+        const supervisorLayer = Layer.mergeAll(
+          Layer.succeed(ConnectionDriver.ConnectionDriver, driver),
+          Connectivity.layer({ status: Effect.succeed("online"), changes: Stream.empty }),
+          ConnectionWakeups.layer({ changes: Stream.empty }),
+          Layer.succeed(ClientCapabilities.QuicTunnelGateway, {
+            resolvePinned: () =>
+              Effect.sync(() =>
+                quicReady
+                  ? Option.some({
+                      httpBaseUrl: QUIC_LOCAL_HTTP,
+                      wsBaseUrl: QUIC_LOCAL_WS,
+                      tunnelKey,
+                      quicRpcStreams: true,
+                    })
+                  : Option.none(),
+              ),
+            resolve: () => Effect.succeedNone,
+          }),
+        );
+
+        const supervisor = yield* EnvironmentSupervisor.make(ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(supervisorLayer));
+
+        const initialConnected = yield* Deferred.make<void>();
+        yield* SubscriptionRef.changes(supervisor.state).pipe(
+          Stream.runForEach((st) =>
+            st.phase === "connected"
+              ? Deferred.succeed(initialConnected, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+
+        // Watch prepared changes until the initial direct HTTPS session upgrades to QUIC loopback.
+        yield* SubscriptionRef.changes(supervisor.prepared).pipe(
+          Stream.runForEach((value) =>
+            Option.exists(value, (p) => p.httpBaseUrl === QUIC_LOCAL_HTTP)
+              ? Deferred.succeed(upgraded, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+
+        // Wait until the initial direct HTTPS session is connected, then bring QUIC online.
+        yield* Deferred.await(initialConnected);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        const initialPrepared = yield* SubscriptionRef.get(supervisor.prepared);
+        expect(Option.getOrNull(initialPrepared)?.httpBaseUrl).toBe(REMOTE_HTTP);
+
+        quicReady = true;
+        yield* TestClock.adjust("4 seconds");
+        yield* Deferred.await(upgraded);
+
+        const finalPrepared = yield* SubscriptionRef.get(supervisor.prepared);
+        expect(Option.getOrNull(finalPrepared)?.httpBaseUrl).toBe(QUIC_LOCAL_HTTP);
+        expect(Option.getOrNull(finalPrepared)?.quicRpc).toEqual({
+          tunnelKey,
+          httpBaseUrl: QUIC_LOCAL_HTTP,
+        });
+        expect(connectedUrls).toEqual([REMOTE_HTTP, QUIC_LOCAL_HTTP]);
+      }).pipe(Effect.scoped),
   );
 });

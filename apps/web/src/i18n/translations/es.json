@@ -6659,6 +6659,7 @@
   "dbd3febb5f3e109a": "Abrir ejecución",
   "687716a9a272fdbc": ["No se pudo descargar ", ["name"]],
   "42c2b330d1501e1d": "El adjunto no está disponible.",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "e4213495c52a2956": "No se pudo interrumpir el turno actual.",
   "5a396eeba2174be7": "No se puede añadir al chat",
   "730483f0d07d3c11": "El cuadro de mensaje está ocupado; vuelve a intentarlo cuando esté listo.",
@@ -6683,6 +6684,8 @@
       }
     ]
   ],
+  "f0069d727b1ab87a": "Activating…",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "e45dcf348dd8213e": "Esta conexión no puede cambiar hilos.",
   "4cf9f622f256004d": "Falta la carpeta de trabajo",
   "4a57287a5c4bd4c6": "Preparando la máquina",
@@ -6690,6 +6693,7 @@
   "5fe8a6634a3529f6": "Enviando comentarios",
   "67a503b54c93e830": "Cargando mensajes",
   "1d71de619ed453a1": "Preparando el worktree",
+  "4d00bfb609d8175e": "This thread is in another workspace.",
   "14e47f82040ceff1": "La API del portapapeles no está disponible al copiar el comando.",
   "fe23c9028563a843": "No se pudo copiar el comando al portapapeles.",
   "53aa3165c34a2082": "Copiar comando",
@@ -8018,6 +8022,7 @@
   "e1e4c1a19b43ccce": "Hidden",
   "3fa8f2db539948b2": "Cargando",
   "b655b62eded46c1a": "No se pudieron cargar los hilos anteriores. Reintentar",
+  "0b8749c2d0d1621f": "Other Workspaces",
   "08ff4b5e32bc46b8": "No hay proyectos que coincidan.",
   "6392f9e0f61ae70c": "Aún no hay proyectos",
   "19df05d390e2c3ae": "Mostrar todos los proyectos",
@@ -15695,6 +15700,7 @@
   "90affb45e8855742": ["Abrir en ", ["host"]],
   "3e8600bbd366d3b6": "Copiar enlace",
   "dbffeb94bb6f66bb": "Copiar otros",
+  "0dd90bba2559ad88": "Archive everywhere",
   "6a3ad942ccef649c": "No se pudo copiar el enlace",
   "aa33f1bf18961089": "Revisión solicitada",
   "01ae2533bad86ff9": "Creadas por mí",
@@ -21485,6 +21491,30 @@
   "3619518d439b259d": "p. ej., Trabajo, Personal",
   "a9b1d067ab7aafb8": "No se pudo renombrar el espacio de trabajo.",
   "a42b4f7f552c4c1c": "Renombrar espacio de trabajo",
+  "99e1c0775746204a": "Delete workspace",
+  "18a220a22e572e76": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled thread. Choose what to do with it before deleting."
+        ],
+        "other": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled threads. Choose what to do with them before deleting."
+        ]
+      }
+    ]
+  ],
+  "d5bd7df51307f66c": "Target workspace",
   "276733fc555906a9": "Cada espacio de trabajo tiene sus propias vistas de hilos, elementos fijados, grupos y visibilidad de bandeja de entrada en este entorno.",
   "abaca0971371a217": "¿Deben ser visibles todos los hilos existentes en este espacio de trabajo?",
   "89c3f791395ae0ac": "Sí, incluir los hilos existentes",
@@ -21493,6 +21523,19 @@
   "980c6674c62ef522": "Empezar vacío solo con los hilos nuevos creados en este espacio de trabajo. Los hilos anteriores siguen siendo buscables.",
   "135f0709b8df3c56": "Nombre del espacio de trabajo",
   "5bd3f8983b016d1e": "Crear espacio de trabajo",
+  "5b1b93d00c0cf2c5": [
+    "Move all unsettled threads to ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "863a0e664ed6a9a7": "Keeps them active in the default workspace.",
+  "fd7795b0a8e2d7d8": "Move to a different workspace",
+  "a94d6744747cd43a": "Choose another workspace to keep these threads active in.",
+  "93aacb7f7be6b2da": "Settle everything",
+  "2bad814b51bb4ab8": "Settles them for this workspace and only settles globally if no other workspace has them active.",
+  "6beb48a78b5c1680": "Delete workspace",
   "2a3ac6c5345aff3c": "Cambia de espacio de trabajo o elige qué espacio de trabajo predeterminado ven los clientes estándar en este entorno.",
   "2543655df54b5176": "Activo",
   "7129bf31afe48ca7": "Espacio de trabajo predeterminado",

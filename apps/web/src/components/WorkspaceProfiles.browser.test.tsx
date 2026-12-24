@@ -9,6 +9,8 @@ import {
   DEFAULT_SERVER_SETTINGS,
   DEFAULT_THREAD_VIEW,
   DEFAULT_WORKSPACE_PROFILE,
+  EVERYTHING_WORKSPACE_PROFILE,
+  EVERYTHING_WORKSPACE_PROFILE_ID,
   EnvironmentId,
   IsoDateTime,
   ProjectId,
@@ -384,13 +386,13 @@ describe("Workspaces browser workflows", () => {
     expect(sentFromBadge?.textContent?.toLowerCase()).not.toContain("workspace");
   });
 
-  it("renders SidebarWorkspaceSwitcher only with multiple workspaces and switches workspace on selection", async () => {
+  it("renders SidebarWorkspaceSwitcher only with multiple concrete workspaces and shows Everything", async () => {
     const onSelect = vi.fn();
     const onManage = vi.fn();
 
     await using singleScreen = await render(
       <SidebarWorkspaceSwitcher
-        workspaces={[DEFAULT_WORKSPACE_PROFILE]}
+        workspaces={[DEFAULT_WORKSPACE_PROFILE, EVERYTHING_WORKSPACE_PROFILE]}
         activeWorkspace={DEFAULT_WORKSPACE_PROFILE}
         defaultWorkspaceId={DEFAULT_WORKSPACE_PROFILE.id}
         onSelectWorkspace={onSelect}
@@ -403,7 +405,7 @@ describe("Workspaces browser workflows", () => {
 
     await using multiScreen = await render(
       <SidebarWorkspaceSwitcher
-        workspaces={[PERSONAL_WORKSPACE, WORK_WORKSPACE]}
+        workspaces={[PERSONAL_WORKSPACE, WORK_WORKSPACE, EVERYTHING_WORKSPACE_PROFILE]}
         activeWorkspace={PERSONAL_WORKSPACE}
         defaultWorkspaceId={PERSONAL_ID}
         onSelectWorkspace={onSelect}
@@ -416,16 +418,46 @@ describe("Workspaces browser workflows", () => {
     await userEvent.click(trigger);
 
     const workOption = page.getByTestId(`sidebar-workspace-option-${WORK_ID}`);
+    const everythingOption = page.getByTestId(
+      `sidebar-workspace-option-${EVERYTHING_WORKSPACE_PROFILE_ID}`,
+    );
     await expect.element(workOption).toBeVisible();
+    await expect.element(everythingOption).toBeVisible();
     await userEvent.click(workOption);
     expect(onSelect).toHaveBeenCalledWith(WORK_ID);
   });
 
-  it("renders WorkspaceProfilesSettingsSection with delete guard and 'Should all existing threads be visible in this workspace?' first in Create dialog", async () => {
+  it("renders WorkspaceProfilesSettingsSection with built-in Everything guard, Create dialog prompt order, and DeleteWorkspaceDialog for unsettled threads", async () => {
+    const sideId = T3WorkspaceProfileId.make("side");
+    const sideWorkspace: T3WorkspaceProfile = {
+      id: sideId,
+      name: "Side",
+      createdAt: IsoDateTime.make("2026-01-03T00:00:00.000Z"),
+      threadViews: [DEFAULT_THREAD_VIEW],
+      mailboxQueueDeferrals: [],
+    };
+    const workThreadId = ThreadId.make("t-work-unsettled");
     const registry = createWorkspaceRegistry({
-      workspaces: [DEFAULT_WORKSPACE_PROFILE],
-      defaultWorkspaceId: DEFAULT_WORKSPACE_PROFILE.id,
-      activeWorkspaceId: DEFAULT_WORKSPACE_PROFILE.id,
+      workspaces: [PERSONAL_WORKSPACE, WORK_WORKSPACE, sideWorkspace, EVERYTHING_WORKSPACE_PROFILE],
+      defaultWorkspaceId: PERSONAL_ID,
+      activeWorkspaceId: PERSONAL_ID,
+      workspaceStates: new Map<ThreadId, ReadonlyArray<ThreadWorkspaceStateEntry>>([
+        [
+          workThreadId,
+          [
+            {
+              threadId: workThreadId,
+              workspaceId: WORK_ID,
+              seenAt: IsoDateTime.make("2026-12-22T10:00:00.000Z"),
+              lastSentAt: IsoDateTime.make("2026-12-22T10:00:00.000Z"),
+              settledAt: null,
+              archivedAt: null,
+              pinnedAt: null,
+              group: null,
+            },
+          ],
+        ],
+      ]),
     });
     using _cleanup = {
       [Symbol.dispose]() {
@@ -439,11 +471,26 @@ describe("Workspaces browser workflows", () => {
       </RegistryContext>,
     );
 
-    const deleteBtn = screen.getByTestId(
-      `workspace-profile-delete-${DEFAULT_WORKSPACE_PROFILE.id}`,
-    );
-    await expect.element(deleteBtn).toBeDisabled();
+    // Built-in Everything workspace is listed, marked Built-in, and has NO rename/delete buttons.
+    await expect
+      .element(screen.getByTestId(`workspace-profile-row-${EVERYTHING_WORKSPACE_PROFILE_ID}`))
+      .toBeVisible();
+    expect(
+      screen.container.querySelector(
+        `[data-testid="workspace-profile-rename-${EVERYTHING_WORKSPACE_PROFILE_ID}"]`,
+      ),
+    ).toBeNull();
+    expect(
+      screen.container.querySelector(
+        `[data-testid="workspace-profile-delete-${EVERYTHING_WORKSPACE_PROFILE_ID}"]`,
+      ),
+    ).toBeNull();
 
+    // Default concrete workspace cannot be deleted.
+    const deletePersonalBtn = screen.getByTestId(`workspace-profile-delete-${PERSONAL_ID}`);
+    await expect.element(deletePersonalBtn).toBeDisabled();
+
+    // Create workspace dialog asks existing-threads question first.
     await userEvent.click(screen.getByTestId("workspace-profiles-add-button"));
     await expect.element(page.getByTestId("create-workspace-dialog")).toBeVisible();
     await expect
@@ -451,12 +498,20 @@ describe("Workspaces browser workflows", () => {
       .toBeVisible();
     await expect.element(page.getByTestId("create-workspace-include-existing-yes")).toBeVisible();
     await expect.element(page.getByTestId("create-workspace-include-existing-no")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+
+    // Clicking delete on Work (which has 1 unsettled thread) opens DeleteWorkspaceDialog with all 3 options.
+    await userEvent.click(screen.getByTestId(`workspace-profile-delete-${WORK_ID}`));
+    await expect.element(page.getByTestId("delete-workspace-dialog")).toBeVisible();
+    await expect.element(page.getByTestId("delete-workspace-move-default")).toBeVisible();
+    await expect.element(page.getByTestId("delete-workspace-move-other")).toBeVisible();
+    await expect.element(page.getByTestId("delete-workspace-settle")).toBeVisible();
   });
 
-  it("renders compact 'Sent from <Name>' indicator on ChatHeader without the word 'workspace'", async () => {
+  it("never renders 'Sent from <Name>' in ChatHeader title bar even when another workspace sent on the thread", async () => {
     const threadId = ThreadId.make("t-header-origin");
     const registry = createWorkspaceRegistry({
-      workspaces: [PERSONAL_WORKSPACE, WORK_WORKSPACE],
+      workspaces: [PERSONAL_WORKSPACE, WORK_WORKSPACE, EVERYTHING_WORKSPACE_PROFILE],
       defaultWorkspaceId: PERSONAL_ID,
       activeWorkspaceId: WORK_ID,
       workspaceStates: new Map<ThreadId, ReadonlyArray<ThreadWorkspaceStateEntry>>([
@@ -498,10 +553,7 @@ describe("Workspaces browser workflows", () => {
       </RegistryContext>,
     );
 
-    const indicator = screen.getByTestId("thread-sent-from-indicator");
-    await expect.element(indicator).toBeVisible();
-    await expect.element(indicator).toHaveTextContent("Sent from Personal");
-    const rawText = indicator.element().textContent ?? "";
-    expect(rawText.toLowerCase()).not.toContain("workspace");
+    expect(screen.container.querySelector('[data-testid="thread-sent-from-indicator"]')).toBeNull();
+    expect(screen.container.textContent).not.toContain("Sent from");
   });
 });

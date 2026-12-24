@@ -227,6 +227,7 @@ export interface Preferences {
   readonly threadListWorkingShelfExpanded?: boolean;
   readonly threadListNotSettledShelfExpanded?: boolean;
   readonly threadListHiddenShelfExpanded?: boolean;
+  readonly threadListOtherWorkspacesShelfExpanded?: boolean;
   readonly activeThreadViewId?: string;
   /** Device-local active workspace selection (never synced across devices). */
   readonly activeWorkspaceId?: T3WorkspaceProfileId;
@@ -356,6 +357,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     threadListWorkingShelfExpanded?: boolean;
     threadListNotSettledShelfExpanded?: boolean;
     threadListHiddenShelfExpanded?: boolean;
+    threadListOtherWorkspacesShelfExpanded?: boolean;
     activeThreadViewId?: string;
     activeWorkspaceId?: T3WorkspaceProfileId;
     localWorkspaces?: ReadonlyArray<T3WorkspaceProfile>;
@@ -609,6 +611,10 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (typeof parsed.threadListHiddenShelfExpanded === "boolean") {
     preferences.threadListHiddenShelfExpanded = parsed.threadListHiddenShelfExpanded;
+  }
+  if (typeof parsed.threadListOtherWorkspacesShelfExpanded === "boolean") {
+    preferences.threadListOtherWorkspacesShelfExpanded =
+      parsed.threadListOtherWorkspacesShelfExpanded;
   }
   if (
     typeof parsed.activeThreadViewId === "string" &&

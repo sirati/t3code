@@ -82,6 +82,30 @@ describe("buildThreadActionMenuItems", () => {
     expect(items.find((item) => item.id === "turn-into-project")?.disabled).toBe(true);
     expect(items.find((item) => item.id === "continue-elsewhere")?.disabled).toBe(true);
   });
+
+  it("labels Archive as 'Archive everywhere' only when archiveEverywhere is true", () => {
+    const singleItems = buildThreadActionMenuItems({ ...baseState, archiveEverywhere: false });
+    expect(singleItems.find((item) => item.id === "archive")?.label).toBe("Archive thread");
+
+    const everywhereItems = buildThreadActionMenuItems({ ...baseState, archiveEverywhere: true });
+    expect(everywhereItems.find((item) => item.id === "archive")?.label).toBe("Archive everywhere");
+
+    const sidebarSingle = buildSidebarThreadMenuItems({
+      ...baseState,
+      confirmsDelete: false,
+      archiveEverywhere: false,
+    });
+    expect(sidebarSingle.find((item) => item.id === "archive")?.label).toBe("Archive");
+
+    const sidebarEverywhere = buildSidebarThreadMenuItems({
+      ...baseState,
+      confirmsDelete: false,
+      archiveEverywhere: true,
+    });
+    expect(sidebarEverywhere.find((item) => item.id === "archive")?.label).toBe(
+      "Archive everywhere",
+    );
+  });
 });
 
 describe("buildSidebarThreadMenuItems", () => {

@@ -1,4 +1,10 @@
 import {
+  DEFAULT_WORKSPACE_PROFILE,
+  EVERYTHING_WORKSPACE_PROFILE,
+  IsoDateTime,
+  ThreadId,
+} from "@t3tools/contracts";
+import {
   formatSentFromWorkspaceLabel,
   resolveThreadRowSentFromLabel,
   type ThreadWorkspaceVisibilityEntry,
@@ -102,7 +108,10 @@ describe("mobile thread workspace menu & Sent from formatting", () => {
     const singleItems = buildHomeListFilterMenuItems({
       environments: [],
       projects: [],
-      workspaces: [{ id: "default", name: "Default" }],
+      workspaces: [
+        { id: "default", name: "Default" },
+        { id: "everything", name: "Everything" },
+      ],
       activeWorkspaceId: "default",
       onSelectWorkspace,
       onManageWorkspaces,
@@ -155,19 +164,75 @@ describe("mobile thread workspace menu & Sent from formatting", () => {
     expect(onManageWorkspaces).toHaveBeenCalledOnce();
   });
 
-  it("reuses shared Sent from <Name> formatting without the word workspace", () => {
+  it("reuses shared Sent from <Name> formatting strictly when another concrete workspace actually sent", () => {
     const label = formatSentFromWorkspaceLabel("Personal");
     expect(label).toBe("Sent from Personal");
     expect(label.toLowerCase()).not.toContain("workspace");
 
+    const workspaces = [
+      DEFAULT_WORKSPACE_PROFILE,
+      {
+        ...DEFAULT_WORKSPACE_PROFILE,
+        id: "work",
+        name: "Work",
+      },
+      EVERYTHING_WORKSPACE_PROFILE,
+    ];
     const rowLabel = resolveThreadRowSentFromLabel({
-      hasMultipleWorkspaces: true,
+      workspaces,
       activeWorkspaceId: "default",
-      originWorkspace: { id: "work", name: "Work" },
-      isVisibleInActiveWorkspace: true,
-      searching: false,
+      statesForThread: [
+        {
+          threadId: ThreadId.make("t-1"),
+          workspaceId: "work",
+          seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+          lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        },
+      ],
     });
     expect(rowLabel).toBe("Sent from Work");
     expect(rowLabel?.toLowerCase()).not.toContain("workspace");
+
+    // Never show Sent from when another workspace has not sent (lastSentAt === null) or active workspace sent.
+    expect(
+      resolveThreadRowSentFromLabel({
+        workspaces,
+        activeWorkspaceId: "default",
+        statesForThread: [
+          {
+            threadId: ThreadId.make("t-1"),
+            workspaceId: "work",
+            seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+            lastSentAt: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+        ],
+      }),
+    ).toBeNull();
+    expect(
+      resolveThreadRowSentFromLabel({
+        workspaces,
+        activeWorkspaceId: "work",
+        statesForThread: [
+          {
+            threadId: ThreadId.make("t-1"),
+            workspaceId: "work",
+            seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+            lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+        ],
+      }),
+    ).toBeNull();
   });
 });

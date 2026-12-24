@@ -12688,6 +12688,28 @@
   "cb0d9494d5cc454a": "Impossible de supprimer l’espace de travail",
   "d6bf5f7099281e28": "Impossible de mettre à jour l’espace de travail par défaut",
   "953a39483d2b1317": "Créer un espace de travail",
+  "928c33c3b635b701": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " unsettled thread"],
+        "other": [["count"], " unsettled threads"]
+      }
+    ]
+  ],
+  "ad312e97c0b7a734": ["Delete “", ["name"], "”?"],
+  "4d49b1f58b00224f": [
+    "Choose what to do with ",
+    ["countLabel"],
+    " in this workspace before deleting it."
+  ],
+  "f3d4f61e5ec1d31f": ["Move all unsettled threads to ", ["name"]],
+  "841d364e7142f965": "Keeps them active in the default workspace.",
+  "09dd1db0fdb16cb2": "Move to a different workspace",
+  "16672977a31f97ca": "Move all unsettled threads into another workspace.",
+  "d73fe8d7462199e3": "Settle everything",
+  "6a9fe036c4edbf60": "Settles them for this workspace, and only marks a thread globally settled if no other workspace still has it active.",
   "8d19ef8795c8bf79": "Chaque espace de travail possède ses propres vues de fils, épingles, groupes et visibilité de boîte de réception sur cet environnement.",
   "1329b6ce9097ea24": "Oui, inclure les fils existants",
   "7dd47007d9989977": "Les fils actifs existants démarrent actifs et les fils déjà terminés démarrent terminés.",
@@ -12695,6 +12717,7 @@
   "44f6caefe9f6f960": "Démarrer vide avec uniquement les nouveaux fils créés dans cet espace de travail. Les fils plus anciens restent consultables.",
   "3619518d439b259d": "ex. Travail, Personnel",
   "e9ad45543ac9b906": "L’espace de travail actif ne s’applique qu’à cet appareil. Les profils d’espace de travail se synchronisent sur les environnements connectés.",
+  "cd726016f1362d1f": "Built-in",
   "0325345a208bc875": "Actif",
   "12ba7656499a5d7b": ["Renommer ", ["name"]],
   "d810ec7c6078968a": ["Supprimer ", ["name"]],
@@ -13230,6 +13253,8 @@
   "95954cda3130bded": "Envoyez votre réponse à l’approbation sans pièces jointes ni contexte ajouté.",
   "3dc87739c7bec663": "Impossible de modifier le message",
   "2d70e3b344c65591": "La conversation n’a pas pu être affichée",
+  "77d747adec231522": "This thread is in another workspace.",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "3931dd33281646aa": "Démarrage de la tâche…",
   "1e4799a24780496c": "Copier le lien du prompt",
   "c8b554791f39f200": [["title"], " ", ["before"], " → ", ["after"], " jetons"],
@@ -13317,6 +13342,7 @@
   "004a7c346792b455": ["Impossible de joindre ", ["environment"]],
   "b0ef7fe4b1bf4c1d": "Le fil s’ouvrira dès la connexion.",
   "4f612bf1873cfdc6": "Nouvelle tentative…",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "4e7c2a355bae7758": ["Sous-agent de ", ["title"]],
   "6dc6e15aee107fc5": ["Depuis ", ["origin"]],
   "41205c2f80ac7c09": "Impossible de reprendre le fil",
@@ -13489,6 +13515,19 @@
   ],
   "212c7a5ff1b4dcb4": "Réduit les fils clos.",
   "09c38219cc596953": "Développe les fils clos.",
+  "ef82a49623c60123": "Other Workspaces",
+  "64fa4cfbb6ba87c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " thread in other workspaces"],
+        "other": [["count"], " threads in other workspaces"]
+      }
+    ]
+  ],
+  "3b1154554b8212b4": "Collapses threads from other workspaces.",
+  "d3e075a2ece07833": "Expands threads from other workspaces.",
   "e6998174694df4fb": "Not Settled",
   "0403a897ad6aad35": [
     [
@@ -13533,7 +13572,9 @@
     ]
   ],
   "44cce1ae2a0c6181": "Organiser les fils…",
+  "58a7bd2e654ce08f": "Archive everywhere",
   "76381aba1fa60acd": "Essayez de copier à nouveau ce fil.",
+  "ddf8d04593735d6e": ["Archive ", ["title"], " everywhere"],
   "3f2c947ba5cd21d9": "Ouvre le fil. Balayez vers la gauche pour l’archiver.",
   "efa198520bc8e843": "Ouvre le fil. Balayez vers la gauche pour les actions d’archivage et de report.",
   "5d62b7e79f946033": "Ouvre le fil. Balayez vers la gauche pour le réveiller.",

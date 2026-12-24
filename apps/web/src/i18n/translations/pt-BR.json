@@ -6666,6 +6666,7 @@
   "dbd3febb5f3e109a": "Abrir execução",
   "687716a9a272fdbc": ["Não foi possível baixar ", ["name"]],
   "42c2b330d1501e1d": "O anexo não está disponível.",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "e4213495c52a2956": "Falha ao interromper o turno atual.",
   "5a396eeba2174be7": "Não foi possível adicionar ao chat",
   "730483f0d07d3c11": "O editor de mensagens está ocupado; tente novamente quando estiver pronto.",
@@ -6690,6 +6691,8 @@
       }
     ]
   ],
+  "f0069d727b1ab87a": "Activating…",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "e45dcf348dd8213e": "Esta conexão não pode alterar threads.",
   "4cf9f622f256004d": "Pasta de trabalho ausente",
   "4a57287a5c4bd4c6": "Preparando a máquina",
@@ -6697,6 +6700,7 @@
   "5fe8a6634a3529f6": "Enviando feedback",
   "67a503b54c93e830": "Carregando mensagens",
   "1d71de619ed453a1": "Preparando o worktree",
+  "4d00bfb609d8175e": "This thread is in another workspace.",
   "14e47f82040ceff1": "A API da área de transferência não está disponível ao copiar o comando.",
   "fe23c9028563a843": "Falha ao copiar o comando para a área de transferência.",
   "53aa3165c34a2082": "Copiar comando",
@@ -8018,6 +8022,7 @@
   "e1e4c1a19b43ccce": "Hidden",
   "3fa8f2db539948b2": "Carregando",
   "b655b62eded46c1a": "Não foi possível carregar threads mais antigas. Tentar novamente",
+  "0b8749c2d0d1621f": "Other Workspaces",
   "08ff4b5e32bc46b8": "Nenhum projeto correspondente.",
   "6392f9e0f61ae70c": "Nenhum projeto ainda",
   "19df05d390e2c3ae": "Mostrar todos os projetos",
@@ -15736,6 +15741,7 @@
   "90affb45e8855742": ["Abrir no ", ["host"]],
   "3e8600bbd366d3b6": "Copiar link",
   "dbffeb94bb6f66bb": "Copiar outros",
+  "0dd90bba2559ad88": "Archive everywhere",
   "6a3ad942ccef649c": "Não foi possível copiar o link",
   "aa33f1bf18961089": "Revisão solicitada",
   "01ae2533bad86ff9": "De sua autoria",
@@ -21518,6 +21524,30 @@
   "3619518d439b259d": "ex.: Trabalho, Pessoal",
   "a9b1d067ab7aafb8": "Não foi possível renomear o workspace.",
   "a42b4f7f552c4c1c": "Renomear workspace",
+  "99e1c0775746204a": "Delete workspace",
+  "18a220a22e572e76": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled thread. Choose what to do with it before deleting."
+        ],
+        "other": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled threads. Choose what to do with them before deleting."
+        ]
+      }
+    ]
+  ],
+  "d5bd7df51307f66c": "Target workspace",
   "276733fc555906a9": "Cada workspace tem suas próprias visualizações de threads, fixações, grupos e visibilidade na caixa de entrada neste ambiente.",
   "abaca0971371a217": "Todas as threads existentes devem ficar visíveis neste workspace?",
   "89c3f791395ae0ac": "Sim, incluir threads existentes",
@@ -21526,6 +21556,19 @@
   "980c6674c62ef522": "Começar vazio apenas com novas threads criadas neste workspace. Threads antigas continuam pesquisáveis.",
   "135f0709b8df3c56": "Nome do workspace",
   "5bd3f8983b016d1e": "Criar workspace",
+  "5b1b93d00c0cf2c5": [
+    "Move all unsettled threads to ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "863a0e664ed6a9a7": "Keeps them active in the default workspace.",
+  "fd7795b0a8e2d7d8": "Move to a different workspace",
+  "a94d6744747cd43a": "Choose another workspace to keep these threads active in.",
+  "93aacb7f7be6b2da": "Settle everything",
+  "2bad814b51bb4ab8": "Settles them for this workspace and only settles globally if no other workspace has them active.",
+  "6beb48a78b5c1680": "Delete workspace",
   "2a3ac6c5345aff3c": "Alterne entre workspaces ou escolha qual workspace padrão os clientes padrão veem neste ambiente.",
   "2543655df54b5176": "Ativo",
   "7129bf31afe48ca7": "Workspace padrão",

@@ -143,6 +143,10 @@ import {
   EnvironmentAuthorizationError,
   ThreadId,
   WorkspaceProfileError,
+  getConcreteWorkspaceProfiles,
+  isEverythingWorkspaceId,
+  normalizeWorkspaceProfiles,
+  resolveDefaultConcreteWorkspaceId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
   AgentCityError,
@@ -4090,9 +4094,37 @@ const layerWsRpc = (
             "ws.orchestrationV2.getOlderSettledThreads",
           )(
             function* (input) {
+              const workspaceFilter =
+                input.workspaceId !== undefined &&
+                !isEverythingWorkspaceId(input.workspaceId) &&
+                Option.isSome(workspaceProfilesOption)
+                  ? yield* serverSettings.getSettings.pipe(
+                      Effect.map((settings) => {
+                        const normalized = normalizeWorkspaceProfiles(
+                          settings.workspaces,
+                          settings.defaultWorkspaceId,
+                        );
+                        const concreteIds = getConcreteWorkspaceProfiles(normalized.workspaces).map(
+                          (ws) => ws.id,
+                        );
+                        const defaultConcreteId = resolveDefaultConcreteWorkspaceId(
+                          normalized.workspaces,
+                          normalized.defaultWorkspaceId,
+                        );
+                        return {
+                          workspaceId: input.workspaceId!,
+                          isDefaultConcreteWorkspace: input.workspaceId === defaultConcreteId,
+                          activeConcreteWorkspaceIds: concreteIds,
+                        };
+                      }),
+                    )
+                  : undefined;
               const page = yield* loadOlderSettledThreadsPage({
                 sql,
-                listThreads: threadManagement.listOlderSettledThreads(input),
+                listThreads: threadManagement.listOlderSettledThreads({
+                  ...input,
+                  ...(workspaceFilter !== undefined ? { workspaceFilter } : {}),
+                }),
                 readThreads: (threadIds) =>
                   threadManagement.readShellSnapshot({ location: "active", threadIds }),
                 latestSequence: applicationEvents.latestApplicationSequence,

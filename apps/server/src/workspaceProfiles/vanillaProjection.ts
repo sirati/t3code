@@ -1,9 +1,10 @@
-import type {
-  EnvironmentId,
-  OrchestrationV2ThreadShell,
-  T3WorkspaceProfile,
-  T3WorkspaceProfileId,
-  ThreadWorkspaceStateEntry,
+import {
+  isEverythingWorkspaceId,
+  type EnvironmentId,
+  type OrchestrationV2ThreadShell,
+  type T3WorkspaceProfile,
+  type T3WorkspaceProfileId,
+  type ThreadWorkspaceStateEntry,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
@@ -33,7 +34,60 @@ export function projectThreadShellForVanillaWorkspace(
 ): OrchestrationV2ThreadShell {
   const scopedKey =
     input.environmentId !== undefined ? `${input.environmentId}:${shell.id}` : undefined;
-  const states = input.statesForThread;
+  const states = input.statesForThread.filter(
+    (entry) => !isEverythingWorkspaceId(entry.workspaceId),
+  );
+
+  if (isEverythingWorkspaceId(input.defaultWorkspaceId)) {
+    const activeStates = states.filter((entry) => entry.archivedAt === null);
+    const allArchived = states.length > 0 && activeStates.length === 0;
+    const isSettled =
+      activeStates.length > 0
+        ? activeStates.every((entry) => entry.settledAt !== null)
+        : shell.settledOverride === "settled";
+    const latestSettledIso = isSettled
+      ? activeStates.reduce<string | null>(
+          (latest, entry) =>
+            entry.settledAt !== null && (latest === null || entry.settledAt > latest)
+              ? entry.settledAt
+              : latest,
+          null,
+        )
+      : null;
+    const latestArchivedIso = allArchived
+      ? states.reduce<string | null>(
+          (latest, entry) =>
+            entry.archivedAt !== null && (latest === null || entry.archivedAt > latest)
+              ? entry.archivedAt
+              : latest,
+          null,
+        )
+      : null;
+    const profile = input.defaultWorkspaceProfile;
+    let pinnedAt = shell.pinnedAt ?? null;
+    if (profile?.defaultViewPinnedThreadKeys !== undefined && scopedKey !== undefined) {
+      pinnedAt = profile.defaultViewPinnedThreadKeys.includes(scopedKey)
+        ? (pinnedAt ?? shell.updatedAt)
+        : null;
+    }
+    let group = shell.group ?? null;
+    if (profile?.defaultViewGroups !== undefined && scopedKey !== undefined) {
+      group = profile.defaultViewGroups[scopedKey] ?? null;
+    }
+    return {
+      ...shell,
+      settledOverride: isSettled ? "settled" : null,
+      settledAt: isSettled
+        ? parseIsoOrFallback(latestSettledIso, shell.settledAt ?? shell.updatedAt)
+        : null,
+      archivedAt: allArchived
+        ? parseIsoOrFallback(latestArchivedIso, shell.archivedAt ?? shell.updatedAt)
+        : shell.archivedAt,
+      pinnedAt,
+      pinOrderKey: pinnedAt !== null ? (shell.pinOrderKey ?? null) : null,
+      group,
+    };
+  }
 
   if (states.length === 0) {
     const profile = input.defaultWorkspaceProfile;

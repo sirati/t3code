@@ -1,4 +1,9 @@
-import type { T3WorkspaceProfile, T3WorkspaceProfileId } from "@t3tools/contracts";
+import {
+  getConcreteWorkspaceProfiles,
+  isEverythingWorkspaceId,
+  type T3WorkspaceProfile,
+  type T3WorkspaceProfileId,
+} from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { CheckIcon, ChevronDownIcon, LayoutGridIcon, SettingsIcon } from "lucide-react";
 
@@ -26,7 +31,10 @@ export function SidebarWorkspaceSwitcher(props: SidebarWorkspaceSwitcherProps) {
     props;
   const gt = useGT();
 
-  if (workspaces.length <= 1) return null;
+  const concreteWorkspaces = getConcreteWorkspaceProfiles(workspaces);
+  if (concreteWorkspaces.length <= 1 && !isEverythingWorkspaceId(activeWorkspace.id)) {
+    return null;
+  }
 
   return (
     <div className="mb-1 flex items-center gap-1" data-testid="sidebar-workspace-switcher">

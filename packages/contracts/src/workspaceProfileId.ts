@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const DEFAULT_WORKSPACE_PROFILE_ID = "default";
+export const EVERYTHING_WORKSPACE_PROFILE_ID = "everything";
 export const WORKSPACE_PROFILE_ID_MAX_LENGTH = 64;
 
 export const T3WorkspaceProfileId = TrimmedNonEmptyString.check(

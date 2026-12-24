@@ -126,6 +126,8 @@ export interface ThreadActionMenuState {
   readonly groups?: ReadonlyArray<ThreadGroup>;
   /** Workspaces available on this environment and whether the thread is currently visible in each. */
   readonly workspaces?: ReadonlyArray<ThreadActionMenuWorkspaceEntry>;
+  /** True when archiving affects other workspaces too (`Archive everywhere`). */
+  readonly archiveEverywhere?: boolean;
   readonly branch: string | null;
   readonly isPinned: boolean;
   readonly isSettled: boolean;
@@ -565,7 +567,9 @@ export function buildSidebarThreadMenuItems(
     [
       {
         id: "archive",
-        label: resolve(msg({ context: "verb, archive the thread" })`Archive`),
+        label: state.archiveEverywhere
+          ? resolve(msg("Archive everywhere"))
+          : resolve(msg({ context: "verb, archive the thread" })`Archive`),
         disabled: state.isRunning,
       },
       {
@@ -747,7 +751,9 @@ export function buildThreadActionMenuItems(
     { id: "project-settings", label: resolve(msg("Project settings")), icon: "settings" },
     {
       id: "archive",
-      label: resolve(msg("Archive thread")),
+      label: state.archiveEverywhere
+        ? resolve(msg("Archive everywhere"))
+        : resolve(msg("Archive thread")),
       icon: "archive",
       disabled: state.isRunning,
       separatorBefore: true,

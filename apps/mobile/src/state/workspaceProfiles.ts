@@ -4,6 +4,8 @@ import {
   DEFAULT_WORKSPACE_PROFILE,
   DEFAULT_WORKSPACE_PROFILE_ID,
   createWorkspaceProfileId,
+  getConcreteWorkspaceProfiles,
+  isEverythingWorkspaceId,
   normalizeWorkspaceProfiles,
   resolveWorkspaceProfile,
   sanitizeWorkspaceProfileName,
@@ -13,6 +15,7 @@ import {
   type T3WorkspaceProfileId,
   type ThreadId,
   type ThreadWorkspaceStateEntry,
+  type WorkspaceProfileDeleteUnsettledThreadsAction,
 } from "@t3tools/contracts";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
@@ -20,9 +23,9 @@ import {
   buildThreadWorkspaceVisibilityEntries,
   buildWorkspaceSettingsPatchForEnvironment,
   canDeleteWorkspaceProfile,
+  countUnsettledThreadsInWorkspace,
   createWorkspaceProfileEnvironmentAtoms,
   createWorkspaceProfilesConvergenceController,
-  formatSentFromWorkspaceLabel,
   isMultiWorkspaceSnapshot,
   isThreadSeenByWorkspace,
   isThreadVisibleInWorkspace,
@@ -33,8 +36,11 @@ import {
   resolveThreadOriginWorkspace,
   resolveThreadRowSentFromLabel,
   resolveThreadVisibleWorkspaceIds,
+  resolveThreadWorkspacePlacement,
+  shouldLabelArchiveEverywhere,
   type EnvironmentWorkspaceThreadStates,
   type ProjectableWorkspaceThreadShell,
+  type ThreadWorkspacePlacement,
   type ThreadWorkspaceVisibilityEntry,
   type WorkspaceSyncEnvironmentTarget,
   type WorkspaceSyncSettingsSnapshot,
@@ -213,14 +219,68 @@ export function useMobileWorkspaces() {
   const isThreadVisibleInActiveWorkspace = (
     thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id" | "archivedAt">,
   ): boolean => {
-    const { defaultWorkspaceId, statesForEnv } = resolveEnvContext(thread.environmentId);
+    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvContext(
+      thread.environmentId,
+    );
     return isThreadVisibleInWorkspace({
       workspaceId: synced.activeWorkspace.id,
       defaultWorkspaceId,
+      workspaces,
       statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
       archivedAt: thread.archivedAt,
+      statesLoaded: statesForEnv.loaded,
     });
   };
+
+  const getThreadPlacement = (
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "archivedAt" | "settledOverride"
+    >,
+  ): ThreadWorkspacePlacement => {
+    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvContext(
+      thread.environmentId,
+    );
+    return resolveThreadWorkspacePlacement({
+      activeWorkspaceId: synced.activeWorkspace.id,
+      workspaces,
+      defaultWorkspaceId,
+      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      threadArchivedAt: thread.archivedAt,
+      threadSettledOverride: thread.settledOverride,
+      statesLoaded: statesForEnv.loaded,
+    });
+  };
+
+  const isThreadInOtherWorkspaces = (
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "archivedAt" | "settledOverride"
+    >,
+  ): boolean => getThreadPlacement(thread) === "otherWorkspaces";
+
+  const shouldArchiveEverywhere = (
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "archivedAt" | "settledOverride"
+    >,
+  ): boolean => {
+    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvContext(
+      thread.environmentId,
+    );
+    return shouldLabelArchiveEverywhere({
+      activeWorkspaceId: synced.activeWorkspace.id,
+      workspaces,
+      defaultWorkspaceId,
+      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      threadArchivedAt: thread.archivedAt,
+      threadSettledOverride: thread.settledOverride,
+      statesLoaded: statesForEnv.loaded,
+    });
+  };
+
+  const countUnsettledThreads = (workspaceId: T3WorkspaceProfileId): number =>
+    countUnsettledThreadsInWorkspace({ workspaceId, statesByEnvironment });
 
   const getVisibleWorkspaceIds = (
     thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id" | "archivedAt">,
@@ -253,11 +313,15 @@ export function useMobileWorkspaces() {
   const projectThreadForActiveWorkspace = <T extends ProjectableWorkspaceThreadShell>(
     thread: T,
   ): T => {
-    const { defaultWorkspaceId, statesForEnv } = resolveEnvContext(thread.environmentId);
+    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvContext(
+      thread.environmentId,
+    );
     return projectThreadShellForWorkspace(thread, {
       activeWorkspace: synced.activeWorkspace,
+      workspaces,
       defaultWorkspaceId,
       statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      statesLoaded: statesForEnv.loaded,
     });
   };
 
@@ -278,49 +342,21 @@ export function useMobileWorkspaces() {
     thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id">,
     resolve: M = mSource,
   ): string | null => {
-    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvContext(
-      thread.environmentId,
-    );
-    if (workspaces.length <= 1) return null;
-    const origin = resolveThreadOriginWorkspace({
-      defaultWorkspaceId,
-      workspaces,
-      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
-    });
-    return origin ? formatSentFromWorkspaceLabel(origin.name, resolve) : null;
-  };
-
-  const getRowSentFromLabel = (
-    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id" | "archivedAt">,
-    searching: boolean,
-    resolve: M = mSource,
-  ): string | null => {
-    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvContext(
-      thread.environmentId,
-    );
-    const statesForThread = statesForEnv.statesByThreadId.get(thread.id) ?? [];
-    const originWorkspace = resolveThreadOriginWorkspace({
-      defaultWorkspaceId,
-      workspaces,
-      statesForThread,
-    });
-    const visible = isThreadVisibleInWorkspace({
-      workspaceId: synced.activeWorkspace.id,
-      defaultWorkspaceId,
-      statesForThread,
-      archivedAt: thread.archivedAt,
-    });
+    const { workspaces, statesForEnv } = resolveEnvContext(thread.environmentId);
     return resolveThreadRowSentFromLabel(
       {
-        hasMultipleWorkspaces: workspaces.length > 1,
+        workspaces,
         activeWorkspaceId: synced.activeWorkspace.id,
-        originWorkspace,
-        isVisibleInActiveWorkspace: visible,
-        searching,
+        statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
       },
       resolve,
     );
   };
+
+  const getRowSentFromLabel = (
+    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id">,
+    resolve: M = mSource,
+  ): string | null => getSentFromLabel(thread, resolve);
 
   const selectWorkspace = async (workspaceId: T3WorkspaceProfileId): Promise<void> => {
     await runAtomCommand(
@@ -339,15 +375,22 @@ export function useMobileWorkspaces() {
     return ids;
   };
 
+  const concreteWorkspaces = getConcreteWorkspaceProfiles(synced.workspaces);
+
   return {
     ...synced,
+    concreteWorkspaces,
     activeWorkspaceId: synced.activeWorkspace.id,
-    hasMultipleWorkspaces: synced.workspaces.length > 1,
+    hasMultipleWorkspaces: concreteWorkspaces.length > 1,
     statesByEnvironment,
     getEnvironmentDefaultWorkspaceId,
     getThreadStates,
     isThreadSeenByActiveWorkspace,
     isThreadVisibleInActiveWorkspace,
+    getThreadPlacement,
+    isThreadInOtherWorkspaces,
+    shouldArchiveEverywhere,
+    countUnsettledThreads,
     getVisibleWorkspaceIds,
     getThreadWorkspaceEntries,
     projectThreadForActiveWorkspace,
@@ -431,6 +474,7 @@ export function useMobileWorkspaces() {
     },
     deleteWorkspace: async (input: {
       readonly workspaceId: T3WorkspaceProfileId;
+      readonly unsettledThreadsAction?: WorkspaceProfileDeleteUnsettledThreadsAction;
       readonly environmentId?: EnvironmentId;
     }): Promise<boolean> => {
       if (
@@ -448,7 +492,12 @@ export function useMobileWorkspaces() {
         targetIds.map((envId) =>
           deleteWorkspaceCmd({
             environmentId: envId,
-            input: { workspaceId: input.workspaceId },
+            input: {
+              workspaceId: input.workspaceId,
+              ...(input.unsettledThreadsAction !== undefined
+                ? { unsettledThreadsAction: input.unsettledThreadsAction }
+                : {}),
+            },
           }),
         ),
       );
@@ -674,12 +723,16 @@ registerActiveWorkspaceIdResolver((environmentId) => {
       ? synced.workspaces
       : (config?.settings.workspaces ?? [DEFAULT_WORKSPACE_PROFILE]);
   const defaultWorkspaceId = config?.settings.defaultWorkspaceId ?? synced.defaultWorkspaceId;
-  if (workspaces.length <= 1) {
-    return defaultWorkspaceId;
-  }
   const preferencesResult = appAtomRegistry.get(mobilePreferencesAtom);
   const preferred = AsyncResult.isSuccess(preferencesResult)
     ? preferencesResult.value.activeWorkspaceId
     : undefined;
+  if (
+    getConcreteWorkspaceProfiles(workspaces).length <= 1 &&
+    !isEverythingWorkspaceId(preferred) &&
+    !isEverythingWorkspaceId(defaultWorkspaceId)
+  ) {
+    return defaultWorkspaceId;
+  }
   return resolveWorkspaceProfile(workspaces, preferred, defaultWorkspaceId).id;
 });

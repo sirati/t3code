@@ -12522,6 +12522,28 @@
   "cb0d9494d5cc454a": "Det gick inte att ta bort arbetsytan",
   "d6bf5f7099281e28": "Det gick inte att uppdatera standardarbetsytan",
   "953a39483d2b1317": "Skapa arbetsyta",
+  "928c33c3b635b701": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " unsettled thread"],
+        "other": [["count"], " unsettled threads"]
+      }
+    ]
+  ],
+  "ad312e97c0b7a734": ["Delete “", ["name"], "”?"],
+  "4d49b1f58b00224f": [
+    "Choose what to do with ",
+    ["countLabel"],
+    " in this workspace before deleting it."
+  ],
+  "f3d4f61e5ec1d31f": ["Move all unsettled threads to ", ["name"]],
+  "841d364e7142f965": "Keeps them active in the default workspace.",
+  "09dd1db0fdb16cb2": "Move to a different workspace",
+  "16672977a31f97ca": "Move all unsettled threads into another workspace.",
+  "d73fe8d7462199e3": "Settle everything",
+  "6a9fe036c4edbf60": "Settles them for this workspace, and only marks a thread globally settled if no other workspace still has it active.",
   "8d19ef8795c8bf79": "Varje arbetsyta har egna trådvyn, nålar, grupper och inkorgssynlighet i den här miljön.",
   "1329b6ce9097ea24": "Ja, inkludera befintliga trådar",
   "7dd47007d9989977": "Befintliga aktiva trådar startar aktiva och redan avslutade trådar startar avslutade.",
@@ -12529,6 +12551,7 @@
   "44f6caefe9f6f960": "Börja tomt med bara nya trådar som skapas i den här arbetsytan. Äldre trådar är fortsatt sökbara.",
   "3619518d439b259d": "t.ex. Arbete, Privat",
   "e9ad45543ac9b906": "Den aktiva arbetsytan gäller bara den här enheten. Arbetsyteprofiler synkroniseras mellan anslutna miljöer.",
+  "cd726016f1362d1f": "Built-in",
   "0325345a208bc875": "Aktiv",
   "12ba7656499a5d7b": ["Byt namn på ", ["name"]],
   "d810ec7c6078968a": ["Ta bort ", ["name"]],
@@ -13064,6 +13087,8 @@
   "95954cda3130bded": "Skicka feedback om godkännandet utan bilagor eller tillagd kontext.",
   "3dc87739c7bec663": "Kunde inte redigera meddelandet",
   "2d70e3b344c65591": "Konversationen kunde inte visas",
+  "77d747adec231522": "This thread is in another workspace.",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "3931dd33281646aa": "Startar uppgiften…",
   "1e4799a24780496c": "Kopiera promptlänk",
   "c8b554791f39f200": [["title"], " ", ["before"], " → ", ["after"], " token"],
@@ -13151,6 +13176,7 @@
   "004a7c346792b455": ["Kan inte nå ", ["environment"]],
   "b0ef7fe4b1bf4c1d": "Tråden öppnas när anslutningen är klar.",
   "4f612bf1873cfdc6": "Försöker igen…",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "4e7c2a355bae7758": ["Subagent till ", ["title"]],
   "6dc6e15aee107fc5": ["Från ", ["origin"]],
   "41205c2f80ac7c09": "Kunde inte återuppta tråden",
@@ -13315,6 +13341,19 @@
   ],
   "212c7a5ff1b4dcb4": "Fäller ihop de klara trådarna.",
   "09c38219cc596953": "Fäller ut de klara trådarna.",
+  "ef82a49623c60123": "Other Workspaces",
+  "64fa4cfbb6ba87c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " thread in other workspaces"],
+        "other": [["count"], " threads in other workspaces"]
+      }
+    ]
+  ],
+  "3b1154554b8212b4": "Collapses threads from other workspaces.",
+  "d3e075a2ece07833": "Expands threads from other workspaces.",
   "e6998174694df4fb": "Not Settled",
   "0403a897ad6aad35": [
     [
@@ -13359,7 +13398,9 @@
     ]
   ],
   "44cce1ae2a0c6181": "Ordna trådar…",
+  "58a7bd2e654ce08f": "Archive everywhere",
   "76381aba1fa60acd": "Försök kopiera tråden igen.",
+  "ddf8d04593735d6e": ["Archive ", ["title"], " everywhere"],
   "3f2c947ba5cd21d9": "Öppnar tråden. Svep åt vänster för att arkivera.",
   "efa198520bc8e843": "Öppnar tråden. Svep åt vänster för arkiverings- och snooze-åtgärder.",
   "5d62b7e79f946033": "Öppnar tråden. Svep åt vänster för att väcka.",

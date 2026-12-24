@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   DEFAULT_WORKSPACE_PROFILE_ID,
   createWorkspaceProfileId,
+  getConcreteWorkspaceProfiles,
   normalizeWorkspaceProfiles,
   sanitizeWorkspaceProfileName,
   type EnvironmentId,
@@ -10,21 +11,27 @@ import {
   type T3WorkspaceProfileId,
   type ThreadId,
   type ThreadWorkspaceStateEntry,
+  type WorkspaceProfileDeleteUnsettledThreadsAction,
 } from "@t3tools/contracts";
 import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
-  formatSentFromWorkspaceLabel,
+  countUnsettledThreadsInWorkspace,
   isThreadSeenByWorkspace,
   isThreadVisibleInWorkspace,
   projectThreadShellForWorkspace,
   resolveActiveWorkspaceForEnvironment,
   resolveOtherOwnerWorkspaceNames,
   resolveThreadOriginWorkspace,
+  resolveThreadRowSentFromLabel,
   resolveThreadVisibleWorkspaceIds,
+  resolveThreadWorkspacePlacement,
+  shouldLabelArchiveEverywhere,
   type EnvironmentWorkspaceThreadStates,
   type ProjectableWorkspaceThreadShell,
+  type ThreadWorkspacePlacement,
 } from "@t3tools/client-runtime/state/workspace-profiles";
 import { Atom } from "effect/reactivity";
+import { mSource, type M } from "gt-react";
 
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { environmentSummaries } from "../state/presentation";
@@ -143,6 +150,7 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
       workspaceId: envActiveWorkspace.id,
       defaultWorkspaceId,
       statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      statesLoaded: statesForEnv.loaded,
     });
   };
 
@@ -150,6 +158,7 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
     thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id" | "archivedAt">,
   ): boolean => {
     const {
+      workspaces,
       activeWorkspace: envActiveWorkspace,
       defaultWorkspaceId,
       statesForEnv,
@@ -158,9 +167,41 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
       workspaceId: envActiveWorkspace.id,
       defaultWorkspaceId,
       statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      statesLoaded: statesForEnv.loaded,
       archivedAt: thread.archivedAt,
+      workspaces,
     });
   };
+
+  const getThreadPlacement = (
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "archivedAt" | "settledOverride"
+    >,
+  ): ThreadWorkspacePlacement => {
+    const {
+      workspaces,
+      activeWorkspace: envActiveWorkspace,
+      defaultWorkspaceId,
+      statesForEnv,
+    } = resolveEnvWorkspaces(thread.environmentId);
+    return resolveThreadWorkspacePlacement({
+      activeWorkspaceId: envActiveWorkspace.id,
+      workspaces,
+      defaultWorkspaceId,
+      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      statesLoaded: statesForEnv.loaded,
+      threadArchivedAt: thread.archivedAt,
+      threadSettledOverride: thread.settledOverride,
+    });
+  };
+
+  const isThreadInOtherWorkspaces = (
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "archivedAt" | "settledOverride"
+    >,
+  ): boolean => getThreadPlacement(thread) === "otherWorkspaces";
 
   const getVisibleWorkspaceIds = (
     thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id" | "archivedAt">,
@@ -180,14 +221,17 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
     thread: T,
   ): T => {
     const {
+      workspaces,
       activeWorkspace: envActiveWorkspace,
       defaultWorkspaceId,
       statesForEnv,
     } = resolveEnvWorkspaces(thread.environmentId);
     return projectThreadShellForWorkspace(thread, {
       activeWorkspace: envActiveWorkspace,
+      workspaces,
       defaultWorkspaceId,
       statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      statesLoaded: statesForEnv.loaded,
     });
   };
 
@@ -222,33 +266,68 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
   };
 
   /**
-   * Returns a concise `"Sent from <Name>"` status label (never including the word "workspace")
-   * when the environment has multiple workspaces and an originating workspace is known.
+   * Returns `"Sent from <Name>"` ONLY when multiple concrete workspaces exist AND another concrete
+   * workspace actually sent a message (`lastSentAt !== null`, latest sender, `id !== activeWorkspace.id`).
    */
   const getSentFromLabel = (
     thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id">,
+    resolve: M = mSource,
   ): string | null => {
-    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvWorkspaces(
-      thread.environmentId,
-    );
-    if (workspaces.length <= 1) return null;
-    const origin = resolveThreadOriginWorkspace({
-      defaultWorkspaceId,
+    const {
       workspaces,
-      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
-    });
-    return origin ? formatSentFromWorkspaceLabel(origin.name) : null;
+      activeWorkspace: envActiveWorkspace,
+      statesForEnv,
+    } = resolveEnvWorkspaces(thread.environmentId);
+    return resolveThreadRowSentFromLabel(
+      {
+        workspaces,
+        activeWorkspaceId: envActiveWorkspace.id,
+        statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      },
+      resolve,
+    );
   };
+
+  const shouldArchiveEverywhere = (
+    thread: Pick<
+      ProjectableWorkspaceThreadShell,
+      "environmentId" | "id" | "archivedAt" | "settledOverride"
+    >,
+  ): boolean => {
+    const {
+      workspaces,
+      activeWorkspace: envActiveWorkspace,
+      defaultWorkspaceId,
+      statesForEnv,
+    } = resolveEnvWorkspaces(thread.environmentId);
+    return shouldLabelArchiveEverywhere({
+      activeWorkspaceId: envActiveWorkspace.id,
+      workspaces,
+      defaultWorkspaceId,
+      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      statesLoaded: statesForEnv.loaded,
+      threadArchivedAt: thread.archivedAt,
+      threadSettledOverride: thread.settledOverride,
+    });
+  };
+
+  const countUnsettledThreads = (workspaceId: T3WorkspaceProfileId): number =>
+    countUnsettledThreadsInWorkspace({ workspaceId, statesByEnvironment });
+
+  const concreteWorkspaces = getConcreteWorkspaceProfiles(normalized.workspaces);
 
   return {
     environmentId: effectiveEnvironmentId,
     workspaces: normalized.workspaces,
+    concreteWorkspaces,
     defaultWorkspaceId: normalized.defaultWorkspaceId,
     activeWorkspace,
     activeWorkspaceId: activeWorkspace.id,
-    hasMultipleWorkspaces: normalized.workspaces.length > 1,
+    hasMultipleWorkspaces: concreteWorkspaces.length > 1,
     statesByEnvironment,
     getThreadStates,
+    getThreadPlacement,
+    isThreadInOtherWorkspaces,
     isThreadSeenByActiveWorkspace,
     isThreadVisibleInActiveWorkspace,
     getVisibleWorkspaceIds,
@@ -256,6 +335,8 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
     getOtherOwnerNames,
     getThreadOriginWorkspace,
     getSentFromLabel,
+    shouldArchiveEverywhere,
+    countUnsettledThreads,
     selectWorkspace: (workspaceId: T3WorkspaceProfileId, envId?: EnvironmentId | null) =>
       selectActiveWorkspaceForEnvironment(
         workspaceId,
@@ -305,6 +386,7 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
     },
     deleteWorkspace: async (input: {
       readonly workspaceId: T3WorkspaceProfileId;
+      readonly unsettledThreadsAction?: WorkspaceProfileDeleteUnsettledThreadsAction | undefined;
       readonly environmentId?: EnvironmentId;
     }): Promise<boolean> => {
       const targetIds = resolveMutationTargets(input.environmentId);
@@ -313,7 +395,12 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
         targetIds.map((envId) =>
           deleteWorkspaceCmd({
             environmentId: envId,
-            input: { workspaceId: input.workspaceId },
+            input: {
+              workspaceId: input.workspaceId,
+              ...(input.unsettledThreadsAction !== undefined
+                ? { unsettledThreadsAction: input.unsettledThreadsAction }
+                : {}),
+            },
           }),
         ),
       );

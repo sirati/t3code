@@ -530,6 +530,19 @@ const SHELF_COPY = {
     collapse: msg("Collapses the settled threads."),
     expand: msg("Expands the settled threads."),
   },
+  otherWorkspaces: {
+    label: msg({ context: "thread list section" })`Other Workspaces`,
+    count: ({ count }: { count: number }) =>
+      msg`${plural(
+        { count },
+        {
+          one: part`${{ count }} thread in other workspaces`,
+          other: part`${{ count }} threads in other workspaces`,
+        },
+      )}`,
+    collapse: msg("Collapses threads from other workspaces."),
+    expand: msg("Expands threads from other workspaces."),
+  },
   notSettled: {
     label: msg({ context: "thread list section" })`Not Settled`,
     count: ({ count }: { count: number }) =>
@@ -628,6 +641,12 @@ export const ThreadListHiddenShelfHeader = memo(function ThreadListHiddenShelfHe
 ) {
   return <ThreadListShelfHeader {...props} kind="hidden" />;
 });
+
+export const ThreadListOtherWorkspacesShelfHeader = memo(
+  function ThreadListOtherWorkspacesShelfHeader(props: ThreadListShelfHeaderProps) {
+    return <ThreadListShelfHeader {...props} kind="otherWorkspaces" />;
+  },
+);
 
 const FOLDER_DOT_CLASS_NAME: Record<ProjectFolderDot, string> = {
   attention: "bg-warning-foreground",
@@ -1530,6 +1549,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   readonly onUnsnoozeThread: (thread: EnvironmentThreadShell) => void;
   readonly onUnsettleThread: (thread: EnvironmentThreadShell) => void;
   readonly onArchiveThread: (thread: EnvironmentThreadShell) => void;
+  readonly archiveEverywhere?: boolean | undefined;
   readonly onPinThread: (thread: EnvironmentThreadShell) => void;
   readonly onUnpinThread: (thread: EnvironmentThreadShell) => void;
   readonly isHiddenInView?: boolean;
@@ -2070,7 +2090,13 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       { id: "copy-thread", title: gt`Copy thread`, image: "text.bubble" },
       { id: "copy-thread-id", title: gt`Copy thread ID`, image: "doc.on.doc" },
     ];
-    const archiveAction = localized(LEGACY_MENU_ACTIONS[0]!);
+    const baseArchiveAction = localized(LEGACY_MENU_ACTIONS[0]!);
+    const archiveAction: MenuAction = props.archiveEverywhere
+      ? {
+          ...baseArchiveAction,
+          title: gt({ context: "verb, thread action" })`Archive everywhere`,
+        }
+      : baseArchiveAction;
     const shared = {
       secondary: groupsUnderMore
         ? [
@@ -2156,6 +2182,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     groupMenuItems,
     onSetThreadWorkspaceVisibility,
     onStartMultiSelect,
+    props.archiveEverywhere,
     workspaceEntries,
     thread.runtime,
     canUnsettle,
@@ -2309,9 +2336,13 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   const defaultAction = useMemo(() => {
     if (swipeActions.primary === "archive") {
       return {
-        accessibilityLabel: gt`Archive ${{ title: thread.title }}`,
+        accessibilityLabel: props.archiveEverywhere
+          ? gt`Archive ${{ title: thread.title }} everywhere`
+          : gt`Archive ${{ title: thread.title }}`,
         icon: "archivebox" as const,
-        label: gt({ context: "verb, thread action" })`Archive`,
+        label: props.archiveEverywhere
+          ? gt({ context: "verb, thread action" })`Archive everywhere`
+          : gt({ context: "verb, thread action" })`Archive`,
         swipeHint: gt`Opens the thread. Swipe left to archive.`,
         swipeSnoozeHint: gt`Opens the thread. Swipe left for archive and snooze actions.`,
         onPress: handleArchive,
@@ -2350,6 +2381,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     handleSettle,
     handleUnsettle,
     handleUnsnooze,
+    props.archiveEverywhere,
     swipeActions.primary,
     thread.title,
   ]);
@@ -2504,6 +2536,19 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
               : null,
       }}
     />
+  ) : props.sentFromLabel ? (
+    <Text
+      testID="mobile-thread-sent-from-indicator"
+      className={cn(
+        "text-xs",
+        selected
+          ? selectedThreadRowColors.mutedForegroundClassName
+          : rowAppearance.tertiaryForegroundClassName,
+      )}
+      numberOfLines={1}
+    >
+      {props.sentFromLabel}
+    </Text>
   ) : undefined;
   const replacesProjectIcon =
     selectionMode &&
@@ -2546,30 +2591,6 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
           />
         ) : null}
       </View>
-    </View>
-  ) : null;
-
-  const sentFromPill = props.sentFromLabel ? (
-    <View
-      testID="mobile-thread-sent-from-indicator"
-      className={cn(
-        "self-start rounded-full border px-1.5 py-0.5",
-        selected
-          ? "border-primary-foreground/25 bg-primary-foreground/15"
-          : "border-border-subtle bg-subtle",
-      )}
-    >
-      <Text
-        className={cn(
-          "text-[11px] font-t3-medium",
-          selected
-            ? selectedThreadRowColors.mutedForegroundClassName
-            : rowAppearance.tertiaryForegroundClassName,
-        )}
-        numberOfLines={1}
-      >
-        {props.sentFromLabel}
-      </Text>
     </View>
   ) : null;
 
@@ -2619,18 +2640,13 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       }
       status={statusNode}
       belowTitle={
-        sentFromPill || props.searchMatch ? (
-          <View className="gap-1">
-            {sentFromPill}
-            {props.searchMatch ? (
-              <ThreadSearchMatchExcerpt
-                sidebar={sidebarPane}
-                match={props.searchMatch}
-                query={props.searchQuery ?? ""}
-                selected={selected}
-              />
-            ) : null}
-          </View>
+        props.searchMatch ? (
+          <ThreadSearchMatchExcerpt
+            sidebar={sidebarPane}
+            match={props.searchMatch}
+            query={props.searchQuery ?? ""}
+            selected={selected}
+          />
         ) : null
       }
     />
@@ -2866,7 +2882,6 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
                 {providerNameLabel}
               </Text>
             ) : null}
-            {sentFromPill ? <View className="mt-0.5">{sentFromPill}</View> : null}
             {props.searchMatch ? (
               <ThreadSearchMatchExcerpt
                 sidebar={sidebarPane}
@@ -2929,6 +2944,19 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
                 {snoozeWakeLabelText}
               </Text>
             </View>
+          ) : props.sentFromLabel ? (
+            <Text
+              testID="mobile-thread-sent-from-indicator"
+              className={cn(
+                "text-xs",
+                selected
+                  ? selectedThreadRowColors.mutedForegroundClassName
+                  : rowAppearance.tertiaryForegroundClassName,
+              )}
+              numberOfLines={1}
+            >
+              {props.sentFromLabel}
+            </Text>
           ) : (
             <Text
               className={cn(

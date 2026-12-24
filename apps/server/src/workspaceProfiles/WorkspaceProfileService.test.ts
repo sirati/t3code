@@ -1,23 +1,35 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
+  EVERYTHING_WORKSPACE_PROFILE_ID,
   EnvironmentId,
   IsoDateTime,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  WS_METHODS,
+  WorkspaceProfileError,
+  WorkspaceThreadStateStreamEvent,
+  getConcreteWorkspaceProfiles,
   type OrchestrationV2Command,
   type OrchestrationV2ThreadShell,
   type ThreadGroup,
 } from "@t3tools/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import { Rpc, RpcGroup } from "effect/rpc";
+import * as RpcTest from "effect/rpc/RpcTest";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceProfileService from "./WorkspaceProfileService.ts";
@@ -34,12 +46,24 @@ const makeTestLayer = () => {
     getEnvironmentId: Effect.succeed(ENV_ID),
   });
   const storeLayer = WorkspaceProfileStore.layer.pipe(Layer.provide(sqliteLayer));
+  const projectionStoreLayer = ProjectionStore.layer.pipe(
+    Layer.provide(sqliteLayer),
+    Layer.provide(NodeCrypto.layer),
+  );
   const serviceLayer = WorkspaceProfileService.layer.pipe(
     Layer.provide(storeLayer),
     Layer.provide(settingsLayer),
     Layer.provide(envLayer),
   );
-  return Layer.mergeAll(sqliteLayer, settingsLayer, envLayer, storeLayer, serviceLayer);
+  return Layer.mergeAll(
+    sqliteLayer,
+    NodeCrypto.layer,
+    settingsLayer,
+    envLayer,
+    storeLayer,
+    projectionStoreLayer,
+    serviceLayer,
+  );
 };
 
 interface MockThreadRow {
@@ -50,13 +74,51 @@ interface MockThreadRow {
   readonly archivedAt: string | null;
   readonly pinnedAt: string | null;
   readonly group: ThreadGroup | null;
+  readonly lineage?: {
+    readonly rootThreadId: ThreadId;
+    readonly parentThreadId: ThreadId | null;
+    readonly relationshipToParent: "subagent" | "fork" | null;
+    readonly sideChat?: boolean;
+    readonly workflowStep?: boolean;
+  };
 }
 
 const insertMockThread = Effect.fn("test.insertMockThread")(function* (row: MockThreadRow) {
   const sql = yield* SqlClient.SqlClient;
   const payload = JSON.stringify({
+    id: row.id,
+    projectId: PROJECT_ID,
+    title: `Thread ${row.id}`,
+    providerInstanceId: PROVIDER_ID,
+    modelSelection: { instanceId: PROVIDER_ID, model: "gpt-5" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: row.lineage ?? {
+      rootThreadId: row.id,
+      parentThreadId: null,
+      relationshipToParent: null,
+    },
+    forkedFrom: null,
+    createdBy: "user",
+    creationSource: "web",
+    latestRunId: null,
+    activeRunId: null,
+    status: "idle",
+    pendingRuntimeRequest: null,
+    latestVisibleMessage: null,
+    latestUserMessageAt: row.createdAt,
+    hasActionableProposedPlan: false,
+    itemCount: 0,
+    visibleItemCount: 0,
+    createdAt: row.createdAt,
+    updatedAt: row.createdAt,
+    archivedAt: row.archivedAt,
     settledOverride: row.settledOverride,
     settledAt: row.settledAt,
+    deletedAt: null,
     pinnedAt: row.pinnedAt,
     group: row.group,
   });
@@ -323,7 +385,7 @@ describe("WorkspaceProfileService (SQLite)", () => {
           afterDefaultUnsettle.find((r) => r.workspaceId === work.workspace.id)?.settledAt,
         );
 
-        // Default archives tShared -> archived for default only, NOT globally archived yet.
+        // Archiving ALWAYS archives globally across all workspaces immediately!
         yield* service.dispatchCommand(
           {
             type: "thread.archive",
@@ -333,19 +395,12 @@ describe("WorkspaceProfileService (SQLite)", () => {
           },
           dispatchGlobal,
         );
-        assert.strictEqual(globalCommands.filter((c) => c.type === "thread.archive").length, 0);
-
-        // Work also archives tShared -> ALL viewers archived -> global thread.archive fires.
-        yield* service.dispatchCommand(
-          {
-            type: "thread.archive",
-            commandId: CommandId.make("cmd-archive-work"),
-            threadId: tShared,
-            workspaceProfileId: work.workspace.id,
-          },
-          dispatchGlobal,
-        );
         assert.strictEqual(globalCommands.filter((c) => c.type === "thread.archive").length, 1);
+        const afterGlobalArchive = yield* store.listByThreadId(tShared);
+        assert.isNotNull(afterGlobalArchive.find((r) => r.workspaceId === "default")?.archivedAt);
+        assert.isNotNull(
+          afterGlobalArchive.find((r) => r.workspaceId === work.workspace.id)?.archivedAt,
+        );
 
         // Default unarchives tShared -> global thread.unarchive fires, Work stays archived.
         yield* service.dispatchCommand(
@@ -601,8 +656,558 @@ describe("WorkspaceProfileService (SQLite)", () => {
         includeExistingThreads: false,
       });
       const afterDelete = yield* service.deleteWorkspace({ workspaceId: work.workspace.id });
-      assert.strictEqual(afterDelete.workspaces.length, 1);
+      assert.strictEqual(getConcreteWorkspaceProfiles(afterDelete.workspaces).length, 1);
       assert.strictEqual(afterDelete.defaultWorkspaceId, "default");
     }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "excludes subagents, side chats, and workflow steps from thread workspace state while keeping top-level and forked threads",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+
+        const parentId = ThreadId.make("t-parent");
+        const forkId = ThreadId.make("t-fork");
+        const subagentId = ThreadId.make("t-subagent");
+        const sideChatId = ThreadId.make("t-sidechat");
+        const workflowStepId = ThreadId.make("t-workflow-step");
+
+        yield* insertMockThread({
+          id: parentId,
+          createdAt: "2026-04-05T10:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: forkId,
+          createdAt: "2026-04-05T10:01:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: parentId,
+            relationshipToParent: "fork",
+          },
+        });
+        yield* insertMockThread({
+          id: subagentId,
+          createdAt: "2026-04-05T10:02:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: parentId,
+            relationshipToParent: "subagent",
+          },
+        });
+        yield* insertMockThread({
+          id: sideChatId,
+          createdAt: "2026-04-05T10:03:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: parentId,
+            relationshipToParent: "fork",
+            sideChat: true,
+          },
+        });
+        yield* insertMockThread({
+          id: workflowStepId,
+          createdAt: "2026-04-05T10:04:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: parentId,
+            relationshipToParent: null,
+            workflowStep: true,
+          },
+        });
+
+        // Creating a workspace with includeExistingThreads must skip subagent/sideChat/workflowStep.
+        yield* service.createWorkspace({ name: "Work", includeExistingThreads: true });
+        // Attempting to record a subagent explicitly must also be ignored.
+        yield* service.recordThreadCreated({
+          threadId: subagentId,
+          workspaceProfileId: "work",
+        });
+
+        const snapshot = yield* service.listThreadStates();
+        const threadIds = [...new Set(snapshot.states.map((row) => row.threadId))].toSorted();
+        assert.deepStrictEqual(threadIds, [forkId, parentId].toSorted());
+
+        // Even if a stale subagent row existed in SQLite before upgrade, listAll filters it out.
+        yield* store.upsertMany([
+          {
+            threadId: subagentId,
+            workspaceId: "default",
+            seenAt: IsoDateTime.make("2026-04-05T10:02:00.000Z"),
+            lastSentAt: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+        ]);
+        const filteredAll = yield* store.listAll();
+        assert.isFalse(filteredAll.some((row) => row.threadId === subagentId));
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "supports built-in immutable Everything workspace (cannot rename/delete, selectable default, union view, concrete ownership on create)",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+
+        // Immutable guards on Everything.
+        assert.isTrue(
+          Exit.isFailure(
+            yield* Effect.exit(
+              service.renameWorkspace({
+                workspaceId: EVERYTHING_WORKSPACE_PROFILE_ID,
+                name: "All",
+              }),
+            ),
+          ),
+        );
+        assert.isTrue(
+          Exit.isFailure(
+            yield* Effect.exit(
+              service.deleteWorkspace({ workspaceId: EVERYTHING_WORKSPACE_PROFILE_ID }),
+            ),
+          ),
+        );
+        assert.isTrue(
+          Exit.isFailure(
+            yield* Effect.exit(
+              service.createWorkspace({
+                name: "Everything",
+                includeExistingThreads: false,
+              }),
+            ),
+          ),
+        );
+
+        const work = yield* service.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+
+        const tDefault = ThreadId.make("t-ev-default");
+        const tWork = ThreadId.make("t-ev-work");
+        const tCreatedFromEverything = ThreadId.make("t-ev-created");
+        const defaultRow: MockThreadRow = {
+          id: tDefault,
+          createdAt: "2026-04-06T10:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        };
+        const workRow: MockThreadRow = {
+          id: tWork,
+          createdAt: "2026-04-06T11:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        };
+        yield* insertMockThread(defaultRow);
+        yield* insertMockThread(workRow);
+        yield* insertMockThread({
+          id: tCreatedFromEverything,
+          createdAt: "2026-04-06T12:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+
+        yield* service.recordThreadCreated({ threadId: tDefault, workspaceProfileId: "default" });
+        yield* service.recordThreadCreated({
+          threadId: tWork,
+          workspaceProfileId: work.workspace.id,
+        });
+        // Creating while in Everything records ownership in the default concrete workspace (not "everything").
+        yield* service.recordThreadCreated({
+          threadId: tCreatedFromEverything,
+          workspaceProfileId: EVERYTHING_WORKSPACE_PROFILE_ID,
+        });
+        const createdRows = yield* store.listByThreadId(tCreatedFromEverything);
+        assert.deepStrictEqual(
+          createdRows.map((row) => row.workspaceId),
+          ["default"],
+        );
+
+        // Everything CAN be set as environment default -> vanilla clients see union of all non-archived threads.
+        yield* service.setDefaultWorkspace({ workspaceId: EVERYTHING_WORKSPACE_PROFILE_ID });
+        const vanillaProjected = yield* service.projectShellsForVanilla([
+          makeMockShell(defaultRow),
+          makeMockShell(workRow),
+        ]);
+        assert.isNull(vanillaProjected.find((t) => t.id === tDefault)?.archivedAt);
+        assert.isNull(vanillaProjected.find((t) => t.id === tWork)?.archivedAt);
+        assert.deepStrictEqual(yield* service.listArchivedThreadIdsForDefaultWorkspace(), []);
+
+        // Settling from Everything settles across ALL workspaces globally.
+        const settledCommands: OrchestrationV2Command[] = [];
+        yield* service.dispatchCommand(
+          {
+            type: "thread.settle",
+            commandId: CommandId.make("cmd-settle-everything"),
+            threadId: tWork,
+            workspaceProfileId: EVERYTHING_WORKSPACE_PROFILE_ID,
+          },
+          (command) =>
+            Effect.sync(() => {
+              settledCommands.push(command);
+              return { sequence: 1, replayed: false };
+            }),
+        );
+        assert.strictEqual(settledCommands.filter((c) => c.type === "thread.settle").length, 1);
+        const workRowsAfterSettle = yield* store.listByThreadId(tWork);
+        assert.isNotNull(
+          workRowsAfterSettle.find((r) => r.workspaceId === work.workspace.id)?.settledAt,
+        );
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "deleteWorkspace handles unsettledThreadsAction move-to-default, move-to-other, and settle-with-consensus",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+
+        const wsA = yield* service.createWorkspace({
+          name: "Alpha",
+          includeExistingThreads: false,
+        });
+        const wsB = yield* service.createWorkspace({ name: "Beta", includeExistingThreads: false });
+        const wsC = yield* service.createWorkspace({
+          name: "Gamma",
+          includeExistingThreads: false,
+        });
+
+        const tMoveDefault = ThreadId.make("t-del-move-default");
+        const tMoveOther = ThreadId.make("t-del-move-other");
+        const tSettleSolo = ThreadId.make("t-del-settle-solo");
+        const tSettleShared = ThreadId.make("t-del-settle-shared");
+
+        for (const id of [tMoveDefault, tMoveOther, tSettleSolo, tSettleShared]) {
+          yield* insertMockThread({
+            id,
+            createdAt: "2026-04-07T10:00:00.000Z",
+            settledOverride: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          });
+        }
+
+        // Alpha owns tMoveDefault -> delete Alpha with move to default.
+        yield* service.recordThreadCreated({
+          threadId: tMoveDefault,
+          workspaceProfileId: wsA.workspace.id,
+        });
+        yield* service.deleteWorkspace({
+          workspaceId: wsA.workspace.id,
+          unsettledThreadsAction: { kind: "move", targetWorkspaceId: "default" },
+        });
+        const movedDefaultRows = yield* store.listByThreadId(tMoveDefault);
+        assert.deepStrictEqual(
+          movedDefaultRows.map((row) => row.workspaceId),
+          ["default"],
+        );
+        assert.isNull(movedDefaultRows[0]?.settledAt);
+
+        // Beta owns tMoveOther -> delete Beta with move to Gamma.
+        yield* service.recordThreadCreated({
+          threadId: tMoveOther,
+          workspaceProfileId: wsB.workspace.id,
+        });
+        yield* service.deleteWorkspace({
+          workspaceId: wsB.workspace.id,
+          unsettledThreadsAction: { kind: "move", targetWorkspaceId: wsC.workspace.id },
+        });
+        const movedOtherRows = yield* store.listByThreadId(tMoveOther);
+        assert.deepStrictEqual(
+          movedOtherRows.map((row) => row.workspaceId),
+          [wsC.workspace.id],
+        );
+        assert.isNull(movedOtherRows[0]?.settledAt);
+
+        // Gamma owns tSettleSolo alone AND shares tSettleShared with default (active in both).
+        yield* service.recordThreadCreated({
+          threadId: tSettleSolo,
+          workspaceProfileId: wsC.workspace.id,
+        });
+        yield* service.recordThreadCreated({
+          threadId: tSettleShared,
+          workspaceProfileId: "default",
+        });
+        yield* service.setThreadVisibility({
+          threadId: tSettleShared,
+          workspaceId: wsC.workspace.id,
+          visible: true,
+        });
+
+        const reconciled: OrchestrationV2Command[] = [];
+        yield* service.deleteWorkspace(
+          {
+            workspaceId: wsC.workspace.id,
+            unsettledThreadsAction: { kind: "settle" },
+          },
+          (commands) =>
+            Effect.sync(() => {
+              reconciled.push(...commands);
+            }),
+        );
+        // tSettleSolo (no remaining active workspace) MUST be globally settled;
+        // tSettleShared (still active in default) MUST NOT be globally settled!
+        const settledIds = reconciled
+          .filter(
+            (c): c is Extract<OrchestrationV2Command, { type: "thread.settle" }> =>
+              c.type === "thread.settle",
+          )
+          .map((c) => c.threadId);
+        assert.include(settledIds, tSettleSolo);
+        assert.notInclude(settledIds, tSettleShared);
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "filters ProjectionStore.listOlderSettledThreads counts and pages per workspace and enforces global settlement",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+
+        const work = yield* service.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+
+        const tLegacyDefaultSettled = ThreadId.make("t-older-legacy");
+        const tWorkSettled = ThreadId.make("t-older-work");
+        const tPartialSettled = ThreadId.make("t-older-partial");
+
+        yield* insertMockThread({
+          id: tLegacyDefaultSettled,
+          createdAt: "2026-04-01T09:00:00.000Z",
+          settledOverride: "settled",
+          settledAt: "2026-04-01T09:30:00.000Z",
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: tWorkSettled,
+          createdAt: "2026-04-01T10:00:00.000Z",
+          settledOverride: "settled",
+          settledAt: "2026-04-01T10:30:00.000Z",
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: tPartialSettled,
+          createdAt: "2026-04-01T11:00:00.000Z",
+          settledOverride: "settled",
+          settledAt: "2026-04-01T11:30:00.000Z",
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+
+        // tWorkSettled belongs to Work only (settled).
+        // tPartialSettled belongs to both Work (settled) and Default (NOT settled yet!).
+        yield* store.upsertMany([
+          {
+            threadId: tWorkSettled,
+            workspaceId: work.workspace.id,
+            seenAt: IsoDateTime.make("2026-04-01T10:00:00.000Z"),
+            lastSentAt: IsoDateTime.make("2026-04-01T10:00:00.000Z"),
+            settledAt: IsoDateTime.make("2026-04-01T10:30:00.000Z"),
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+          {
+            threadId: tPartialSettled,
+            workspaceId: work.workspace.id,
+            seenAt: IsoDateTime.make("2026-04-01T11:00:00.000Z"),
+            lastSentAt: null,
+            settledAt: IsoDateTime.make("2026-04-01T11:30:00.000Z"),
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+          {
+            threadId: tPartialSettled,
+            workspaceId: "default",
+            seenAt: IsoDateTime.make("2026-04-01T11:00:00.000Z"),
+            lastSentAt: IsoDateTime.make("2026-04-01T11:00:00.000Z"),
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+        ]);
+
+        const activeConcreteWorkspaceIds = ["default", work.workspace.id];
+        const before = { settledAt: IsoDateTime.make("2026-04-02T00:00:00.000Z") };
+        const sumCounts = (counts: ReadonlyArray<{ readonly count: number }>) =>
+          counts.reduce((acc, row) => acc + row.count, 0);
+
+        const workPage = yield* projectionStore.listOlderSettledThreads({
+          before,
+          limit: 20,
+          workspaceFilter: {
+            workspaceId: work.workspace.id,
+            isDefaultConcreteWorkspace: false,
+            activeConcreteWorkspaceIds,
+          },
+        });
+        assert.deepStrictEqual(workPage.threadIds, [tWorkSettled]);
+        const workCounts = yield* projectionStore.listOlderSettledThreads({
+          before,
+          limit: 0,
+          workspaceFilter: {
+            workspaceId: work.workspace.id,
+            isDefaultConcreteWorkspace: false,
+            activeConcreteWorkspaceIds,
+          },
+        });
+        assert.strictEqual(sumCounts(workCounts.counts), 1);
+
+        const defaultPage = yield* projectionStore.listOlderSettledThreads({
+          before,
+          limit: 20,
+          workspaceFilter: {
+            workspaceId: "default",
+            isDefaultConcreteWorkspace: true,
+            activeConcreteWorkspaceIds,
+          },
+        });
+        assert.deepStrictEqual(defaultPage.threadIds, [tLegacyDefaultSettled]);
+        const defaultCounts = yield* projectionStore.listOlderSettledThreads({
+          before,
+          limit: 0,
+          workspaceFilter: {
+            workspaceId: "default",
+            isDefaultConcreteWorkspace: true,
+            activeConcreteWorkspaceIds,
+          },
+        });
+        assert.strictEqual(sumCounts(defaultCounts.counts), 1);
+
+        // Everything passes no per-workspace membership restriction -> sees all older settled threads.
+        const everythingPage = yield* projectionStore.listOlderSettledThreads({
+          before,
+          limit: 20,
+        });
+        assert.include(everythingPage.threadIds, tLegacyDefaultSettled);
+        assert.include(everythingPage.threadIds, tWorkSettled);
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "streams workspaceProfiles.subscribeThreadStates over WS RPC and recovers across reconnects",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+
+        const t1 = ThreadId.make("t-rpc-1");
+        const t2 = ThreadId.make("t-rpc-2");
+        yield* insertMockThread({
+          id: t1,
+          createdAt: "2026-04-08T10:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: t2,
+          createdAt: "2026-04-08T10:01:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* service.recordThreadCreated({ threadId: t1, workspaceProfileId: "default" });
+
+        const subscribeRpc = Rpc.make(WS_METHODS.workspaceProfilesSubscribeThreadStates, {
+          payload: Schema.Struct({}),
+          success: WorkspaceThreadStateStreamEvent,
+          error: WorkspaceProfileError,
+          stream: true,
+        });
+        const rpcGroup = RpcGroup.make(subscribeRpc);
+        const rpcLayer = rpcGroup.toLayer({
+          [WS_METHODS.workspaceProfilesSubscribeThreadStates]: () =>
+            service.subscribeThreadStates(),
+        });
+
+        const client = yield* RpcTest.makeClient(rpcGroup).pipe(Effect.provide(rpcLayer));
+
+        // First connection receives initial snapshot + live upsert when t2 is created.
+        const firstTwoFiber = yield* client[WS_METHODS.workspaceProfilesSubscribeThreadStates](
+          {},
+        ).pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* service.recordThreadCreated({ threadId: t2, workspaceProfileId: "default" });
+        const firstEvents = Array.from(yield* Fiber.join(firstTwoFiber));
+        assert.strictEqual(firstEvents[0]?.kind, "snapshot");
+        assert.strictEqual(firstEvents[1]?.kind, "upsert");
+
+        // Reconnect: new subscription immediately gets fresh snapshot containing BOTH t1 and t2.
+        const reconnectFirst = Array.from(
+          yield* client[WS_METHODS.workspaceProfilesSubscribeThreadStates]({}).pipe(
+            Stream.take(1),
+            Stream.runCollect,
+          ),
+        );
+        assert.strictEqual(reconnectFirst[0]?.kind, "snapshot");
+        if (reconnectFirst[0]?.kind === "snapshot") {
+          assert.deepStrictEqual(
+            reconnectFirst[0].states.map((s) => s.threadId).toSorted(),
+            [t1, t2].toSorted(),
+          );
+        }
+      }).pipe(Effect.provide(makeTestLayer())),
   );
 });

@@ -91,13 +91,12 @@ export function HomeRouteScreen() {
     workspaces: mobileWorkspaces,
     activeWorkspace: activeMobileWorkspace,
     selectWorkspace: selectMobileWorkspace,
-    isThreadVisibleInActiveWorkspace,
     projectThreadForActiveWorkspace,
   } = useMobileWorkspaces();
   const threads = useMemo(() => {
     if (searching) return rawThreads;
-    return rawThreads.map(projectThreadForActiveWorkspace).filter(isThreadVisibleInActiveWorkspace);
-  }, [rawThreads, searching, projectThreadForActiveWorkspace, isThreadVisibleInActiveWorkspace]);
+    return rawThreads.map(projectThreadForActiveWorkspace);
+  }, [rawThreads, searching, projectThreadForActiveWorkspace]);
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
   const navigation = useNavigation();
   const selectTab = useSelectWorkspaceTab();

@@ -80,8 +80,7 @@ export function ThreadQuickSearch(props: ThreadQuickSearchProps) {
   const navigate = useNavigate();
   const { activeThread } = useHandleNewThread();
   const { views, activeView, selectView } = useThreadViews();
-  const { activeWorkspaceId, getThreadStates, isThreadSeenByActiveWorkspace, getSentFromLabel } =
-    useWorkspaceProfiles();
+  const { getThreadPlacement, getSentFromLabel } = useWorkspaceProfiles();
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const { projectByKey } = useProjectLookups();
   const isSearchingQuery = deferredQuery.trim().length > 0;
@@ -153,22 +152,23 @@ export function ThreadQuickSearch(props: ThreadQuickSearchProps) {
   for (const item of combinedThreadItems) {
     if (!item.threadRef) continue;
     const key = `${item.threadRef.environmentId}:${item.threadRef.threadId}`;
-    const ref = { environmentId: item.threadRef.environmentId, id: item.threadRef.threadId };
-    if (!isThreadSeenByActiveWorkspace(ref)) {
+    const ref = {
+      environmentId: item.threadRef.environmentId,
+      id: item.threadRef.threadId,
+      archivedAt: item.archived ? "1970-01-01T00:00:00.000Z" : null,
+      settledOverride: null,
+    };
+    const sentFrom = getSentFromLabel(ref);
+    if (sentFrom) {
+      sentFromLabelByThreadKey.set(key, sentFrom);
+    }
+    const placement = getThreadPlacement(ref);
+    if (placement === "otherWorkspaces") {
       otherWorkspaceThreadKeys.add(key);
       archivedThreadKeys.add(key);
-      const sentFrom = getSentFromLabel(ref);
-      if (sentFrom) {
-        sentFromLabelByThreadKey.set(key, sentFrom);
-      }
-      continue;
-    }
-    const states = getThreadStates(item.threadRef.environmentId, item.threadRef.threadId);
-    const myState = states.find((entry) => entry.workspaceId === activeWorkspaceId);
-    if (myState?.settledAt !== null && myState?.settledAt !== undefined) {
+    } else if (placement === "settled") {
       settledThreadKeys.add(key);
-    }
-    if (myState?.archivedAt !== null && myState?.archivedAt !== undefined) {
+    } else if (placement === "archived") {
       archivedThreadKeys.add(key);
     }
   }

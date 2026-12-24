@@ -2,13 +2,17 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   AuthSettingsWriteScope,
   WORKSPACE_PROFILE_NAME_MAX_LENGTH,
+  getConcreteWorkspaceProfiles,
+  isEverythingWorkspaceId,
+  resolveDefaultConcreteWorkspaceId,
   sanitizeWorkspaceProfileName,
   type EnvironmentId,
   type T3WorkspaceProfile,
   type T3WorkspaceProfileId,
+  type WorkspaceProfileDeleteUnsettledThreadsAction,
 } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
-import { T, useGT, useMessages } from "gt-react-native";
+import { T, plural, part, useGT, useMessages } from "gt-react-native";
 import { useMemo, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -69,6 +73,7 @@ export function SettingsWorkspacesRouteScreen() {
     defaultWorkspaceId,
     activeWorkspace,
     getEnvironmentDefaultWorkspaceId,
+    countUnsettledThreads,
     selectWorkspace,
     createWorkspace,
     renameWorkspace,
@@ -122,8 +127,23 @@ export function SettingsWorkspacesRouteScreen() {
   const [newWorkspaceName, setNewWorkspaceName] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    readonly workspace: T3WorkspaceProfile;
+    readonly unsettledCount: number;
+    readonly mode: "move-default" | "move-other" | "settle";
+    readonly otherTargetId: T3WorkspaceProfileId | null;
+  } | null>(null);
 
   const sanitizedNewName = sanitizeWorkspaceProfileName(newWorkspaceName);
+  const concreteWorkspaces = useMemo(() => getConcreteWorkspaceProfiles(workspaces), [workspaces]);
+  const defaultConcreteWorkspaceId = useMemo(
+    () => resolveDefaultConcreteWorkspaceId(workspaces, defaultWorkspaceId),
+    [workspaces, defaultWorkspaceId],
+  );
+  const defaultConcreteWorkspace = useMemo(
+    () => concreteWorkspaces.find((ws) => ws.id === defaultConcreteWorkspaceId) ?? null,
+    [concreteWorkspaces, defaultConcreteWorkspaceId],
+  );
 
   const openCreateForm = () => {
     setCreateError(null);
@@ -167,7 +187,7 @@ export function SettingsWorkspacesRouteScreen() {
   };
 
   const handleRenameWorkspace = (workspace: T3WorkspaceProfile) => {
-    if (!canMutate || busy) return;
+    if (!canMutate || busy || isEverythingWorkspaceId(workspace.id)) return;
     Dialog.prompt({
       title: gt`Rename workspace`,
       initialValue: workspace.name,
@@ -204,12 +224,29 @@ export function SettingsWorkspacesRouteScreen() {
     if (
       !canMutate ||
       busy ||
+      isEverythingWorkspaceId(workspace.id) ||
       !isWorkspaceProfileDeletable({
         workspaceId: workspace.id,
         workspaces,
         defaultWorkspaceIds,
       })
     ) {
+      return;
+    }
+    const unsettledCount = countUnsettledThreads(workspace.id);
+    if (unsettledCount > 0) {
+      const canMoveToDefault =
+        defaultConcreteWorkspace !== null && defaultConcreteWorkspace.id !== workspace.id;
+      const otherTargets = concreteWorkspaces.filter(
+        (ws) =>
+          ws.id !== workspace.id && (!canMoveToDefault || ws.id !== defaultConcreteWorkspace?.id),
+      );
+      setDeleteTarget({
+        workspace,
+        unsettledCount,
+        mode: canMoveToDefault ? "move-default" : otherTargets.length > 0 ? "move-other" : "settle",
+        otherTargetId: otherTargets[0]?.id ?? null,
+      });
       return;
     }
     Dialog.confirm({
@@ -227,6 +264,33 @@ export function SettingsWorkspacesRouteScreen() {
         });
       },
     });
+  };
+
+  const handleConfirmDeleteWithUnsettled = async () => {
+    if (!deleteTarget || busy) return;
+    let action: WorkspaceProfileDeleteUnsettledThreadsAction;
+    if (deleteTarget.mode === "move-default") {
+      if (!defaultConcreteWorkspace || defaultConcreteWorkspace.id === deleteTarget.workspace.id) {
+        return;
+      }
+      action = { kind: "move", targetWorkspaceId: defaultConcreteWorkspace.id };
+    } else if (deleteTarget.mode === "move-other") {
+      if (!deleteTarget.otherTargetId) return;
+      action = { kind: "move", targetWorkspaceId: deleteTarget.otherTargetId };
+    } else {
+      action = { kind: "settle" };
+    }
+    setBusy(true);
+    const succeeded = await deleteWorkspace({
+      workspaceId: deleteTarget.workspace.id,
+      unsettledThreadsAction: action,
+    });
+    setBusy(false);
+    if (succeeded) {
+      setDeleteTarget(null);
+    } else {
+      Dialog.alert(gt`Could not delete workspace`, gt`Try again.`);
+    }
   };
 
   const handleSetEnvironmentDefault = (
@@ -263,6 +327,134 @@ export function SettingsWorkspacesRouteScreen() {
         contentContainerClassName="gap-4 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
+        {deleteTarget
+          ? (() => {
+              const canMoveToDefault =
+                defaultConcreteWorkspace !== null &&
+                defaultConcreteWorkspace.id !== deleteTarget.workspace.id;
+              const otherTargets = concreteWorkspaces.filter(
+                (ws) =>
+                  ws.id !== deleteTarget.workspace.id &&
+                  (!canMoveToDefault || ws.id !== defaultConcreteWorkspace?.id),
+              );
+              const countLabel = gt`${plural(
+                { count: deleteTarget.unsettledCount },
+                {
+                  one: part`${{ count: deleteTarget.unsettledCount }} unsettled thread`,
+                  other: part`${{ count: deleteTarget.unsettledCount }} unsettled threads`,
+                },
+              )}`;
+              return (
+                <SettingsSection
+                  title={gt`Delete “${{ name: deleteTarget.workspace.name }}”?`}
+                  footer={gt`Choose what to do with ${{ countLabel }} in this workspace before deleting it.`}
+                >
+                  {canMoveToDefault && defaultConcreteWorkspace ? (
+                    <ListChoiceRow
+                      label={gt`Move all unsettled threads to ${{ name: defaultConcreteWorkspace.name }}`}
+                      description={gt`Keeps them active in the default workspace.`}
+                      selected={deleteTarget.mode === "move-default"}
+                      disabled={busy}
+                      onPress={() =>
+                        setDeleteTarget((current) =>
+                          current ? { ...current, mode: "move-default" } : null,
+                        )
+                      }
+                    />
+                  ) : null}
+                  {otherTargets.length > 0 ? (
+                    <>
+                      <ListChoiceRow
+                        label={gt`Move to a different workspace`}
+                        description={gt`Move all unsettled threads into another workspace.`}
+                        selected={deleteTarget.mode === "move-other"}
+                        separated={canMoveToDefault}
+                        disabled={busy}
+                        onPress={() =>
+                          setDeleteTarget((current) =>
+                            current
+                              ? {
+                                  ...current,
+                                  mode: "move-other",
+                                  otherTargetId:
+                                    current.otherTargetId ?? otherTargets[0]?.id ?? null,
+                                }
+                              : null,
+                          )
+                        }
+                      />
+                      {deleteTarget.mode === "move-other" ? (
+                        <View className="flex-row flex-wrap gap-2 border-t border-border-subtle bg-grouped-card px-4 py-3">
+                          {otherTargets.map((target) => {
+                            const selected = deleteTarget.otherTargetId === target.id;
+                            return (
+                              <Pressable
+                                key={target.id}
+                                disabled={busy}
+                                onPress={() =>
+                                  setDeleteTarget((current) =>
+                                    current ? { ...current, otherTargetId: target.id } : null,
+                                  )
+                                }
+                                className={cn(
+                                  "rounded-full border px-3 py-1.5",
+                                  selected
+                                    ? "border-primary bg-primary/15"
+                                    : "border-border-subtle bg-subtle",
+                                )}
+                              >
+                                <Text
+                                  className={cn(
+                                    "text-xs font-t3-medium",
+                                    selected ? "text-primary" : "text-foreground",
+                                  )}
+                                >
+                                  {target.name}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      ) : null}
+                    </>
+                  ) : null}
+                  <ListChoiceRow
+                    label={gt`Settle everything`}
+                    description={gt`Settles them for this workspace, and only marks a thread globally settled if no other workspace still has it active.`}
+                    selected={deleteTarget.mode === "settle"}
+                    separated={canMoveToDefault || otherTargets.length > 0}
+                    disabled={busy}
+                    onPress={() =>
+                      setDeleteTarget((current) =>
+                        current ? { ...current, mode: "settle" } : null,
+                      )
+                    }
+                  />
+                  <View className="flex-row items-center justify-end gap-2 border-t border-border-subtle bg-grouped-card px-4 py-3">
+                    <Button
+                      label={gt`Cancel`}
+                      tone="text"
+                      size="compact"
+                      disabled={busy}
+                      onPress={() => setDeleteTarget(null)}
+                    />
+                    <Button
+                      label={gt({ context: "verb, confirms deleting a workspace" })`Delete`}
+                      tone="danger"
+                      size="compact"
+                      loading={busy}
+                      disabled={
+                        busy ||
+                        (deleteTarget.mode === "move-other" && deleteTarget.otherTargetId === null)
+                      }
+                      onPress={() => void handleConfirmDeleteWithUnsettled()}
+                    />
+                  </View>
+                </SettingsSection>
+              );
+            })()
+          : null}
+
         {createOpen ? (
           <SettingsSection
             title={gt`Create workspace`}
@@ -339,14 +531,17 @@ export function SettingsWorkspacesRouteScreen() {
           {workspaces.map((workspace, index) => {
             const isActive = workspace.id === activeWorkspace.id;
             const isDefault = defaultWorkspaceIds.has(workspace.id);
+            const isBuiltIn = isEverythingWorkspaceId(workspace.id);
             const canDelete =
               canMutate &&
+              !isBuiltIn &&
               isWorkspaceProfileDeletable({
                 workspaceId: workspace.id,
                 workspaces,
                 defaultWorkspaceIds,
               });
             const statusText = [
+              isBuiltIn ? gt`Built-in` : null,
               isActive ? gt`Active` : null,
               isDefault ? gt`Default workspace` : null,
             ]
@@ -397,46 +592,48 @@ export function SettingsWorkspacesRouteScreen() {
                     }
                   />
                 </RowPressable>
-                <View className="flex-row items-center gap-0.5 pr-2">
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={gt`Rename ${{ name: workspace.name }}`}
-                    accessibilityState={{ disabled: !canMutate || busy }}
-                    disabled={!canMutate || busy}
-                    onPress={() => handleRenameWorkspace(workspace)}
-                    className={cn(
-                      "size-10 items-center justify-center rounded-full active:opacity-60",
-                      (!canMutate || busy) && "opacity-35",
-                    )}
-                  >
-                    <SymbolView
-                      name="pencil"
-                      size={16}
-                      tintColorClassName="accent-icon"
-                      type="monochrome"
-                    />
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={gt`Delete ${{ name: workspace.name }}`}
-                    accessibilityState={{ disabled: !canDelete || busy }}
-                    disabled={!canDelete || busy}
-                    onPress={() => handleDeleteWorkspace(workspace)}
-                    className={cn(
-                      "size-10 items-center justify-center rounded-full active:opacity-60",
-                      (!canDelete || busy) && "opacity-35",
-                    )}
-                  >
-                    <SymbolView
-                      name="trash"
-                      size={16}
-                      tintColorClassName={
-                        canDelete && !busy ? "accent-danger-foreground" : "accent-icon-muted"
-                      }
-                      type="monochrome"
-                    />
-                  </Pressable>
-                </View>
+                {!isBuiltIn ? (
+                  <View className="flex-row items-center gap-0.5 pr-2">
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Rename ${{ name: workspace.name }}`}
+                      accessibilityState={{ disabled: !canMutate || busy }}
+                      disabled={!canMutate || busy}
+                      onPress={() => handleRenameWorkspace(workspace)}
+                      className={cn(
+                        "size-10 items-center justify-center rounded-full active:opacity-60",
+                        (!canMutate || busy) && "opacity-35",
+                      )}
+                    >
+                      <SymbolView
+                        name="pencil"
+                        size={16}
+                        tintColorClassName="accent-icon"
+                        type="monochrome"
+                      />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Delete ${{ name: workspace.name }}`}
+                      accessibilityState={{ disabled: !canDelete || busy }}
+                      disabled={!canDelete || busy}
+                      onPress={() => handleDeleteWorkspace(workspace)}
+                      className={cn(
+                        "size-10 items-center justify-center rounded-full active:opacity-60",
+                        (!canDelete || busy) && "opacity-35",
+                      )}
+                    >
+                      <SymbolView
+                        name="trash"
+                        size={16}
+                        tintColorClassName={
+                          canDelete && !busy ? "accent-danger-foreground" : "accent-icon-muted"
+                        }
+                        type="monochrome"
+                      />
+                    </Pressable>
+                  </View>
+                ) : null}
               </View>
             );
           })}

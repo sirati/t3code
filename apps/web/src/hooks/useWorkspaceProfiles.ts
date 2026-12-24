@@ -29,6 +29,7 @@ import { Atom } from "effect/reactivity";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { environmentSummaries } from "../state/presentation";
 import { environmentServerConfigsAtom } from "../state/server";
+import { environmentSession } from "../state/session";
 import { useAtomCommand } from "../state/use-atom-command";
 import {
   activeWorkspaceIdAtom,
@@ -38,6 +39,10 @@ import {
   syncedWorkspacesStateAtom,
   workspaceProfileEnvironment,
 } from "../state/workspaceProfiles";
+
+const EMPTY_NULL_SESSION_ATOM = Atom.make(
+  null as { readonly workspaceProfileId?: T3WorkspaceProfileId | null } | null,
+);
 
 const environmentWorkspaceThreadStatesMapAtom = Atom.family((key: string) => {
   const environmentIds = JSON.parse(key) as ReadonlyArray<EnvironmentId>;
@@ -79,12 +84,18 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
     (effectiveEnvironmentId !== null
       ? serverConfigs.get(effectiveEnvironmentId)?.settings.defaultWorkspaceId
       : undefined) ?? syncedState.defaultWorkspaceId;
+  const effectiveSessionState = useAtomValue(
+    effectiveEnvironmentId !== null
+      ? environmentSession.sessionStateValueAtom(effectiveEnvironmentId)
+      : EMPTY_NULL_SESSION_ATOM,
+  );
   const normalized = normalizeWorkspaceProfiles(syncedState.workspaces, targetDefaultWorkspaceId);
   const activeWorkspace = resolveActiveWorkspaceForEnvironment(
     { workspaces: normalized.workspaces, defaultWorkspaceId: normalized.defaultWorkspaceId },
     activeWorkspaceIdByEnvironment,
     effectiveEnvironmentId,
     localActiveWorkspaceId,
+    effectiveSessionState?.workspaceProfileId ?? null,
   );
 
   const subscribedEnvironmentIds =
@@ -107,6 +118,9 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
       activeWorkspaceIdByEnvironment,
       environmentId,
       localActiveWorkspaceId,
+      environmentId === effectiveEnvironmentId
+        ? (effectiveSessionState?.workspaceProfileId ?? null)
+        : null,
     );
     const statesForEnv =
       statesByEnvironment.get(environmentId) ?? EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES;
@@ -279,6 +293,22 @@ export function useWorkspaceProfiles(targetEnvironmentId?: EnvironmentId | null)
               id: sharedId,
               name: cleanName,
               includeExistingThreads: input.includeExistingThreads,
+              sourceWorkspaceId: activeWorkspace.id,
+              ...(input.includeExistingThreads
+                ? {
+                    initialThreadViews: activeWorkspace.threadViews,
+                    initialMailboxQueueDeferrals: activeWorkspace.mailboxQueueDeferrals,
+                    ...(activeWorkspace.defaultViewPinnedThreadKeys !== undefined
+                      ? {
+                          initialDefaultViewPinnedThreadKeys:
+                            activeWorkspace.defaultViewPinnedThreadKeys,
+                        }
+                      : {}),
+                    ...(activeWorkspace.defaultViewGroups !== undefined
+                      ? { initialDefaultViewGroups: activeWorkspace.defaultViewGroups }
+                      : {}),
+                  }
+                : {}),
             },
           }),
         ),

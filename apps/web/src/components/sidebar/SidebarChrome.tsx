@@ -1,5 +1,6 @@
+import type { ContextMenuItem } from "@t3tools/contracts";
 import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
 import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
@@ -7,8 +8,10 @@ import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-route
 import { useAtomValue } from "@effect/atom-react";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
 import { useHiddenNavigationEntries } from "../../hooks/useHiddenNavigationEntries";
+import { useWorkspaceProfiles } from "../../hooks/useWorkspaceProfiles";
 import { isHomeDraftOpen } from "../../homeDraft";
 import { shortcutLabelForCommand } from "../../keybindings";
+import { readLocalApi } from "../../localApi";
 import {
   navigateHistory,
   useCanNavigateHistory,
@@ -16,6 +19,7 @@ import {
 } from "../../navigationHistory";
 import { hasMcpFailuresAtom } from "../../state/presentation";
 import { primaryServerKeybindingsAtom } from "../../state/server";
+import { useThreadSelectionStore } from "../../threadSelectionStore";
 import { cn } from "../../lib/utils";
 import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
 import { T3Wordmark } from "../T3Wordmark";
@@ -175,11 +179,58 @@ function HistoryNavigationButton({
 function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
   const gt = useGT();
   const router = useRouter();
+  const navigate = useNavigate();
+  const { isMobile, setOpenMobile } = useSidebarMobile();
+  const { workspaces, activeWorkspace, defaultWorkspaceId, selectWorkspace } =
+    useWorkspaceProfiles();
+
+  const handleContextMenu = (event: ReactMouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const api = readLocalApi();
+    if (!api) return;
+    const defaultDetail = gt({ context: "default workspace menu detail" })`Default`;
+    const items: ContextMenuItem<string>[] = [
+      ...workspaces.map((workspace): ContextMenuItem<string> => ({
+        id: `workspace:${workspace.id}`,
+        label: workspace.name,
+        checked: workspace.id === activeWorkspace.id,
+        ...(workspace.id === defaultWorkspaceId &&
+        workspaces.length > 1 &&
+        workspace.name.trim().toLocaleLowerCase() !== "default"
+          ? { detail: defaultDetail }
+          : {}),
+      })),
+      {
+        id: "manage-workspaces",
+        label: gt`Manage workspaces…`,
+        separatorBefore: true,
+      },
+    ];
+    void api.contextMenu.show(items, { x: event.clientX, y: event.clientY }).then((selected) => {
+      if (!selected) return;
+      if (selected === "manage-workspaces") {
+        if (isMobile) setOpenMobile(false);
+        void navigate({ to: "/settings/general", hash: "workspaces" });
+        return;
+      }
+      if (selected.startsWith("workspace:")) {
+        const workspaceId = selected.slice("workspace:".length);
+        useThreadSelectionStore.getState().clearSelection();
+        void selectWorkspace(workspaceId);
+        document.querySelector<HTMLElement>('[data-slot="sidebar-content"]')?.scrollTo({
+          top: 0,
+          behavior: "auto",
+        });
+      }
+    });
+  };
+
   return (
     <Link
       aria-label={gt`T3 Code home`}
       className={cn(
-        "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
+        "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring [-webkit-app-region:no-drag] focus-visible:ring-2 focus-visible:ring-inset md:flex",
         onBackdrop ? "text-white" : "text-foreground",
       )}
       onClick={(event) => {
@@ -188,6 +239,7 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
         // Home would replace itself with this same draft, leaving a duplicate Back stop.
         if (isHomeDraftOpen(router)) event.preventDefault();
       }}
+      onContextMenu={handleContextMenu}
       to="/"
     >
       <SidebarBrandMark onBackdrop={onBackdrop} />

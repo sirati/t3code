@@ -20,6 +20,8 @@ import {
   type AuthPairingCredentialResult,
   type AdvertisedEndpoint,
   type EnvironmentId,
+  type T3WorkspaceProfile,
+  type T3WorkspaceProfileId,
 } from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
@@ -53,6 +55,7 @@ import {
 } from "../ui/dialog";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { QRCodeSvg } from "../ui/qr-code";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
@@ -536,11 +539,79 @@ function ConnectedDurationTooltip({ lastConnectedAt }: { lastConnectedAt: string
   return gt`Connected for ${{ duration: formatElapsedDurationLabel(lastConnectedAt, nowMs, m) }}`;
 }
 
+const DEFAULT_DEVICE_WORKSPACE_VALUE = "__default__";
+
+export function DeviceWorkspaceSelect({
+  workspaces,
+  defaultWorkspaceId,
+  value,
+  disabled,
+  ariaLabel,
+  testId,
+  onChange,
+}: {
+  readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
+  readonly defaultWorkspaceId: T3WorkspaceProfileId;
+  readonly value: T3WorkspaceProfileId | null | undefined;
+  readonly disabled: boolean;
+  readonly ariaLabel: string;
+  readonly testId?: string;
+  readonly onChange: (workspaceProfileId: T3WorkspaceProfileId | null) => void;
+}) {
+  const gt = useGT();
+  if (workspaces.length <= 1 && value == null) return null;
+  const defaultWorkspace =
+    workspaces.find((workspace) => workspace.id === defaultWorkspaceId) ?? workspaces[0];
+  const defaultOptionLabel = defaultWorkspace
+    ? gt`Default (${{ name: defaultWorkspace.name }})`
+    : gt`Default`;
+  const selectValue =
+    value != null && workspaces.some((workspace) => workspace.id === value)
+      ? value
+      : DEFAULT_DEVICE_WORKSPACE_VALUE;
+  const selectedLabel =
+    selectValue === DEFAULT_DEVICE_WORKSPACE_VALUE
+      ? defaultOptionLabel
+      : (workspaces.find((workspace) => workspace.id === selectValue)?.name ?? defaultOptionLabel);
+
+  return (
+    <Select
+      value={selectValue}
+      disabled={disabled}
+      onValueChange={(next) => {
+        if (next === null) return;
+        const nextWorkspaceId = next === DEFAULT_DEVICE_WORKSPACE_VALUE ? null : next;
+        if ((value ?? null) === nextWorkspaceId) return;
+        onChange(nextWorkspaceId);
+      }}
+    >
+      <SelectTrigger size="xs" className="w-40" aria-label={ariaLabel} data-testid={testId}>
+        <SelectValue>{selectedLabel}</SelectValue>
+      </SelectTrigger>
+      <SelectPopup align="end" alignItemWithTrigger={false} matchTriggerWidth={false}>
+        <SelectItem value={DEFAULT_DEVICE_WORKSPACE_VALUE}>{defaultOptionLabel}</SelectItem>
+        {workspaces.map((workspace) => (
+          <SelectItem key={workspace.id} value={workspace.id}>
+            {workspace.name}
+          </SelectItem>
+        ))}
+      </SelectPopup>
+    </Select>
+  );
+}
+
 type ConnectedClientListRowProps = {
   clientSession: ServerClientSessionRecord;
   revokingClientSessionId: string | null;
   onRevokeSession: (sessionId: ServerClientSessionRecord["sessionId"]) => void;
   canRevoke: boolean;
+  workspaces?: ReadonlyArray<T3WorkspaceProfile>;
+  defaultWorkspaceId?: T3WorkspaceProfileId;
+  updatingWorkspaceSessionId?: string | null;
+  onSetSessionWorkspace?: (
+    sessionId: ServerClientSessionRecord["sessionId"],
+    workspaceProfileId: T3WorkspaceProfileId | null,
+  ) => void;
 };
 
 const ConnectedClientListRow = memo(function ConnectedClientListRow({
@@ -548,6 +619,10 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
   revokingClientSessionId,
   onRevokeSession,
   canRevoke,
+  workspaces,
+  defaultWorkspaceId,
+  updatingWorkspaceSessionId,
+  onSetSessionWorkspace,
 }: ConnectedClientListRowProps) {
   const gt = useGT();
   const m = useMessages();
@@ -603,6 +678,19 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
           </p>
         </div>
         <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
+          {workspaces && defaultWorkspaceId && onSetSessionWorkspace ? (
+            <DeviceWorkspaceSelect
+              workspaces={workspaces}
+              defaultWorkspaceId={defaultWorkspaceId}
+              value={clientSession.workspaceProfileId}
+              disabled={!canRevoke || updatingWorkspaceSessionId === clientSession.sessionId}
+              ariaLabel={gt`Workspace for ${{ client: primaryLabel }}`}
+              testId={`client-session-workspace-select-${clientSession.sessionId}`}
+              onChange={(nextWorkspaceId) =>
+                onSetSessionWorkspace(clientSession.sessionId, nextWorkspaceId)
+              }
+            />
+          ) : null}
           {!clientSession.current ? (
             <Button
               size="xs"
@@ -908,6 +996,13 @@ type PairingClientsListProps = {
   onRevokePairingLink: (id: string) => void;
   onRevokeClientSession: (sessionId: ServerClientSessionRecord["sessionId"]) => void;
   canRevoke: boolean;
+  workspaces?: ReadonlyArray<T3WorkspaceProfile>;
+  defaultWorkspaceId?: T3WorkspaceProfileId;
+  updatingWorkspaceSessionId?: string | null;
+  onSetClientSessionWorkspace?: (
+    sessionId: ServerClientSessionRecord["sessionId"],
+    workspaceProfileId: T3WorkspaceProfileId | null,
+  ) => void;
 };
 
 export const PairingClientsList = memo(function PairingClientsList({
@@ -925,6 +1020,10 @@ export const PairingClientsList = memo(function PairingClientsList({
   onRevokePairingLink,
   onRevokeClientSession,
   canRevoke,
+  workspaces,
+  defaultWorkspaceId,
+  updatingWorkspaceSessionId,
+  onSetClientSessionWorkspace,
 }: PairingClientsListProps) {
   const broadcasting = useBroadcastModeEnabled();
   const canRevokeRow = canRevoke && !broadcasting;
@@ -953,6 +1052,12 @@ export const PairingClientsList = memo(function PairingClientsList({
           revokingClientSessionId={revokingClientSessionId}
           onRevokeSession={onRevokeClientSession}
           canRevoke={canRevokeRow}
+          {...(workspaces !== undefined ? { workspaces } : {})}
+          {...(defaultWorkspaceId !== undefined ? { defaultWorkspaceId } : {})}
+          {...(updatingWorkspaceSessionId !== undefined ? { updatingWorkspaceSessionId } : {})}
+          {...(onSetClientSessionWorkspace !== undefined
+            ? { onSetSessionWorkspace: onSetClientSessionWorkspace }
+            : {})}
         />
       ))}
 

@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ProjectIconOverride } from "./project.ts";
 import { ThreadGroup } from "./threadGroup.ts";
 
 export const DEFAULT_THREAD_VIEW_ID = "default";
@@ -99,6 +100,7 @@ export type ThreadViewMailboxSnooze = typeof ThreadViewMailboxSnooze.Type;
 export const ThreadView = Schema.Struct({
   id: ThreadViewId,
   name: ThreadViewName,
+  icon: Schema.optional(ProjectIconOverride),
   mode: ThreadViewMode.pipe(Schema.withDecodingDefault(Effect.succeed("standard" as const))),
   /** Canonical `${environmentId}:${projectId}` keys. Empty means all projects (new threads appear automatically). */
   projectKeys: Schema.Array(ScopedKeyEntry)

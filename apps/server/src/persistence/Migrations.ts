@@ -506,6 +506,11 @@ const migrationEntries = [
   [175, "RunProviderInstanceIndex", () => import("./Migrations/175_RunProviderInstanceIndex.ts")],
   [176, "WorkflowStepThreadIndexes", () => import("./Migrations/176_WorkflowStepThreadIndexes.ts")],
   [177, "ThreadWorkspaceState", () => import("./Migrations/177_ThreadWorkspaceState.ts")],
+  [
+    178,
+    "AuthSessionWorkspaceProfile",
+    () => import("./Migrations/178_AuthSessionWorkspaceProfile.ts"),
+  ],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

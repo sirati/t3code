@@ -7,6 +7,8 @@ import type {
   AuthCreatePairingCredentialInput,
   AuthRevokeClientSessionInput,
   AuthRevokePairingLinkInput,
+  AuthSetClientSessionWorkspaceInput,
+  AuthSetConnectDeviceWorkspaceInput,
 } from "@t3tools/contracts";
 import { WS_METHODS } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -155,6 +157,34 @@ export function createAuthEnvironmentAtoms<R, E>(
           url: (urls) => urls.revokeConnectDevice(),
           timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
           request: ({ client, headers }) => client.revokeConnectDevice({ headers, payload: input }),
+        }),
+    }),
+    setClientSessionWorkspace: createEnvironmentCommand(runtime, {
+      label: "environment-data:server:auth-set-client-session-workspace",
+      execute: (input: AuthSetClientSessionWorkspaceInput) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "auth",
+          method: "POST",
+          url: (urls) => urls.setClientSessionWorkspace({ params: { sessionId: input.sessionId } }),
+          timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
+          request: ({ client, headers }) =>
+            client.setClientSessionWorkspace({
+              headers,
+              params: { sessionId: input.sessionId },
+              payload: { workspaceProfileId: input.workspaceProfileId },
+            }),
+        }),
+    }),
+    setConnectDeviceWorkspace: createEnvironmentCommand(runtime, {
+      label: "environment-data:server:auth-set-connect-device-workspace",
+      execute: (input: AuthSetConnectDeviceWorkspaceInput) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "auth",
+          method: "POST",
+          url: (urls) => urls.setConnectDeviceWorkspace(),
+          timeoutMs: ACCESS_REQUEST_TIMEOUT_MS,
+          request: ({ client, headers }) =>
+            client.setConnectDeviceWorkspace({ headers, payload: input }),
         }),
     }),
     accessChanges: createEnvironmentSubscriptionAtomFamily(runtime, {

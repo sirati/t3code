@@ -10,6 +10,8 @@ import * as DateTime from "effect/DateTime";
 export interface VanillaThreadShellProjectionInput {
   readonly defaultWorkspaceId: T3WorkspaceProfileId;
   readonly defaultWorkspaceProfile?: T3WorkspaceProfile | undefined;
+  readonly targetWorkspaceId?: T3WorkspaceProfileId | undefined;
+  readonly targetWorkspaceProfile?: T3WorkspaceProfile | undefined;
   readonly environmentId?: EnvironmentId | undefined;
   readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
 }
@@ -24,19 +26,31 @@ function parseIsoOrFallback(iso: string | null | undefined, fallback: DateTime.U
 }
 
 /**
- * Projects a thread shell for a vanilla client using `defaultWorkspaceId`.
+ * Projects a thread shell for a vanilla client using the session's target workspace (or `defaultWorkspaceId`).
  * Other workspaces' threads are projected as archived (not settled) so they stay out of the active inbox while remaining searchable.
  */
 export function projectThreadShellForVanillaWorkspace(
   shell: OrchestrationV2ThreadShell,
   input: VanillaThreadShellProjectionInput,
 ): OrchestrationV2ThreadShell {
+  const targetWorkspaceId = input.targetWorkspaceId ?? input.defaultWorkspaceId;
+  const profile = input.targetWorkspaceProfile ?? input.defaultWorkspaceProfile;
   const scopedKey =
     input.environmentId !== undefined ? `${input.environmentId}:${shell.id}` : undefined;
   const states = input.statesForThread;
 
   if (states.length === 0) {
-    const profile = input.defaultWorkspaceProfile;
+    if (targetWorkspaceId !== input.defaultWorkspaceId) {
+      return {
+        ...shell,
+        archivedAt: shell.archivedAt ?? shell.createdAt ?? shell.updatedAt,
+        pinnedAt: null,
+        pinOrderKey: null,
+        group: null,
+        snoozedUntil: null,
+        snoozedAt: null,
+      };
+    }
     if (!profile || scopedKey === undefined) return shell;
     const pinnedOverride = profile.defaultViewPinnedThreadKeys;
     const groupOverride = profile.defaultViewGroups;
@@ -55,8 +69,8 @@ export function projectThreadShellForVanillaWorkspace(
     };
   }
 
-  const defaultState = states.find((entry) => entry.workspaceId === input.defaultWorkspaceId);
-  if (!defaultState) {
+  const targetState = states.find((entry) => entry.workspaceId === targetWorkspaceId);
+  if (!targetState) {
     const earliestSeenAt = states.reduce<string>(
       (earliest, entry) => (entry.seenAt < earliest ? entry.seenAt : earliest),
       states[0]!.seenAt,
@@ -73,17 +87,16 @@ export function projectThreadShellForVanillaWorkspace(
     };
   }
 
-  const profile = input.defaultWorkspaceProfile;
-  const isSettled = defaultState.settledAt !== null;
-  const settledAt = isSettled ? parseIsoOrFallback(defaultState.settledAt, shell.updatedAt) : null;
+  const isSettled = targetState.settledAt !== null;
+  const settledAt = isSettled ? parseIsoOrFallback(targetState.settledAt, shell.updatedAt) : null;
   const archivedAt =
-    defaultState.archivedAt !== null
-      ? parseIsoOrFallback(defaultState.archivedAt, shell.updatedAt)
+    targetState.archivedAt !== null
+      ? parseIsoOrFallback(targetState.archivedAt, shell.updatedAt)
       : null;
 
   let pinnedAt: DateTime.Utc | null =
-    defaultState.pinnedAt !== null
-      ? parseIsoOrFallback(defaultState.pinnedAt, shell.updatedAt)
+    targetState.pinnedAt !== null
+      ? parseIsoOrFallback(targetState.pinnedAt, shell.updatedAt)
       : null;
   if (profile?.defaultViewPinnedThreadKeys !== undefined && scopedKey !== undefined) {
     pinnedAt = profile.defaultViewPinnedThreadKeys.includes(scopedKey)
@@ -91,7 +104,7 @@ export function projectThreadShellForVanillaWorkspace(
       : null;
   }
 
-  let group = defaultState.group;
+  let group = targetState.group;
   if (profile?.defaultViewGroups !== undefined && scopedKey !== undefined) {
     group = profile.defaultViewGroups[scopedKey] ?? null;
   }

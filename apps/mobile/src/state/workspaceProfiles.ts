@@ -366,6 +366,7 @@ export function useMobileWorkspaces() {
       if (cleanName.length === 0) return null;
       const existingIds = new Set(synced.workspaces.map((ws) => ws.id));
       const sharedId = createWorkspaceProfileId(cleanName, existingIds);
+      const sourceWorkspace = synced.activeWorkspace;
       const results = await Promise.all(
         targetIds.map((envId) =>
           createWorkspaceCmd({
@@ -374,6 +375,22 @@ export function useMobileWorkspaces() {
               id: sharedId,
               name: cleanName,
               includeExistingThreads: input.includeExistingThreads,
+              sourceWorkspaceId: sourceWorkspace.id,
+              ...(input.includeExistingThreads
+                ? {
+                    initialThreadViews: sourceWorkspace.threadViews,
+                    initialMailboxQueueDeferrals: sourceWorkspace.mailboxQueueDeferrals,
+                    ...(sourceWorkspace.defaultViewPinnedThreadKeys !== undefined
+                      ? {
+                          initialDefaultViewPinnedThreadKeys:
+                            sourceWorkspace.defaultViewPinnedThreadKeys,
+                        }
+                      : {}),
+                    ...(sourceWorkspace.defaultViewGroups !== undefined
+                      ? { initialDefaultViewGroups: sourceWorkspace.defaultViewGroups }
+                      : {}),
+                  }
+                : {}),
             },
           }),
         ),

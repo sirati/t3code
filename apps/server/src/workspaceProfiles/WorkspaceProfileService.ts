@@ -3,6 +3,9 @@ import {
   IsoDateTime,
   WorkspaceProfileError,
   createWorkspaceProfileId,
+  normalizeMailboxQueueDeferrals,
+  normalizeThreadViews,
+  normalizeWorkspaceProfile,
   normalizeWorkspaceProfiles,
   resolveWorkspaceProfile,
   sanitizeWorkspaceProfileName,
@@ -35,6 +38,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -103,6 +107,10 @@ export class WorkspaceProfileService extends Context.Service<
       WorkspaceProfileError
     >;
 
+    readonly listArchivedThreadIdsForWorkspace: (
+      workspaceProfileId?: T3WorkspaceProfileId | null,
+    ) => Effect.Effect<ReadonlyArray<ThreadId>, WorkspaceProfileError>;
+
     readonly listArchivedThreadIdsForDefaultWorkspace: () => Effect.Effect<
       ReadonlyArray<ThreadId>,
       WorkspaceProfileError
@@ -131,14 +139,17 @@ export class WorkspaceProfileService extends Context.Service<
       dispatchGlobal: (
         command: OrchestrationV2Command,
       ) => Effect.Effect<WorkspaceProfileCommandDispatchResult, E, R>,
+      fallbackWorkspaceProfileId?: T3WorkspaceProfileId | null,
     ) => Effect.Effect<WorkspaceProfileCommandDispatchResult, E | WorkspaceProfileError, R>;
 
     readonly projectShellForVanilla: (
       shell: OrchestrationV2ThreadShell,
+      workspaceProfileId?: T3WorkspaceProfileId | null,
     ) => Effect.Effect<OrchestrationV2ThreadShell, WorkspaceProfileError>;
 
     readonly projectShellsForVanilla: (
       shells: ReadonlyArray<OrchestrationV2ThreadShell>,
+      workspaceProfileId?: T3WorkspaceProfileId | null,
     ) => Effect.Effect<ReadonlyArray<OrchestrationV2ThreadShell>, WorkspaceProfileError>;
   }
 >()("t3/workspaceProfiles/WorkspaceProfileService") {}
@@ -146,6 +157,7 @@ export class WorkspaceProfileService extends Context.Service<
 const make = Effect.gen(function* () {
   const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const serverAuthOption = yield* Effect.serviceOption(EnvironmentAuth.EnvironmentAuth);
   const eventStoreOption = yield* Effect.serviceOption(
     OrchestrationEventStore.OrchestrationEventStore,
   );
@@ -524,6 +536,11 @@ const make = Effect.gen(function* () {
         });
       }
 
+      const sourceWorkspace = resolveWorkspaceProfile(
+        normalized.workspaces,
+        input.sourceWorkspaceId,
+        normalized.defaultWorkspaceId,
+      );
       const baselines = yield* materializeAllLegacyThreads(normalized.defaultWorkspaceId);
 
       const existingIds = new Set(normalized.workspaces.map((ws) => ws.id));
@@ -536,41 +553,130 @@ const make = Effect.gen(function* () {
       const newWorkspaceId = input.id ?? createWorkspaceProfileId(cleanName, existingIds);
       const now = yield* nowIso();
       const stampedUpdatedAt = nextWorkspacesUpdatedAt(settings.workspacesUpdatedAt, now);
-      const newWorkspace: T3WorkspaceProfile = {
+
+      const clonedThreadViews = input.includeExistingThreads
+        ? normalizeThreadViews(
+            structuredClone(
+              input.initialThreadViews ??
+                (sourceWorkspace.threadViews.length > 0
+                  ? sourceWorkspace.threadViews
+                  : sourceWorkspace.id === normalized.defaultWorkspaceId
+                    ? settings.threadViews
+                    : []),
+            ),
+          )
+        : [];
+      const clonedMailboxQueueDeferrals = input.includeExistingThreads
+        ? normalizeMailboxQueueDeferrals(
+            structuredClone(
+              input.initialMailboxQueueDeferrals ??
+                (sourceWorkspace.mailboxQueueDeferrals.length > 0
+                  ? sourceWorkspace.mailboxQueueDeferrals
+                  : sourceWorkspace.id === normalized.defaultWorkspaceId
+                    ? settings.mailboxQueueDeferrals
+                    : []),
+            ),
+          )
+        : [];
+      const clonedDefaultViewPinnedThreadKeys = input.includeExistingThreads
+        ? (input.initialDefaultViewPinnedThreadKeys ?? sourceWorkspace.defaultViewPinnedThreadKeys)
+        : undefined;
+      const clonedDefaultViewGroups = input.includeExistingThreads
+        ? (input.initialDefaultViewGroups ?? sourceWorkspace.defaultViewGroups)
+        : undefined;
+
+      const newWorkspace: T3WorkspaceProfile = normalizeWorkspaceProfile({
         id: newWorkspaceId,
         name: cleanName,
         createdAt: now,
         updatedAt: stampedUpdatedAt,
-        threadViews: [],
-        mailboxQueueDeferrals: [],
-      };
+        threadViews: clonedThreadViews,
+        mailboxQueueDeferrals: clonedMailboxQueueDeferrals,
+        ...(clonedDefaultViewPinnedThreadKeys !== undefined
+          ? { defaultViewPinnedThreadKeys: [...clonedDefaultViewPinnedThreadKeys] }
+          : {}),
+        ...(clonedDefaultViewGroups !== undefined
+          ? { defaultViewGroups: structuredClone(clonedDefaultViewGroups) }
+          : {}),
+      });
       const nextWorkspaces = [...normalized.workspaces, newWorkspace];
 
       if (input.includeExistingThreads && baselines.length > 0) {
-        const entries: ThreadWorkspaceStateEntry[] = baselines.map((baseline) => ({
-          threadId: baseline.threadId,
-          workspaceId: newWorkspaceId,
-          seenAt: now,
-          lastSentAt: null,
-          settledAt:
-            baseline.settledOverride === "settled"
-              ? (baseline.settledAt ?? baseline.createdAt)
-              : null,
-          archivedAt: baseline.archivedAt,
-          pinnedAt: null,
-          group: null,
-        }));
-        yield* store
-          .upsertMany(entries)
+        const activeThreadIds = new Set(baselines.map((baseline) => baseline.threadId));
+        const sourceRows = yield* store
+          .listByWorkspaceId(sourceWorkspace.id)
           .pipe(
             Effect.mapError((cause) =>
               toWorkspaceProfileError(
                 "createWorkspace",
                 cause,
-                "Failed to copy existing thread states for new workspace.",
+                "Failed to read source workspace thread states.",
               ),
             ),
           );
+        const copiedThreadIds = new Set<ThreadId>();
+        const entries: ThreadWorkspaceStateEntry[] = [];
+        for (const row of sourceRows) {
+          if (!activeThreadIds.has(row.threadId)) continue;
+          copiedThreadIds.add(row.threadId);
+          entries.push({
+            threadId: row.threadId,
+            workspaceId: newWorkspaceId,
+            seenAt: row.seenAt,
+            lastSentAt: row.lastSentAt,
+            settledAt: row.settledAt,
+            archivedAt: row.archivedAt,
+            pinnedAt: row.pinnedAt,
+            group: row.group,
+          });
+        }
+        if (sourceWorkspace.id === normalized.defaultWorkspaceId) {
+          const remainingBaselines = baselines.filter(
+            (baseline) => !copiedThreadIds.has(baseline.threadId),
+          );
+          if (remainingBaselines.length > 0) {
+            const existingByThread = yield* store
+              .listByThreadIds(remainingBaselines.map((baseline) => baseline.threadId))
+              .pipe(
+                Effect.mapError((cause) =>
+                  toWorkspaceProfileError(
+                    "createWorkspace",
+                    cause,
+                    "Failed to check fallback thread states.",
+                  ),
+                ),
+              );
+            for (const baseline of remainingBaselines) {
+              if ((existingByThread.get(baseline.threadId)?.length ?? 0) > 0) continue;
+              entries.push({
+                threadId: baseline.threadId,
+                workspaceId: newWorkspaceId,
+                seenAt: baseline.createdAt,
+                lastSentAt: baseline.createdAt,
+                settledAt:
+                  baseline.settledOverride === "settled"
+                    ? (baseline.settledAt ?? baseline.createdAt)
+                    : null,
+                archivedAt: baseline.archivedAt,
+                pinnedAt: baseline.pinnedAt,
+                group: baseline.group,
+              });
+            }
+          }
+        }
+        if (entries.length > 0) {
+          yield* store
+            .upsertMany(entries)
+            .pipe(
+              Effect.mapError((cause) =>
+                toWorkspaceProfileError(
+                  "createWorkspace",
+                  cause,
+                  "Failed to copy existing thread states for new workspace.",
+                ),
+              ),
+            );
+        }
       }
 
       const updated = yield* serverSettings
@@ -753,6 +859,12 @@ const make = Effect.gen(function* () {
         if (commands.length > 0) {
           yield* reconcileGlobal(commands);
         }
+      }
+
+      if (Option.isSome(serverAuthOption) && serverAuthOption.value.clearWorkspaceProfileId) {
+        yield* serverAuthOption.value
+          .clearWorkspaceProfileId(input.workspaceId)
+          .pipe(Effect.ignore);
       }
 
       yield* publish({ kind: "workspace.deleted", workspaceId: input.workspaceId });
@@ -998,6 +1110,43 @@ const make = Effect.gen(function* () {
       },
     ),
 
+    listArchivedThreadIdsForWorkspace: Effect.fn(
+      "WorkspaceProfileService.listArchivedThreadIdsForWorkspace",
+    )(function* (workspaceProfileId?: T3WorkspaceProfileId | null) {
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError((cause) =>
+          toWorkspaceProfileError(
+            "listArchivedThreadIdsForWorkspace",
+            cause,
+            "Failed to read settings.",
+          ),
+        ),
+      );
+      const normalized = normalizeWorkspaceProfiles(
+        settings.workspaces,
+        settings.defaultWorkspaceId,
+      );
+      const targetWorkspace = resolveWorkspaceProfile(
+        normalized.workspaces,
+        workspaceProfileId,
+        normalized.defaultWorkspaceId,
+      );
+      return yield* store
+        .listArchivedOrHiddenThreadIdsForWorkspace(
+          targetWorkspace.id,
+          normalized.workspaces.map((ws) => ws.id),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            toWorkspaceProfileError(
+              "listArchivedThreadIdsForWorkspace",
+              cause,
+              "Failed to list archived threads for workspace.",
+            ),
+          ),
+        );
+    }),
+
     listArchivedThreadIdsForDefaultWorkspace: Effect.fn(
       "WorkspaceProfileService.listArchivedThreadIdsForDefaultWorkspace",
     )(function* () {
@@ -1057,6 +1206,7 @@ const make = Effect.gen(function* () {
       dispatchGlobal: (
         command: OrchestrationV2Command,
       ) => Effect.Effect<WorkspaceProfileCommandDispatchResult, E, R>,
+      fallbackWorkspaceProfileId?: T3WorkspaceProfileId | null,
     ) {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError((cause) =>
@@ -1069,7 +1219,9 @@ const make = Effect.gen(function* () {
       );
       const activeWorkspaceIds = new Set(normalized.workspaces.map((ws) => ws.id));
       const requestedWorkspaceId =
-        "workspaceProfileId" in command ? command.workspaceProfileId : undefined;
+        ("workspaceProfileId" in command ? command.workspaceProfileId : undefined) ??
+        fallbackWorkspaceProfileId ??
+        undefined;
       const effectiveWorkspaceId = resolveActiveWorkspaceId(normalized, requestedWorkspaceId);
 
       switch (command.type) {
@@ -1488,6 +1640,7 @@ const make = Effect.gen(function* () {
 
     projectShellForVanilla: Effect.fn("WorkspaceProfileService.projectShellForVanilla")(function* (
       shell: OrchestrationV2ThreadShell,
+      workspaceProfileId?: T3WorkspaceProfileId | null,
     ) {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError((cause) =>
@@ -1510,19 +1663,25 @@ const make = Effect.gen(function* () {
             ),
           ),
         )).filter((row) => activeIds.has(row.workspaceId));
-      const defaultWorkspaceProfile = normalized.workspaces.find(
-        (ws) => ws.id === normalized.defaultWorkspaceId,
+      const targetWorkspaceProfile = resolveWorkspaceProfile(
+        normalized.workspaces,
+        workspaceProfileId,
+        normalized.defaultWorkspaceId,
       );
       return projectThreadShellForVanillaWorkspace(shell, {
         defaultWorkspaceId: normalized.defaultWorkspaceId,
-        defaultWorkspaceProfile,
+        targetWorkspaceId: targetWorkspaceProfile.id,
+        targetWorkspaceProfile,
         environmentId,
         statesForThread: states,
       });
     }),
 
     projectShellsForVanilla: Effect.fn("WorkspaceProfileService.projectShellsForVanilla")(
-      function* (shells: ReadonlyArray<OrchestrationV2ThreadShell>) {
+      function* (
+        shells: ReadonlyArray<OrchestrationV2ThreadShell>,
+        workspaceProfileId?: T3WorkspaceProfileId | null,
+      ) {
         if (shells.length === 0) return shells;
         const settings = yield* serverSettings.getSettings.pipe(
           Effect.mapError((cause) =>
@@ -1545,13 +1704,16 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-        const defaultWorkspaceProfile = normalized.workspaces.find(
-          (ws) => ws.id === normalized.defaultWorkspaceId,
+        const targetWorkspaceProfile = resolveWorkspaceProfile(
+          normalized.workspaces,
+          workspaceProfileId,
+          normalized.defaultWorkspaceId,
         );
         return shells.map((shell) =>
           projectThreadShellForVanillaWorkspace(shell, {
             defaultWorkspaceId: normalized.defaultWorkspaceId,
-            defaultWorkspaceProfile,
+            targetWorkspaceId: targetWorkspaceProfile.id,
+            targetWorkspaceProfile,
             environmentId,
             statesForThread: (statesByThread.get(shell.id) ?? []).filter((row) =>
               activeIds.has(row.workspaceId),

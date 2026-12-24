@@ -1,6 +1,7 @@
 import {
   DEFAULT_THREAD_VIEW_ID,
   THREAD_VIEW_NAME_MAX_LENGTH,
+  type ProjectIconOverride,
   type ThreadView,
   type ThreadViewGroupMode,
   type ThreadViewMode,
@@ -14,10 +15,16 @@ import {
   threadViewNameError,
 } from "@t3tools/client-runtime/state/thread-list";
 import { T, useGT } from "gt-react";
-import { Trash2Icon } from "lucide-react";
+import { InboxIcon, LayersIcon, Trash2Icon } from "lucide-react";
 import { useState } from "react";
 
 import type { SidebarProjectSnapshot } from "~/sidebarProjectGrouping";
+import { ThreadGroupIcon } from "../ProjectFavicon";
+import {
+  initialProjectIconDraft,
+  ProjectIconPicker,
+  projectIconFromDraft,
+} from "../settings/ProjectIconPickerDialog";
 import { Button } from "../ui/button";
 import { CheckboxMark } from "../ui/checkbox";
 import {
@@ -65,6 +72,10 @@ export function SidebarViewEditorDialog(props: SidebarViewEditorDialogProps) {
   const isEditing = editingView !== null;
 
   const [name, setName] = useState(editingView?.name ?? "");
+  const [icon, setIcon] = useState<ProjectIconOverride | null | undefined>(editingView?.icon);
+  const [iconDraft, setIconDraft] = useState(() =>
+    initialProjectIconDraft(editingView?.icon, editingView?.name || "View"),
+  );
   const [mode, setMode] = useState<ThreadViewMode>(editingView?.mode ?? "standard");
   const [selectedProjectKeys, setSelectedProjectKeys] = useState<ReadonlySet<string>>(
     () => new Set(editingView?.projectKeys ?? []),
@@ -100,12 +111,13 @@ export function SidebarViewEditorDialog(props: SidebarViewEditorDialogProps) {
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
     setSubmitted(true);
-    if (nameError !== null) return;
+    if (nameError !== null || icon === null) return;
     const sanitizedName = sanitizeThreadViewName(name);
     const id = editingView?.id ?? createThreadViewId(sanitizedName, existingViews);
     onSave({
       id,
       name: sanitizedName,
+      ...(icon ? { icon } : {}),
       mode,
       projectKeys: [...selectedProjectKeys],
       hiddenThreadKeys: editingView?.hiddenThreadKeys ?? [],
@@ -126,7 +138,7 @@ export function SidebarViewEditorDialog(props: SidebarViewEditorDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-md">
-        <form onSubmit={handleSubmit}>
+        <form className="flex min-h-0 flex-col" onSubmit={handleSubmit}>
           <DialogHeader>
             <DialogTitle>{isEditing ? gt`Edit view` : gt`New view`}</DialogTitle>
             <DialogDescription>
@@ -341,6 +353,54 @@ export function SidebarViewEditorDialog(props: SidebarViewEditorDialogProps) {
                   </select>
                 </div>
               </div>
+
+              <div className="rounded-lg border border-border/70 p-3">
+                <ProjectIconPicker
+                  draft={iconDraft}
+                  savedIcon={icon?.kind === "lucide" ? icon.name : null}
+                  onDraftChange={(next) => {
+                    setIconDraft(next);
+                    setIcon(projectIconFromDraft(next));
+                  }}
+                  preview={
+                    <div className="space-y-1.5">
+                      <div className="flex h-6 items-center justify-between">
+                        <span className="text-xs font-medium text-foreground">
+                          <T>Icon & color</T>
+                        </span>
+                        {icon !== undefined ? (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost-destructive"
+                            onClick={() => {
+                              setIcon(undefined);
+                              setIconDraft(initialProjectIconDraft(undefined, name || "View"));
+                            }}
+                          >
+                            <T>Reset to default</T>
+                          </Button>
+                        ) : null}
+                      </div>
+                      <div
+                        aria-hidden
+                        className="flex h-8 items-center gap-2 rounded-md border border-border/60 bg-muted/20 px-2 text-xs font-medium text-foreground"
+                      >
+                        {icon ? (
+                          <ThreadGroupIcon icon={icon} className="size-4 shrink-0" />
+                        ) : mode === "mailbox" ? (
+                          <InboxIcon className="size-4 shrink-0 text-primary" />
+                        ) : (
+                          <LayersIcon className="size-4 shrink-0 text-muted-foreground" />
+                        )}
+                        <span className="min-w-0 flex-1 truncate">
+                          {name.trim() || gt`Untitled view`}
+                        </span>
+                      </div>
+                    </div>
+                  }
+                />
+              </div>
             </div>
           </DialogPanel>
           <DialogFooter className="sm:justify-between">
@@ -364,7 +424,7 @@ export function SidebarViewEditorDialog(props: SidebarViewEditorDialogProps) {
               <Button type="button" size="sm" variant="outline" onClick={() => onOpenChange(false)}>
                 <T>Cancel</T>
               </Button>
-              <Button type="submit" size="sm">
+              <Button type="submit" size="sm" disabled={icon === null}>
                 {isEditing ? gt`Save view` : gt`Create view`}
               </Button>
             </div>

@@ -319,8 +319,6 @@ import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
 import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { SidebarProjectScopeMenu } from "./sidebar/SidebarProjectScopeMenu";
-import { SidebarWorkspaceSwitcher } from "./sidebar/SidebarWorkspaceSwitcher";
-import { SidebarViewSwitcher } from "./sidebar/SidebarViewSwitcher";
 import {
   composerDraftHasUserContent,
   DraftId,
@@ -1222,11 +1220,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
   const {
-    workspaces: workspaceProfiles,
     activeWorkspace: activeWorkspaceProfile,
-    defaultWorkspaceId: defaultWorkspaceProfileId,
     hasMultipleWorkspaces,
-    selectWorkspace: selectWorkspaceProfile,
     isThreadVisibleInActiveWorkspace,
     projectThreadForActiveWorkspace,
     getThreadOriginWorkspace,
@@ -4411,36 +4406,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               if (showRecentSearches) setSearchHighlightKey(null);
             }}
           >
-            <SidebarWorkspaceSwitcher
-              workspaces={workspaceProfiles}
-              activeWorkspace={activeWorkspaceProfile}
-              defaultWorkspaceId={defaultWorkspaceProfileId}
-              onSelectWorkspace={(workspaceId) => {
-                clearSelection();
-                void selectWorkspaceProfile(workspaceId);
-                scrollSidebarToTop(sidebarContentRef.current);
-              }}
-              onManageWorkspaces={() => {
-                if (isMobile) setOpenMobile(false);
-                void router.navigate({ to: "/settings/general" });
-              }}
-            />
-            <SidebarViewSwitcher
-              views={threadViews}
-              activeView={activeThreadView}
-              projectGroups={scopeGroups}
-              showProjectEnvironments={showProjectEnvironments}
-              environmentLabelById={environmentLabelById}
-              onSelectView={(viewId) => {
-                clearSelection();
-                selectThreadView(viewId);
-                scrollSidebarToTop(sidebarContentRef.current);
-              }}
-              onSaveView={saveThreadView}
-              onDeleteView={removeThreadView}
-            />
             <SidebarThreadHeader
-              hasProjects={!viewHasProjectFilter && (projects.length > 0 || excludedIds.length > 0)}
               projectScope={
                 <SidebarProjectScopeMenu
                   environments={environments}
@@ -4452,11 +4418,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   showProjectEnvironments={showProjectEnvironments}
                   primaryEnvironmentId={primaryEnvironmentId}
                   environmentMachineById={environmentMachineById}
+                  environmentLabelById={environmentLabelById}
                   keybindings={keybindings}
                   onSetProjectScopeKeys={setProjectScopeKeys}
                   onToggleProjectScopeKey={toggleProjectScopeKey}
                   onOpenProjectSettings={openProjectSettings}
                   onOpenAddProject={openAddProjectCommandPalette}
+                  views={threadViews}
+                  activeView={activeThreadView}
+                  onSelectView={(viewId) => {
+                    clearSelection();
+                    selectThreadView(viewId);
+                    scrollSidebarToTop(sidebarContentRef.current);
+                  }}
+                  onSaveView={saveThreadView}
+                  onDeleteView={removeThreadView}
                 />
               }
               onNewThread={handleNewThreadClick}

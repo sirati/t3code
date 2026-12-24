@@ -19,6 +19,7 @@ import {
   authScopeResponse,
   type ServerAuthDescriptor,
   type ServerAuthSessionMethod,
+  type T3WorkspaceProfileId,
   type AuthWebSocketTicketResult,
   type AuthWebSocketTicketUse,
   DpopFailureReason,
@@ -39,7 +40,9 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -121,6 +124,7 @@ export interface AuthenticatedSession {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt?: DateTime.DateTime;
+  readonly workspaceProfileId?: T3WorkspaceProfileId | null;
 }
 
 const serverAuthInternalErrorContext = {
@@ -599,6 +603,25 @@ export class EnvironmentAuth extends Context.Service<
     readonly revokeConnectDevice: (
       proofKeyThumbprint: string,
     ) => Effect.Effect<boolean, ServerAuthInternalError>;
+    readonly getSessionWorkspaceProfileId?: (
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<T3WorkspaceProfileId | null, ServerAuthInternalError>;
+    readonly setClientSessionWorkspace?: (
+      sessionId: AuthSessionId,
+      workspaceProfileId: T3WorkspaceProfileId | null,
+    ) => Effect.Effect<boolean, ServerAuthInternalError>;
+    readonly setConnectDeviceWorkspace?: (
+      proofKeyThumbprint: string,
+      workspaceProfileId: T3WorkspaceProfileId | null,
+    ) => Effect.Effect<boolean, ServerAuthInternalError>;
+    readonly clearWorkspaceProfileId?: (
+      workspaceProfileId: T3WorkspaceProfileId,
+    ) => Effect.Effect<void, ServerAuthInternalError>;
+    readonly subscribeChanges?: Effect.Effect<
+      Stream.Stream<SessionStore.SessionCredentialChange>,
+      never,
+      Scope.Scope
+    >;
     readonly issuePairingCredential: {
       (
         input?: AuthCreatePairingCredentialInput,
@@ -906,6 +929,7 @@ export const make = Effect.gen(function* () {
         scopes: session.scopes,
         ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
         ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
+        workspaceProfileId: session.workspaceProfileId ?? null,
       })),
     );
 
@@ -995,6 +1019,7 @@ export const make = Effect.gen(function* () {
             sessionMethod: session.method,
             sessionId: session.sessionId,
             ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
+            workspaceProfileId: session.workspaceProfileId ?? null,
           }) satisfies AuthSessionState,
       ),
       Effect.catchIf(isServerAuthCredentialError, () =>
@@ -1224,6 +1249,11 @@ export const make = Effect.gen(function* () {
               if (renewable && input?.consumeProof !== undefined) {
                 yield* input.consumeProof;
               }
+              const inheritedWorkspaceProfileId = input?.proofKeyThumbprint
+                ? yield* bootstrapCredentials
+                    .getConnectDeviceWorkspaceProfileId(input.proofKeyThumbprint)
+                    .pipe(Effect.mapError((cause) => new ServerAuthConnectDevicesError({ cause })))
+                : null;
               const issue = sessions
                 .issue({
                   method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
@@ -1236,6 +1266,9 @@ export const make = Effect.gen(function* () {
                       }
                     : {}),
                   ...(renewable ? { renewalWindow: RENEWABLE_SESSION_WINDOW } : {}),
+                  ...(inheritedWorkspaceProfileId !== null
+                    ? { workspaceProfileId: inheritedWorkspaceProfileId }
+                    : {}),
                   replaceActiveForSubjectAndMethod: grant.method === "desktop-bootstrap",
                   client: {
                     ...requestMetadata,
@@ -1440,6 +1473,71 @@ export const make = Effect.gen(function* () {
         (device) => normalizeVerificationCode(device.verificationCode) === wanted,
       );
     });
+
+  const getSessionWorkspaceProfileId = Effect.fn("EnvironmentAuth.getSessionWorkspaceProfileId")(
+    function* (sessionId: AuthSessionId) {
+      return yield* sessions
+        .getSessionWorkspaceProfileId(sessionId)
+        .pipe(
+          Effect.mapError((cause) => new ServerAuthSessionCredentialValidationError({ cause })),
+        );
+    },
+  );
+
+  const setClientSessionWorkspace = Effect.fn("EnvironmentAuth.setClientSessionWorkspace")(
+    function* (sessionId: AuthSessionId, workspaceProfileId: T3WorkspaceProfileId | null) {
+      return yield* Effect.gen(function* () {
+        const proofKey = yield* sessions.proofKeyThumbprintOf(sessionId);
+        const updatedSession = yield* sessions.setWorkspaceProfileId(sessionId, workspaceProfileId);
+        if (Option.isSome(proofKey)) {
+          const updatedDevice = yield* bootstrapCredentials.setConnectDeviceWorkspaceProfileId(
+            proofKey.value,
+            workspaceProfileId,
+          );
+          const updatedSiblings = yield* sessions.setWorkspaceProfileIdByProofKey(
+            proofKey.value,
+            workspaceProfileId,
+          );
+          return updatedSession || updatedDevice || updatedSiblings.length > 0;
+        }
+        return updatedSession;
+      }).pipe(
+        Effect.mapError((cause) => new ServerAuthConnectDevicesError({ cause })),
+        connectTrustLock.withPermits(1),
+      );
+    },
+  );
+
+  const setConnectDeviceWorkspace = Effect.fn("EnvironmentAuth.setConnectDeviceWorkspace")(
+    function* (proofKeyThumbprint: string, workspaceProfileId: T3WorkspaceProfileId | null) {
+      return yield* Effect.gen(function* () {
+        const updatedDevice = yield* bootstrapCredentials.setConnectDeviceWorkspaceProfileId(
+          proofKeyThumbprint,
+          workspaceProfileId,
+        );
+        const updatedSessions = yield* sessions.setWorkspaceProfileIdByProofKey(
+          proofKeyThumbprint,
+          workspaceProfileId,
+        );
+        return updatedDevice || updatedSessions.length > 0;
+      }).pipe(
+        Effect.mapError((cause) => new ServerAuthConnectDevicesError({ cause })),
+        connectTrustLock.withPermits(1),
+      );
+    },
+  );
+
+  const clearWorkspaceProfileId = Effect.fn("EnvironmentAuth.clearWorkspaceProfileId")(function* (
+    workspaceProfileId: T3WorkspaceProfileId,
+  ) {
+    yield* Effect.gen(function* () {
+      yield* bootstrapCredentials.clearConnectDeviceWorkspaceProfileId(workspaceProfileId);
+      yield* sessions.clearWorkspaceProfileId(workspaceProfileId);
+    }).pipe(
+      Effect.mapError((cause) => new ServerAuthConnectDevicesError({ cause })),
+      connectTrustLock.withPermits(1),
+    );
+  });
 
   const issueSession: EnvironmentAuth["Service"]["issueSession"] = (input) =>
     sessions
@@ -1697,6 +1795,7 @@ export const make = Effect.gen(function* () {
               ? { proofKeyThumbprint: session.proofKeyThumbprint }
               : {}),
             ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
+            workspaceProfileId: session.workspaceProfileId ?? null,
           };
         }
       }
@@ -1848,6 +1947,13 @@ export const make = Effect.gen(function* () {
     listConnectDevices,
     revokeConnectDevice,
     connectDevicesShowingCode,
+    getSessionWorkspaceProfileId,
+    setClientSessionWorkspace,
+    setConnectDeviceWorkspace,
+    clearWorkspaceProfileId,
+    get subscribeChanges() {
+      return sessions.subscribeChanges;
+    },
     issuePairingCredential,
     issueStartupPairingCredential,
     listPairingLinks,

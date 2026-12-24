@@ -5,7 +5,7 @@ import {
   type ThreadView,
 } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
-import { T, useGT } from "gt-react-native";
+import { useGT } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
 import {
   BackHandler,
@@ -24,6 +24,7 @@ import { SymbolView } from "../../../components/ui/AppSymbol";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { cn } from "../../../lib/cn";
 import { useStableCallback } from "../../../lib/useStableCallback";
+import { ThreadGroupIcon } from "../../threads/ThreadGroupEditSheet";
 import { registerThreadViewPopupGestureController } from "./threadViewPopupController";
 import { useAppearancePreferences } from "../../settings/appearance/AppearancePreferencesProvider";
 import {
@@ -419,15 +420,19 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
                     hovered ? "bg-primary/15" : selected ? "bg-subtle" : "bg-transparent",
                   )}
                 >
-                  <SymbolView
-                    name={view.mode === "mailbox" ? "envelope.badge" : "square.grid.2x2"}
-                    size={16}
-                    tintColorClassName={
-                      hovered || view.mode === "mailbox"
-                        ? "accent-primary"
-                        : "accent-foreground-muted"
-                    }
-                  />
+                  {view.icon ? (
+                    <ThreadGroupIcon icon={view.icon} size={16} />
+                  ) : (
+                    <SymbolView
+                      name={view.mode === "mailbox" ? "envelope.badge" : "square.grid.2x2"}
+                      size={16}
+                      tintColorClassName={
+                        hovered || view.mode === "mailbox"
+                          ? "accent-primary"
+                          : "accent-foreground-muted"
+                      }
+                    />
+                  )}
                   <Text
                     className={cn(
                       "min-w-0 flex-1 text-sm font-t3-medium",
@@ -437,13 +442,6 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
                   >
                     {view.name}
                   </Text>
-                  {view.mode === "mailbox" ? (
-                    <View className="rounded bg-primary/15 px-1.5 py-0.5">
-                      <Text className="text-[10px] font-t3-medium text-primary">
-                        <T>Mailbox</T>
-                      </Text>
-                    </View>
-                  ) : null}
                   {selected ? (
                     <SymbolView name="checkmark" size={15} tintColorClassName="accent-primary" />
                   ) : null}

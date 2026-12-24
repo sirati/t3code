@@ -186,7 +186,7 @@ describe("WorkspaceProfileService (SQLite)", () => {
         const workArchived = workStates.find((row) => row.threadId === tArchived);
         assert.isNull(workActive?.settledAt);
         assert.isNull(workActive?.archivedAt);
-        assert.isNull(workActive?.lastSentAt);
+        assert.strictEqual(workActive?.lastSentAt, IsoDateTime.make("2026-04-01T10:00:00.000Z"));
         assert.strictEqual(workSettled?.settledAt, IsoDateTime.make("2026-04-01T12:00:00.000Z"));
         assert.strictEqual(workArchived?.archivedAt, IsoDateTime.make("2026-04-01T14:00:00.000Z"));
 
@@ -604,5 +604,242 @@ describe("WorkspaceProfileService (SQLite)", () => {
       assert.strictEqual(afterDelete.workspaces.length, 1);
       assert.strictEqual(afterDelete.defaultWorkspaceId, "default");
     }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "createWorkspace with includeExistingThreads: true inherits views, deferrals, pins, groups, and per-thread states from default and non-default source workspaces",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+        const settingsService = yield* ServerSettings.ServerSettingsService;
+
+        const tPinned = ThreadId.make("t-pinned-grouped");
+        const tSettled = ThreadId.make("t-settled-only");
+        const workGroup: ThreadGroup = { id: "grp-backend", name: "Backend" };
+        yield* insertMockThread({
+          id: tPinned,
+          createdAt: "2026-04-05T10:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: "2026-04-05T10:05:00.000Z",
+          group: workGroup,
+        });
+        yield* insertMockThread({
+          id: tSettled,
+          createdAt: "2026-04-05T11:00:00.000Z",
+          settledOverride: "settled",
+          settledAt: "2026-04-05T11:30:00.000Z",
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+
+        const inboxView = {
+          id: "inbox",
+          name: "Inbox",
+          mode: "mailbox" as const,
+          projectKeys: [],
+          hiddenThreadKeys: [],
+          pinMode: "separate" as const,
+          pinnedThreadKeys: [`${ENV_ID}:${tPinned}`],
+          unpinnedThreadKeys: [],
+          groupMode: "separate" as const,
+          threadGroups: [],
+          ungroupedThreadKeys: [],
+          mailboxSnoozes: [],
+          workingVisibility: "shelf" as const,
+          pinnedBehavior: "follow-working" as const,
+        };
+        const deferral = {
+          threadKey: `${ENV_ID}:${tPinned}`,
+          deferredAt: "2026-04-05T10:10:00.000Z",
+          runCompletedAt: null,
+          requeuedWhileWorking: false,
+          anchorMessageId: null,
+          anchorMessageSnippet: null,
+        };
+        const currentSettings = yield* settingsService.getSettings;
+        yield* settingsService.updateSettings({
+          workspaces: [
+            {
+              ...currentSettings.workspaces[0]!,
+              threadViews: [inboxView],
+              mailboxQueueDeferrals: [deferral],
+              defaultViewPinnedThreadKeys: [`${ENV_ID}:${tPinned}`],
+              defaultViewGroups: { [`${ENV_ID}:${tPinned}`]: workGroup },
+            },
+          ],
+        });
+
+        // Clone from default workspace
+        const cloneFromDefault = yield* service.createWorkspace({
+          name: "Clone A",
+          includeExistingThreads: true,
+        });
+        assert.deepStrictEqual(
+          cloneFromDefault.workspace.threadViews.map((v) => v.id),
+          ["inbox"],
+        );
+        assert.deepStrictEqual(cloneFromDefault.workspace.mailboxQueueDeferrals, [deferral]);
+        assert.deepStrictEqual(cloneFromDefault.workspace.defaultViewPinnedThreadKeys, [
+          `${ENV_ID}:${tPinned}`,
+        ]);
+        assert.deepStrictEqual(cloneFromDefault.workspace.defaultViewGroups, {
+          [`${ENV_ID}:${tPinned}`]: workGroup,
+        });
+        const cloneAStates = yield* store.listByWorkspaceId(cloneFromDefault.workspace.id);
+        const cloneAPinned = cloneAStates.find((row) => row.threadId === tPinned);
+        const cloneASettled = cloneAStates.find((row) => row.threadId === tSettled);
+        assert.strictEqual(cloneAPinned?.pinnedAt, IsoDateTime.make("2026-04-05T10:05:00.000Z"));
+        assert.deepStrictEqual(cloneAPinned?.group, workGroup);
+        assert.strictEqual(cloneASettled?.settledAt, IsoDateTime.make("2026-04-05T11:30:00.000Z"));
+
+        // Mutate Clone A's thread state independently, then clone from non-default Clone A
+        const customGroup: ThreadGroup = { id: "grp-clone-a", name: "Clone A Group" };
+        yield* service.dispatchCommand(
+          {
+            type: "thread.group.set",
+            commandId: CommandId.make("cmd-group-clone-a"),
+            threadId: tPinned,
+            group: customGroup,
+            workspaceProfileId: cloneFromDefault.workspace.id,
+          },
+          () => Effect.succeed({ sequence: 5, replayed: false }),
+        );
+        const cloneFromNonDefault = yield* service.createWorkspace({
+          name: "Clone B",
+          includeExistingThreads: true,
+          sourceWorkspaceId: cloneFromDefault.workspace.id,
+        });
+        assert.deepStrictEqual(
+          cloneFromNonDefault.workspace.threadViews.map((v) => v.id),
+          ["inbox"],
+        );
+        assert.deepStrictEqual(cloneFromNonDefault.workspace.defaultViewGroups, {
+          [`${ENV_ID}:${tPinned}`]: customGroup,
+        });
+        const cloneBStates = yield* store.listByWorkspaceId(cloneFromNonDefault.workspace.id);
+        const cloneBPinned = cloneBStates.find((row) => row.threadId === tPinned);
+        assert.deepStrictEqual(cloneBPinned?.group, customGroup);
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "scopes vanilla shell projection, archived listing, and serverSettings to an assigned non-default workspace",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const settingsService = yield* ServerSettings.ServerSettingsService;
+        const tDefault = ThreadId.make("t-vanilla-default");
+        const tWork = ThreadId.make("t-vanilla-work");
+
+        yield* insertMockThread({
+          id: tDefault,
+          createdAt: "2026-04-06T09:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: tWork,
+          createdAt: "2026-04-06T09:30:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+
+        const work = yield* service.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+        yield* service.setThreadVisibility({
+          threadId: tWork,
+          workspaceId: work.workspace.id,
+          visible: true,
+        });
+        yield* service.setThreadVisibility({
+          threadId: tWork,
+          workspaceId: "default",
+          visible: false,
+        });
+
+        const makeMockShell = (id: ThreadId): OrchestrationV2ThreadShell =>
+          ({
+            id,
+            projectId: PROJECT_ID,
+            title: id,
+            createdAt: DateTime.makeUnsafe("2026-04-06T09:00:00.000Z"),
+            updatedAt: DateTime.makeUnsafe("2026-04-06T09:00:00.000Z"),
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            pinnedAt: null,
+            group: null,
+            deletedAt: null,
+          }) as unknown as OrchestrationV2ThreadShell;
+
+        const projectedForWork = yield* service.projectShellsForVanilla(
+          [makeMockShell(tDefault), makeMockShell(tWork)],
+          work.workspace.id,
+        );
+        const defaultRowInWork = projectedForWork.find((t) => t.id === tDefault);
+        const workRowInWork = projectedForWork.find((t) => t.id === tWork);
+        assert.isNotNull(defaultRowInWork?.archivedAt);
+        assert.isNull(workRowInWork?.archivedAt);
+
+        const archivedForWork = new Set(
+          yield* service.listArchivedThreadIdsForWorkspace(work.workspace.id),
+        );
+        assert.isTrue(archivedForWork.has(tDefault));
+        assert.isFalse(archivedForWork.has(tWork));
+
+        // Vanilla serverSettings redaction projects threadViews from the assigned workspace
+        const workView = {
+          id: "work-triage",
+          name: "Work Triage",
+          mode: "mailbox" as const,
+          projectKeys: [],
+          hiddenThreadKeys: [],
+          pinMode: "separate" as const,
+          pinnedThreadKeys: [],
+          unpinnedThreadKeys: [],
+          groupMode: "separate" as const,
+          threadGroups: [],
+          ungroupedThreadKeys: [],
+          mailboxSnoozes: [],
+          workingVisibility: "shelf" as const,
+          pinnedBehavior: "follow-working" as const,
+        };
+        const current = yield* settingsService.getSettings;
+        yield* settingsService.updateSettings({
+          workspaces: current.workspaces.map((ws) =>
+            ws.id === work.workspace.id ? { ...ws, threadViews: [workView] } : ws,
+          ),
+        });
+        const updatedSettings = yield* settingsService.getSettings;
+        const redactedForWork = ServerSettings.redactServerSettingsForClient(updatedSettings, {
+          secretReferences: true,
+          workspaceProfiles: false,
+          workspaceProfileId: work.workspace.id,
+        });
+        assert.deepStrictEqual(
+          redactedForWork.threadViews.map((v) => v.id),
+          ["work-triage"],
+        );
+        const redactedForDefault = ServerSettings.redactServerSettingsForClient(updatedSettings, {
+          secretReferences: true,
+          workspaceProfiles: false,
+          workspaceProfileId: null,
+        });
+        assert.deepStrictEqual(redactedForDefault.threadViews, []);
+      }).pipe(Effect.provide(makeTestLayer())),
   );
 });

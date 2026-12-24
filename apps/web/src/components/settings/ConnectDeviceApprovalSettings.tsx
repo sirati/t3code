@@ -1,5 +1,10 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import type { AuthConnectDevice, EnvironmentId } from "@t3tools/contracts";
+import type {
+  AuthConnectDevice,
+  EnvironmentId,
+  T3WorkspaceProfile,
+  T3WorkspaceProfileId,
+} from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -14,6 +19,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { useClientSettings } from "../../hooks/useSettings";
 import { Button } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { DeviceWorkspaceSelect } from "./AuthorizedClientsSettings";
 import {
   connectDeviceName,
   describeConnectDeviceClient,
@@ -47,6 +53,8 @@ export function ConnectDeviceApprovalSettings({
   devices,
   canWrite,
   requestRevoke,
+  workspaces,
+  defaultWorkspaceId,
 }: {
   readonly environmentId: EnvironmentId;
   readonly requests: ReadonlyArray<ServerPairingLinkRecord>;
@@ -54,6 +62,8 @@ export function ConnectDeviceApprovalSettings({
   readonly canWrite: boolean;
   /** Revokes now, or first asks to turn approval on when it is off. */
   readonly requestRevoke: (title: string, revoke: () => Promise<void>) => void;
+  readonly workspaces?: ReadonlyArray<T3WorkspaceProfile>;
+  readonly defaultWorkspaceId?: T3WorkspaceProfileId;
 }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -61,6 +71,9 @@ export function ConnectDeviceApprovalSettings({
   const approve = useAtomCommand(authEnvironment.approveConnectDevice, { reportFailure: false });
   const deny = useAtomCommand(authEnvironment.revokePairingLink, { reportFailure: false });
   const revoke = useAtomCommand(authEnvironment.revokeConnectDevice, { reportFailure: false });
+  const setDeviceWorkspace = useAtomCommand(authEnvironment.setConnectDeviceWorkspace, {
+    reportFailure: false,
+  });
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const run = async (id: string, action: () => Promise<void>) => {
@@ -155,6 +168,31 @@ export function ConnectDeviceApprovalSettings({
                 </p>
               </div>
               <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
+                {workspaces && defaultWorkspaceId ? (
+                  <DeviceWorkspaceSelect
+                    workspaces={workspaces}
+                    defaultWorkspaceId={defaultWorkspaceId}
+                    value={device.workspaceProfileId}
+                    disabled={!canWrite || busy}
+                    ariaLabel={gt`Workspace for ${{ device: connectDeviceName(device, resolve) }}`}
+                    testId={`connect-device-workspace-select-${device.proofKeyThumbprint}`}
+                    onChange={(workspaceProfileId) =>
+                      void run(device.proofKeyThumbprint, async () =>
+                        reportFailure(
+                          gt`Could not update device workspace`,
+                          await setDeviceWorkspace({
+                            environmentId,
+                            input: {
+                              proofKeyThumbprint: device.proofKeyThumbprint,
+                              workspaceProfileId,
+                            },
+                          }),
+                          resolve,
+                        ),
+                      )
+                    }
+                  />
+                ) : null}
                 <Button
                   size="xs"
                   variant="destructive-outline"

@@ -78,7 +78,7 @@ function CreateWorkspaceDialog(props: CreateWorkspaceDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-md" data-testid="create-workspace-dialog">
-        <form onSubmit={(event) => void handleSubmit(event)}>
+        <form className="flex min-h-0 flex-col" onSubmit={(event) => void handleSubmit(event)}>
           <DialogHeader>
             <DialogTitle>{gt`Create workspace`}</DialogTitle>
             <DialogDescription>
@@ -117,8 +117,7 @@ function CreateWorkspaceDialog(props: CreateWorkspaceDialogProps) {
                       </span>
                       <span className="block text-xs text-muted-foreground">
                         <T>
-                          Existing active threads start active and already-settled threads start
-                          settled.
+                          Copy existing threads, views, pins, and groups from the current workspace.
                         </T>
                       </span>
                     </span>
@@ -249,7 +248,7 @@ function RenameWorkspaceDialog(props: RenameWorkspaceDialogProps) {
   return (
     <Dialog open={workspace !== null} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-sm" data-testid="rename-workspace-dialog">
-        <form onSubmit={(event) => void handleSubmit(event)}>
+        <form className="flex min-h-0 flex-col" onSubmit={(event) => void handleSubmit(event)}>
           <DialogHeader>
             <DialogTitle>{gt`Rename workspace`}</DialogTitle>
           </DialogHeader>

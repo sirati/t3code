@@ -10,6 +10,7 @@ import {
   semanticBulkHeaders,
   type OrchestrationProjectShell,
   type QuicBulkPriority,
+  type T3WorkspaceProfileId,
   type ThreadTitleParent,
 } from "@t3tools/contracts";
 import { dedupeHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
@@ -59,6 +60,7 @@ import {
 import { encodeThreadSnapshotBody } from "./threadSnapshotBody.ts";
 import { boundedSnapshotResponseFields } from "./ThreadStream.ts";
 import { compactHistoryPageForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 
 const isInvalidThreadHistoryCursorError = Schema.is(InvalidThreadHistoryCursorError);
@@ -110,6 +112,7 @@ export const layer = HttpApiBuilder.group(
     const workspaceProfilesOption = yield* Effect.serviceOption(
       WorkspaceProfileService.WorkspaceProfileService,
     );
+    const serverAuthOption = yield* Effect.serviceOption(EnvironmentAuth.EnvironmentAuth);
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
       (projects: ReadonlyArray<OrchestrationProjectShell>) =>
@@ -134,6 +137,7 @@ export const layer = HttpApiBuilder.group(
         readonly compactShell: boolean;
         readonly compactIds: boolean;
         readonly workspaceProfiles: boolean;
+        readonly workspaceProfileId?: T3WorkspaceProfileId | null;
       }) {
         const { snapshot } = yield* loadSubscriberShellSnapshot({
           sql,
@@ -151,6 +155,7 @@ export const layer = HttpApiBuilder.group(
           !options.workspaceProfiles && Option.isSome(workspaceProfilesOption)
             ? (yield* workspaceProfilesOption.value.projectShellsForVanilla(
                 snapshot.threads,
+                options.workspaceProfileId,
               )).filter((thread) => thread.archivedAt === null)
             : snapshot.threads;
         const projects = yield* enrichProjectShells(snapshot.projects);
@@ -175,6 +180,7 @@ export const layer = HttpApiBuilder.group(
         readonly compactIds?: string;
       },
       workspaceProfiles: boolean,
+      workspaceProfileId: T3WorkspaceProfileId | null,
     ) => {
       const resumeFrom = query.resumeFrom === undefined ? Number.NaN : Number(query.resumeFrom);
       return loadShellUnlessResumable({
@@ -186,6 +192,7 @@ export const layer = HttpApiBuilder.group(
           compactShell: query.compactShell === "1",
           compactIds: query.compactIds === "1",
           workspaceProfiles,
+          workspaceProfileId,
         }),
       });
     });
@@ -351,12 +358,20 @@ export const layer = HttpApiBuilder.group(
         "shellSnapshot",
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           yield* stampSemanticBulkSnapshot("0");
           const capabilities =
             args.headers[CLIENT_CAPABILITIES_HEADER]?.split(",").map((entry) => entry.trim()) ?? [];
           const workspaceProfiles = capabilities.includes(WORKSPACE_PROFILES_CAPABILITY);
-          return yield* answerShellSnapshot(args.query, workspaceProfiles).pipe(
+          const workspaceProfileId =
+            !workspaceProfiles &&
+            Option.isSome(serverAuthOption) &&
+            serverAuthOption.value.getSessionWorkspaceProfileId
+              ? yield* serverAuthOption.value
+                  .getSessionWorkspaceProfileId(session.sessionId)
+                  .pipe(Effect.orElseSucceed(() => null))
+              : null;
+          return yield* answerShellSnapshot(args.query, workspaceProfiles, workspaceProfileId).pipe(
             traceLocalHandlerWork,
             Effect.catch((cause) =>
               failEnvironmentInternal("orchestration_snapshot_failed", cause),

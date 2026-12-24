@@ -22,7 +22,9 @@ import {
   type DesktopServerExposureState,
   type DesktopWslState,
   EnvironmentId,
+  normalizeWorkspaceProfiles,
   resolveEnvironmentMachineKind,
+  type T3WorkspaceProfileId,
 } from "@t3tools/contracts";
 import { orderPinnedEnvironmentsFirst } from "@t3tools/client-runtime/state/presentation";
 import {
@@ -469,6 +471,14 @@ function ConnectionsSettingsContent({
   const revokeOtherClients = useAtomCommand(authEnvironment.revokeOtherClients, {
     reportFailure: false,
   });
+  const setClientSessionWorkspace = useAtomCommand(authEnvironment.setClientSessionWorkspace, {
+    reportFailure: false,
+  });
+  const [updatingWorkspaceSessionId, setUpdatingWorkspaceSessionId] = useState<string | null>(null);
+  const accessWorkspaces = normalizeWorkspaceProfiles(
+    accessEnvironment?.serverConfig?.settings.workspaces,
+    accessEnvironment?.serverConfig?.settings.defaultWorkspaceId,
+  );
   const desktopNetworkAccess = useEnvironmentQuery(
     showsAccess && canManageLocalBackend && desktopBridge ? desktopNetworkAccessStateAtom : null,
     m,
@@ -701,6 +711,39 @@ function ConnectionsSettingsContent({
       );
     }
     setRevokingDesktopClientSessionId(null);
+  };
+
+  const handleSetDesktopClientSessionWorkspace = async (
+    sessionId: ServerClientSessionRecord["sessionId"],
+    workspaceProfileId: T3WorkspaceProfileId | null,
+  ) => {
+    if (
+      accessEnvironmentId === null ||
+      !readEnvironmentScope(accessEnvironmentId, AuthAccessWriteScope)
+    )
+      return;
+    setUpdatingWorkspaceSessionId(sessionId);
+    setDesktopAccessManagementMutationError(null);
+    const result = await setClientSessionWorkspace({
+      environmentId: accessEnvironmentId,
+      input: { sessionId, workspaceProfileId },
+    });
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      const message =
+        error instanceof Error
+          ? (thrownErrorMessage(error, m) ?? error.message)
+          : gt`Failed to update client workspace.`;
+      setDesktopAccessManagementMutationError(message);
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Could not update client workspace`,
+          description: message,
+        }),
+      );
+    }
+    setUpdatingWorkspaceSessionId(null);
   };
 
   const handleRevokeOtherDesktopClients = async () => {
@@ -1205,6 +1248,10 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
       onRevokePairingLink={handleRevokeDesktopPairingLink}
       onRevokeClientSession={requestRevokeClientSession}
       canRevoke={canWriteAccess}
+      workspaces={accessWorkspaces.workspaces}
+      defaultWorkspaceId={accessWorkspaces.defaultWorkspaceId}
+      updatingWorkspaceSessionId={updatingWorkspaceSessionId}
+      onSetClientSessionWorkspace={handleSetDesktopClientSessionWorkspace}
     />
   );
   const renderAuthorizedClients = () => (
@@ -1551,6 +1598,8 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
               devices={connectDevices}
               canWrite={canWriteAccess}
               requestRevoke={requestConnectRevoke}
+              workspaces={accessWorkspaces.workspaces}
+              defaultWorkspaceId={accessWorkspaces.defaultWorkspaceId}
             />
           ) : null}
           <RevokeConnectDeviceDialog

@@ -25,6 +25,7 @@ import { foldSearchQuery } from "@t3tools/shared/paletteSearch";
 import { createInboxReturnTracker } from "@t3tools/client-runtime/state/thread-inbox";
 import {
   buildProjectFolderSections,
+  collectMailboxQueueThreads,
   createMemoizedSectionThreadSorters,
   createMemoizedSettledThreadSorter,
   createThreadListTimeLabelResolver,
@@ -408,6 +409,10 @@ export interface ThreadListLayout {
   readonly contentOnlyThreadKeys: ReadonlySet<string>;
   /** In list order. */
   readonly groupHeadings?: ReadonlyArray<ThreadListGroupHeadingPlacement>;
+  /** Ordered unread mailbox queue threads (pinned mail-eligible threads + active FIFO queue). */
+  readonly mailboxQueueThreads?: ReadonlyArray<EnvironmentThreadShell>;
+  /** Threads temporarily snoozed inside the active mailbox view while other unread items remain. */
+  readonly mailboxSnoozedThreads?: ReadonlyArray<EnvironmentThreadShell>;
 }
 
 export interface ThreadListThreadRow {
@@ -900,6 +905,16 @@ export function buildThreadListItems(input: {
     sortSections: sortSectionsReusingLast,
   });
 
+  const searchMailboxQueueThreads =
+    input.mailboxMode === true
+      ? collectMailboxQueueThreads({
+          pinnedThreads: partition.pinnedThreads,
+          activeThreads: partition.activeThreads,
+          now,
+          deferrals: input.mailboxQueueDeferrals,
+        })
+      : [];
+
   if (foldSearchQuery(input.searchQuery).length > 0) {
     // Searching lists every match by rank across shelves, as the palette and
     // the web sidebar do, then threads listed for their messages in the
@@ -963,6 +978,8 @@ export function buildThreadListItems(input: {
       hiddenShelfHeaderIndex: null,
       nextSnoozeWakeAt: partition.nextSnoozeWakeAt,
       contentOnlyThreadKeys,
+      mailboxQueueThreads: searchMailboxQueueThreads,
+      mailboxSnoozedThreads: partition.mailboxSnoozedThreads,
     };
   }
 
@@ -1103,6 +1120,15 @@ export function buildThreadListItems(input: {
   if (last) {
     items[items.length - 1] = { ...last, isLast: true };
   }
+  const mailboxQueueThreads =
+    input.mailboxMode === true
+      ? collectMailboxQueueThreads({
+          pinnedThreads: orderedPinned,
+          activeThreads: orderedActive,
+          now,
+          deferrals: input.mailboxQueueDeferrals,
+        })
+      : [];
   return {
     items,
     projectFolders: builtFolders?.folders ?? null,
@@ -1123,5 +1149,7 @@ export function buildThreadListItems(input: {
     nextSnoozeWakeAt: partition.nextSnoozeWakeAt,
     contentOnlyThreadKeys: new Set<string>(),
     groupHeadings,
+    mailboxQueueThreads,
+    mailboxSnoozedThreads: partition.mailboxSnoozedThreads,
   };
 }

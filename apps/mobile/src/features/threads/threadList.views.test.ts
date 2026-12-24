@@ -1,5 +1,8 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { deferMailboxThread } from "@t3tools/client-runtime/state/thread-list";
+import {
+  deferMailboxThread,
+  resolveNextMailboxThread,
+} from "@t3tools/client-runtime/state/thread-list";
 import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -295,5 +298,69 @@ describe("mobile threadList views, mailbox Not Settled, and Hidden shelves", () 
     expect(
       inheritLayout.items.map((item) => [item.thread.id, item.thread.group?.id ?? null]),
     ).toContainEqual(["t-3", "g-local"]);
+  });
+
+  it("orders mobile mailbox queue strictly FIFO and advances from a middle thread back to the top", () => {
+    const doneOld = makeShell("done-old", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T09:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const doneMid = makeShell("done-mid", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T10:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const justFinished = makeShell("just-finished", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T11:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+
+    const layout = buildThreadListItems({
+      threads: [justFinished, doneMid, doneOld],
+      environmentId: null,
+      projectRefs: null,
+      searchQuery: "",
+      now: NOW,
+      mailboxMode: true,
+    });
+    expect(layout.items.map((item) => item.thread.id)).toEqual([
+      "done-old",
+      "done-mid",
+      "just-finished",
+    ]);
+    expect(layout.mailboxQueueThreads?.map((thread) => thread.id)).toEqual([
+      "done-old",
+      "done-mid",
+      "just-finished",
+    ]);
+    // Finishing/acting on the middle thread returns to the top of the FIFO queue.
+    expect(resolveNextMailboxThread(layout.mailboxQueueThreads ?? [], `${ENV}:done-mid`)?.id).toBe(
+      "done-old",
+    );
+
+    // Empty-Enter requeue pushes done-old to the very back behind just-finished.
+    const deferrals = deferMailboxThread([], doneOld, "2026-04-10T11:10:00.000Z");
+    const requeued = buildThreadListItems({
+      threads: [justFinished, doneMid, doneOld],
+      environmentId: null,
+      projectRefs: null,
+      searchQuery: "",
+      now: NOW,
+      mailboxMode: true,
+      mailboxQueueDeferrals: deferrals,
+    });
+    expect(requeued.mailboxQueueThreads?.map((thread) => thread.id)).toEqual([
+      "done-mid",
+      "just-finished",
+      "done-old",
+    ]);
   });
 });

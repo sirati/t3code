@@ -64,6 +64,7 @@ import {
   readActiveThreadView,
   writeLocalThreadViewsFallback,
 } from "../state/threadViews";
+import { planAdvanceToNextMailboxThread } from "../advanceToNextThread";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
@@ -2040,5 +2041,140 @@ describe("sidebar custom views: pinMode, groupMode, and bulk hide", () => {
     expect(lastMenuItems.some((item) => item.id === "pin")).toBe(true);
     expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
     await expect.element(screen.getByText("Hidden")).toBeVisible();
+  });
+
+  it("orders mailbox queue strictly FIFO and advances from a middle thread back to the top on advance and settle", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => {
+      __setClientSettingsForTests(previousSettings);
+      __resetLocalThreadViewsFallbackForTests();
+      vi.mocked(useNowMinute).mockReset();
+      vi.mocked(useProjects).mockReset();
+      vi.mocked(useQuietThreadShells).mockReset();
+      vi.mocked(useServerConfigEnvironmentIds).mockReset();
+      vi.mocked(readEnvironmentServerConfigLoaded).mockReset();
+      vi.mocked(useOrchestrationCommand).mockReset();
+      vi.mocked(readThreadShell).mockReset();
+      vi.mocked(useThreadRouteTarget).mockReset();
+    });
+
+    const proj = project("mailbox-fifo");
+    const makeDoneThread = (id: string, title: string, completedAt: string) =>
+      makeThreadFixture({
+        environmentId: proj.environmentId,
+        projectId: proj.id,
+        id: ThreadId.make(id),
+        title,
+        createdAt: "2026-04-10T07:00:00.000Z",
+        updatedAt: completedAt,
+        lastVisitedAt: "2026-04-10T08:00:00.000Z",
+        runtime: null,
+        latestRun: {
+          runId: RunId.make(`run-${id}`),
+          status: "completed",
+          requestedAt: "2026-04-10T08:30:00.000Z",
+          startedAt: "2026-04-10T08:31:00.000Z",
+          completedAt,
+          assistantMessageId: null,
+        },
+      });
+
+    const oldest = makeDoneThread("mb-oldest", "Oldest Done", "2026-04-10T09:00:00.000Z");
+    const middle = makeDoneThread("mb-middle", "Middle Done", "2026-04-10T10:00:00.000Z");
+    const newest = makeDoneThread("mb-newest", "Newest Done", "2026-04-10T11:00:00.000Z");
+    const threads = [newest, middle, oldest];
+    const oldestKey = scopedThreadKey(scopeThreadRef(oldest.environmentId, oldest.id));
+    const middleKey = scopedThreadKey(scopeThreadRef(middle.environmentId, middle.id));
+    const newestKey = scopedThreadKey(scopeThreadRef(newest.environmentId, newest.id));
+    stack.defer(() => ThreadUndo.invalidate("settle", middleKey));
+
+    const mailboxView = customView({ id: "view-mb-fifo", name: "Mailbox FIFO", mode: "mailbox" });
+    writeLocalThreadViewsFallback({
+      threadViews: [mailboxView],
+      mailboxQueueDeferrals: [],
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      activeThreadViewId: "view-mb-fifo",
+      sidebarWorkingShelfEnabled: true,
+    });
+
+    const settle = vi.fn().mockResolvedValue(AsyncResult.success(undefined));
+    vi.mocked(useNowMinute).mockReturnValue("2026-04-10T12:00");
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue(threads);
+    vi.mocked(useThreadRouteTarget).mockReset();
+    vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([proj.environmentId]));
+    vi.mocked(readEnvironmentServerConfigLoaded).mockReturnValue(true);
+    vi.mocked(useOrchestrationCommand).mockReturnValue(settle);
+    vi.mocked(readThreadShell).mockImplementation((ref) =>
+      ref.threadId === middle.id && settle.mock.calls.length > 0
+        ? { ...middle, settledOverride: "settled", settledAt: "2026-04-10T12:00:00.000Z" }
+        : (threads.find((thread) => thread.id === ref.threadId) ?? null),
+    );
+
+    const root = createRootRoute({
+      component: () => (
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      ),
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({ getParentRoute: () => root, path: "/" }),
+        createRoute({ getParentRoute: () => root, path: "/$environmentId/$threadId" }),
+      ]),
+      history: createMemoryHistory({ initialEntries: [`/${proj.environmentId}/${middle.id}`] }),
+      disableGlobalCatchBoundary: true,
+    });
+
+    await using screen = await render(
+      <I18nProvider>
+        <RouterProvider router={router} />
+      </I18nProvider>,
+      {
+        // The sidebar needs real route params for each navigation.
+        router: false,
+      },
+    );
+
+    await expect.element(screen.getByText("Oldest Done")).toBeVisible();
+    const renderedKeys = Array.from(
+      screen.container.querySelectorAll<HTMLElement>("[data-sidebar-row]"),
+    )
+      .map((element) => element.dataset.sidebarRow)
+      .filter((key) => key !== undefined && !key.startsWith("shelf:"));
+    expect(renderedKeys).toEqual([oldestKey, middleKey, newestKey]);
+
+    // Planner used by Send, Defer (empty Enter), Mark read, and Snooze 4h returns to the top thread.
+    const plannedAdvance = planAdvanceToNextMailboxThread(
+      scopeThreadRef(middle.environmentId, middle.id),
+    );
+    expect(plannedAdvance).not.toBeNull();
+    await act(async () => {
+      plannedAdvance?.();
+    });
+    await expect
+      .poll(() => router.state.location.pathname)
+      .toBe(`/${proj.environmentId}/${oldest.id}`);
+
+    // Navigate back to the middle thread and settle it; settling must also return to the top thread.
+    await userEvent.click(screen.getByText("Middle Done", { exact: true }));
+    await expect
+      .poll(() => router.state.location.pathname)
+      .toBe(`/${proj.environmentId}/${middle.id}`);
+    const middleRow = page.elementLocator(
+      screen.container.querySelector(`[data-sidebar-row="${middleKey}"]`)!,
+    );
+    await userEvent.click(middleRow.getByRole("button", { name: "Settle thread", exact: true }));
+    expect(settle).toHaveBeenCalledExactlyOnceWith({
+      environmentId: middle.environmentId,
+      input: { threadId: middle.id },
+    });
+    await expect
+      .poll(() => router.state.location.pathname)
+      .toBe(`/${proj.environmentId}/${oldest.id}`);
   });
 });

@@ -27,8 +27,9 @@ import { mSource, msg, type M } from "gt-i18n";
 
 import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
-import { sortInboxThreadsByReturn, type InboxThreadInput } from "./threadInbox.ts";
+import type { InboxThreadInput } from "./threadInbox.ts";
 import { hasUnseenRunFailure, threadWokeAt } from "./threadSettled.ts";
+import { toSortableTimestamp } from "./threadSort.ts";
 import {
   hasUnseenCompletion,
   resolveThreadListRowStatus,
@@ -924,35 +925,153 @@ export function clearMailboxViewSnooze(
   return changed ? normalizeThreadViews(next) : persistedViews;
 }
 
+export type MailboxQueueSortableThread = InboxThreadInput &
+  Pick<
+    MailQueueThread,
+    | "environmentId"
+    | "id"
+    | "hasPendingApprovals"
+    | "hasPendingUserInput"
+    | "latestRun"
+    | "pendingGuestMessageCount"
+    | "pendingSubagentRequest"
+    | "pendingUserInputAt"
+    | "snoozedAt"
+    | "snoozedUntil"
+    | "unsettledAt"
+    | "settledOverride"
+  > & {
+    readonly runtime?: MailQueueThread["runtime"] | undefined;
+    readonly source?: MailQueueThread["source"] | undefined;
+  };
+
 /**
- * Orders mailbox queue threads: non-deferred unread/attention threads first (by inbox return order),
- * followed by globally deferred threads in ascending deferral order (most recently deferred at the
- * very back of the queue).
+ * Resolves the FIFO queue-entry timestamp (epoch ms) for a thread in a mailbox queue.
+ * Uses the event that brought the thread into the queue (completion, failure, attention request,
+ * snooze wake, unsettle) or its active deferral timestamp (`deferredAt`) when requeued via empty Enter.
  */
-export function sortMailboxQueueThreads<
-  T extends InboxThreadInput &
-    Pick<
-      MailQueueThread,
-      | "environmentId"
-      | "id"
-      | "hasPendingApprovals"
-      | "hasPendingUserInput"
-      | "latestRun"
-      | "pendingGuestMessageCount"
-      | "pendingSubagentRequest"
-      | "pendingUserInputAt"
-      | "snoozedAt"
-      | "snoozedUntil"
-      | "unsettledAt"
-      | "settledOverride"
-    >,
->(
+export function resolveMailboxQueueEntryTimestampMs<T extends MailboxQueueSortableThread>(
+  thread: T,
+  options: {
+    readonly now: string;
+    readonly deferral?: MailboxQueueDeferral | undefined;
+    readonly mailboxSnooze?: ThreadViewMailboxSnooze | undefined;
+    readonly inboxReturnAt?: ((thread: T) => number | undefined) | undefined;
+  },
+): number {
+  const deferral = options.deferral;
+  const deferralActive =
+    deferral !== undefined && isMailboxDeferralActive(thread, deferral, { now: options.now });
+  const deferredAtMs = deferralActive ? toSortableTimestamp(deferral.deferredAt) : null;
+  if (deferralActive && deferral.requeuedWhileWorking === true && deferredAtMs !== null) {
+    return deferredAtMs;
+  }
+
+  let entryMs = Math.max(
+    toSortableTimestamp(thread.createdAt) ?? 0,
+    toSortableTimestamp(thread.unsettledAt ?? undefined) ?? 0,
+    toSortableTimestamp(thread.latestRun?.requestedAt ?? undefined) ?? 0,
+    toSortableTimestamp(thread.latestRun?.startedAt ?? undefined) ?? 0,
+    toSortableTimestamp(thread.latestRun?.completedAt ?? undefined) ?? 0,
+    toSortableTimestamp(thread.pendingUserInputAt ?? undefined) ?? 0,
+  );
+
+  const observedReturnMs = options.inboxReturnAt?.(thread);
+  if (
+    observedReturnMs !== undefined &&
+    Number.isFinite(observedReturnMs) &&
+    observedReturnMs > entryMs
+  ) {
+    entryMs = observedReturnMs;
+  }
+
+  const pendingRequest = thread.source?.pendingRuntimeRequest;
+  if (pendingRequest != null) {
+    const requestMs = DateTime.toEpochMillis(pendingRequest.createdAt);
+    if (Number.isFinite(requestMs) && requestMs > entryMs) {
+      entryMs = requestMs;
+    }
+  }
+
+  const wokeAtMs = toSortableTimestamp(
+    threadWokeAt(
+      {
+        hasPendingApprovals: thread.hasPendingApprovals,
+        hasPendingUserInput: thread.hasPendingUserInput,
+        latestRun: thread.latestRun,
+        snoozedAt: thread.snoozedAt,
+        snoozedUntil: thread.snoozedUntil,
+        ...(thread.pendingUserInputAt !== undefined
+          ? { pendingUserInputAt: thread.pendingUserInputAt }
+          : {}),
+        ...(thread.pendingSubagentRequest !== undefined
+          ? { pendingSubagentRequest: thread.pendingSubagentRequest }
+          : {}),
+        ...(thread.pendingGuestMessageCount !== undefined
+          ? { pendingGuestMessageCount: thread.pendingGuestMessageCount }
+          : {}),
+        ...(thread.runtime !== undefined ? { runtime: thread.runtime } : {}),
+        ...(thread.source !== undefined ? { source: thread.source } : {}),
+      },
+      { now: options.now },
+    ) ?? undefined,
+  );
+  if (wokeAtMs !== null && wokeAtMs > entryMs) {
+    entryMs = wokeAtMs;
+  }
+
+  if (
+    options.mailboxSnooze !== undefined &&
+    !isMailboxViewSnoozeActive(thread, options.mailboxSnooze, { now: options.now })
+  ) {
+    const nowMs = toSortableTimestamp(options.now);
+    const snoozedUntilMs = toSortableTimestamp(options.mailboxSnooze.snoozedUntil);
+    if (
+      nowMs !== null &&
+      snoozedUntilMs !== null &&
+      nowMs >= snoozedUntilMs &&
+      snoozedUntilMs > entryMs
+    ) {
+      entryMs = snoozedUntilMs;
+    }
+  }
+
+  // Only fall back to runtime.updatedAt when no run-failure or request timestamp exists,
+  // since V2 runtime.updatedAt also moves on metadata writes.
+  const hasFallbackRuntimeSignal =
+    (thread.runtime?.status === "failed" && thread.latestRun?.status !== "failed") ||
+    ((thread.hasPendingApprovals ||
+      thread.pendingSubagentRequest != null ||
+      (thread.pendingGuestMessageCount ?? 0) > 0) &&
+      pendingRequest == null &&
+      thread.pendingUserInputAt == null);
+  if (hasFallbackRuntimeSignal) {
+    const runtimeUpdatedMs = toSortableTimestamp(thread.runtime?.updatedAt ?? undefined);
+    if (runtimeUpdatedMs !== null && runtimeUpdatedMs > entryMs) {
+      entryMs = runtimeUpdatedMs;
+    }
+  }
+
+  if (deferredAtMs !== null && deferredAtMs > entryMs) {
+    entryMs = deferredAtMs;
+  }
+
+  return entryMs;
+}
+
+/**
+ * Orders mailbox queue threads strictly FIFO (ascending by queue-entry timestamp: oldest waiting
+ * first at top, newly finished at bottom, and empty-Enter requeues at the back via `deferredAt`),
+ * with urgent user-message threads prioritized strictly above non-urgent threads.
+ */
+export function sortMailboxQueueThreads<T extends MailboxQueueSortableThread>(
   threads: readonly T[],
   deferrals: ReadonlyArray<MailboxQueueDeferral> | undefined,
   inboxReturnAt: ((thread: T) => number | undefined) | undefined,
   options: {
     readonly now: string;
     readonly context?: readonly T[] | undefined;
+    readonly mailboxSnoozes?: ReadonlyArray<ThreadViewMailboxSnooze> | undefined;
     readonly urgentThreads?: UrgentThreadMap | undefined;
   },
 ): T[] {
@@ -961,50 +1080,123 @@ export function sortMailboxQueueThreads<
     deferrals && deferrals.length > 0
       ? new Map(deferrals.map((entry) => [entry.threadKey, entry]))
       : null;
-  if (!deferralByKey) {
-    return prioritizeUrgentMailboxThreads(
-      sortInboxThreadsByReturn(threads, inboxReturnAt, options.context),
-      options.urgentThreads,
-    );
-  }
-  const fresh: T[] = [];
-  const deferred: Array<{ readonly thread: T; readonly deferredAtMs: number }> = [];
-  for (const thread of threads) {
-    if (isThreadUrgentInMailbox(thread, options.urgentThreads)) {
-      fresh.push(thread);
-      continue;
-    }
+  const mailboxSnoozeByKey =
+    options.mailboxSnoozes && options.mailboxSnoozes.length > 0
+      ? new Map(options.mailboxSnoozes.map((entry) => [entry.threadKey, entry]))
+      : null;
+  const decorated = threads.map((thread) => {
     const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-    const entry = deferralByKey.get(key);
-    if (entry && isMailboxDeferralActive(thread, entry, { now: options.now })) {
-      deferred.push({ thread, deferredAtMs: Date.parse(entry.deferredAt) || 0 });
-    } else {
-      fresh.push(thread);
-    }
-  }
-  const sortedFresh = sortInboxThreadsByReturn(fresh, inboxReturnAt, options.context);
-  deferred.sort((left, right) => left.deferredAtMs - right.deferredAtMs);
+    return {
+      thread,
+      entryMs: resolveMailboxQueueEntryTimestampMs(thread, {
+        now: options.now,
+        deferral: deferralByKey?.get(key),
+        mailboxSnooze: mailboxSnoozeByKey?.get(key),
+        inboxReturnAt,
+      }),
+    };
+  });
+  decorated.sort(
+    (left, right) =>
+      left.entryMs - right.entryMs ||
+      left.thread.id.localeCompare(right.thread.id) ||
+      left.thread.environmentId.localeCompare(right.thread.environmentId),
+  );
   return prioritizeUrgentMailboxThreads(
-    [...sortedFresh, ...deferred.map((entry) => entry.thread)],
+    decorated.map((item) => item.thread),
     options.urgentThreads,
   );
 }
 
 /**
- * Resolves the next thread in a mailbox queue relative to the currently open thread.
- * Picks the item immediately after `currentThreadKey`, wrapping around to the first remaining item
- * when at the end, or `null` when no other mail-queue threads remain.
+ * Collects the ordered visible mailbox queue threads (mail-eligible pinned threads first,
+ * followed by the active FIFO mail queue).
+ */
+export function collectMailboxQueueThreads<T extends MailQueueThread>(input: {
+  readonly pinnedThreads: ReadonlyArray<T>;
+  readonly activeThreads: ReadonlyArray<T>;
+  readonly now: string;
+  readonly deferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+  readonly urgentThreads?: UrgentThreadMap | undefined;
+}): T[] {
+  const deferralByKey =
+    input.deferrals && input.deferrals.length > 0
+      ? new Map(input.deferrals.map((entry) => [entry.threadKey, entry]))
+      : null;
+  const queue: T[] = [];
+  for (const thread of input.pinnedThreads) {
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    if (
+      isThreadInMailQueue(thread, {
+        now: input.now,
+        deferral: deferralByKey?.get(key),
+        urgentThreads: input.urgentThreads,
+      })
+    ) {
+      queue.push(thread);
+    }
+  }
+  queue.push(...input.activeThreads);
+  return queue;
+}
+
+/**
+ * Collects mailbox auto-advance candidates starting from the top (index 0) of the queue,
+ * excluding `currentThreadKey` and `excludeKeys`, followed by `mailboxSnoozedThreads` that
+ * auto-return when the active queue empties.
+ */
+export function collectMailboxAdvanceCandidates<T extends MailQueueThread>(input: {
+  readonly pinnedThreads: ReadonlyArray<T>;
+  readonly activeThreads: ReadonlyArray<T>;
+  readonly mailboxSnoozedThreads?: ReadonlyArray<T> | undefined;
+  readonly now: string;
+  readonly currentThreadKey: string | null;
+  readonly excludeKeys?: ReadonlySet<string> | undefined;
+  readonly deferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+  readonly urgentThreads?: UrgentThreadMap | undefined;
+}): T[] {
+  const queue = collectMailboxQueueThreads({
+    pinnedThreads: input.pinnedThreads,
+    activeThreads: input.activeThreads,
+    now: input.now,
+    deferrals: input.deferrals,
+    urgentThreads: input.urgentThreads,
+  });
+  const seen = new Set<string>();
+  const candidates: T[] = [];
+  const append = (threads: ReadonlyArray<T>) => {
+    for (const thread of threads) {
+      const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      if (key === input.currentThreadKey || input.excludeKeys?.has(key) || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      candidates.push(thread);
+    }
+  };
+  append(queue);
+  if (input.mailboxSnoozedThreads && input.mailboxSnoozedThreads.length > 0) {
+    append(input.mailboxSnoozedThreads);
+  }
+  return candidates;
+}
+
+/**
+ * Resolves the next thread in a mailbox queue by always returning to the top (index 0)
+ * remaining thread (excluding `currentThreadKey` and any `excludeKeys`), or `null` at inbox zero.
  */
 export function resolveNextMailboxThread<
   T extends Pick<EnvironmentThreadShell, "environmentId" | "id">,
->(queueThreads: ReadonlyArray<T>, currentThreadKey: string | null): T | null {
-  if (queueThreads.length === 0) return null;
-  if (currentThreadKey === null) return queueThreads[0] ?? null;
-  const currentIndex = queueThreads.findIndex(
-    (thread) =>
-      scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) === currentThreadKey,
-  );
-  if (currentIndex === -1) return queueThreads[0] ?? null;
-  if (queueThreads.length === 1) return null;
-  return queueThreads[currentIndex + 1] ?? queueThreads[0] ?? null;
+>(
+  queueThreads: ReadonlyArray<T>,
+  currentThreadKey: string | null,
+  excludeKeys?: ReadonlySet<string>,
+): T | null {
+  for (const thread of queueThreads) {
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    if (key === currentThreadKey) continue;
+    if (excludeKeys?.has(key)) continue;
+    return thread;
+  }
+  return null;
 }

@@ -8,6 +8,7 @@ import {
   resolveEffectiveGroupMode,
   resolveEffectivePinMode,
   resolveEffectiveWorkingVisibility,
+  resolveNextMailboxThread,
   threadGroupHeadingPermissions,
   threadViewHiddenKeysSet,
   threadViewPinnedKeysSet,
@@ -18,7 +19,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-list";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { EnvironmentId, ProjectId, type T3WorkspaceProfileId } from "@t3tools/contracts";
-import { useMobileThreadViews } from "../../state/threadViews";
+import { registerMobileMailboxAdvance, useMobileThreadViews } from "../../state/threadViews";
 import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import * as Dialog from "../../components/ui/Dialog";
 import { useStableCallback } from "../../lib/useStableCallback";
@@ -46,7 +47,7 @@ import type { LegendListRef } from "@legendapp/list/react-native";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "./threadListAnimations";
 import { useAtomValue } from "@effect/atom-react";
-import { use, useMemo, useRef, useState } from "react";
+import { use, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 import { GestureDetector, useNativeGesture } from "react-native-gesture-handler";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
@@ -549,6 +550,70 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     selectedThreadKey,
     toggledGroupKeys,
   });
+  const { onSelectThread: onSelectThreadProp } = props;
+  const planMobileMailboxAdvanceStable = useStableCallback(
+    (
+      threadRef: {
+        readonly environmentId: EnvironmentId;
+        readonly threadId: EnvironmentThreadShell["id"];
+      },
+      excludeKeys?: ReadonlySet<string>,
+    ) => {
+      if (!isMailboxViewMode) return () => false;
+      const currentKey = scopedThreadKey(threadRef.environmentId, threadRef.threadId);
+      const nextThread =
+        resolveNextMailboxThread(
+          threadListLayout.mailboxQueueThreads ?? [],
+          currentKey,
+          excludeKeys,
+        ) ??
+        resolveNextMailboxThread(
+          threadListLayout.mailboxSnoozedThreads ?? [],
+          currentKey,
+          excludeKeys,
+        );
+      return () => {
+        if (nextThread) {
+          onSelectThreadProp(nextThread);
+          return true;
+        }
+        return false;
+      };
+    },
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the active mailbox queue order for split-view ThreadDetailScreen send and triage auto-advance
+  useEffect(
+    () => registerMobileMailboxAdvance(planMobileMailboxAdvanceStable),
+    [planMobileMailboxAdvanceStable],
+  );
+  const viewSettleThread = useStableCallback(async (thread: EnvironmentThreadShell) => {
+    const key = scopedThreadKey(thread.environmentId, thread.id);
+    const advance =
+      isMailboxViewMode && key === selectedThreadKey
+        ? planMobileMailboxAdvanceStable({
+            environmentId: thread.environmentId,
+            threadId: thread.id,
+          })
+        : null;
+    const succeeded = await settleThread(thread);
+    if (succeeded) advance?.();
+    return succeeded;
+  });
+  const viewSnoozeThread = useStableCallback(
+    async (thread: EnvironmentThreadShell, snoozedUntil: string) => {
+      const key = scopedThreadKey(thread.environmentId, thread.id);
+      const advance =
+        isMailboxViewMode && key === selectedThreadKey
+          ? planMobileMailboxAdvanceStable({
+              environmentId: thread.environmentId,
+              threadId: thread.id,
+            })
+          : null;
+      const succeeded = await snoozeThread(thread, snoozedUntil);
+      if (succeeded) advance?.();
+      return succeeded;
+    },
+  );
   const viewPinThread = useStableCallback(async (thread: EnvironmentThreadShell) => {
     if (!activeViewPinningEnabled) return false;
     if (!activeViewUsesDefaultPins) {
@@ -578,12 +643,49 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     }
     return unpinThread(thread);
   });
-  const viewBulkActions = useMemo(
-    () =>
-      activeViewUsesDefaultPins
-        ? threadListActions
+  const viewBulkActions = useMemo(() => {
+    const planBatchMailboxAdvance = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+      if (!isMailboxViewMode || selectedThreadKey === null) return null;
+      const selectedTarget = targets.find(
+        (thread) => scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey,
+      );
+      if (!selectedTarget) return null;
+      const excludeKeys = new Set(
+        targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+      );
+      return planMobileMailboxAdvanceStable(
+        { environmentId: selectedTarget.environmentId, threadId: selectedTarget.id },
+        excludeKeys,
+      );
+    };
+    const mailboxActions = isMailboxViewMode
+      ? {
+          settleThreads: async (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+            const advance = planBatchMailboxAdvance(targets);
+            const settledCount = await threadListActions.settleThreads(targets);
+            if (settledCount > 0) advance?.();
+            return settledCount;
+          },
+          snoozeThreads: async (
+            targets: ReadonlyArray<EnvironmentThreadShell>,
+            snoozedUntil: string,
+          ) => {
+            const advance = planBatchMailboxAdvance(targets);
+            const snoozedCount = await threadListActions.snoozeThreads(targets, snoozedUntil);
+            if (snoozedCount > 0) advance?.();
+            return snoozedCount;
+          },
+        }
+      : {};
+    if (activeViewUsesDefaultPins && !isMailboxViewMode) {
+      return threadListActions;
+    }
+    return {
+      ...threadListActions,
+      ...mailboxActions,
+      ...(activeViewUsesDefaultPins
+        ? {}
         : {
-            ...threadListActions,
             pinThreads: async (targets: ReadonlyArray<EnvironmentThreadShell>) => {
               if (!activeViewPinningEnabled || targets.length === 0) return 0;
               for (const thread of targets) {
@@ -609,18 +711,21 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
               );
               return targets.length;
             },
-          },
-    [
-      activeViewPinningEnabled,
-      activeViewUsesDefaultPins,
-      activeThreadView.id,
-      now,
-      setThreadsPinnedInView,
-      threadListActions,
-      unsnoozeThread,
-      unsettleThread,
-    ],
-  );
+          }),
+    };
+  }, [
+    activeViewPinningEnabled,
+    activeViewUsesDefaultPins,
+    activeThreadView.id,
+    isMailboxViewMode,
+    now,
+    planMobileMailboxAdvanceStable,
+    selectedThreadKey,
+    setThreadsPinnedInView,
+    threadListActions,
+    unsnoozeThread,
+    unsettleThread,
+  ]);
   const visibleThreads = threadListItems.flatMap((item) =>
     item.type === "list-thread" ? [item.item.thread] : [],
   );
@@ -647,11 +752,21 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       isThreadHidden: (thread) =>
         isThreadHiddenInView(activeThreadView, scopedThreadKey(thread.environmentId, thread.id)),
       onHideThreads: (targets) => {
-        setThreadsHiddenInView(
-          activeThreadView.id,
-          targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
-          true,
-        );
+        const hideKeys = targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id));
+        const selectedTarget =
+          isMailboxViewMode && selectedThreadKey !== null
+            ? targets.find(
+                (thread) => scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey,
+              )
+            : undefined;
+        const advance = selectedTarget
+          ? planMobileMailboxAdvanceStable(
+              { environmentId: selectedTarget.environmentId, threadId: selectedTarget.id },
+              new Set(hideKeys),
+            )
+          : null;
+        setThreadsHiddenInView(activeThreadView.id, hideKeys, true);
+        advance?.();
       },
       onUnhideThreads: (targets) => {
         setThreadsHiddenInView(
@@ -921,7 +1036,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             canShareWithGuest={rowPermissions.canShareWithGuest}
             canMoveThreads={rowPermissions.canMoveThreads}
             settlementSupported={settlementEnvironmentIds.has(thread.environmentId)}
-            onSettleThread={settleThread}
+            onSettleThread={viewSettleThread}
             snoozeSupported={snoozeEnvironmentIds.has(thread.environmentId)}
             snoozePresets={snoozePresetsByEnvironmentId.get(thread.environmentId)}
             pinningSupported={
@@ -932,18 +1047,23 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             reorderSupported={item.reorderSupported}
             canMoveUp={item.canMoveUp}
             canMoveDown={item.canMoveDown}
-            onSnoozeThread={snoozeThread}
+            onSnoozeThread={viewSnoozeThread}
             onUnsnoozeThread={unsnoozeThread}
             onUnsettleThread={unsettleThread}
             onPinThread={viewPinThread}
             onUnpinThread={viewUnpinThread}
             isHiddenInView={isThreadHiddenInView(activeThreadView, threadKey)}
             onToggleHideFromView={(targetThread, hidden) => {
-              setThreadHiddenInView(
-                activeThreadView.id,
-                scopedThreadKey(targetThread.environmentId, targetThread.id),
-                hidden,
-              );
+              const targetKey = scopedThreadKey(targetThread.environmentId, targetThread.id);
+              const advance =
+                hidden && isMailboxViewMode && targetKey === selectedThreadKey
+                  ? planMobileMailboxAdvanceStable({
+                      environmentId: targetThread.environmentId,
+                      threadId: targetThread.id,
+                    })
+                  : null;
+              setThreadHiddenInView(activeThreadView.id, targetKey, hidden);
+              advance?.();
             }}
             onSetThreadAutoSettle={setThreadAutoSettle}
             onMoveThread={moveThread}

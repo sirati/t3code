@@ -42,6 +42,7 @@ export const AuthSessionRecord = Schema.Struct({
   expiresAt: Schema.DateTimeUtcFromString,
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   revokedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  proofKeyThumbprint: Schema.NullOr(Schema.String),
   workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
 });
 export type AuthSessionRecord = typeof AuthSessionRecord.Type;
@@ -194,6 +195,7 @@ const AuthSessionDbRow = Schema.Struct({
   expiresAt: Schema.DateTimeUtcFromString,
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   revokedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  proofKeyThumbprint: Schema.NullOr(Schema.String),
   workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
 });
 
@@ -212,6 +214,7 @@ const AuthSessionRawDbRow = Schema.Struct({
   expiresAt: Schema.Unknown,
   lastConnectedAt: Schema.Unknown,
   revokedAt: Schema.Unknown,
+  proofKeyThumbprint: Schema.Unknown,
   workspaceProfileId: Schema.Unknown,
 });
 
@@ -235,6 +238,7 @@ function toAuthSessionRecord(row: typeof AuthSessionDbRow.Type): AuthSessionReco
     expiresAt: row.expiresAt,
     lastConnectedAt: row.lastConnectedAt,
     revokedAt: row.revokedAt,
+    proofKeyThumbprint: row.proofKeyThumbprint,
     workspaceProfileId: row.workspaceProfileId,
   };
 }
@@ -323,6 +327,7 @@ export const make = Effect.gen(function* () {
           expires_at AS "expiresAt",
           last_connected_at AS "lastConnectedAt",
           revoked_at AS "revokedAt",
+          proof_key_thumbprint AS "proofKeyThumbprint",
           workspace_profile_id AS "workspaceProfileId"
         FROM auth_sessions
         WHERE session_id = ${sessionId}
@@ -373,6 +378,7 @@ export const make = Effect.gen(function* () {
           expires_at AS "expiresAt",
           last_connected_at AS "lastConnectedAt",
           revoked_at AS "revokedAt",
+          proof_key_thumbprint AS "proofKeyThumbprint",
           workspace_profile_id AS "workspaceProfileId"
         FROM auth_sessions
         WHERE revoked_at IS NULL

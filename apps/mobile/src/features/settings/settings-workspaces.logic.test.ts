@@ -10,8 +10,12 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  CLIENT_WORKSPACE_FALLBACK_MENU_ID,
+  clientDeviceSymbol,
   collectDefaultWorkspaceIds,
   isWorkspaceProfileDeletable,
+  resolveClientWorkspaceMenuSelection,
+  resolveClientWorkspaceSelection,
   resolveWorkspaceRenameSubmission,
   workspaceNameValidationMessage,
 } from "./settings-workspaces.logic";
@@ -131,6 +135,70 @@ describe("settings-workspaces.logic", () => {
     ).toBe(true);
   });
 
+  it("maps client device icons, resolves assigned vs fallback workspaces, and handles deleted workspace cleanup", () => {
+    const jollyProfile: T3WorkspaceProfile = {
+      id: "jolly",
+      name: "Jolly",
+      createdAt: IsoDateTime.make("2026-04-04T00:00:00.000Z"),
+      threadViews: [],
+      mailboxQueueDeferrals: [],
+    };
+    const workspaces = [DEFAULT_WORKSPACE_PROFILE, WORK_PROFILE, jollyProfile];
+
+    expect(clientDeviceSymbol("mobile")).toBe("iphone");
+    expect(clientDeviceSymbol("tablet")).toBe("iphone");
+    expect(clientDeviceSymbol("desktop")).toBe("desktopcomputer");
+    expect(clientDeviceSymbol("bot")).toBe("robot");
+    expect(clientDeviceSymbol("unknown")).toBe("globe");
+
+    // Assigned client workspace resolves to Jolly while preserving server fallback Default.
+    expect(
+      resolveClientWorkspaceSelection({
+        workspaces,
+        target: {
+          workspaceProfileId: "jolly",
+          environmentDefaultWorkspaceId: "default",
+        },
+      }),
+    ).toEqual({
+      assignedWorkspace: jollyProfile,
+      fallbackWorkspace: DEFAULT_WORKSPACE_PROFILE,
+    });
+
+    // Unassigned client (null) or stale deleted workspace falls back cleanly.
+    expect(
+      resolveClientWorkspaceSelection({
+        workspaces,
+        target: {
+          workspaceProfileId: null,
+          environmentDefaultWorkspaceId: "work",
+        },
+      }),
+    ).toEqual({
+      assignedWorkspace: null,
+      fallbackWorkspace: WORK_PROFILE,
+    });
+    expect(
+      resolveClientWorkspaceSelection({
+        workspaces,
+        target: {
+          workspaceProfileId: "deleted-workspace",
+          environmentDefaultWorkspaceId: "work",
+        },
+      }),
+    ).toEqual({
+      assignedWorkspace: null,
+      fallbackWorkspace: WORK_PROFILE,
+    });
+
+    // Native menu actions map fallback choice to null and workspace ids to themselves.
+    expect(
+      resolveClientWorkspaceMenuSelection(CLIENT_WORKSPACE_FALLBACK_MENU_ID, workspaces),
+    ).toBeNull();
+    expect(resolveClientWorkspaceMenuSelection("jolly", workspaces)).toBe("jolly");
+    expect(resolveClientWorkspaceMenuSelection("unknown-action", workspaces)).toBeUndefined();
+  });
+
   it("enforces modal-free mobile Workspaces UI, existing-threads prompt order, and surface wiring", () => {
     const screenSource = NodeFS.readFileSync(
       NodePath.join(SETTINGS_DIR, "SettingsWorkspacesRouteScreen.tsx"),
@@ -180,8 +248,13 @@ describe("settings-workspaces.logic", () => {
     expect(promptIndex).toBeGreaterThan(-1);
     expect(nameInputIndex).toBeGreaterThan(promptIndex);
 
-    // Clear Create workspace action is always accessible in Settings -> Workspaces.
+    // Clear Create workspace action and per-client default workspace assignment are wired in Settings -> Workspaces.
     expect(screenSource).toContain("label={gt`Create workspace`}");
+    expect(screenSource).toContain("title={gt`Client default workspaces`}");
+    expect(screenSource).toContain("buildClientWorkspaceAssignmentTargets");
+    expect(screenSource).toContain("authEnvironment.setClientSessionWorkspace");
+    expect(screenSource).toContain("authEnvironment.setConnectDeviceWorkspace");
+    expect(screenSource).toContain("title={gt`Fallback for unassigned clients`}");
 
     // Reachable from Settings list, Settings -> General, Stack route, and Command Palette.
     expect(settingsRouteSource).toContain('page("SettingsWorkspaces"');

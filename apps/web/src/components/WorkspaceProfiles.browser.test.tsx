@@ -7,6 +7,8 @@ import {
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentWorkspaceThreadStates } from "@t3tools/client-runtime/state/workspace-profiles";
 import {
+  AuthSessionId,
+  AuthStandardClientScopes,
   DEFAULT_SERVER_SETTINGS,
   DEFAULT_THREAD_VIEW,
   EVERYTHING_WORKSPACE_PROFILE,
@@ -17,6 +19,8 @@ import {
   ProviderInstanceId,
   T3WorkspaceProfileId,
   ThreadId,
+  type AuthAccessStreamEvent,
+  type AuthSessionState,
   type ContextMenuItem,
   type OrchestrationV2ThreadShell,
   type ServerConfig,
@@ -44,6 +48,7 @@ import { environmentCatalog } from "../connection/catalog";
 import { getClientSettings, __setClientSettingsForTests } from "../hooks/useSettings";
 import { readLocalApi } from "../localApi";
 import { installDoubleShiftShortcut } from "../shortcuts/doubleShiftShortcut";
+import { authEnvironment } from "../state/auth";
 import {
   primaryServerKeybindingsAtom,
   primaryServerProvidersAtom,
@@ -177,6 +182,8 @@ function createWorkspaceRegistry(options: {
   readonly activeWorkspaceId: T3WorkspaceProfileId;
   readonly threads?: ReadonlyArray<OrchestrationV2ThreadShell>;
   readonly workspaceStates?: ReadonlyMap<ThreadId, ReadonlyArray<ThreadWorkspaceStateEntry>>;
+  readonly sessionState?: AuthSessionState;
+  readonly accessSnapshot?: AuthAccessStreamEvent;
 }) {
   const projectCreated = "2026-03-01T00:00:00.000Z";
   const snapshot = {
@@ -262,6 +269,16 @@ function createWorkspaceRegistry(options: {
   seed(primaryServerProvidersAtom, []);
   seed(workspaceProfileEnvironment.statesResultAtom(ENV_ID), AsyncResult.success(workspaceStates));
   seed(workspaceProfileEnvironment.statesAtom(ENV_ID), workspaceStates);
+  if (options.sessionState) {
+    seed(environmentSession.sessionStateAtom(ENV_ID), AsyncResult.success(options.sessionState));
+    seed(environmentSession.sessionStateValueAtom(ENV_ID), options.sessionState);
+  }
+  if (options.accessSnapshot) {
+    seed(
+      authEnvironment.accessChanges({ environmentId: ENV_ID, input: null }),
+      AsyncResult.success(options.accessSnapshot),
+    );
+  }
   seed(activeWorkspaceIdAtom, options.activeWorkspaceId);
   seed(activeWorkspaceIdByEnvironmentAtom, { [ENV_ID]: options.activeWorkspaceId });
 
@@ -644,6 +661,131 @@ describe("Workspaces browser workflows", () => {
     await expect.element(page.getByTestId("delete-workspace-move-default")).toBeVisible();
     await expect.element(page.getByTestId("delete-workspace-move-other")).toBeVisible();
     await expect.element(page.getByTestId("delete-workspace-settle")).toBeVisible();
+  });
+
+  it("lists deduplicated per-client default workspaces in WorkspaceProfilesSettingsSection and assigns Jolly without changing server fallback", async () => {
+    const jollyId = T3WorkspaceProfileId.make("jolly");
+    const jollyWorkspace: T3WorkspaceProfile = {
+      id: jollyId,
+      name: "Jolly",
+      createdAt: IsoDateTime.make("2026-01-03T00:00:00.000Z"),
+      threadViews: [DEFAULT_THREAD_VIEW],
+      mailboxQueueDeferrals: [],
+    };
+    const jollyThumbprint = "jolly-device-thumbprint";
+    const macSessionId = AuthSessionId.make("sess-macbook");
+    const sessionState: AuthSessionState = {
+      authenticated: true,
+      auth: {
+        policy: "loopback-browser",
+        bootstrapMethods: [],
+        sessionMethods: ["browser-session-cookie"],
+        sessionCookieName: "t3_session",
+      },
+      scopes: [...AuthStandardClientScopes],
+      permissions: [...AuthStandardClientScopes],
+      sessionMethod: "browser-session-cookie",
+      sessionId: macSessionId,
+      workspaceProfileId: null,
+    };
+    const accessSnapshot: AuthAccessStreamEvent = {
+      version: 1,
+      revision: 1,
+      type: "snapshot",
+      payload: {
+        pairingLinks: [],
+        connectDevices: [
+          {
+            proofKeyThumbprint: jollyThumbprint,
+            verificationCode: "JOLY-1234",
+            client: { label: "Jolly", deviceType: "mobile", os: "Android" },
+            approvedAt: DateTime.makeUnsafe("2026-04-01T00:00:00.000Z"),
+            workspaceProfileId: jollyId,
+          },
+        ],
+        clientSessions: [
+          {
+            sessionId: macSessionId,
+            subject: "owner",
+            scopes: [...AuthStandardClientScopes],
+            method: "browser-session-cookie",
+            client: { label: "MacBook", deviceType: "desktop", os: "macOS" },
+            issuedAt: DateTime.makeUnsafe("2026-04-02T00:00:00.000Z"),
+            expiresAt: DateTime.makeUnsafe("2099-04-02T00:00:00.000Z"),
+            lastConnectedAt: DateTime.makeUnsafe("2026-04-02T01:00:00.000Z"),
+            connected: true,
+            current: true,
+            workspaceProfileId: null,
+          },
+          // Active cloud-connect session for Jolly shares proofKeyThumbprint and must deduplicate into one Jolly row.
+          {
+            sessionId: AuthSessionId.make("sess-jolly-connect"),
+            subject: "cloud-connect",
+            scopes: [...AuthStandardClientScopes],
+            method: "dpop-access-token",
+            client: { label: "T3 Connect", deviceType: "mobile", os: "Android" },
+            issuedAt: DateTime.makeUnsafe("2026-04-03T00:00:00.000Z"),
+            expiresAt: DateTime.makeUnsafe("2099-04-03T00:00:00.000Z"),
+            lastConnectedAt: DateTime.makeUnsafe("2026-04-03T01:00:00.000Z"),
+            connected: true,
+            current: false,
+            proofKeyThumbprint: jollyThumbprint,
+            workspaceProfileId: jollyId,
+          },
+        ],
+      },
+    };
+    const registry = createWorkspaceRegistry({
+      workspaces: [
+        PERSONAL_WORKSPACE,
+        WORK_WORKSPACE,
+        jollyWorkspace,
+        EVERYTHING_WORKSPACE_PROFILE,
+      ],
+      defaultWorkspaceId: PERSONAL_ID,
+      activeWorkspaceId: PERSONAL_ID,
+      sessionState,
+      accessSnapshot,
+    });
+    using _cleanup = {
+      [Symbol.dispose]() {
+        registry.dispose();
+      },
+    };
+
+    await using screen = await render(
+      <RegistryContext value={registry}>
+        <WorkspaceProfilesSettingsSection />
+      </RegistryContext>,
+    );
+
+    const clientDefaultsSection = screen.getByTestId("workspace-client-defaults");
+    await expect.element(clientDefaultsSection).toBeVisible();
+    // Exactly 2 deduplicated client rows (MacBook + Jolly), no duplicate "T3 Connect" row.
+    const rows = screen.container.querySelectorAll(
+      '[data-testid^="workspace-client-default-row-"]',
+    );
+    expect(rows.length).toBe(2);
+    const jollySelect = screen.getByRole("combobox", { name: "Default workspace for Jolly" });
+    const macSelect = screen.getByRole("combobox", { name: "Default workspace for MacBook" });
+    await expect.element(jollySelect).toBeVisible();
+    await expect.element(macSelect).toBeVisible();
+    await expect.element(jollySelect).toHaveTextContent("Jolly");
+    await expect.element(macSelect).toHaveTextContent("Default (Personal)");
+    expect(screen.container.textContent).not.toContain("T3 Connect");
+    // Server fallback default remains Personal while Jolly client has Jolly assigned.
+    await expect
+      .element(
+        screen.getByTestId(`workspace-profile-row-${PERSONAL_ID}`).getByText("Fallback default"),
+      )
+      .toBeVisible();
+
+    // Opening Jolly's selector offers Default (Personal) plus every workspace including Jolly & Everything.
+    await userEvent.click(jollySelect);
+    await expect.element(page.getByRole("option", { name: "Default (Personal)" })).toBeVisible();
+    await expect.element(page.getByRole("option", { name: "Jolly" })).toBeVisible();
+    await expect.element(page.getByRole("option", { name: "Everything" })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
   });
 
   it("never renders 'Sent from <Name>' in ChatHeader title bar even when another workspace sent on the thread", async () => {

@@ -1,5 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  buildClientWorkspaceAssignmentTargets,
+  type ClientWorkspaceAssignmentTarget,
+} from "@t3tools/client-runtime/state/workspace-profiles";
+import {
+  AuthAccessReadScope,
+  AuthAccessWriteScope,
   AuthSettingsWriteScope,
   WORKSPACE_PROFILE_NAME_MAX_LENGTH,
   getConcreteWorkspaceProfiles,
@@ -31,17 +37,23 @@ import { RadioIndicator } from "../../components/ui/RadioIndicator";
 import { RowPressable } from "../../components/ui/RowPressable";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { cn } from "../../lib/cn";
+import { authEnvironment } from "../../state/auth";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { useEnvironmentsWithScope } from "../../state/session";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import { SettingsRow } from "./components/SettingsRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import {
+  CLIENT_WORKSPACE_FALLBACK_MENU_ID,
+  clientDeviceSymbol,
   collectDefaultWorkspaceIds,
   isWorkspaceProfileDeletable,
+  resolveClientWorkspaceMenuSelection,
+  resolveClientWorkspaceSelection,
   resolveWorkspaceRenameSubmission,
   workspaceNameValidationMessage,
   type ConnectedEnvironmentWorkspaceDefault,
@@ -98,6 +110,31 @@ export function SettingsWorkspacesRouteScreen() {
     [connectedEnvironments, serverConfigs],
   );
   const writableIds = useEnvironmentsWithScope(activeConnectedEnvironments, AuthSettingsWriteScope);
+  const accessReadableIds = useEnvironmentsWithScope(
+    activeConnectedEnvironments,
+    AuthAccessReadScope,
+  );
+  const accessWritableIds = useEnvironmentsWithScope(
+    activeConnectedEnvironments,
+    AuthAccessWriteScope,
+  );
+  const accessReadableKey = useMemo(
+    () =>
+      activeConnectedEnvironments
+        .filter((env) => accessReadableIds.has(env.environmentId))
+        .map((env) => env.environmentId)
+        .join("\n"),
+    [activeConnectedEnvironments, accessReadableIds],
+  );
+  const { snapshots: authAccessSnapshots, loading: authAccessLoading } = useAtomValue(
+    authEnvironment.accessSnapshots(accessReadableKey),
+  );
+  const setClientSessionWorkspaceCmd = useAtomCommand(authEnvironment.setClientSessionWorkspace, {
+    reportFailure: false,
+  });
+  const setConnectDeviceWorkspaceCmd = useAtomCommand(authEnvironment.setConnectDeviceWorkspace, {
+    reportFailure: false,
+  });
 
   const environmentDefaults: ReadonlyArray<ConnectedEnvironmentWorkspaceDefault> = useMemo(
     () =>
@@ -116,6 +153,27 @@ export function SettingsWorkspacesRouteScreen() {
     [activeConnectedEnvironments, getEnvironmentDefaultWorkspaceId, workspaces, writableIds],
   );
 
+  const clientTargets = useMemo(
+    () =>
+      buildClientWorkspaceAssignmentTargets(
+        activeConnectedEnvironments.map((env) => ({
+          environmentId: env.environmentId,
+          environmentLabel: env.environmentLabel,
+          defaultWorkspaceId: getEnvironmentDefaultWorkspaceId(env.environmentId),
+          writable: accessWritableIds.has(env.environmentId),
+          access: authAccessSnapshots.get(env.environmentId) ?? null,
+        })),
+        m,
+      ),
+    [
+      activeConnectedEnvironments,
+      accessWritableIds,
+      authAccessSnapshots,
+      getEnvironmentDefaultWorkspaceId,
+      m,
+    ],
+  );
+
   const defaultWorkspaceIds = useMemo(
     () => collectDefaultWorkspaceIds(defaultWorkspaceId, environmentDefaults),
     [defaultWorkspaceId, environmentDefaults],
@@ -127,6 +185,7 @@ export function SettingsWorkspacesRouteScreen() {
   const [newWorkspaceName, setNewWorkspaceName] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [updatingClientKey, setUpdatingClientKey] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{
     readonly workspace: T3WorkspaceProfile;
     readonly unsettledCount: number;
@@ -301,8 +360,42 @@ export function SettingsWorkspacesRouteScreen() {
     setBusy(true);
     void setDefaultWorkspace({ environmentId, workspaceId }).then((succeeded) => {
       setBusy(false);
-      if (!succeeded) {
-        Dialog.alert(gt`Could not update default workspace`, gt`Try again.`);
+      if (succeeded) {
+        void Haptics.selectionAsync().catch(() => {});
+      } else {
+        Dialog.alert(gt`Could not update fallback workspace`, gt`Try again.`);
+      }
+    });
+  };
+
+  const handleSetClientWorkspace = (
+    target: ClientWorkspaceAssignmentTarget,
+    workspaceProfileId: T3WorkspaceProfileId | null,
+  ) => {
+    if (busy || updatingClientKey !== null || !target.writable) return;
+    setUpdatingClientKey(target.key);
+    const request =
+      target.mutation.kind === "connectDevice"
+        ? setConnectDeviceWorkspaceCmd({
+            environmentId: target.environmentId,
+            input: {
+              proofKeyThumbprint: target.mutation.proofKeyThumbprint,
+              workspaceProfileId,
+            },
+          })
+        : setClientSessionWorkspaceCmd({
+            environmentId: target.environmentId,
+            input: {
+              sessionId: target.mutation.sessionId,
+              workspaceProfileId,
+            },
+          });
+    void request.then((result) => {
+      setUpdatingClientKey(null);
+      if (result._tag === "Success") {
+        void Haptics.selectionAsync().catch(() => {});
+      } else {
+        Dialog.alert(gt`Could not update client workspace`, gt`Try again.`);
       }
     });
   };
@@ -543,7 +636,7 @@ export function SettingsWorkspacesRouteScreen() {
             const statusText = [
               isBuiltIn ? gt`Built-in` : null,
               isActive ? gt`Active` : null,
-              isDefault ? gt`Default workspace` : null,
+              isDefault ? gt`Fallback default` : null,
             ]
               .filter(Boolean)
               .join(" · ");
@@ -650,17 +743,125 @@ export function SettingsWorkspacesRouteScreen() {
         </SettingsSection>
 
         <SettingsSection
-          title={gt`Default workspace`}
-          footer={gt`Choose which workspace standard clients see on each connected environment.`}
+          title={gt`Client default workspaces`}
+          footer={gt`Choose which workspace each connected client opens by default.`}
         >
-          {environmentDefaults.length === 0 ? (
+          {activeConnectedEnvironments.length === 0 ? (
             <View className="bg-grouped-card px-4 py-3.5">
               <Text className="text-sm text-foreground-muted">
-                <T>Connect an environment to manage workspaces and environment defaults.</T>
+                <T>Connect an environment to manage workspaces and assign client defaults.</T>
+              </Text>
+            </View>
+          ) : accessReadableIds.size === 0 ? (
+            <View className="bg-grouped-card px-4 py-3.5">
+              <Text className="text-sm text-foreground-muted">
+                <T>This connection does not have permission to view connected clients.</T>
+              </Text>
+            </View>
+          ) : authAccessLoading && clientTargets.length === 0 ? (
+            <View className="bg-grouped-card px-4 py-3.5">
+              <Text className="text-sm text-foreground-muted">
+                <T>Loading connected clients…</T>
+              </Text>
+            </View>
+          ) : clientTargets.length === 0 ? (
+            <View className="bg-grouped-card px-4 py-3.5">
+              <Text className="text-sm text-foreground-muted">
+                <T>No connected clients found.</T>
               </Text>
             </View>
           ) : (
-            environmentDefaults.map((env, index) => {
+            clientTargets.map((target, index) => {
+              const { assignedWorkspace, fallbackWorkspace } = resolveClientWorkspaceSelection({
+                workspaces,
+                target,
+              });
+              const fallbackDetail = fallbackWorkspace
+                ? gt`Fallback (${{ name: fallbackWorkspace.name }})`
+                : gt`Fallback`;
+              const fallbackActionTitle = fallbackWorkspace
+                ? gt`Use fallback (${{ name: fallbackWorkspace.name }})`
+                : gt`Use fallback`;
+              const detailLabel = assignedWorkspace ? assignedWorkspace.name : fallbackDetail;
+              const description = [
+                target.isCurrent ? gt`This device` : null,
+                activeConnectedEnvironments.length > 1 ? target.environmentLabel : null,
+                ...target.metadataParts,
+                !target.writable ? gt`Read-only connection` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              const rowDisabled = !target.writable || busy || updatingClientKey !== null;
+              const rowContent = (
+                <View
+                  className={cn("bg-grouped-card", index > 0 && "border-t border-border-subtle")}
+                >
+                  <ListRowLayout
+                    icon={clientDeviceSymbol(target.deviceType)}
+                    label={target.label}
+                    description={description || undefined}
+                    detail={detailLabel}
+                    disabled={!target.writable}
+                    accessory={
+                      rowDisabled ? undefined : (
+                        <SymbolView
+                          name="chevron.down"
+                          size={14}
+                          tintColorClassName="accent-chevron"
+                          type="monochrome"
+                          weight="semibold"
+                        />
+                      )
+                    }
+                  />
+                </View>
+              );
+
+              if (rowDisabled) {
+                return <View key={target.key}>{rowContent}</View>;
+              }
+
+              return (
+                <Menu
+                  key={target.key}
+                  accessibilityLabel={gt`Default workspace for ${{ client: target.label }}`}
+                  title={target.label}
+                  actions={[
+                    {
+                      id: CLIENT_WORKSPACE_FALLBACK_MENU_ID,
+                      title: fallbackActionTitle,
+                      state: assignedWorkspace === null ? "on" : "off",
+                    },
+                    ...workspaces.map((workspace) => ({
+                      id: workspace.id,
+                      title: workspace.name,
+                      state:
+                        assignedWorkspace?.id === workspace.id ? ("on" as const) : ("off" as const),
+                    })),
+                  ]}
+                  onPressAction={({ nativeEvent }) => {
+                    const nextWorkspaceId = resolveClientWorkspaceMenuSelection(
+                      nativeEvent.event,
+                      workspaces,
+                    );
+                    if (nextWorkspaceId === undefined) return;
+                    if (nextWorkspaceId === (target.workspaceProfileId ?? null)) return;
+                    handleSetClientWorkspace(target, nextWorkspaceId);
+                  }}
+                >
+                  {rowContent}
+                </Menu>
+              );
+            })
+          )}
+        </SettingsSection>
+
+        {environmentDefaults.length > 0 ? (
+          <SettingsSection
+            title={gt`Fallback for unassigned clients`}
+            footer={gt`Used only for clients that do not have a workspace assigned above.`}
+          >
+            {environmentDefaults.map((env, index) => {
               const machineIcon =
                 ENVIRONMENT_MACHINE_SYMBOLS[machines.get(env.environmentId) ?? "server"];
               const rowDisabled = !env.writable || workspaces.length <= 1 || busy;
@@ -696,7 +897,7 @@ export function SettingsWorkspacesRouteScreen() {
               return (
                 <Menu
                   key={env.environmentId}
-                  accessibilityLabel={gt`Default workspace for ${{ environment: env.label }}`}
+                  accessibilityLabel={gt`Fallback workspace for ${{ environment: env.label }}`}
                   title={env.label}
                   actions={workspaces.map((workspace) => ({
                     id: workspace.id,
@@ -713,9 +914,9 @@ export function SettingsWorkspacesRouteScreen() {
                   {rowContent}
                 </Menu>
               );
-            })
-          )}
-        </SettingsSection>
+            })}
+          </SettingsSection>
+        ) : null}
       </ScrollView>
     </SettingsScreen>
   );

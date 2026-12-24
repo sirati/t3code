@@ -26,6 +26,7 @@ import {
   buildThreadWorkspaceVisibilityEntries,
   buildWorkspaceSettingsPatchForEnvironment,
   canonicalWorkspaceProfilesSignature,
+  createSessionWorkspaceObserver,
   createWorkspaceProfileEnvironmentAtoms,
   createWorkspaceProfilesConvergenceController,
   isMultiWorkspaceSnapshot,
@@ -376,26 +377,15 @@ export function startWorkspaceProfilesSync(): () => void {
 
   const sessionUnsubscribes = new Map<EnvironmentId, () => void>();
   const accessUnsubscribes = new Map<EnvironmentId, () => void>();
-  const lastObservedSessionWorkspaceByEnv = new Map<EnvironmentId, T3WorkspaceProfileId | null>();
-
-  const observeSessionWorkspace = (
-    envId: EnvironmentId,
-    observed: T3WorkspaceProfileId | null | undefined,
-  ) => {
-    if (observed === undefined) return;
-    if (!lastObservedSessionWorkspaceByEnv.has(envId)) {
-      lastObservedSessionWorkspaceByEnv.set(envId, observed);
-      return;
-    }
-    const previous = lastObservedSessionWorkspaceByEnv.get(envId) ?? null;
-    if (previous === observed) return;
-    lastObservedSessionWorkspaceByEnv.set(envId, observed);
-    if (observed === null) return;
-    const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
-    if (synced.workspaces.some((workspace) => workspace.id === observed)) {
-      void selectActiveWorkspaceForEnvironment(observed, envId);
-    }
-  };
+  const sessionWorkspaceObserver = createSessionWorkspaceObserver({
+    workspaceExists: (workspaceId) =>
+      appAtomRegistry
+        .get(syncedWorkspacesStateAtom)
+        .workspaces.some((workspace) => workspace.id === workspaceId),
+    onAdopt: (envId, workspaceId) => {
+      void selectActiveWorkspaceForEnvironment(workspaceId, envId);
+    },
+  });
 
   const syncAccessWatcher = (envId: EnvironmentId) => {
     const canReadAccess = readEnvironmentScope(envId, AuthAccessReadScope);
@@ -415,7 +405,7 @@ export function startWorkspaceProfilesSync(): () => void {
       if (event?.type !== "snapshot") return;
       const current = event.payload.clientSessions.find((session) => session.current);
       if (current !== undefined) {
-        observeSessionWorkspace(envId, current.workspaceProfileId);
+        sessionWorkspaceObserver.observe(envId, current.workspaceProfileId);
       }
     };
     accessUnsubscribes.set(envId, appAtomRegistry.subscribe(atom, checkAccess));
@@ -441,7 +431,7 @@ export function startWorkspaceProfilesSync(): () => void {
       if (!activeIds.has(envId)) {
         unsub();
         sessionUnsubscribes.delete(envId);
-        lastObservedSessionWorkspaceByEnv.delete(envId);
+        sessionWorkspaceObserver.clearPending(envId);
       }
     }
     for (const [envId, unsub] of accessUnsubscribes) {
@@ -456,7 +446,7 @@ export function startWorkspaceProfilesSync(): () => void {
       const onSessionUpdate = () => {
         const state = AsyncResult.getOrElse(appAtomRegistry.get(sessionAtom), () => null);
         if (state?.authenticated) {
-          observeSessionWorkspace(envId, state.workspaceProfileId);
+          sessionWorkspaceObserver.observe(envId, state.workspaceProfileId);
         }
         syncAccessWatcher(envId);
         controller.sync();
@@ -464,6 +454,7 @@ export function startWorkspaceProfilesSync(): () => void {
       sessionUnsubscribes.set(envId, appAtomRegistry.subscribe(sessionAtom, onSessionUpdate));
       onSessionUpdate();
     }
+    sessionWorkspaceObserver.recheckPending();
     controller.sync();
   };
 
@@ -480,7 +471,7 @@ export function startWorkspaceProfilesSync(): () => void {
     sessionUnsubscribes.clear();
     for (const unsub of accessUnsubscribes.values()) unsub();
     accessUnsubscribes.clear();
-    lastObservedSessionWorkspaceByEnv.clear();
+    sessionWorkspaceObserver.reset();
   };
 }
 

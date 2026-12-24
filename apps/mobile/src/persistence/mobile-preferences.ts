@@ -231,6 +231,8 @@ export interface Preferences {
   readonly activeThreadViewId?: string;
   /** Device-local active workspace selection (never synced across devices). */
   readonly activeWorkspaceId?: T3WorkspaceProfileId;
+  /** Last server-assigned workspaceProfileId observed per environment so offline assignments apply once without overriding later manual switches. */
+  readonly observedSessionWorkspaces?: Readonly<Record<string, T3WorkspaceProfileId | null>>;
   readonly localWorkspaces?: ReadonlyArray<T3WorkspaceProfile>;
   readonly localWorkspacesUpdatedAt?: string;
   readonly localThreadViews?: ReadonlyArray<ThreadView>;
@@ -360,6 +362,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     threadListOtherWorkspacesShelfExpanded?: boolean;
     activeThreadViewId?: string;
     activeWorkspaceId?: T3WorkspaceProfileId;
+    observedSessionWorkspaces?: Readonly<Record<string, T3WorkspaceProfileId | null>>;
     localWorkspaces?: ReadonlyArray<T3WorkspaceProfile>;
     localWorkspacesUpdatedAt?: string;
     localThreadViews?: ReadonlyArray<ThreadView>;
@@ -626,6 +629,18 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (isWorkspaceProfileId(parsed.activeWorkspaceId)) {
     preferences.activeWorkspaceId = parsed.activeWorkspaceId;
+  }
+  if (
+    typeof parsed.observedSessionWorkspaces === "object" &&
+    parsed.observedSessionWorkspaces !== null &&
+    !Array.isArray(parsed.observedSessionWorkspaces)
+  ) {
+    preferences.observedSessionWorkspaces = Object.fromEntries(
+      Object.entries(parsed.observedSessionWorkspaces).filter(
+        (entry): entry is [string, T3WorkspaceProfileId | null] =>
+          entry[0].length > 0 && (entry[1] === null || isWorkspaceProfileId(entry[1])),
+      ),
+    );
   }
   if (Array.isArray(parsed.localWorkspaces)) {
     const validWorkspaces = parsed.localWorkspaces.filter(isWorkspaceProfile);

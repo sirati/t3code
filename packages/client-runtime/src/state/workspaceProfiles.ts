@@ -13,6 +13,12 @@ import {
   resolveDefaultConcreteWorkspaceId,
   resolveWorkspaceProfile,
   sanitizeWorkspaceProfileName,
+  type AuthAccessSnapshot,
+  type AuthClientMetadata,
+  type AuthClientMetadataDeviceType,
+  type AuthClientSession,
+  type AuthConnectDevice,
+  type AuthSessionId,
   type EnvironmentId,
   type MailboxQueueDeferral,
   type ServerSettings,
@@ -31,7 +37,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { mSource, msg, type M } from "gt-i18n";
+import { mSource, msg, type M, type Msg } from "gt-i18n";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { scopedThreadKey, scopeThreadRef } from "../environment/scoped.ts";
@@ -76,6 +82,443 @@ export function resolveActiveWorkspaceForEnvironment(
     (environmentId ? activeWorkspaceIdByEnvironment?.[environmentId] : undefined) ??
     sessionWorkspaceProfileId;
   return resolveWorkspaceProfile(workspaces, preferred, defaultWorkspaceId);
+}
+
+export interface SessionWorkspaceObserverOptions {
+  /** Optional initial observed values per environment (e.g. persisted across restarts). */
+  readonly initialObserved?: Readonly<Record<string, T3WorkspaceProfileId | null>> | undefined;
+  readonly workspaceExists: (workspaceId: T3WorkspaceProfileId) => boolean;
+  readonly onAdopt: (environmentId: EnvironmentId, workspaceId: T3WorkspaceProfileId) => void;
+  readonly onObservedChange?: (
+    environmentId: EnvironmentId,
+    workspaceId: T3WorkspaceProfileId | null,
+    details: { readonly adopted: boolean },
+  ) => void;
+}
+
+/**
+ * Tracks server-assigned per-session `workspaceProfileId` across environments so a client adopts
+ * server-side workspace assignment changes without fighting later manual local switches.
+ */
+export function createSessionWorkspaceObserver(options: SessionWorkspaceObserverOptions) {
+  const lastObservedByEnv = new Map<EnvironmentId, T3WorkspaceProfileId | null>();
+  const pendingByEnv = new Map<EnvironmentId, T3WorkspaceProfileId>();
+
+  const seed = (
+    entries: Readonly<Record<string, T3WorkspaceProfileId | null>> | undefined,
+  ): void => {
+    if (!entries) return;
+    for (const [envId, workspaceId] of Object.entries(entries)) {
+      if (!lastObservedByEnv.has(envId as EnvironmentId)) {
+        lastObservedByEnv.set(envId as EnvironmentId, workspaceId);
+      }
+    }
+  };
+
+  seed(options.initialObserved);
+
+  const observe = (
+    environmentId: EnvironmentId,
+    observed: T3WorkspaceProfileId | null | undefined,
+  ): boolean => {
+    if (observed === undefined) return false;
+    if (!lastObservedByEnv.has(environmentId)) {
+      lastObservedByEnv.set(environmentId, observed);
+      options.onObservedChange?.(environmentId, observed, { adopted: false });
+      return false;
+    }
+    const previous = lastObservedByEnv.get(environmentId) ?? null;
+    if (previous === observed) {
+      const pending = pendingByEnv.get(environmentId);
+      if (pending !== undefined && pending === observed && options.workspaceExists(pending)) {
+        pendingByEnv.delete(environmentId);
+        options.onAdopt(environmentId, pending);
+        options.onObservedChange?.(environmentId, pending, { adopted: true });
+        return true;
+      }
+      return false;
+    }
+    lastObservedByEnv.set(environmentId, observed);
+    if (observed === null) {
+      pendingByEnv.delete(environmentId);
+      options.onObservedChange?.(environmentId, null, { adopted: false });
+      return false;
+    }
+    if (options.workspaceExists(observed)) {
+      pendingByEnv.delete(environmentId);
+      options.onAdopt(environmentId, observed);
+      options.onObservedChange?.(environmentId, observed, { adopted: true });
+      return true;
+    }
+    pendingByEnv.set(environmentId, observed);
+    return false;
+  };
+
+  const recheckPending = (): ReadonlyArray<EnvironmentId> => {
+    const adopted: EnvironmentId[] = [];
+    for (const [environmentId, workspaceId] of pendingByEnv) {
+      if (!options.workspaceExists(workspaceId)) continue;
+      pendingByEnv.delete(environmentId);
+      options.onAdopt(environmentId, workspaceId);
+      options.onObservedChange?.(environmentId, workspaceId, { adopted: true });
+      adopted.push(environmentId);
+    }
+    return adopted;
+  };
+
+  const clearPending = (environmentId: EnvironmentId): void => {
+    pendingByEnv.delete(environmentId);
+  };
+
+  const reset = (): void => {
+    lastObservedByEnv.clear();
+    pendingByEnv.clear();
+  };
+
+  return {
+    seed,
+    observe,
+    recheckPending,
+    clearPending,
+    reset,
+  };
+}
+
+const CLOUD_CONNECT_SUBJECT = "cloud-connect";
+const MCP_CLIENT_SUBJECT = "mcp-client";
+const CLOUD_CONNECT_FALLBACK_LABEL = "T3 Connect";
+
+const CLIENT_DEVICE_TYPE_LABELS: Record<
+  Exclude<AuthClientMetadataDeviceType, "unknown">,
+  string | Msg
+> = {
+  desktop: msg({ context: "kind of device a signed-in client runs on" })`Desktop`,
+  mobile: msg({ context: "kind of device a signed-in client runs on" })`Mobile`,
+  tablet: msg({ context: "kind of device a signed-in client runs on" })`Tablet`,
+  bot: msg({ context: "kind of device a signed-in client runs on" })`Bot`,
+};
+
+export type ClientWorkspaceTargetMutation =
+  | {
+      readonly kind: "connectDevice";
+      readonly proofKeyThumbprint: string;
+    }
+  | {
+      readonly kind: "clientSession";
+      readonly sessionId: AuthSessionId;
+    };
+
+export interface ClientWorkspaceAssignmentTarget {
+  readonly key: string;
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly label: string;
+  readonly metadataParts: ReadonlyArray<string>;
+  readonly deviceType: AuthClientMetadataDeviceType;
+  readonly isCurrent: boolean;
+  readonly connected: boolean;
+  readonly isConnectDevice: boolean;
+  readonly verificationCode?: string;
+  readonly workspaceProfileId: T3WorkspaceProfileId | null;
+  readonly environmentDefaultWorkspaceId: T3WorkspaceProfileId;
+  readonly writable: boolean;
+  readonly mutation: ClientWorkspaceTargetMutation;
+}
+
+export interface EnvironmentClientWorkspaceSource {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly defaultWorkspaceId: T3WorkspaceProfileId;
+  readonly writable: boolean;
+  readonly access: Pick<AuthAccessSnapshot, "clientSessions" | "connectDevices"> | null;
+}
+
+function pickPrimaryClientSession(
+  sessions: ReadonlyArray<AuthClientSession>,
+): AuthClientSession | undefined {
+  if (sessions.length <= 1) return sessions[0];
+  let best = sessions[0]!;
+  for (let index = 1; index < sessions.length; index += 1) {
+    const candidate = sessions[index]!;
+    if (candidate.current !== best.current) {
+      if (candidate.current) best = candidate;
+      continue;
+    }
+    if (candidate.connected !== best.connected) {
+      if (candidate.connected) best = candidate;
+      continue;
+    }
+    if (candidate.issuedAt.epochMilliseconds > best.issuedAt.epochMilliseconds) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function readAuthClientMetadata(record: {
+  readonly client?: AuthClientMetadata | undefined;
+}): AuthClientMetadata | undefined {
+  // oxlint-disable-next-line t3code/no-rpc-permission-bypass -- AuthClientMetadata on AuthConnectDevice/AuthClientSession, not an environment RPC client
+  return record.client;
+}
+
+function isCompatibleConnectDeviceSession(
+  device: AuthConnectDevice,
+  session: AuthClientSession,
+): boolean {
+  const deviceClient = readAuthClientMetadata(device);
+  const sessionClient = readAuthClientMetadata(session);
+  if (!deviceClient || !sessionClient) return true;
+  if (
+    deviceClient.deviceType !== "unknown" &&
+    sessionClient.deviceType !== "unknown" &&
+    deviceClient.deviceType !== sessionClient.deviceType
+  ) {
+    return false;
+  }
+  if (deviceClient.os && sessionClient.os && deviceClient.os !== sessionClient.os) {
+    return false;
+  }
+  if (
+    deviceClient.browser &&
+    sessionClient.browser &&
+    deviceClient.browser !== sessionClient.browser
+  ) {
+    return false;
+  }
+  if (
+    deviceClient.label &&
+    sessionClient.label &&
+    sessionClient.label !== CLOUD_CONNECT_FALLBACK_LABEL &&
+    deviceClient.label !== sessionClient.label
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function uniqueMetadataParts(
+  parts: ReadonlyArray<string | null | undefined>,
+  excludeLabel: string,
+): ReadonlyArray<string> {
+  const seen = new Set<string>([excludeLabel.trim().toLocaleLowerCase()]);
+  const result: string[] = [];
+  for (const part of parts) {
+    const trimmed = part?.trim();
+    if (!trimmed) continue;
+    const normalized = trimmed.toLocaleLowerCase();
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+/**
+ * Builds a unified, deduplicated list of per-client / per-device workspace assignment targets
+ * across connected environments so each T3 Connect device + active session pair appears once per
+ * environment with the exact mutation needed to update its assigned workspace.
+ */
+export function buildClientWorkspaceAssignmentTargets(
+  sources: ReadonlyArray<EnvironmentClientWorkspaceSource>,
+  resolve: M = mSource,
+): ReadonlyArray<ClientWorkspaceAssignmentTarget> {
+  const targets: ClientWorkspaceAssignmentTarget[] = [];
+
+  for (const source of sources) {
+    if (source.access === null) continue;
+    const connectDevices = source.access.connectDevices ?? [];
+    const candidateSessions = source.access.clientSessions.filter(
+      (session) => session.subject !== MCP_CLIENT_SUBJECT,
+    );
+
+    const deviceBuckets = connectDevices.map((device) => ({
+      device,
+      sessions: [] as AuthClientSession[],
+      matchedExact: false,
+    }));
+    const bucketByThumbprint = new Map(
+      deviceBuckets.map((bucket) => [bucket.device.proofKeyThumbprint, bucket] as const),
+    );
+    const consumedSessionIds = new Set<AuthSessionId>();
+
+    // Pass 1: exact proofKeyThumbprint linkage between Connect devices and active sessions.
+    for (const session of candidateSessions) {
+      if (!session.proofKeyThumbprint) continue;
+      const bucket = bucketByThumbprint.get(session.proofKeyThumbprint);
+      if (!bucket) continue;
+      bucket.sessions.push(session);
+      bucket.matchedExact = true;
+      consumedSessionIds.add(session.sessionId);
+    }
+
+    // Pass 2: backward-compatible matching for older servers omitting session.proofKeyThumbprint.
+    if (deviceBuckets.length > 0) {
+      for (const session of candidateSessions) {
+        if (consumedSessionIds.has(session.sessionId)) continue;
+        if (session.proofKeyThumbprint !== undefined || session.subject !== CLOUD_CONNECT_SUBJECT) {
+          continue;
+        }
+        const compatible = deviceBuckets.filter(
+          (bucket) =>
+            !bucket.matchedExact && isCompatibleConnectDeviceSession(bucket.device, session),
+        );
+        const sessionClient = readAuthClientMetadata(session);
+        const ipMatched =
+          compatible.length > 1 && sessionClient?.ipAddress
+            ? compatible.filter(
+                ({ device }) =>
+                  readAuthClientMetadata(device)?.ipAddress === sessionClient.ipAddress,
+              )
+            : compatible;
+        const narrowed = ipMatched.length > 0 ? ipMatched : compatible;
+        if (narrowed.length === 1) {
+          narrowed[0]!.sessions.push(session);
+          consumedSessionIds.add(session.sessionId);
+        }
+      }
+    }
+
+    for (const { device, sessions } of deviceBuckets) {
+      const primarySession = pickPrimaryClientSession(sessions);
+      const isCurrent = sessions.some((session) => session.current);
+      const connected = sessions.some((session) => session.connected || session.current);
+      const deviceClient = readAuthClientMetadata(device);
+      const sessionClient = primarySession ? readAuthClientMetadata(primarySession) : undefined;
+      const deviceType: AuthClientMetadataDeviceType =
+        deviceClient && deviceClient.deviceType !== "unknown"
+          ? deviceClient.deviceType
+          : (sessionClient?.deviceType ?? "unknown");
+      const os = deviceClient?.os ?? sessionClient?.os;
+      const browser = deviceClient?.browser ?? sessionClient?.browser;
+      const preferredDeviceLabel =
+        deviceClient?.label && deviceClient.label !== CLOUD_CONNECT_FALLBACK_LABEL
+          ? deviceClient.label
+          : undefined;
+      const preferredSessionLabel =
+        sessionClient?.label && sessionClient.label !== CLOUD_CONNECT_FALLBACK_LABEL
+          ? sessionClient.label
+          : undefined;
+      const label =
+        preferredDeviceLabel ??
+        preferredSessionLabel ??
+        deviceClient?.label ??
+        ([os, browser].filter(Boolean).join(" · ") ||
+          device.verificationCode ||
+          resolve(msg("Unknown device")));
+      const deviceTypeLabel =
+        deviceType !== "unknown" ? resolve(CLIENT_DEVICE_TYPE_LABELS[deviceType]) : null;
+      const metadataParts = uniqueMetadataParts(
+        [deviceTypeLabel, os, browser, device.verificationCode],
+        label,
+      );
+      const workspaceProfileId =
+        device.workspaceProfileId !== undefined
+          ? device.workspaceProfileId
+          : (primarySession?.workspaceProfileId ?? null);
+
+      targets.push({
+        key: `${source.environmentId}:device:${device.proofKeyThumbprint}`,
+        environmentId: source.environmentId,
+        environmentLabel: source.environmentLabel,
+        label,
+        metadataParts,
+        deviceType,
+        isCurrent,
+        connected,
+        isConnectDevice: true,
+        verificationCode: device.verificationCode,
+        workspaceProfileId,
+        environmentDefaultWorkspaceId: source.defaultWorkspaceId,
+        writable: source.writable,
+        mutation: {
+          kind: "connectDevice",
+          proofKeyThumbprint: device.proofKeyThumbprint,
+        },
+      });
+    }
+
+    const remainingSessions = candidateSessions.filter(
+      (session) => !consumedSessionIds.has(session.sessionId),
+    );
+    const groupedByProofKey = new Map<string, AuthClientSession[]>();
+    const standaloneSessions: AuthClientSession[] = [];
+    for (const session of remainingSessions) {
+      if (session.proofKeyThumbprint) {
+        const existing = groupedByProofKey.get(session.proofKeyThumbprint);
+        if (existing) existing.push(session);
+        else groupedByProofKey.set(session.proofKeyThumbprint, [session]);
+      } else {
+        standaloneSessions.push(session);
+      }
+    }
+
+    const sessionGroups: ReadonlyArray<{
+      readonly key: string;
+      readonly sessions: ReadonlyArray<AuthClientSession>;
+    }> = [
+      ...Array.from(groupedByProofKey.entries(), ([proofKey, sessions]) => ({
+        key: `${source.environmentId}:session-key:${proofKey}`,
+        sessions,
+      })),
+      ...standaloneSessions.map((session) => ({
+        key: `${source.environmentId}:session:${session.sessionId}`,
+        sessions: [session] as const,
+      })),
+    ];
+
+    for (const group of sessionGroups) {
+      const representative = pickPrimaryClientSession(group.sessions);
+      if (!representative) continue;
+      const isCurrent = group.sessions.some((session) => session.current);
+      const connected = group.sessions.some((session) => session.connected || session.current);
+      const representativeClient = readAuthClientMetadata(representative);
+      const deviceType = representativeClient?.deviceType ?? "unknown";
+      const os = representativeClient?.os;
+      const browser = representativeClient?.browser;
+      const ipAddress = representativeClient?.ipAddress;
+      const label =
+        representativeClient?.label ??
+        ([os, browser].filter(Boolean).join(" · ") || representative.subject);
+      const deviceTypeLabel =
+        deviceType !== "unknown" ? resolve(CLIENT_DEVICE_TYPE_LABELS[deviceType]) : null;
+      const baseParts = uniqueMetadataParts([deviceTypeLabel, os, browser], label);
+      const metadataParts =
+        baseParts.length > 0 ? baseParts : uniqueMetadataParts([ipAddress], label);
+      const workspaceProfileId =
+        representative.workspaceProfileId !== undefined ? representative.workspaceProfileId : null;
+
+      targets.push({
+        key: group.key,
+        environmentId: source.environmentId,
+        environmentLabel: source.environmentLabel,
+        label,
+        metadataParts,
+        deviceType,
+        isCurrent,
+        connected,
+        isConnectDevice: false,
+        workspaceProfileId,
+        environmentDefaultWorkspaceId: source.defaultWorkspaceId,
+        writable: source.writable,
+        mutation: {
+          kind: "clientSession",
+          sessionId: representative.sessionId,
+        },
+      });
+    }
+  }
+
+  return [...targets].sort(
+    (left, right) =>
+      Number(right.isCurrent) - Number(left.isCurrent) ||
+      Number(right.connected) - Number(left.connected) ||
+      left.label.localeCompare(right.label, undefined, { sensitivity: "base" }) ||
+      left.environmentLabel.localeCompare(right.environmentLabel, undefined, {
+        sensitivity: "base",
+      }) ||
+      left.key.localeCompare(right.key),
+  );
 }
 
 /**

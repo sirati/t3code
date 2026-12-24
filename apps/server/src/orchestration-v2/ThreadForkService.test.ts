@@ -6,7 +6,9 @@ import {
   GitRefName,
   MessageId,
   type ModelSelection,
+  type OrchestrationV2Actor,
   type OrchestrationV2AppThread,
+  type OrchestrationV2CreationSource,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
   ProjectId,
@@ -112,24 +114,35 @@ function makeSourceProjection(sourceRun: OrchestrationV2Run): OrchestrationV2Thr
 const planFork = (
   sourceRun: OrchestrationV2Run,
   sourceProjection = makeSourceProjection(sourceRun),
-  options: { readonly sideChat?: boolean } = {},
+  options: {
+    readonly sideChat?: boolean;
+    readonly createdBy?: OrchestrationV2Actor;
+    readonly creationSource?: OrchestrationV2CreationSource;
+    readonly targetThreadId?: ThreadId;
+  } = {},
 ) =>
   Effect.gen(function* () {
     const service = yield* ThreadForkService.ThreadForkServiceV2;
+    const {
+      createdBy = "user",
+      creationSource = "mobile",
+      targetThreadId: customTargetThreadId = targetThreadId,
+      ...rest
+    } = options;
     return yield* service.plan({
       sourceProjection,
       sourceRun,
       sourceProviderThread: undefined,
       canonicalSourcePoint: {
-        threadId: sourceThreadId,
-        runId: sourceRunId,
+        threadId: sourceProjection.thread.id,
+        runId: sourceRun.id,
       },
       transferId: ContextTransferId.make("context-transfer:fork-snoozed-source"),
-      targetThreadId,
+      targetThreadId: customTargetThreadId,
       title: "Awake fork",
-      ...options,
-      createdBy: "user",
-      creationSource: "mobile",
+      ...rest,
+      createdBy,
+      creationSource,
       createdAt: forkCreatedAt,
     });
   }).pipe(Effect.provide(ThreadForkService.layer));
@@ -373,4 +386,75 @@ it.effect("marks only requested forks as side chats and inherits parent permissi
     ).pipe(Effect.flip);
     assert.equal(fromDelegated.cause, "A subagent cannot start a side chat.");
   }),
+);
+
+it.effect(
+  "allows server-initiated side-chat forks from subagent threads while rejecting user/agent subagent side chats and nested side chats",
+  () =>
+    Effect.gen(function* () {
+      const ownerRootId = ThreadId.make("thread:owner-root");
+      const postboxBaseId = ThreadId.make("postbox-base:test-subagent");
+      const triageForkId = ThreadId.make("postbox-triage:test-fork");
+      const sourceRun: OrchestrationV2Run = {
+        ...makeSourceRun("completed"),
+        threadId: postboxBaseId,
+      };
+      const postboxBaseProjection: OrchestrationV2ThreadProjection = {
+        ...makeSourceProjection(sourceRun),
+        thread: {
+          ...makeSourceThread(),
+          id: postboxBaseId,
+          title: "[Postbox] Owner",
+          interactionMode: "plan",
+          lineage: {
+            parentThreadId: ownerRootId,
+            relationshipToParent: "subagent",
+            rootThreadId: ownerRootId,
+          },
+        },
+      };
+
+      const serverFork = yield* planFork(sourceRun, postboxBaseProjection, {
+        sideChat: true,
+        createdBy: "system",
+        creationSource: "server",
+        targetThreadId: triageForkId,
+      });
+      assert.deepEqual(serverFork.targetThread.lineage, {
+        parentThreadId: postboxBaseId,
+        relationshipToParent: "fork",
+        rootThreadId: ownerRootId,
+        sideChat: true,
+      });
+      assert.deepEqual(serverFork.targetThread.forkedFrom, {
+        type: "run",
+        threadId: postboxBaseId,
+        runId: sourceRun.id,
+      });
+
+      // Agent or user side chats from a subagent remain blocked.
+      const agentFork = yield* planFork(sourceRun, postboxBaseProjection, {
+        sideChat: true,
+        createdBy: "agent",
+        creationSource: "mcp",
+        targetThreadId: triageForkId,
+      }).pipe(Effect.flip);
+      assert.equal(agentFork.cause, "A subagent cannot start a side chat.");
+
+      // Even server-initiated forks cannot nest a side chat inside a side chat.
+      const nestedServerFork = yield* planFork(
+        sourceRun,
+        {
+          ...postboxBaseProjection,
+          thread: serverFork.targetThread,
+        },
+        {
+          sideChat: true,
+          createdBy: "system",
+          creationSource: "server",
+          targetThreadId: ThreadId.make("postbox-triage:nested"),
+        },
+      ).pipe(Effect.flip);
+      assert.equal(nestedServerFork.cause, "A side chat cannot start another side chat.");
+    }),
 );

@@ -2280,6 +2280,33 @@ const make = Effect.gen(function* () {
       });
     }
 
+    const toThreadIdLower = input.toThreadId.toLowerCase();
+    if (toThreadIdLower.startsWith("postbox-triage:")) {
+      const parentId = recipientShell.lineage.parentThreadId;
+      const triageMailbox =
+        parentId !== null ? yield* store.getMailboxByBaseThreadId(parentId) : null;
+      const hint =
+        triageMailbox !== null
+          ? ` Pass \`toThreadId: "${triageMailbox.ownerThreadId}"\` (with \`postboxId: "${triageMailbox.postboxId}"\`) to send mail to its owner thread.`
+          : " Pass the owning thread's ID as `toThreadId` instead.";
+      return yield* new AgentCityError({
+        code: "invalid_request",
+        message: `Cannot send mailbox mail to ephemeral postbox triage fork ${input.toThreadId}.${hint}`,
+      });
+    }
+
+    const mailboxByBase = yield* store.getMailboxByBaseThreadId(input.toThreadId);
+    if (mailboxByBase !== null || toThreadIdLower.startsWith("postbox-base:")) {
+      const hint =
+        mailboxByBase !== null
+          ? ` Pass \`toThreadId: "${mailboxByBase.ownerThreadId}"\` (with \`postboxId: "${mailboxByBase.postboxId}"\`) to send mail to its owner thread, or use \`t3_mailbox_instruct\` (\`ownerThreadId: "${mailboxByBase.ownerThreadId}"\`, \`postboxId: "${mailboxByBase.postboxId}"\`) to update postbox instructions.`
+          : " Pass the owning thread's ID as `toThreadId` to send mail, or use `t3_mailbox_instruct` to update postbox instructions.";
+      return yield* new AgentCityError({
+        code: "invalid_request",
+        message: `Cannot send mailbox mail directly to postbox base thread ${input.toThreadId}.${hint}`,
+      });
+    }
+
     const fromShell =
       input.fromThreadId !== undefined && input.fromThreadId !== null
         ? yield* threads.getThreadShell(input.fromThreadId).pipe(Effect.orElseSucceed(() => null))

@@ -29,6 +29,7 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Option from "effect/Option";
 
+import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
 import type { OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -263,10 +264,57 @@ export const assertTargetWithinLimits = (
     ),
   );
 
-/** Sends refuse provider-run subagents before any dispatch or claim, so the refusal can name the parent. */
+const POSTBOX_BASE_THREAD_PREFIX = "postbox-base:";
+const POSTBOX_TRIAGE_THREAD_PREFIX = "postbox-triage:";
+
+/** Rejects direct MCP sends to postbox base threads and ephemeral postbox triage forks. */
+export const assertNotPostboxThread = Effect.fn("threadAccess.assertNotPostboxThread")(function* (
+  target: Pick<OrchestrationV2ThreadShell, "id" | "lineage">,
+  explicitStore?: AgentCityStore.AgentCityStoreShape,
+) {
+  const idLower = target.id.toLowerCase();
+  const store =
+    explicitStore ??
+    Option.getOrUndefined(yield* Effect.serviceOption(AgentCityStore.AgentCityStore));
+
+  if (idLower.startsWith(POSTBOX_TRIAGE_THREAD_PREFIX)) {
+    const parentId = target.lineage.parentThreadId;
+    const mailbox =
+      store !== undefined && parentId !== null
+        ? yield* store.getMailboxByBaseThreadId(parentId).pipe(Effect.orElseSucceed(() => null))
+        : null;
+    const ownerHint =
+      mailbox !== null
+        ? ` Send mail to the owning thread ${mailbox.ownerThreadId} (postboxId: ${mailbox.postboxId}) with \`t3_mailbox\` (\`action: "send"\`, \`toThreadId: "${mailbox.ownerThreadId}"\`, \`postboxId: "${mailbox.postboxId}"\`) instead.`
+        : ' Send mail to the owning thread with `t3_mailbox` (`action: "send"`) instead.';
+    return yield* new OrchestratorMcpFailure({
+      code: "thread_not_sendable",
+      message: `Thread "${target.id}" is an ephemeral postbox triage fork and does not accept direct \`t3_thread_send\` messages.${ownerHint}`,
+    });
+  }
+
+  const mailboxByBase =
+    store !== undefined
+      ? yield* store.getMailboxByBaseThreadId(target.id).pipe(Effect.orElseSucceed(() => null))
+      : null;
+
+  if (mailboxByBase !== null || idLower.startsWith(POSTBOX_BASE_THREAD_PREFIX)) {
+    const targetHint =
+      mailboxByBase !== null
+        ? ` Use \`t3_mailbox\` (\`action: "send"\`, \`toThreadId: "${mailboxByBase.ownerThreadId}"\`, \`postboxId: "${mailboxByBase.postboxId}"\`) to send mail to owner thread ${mailboxByBase.ownerThreadId}, or \`t3_mailbox_instruct\` (\`ownerThreadId: "${mailboxByBase.ownerThreadId}"\`, \`postboxId: "${mailboxByBase.postboxId}"\`) to update postbox instructions.`
+        : ' Use `t3_mailbox` (`action: "send"`) to send mail to the owning thread, or `t3_mailbox_instruct` to update postbox instructions.';
+    return yield* new OrchestratorMcpFailure({
+      code: "thread_not_sendable",
+      message: `Thread "${target.id}" is a postbox base thread and does not accept direct \`t3_thread_send\` messages (sending directly pollutes future triage forks and bypasses mailbox records).${targetHint}`,
+    });
+  }
+});
+
+/** Sends refuse provider-run subagents and postbox threads before any dispatch or claim. */
 export const assertSendableThread = (
   target: Pick<OrchestrationV2ThreadShell, "id" | "lineage" | "creationSource">,
   callerId: ThreadId | undefined,
+  explicitStore?: AgentCityStore.AgentCityStoreShape,
 ) =>
   isProviderNativeSubagentThread(target)
     ? Effect.fail(
@@ -279,7 +327,7 @@ export const assertSendableThread = (
           }),
         }),
       )
-    : Effect.void;
+    : assertNotPostboxThread(target, explicitStore);
 
 /** Background subagents retain credentials until provider exit; archived threads and other instances cannot act. */
 export const isLiveCallerShell = (

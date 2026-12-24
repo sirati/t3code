@@ -2,9 +2,15 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
   type AgentCityError,
+  ContextTransferId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  MessageId,
   type ModelSelection,
+  type OrchestrationV2Actor,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2CreationSource,
+  type OrchestrationV2Run,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -15,12 +21,14 @@ import {
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ThreadForkService from "../orchestration-v2/ThreadForkService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -49,6 +57,7 @@ interface MockThreadShell {
     readonly parentThreadId: ThreadId | null;
     readonly relationshipToParent: "root" | "subagent" | "fork";
     readonly rootThreadId: ThreadId;
+    readonly sideChat?: boolean | undefined;
   };
   latestRunId: RunId | null;
   activeRunId: RunId | null;
@@ -192,20 +201,97 @@ function makeMailboxTestHarness(options?: {
   const threadMgmt = {
     getThreadShell: (threadId: ThreadId) => Effect.succeed(shells.get(threadId) ?? null),
     dispatch: (command: Record<string, unknown>) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         dispatched.push({ type: String(command.type), command });
         if (command.type === "thread.fork") {
           const source = shells.get(command.sourceThreadId as ThreadId);
           const targetId = command.targetThreadId as ThreadId;
           if (source !== undefined) {
+            const nowUtc = DateTime.makeUnsafe("2026-07-24T09:10:00.000Z");
+            const sourceThread: OrchestrationV2AppThread = {
+              createdBy: "agent",
+              creationSource: "mcp",
+              id: source.id,
+              projectId: source.projectId,
+              title: source.title,
+              providerInstanceId: source.providerInstanceId,
+              modelSelection: source.modelSelection,
+              runtimeMode: source.runtimeMode,
+              interactionMode: source.interactionMode,
+              branch: source.branch,
+              worktreePath: source.worktreePath,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: source.lineage.parentThreadId,
+                relationshipToParent:
+                  source.lineage.relationshipToParent === "root"
+                    ? null
+                    : source.lineage.relationshipToParent,
+                rootThreadId: source.lineage.rootThreadId,
+                ...(source.lineage.sideChat ? { sideChat: true } : {}),
+              },
+              forkedFrom: null,
+              createdAt: nowUtc,
+              updatedAt: nowUtc,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              snoozedUntil: null,
+              snoozedAt: null,
+              deletedAt: null,
+            };
+            const sourceRunId = source.latestRunId;
+            const sourceRun: OrchestrationV2Run | null =
+              sourceRunId === null
+                ? null
+                : {
+                    id: sourceRunId,
+                    threadId: source.id,
+                    ordinal: 1,
+                    providerInstanceId: source.providerInstanceId,
+                    modelSelection: source.modelSelection,
+                    providerThreadId: null,
+                    userMessageId: MessageId.make(`msg:${sourceRunId}`),
+                    rootNodeId: null,
+                    activeAttemptId: null,
+                    status: "completed",
+                    queuePosition: null,
+                    requestedAt: nowUtc,
+                    startedAt: nowUtc,
+                    completedAt: nowUtc,
+                    checkpointId: null,
+                    contextHandoffId: null,
+                  };
+            const forkService = yield* ThreadForkService.ThreadForkServiceV2.pipe(
+              Effect.provide(ThreadForkService.layer),
+            );
+            const plan = yield* forkService.plan({
+              sourceProjection: { thread: sourceThread },
+              sourceRun,
+              sourceProviderThread: undefined,
+              canonicalSourcePoint:
+                sourceRun === null
+                  ? { threadId: source.id }
+                  : { threadId: source.id, runId: sourceRun.id },
+              transferId: ContextTransferId.make(`transfer:${targetId}`),
+              targetThreadId: targetId,
+              ...(typeof command.title === "string" ? { title: command.title } : {}),
+              ...(command.sideChat === true ? { sideChat: true } : {}),
+              createdBy: (command.createdBy as OrchestrationV2Actor | undefined) ?? "system",
+              creationSource:
+                (command.creationSource as OrchestrationV2CreationSource | undefined) ?? "server",
+              createdAt: nowUtc,
+            });
             shells.set(targetId, {
               ...source,
               id: targetId,
-              title: String(command.title ?? `${source.title} fork`),
+              title: plan.targetThread.title,
               lineage: {
-                parentThreadId: source.id,
-                relationshipToParent: "fork",
-                rootThreadId: source.lineage.rootThreadId,
+                parentThreadId: plan.targetThread.lineage.parentThreadId,
+                relationshipToParent: plan.targetThread.lineage.relationshipToParent ?? "root",
+                rootThreadId: plan.targetThread.lineage.rootThreadId,
+                ...(plan.targetThread.lineage.sideChat ? { sideChat: true } : {}),
               },
               activeRunId: null,
               activityRunStatus: null,
@@ -990,6 +1076,126 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
           const reloadedSecond = yield* svc.readMailboxMessage(secondSend.message.id);
           expect(reloadedSecond?.deliveryMethod).toBe("steer_fallback");
           expect(reloadedSecond?.deliveredRunId).toBe(mainSteers[0]?.runId);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "forks sideChat triage threads from subagent postbox-base threads cleanly, supports instruct/re_audit/self_clarify, and rejects sendThroughPostbox targeting postbox-base or postbox-triage",
+    () =>
+      Effect.gen(function* () {
+        let triageForkShell: MockThreadShell | null = null;
+        let pinnedOnFork: string | undefined;
+        let runClarify = false;
+
+        const harness = makeMailboxTestHarness({
+          onSend: ({ threadId, shell, service, pinStore }) =>
+            Effect.gen(function* () {
+              if (!threadId.startsWith("postbox-triage:")) return;
+              triageForkShell = shell;
+              pinnedOnFork = pinStore.getPinnedAccount(threadId);
+              if (runClarify) {
+                runClarify = false;
+                yield* service().executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  action: "self_clarify",
+                  clarification: "Clarified threshold for release alerts.",
+                });
+              }
+              yield* service().executeMailboxTriageAction({
+                callerThreadId: threadId,
+                action: "forward",
+                compactSummary: "Release check passed and forwarded cleanly.",
+                steer: false,
+              });
+            }),
+        });
+
+        const ownerThread = ThreadId.make("thread:owner-subagent-triage");
+        const senderThread = ThreadId.make("thread:sender-subagent-triage");
+        harness.registerThread({ id: ownerThread, title: "Owner Thread" });
+        harness.registerThread({ id: senderThread, title: "Sender Thread" });
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentCityService.AgentCityService;
+          harness.setCapturedService(svc);
+
+          const setup = yield* svc.setupMailbox({ ownerThreadId: ownerThread });
+          const baseShell = harness.shells.get(setup.mailbox.baseThreadId);
+          expect(baseShell?.lineage.relationshipToParent).toBe("subagent");
+          expect(baseShell?.lineage.parentThreadId).toBe(ownerThread);
+
+          // Bind a soft CLIProxy account to postbox-base and verify the triage fork inherits it.
+          harness.pinStore.recordBoundAccount(setup.mailbox.baseThreadId, "acct-postbox-1");
+
+          runClarify = true;
+          const sendRes = yield* svc.sendThroughPostbox({
+            fromThreadId: senderThread,
+            toThreadId: ownerThread,
+            subject: "Release ready",
+            body: "All release verification checks are green.",
+          });
+
+          expect(sendRes.delivered).toBe(true);
+          expect(sendRes.message.triageAction).toBe("forward");
+          expect(sendRes.message.triageForkThreadId).toMatch(/^postbox-triage:/);
+          expect(pinnedOnFork).toBe("acct-postbox-1");
+          expect(triageForkShell?.lineage).toEqual({
+            parentThreadId: setup.mailbox.baseThreadId,
+            relationshipToParent: "fork",
+            rootThreadId: ownerThread,
+            sideChat: true,
+          });
+
+          // `t3_mailbox_instruct` (`additional_instructions` and `re_audit_mail`) continue working.
+          const instructRes = yield* svc.instructMailbox({
+            ownerThreadId: ownerThread,
+            type: "additional_instructions",
+            instructions: "Always forward release notes.",
+          });
+          expect(instructRes.newForkRunId).not.toBeNull();
+
+          const reAuditRes = yield* svc.instructMailbox({
+            ownerThreadId: ownerThread,
+            type: "re_audit_mail",
+          });
+          expect(reAuditRes.reAuditedCount).toBe(1);
+
+          // Mistakenly calling sendThroughPostbox with postbox-base:* or postbox-triage:* is rejected cleanly.
+          const sentCountBefore = harness.sent.length;
+          const messagesBefore = yield* svc.listMailboxMessages({
+            postboxId: setup.mailbox.postboxId,
+          });
+
+          const toBaseErr = yield* svc
+            .sendThroughPostbox({
+              fromThreadId: senderThread,
+              toThreadId: setup.mailbox.baseThreadId,
+              body: "Accidental direct send to postbox base",
+            })
+            .pipe(Effect.flip);
+          expect(toBaseErr.code).toBe("invalid_request");
+          expect(toBaseErr.message).toContain(ownerThread);
+          expect(toBaseErr.message).toContain(setup.mailbox.postboxId);
+          expect(toBaseErr.message).toContain("t3_mailbox_instruct");
+
+          const toTriageErr = yield* svc
+            .sendThroughPostbox({
+              fromThreadId: senderThread,
+              toThreadId: sendRes.message.triageForkThreadId!,
+              body: "Accidental direct send to triage fork",
+            })
+            .pipe(Effect.flip);
+          expect(toTriageErr.code).toBe("invalid_request");
+          expect(toTriageErr.message).toContain(ownerThread);
+          expect(toTriageErr.message).toContain(setup.mailbox.postboxId);
+
+          // Neither rejected call polluted postbox-base or inserted new mailbox messages.
+          expect(harness.sent).toHaveLength(sentCountBefore);
+          const messagesAfter = yield* svc.listMailboxMessages({
+            postboxId: setup.mailbox.postboxId,
+          });
+          expect(messagesAfter).toHaveLength(messagesBefore.length);
         }).pipe(Effect.provide(harness.layer));
       }),
   );

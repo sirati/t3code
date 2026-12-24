@@ -81,12 +81,16 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
     plan: Effect.fn("ThreadForkService.plan")(function* (input) {
       const { sourceRun } = input;
       const sourceLineage = input.sourceProjection.thread.lineage;
+      const isServerSideChat = input.createdBy === "system" && input.creationSource === "server";
       // A task a linked environment delegated here is a subagent of a remote thread.
+      // Server-initiated ephemeral side chats (e.g. postbox triage, escalation, reminder, verifier forks)
+      // may fork from subagents, while nested side chats remain forbidden.
       if (
         input.sideChat &&
         (sourceLineage.sideChat ||
-          sourceLineage.relationshipToParent === "subagent" ||
-          input.sourceProjection.thread.delegatedFrom !== undefined)
+          (!isServerSideChat &&
+            (sourceLineage.relationshipToParent === "subagent" ||
+              input.sourceProjection.thread.delegatedFrom !== undefined)))
       ) {
         return yield* new ThreadForkPlanError({
           sourceThreadId: input.sourceProjection.thread.id,

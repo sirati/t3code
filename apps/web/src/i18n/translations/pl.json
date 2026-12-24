@@ -7394,6 +7394,7 @@
   "dbd3febb5f3e109a": "Otwórz uruchomienie",
   "687716a9a272fdbc": ["Nie udało się pobrać ", ["name"]],
   "42c2b330d1501e1d": "Załącznik jest niedostępny.",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "e4213495c52a2956": "Nie udało się przerwać bieżącej tury.",
   "5a396eeba2174be7": "Nie można dodać do czatu",
   "730483f0d07d3c11": "Kompozytor jest zajęty; spróbuj ponownie, gdy będzie gotowy.",
@@ -7420,6 +7421,8 @@
       }
     ]
   ],
+  "f0069d727b1ab87a": "Activating…",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "e45dcf348dd8213e": "To połączenie nie może zmieniać wątków.",
   "4cf9f622f256004d": "Brak folderu roboczego",
   "4a57287a5c4bd4c6": "Przygotowywanie komputera",
@@ -7427,6 +7430,7 @@
   "5fe8a6634a3529f6": "Wysyłanie opinii",
   "67a503b54c93e830": "Wczytywanie wiadomości",
   "1d71de619ed453a1": "Przygotowywanie worktree",
+  "4d00bfb609d8175e": "This thread is in another workspace.",
   "14e47f82040ceff1": "Clipboard API jest niedostępne podczas kopiowania polecenia.",
   "fe23c9028563a843": "Nie udało się skopiować polecenia do schowka.",
   "53aa3165c34a2082": "Skopiuj polecenie",
@@ -8799,6 +8803,7 @@
   "e1e4c1a19b43ccce": "Hidden",
   "3fa8f2db539948b2": "Wczytywanie",
   "b655b62eded46c1a": "Nie udało się wczytać starszych wątków. Ponów",
+  "0b8749c2d0d1621f": "Other Workspaces",
   "08ff4b5e32bc46b8": "Brak pasujących projektów.",
   "6392f9e0f61ae70c": "Nie ma jeszcze projektów",
   "19df05d390e2c3ae": "Pokaż wszystkie projekty",
@@ -17058,6 +17063,7 @@
   "90affb45e8855742": ["Otwórz na ", ["host"]],
   "3e8600bbd366d3b6": "Kopiuj link",
   "dbffeb94bb6f66bb": "Kopiuj inne",
+  "0dd90bba2559ad88": "Archive everywhere",
   "6a3ad942ccef649c": "Nie udało się skopiować linku",
   "aa33f1bf18961089": "Zażądano przeglądu",
   "01ae2533bad86ff9": "Autorstwo",
@@ -23045,6 +23051,30 @@
   "3619518d439b259d": "np. Praca, Prywatne",
   "a9b1d067ab7aafb8": "Nie udało się zmienić nazwy obszaru roboczego.",
   "a42b4f7f552c4c1c": "Zmień nazwę obszaru roboczego",
+  "99e1c0775746204a": "Delete workspace",
+  "18a220a22e572e76": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled thread. Choose what to do with it before deleting."
+        ],
+        "other": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled threads. Choose what to do with them before deleting."
+        ]
+      }
+    ]
+  ],
+  "d5bd7df51307f66c": "Target workspace",
   "276733fc555906a9": "Każdy obszar roboczy ma własne widoki wątków, przypięcia, grupy i widoczność skrzynki odbiorczej w tym środowisku.",
   "abaca0971371a217": "Czy wszystkie istniejące wątki mają być widoczne w tym obszarze roboczym?",
   "89c3f791395ae0ac": "Tak, dołącz istniejące wątki",
@@ -23053,6 +23083,19 @@
   "980c6674c62ef522": "Zacznij od zera tylko z nowymi wątkami utworzonymi w tym obszarze roboczym. Starsze wątki pozostaną przeszukiwalne.",
   "135f0709b8df3c56": "Nazwa obszaru roboczego",
   "5bd3f8983b016d1e": "Utwórz obszar roboczy",
+  "5b1b93d00c0cf2c5": [
+    "Move all unsettled threads to ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "863a0e664ed6a9a7": "Keeps them active in the default workspace.",
+  "fd7795b0a8e2d7d8": "Move to a different workspace",
+  "a94d6744747cd43a": "Choose another workspace to keep these threads active in.",
+  "93aacb7f7be6b2da": "Settle everything",
+  "2bad814b51bb4ab8": "Settles them for this workspace and only settles globally if no other workspace has them active.",
+  "6beb48a78b5c1680": "Delete workspace",
   "2a3ac6c5345aff3c": "Przełączaj obszary robocze lub wybierz domyślny obszar roboczy widoczny dla standardowych klientów w tym środowisku.",
   "2543655df54b5176": "Aktywny",
   "7129bf31afe48ca7": "Domyślny obszar roboczy",

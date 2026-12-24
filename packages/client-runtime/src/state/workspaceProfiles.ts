@@ -2,11 +2,15 @@ import {
   DEFAULT_WORKSPACE_PROFILE,
   DEFAULT_WORKSPACE_PROFILE_ID,
   DEFAULT_WORKSPACE_PROFILE_NAME,
+  EVERYTHING_WORKSPACE_PROFILE,
   IsoDateTime,
   WS_METHODS,
+  getConcreteWorkspaceProfiles,
+  isEverythingWorkspaceId,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
   normalizeWorkspaceProfiles,
+  resolveDefaultConcreteWorkspaceId,
   resolveWorkspaceProfile,
   sanitizeWorkspaceProfileName,
   type EnvironmentId,
@@ -21,17 +25,18 @@ import {
   type ThreadWorkspaceStateEntry,
   type WorkspaceThreadStateStreamEvent,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { mSource, msg, type M } from "gt-i18n";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { scopedThreadKey, scopeThreadRef } from "../environment/scoped.ts";
-import {
-  createEnvironmentRpcCommand,
-  createEnvironmentRpcSubscriptionAtomFamily,
-} from "./runtime.ts";
+import { subscribe } from "../rpc/client.ts";
+import { createEnvironmentRpcCommand, createEnvironmentSubscriptionAtomFamily } from "./runtime.ts";
 
 export const STALE_SETTLED_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -104,8 +109,9 @@ export interface WorkspaceSyncSettingsSnapshot {
 
 export function isMultiWorkspaceSnapshot(settings: WorkspaceSyncSettingsSnapshot): boolean {
   const normalized = normalizeWorkspaceProfiles(settings.workspaces, settings.defaultWorkspaceId);
-  if (normalized.workspaces.length > 1) return true;
-  const sole = normalized.workspaces[0];
+  const concrete = getConcreteWorkspaceProfiles(normalized.workspaces);
+  if (concrete.length > 1) return true;
+  const sole = concrete[0];
   if (!sole) return false;
   return (
     sole.id !== DEFAULT_WORKSPACE_PROFILE_ID ||
@@ -124,15 +130,16 @@ function hydrateNormalizedWorkspaces(settings: WorkspaceSyncSettingsSnapshot): {
   readonly defaultWorkspaceId: T3WorkspaceProfileId;
 } {
   const normalized = normalizeWorkspaceProfiles(settings.workspaces, settings.defaultWorkspaceId);
+  const concrete = getConcreteWorkspaceProfiles(normalized.workspaces);
   const topLevelViews = normalizeThreadViews(settings.threadViews ?? []);
   const topLevelDeferrals = normalizeMailboxQueueDeferrals(settings.mailboxQueueDeferrals ?? []);
   const wsUpdatedAt = settings.workspacesUpdatedAt ?? "";
   const viewsNewerThanWorkspaces =
-    normalized.workspaces.length === 1 &&
+    concrete.length === 1 &&
     typeof settings.threadViewsUpdatedAt === "string" &&
     settings.threadViewsUpdatedAt > wsUpdatedAt;
   const deferralsNewerThanWorkspaces =
-    normalized.workspaces.length === 1 &&
+    concrete.length === 1 &&
     typeof settings.mailboxQueueDeferralsUpdatedAt === "string" &&
     settings.mailboxQueueDeferralsUpdatedAt > wsUpdatedAt;
   if (
@@ -172,10 +179,19 @@ function hydrateNormalizedWorkspaces(settings: WorkspaceSyncSettingsSnapshot): {
 
 export function hasCustomWorkspaceState(settings: WorkspaceSyncSettingsSnapshot): boolean {
   const { workspaces } = hydrateNormalizedWorkspaces(settings);
-  if (workspaces.length > 1) return true;
-  const sole = workspaces[0];
-  if (!sole) return false;
+  const concrete = getConcreteWorkspaceProfiles(workspaces);
+  if (concrete.length > 1) return true;
+  const sole = concrete[0];
+  const everything = workspaces.find((ws) => isEverythingWorkspaceId(ws.id));
+  const everythingCustomized =
+    everything !== undefined &&
+    (everything.threadViews.length > 0 ||
+      everything.mailboxQueueDeferrals.length > 0 ||
+      (everything.defaultViewPinnedThreadKeys?.length ?? 0) > 0 ||
+      Object.keys(everything.defaultViewGroups ?? {}).length > 0);
+  if (!sole) return everythingCustomized;
   return (
+    everythingCustomized ||
     sole.id !== DEFAULT_WORKSPACE_PROFILE_ID ||
     sole.name !== DEFAULT_WORKSPACE_PROFILE_NAME ||
     sole.threadViews.length > 0 ||
@@ -294,7 +310,7 @@ export function resolveConvergedWorkspacesState(
 
   if (best === null) {
     return {
-      workspaces: [DEFAULT_WORKSPACE_PROFILE],
+      workspaces: [DEFAULT_WORKSPACE_PROFILE, EVERYTHING_WORKSPACE_PROFILE],
       workspacesUpdatedAt: "",
       sourceEnvironmentId: null,
       hasCustomState: false,
@@ -472,27 +488,102 @@ export function createWorkspaceProfilesConvergenceController(input: {
   };
 }
 
+export type ThreadWorkspacePlacement = "active" | "settled" | "otherWorkspaces" | "archived";
+
+/**
+ * Classifies a thread into `"active"`, `"settled"`, `"otherWorkspaces"`, or `"archived"` for the
+ * active workspace. Never falsely moves threads to `"otherWorkspaces"` while workspace states
+ * have not loaded yet (`statesLoaded === false`).
+ */
+export function resolveThreadWorkspacePlacement(input: {
+  readonly activeWorkspaceId: T3WorkspaceProfileId;
+  readonly workspaces: ReadonlyArray<Pick<T3WorkspaceProfile, "id">>;
+  readonly defaultWorkspaceId: T3WorkspaceProfileId;
+  readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
+  readonly statesLoaded?: boolean | undefined;
+  readonly threadArchivedAt?: string | null | undefined;
+  readonly threadSettledOverride?: "settled" | "active" | null | undefined;
+}): ThreadWorkspacePlacement {
+  if ((input.threadArchivedAt ?? null) !== null) return "archived";
+  const concrete = getConcreteWorkspaceProfiles(input.workspaces);
+  const concreteIds = new Set(concrete.map((ws) => ws.id));
+  const defaultConcreteId = resolveDefaultConcreteWorkspaceId(concrete, input.defaultWorkspaceId);
+  const concreteStates = input.statesForThread.filter((entry) =>
+    concreteIds.has(entry.workspaceId),
+  );
+  if (concreteStates.length > 0 && concreteStates.every((entry) => entry.archivedAt !== null)) {
+    return "archived";
+  }
+  const memberRows = concreteStates.filter((entry) => entry.archivedAt === null);
+
+  if (memberRows.length === 0) {
+    if (input.statesLoaded === false) {
+      return input.threadSettledOverride === "settled" ? "settled" : "active";
+    }
+    if (isEverythingWorkspaceId(input.activeWorkspaceId)) {
+      return input.threadSettledOverride === "settled" ? "settled" : "active";
+    }
+    if (input.activeWorkspaceId === defaultConcreteId) {
+      return input.threadSettledOverride === "settled" ? "settled" : "active";
+    }
+    return "otherWorkspaces";
+  }
+
+  const globallySettled = memberRows.every((row) => row.settledAt !== null);
+  if (isEverythingWorkspaceId(input.activeWorkspaceId)) {
+    return globallySettled ? "settled" : "active";
+  }
+
+  const ownRow = memberRows.find((row) => row.workspaceId === input.activeWorkspaceId);
+  if (ownRow === undefined) {
+    return "otherWorkspaces";
+  }
+  if (ownRow.settledAt === null) {
+    return "active";
+  }
+  return globallySettled ? "settled" : "otherWorkspaces";
+}
+
 export function isThreadSeenByWorkspace(input: {
   readonly workspaceId: T3WorkspaceProfileId;
   readonly defaultWorkspaceId: T3WorkspaceProfileId;
   readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
+  readonly statesLoaded?: boolean | undefined;
 }): boolean {
-  if (input.statesForThread.length === 0) {
+  if (isEverythingWorkspaceId(input.workspaceId)) return true;
+  const concreteStates = input.statesForThread.filter(
+    (entry) => !isEverythingWorkspaceId(entry.workspaceId),
+  );
+  if (concreteStates.length === 0) {
+    if (input.statesLoaded === false) return true;
     return input.workspaceId === input.defaultWorkspaceId;
   }
-  return input.statesForThread.some((entry) => entry.workspaceId === input.workspaceId);
+  return concreteStates.some((entry) => entry.workspaceId === input.workspaceId);
 }
 
 export function isThreadVisibleInWorkspace(input: {
   readonly workspaceId: T3WorkspaceProfileId;
   readonly defaultWorkspaceId: T3WorkspaceProfileId;
   readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
+  readonly statesLoaded?: boolean | undefined;
   readonly archivedAt?: string | null | undefined;
+  readonly workspaces?: ReadonlyArray<Pick<T3WorkspaceProfile, "id">> | undefined;
 }): boolean {
-  if (input.statesForThread.length === 0) {
-    return input.workspaceId === input.defaultWorkspaceId && (input.archivedAt ?? null) === null;
+  if ((input.archivedAt ?? null) !== null) return false;
+  const concreteStates = input.statesForThread.filter(
+    (entry) => !isEverythingWorkspaceId(entry.workspaceId),
+  );
+  if (isEverythingWorkspaceId(input.workspaceId)) {
+    return concreteStates.length === 0 || concreteStates.some((entry) => entry.archivedAt === null);
   }
-  const own = input.statesForThread.find((entry) => entry.workspaceId === input.workspaceId);
+  if (concreteStates.length === 0) {
+    if (input.statesLoaded === false) return true;
+    const defaultConcreteId = input.workspaces
+      ? resolveDefaultConcreteWorkspaceId(input.workspaces, input.defaultWorkspaceId)
+      : input.defaultWorkspaceId;
+    return input.workspaceId === defaultConcreteId;
+  }
+  const own = concreteStates.find((entry) => entry.workspaceId === input.workspaceId);
   return own !== undefined && own.archivedAt === null;
 }
 
@@ -503,19 +594,73 @@ export function resolveThreadVisibleWorkspaceIds(input: {
   readonly archivedAt?: string | null | undefined;
 }): ReadonlySet<T3WorkspaceProfileId> {
   const visible = new Set<T3WorkspaceProfileId>();
-  const activeIds = new Set(input.workspaces.map((ws) => ws.id));
-  if (input.statesForThread.length === 0) {
-    if ((input.archivedAt ?? null) === null && activeIds.has(input.defaultWorkspaceId)) {
-      visible.add(input.defaultWorkspaceId);
+  const concrete = getConcreteWorkspaceProfiles(input.workspaces);
+  const concreteIds = new Set(concrete.map((ws) => ws.id));
+  const defaultConcreteId = resolveDefaultConcreteWorkspaceId(concrete, input.defaultWorkspaceId);
+  const concreteStates = input.statesForThread.filter((entry) =>
+    concreteIds.has(entry.workspaceId),
+  );
+  if (concreteStates.length === 0) {
+    if ((input.archivedAt ?? null) === null && concreteIds.has(defaultConcreteId)) {
+      visible.add(defaultConcreteId);
     }
     return visible;
   }
-  for (const entry of input.statesForThread) {
-    if (activeIds.has(entry.workspaceId) && entry.archivedAt === null) {
+  for (const entry of concreteStates) {
+    if (entry.archivedAt === null) {
       visible.add(entry.workspaceId);
     }
   }
   return visible;
+}
+
+/**
+ * True when archiving this thread should be labeled `"Archive everywhere"` because it is still
+ * active/visible in at least one other concrete workspace (and not already globally settled).
+ */
+export function shouldLabelArchiveEverywhere(input: {
+  readonly activeWorkspaceId: T3WorkspaceProfileId;
+  readonly workspaces: ReadonlyArray<Pick<T3WorkspaceProfile, "id">>;
+  readonly defaultWorkspaceId: T3WorkspaceProfileId;
+  readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
+  readonly statesLoaded?: boolean | undefined;
+  readonly threadArchivedAt?: string | null | undefined;
+  readonly threadSettledOverride?: "settled" | "active" | null | undefined;
+}): boolean {
+  if (isEverythingWorkspaceId(input.activeWorkspaceId)) return false;
+  const concrete = getConcreteWorkspaceProfiles(input.workspaces);
+  if (concrete.length <= 1) return false;
+  if (input.statesLoaded === false) return false;
+  if ((input.threadArchivedAt ?? null) !== null) return false;
+  const concreteIds = new Set(concrete.map((ws) => ws.id));
+  const activeRows = input.statesForThread.filter(
+    (entry) => concreteIds.has(entry.workspaceId) && entry.archivedAt === null,
+  );
+  if (activeRows.length === 0) {
+    if (input.threadSettledOverride === "settled") return false;
+    const defaultConcreteId = resolveDefaultConcreteWorkspaceId(concrete, input.defaultWorkspaceId);
+    return defaultConcreteId !== input.activeWorkspaceId;
+  }
+  if (activeRows.every((row) => row.settledAt !== null)) return false;
+  return activeRows.some((row) => row.workspaceId !== input.activeWorkspaceId);
+}
+
+/** Counts unsettled non-archived threads owned by `workspaceId` across connected environments. */
+export function countUnsettledThreadsInWorkspace(input: {
+  readonly workspaceId: T3WorkspaceProfileId;
+  readonly statesByEnvironment: ReadonlyMap<EnvironmentId, EnvironmentWorkspaceThreadStates>;
+}): number {
+  if (isEverythingWorkspaceId(input.workspaceId)) return 0;
+  let count = 0;
+  for (const envStates of input.statesByEnvironment.values()) {
+    for (const entries of envStates.statesByThreadId.values()) {
+      const row = entries.find((entry) => entry.workspaceId === input.workspaceId);
+      if (row && row.archivedAt === null && row.settledAt === null) {
+        count += 1;
+      }
+    }
+  }
+  return count;
 }
 
 export function resolveThreadOwnerWorkspaceIds(input: {
@@ -536,21 +681,50 @@ export function resolveThreadOwnerWorkspaceIds(input: {
 }
 
 /**
+ * Resolves the concrete workspace with the latest non-null `lastSentAt` on this thread.
+ * Returns null if no concrete workspace has actually sent a message (never falls back to `seenAt`
+ * or `defaultWorkspaceId`).
+ */
+export function resolveThreadLatestSenderWorkspace(input: {
+  readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
+  readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
+}): { readonly id: T3WorkspaceProfileId; readonly name: string } | null {
+  const concreteById = new Map(
+    getConcreteWorkspaceProfiles(input.workspaces).map((ws) => [ws.id, ws] as const),
+  );
+  if (concreteById.size <= 1) return null;
+
+  let latestSender: ThreadWorkspaceStateEntry | null = null;
+  for (const entry of input.statesForThread) {
+    if (entry.lastSentAt === null) continue;
+    if (!concreteById.has(entry.workspaceId)) continue;
+    if (latestSender === null || entry.lastSentAt > latestSender.lastSentAt!) {
+      latestSender = entry;
+    }
+  }
+  if (latestSender === null) return null;
+  const ws = concreteById.get(latestSender.workspaceId);
+  return ws ? { id: ws.id, name: ws.name } : null;
+}
+
+/**
  * Resolves the originating/latest sender workspace for a thread (`lastSentAt` descending,
- * falling back to earliest `seenAt`, falling back to `defaultWorkspaceId` for legacy threads).
+ * falling back to earliest `seenAt`, falling back to the default concrete workspace for legacy threads).
  */
 export function resolveThreadOriginWorkspace(input: {
   readonly defaultWorkspaceId: T3WorkspaceProfileId;
   readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
   readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
 }): { readonly id: T3WorkspaceProfileId; readonly name: string } | null {
-  const workspaceById = new Map(input.workspaces.map((ws) => [ws.id, ws] as const));
+  const concrete = getConcreteWorkspaceProfiles(input.workspaces);
+  const workspaceById = new Map(concrete.map((ws) => [ws.id, ws] as const));
   const activeStates = input.statesForThread.filter((entry) =>
     workspaceById.has(entry.workspaceId),
   );
 
   if (activeStates.length === 0) {
-    const fallback = workspaceById.get(input.defaultWorkspaceId) ?? input.workspaces[0];
+    const defaultConcreteId = resolveDefaultConcreteWorkspaceId(concrete, input.defaultWorkspaceId);
+    const fallback = workspaceById.get(defaultConcreteId) ?? concrete[0];
     return fallback ? { id: fallback.id, name: fallback.name } : null;
   }
 
@@ -592,6 +766,9 @@ export function validateWorkspaceProfileName(
   const sanitized = sanitizeWorkspaceProfileName(name);
   if (sanitized.length === 0) return "required";
   const lower = sanitized.toLocaleLowerCase();
+  if (lower === EVERYTHING_WORKSPACE_PROFILE.name.toLocaleLowerCase()) {
+    return "duplicate";
+  }
   const duplicate = existingWorkspaces.some(
     (workspace) =>
       workspace.id !== editingWorkspaceId && workspace.name.trim().toLocaleLowerCase() === lower,
@@ -599,7 +776,7 @@ export function validateWorkspaceProfileName(
   return duplicate ? "duplicate" : null;
 }
 
-/** Guards against deleting the last remaining workspace or a default workspace assigned to any environment. */
+/** Guards against deleting the built-in Everything workspace, the last concrete workspace, or a protected default. */
 export function canDeleteWorkspaceProfile(input: {
   readonly workspaceId: T3WorkspaceProfileId;
   readonly workspaces: ReadonlyArray<Pick<T3WorkspaceProfile, "id">>;
@@ -608,8 +785,10 @@ export function canDeleteWorkspaceProfile(input: {
     | ReadonlyArray<T3WorkspaceProfileId>
     | undefined;
 }): boolean {
-  if (input.workspaces.length <= 1) return false;
-  if (!input.workspaces.some((workspace) => workspace.id === input.workspaceId)) return false;
+  if (isEverythingWorkspaceId(input.workspaceId)) return false;
+  const concrete = getConcreteWorkspaceProfiles(input.workspaces);
+  if (concrete.length <= 1) return false;
+  if (!concrete.some((workspace) => workspace.id === input.workspaceId)) return false;
   if (input.defaultWorkspaceIds !== undefined) {
     const blocked =
       input.defaultWorkspaceIds instanceof Set
@@ -629,8 +808,8 @@ export interface ThreadWorkspaceVisibilityEntry {
 }
 
 /**
- * Builds the workspace visibility entries for a thread's "Show in workspace" menu.
- * Returns an empty array when only one workspace exists.
+ * Builds the concrete workspace visibility entries for a thread's "Show in workspace" menu.
+ * Returns an empty array when only one concrete workspace exists.
  */
 export function buildThreadWorkspaceVisibilityEntries(input: {
   readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
@@ -638,10 +817,11 @@ export function buildThreadWorkspaceVisibilityEntries(input: {
   readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
   readonly archivedAt?: string | null | undefined;
 }): ReadonlyArray<ThreadWorkspaceVisibilityEntry> {
-  if (input.workspaces.length <= 1) return [];
+  const concrete = getConcreteWorkspaceProfiles(input.workspaces);
+  if (concrete.length <= 1) return [];
   const visibleIds = resolveThreadVisibleWorkspaceIds(input);
   const visibleCount = visibleIds.size;
-  return input.workspaces.map((workspace) => {
+  return concrete.map((workspace) => {
     const visible = visibleIds.has(workspace.id);
     return {
       id: workspace.id,
@@ -653,28 +833,27 @@ export function buildThreadWorkspaceVisibilityEntries(input: {
 }
 
 /**
- * Resolves the compact `"Sent from <Name>"` badge for a thread list row or search result.
- * Shows only when multiple workspaces exist and either the thread originated in another workspace
- * or (during search) is not visible in the active workspace.
+ * Resolves the `"Sent from <Name>"` sidebar/thread-list row status label.
+ * Shows ONLY when multiple concrete workspaces exist AND another concrete workspace
+ * (`id !== activeWorkspaceId`) actually sent a message (`lastSentAt !== null`, latest sender).
+ * Never shows for the active workspace and never falls back to `seenAt` or `defaultWorkspaceId`.
  */
 export function resolveThreadRowSentFromLabel(
   input: {
-    readonly hasMultipleWorkspaces: boolean;
+    readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
     readonly activeWorkspaceId: T3WorkspaceProfileId;
-    readonly originWorkspace: {
-      readonly id: T3WorkspaceProfileId;
-      readonly name: string;
-    } | null;
-    readonly isVisibleInActiveWorkspace: boolean;
-    readonly searching: boolean;
+    readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
   },
   resolve: M = mSource,
 ): string | null {
-  if (!input.hasMultipleWorkspaces || !input.originWorkspace) return null;
-  const shouldShow = input.searching
-    ? !input.isVisibleInActiveWorkspace || input.originWorkspace.id !== input.activeWorkspaceId
-    : input.originWorkspace.id !== input.activeWorkspaceId;
-  return shouldShow ? formatSentFromWorkspaceLabel(input.originWorkspace.name, resolve) : null;
+  if (getConcreteWorkspaceProfiles(input.workspaces).length <= 1) return null;
+  const latestSender = resolveThreadLatestSenderWorkspace({
+    workspaces: input.workspaces,
+    statesForThread: input.statesForThread,
+  });
+  if (latestSender === null) return null;
+  if (latestSender.id === input.activeWorkspaceId) return null;
+  return formatSentFromWorkspaceLabel(latestSender.name, resolve);
 }
 
 export function resolveOtherOwnerWorkspaceNames(input: {
@@ -730,30 +909,113 @@ export interface ProjectableWorkspaceThreadShell {
 }
 
 /**
- * Projects a thread shell for the active workspace profile.
- * Non-member threads project as archived (not settled), while member threads reflect that workspace's own state.
+ * Projects a thread shell for the active workspace profile on workspace-aware clients.
+ * Non-member and partially-settled threads stay unarchived (`archivedAt: null`) so they render in
+ * the `"Other Workspaces"` shelf instead of being hidden as archived.
  */
 export function projectThreadShellForWorkspace<T extends ProjectableWorkspaceThreadShell>(
   thread: T,
   input: {
     readonly activeWorkspace: T3WorkspaceProfile;
+    readonly workspaces?: ReadonlyArray<Pick<T3WorkspaceProfile, "id">> | undefined;
     readonly defaultWorkspaceId: T3WorkspaceProfileId;
     readonly statesForThread: ReadonlyArray<ThreadWorkspaceStateEntry>;
+    readonly statesLoaded?: boolean | undefined;
   },
 ): T {
   const { activeWorkspace, defaultWorkspaceId, statesForThread } = input;
+  const workspaces = input.workspaces ?? [activeWorkspace];
   const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+  const placement = resolveThreadWorkspacePlacement({
+    activeWorkspaceId: activeWorkspace.id,
+    workspaces,
+    defaultWorkspaceId,
+    statesForThread,
+    statesLoaded: input.statesLoaded,
+    threadArchivedAt: thread.archivedAt,
+    threadSettledOverride: thread.settledOverride,
+  });
 
-  if (statesForThread.length === 0) {
-    if (activeWorkspace.id !== defaultWorkspaceId) {
-      return {
-        ...thread,
-        archivedAt: thread.archivedAt ?? thread.updatedAt,
-        pinnedAt: null,
-        pinOrderKey: null,
-        group: null,
-      };
+  const concreteIds = new Set(getConcreteWorkspaceProfiles(workspaces).map((ws) => ws.id));
+  const concreteStates = statesForThread.filter((entry) => concreteIds.has(entry.workspaceId));
+  const memberRows = concreteStates.filter((entry) => entry.archivedAt === null);
+
+  if (placement === "archived") {
+    const latestArchivedAt = concreteStates.reduce<string | null>(
+      (latest, entry) =>
+        entry.archivedAt !== null && (latest === null || entry.archivedAt > latest)
+          ? entry.archivedAt
+          : latest,
+      null,
+    );
+    return {
+      ...thread,
+      archivedAt: thread.archivedAt ?? latestArchivedAt ?? thread.updatedAt,
+      pinnedAt: null,
+      pinOrderKey: null,
+      group: null,
+    };
+  }
+
+  if (placement === "otherWorkspaces") {
+    const globallySettled =
+      memberRows.length > 0
+        ? memberRows.every((row) => row.settledAt !== null)
+        : thread.settledOverride === "settled";
+    const latestSettledAt = globallySettled
+      ? memberRows.reduce<string | null>(
+          (latest, entry) =>
+            entry.settledAt !== null && (latest === null || entry.settledAt > latest)
+              ? entry.settledAt
+              : latest,
+          null,
+        )
+      : null;
+    return {
+      ...thread,
+      archivedAt: null,
+      settledOverride: globallySettled ? "settled" : null,
+      settledAt: globallySettled ? (latestSettledAt ?? thread.settledAt) : null,
+      pinnedAt: null,
+      pinOrderKey: null,
+      group: null,
+    };
+  }
+
+  if (isEverythingWorkspaceId(activeWorkspace.id)) {
+    const isSettled = placement === "settled";
+    const latestSettledAt = isSettled
+      ? memberRows.reduce<string | null>(
+          (latest, entry) =>
+            entry.settledAt !== null && (latest === null || entry.settledAt > latest)
+              ? entry.settledAt
+              : latest,
+          null,
+        )
+      : null;
+    let pinnedAt: string | null = thread.pinnedAt ?? null;
+    if (activeWorkspace.defaultViewPinnedThreadKeys !== undefined) {
+      pinnedAt = activeWorkspace.defaultViewPinnedThreadKeys.includes(key)
+        ? (pinnedAt ?? thread.updatedAt)
+        : null;
     }
+    let group = thread.group ?? null;
+    if (activeWorkspace.defaultViewGroups !== undefined) {
+      group = activeWorkspace.defaultViewGroups[key] ?? null;
+    }
+    return {
+      ...thread,
+      settledOverride: isSettled ? "settled" : null,
+      settledAt: isSettled ? (latestSettledAt ?? thread.settledAt) : null,
+      archivedAt: null,
+      pinnedAt: isSettled ? null : pinnedAt,
+      pinOrderKey: !isSettled && pinnedAt !== null ? (thread.pinOrderKey ?? null) : null,
+      group,
+    };
+  }
+
+  const ownState = memberRows.find((entry) => entry.workspaceId === activeWorkspace.id);
+  if (!ownState) {
     const pinnedKeys = activeWorkspace.defaultViewPinnedThreadKeys;
     const defaultGroups = activeWorkspace.defaultViewGroups;
     if (pinnedKeys === undefined && defaultGroups === undefined) {
@@ -773,24 +1035,9 @@ export function projectThreadShellForWorkspace<T extends ProjectableWorkspaceThr
     };
   }
 
-  const ownState = statesForThread.find((entry) => entry.workspaceId === activeWorkspace.id);
-  if (!ownState) {
-    const earliestSeenAt = statesForThread.reduce<string>(
-      (earliest, entry) => (entry.seenAt < earliest ? entry.seenAt : earliest),
-      statesForThread[0]!.seenAt,
-    );
-    return {
-      ...thread,
-      archivedAt: thread.archivedAt ?? earliestSeenAt ?? thread.updatedAt,
-      pinnedAt: null,
-      pinOrderKey: null,
-      group: null,
-    };
-  }
-
-  const isSettled = ownState.settledAt !== null;
-  let pinnedAt: string | null = ownState.pinnedAt;
-  if (activeWorkspace.defaultViewPinnedThreadKeys !== undefined) {
+  const isSettled = placement === "settled";
+  let pinnedAt: string | null = isSettled ? null : ownState.pinnedAt;
+  if (!isSettled && activeWorkspace.defaultViewPinnedThreadKeys !== undefined) {
     pinnedAt = activeWorkspace.defaultViewPinnedThreadKeys.includes(key)
       ? (pinnedAt ?? thread.pinnedAt ?? thread.updatedAt)
       : null;
@@ -803,8 +1050,8 @@ export function projectThreadShellForWorkspace<T extends ProjectableWorkspaceThr
   return {
     ...thread,
     settledOverride: isSettled ? "settled" : null,
-    settledAt: ownState.settledAt,
-    archivedAt: ownState.archivedAt,
+    settledAt: isSettled ? (ownState.settledAt ?? thread.settledAt) : null,
+    archivedAt: null,
     pinnedAt,
     pinOrderKey: pinnedAt !== null ? (thread.pinOrderKey ?? null) : null,
     group,
@@ -981,11 +1228,25 @@ export function applyWorkspaceThreadStateStreamEvent(
 export function createWorkspaceProfileEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
 ) {
-  const statesSubscription = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+  const statesSubscription = createEnvironmentSubscriptionAtomFamily(runtime, {
     label: "environment-data:subscriptions:workspace-profiles:thread-states",
-    tag: WS_METHODS.workspaceProfilesSubscribeThreadStates,
-    transform: (stream) =>
-      stream.pipe(
+    subscribe: () =>
+      subscribe(
+        WS_METHODS.workspaceProfilesSubscribeThreadStates,
+        {},
+        {
+          onDefect: (cause) =>
+            Effect.logWarning(
+              "Workspace thread states subscription hit a defect; waiting for reconnect.",
+              { cause: Cause.pretty(cause) },
+            ),
+          onExpectedFailure: (cause) =>
+            Effect.logWarning("Workspace thread states subscription failed; retrying.", {
+              cause: Cause.pretty(cause),
+            }),
+          retryExpectedFailureAfter: Duration.seconds(2),
+        },
+      ).pipe(
         Stream.scan(
           () => EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
           applyWorkspaceThreadStateStreamEvent,

@@ -3,6 +3,8 @@ import {
   AuthSettingsWriteScope,
   DEFAULT_WORKSPACE_PROFILE,
   DEFAULT_WORKSPACE_PROFILE_ID,
+  getConcreteWorkspaceProfiles,
+  isEverythingWorkspaceId,
   normalizeWorkspaceProfiles,
   resolveWorkspaceProfile,
   type EnvironmentId,
@@ -15,6 +17,7 @@ import {
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
+  buildThreadWorkspaceVisibilityEntries,
   buildWorkspaceSettingsPatchForEnvironment,
   createWorkspaceProfileEnvironmentAtoms,
   createWorkspaceProfilesConvergenceController,
@@ -23,7 +26,7 @@ import {
   registerActiveWorkspaceIdResolver,
   resolveActiveWorkspaceForEnvironment,
   resolveConvergedWorkspacesState,
-  resolveThreadVisibleWorkspaceIds,
+  shouldLabelArchiveEverywhere,
   type EnvironmentWorkspaceThreadStates,
   type WorkspaceSyncEnvironmentTarget,
   type WorkspaceSyncSource,
@@ -431,8 +434,8 @@ export interface ThreadWorkspaceMenuEntry {
 }
 
 /**
- * Reads the workspace visibility entries for the "Show in workspace" thread context menu.
- * Returns an empty array when only a single workspace exists.
+ * Reads the concrete workspace visibility entries for the "Show in workspace" thread context menu.
+ * Returns an empty array when only a single concrete workspace exists.
  */
 export function readThreadWorkspaceMenuEntries(
   threadRef: ScopedThreadRef,
@@ -448,20 +451,47 @@ export function readThreadWorkspaceMenuEntries(
       : (serverConfig?.settings.workspaces ?? [DEFAULT_WORKSPACE_PROFILE]),
     serverConfig?.settings.defaultWorkspaceId ?? DEFAULT_WORKSPACE_PROFILE_ID,
   );
-  if (normalized.workspaces.length <= 1) return [];
   const statesForEnv = readEnvironmentWorkspaceThreadStates(threadRef.environmentId);
   const statesForThread = statesForEnv.statesByThreadId.get(threadRef.threadId) ?? [];
-  const visibleIds = resolveThreadVisibleWorkspaceIds({
+  return buildThreadWorkspaceVisibilityEntries({
     workspaces: normalized.workspaces,
     defaultWorkspaceId: normalized.defaultWorkspaceId,
     statesForThread,
     archivedAt: archivedAt ?? null,
   });
-  return normalized.workspaces.map((workspace) => ({
-    id: workspace.id,
-    name: workspace.name,
-    visible: visibleIds.has(workspace.id),
-  }));
+}
+
+/**
+ * True when archiving this thread should display `"Archive everywhere"` because it is still active
+ * in at least one other concrete workspace.
+ */
+export function readShouldLabelArchiveEverywhere(
+  threadRef: ScopedThreadRef,
+  archivedAt?: string | null,
+  settledOverride?: "settled" | "active" | null,
+): boolean {
+  const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+  const serverConfig = appAtomRegistry
+    .get(environmentServerConfigsAtom)
+    .get(threadRef.environmentId);
+  const normalized = normalizeWorkspaceProfiles(
+    synced.workspaces.length > 0
+      ? synced.workspaces
+      : (serverConfig?.settings.workspaces ?? [DEFAULT_WORKSPACE_PROFILE]),
+    serverConfig?.settings.defaultWorkspaceId ?? DEFAULT_WORKSPACE_PROFILE_ID,
+  );
+  const activeWorkspace = readActiveWorkspaceForEnvironment(threadRef.environmentId);
+  const statesForEnv = readEnvironmentWorkspaceThreadStates(threadRef.environmentId);
+  const statesForThread = statesForEnv.statesByThreadId.get(threadRef.threadId) ?? [];
+  return shouldLabelArchiveEverywhere({
+    activeWorkspaceId: activeWorkspace.id,
+    workspaces: normalized.workspaces,
+    defaultWorkspaceId: normalized.defaultWorkspaceId,
+    statesForThread,
+    statesLoaded: statesForEnv.loaded,
+    threadArchivedAt: archivedAt ?? null,
+    threadSettledOverride: settledOverride ?? null,
+  });
 }
 
 export function setThreadWorkspaceVisibilityImperative(
@@ -493,9 +523,6 @@ registerActiveWorkspaceIdResolver((environmentId) => {
       ? synced.workspaces
       : (config?.settings.workspaces ?? [DEFAULT_WORKSPACE_PROFILE]);
   const defaultWorkspaceId = config?.settings.defaultWorkspaceId ?? synced.defaultWorkspaceId;
-  if (workspaces.length <= 1) {
-    return defaultWorkspaceId;
-  }
   const clientSettings = getClientSettings();
   const sessionWorkspaceId =
     appAtomRegistry.get(environmentSession.sessionStateValueAtom(environmentId))
@@ -504,5 +531,12 @@ registerActiveWorkspaceIdResolver((environmentId) => {
     clientSettings.activeWorkspaceId ??
     clientSettings.activeWorkspaceIdByEnvironment[environmentId] ??
     sessionWorkspaceId;
+  if (
+    getConcreteWorkspaceProfiles(workspaces).length <= 1 &&
+    !isEverythingWorkspaceId(preferred) &&
+    !isEverythingWorkspaceId(defaultWorkspaceId)
+  ) {
+    return defaultWorkspaceId;
+  }
   return resolveWorkspaceProfile(workspaces, preferred, defaultWorkspaceId).id;
 });

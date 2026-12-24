@@ -1665,6 +1665,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     <PendingSyncLabel />
   ) : topStatus ? (
     <ThreadTopStatusLabel topStatus={topStatus} status={status} thread={thread} />
+  ) : props.sentFromLabel ? (
+    <span
+      data-testid="sidebar-thread-sent-from-badge"
+      className="truncate text-xs text-muted-foreground"
+    >
+      {props.sentFromLabel}
+    </span>
   ) : null;
   const itemNode = (token: SidebarRowToken): ReactNode => {
     switch (token.id) {
@@ -2084,6 +2091,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       <TopStatusIcon icon={topStatus.icon} />
                       {outline ? null : topStatus.label}
                     </span>
+                  ) : props.sentFromLabel && !outline ? (
+                    <span
+                      data-testid="sidebar-thread-sent-from-badge"
+                      className="truncate text-xs text-muted-foreground"
+                    >
+                      {props.sentFromLabel}
+                    </span>
                   ) : outline ? null : (
                     <span className="text-xs">
                       <RelativeTimeLabel
@@ -2254,14 +2268,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               {/* Left of the status slot, the pin would slide when hover swaps the
                   label for the wider row controls. */}
               {pinIndicator}
-              {props.sentFromLabel ? (
-                <span
-                  data-testid="sidebar-thread-sent-from-badge"
-                  className="shrink-0 rounded-full border border-border/70 bg-muted/60 px-1.5 py-0.5 text-3xs font-medium leading-none text-muted-foreground"
-                >
-                  {props.sentFromLabel}
-                </span>
-              ) : null}
               {hostPressureIcon}
               {renderLine("top", topTokens.slice(leadingTopTokens))}
             </div>

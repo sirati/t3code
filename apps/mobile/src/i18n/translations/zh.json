@@ -11589,6 +11589,28 @@
   "cb0d9494d5cc454a": "无法删除工作区",
   "d6bf5f7099281e28": "无法更新默认工作区",
   "953a39483d2b1317": "创建工作区",
+  "928c33c3b635b701": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " unsettled thread"],
+        "other": [["count"], " unsettled threads"]
+      }
+    ]
+  ],
+  "ad312e97c0b7a734": ["Delete “", ["name"], "”?"],
+  "4d49b1f58b00224f": [
+    "Choose what to do with ",
+    ["countLabel"],
+    " in this workspace before deleting it."
+  ],
+  "f3d4f61e5ec1d31f": ["Move all unsettled threads to ", ["name"]],
+  "841d364e7142f965": "Keeps them active in the default workspace.",
+  "09dd1db0fdb16cb2": "Move to a different workspace",
+  "16672977a31f97ca": "Move all unsettled threads into another workspace.",
+  "d73fe8d7462199e3": "Settle everything",
+  "6a9fe036c4edbf60": "Settles them for this workspace, and only marks a thread globally settled if no other workspace still has it active.",
   "8d19ef8795c8bf79": "此环境中的每个工作区都拥有独立的会话视图、置顶项、分组和收件箱可见性。",
   "1329b6ce9097ea24": "是，包含现有会话",
   "7dd47007d9989977": "现有活跃会话将保持活跃，已完成的会话将保持已完成状态。",
@@ -11596,6 +11618,7 @@
   "44f6caefe9f6f960": "从空白开始，仅显示在此工作区中新建的会话。旧会话仍可搜索。",
   "3619518d439b259d": "例如：工作、个人",
   "e9ad45543ac9b906": "当前活动工作区仅适用于此设备。工作区配置会在已连接的环境间同步。",
+  "cd726016f1362d1f": "Built-in",
   "0325345a208bc875": "当前",
   "12ba7656499a5d7b": ["重命名 ", ["name"]],
   "d810ec7c6078968a": ["删除 ", ["name"]],
@@ -12116,6 +12139,8 @@
   "95954cda3130bded": "发送审批反馈时请不要带附件或额外上下文。",
   "3dc87739c7bec663": "无法编辑消息",
   "2d70e3b344c65591": "无法显示对话",
+  "77d747adec231522": "This thread is in another workspace.",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "3931dd33281646aa": "正在启动任务…",
   "1e4799a24780496c": "复制提示词链接",
   "c8b554791f39f200": [["title"], " ", ["before"], " → ", ["after"], " token"],
@@ -12203,6 +12228,7 @@
   "004a7c346792b455": ["无法连接到 ", ["environment"]],
   "b0ef7fe4b1bf4c1d": "连接成功后将打开该会话。",
   "4f612bf1873cfdc6": "正在重试…",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "4e7c2a355bae7758": [["title"], " 的子智能体"],
   "6dc6e15aee107fc5": ["来自 ", ["origin"]],
   "41205c2f80ac7c09": "无法继续会话",
@@ -12356,6 +12382,19 @@
   ],
   "212c7a5ff1b4dcb4": "折叠已搞定的会话。",
   "09c38219cc596953": "展开已搞定的会话。",
+  "ef82a49623c60123": "Other Workspaces",
+  "64fa4cfbb6ba87c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " thread in other workspaces"],
+        "other": [["count"], " threads in other workspaces"]
+      }
+    ]
+  ],
+  "3b1154554b8212b4": "Collapses threads from other workspaces.",
+  "d3e075a2ece07833": "Expands threads from other workspaces.",
   "e6998174694df4fb": "Not Settled",
   "0403a897ad6aad35": [
     [
@@ -12399,7 +12438,9 @@
     ]
   ],
   "44cce1ae2a0c6181": "整理会话…",
+  "58a7bd2e654ce08f": "Archive everywhere",
   "76381aba1fa60acd": "请尝试重新复制此会话。",
+  "ddf8d04593735d6e": ["Archive ", ["title"], " everywhere"],
   "3f2c947ba5cd21d9": "打开会话。向左滑动可归档。",
   "efa198520bc8e843": "打开会话。向左滑动可执行归档和稍后处理操作。",
   "5d62b7e79f946033": "打开会话。向左滑动可唤醒。",

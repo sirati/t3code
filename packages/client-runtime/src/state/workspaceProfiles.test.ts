@@ -1,20 +1,37 @@
 import {
   DEFAULT_WORKSPACE_PROFILE,
   DEFAULT_WORKSPACE_PROFILE_ID,
+  EVERYTHING_WORKSPACE_PROFILE,
+  EVERYTHING_WORKSPACE_PROFILE_ID,
   EnvironmentId,
   IsoDateTime,
   ThreadId,
   normalizeThreadViews,
+  WS_METHODS,
   type T3WorkspaceProfile,
   type ThreadView,
   type ThreadWorkspaceStateEntry,
+  type WorkspaceThreadStateStreamEvent,
 } from "@t3tools/contracts";
+import { it as effectIt } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { describe, expect, it } from "vite-plus/test";
+import * as EnvironmentRegistry from "../connection/registry.ts";
+import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
   applyWorkspaceThreadStateStreamEvent,
   buildThreadWorkspaceVisibilityEntries,
   canDeleteWorkspaceProfile,
+  countUnsettledThreadsInWorkspace,
+  createWorkspaceProfileEnvironmentAtoms,
   createWorkspaceProfilesConvergenceController,
   formatSentFromWorkspaceLabel,
   isStaleSettledThread,
@@ -29,6 +46,8 @@ import {
   resolveThreadOriginWorkspace,
   resolveThreadRowSentFromLabel,
   resolveThreadVisibleWorkspaceIds,
+  resolveThreadWorkspacePlacement,
+  shouldLabelArchiveEverywhere,
   updateWorkspaceProfileInSettings,
   validateWorkspaceProfileName,
   type ProjectableWorkspaceThreadShell,
@@ -89,8 +108,9 @@ const makeShell = (id: ThreadId): ProjectableWorkspaceThreadShell => ({
 });
 
 describe("workspaceProfiles client-runtime state", () => {
-  it("projects non-member threads as archived (not settled) and isolates per-workspace pins, groups, and settled states", () => {
-    const states: ThreadWorkspaceStateEntry[] = [
+  it("enforces Settled vs Other Workspaces state machine and isolates per-workspace pins and groups", () => {
+    const workspaces = [PERSONAL, WORK, EVERYTHING_WORKSPACE_PROFILE];
+    const partiallySettledStates: ThreadWorkspaceStateEntry[] = [
       {
         threadId: THREAD_1,
         workspaceId: "personal",
@@ -113,27 +133,87 @@ describe("workspaceProfiles client-runtime state", () => {
       },
     ];
 
+    // Personal still has THREAD_1 unsettled -> active in Personal, Other Workspaces in Work (NOT Settled yet!).
+    expect(
+      resolveThreadWorkspacePlacement({
+        activeWorkspaceId: "personal",
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: partiallySettledStates,
+        statesLoaded: true,
+      }),
+    ).toBe("active");
+    expect(
+      resolveThreadWorkspacePlacement({
+        activeWorkspaceId: "work",
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: partiallySettledStates,
+        statesLoaded: true,
+      }),
+    ).toBe("otherWorkspaces");
+    expect(
+      resolveThreadWorkspacePlacement({
+        activeWorkspaceId: EVERYTHING_WORKSPACE_PROFILE_ID,
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: partiallySettledStates,
+        statesLoaded: true,
+      }),
+    ).toBe("active");
+
     const forPersonal = projectThreadShellForWorkspace(makeShell(THREAD_1), {
       activeWorkspace: PERSONAL,
+      workspaces,
       defaultWorkspaceId: "personal",
-      statesForThread: states,
+      statesForThread: partiallySettledStates,
+      statesLoaded: true,
     });
     expect(forPersonal.settledOverride).toBeNull();
     expect(forPersonal.archivedAt).toBeNull();
     expect(forPersonal.pinnedAt).not.toBeNull();
     expect(forPersonal.group?.name).toBe("Personal Group");
 
+    // In Work, THREAD_1 is in Other Workspaces (unarchived, not globally settled yet, pins/groups cleared).
     const forWork = projectThreadShellForWorkspace(makeShell(THREAD_1), {
       activeWorkspace: WORK,
+      workspaces,
       defaultWorkspaceId: "personal",
-      statesForThread: states,
+      statesForThread: partiallySettledStates,
+      statesLoaded: true,
     });
-    expect(forWork.settledOverride).toBe("settled");
+    expect(forWork.settledOverride).toBeNull();
     expect(forWork.archivedAt).toBeNull();
     expect(forWork.pinnedAt).toBeNull();
     expect(forWork.group).toBeNull();
 
-    // Thread owned exclusively by Work projects as ARCHIVED (not settled) when viewed from Personal.
+    // Once Personal (the last unsettled workspace) settles THREAD_1 -> globally settled in both Personal, Work, and Everything!
+    const fullySettledStates: ThreadWorkspaceStateEntry[] = [
+      { ...partiallySettledStates[0]!, settledAt: IsoDateTime.make("2026-04-10T11:30:00.000Z") },
+      partiallySettledStates[1]!,
+    ];
+    for (const activeId of ["personal", "work", EVERYTHING_WORKSPACE_PROFILE_ID]) {
+      expect(
+        resolveThreadWorkspacePlacement({
+          activeWorkspaceId: activeId,
+          workspaces,
+          defaultWorkspaceId: "personal",
+          statesForThread: fullySettledStates,
+          statesLoaded: true,
+        }),
+      ).toBe("settled");
+    }
+    const settledInWork = projectThreadShellForWorkspace(makeShell(THREAD_1), {
+      activeWorkspace: WORK,
+      workspaces,
+      defaultWorkspaceId: "personal",
+      statesForThread: fullySettledStates,
+      statesLoaded: true,
+    });
+    expect(settledInWork.settledOverride).toBe("settled");
+    expect(settledInWork.archivedAt).toBeNull();
+
+    // Thread owned exclusively by Work goes to Other Workspaces (not archived) for workspace-aware clients.
     const workOnlyStates: ThreadWorkspaceStateEntry[] = [
       {
         threadId: THREAD_2,
@@ -160,13 +240,35 @@ describe("workspaceProfiles client-runtime state", () => {
         statesForThread: workOnlyStates,
       }),
     ).toBe(false);
+    expect(
+      resolveThreadWorkspacePlacement({
+        activeWorkspaceId: "personal",
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: workOnlyStates,
+        statesLoaded: true,
+      }),
+    ).toBe("otherWorkspaces");
+
+    // Never falsely hide threads when workspace states have not finished loading yet.
+    expect(
+      resolveThreadWorkspacePlacement({
+        activeWorkspaceId: "work",
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: [],
+        statesLoaded: false,
+      }),
+    ).toBe("active");
 
     const workThreadForPersonal = projectThreadShellForWorkspace(makeShell(THREAD_2), {
       activeWorkspace: PERSONAL,
+      workspaces,
       defaultWorkspaceId: "personal",
       statesForThread: workOnlyStates,
+      statesLoaded: true,
     });
-    expect(workThreadForPersonal.archivedAt).toBe("2026-04-10T12:00:00.000Z");
+    expect(workThreadForPersonal.archivedAt).toBeNull();
     expect(workThreadForPersonal.settledOverride).toBeNull();
     expect(workThreadForPersonal.pinnedAt).toBeNull();
     expect(workThreadForPersonal.group).toBeNull();
@@ -412,9 +514,13 @@ describe("workspaceProfiles client-runtime state", () => {
 
     // Papa's newer state wins and replicates ONLY to lagging writable env (local), not papa or readonly.
     expect(converged.workspacesUpdatedAt).toBe("2026-04-15T12:05:00.000Z");
-    expect(converged.workspaces.map((w) => w.id)).toEqual(["personal", "work"]);
+    expect(converged.workspaces.map((w) => w.id)).toEqual(["personal", "work", "everything"]);
     expect(writes.map((w) => w.environmentId)).toEqual([LOCAL_ENV]);
-    expect(writes[0]?.patch.workspaces?.map((w) => w.id)).toEqual(["personal", "work"]);
+    expect(writes[0]?.patch.workspaces?.map((w) => w.id)).toEqual([
+      "personal",
+      "work",
+      "everything",
+    ]);
     expect(writes[0]?.patch.workspacesUpdatedAt).toBe("2026-04-15T12:05:00.000Z");
     // Local's old default ("default") was removed, so it falls back to the first surviving workspace ("personal")
     // and syncs local's top-level vanilla threadViews from "personal".
@@ -495,49 +601,58 @@ describe("workspaceProfiles client-runtime state", () => {
         },
       },
     ]);
-    expect(bootstrap.workspaces.map((w) => w.id)).toEqual(["personal", "work"]);
+    expect(bootstrap.workspaces.map((w) => w.id)).toEqual(["personal", "work", "everything"]);
     controller.dispose();
   });
 
-  it("validates workspace names, guards default/last workspace deletion, and builds thread visibility & Sent from badges", () => {
-    expect(validateWorkspaceProfileName("   ", [PERSONAL, WORK])).toBe("required");
-    expect(validateWorkspaceProfileName("work", [PERSONAL, WORK])).toBe("duplicate");
-    expect(validateWorkspaceProfileName("WORK", [PERSONAL, WORK], "work")).toBeNull();
-    expect(validateWorkspaceProfileName("Side Projects", [PERSONAL, WORK])).toBeNull();
+  it("validates workspace names, guards built-in Everything / default / last concrete deletion, and enforces strict Sent from & Archive everywhere rules", () => {
+    const workspaces = [PERSONAL, WORK, EVERYTHING_WORKSPACE_PROFILE];
+    expect(validateWorkspaceProfileName("   ", workspaces)).toBe("required");
+    expect(validateWorkspaceProfileName("work", workspaces)).toBe("duplicate");
+    expect(validateWorkspaceProfileName("Everything", workspaces)).toBe("duplicate");
+    expect(validateWorkspaceProfileName("WORK", workspaces, "work")).toBeNull();
+    expect(validateWorkspaceProfileName("Side Projects", workspaces)).toBeNull();
 
-    // Sole workspace cannot be deleted; default workspaces cannot be deleted; non-default can.
+    // Sole concrete workspace (+ Everything) cannot be deleted; Everything cannot be deleted; defaults cannot be deleted; non-default concrete can.
     expect(
       canDeleteWorkspaceProfile({
         workspaceId: "personal",
-        workspaces: [PERSONAL],
+        workspaces: [PERSONAL, EVERYTHING_WORKSPACE_PROFILE],
+        defaultWorkspaceIds: new Set(["personal"]),
+      }),
+    ).toBe(false);
+    expect(
+      canDeleteWorkspaceProfile({
+        workspaceId: EVERYTHING_WORKSPACE_PROFILE_ID,
+        workspaces,
         defaultWorkspaceIds: new Set(["personal"]),
       }),
     ).toBe(false);
     expect(
       canDeleteWorkspaceProfile({
         workspaceId: "personal",
-        workspaces: [PERSONAL, WORK],
+        workspaces,
         defaultWorkspaceIds: new Set(["personal"]),
       }),
     ).toBe(false);
     expect(
       canDeleteWorkspaceProfile({
         workspaceId: "work",
-        workspaces: [PERSONAL, WORK],
+        workspaces,
         defaultWorkspaceIds: new Set(["personal"]),
       }),
     ).toBe(true);
 
-    // Visibility entries return empty for 1 workspace, disable the sole visible workspace when >1 exist.
+    // Visibility entries exclude built-in Everything and return empty for 1 concrete workspace.
     expect(
       buildThreadWorkspaceVisibilityEntries({
-        workspaces: [PERSONAL],
+        workspaces: [PERSONAL, EVERYTHING_WORKSPACE_PROFILE],
         defaultWorkspaceId: "personal",
         statesForThread: [],
       }),
     ).toEqual([]);
     const singleVisible = buildThreadWorkspaceVisibilityEntries({
-      workspaces: [PERSONAL, WORK],
+      workspaces,
       defaultWorkspaceId: "personal",
       statesForThread: [
         {
@@ -557,75 +672,164 @@ describe("workspaceProfiles client-runtime state", () => {
       { id: "work", name: "Work", visible: false, disabled: false },
     ]);
 
+    const bothVisibleStates: ThreadWorkspaceStateEntry[] = [
+      {
+        threadId: THREAD_1,
+        workspaceId: "personal",
+        seenAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
+        lastSentAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
+        settledAt: null,
+        archivedAt: null,
+        pinnedAt: null,
+        group: null,
+      },
+      {
+        threadId: THREAD_1,
+        workspaceId: "work",
+        seenAt: IsoDateTime.make("2026-04-10T09:00:00.000Z"),
+        lastSentAt: null,
+        settledAt: null,
+        archivedAt: null,
+        pinnedAt: null,
+        group: null,
+      },
+    ];
     const bothVisible = buildThreadWorkspaceVisibilityEntries({
-      workspaces: [PERSONAL, WORK],
+      workspaces,
       defaultWorkspaceId: "personal",
-      statesForThread: [
-        {
-          threadId: THREAD_1,
-          workspaceId: "personal",
-          seenAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
-          lastSentAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
-          settledAt: null,
-          archivedAt: null,
-          pinnedAt: null,
-          group: null,
-        },
-        {
-          threadId: THREAD_1,
-          workspaceId: "work",
-          seenAt: IsoDateTime.make("2026-04-10T09:00:00.000Z"),
-          lastSentAt: null,
-          settledAt: null,
-          archivedAt: null,
-          pinnedAt: null,
-          group: null,
-        },
-      ],
+      statesForThread: bothVisibleStates,
     });
     expect(bothVisible).toEqual([
       { id: "personal", name: "Personal", visible: true, disabled: false },
       { id: "work", name: "Work", visible: true, disabled: false },
     ]);
 
-    // Sent from <Name> row badge rules.
+    // Archive everywhere label rules.
     expect(
-      resolveThreadRowSentFromLabel({
-        hasMultipleWorkspaces: false,
+      shouldLabelArchiveEverywhere({
         activeWorkspaceId: "personal",
-        originWorkspace: { id: "work", name: "Work" },
-        isVisibleInActiveWorkspace: true,
-        searching: false,
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: [bothVisibleStates[0]!],
+        statesLoaded: true,
       }),
-    ).toBeNull();
+    ).toBe(false);
     expect(
-      resolveThreadRowSentFromLabel({
-        hasMultipleWorkspaces: true,
+      shouldLabelArchiveEverywhere({
         activeWorkspaceId: "personal",
-        originWorkspace: { id: "personal", name: "Personal" },
-        isVisibleInActiveWorkspace: true,
-        searching: false,
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: bothVisibleStates,
+        statesLoaded: true,
       }),
-    ).toBeNull();
-    const otherOriginLabel = resolveThreadRowSentFromLabel({
-      hasMultipleWorkspaces: true,
-      activeWorkspaceId: "personal",
-      originWorkspace: { id: "work", name: "Work" },
-      isVisibleInActiveWorkspace: true,
-      searching: false,
-    });
-    expect(otherOriginLabel).toBe("Sent from Work");
-    expect(otherOriginLabel?.toLowerCase()).not.toContain("workspace");
+    ).toBe(true);
+    expect(
+      shouldLabelArchiveEverywhere({
+        activeWorkspaceId: EVERYTHING_WORKSPACE_PROFILE_ID,
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: bothVisibleStates,
+        statesLoaded: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldLabelArchiveEverywhere({
+        activeWorkspaceId: "personal",
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: bothVisibleStates.map((row) => ({
+          ...row,
+          settledAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+        })),
+        statesLoaded: true,
+      }),
+    ).toBe(false);
 
-    const hiddenSearchResultLabel = resolveThreadRowSentFromLabel({
-      hasMultipleWorkspaces: true,
+    // Count unsettled threads in a workspace.
+    expect(
+      countUnsettledThreadsInWorkspace({
+        workspaceId: "work",
+        statesByEnvironment: new Map([
+          [
+            ENV_ID,
+            {
+              defaultWorkspaceId: "personal",
+              loaded: true,
+              statesByThreadId: new Map([[THREAD_1, bothVisibleStates]]),
+            },
+          ],
+        ]),
+      }),
+    ).toBe(1);
+
+    // Strict Sent from <Name> row status rules:
+    // 1) Never shown with only 1 concrete workspace (+ Everything).
+    expect(
+      resolveThreadRowSentFromLabel({
+        workspaces: [PERSONAL, EVERYTHING_WORKSPACE_PROFILE],
+        activeWorkspaceId: "personal",
+        statesForThread: [
+          {
+            threadId: THREAD_1,
+            workspaceId: "work",
+            seenAt: IsoDateTime.make("2026-04-10T09:00:00.000Z"),
+            lastSentAt: IsoDateTime.make("2026-04-10T09:00:00.000Z"),
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+        ],
+      }),
+    ).toBeNull();
+    // 2) Never shown when the active workspace itself is the latest sender.
+    expect(
+      resolveThreadRowSentFromLabel({
+        workspaces,
+        activeWorkspaceId: "personal",
+        statesForThread: bothVisibleStates,
+      }),
+    ).toBeNull();
+    // 3) Never shown when another workspace only saw the thread (lastSentAt === null) or states are empty.
+    expect(
+      resolveThreadRowSentFromLabel({
+        workspaces,
+        activeWorkspaceId: "personal",
+        statesForThread: [
+          {
+            threadId: THREAD_1,
+            workspaceId: "work",
+            seenAt: IsoDateTime.make("2026-04-10T09:00:00.000Z"),
+            lastSentAt: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+        ],
+      }),
+    ).toBeNull();
+    expect(
+      resolveThreadRowSentFromLabel({
+        workspaces,
+        activeWorkspaceId: "work",
+        statesForThread: [],
+      }),
+    ).toBeNull();
+    // 4) Shown ONLY when another concrete workspace actually sent (lastSentAt !== null and latest).
+    const otherSenderLabel = resolveThreadRowSentFromLabel({
+      workspaces,
       activeWorkspaceId: "personal",
-      originWorkspace: { id: "work", name: "Work" },
-      isVisibleInActiveWorkspace: false,
-      searching: true,
+      statesForThread: [
+        bothVisibleStates[0]!,
+        {
+          ...bothVisibleStates[1]!,
+          lastSentAt: IsoDateTime.make("2026-04-10T09:30:00.000Z"),
+        },
+      ],
     });
-    expect(hiddenSearchResultLabel).toBe("Sent from Work");
-    expect(hiddenSearchResultLabel?.toLowerCase()).not.toContain("workspace");
+    expect(otherSenderLabel).toBe("Sent from Work");
+    expect(otherSenderLabel?.toLowerCase()).not.toContain("workspace");
   });
 
   it("defaults to sessionWorkspaceProfileId before defaultWorkspaceId when no local override exists and preserves ThreadView.icon", () => {
@@ -654,4 +858,96 @@ describe("workspaceProfiles client-runtime state", () => {
     const normalized = normalizeThreadViews([viewWithIcon]);
     expect(normalized[0]?.icon).toEqual({ kind: "lucide", name: "bug", color: "rose" });
   });
+
+  effectIt.effect(
+    "recovers createWorkspaceProfileEnvironmentAtoms statesSubscription after an initial defect or reconnect without permanently bricking statesAtom",
+    () =>
+      Effect.gen(function* () {
+        let attempts = 0;
+        const firstAttemptFailed = yield* Deferred.make<void>();
+        const recovered = yield* Deferred.make<void>();
+        const snapshotEvent: WorkspaceThreadStateStreamEvent = {
+          kind: "snapshot",
+          defaultWorkspaceId: "personal",
+          states: [
+            {
+              threadId: THREAD_1,
+              workspaceId: "work",
+              seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+              lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+              settledAt: null,
+              archivedAt: null,
+              pinnedAt: null,
+              group: null,
+            },
+          ],
+        };
+
+        const makeSession = (failWithDefect: boolean) => ({
+          id: failWithDefect ? "session-1" : "session-2",
+          client: {
+            [WS_METHODS.workspaceProfilesSubscribeThreadStates]: () =>
+              Stream.suspend(() => {
+                attempts += 1;
+                if (failWithDefect) {
+                  Deferred.doneUnsafe(firstAttemptFailed, Exit.void);
+                  return Stream.die(new Error("Unknown RPC on older server"));
+                }
+                return Stream.concat(Stream.make(snapshotEvent), Stream.never);
+              }),
+          },
+          reportProtocolError: () => Effect.void,
+        });
+
+        const sessionRef = yield* SubscriptionRef.make<Option.Option<unknown>>(
+          Option.some(makeSession(true)),
+        );
+        const supervisor = {
+          target: { environmentId: ENV_ID, label: "Test" },
+          session: sessionRef,
+        } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"];
+
+        const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+          followStream: <A, E>(
+            _environmentId: EnvironmentId,
+            source: Stream.Stream<A, E, EnvironmentSupervisor.EnvironmentSupervisor>,
+          ) =>
+            Stream.provideService(source, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+
+        const runtime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+        );
+        const atoms = createWorkspaceProfileEnvironmentAtoms(runtime);
+        const registry = AtomRegistry.make();
+        const unsubscribe = registry.subscribe(
+          atoms.statesAtom(ENV_ID),
+          (states) => {
+            if (states.loaded && states.statesByThreadId.has(THREAD_1)) {
+              Deferred.doneUnsafe(recovered, Exit.void);
+            }
+          },
+          { immediate: true },
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            unsubscribe();
+            registry.dispose();
+          }),
+        );
+
+        // Session 1 dies with a defect -> subscription parks cleanly without failing the atom.
+        yield* Deferred.await(firstAttemptFailed);
+        // Simulate server upgrade / reconnect with Session 2 -> subscription recovers automatically!
+        yield* SubscriptionRef.set(sessionRef, Option.some(makeSession(false)));
+        yield* Deferred.await(recovered);
+
+        expect(attempts).toBe(2);
+        const result = registry.get(atoms.statesResultAtom(ENV_ID));
+        expect(AsyncResult.isSuccess(result)).toBe(true);
+        const states = registry.get(atoms.statesAtom(ENV_ID));
+        expect(states.loaded).toBe(true);
+        expect(states.statesByThreadId.get(THREAD_1)?.[0]?.workspaceId).toBe("work");
+      }),
+  );
 });

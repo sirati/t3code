@@ -1,5 +1,7 @@
 import {
   DEFAULT_THREAD_VIEW_ID,
+  getConcreteWorkspaceProfiles,
+  isEverythingWorkspaceId,
   type T3WorkspaceProfile,
   type T3WorkspaceProfileId,
   type ThreadView,
@@ -95,9 +97,10 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
   const [editAction, newAction] = getThreadViewPopupActions(canEditCurrent);
   const showWorkspacesStrip =
     props.workspaces !== undefined &&
-    props.workspaces.length > 1 &&
     props.activeWorkspace !== undefined &&
-    props.onSelectWorkspace !== undefined;
+    props.onSelectWorkspace !== undefined &&
+    (getConcreteWorkspaceProfiles(props.workspaces).length > 1 ||
+      isEverythingWorkspaceId(props.activeWorkspace.id));
 
   const estimatedHeight = Math.min(
     380,

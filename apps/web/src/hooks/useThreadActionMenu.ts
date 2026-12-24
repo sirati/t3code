@@ -63,6 +63,7 @@ import { usePrimaryEnvironmentId } from "../state/environments";
 import { readLocalApi } from "../localApi";
 import { readActiveThreadView, setThreadPinnedInViewImperative } from "../state/threadViews";
 import {
+  readShouldLabelArchiveEverywhere,
   readThreadWorkspaceMenuEntries,
   setThreadWorkspaceVisibilityImperative,
 } from "../state/workspaceProfiles";
@@ -165,6 +166,11 @@ export function useThreadActionMenu(input: {
     const effectiveGroup = resolveThreadGroupInView(activeView, threadKey, thread.group);
     const groups = joinableGroups([thread]);
     const workspaces = readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt);
+    const archiveEverywhere = readShouldLabelArchiveEverywhere(
+      threadRef,
+      thread.archivedAt,
+      thread.settledOverride,
+    );
     // The menu item the user reads decides the action, also when the pop-out closes meanwhile.
     const wasPoppedOut = isThreadPoppedOut(threadRef);
     const items = buildThreadActionMenuItems(
@@ -178,6 +184,7 @@ export function useThreadActionMenu(input: {
         canRename: onStartRename !== undefined,
         ...(groups ? { grouped: effectiveGroup !== null, groups } : {}),
         ...(workspaces.length > 1 ? { workspaces } : {}),
+        archiveEverywhere,
         branch: thread.branch ?? null,
         isPinned: isThreadPinnedInView(activeView, threadKey, thread.pinnedAt),
         isSettled: supports.settlement && thread.settledOverride === "settled",

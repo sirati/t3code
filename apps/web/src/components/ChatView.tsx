@@ -4,7 +4,9 @@ import {
 } from "@t3tools/client-runtime/composer-shortcut-context";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { msg, useGT, useMessages, plural, part as gtPart } from "gt-react";
+import { msg, T, useGT, useMessages, plural, part as gtPart } from "gt-react";
+import { Button } from "./ui/button";
+import { useWorkspaceProfiles } from "../hooks/useWorkspaceProfiles";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import {
   draftRuntimeModeLimitsInstance,
@@ -2242,9 +2244,42 @@ export default function ChatView(props: ChatViewProps) {
     isGitRepo ||
     (activeProject?.trackedFolders?.length ?? 0) > 0 ||
     turnDiffSummaries.some((summary) => summary.repositories !== undefined);
+  const {
+    activeWorkspace,
+    isThreadInOtherWorkspaces,
+    projectThreadForActiveWorkspace,
+    setThreadVisibility,
+  } = useWorkspaceProfiles(environmentId);
+  const projectedActiveThreadShell =
+    activeThreadShell !== null ? projectThreadForActiveWorkspace(activeThreadShell) : null;
+  const activeThreadInOtherWorkspaces =
+    isServerThread && activeThreadShell !== null && isThreadInOtherWorkspaces(activeThreadShell);
+  const [activatingWorkspaceThreadKey, setActivatingWorkspaceThreadKey] = useState<string | null>(
+    null,
+  );
+  const isActivatingInWorkspace =
+    activatingWorkspaceThreadKey !== null && activatingWorkspaceThreadKey === activeThreadKey;
+  const handleActivateInActiveWorkspace = async () => {
+    if (!activeThreadRef || !activeThreadKey || isActivatingInWorkspace) return;
+    setActivatingWorkspaceThreadKey(activeThreadKey);
+    const succeeded = await setThreadVisibility({
+      threadRef: activeThreadRef,
+      workspaceId: activeWorkspace.id,
+      visible: true,
+    });
+    setActivatingWorkspaceThreadKey((current) => (current === activeThreadKey ? null : current));
+    if (!succeeded) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not activate thread in workspace`,
+        description: gt`Try again.`,
+      });
+    }
+  };
   // Provider-native subagents cannot take messages; approvals and questions go to the top-level parent.
   const showProviderSubagentBar = isProviderSubagent;
-  const composerMounted = !showProviderSubagentBar;
+  const showOtherWorkspaceGate = !showProviderSubagentBar && activeThreadInOtherWorkspaces;
+  const composerMounted = !showProviderSubagentBar && !showOtherWorkspaceGate;
   const providerSubagentModels = selectedProviderEntry?.models ?? EMPTY_PROVIDER_MODELS;
   // Providers can report dated model ids or aliases.
   const providerSubagentModelSlug = selectedProviderEntry
@@ -3047,7 +3082,8 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadRef,
     threadDetailRef: routeThreadDetailRef,
     activeThreadKey,
-    activeThreadShell,
+    activeThreadShell: projectedActiveThreadShell,
+    suppressLifecycleStatusLine: showOtherWorkspaceGate,
     threadDriver: lockedProvider,
     activeLatestRun,
     limitRecoveryHoldsSnooze,
@@ -4564,6 +4600,27 @@ export default function ChatView(props: ChatViewProps) {
                                   ) : null
                                 }
                               />
+                            ) : null}
+                            {showOtherWorkspaceGate && activeThreadRef !== null ? (
+                              <div
+                                data-testid="other-workspace-composer-gate"
+                                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-sm"
+                              >
+                                <span className="min-w-0 text-xs text-muted-foreground">
+                                  <T>This thread is in another workspace.</T>
+                                </span>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  disabled={!canOperateThread || isActivatingInWorkspace}
+                                  onClick={() => void handleActivateInActiveWorkspace()}
+                                  data-testid="activate-in-workspace-button"
+                                >
+                                  {isActivatingInWorkspace
+                                    ? gt`Activating…`
+                                    : gt`Activate in workspace ${{ name: activeWorkspace.name }}`}
+                                </Button>
+                              </div>
                             ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer

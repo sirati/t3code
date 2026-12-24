@@ -13655,6 +13655,28 @@
   "cb0d9494d5cc454a": "Nie udało się usunąć obszaru roboczego",
   "d6bf5f7099281e28": "Nie udało się zaktualizować domyślnego obszaru roboczego",
   "953a39483d2b1317": "Utwórz obszar roboczy",
+  "928c33c3b635b701": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " unsettled thread"],
+        "other": [["count"], " unsettled threads"]
+      }
+    ]
+  ],
+  "ad312e97c0b7a734": ["Delete “", ["name"], "”?"],
+  "4d49b1f58b00224f": [
+    "Choose what to do with ",
+    ["countLabel"],
+    " in this workspace before deleting it."
+  ],
+  "f3d4f61e5ec1d31f": ["Move all unsettled threads to ", ["name"]],
+  "841d364e7142f965": "Keeps them active in the default workspace.",
+  "09dd1db0fdb16cb2": "Move to a different workspace",
+  "16672977a31f97ca": "Move all unsettled threads into another workspace.",
+  "d73fe8d7462199e3": "Settle everything",
+  "6a9fe036c4edbf60": "Settles them for this workspace, and only marks a thread globally settled if no other workspace still has it active.",
   "8d19ef8795c8bf79": "Każdy obszar roboczy ma własne widoki wątków, przypięcia, grupy i widoczność skrzynki odbiorczej w tym środowisku.",
   "1329b6ce9097ea24": "Tak, dołącz istniejące wątki",
   "7dd47007d9989977": "Istniejące aktywne wątki zaczną jako aktywne, a już zakończone jako zakończone.",
@@ -13662,6 +13684,7 @@
   "44f6caefe9f6f960": "Zacznij od zera tylko z nowymi wątkami utworzonymi w tym obszarze roboczym. Starsze wątki pozostaną przeszukiwalne.",
   "3619518d439b259d": "np. Praca, Prywatne",
   "e9ad45543ac9b906": "Aktywny obszar roboczy dotyczy tylko tego urządzenia. Profile obszarów roboczych synchronizują się między połączonymi środowiskami.",
+  "cd726016f1362d1f": "Built-in",
   "0325345a208bc875": "Aktywny",
   "12ba7656499a5d7b": ["Zmień nazwę ", ["name"]],
   "d810ec7c6078968a": ["Usuń ", ["name"]],
@@ -14221,6 +14244,8 @@
   "95954cda3130bded": "Wyślij feedback zatwierdzenia bez załączników ani dodanego kontekstu.",
   "3dc87739c7bec663": "Nie udało się edytować wiadomości",
   "2d70e3b344c65591": "Nie udało się wyświetlić rozmowy",
+  "77d747adec231522": "This thread is in another workspace.",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "3931dd33281646aa": "Uruchamianie zadania…",
   "1e4799a24780496c": "Kopiuj link do promptu",
   "c8b554791f39f200": [["title"], " ", ["before"], " → ", ["after"], " tokenów"],
@@ -14308,6 +14333,7 @@
   "004a7c346792b455": ["Nie można połączyć się z ", ["environment"]],
   "b0ef7fe4b1bf4c1d": "Wątek otworzy się po nawiązaniu połączenia.",
   "4f612bf1873cfdc6": "Ponawianie…",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "4e7c2a355bae7758": ["Subagent wątku ", ["title"]],
   "6dc6e15aee107fc5": ["Z ", ["origin"]],
   "41205c2f80ac7c09": "Nie udało się wznowić wątku",
@@ -14495,6 +14521,19 @@
   ],
   "212c7a5ff1b4dcb4": "Zwija dokończone wątki.",
   "09c38219cc596953": "Rozwija dokończone wątki.",
+  "ef82a49623c60123": "Other Workspaces",
+  "64fa4cfbb6ba87c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " thread in other workspaces"],
+        "other": [["count"], " threads in other workspaces"]
+      }
+    ]
+  ],
+  "3b1154554b8212b4": "Collapses threads from other workspaces.",
+  "d3e075a2ece07833": "Expands threads from other workspaces.",
   "e6998174694df4fb": "Not Settled",
   "0403a897ad6aad35": [
     [
@@ -14541,7 +14580,9 @@
     ]
   ],
   "44cce1ae2a0c6181": "Uporządkuj wątki…",
+  "58a7bd2e654ce08f": "Archive everywhere",
   "76381aba1fa60acd": "Spróbuj skopiować ten wątek ponownie.",
+  "ddf8d04593735d6e": ["Archive ", ["title"], " everywhere"],
   "3f2c947ba5cd21d9": "Otwiera wątek. Przesuń w lewo, aby zarchiwizować.",
   "efa198520bc8e843": "Otwiera wątek. Przesuń w lewo, aby zarchiwizować lub uśpić.",
   "5d62b7e79f946033": "Otwiera wątek. Przesuń w lewo, aby obudzić.",

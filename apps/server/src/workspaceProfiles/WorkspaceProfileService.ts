@@ -1,12 +1,17 @@
 import {
   CommandId,
+  EVERYTHING_WORKSPACE_PROFILE_ID,
+  EVERYTHING_WORKSPACE_PROFILE_NAME,
   IsoDateTime,
   WorkspaceProfileError,
   createWorkspaceProfileId,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
   normalizeWorkspaceProfile,
+  getConcreteWorkspaceProfiles,
+  isEverythingWorkspaceId,
   normalizeWorkspaceProfiles,
+  resolveDefaultConcreteWorkspaceId,
   resolveWorkspaceProfile,
   sanitizeWorkspaceProfileName,
   type EnvironmentId,
@@ -194,7 +199,7 @@ const make = Effect.gen(function* () {
 
   const materializeLegacyThreadRows = Effect.fn(
     "WorkspaceProfileService.materializeLegacyThreadRows",
-  )(function* (threadId: ThreadId, defaultWorkspaceId: T3WorkspaceProfileId) {
+  )(function* (threadId: ThreadId, defaultConcreteWorkspaceId: T3WorkspaceProfileId) {
     const existing = yield* store
       .listByThreadId(threadId)
       .pipe(
@@ -206,7 +211,10 @@ const make = Effect.gen(function* () {
           ),
         ),
       );
-    if (existing.length > 0) return existing;
+    const concreteExisting = existing.filter(
+      (entry) => !isEverythingWorkspaceId(entry.workspaceId),
+    );
+    if (concreteExisting.length > 0) return concreteExisting;
     const baseline = yield* store
       .getThreadBaseline(threadId)
       .pipe(
@@ -218,10 +226,12 @@ const make = Effect.gen(function* () {
           ),
         ),
       );
-    if (baseline === null) return [] as ReadonlyArray<ThreadWorkspaceStateEntry>;
+    if (baseline === null || !baseline.isListed) {
+      return [] as ReadonlyArray<ThreadWorkspaceStateEntry>;
+    }
     const legacyRow: ThreadWorkspaceStateEntry = {
       threadId,
-      workspaceId: defaultWorkspaceId,
+      workspaceId: defaultConcreteWorkspaceId,
       seenAt: baseline.createdAt,
       lastSentAt: baseline.createdAt,
       settledAt:
@@ -246,7 +256,7 @@ const make = Effect.gen(function* () {
 
   const materializeAllLegacyThreads = Effect.fn(
     "WorkspaceProfileService.materializeAllLegacyThreads",
-  )(function* (defaultWorkspaceId: T3WorkspaceProfileId) {
+  )(function* (defaultConcreteWorkspaceId: T3WorkspaceProfileId) {
     const baselines = yield* store
       .listExistingNonDeletedThreads()
       .pipe(
@@ -272,10 +282,13 @@ const make = Effect.gen(function* () {
       );
     const toInsert: ThreadWorkspaceStateEntry[] = [];
     for (const baseline of baselines) {
-      if ((existingByThread.get(baseline.threadId)?.length ?? 0) > 0) continue;
+      const concreteExisting = (existingByThread.get(baseline.threadId) ?? []).filter(
+        (entry) => !isEverythingWorkspaceId(entry.workspaceId),
+      );
+      if (concreteExisting.length > 0) continue;
       toInsert.push({
         threadId: baseline.threadId,
-        workspaceId: defaultWorkspaceId,
+        workspaceId: defaultConcreteWorkspaceId,
         seenAt: baseline.createdAt,
         lastSentAt: baseline.createdAt,
         settledAt:
@@ -396,7 +409,9 @@ const make = Effect.gen(function* () {
       ),
     );
     const normalized = normalizeWorkspaceProfiles(settings.workspaces, settings.defaultWorkspaceId);
-    const activeIds = new Set(normalized.workspaces.map((ws) => ws.id));
+    const activeConcreteIds = new Set(
+      getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
+    );
     const rows = yield* store
       .listAll()
       .pipe(
@@ -405,7 +420,7 @@ const make = Effect.gen(function* () {
         ),
       );
     return {
-      states: rows.filter((row) => activeIds.has(row.workspaceId)),
+      states: rows.filter((row) => activeConcreteIds.has(row.workspaceId)),
       defaultWorkspaceId: normalized.defaultWorkspaceId,
     } satisfies WorkspaceThreadStateSnapshot;
   });
@@ -417,6 +432,12 @@ const make = Effect.gen(function* () {
       readonly group?: ThreadGroup | null | undefined;
       readonly reuseExistingThread?: boolean | undefined;
     }) {
+      const baseline = yield* store
+        .getThreadBaseline(input.threadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (baseline !== null && !baseline.isListed) {
+        return;
+      }
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError((cause) =>
           toWorkspaceProfileError("recordThreadCreated", cause, "Failed to read settings."),
@@ -426,9 +447,16 @@ const make = Effect.gen(function* () {
         settings.workspaces,
         settings.defaultWorkspaceId,
       );
-      const effectiveWorkspaceId = resolveActiveWorkspaceId(normalized, input.workspaceProfileId);
+      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
+        normalized.workspaces,
+        normalized.defaultWorkspaceId,
+      );
+      const requestedEffective = resolveActiveWorkspaceId(normalized, input.workspaceProfileId);
+      const effectiveWorkspaceId = isEverythingWorkspaceId(requestedEffective)
+        ? defaultConcreteWorkspaceId
+        : requestedEffective;
       const existingRows = input.reuseExistingThread
-        ? yield* materializeLegacyThreadRows(input.threadId, normalized.defaultWorkspaceId)
+        ? yield* materializeLegacyThreadRows(input.threadId, defaultConcreteWorkspaceId)
         : yield* store
             .listByThreadId(input.threadId)
             .pipe(
@@ -478,14 +506,30 @@ const make = Effect.gen(function* () {
       threadId: ThreadId,
       remainingRows: ReadonlyArray<ThreadWorkspaceStateEntry>,
       commandPrefix: string,
+      options?: { readonly settleWhenEmpty?: boolean },
     ) {
-      if (remainingRows.length === 0) return [] as ReadonlyArray<OrchestrationV2Command>;
       const baseline = yield* store
         .getThreadBaseline(threadId)
         .pipe(Effect.orElseSucceed(() => null));
-      if (!baseline) return [] as ReadonlyArray<OrchestrationV2Command>;
+      if (!baseline || !baseline.isListed) return [] as ReadonlyArray<OrchestrationV2Command>;
       const commands: OrchestrationV2Command[] = [];
-      const allSettled = remainingRows.every((row) => row.settledAt !== null);
+      if (remainingRows.length === 0) {
+        if (
+          options?.settleWhenEmpty === true &&
+          baseline.archivedAt === null &&
+          baseline.settledOverride !== "settled"
+        ) {
+          commands.push({
+            type: "thread.settle",
+            commandId: CommandId.make(`${commandPrefix}:settle:${threadId}`),
+            threadId,
+          });
+        }
+        return commands;
+      }
+      const nonArchivedRows = remainingRows.filter((row) => row.archivedAt === null);
+      const allSettled =
+        nonArchivedRows.length > 0 && nonArchivedRows.every((row) => row.settledAt !== null);
       if (allSettled && baseline.settledOverride !== "settled") {
         commands.push({
           type: "thread.settle",
@@ -526,6 +570,15 @@ const make = Effect.gen(function* () {
         settings.defaultWorkspaceId,
       );
       if (
+        input.id === EVERYTHING_WORKSPACE_PROFILE_ID ||
+        cleanName.toLocaleLowerCase() === EVERYTHING_WORKSPACE_PROFILE_NAME.toLocaleLowerCase()
+      ) {
+        return yield* new WorkspaceProfileError({
+          operation: "createWorkspace",
+          message: `"${EVERYTHING_WORKSPACE_PROFILE_NAME}" is a built-in workspace name.`,
+        });
+      }
+      if (
         normalized.workspaces.some(
           (ws) => ws.name.trim().toLocaleLowerCase() === cleanName.toLocaleLowerCase(),
         )
@@ -536,12 +589,16 @@ const make = Effect.gen(function* () {
         });
       }
 
+      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
+        normalized.workspaces,
+        normalized.defaultWorkspaceId,
+      );
       const sourceWorkspace = resolveWorkspaceProfile(
         normalized.workspaces,
         input.sourceWorkspaceId,
         normalized.defaultWorkspaceId,
       );
-      const baselines = yield* materializeAllLegacyThreads(normalized.defaultWorkspaceId);
+      const baselines = yield* materializeAllLegacyThreads(defaultConcreteWorkspaceId);
 
       const existingIds = new Set(normalized.workspaces.map((ws) => ws.id));
       if (input.id !== undefined && existingIds.has(input.id)) {
@@ -599,68 +656,96 @@ const make = Effect.gen(function* () {
           ? { defaultViewGroups: structuredClone(clonedDefaultViewGroups) }
           : {}),
       });
-      const nextWorkspaces = [...normalized.workspaces, newWorkspace];
+      const nextWorkspaces = normalizeWorkspaceProfiles(
+        [
+          ...getConcreteWorkspaceProfiles(normalized.workspaces),
+          newWorkspace,
+          ...normalized.workspaces.filter((ws) => isEverythingWorkspaceId(ws.id)),
+        ],
+        normalized.defaultWorkspaceId,
+      ).workspaces;
 
       if (input.includeExistingThreads && baselines.length > 0) {
-        const activeThreadIds = new Set(baselines.map((baseline) => baseline.threadId));
-        const sourceRows = yield* store
-          .listByWorkspaceId(sourceWorkspace.id)
-          .pipe(
-            Effect.mapError((cause) =>
-              toWorkspaceProfileError(
-                "createWorkspace",
-                cause,
-                "Failed to read source workspace thread states.",
-              ),
-            ),
-          );
-        const copiedThreadIds = new Set<ThreadId>();
         const entries: ThreadWorkspaceStateEntry[] = [];
-        for (const row of sourceRows) {
-          if (!activeThreadIds.has(row.threadId)) continue;
-          copiedThreadIds.add(row.threadId);
-          entries.push({
-            threadId: row.threadId,
-            workspaceId: newWorkspaceId,
-            seenAt: row.seenAt,
-            lastSentAt: row.lastSentAt,
-            settledAt: row.settledAt,
-            archivedAt: row.archivedAt,
-            pinnedAt: row.pinnedAt,
-            group: row.group,
-          });
-        }
-        if (sourceWorkspace.id === normalized.defaultWorkspaceId) {
-          const remainingBaselines = baselines.filter(
-            (baseline) => !copiedThreadIds.has(baseline.threadId),
-          );
-          if (remainingBaselines.length > 0) {
-            const existingByThread = yield* store
-              .listByThreadIds(remainingBaselines.map((baseline) => baseline.threadId))
-              .pipe(
-                Effect.mapError((cause) =>
-                  toWorkspaceProfileError(
-                    "createWorkspace",
-                    cause,
-                    "Failed to check fallback thread states.",
-                  ),
+        if (isEverythingWorkspaceId(sourceWorkspace.id)) {
+          for (const baseline of baselines) {
+            entries.push({
+              threadId: baseline.threadId,
+              workspaceId: newWorkspaceId,
+              seenAt: baseline.createdAt,
+              lastSentAt: baseline.createdAt,
+              settledAt:
+                baseline.settledOverride === "settled"
+                  ? (baseline.settledAt ?? baseline.createdAt)
+                  : null,
+              archivedAt: baseline.archivedAt,
+              pinnedAt: baseline.pinnedAt,
+              group: baseline.group,
+            });
+          }
+        } else {
+          const activeThreadIds = new Set(baselines.map((baseline) => baseline.threadId));
+          const sourceRows = yield* store
+            .listByWorkspaceId(sourceWorkspace.id)
+            .pipe(
+              Effect.mapError((cause) =>
+                toWorkspaceProfileError(
+                  "createWorkspace",
+                  cause,
+                  "Failed to read source workspace thread states.",
                 ),
-              );
-            for (const baseline of remainingBaselines) {
-              if ((existingByThread.get(baseline.threadId)?.length ?? 0) > 0) continue;
-              entries.push({
-                threadId: baseline.threadId,
-                workspaceId: newWorkspaceId,
-                seenAt: baseline.createdAt,
-                lastSentAt: baseline.createdAt,
-                settledAt:
-                  baseline.settledOverride === "settled"
-                    ? (baseline.settledAt ?? baseline.createdAt)
-                    : null,
-                archivedAt: baseline.archivedAt,
-                pinnedAt: baseline.pinnedAt,
-                group: baseline.group,
-              });
+              ),
+            );
+          const copiedThreadIds = new Set<ThreadId>();
+          for (const row of sourceRows) {
+            if (!activeThreadIds.has(row.threadId)) continue;
+            copiedThreadIds.add(row.threadId);
+            entries.push({
+              threadId: row.threadId,
+              workspaceId: newWorkspaceId,
+              seenAt: row.seenAt,
+              lastSentAt: row.lastSentAt,
+              settledAt: row.settledAt,
+              archivedAt: row.archivedAt,
+              pinnedAt: row.pinnedAt,
+              group: row.group,
+            });
+          }
+          if (sourceWorkspace.id === defaultConcreteWorkspaceId) {
+            const remainingBaselines = baselines.filter(
+              (baseline) => !copiedThreadIds.has(baseline.threadId),
+            );
+            if (remainingBaselines.length > 0) {
+              const existingByThread = yield* store
+                .listByThreadIds(remainingBaselines.map((baseline) => baseline.threadId))
+                .pipe(
+                  Effect.mapError((cause) =>
+                    toWorkspaceProfileError(
+                      "createWorkspace",
+                      cause,
+                      "Failed to check fallback thread states.",
+                    ),
+                  ),
+                );
+              for (const baseline of remainingBaselines) {
+                const hasConcreteRow = (existingByThread.get(baseline.threadId) ?? []).some(
+                  (row) => !isEverythingWorkspaceId(row.workspaceId),
+                );
+                if (hasConcreteRow) continue;
+                entries.push({
+                  threadId: baseline.threadId,
+                  workspaceId: newWorkspaceId,
+                  seenAt: baseline.createdAt,
+                  lastSentAt: baseline.createdAt,
+                  settledAt:
+                    baseline.settledOverride === "settled"
+                      ? (baseline.settledAt ?? baseline.createdAt)
+                      : null,
+                  archivedAt: baseline.archivedAt,
+                  pinnedAt: baseline.pinnedAt,
+                  group: baseline.group,
+                });
+              }
             }
           }
         }
@@ -713,11 +798,23 @@ const make = Effect.gen(function* () {
     renameWorkspace: Effect.fn("WorkspaceProfileService.renameWorkspace")(function* (
       input: WorkspaceProfileRenameInput,
     ) {
+      if (isEverythingWorkspaceId(input.workspaceId)) {
+        return yield* new WorkspaceProfileError({
+          operation: "renameWorkspace",
+          message: `Cannot rename the built-in "${EVERYTHING_WORKSPACE_PROFILE_NAME}" workspace.`,
+        });
+      }
       const cleanName = sanitizeWorkspaceProfileName(input.name);
       if (cleanName.length === 0) {
         return yield* new WorkspaceProfileError({
           operation: "renameWorkspace",
           message: "Workspace name cannot be empty.",
+        });
+      }
+      if (cleanName.toLocaleLowerCase() === EVERYTHING_WORKSPACE_PROFILE_NAME.toLocaleLowerCase()) {
+        return yield* new WorkspaceProfileError({
+          operation: "renameWorkspace",
+          message: `"${EVERYTHING_WORKSPACE_PROFILE_NAME}" is a built-in workspace name.`,
         });
       }
       const settings = yield* serverSettings.getSettings.pipe(
@@ -778,6 +875,12 @@ const make = Effect.gen(function* () {
         commands: ReadonlyArray<OrchestrationV2Command>,
       ) => Effect.Effect<void, never>,
     ) {
+      if (isEverythingWorkspaceId(input.workspaceId)) {
+        return yield* new WorkspaceProfileError({
+          operation: "deleteWorkspace",
+          message: `Cannot delete the built-in "${EVERYTHING_WORKSPACE_PROFILE_NAME}" workspace.`,
+        });
+      }
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError((cause) =>
           toWorkspaceProfileError("deleteWorkspace", cause, "Failed to read settings."),
@@ -787,22 +890,97 @@ const make = Effect.gen(function* () {
         settings.workspaces,
         settings.defaultWorkspaceId,
       );
-      if (normalized.workspaces.length <= 1) {
+      const concreteWorkspaces = getConcreteWorkspaceProfiles(normalized.workspaces);
+      if (concreteWorkspaces.length <= 1) {
         return yield* new WorkspaceProfileError({
           operation: "deleteWorkspace",
           message: "Cannot delete the last remaining workspace.",
         });
       }
-      if (!normalized.workspaces.some((ws) => ws.id === input.workspaceId)) {
+      if (!concreteWorkspaces.some((ws) => ws.id === input.workspaceId)) {
         return yield* new WorkspaceProfileError({
           operation: "deleteWorkspace",
           message: `Workspace "${input.workspaceId}" does not exist.`,
         });
       }
+
+      const unsettledAction = input.unsettledThreadsAction;
+      let movedEntries: ThreadWorkspaceStateEntry[] = [];
+      if (unsettledAction?.kind === "move") {
+        const targetWorkspaceId = unsettledAction.targetWorkspaceId;
+        if (
+          isEverythingWorkspaceId(targetWorkspaceId) ||
+          targetWorkspaceId === input.workspaceId ||
+          !concreteWorkspaces.some((ws) => ws.id === targetWorkspaceId)
+        ) {
+          return yield* new WorkspaceProfileError({
+            operation: "deleteWorkspace",
+            message: `Invalid target workspace "${targetWorkspaceId}" for moving unsettled threads.`,
+          });
+        }
+        const unsettledRows = yield* store
+          .listUnsettledByWorkspaceId(input.workspaceId)
+          .pipe(
+            Effect.mapError((cause) =>
+              toWorkspaceProfileError(
+                "deleteWorkspace",
+                cause,
+                "Failed to list unsettled threads for deleted workspace.",
+              ),
+            ),
+          );
+        if (unsettledRows.length > 0) {
+          const existingByThread = yield* store
+            .listByThreadIds(unsettledRows.map((row) => row.threadId))
+            .pipe(
+              Effect.mapError((cause) =>
+                toWorkspaceProfileError(
+                  "deleteWorkspace",
+                  cause,
+                  "Failed to read target workspace thread states.",
+                ),
+              ),
+            );
+          movedEntries = [];
+          for (const sourceRow of unsettledRows) {
+            const targetRow = (existingByThread.get(sourceRow.threadId) ?? []).find(
+              (row) => row.workspaceId === targetWorkspaceId,
+            );
+            if (targetRow && targetRow.archivedAt === null && targetRow.settledAt === null) {
+              continue;
+            }
+            movedEntries.push({
+              threadId: sourceRow.threadId,
+              workspaceId: targetWorkspaceId,
+              seenAt: targetRow?.seenAt ?? sourceRow.seenAt,
+              lastSentAt: targetRow?.lastSentAt ?? sourceRow.lastSentAt,
+              settledAt: null,
+              archivedAt: null,
+              pinnedAt: targetRow?.pinnedAt ?? sourceRow.pinnedAt,
+              group: targetRow?.group ?? sourceRow.group,
+            });
+          }
+          if (movedEntries.length > 0) {
+            yield* store
+              .upsertMany(movedEntries)
+              .pipe(
+                Effect.mapError((cause) =>
+                  toWorkspaceProfileError(
+                    "deleteWorkspace",
+                    cause,
+                    "Failed to move unsettled threads to target workspace.",
+                  ),
+                ),
+              );
+          }
+        }
+      }
+
       const nextWorkspaces = normalized.workspaces.filter((ws) => ws.id !== input.workspaceId);
+      const nextConcreteWorkspaces = getConcreteWorkspaceProfiles(nextWorkspaces);
       const nextDefaultId =
         normalized.defaultWorkspaceId === input.workspaceId
-          ? nextWorkspaces[0]!.id
+          ? nextConcreteWorkspaces[0]!.id
           : normalized.defaultWorkspaceId;
 
       const affectedThreadIds = yield* store
@@ -843,16 +1021,18 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-        const activeIds = new Set(nextWorkspaces.map((ws) => ws.id));
+        const activeConcreteIds = new Set(nextConcreteWorkspaces.map((ws) => ws.id));
         const commands: OrchestrationV2Command[] = [];
+        const settleWhenEmpty = unsettledAction?.kind !== "move";
         for (const threadId of affectedThreadIds) {
           const remaining = (remainingByThread.get(threadId) ?? []).filter((row) =>
-            activeIds.has(row.workspaceId),
+            activeConcreteIds.has(row.workspaceId),
           );
           const threadCommands = yield* buildConsensusCommands(
             threadId,
             remaining,
             `ws-delete:${input.workspaceId}`,
+            { settleWhenEmpty },
           );
           commands.push(...threadCommands);
         }
@@ -867,6 +1047,9 @@ const make = Effect.gen(function* () {
           .pipe(Effect.ignore);
       }
 
+      if (movedEntries.length > 0) {
+        yield* publish({ kind: "upsert", entries: movedEntries });
+      }
       yield* publish({ kind: "workspace.deleted", workspaceId: input.workspaceId });
 
       const finalNormalized = normalizeWorkspaceProfiles(
@@ -897,7 +1080,11 @@ const make = Effect.gen(function* () {
           message: `Workspace "${input.workspaceId}" does not exist.`,
         });
       }
-      yield* materializeAllLegacyThreads(normalized.defaultWorkspaceId);
+      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
+        normalized.workspaces,
+        normalized.defaultWorkspaceId,
+      );
+      yield* materializeAllLegacyThreads(defaultConcreteWorkspaceId);
       const updated = yield* serverSettings
         .updateSettings({
           workspaces: normalized.workspaces,
@@ -934,6 +1121,12 @@ const make = Effect.gen(function* () {
         commands: ReadonlyArray<OrchestrationV2Command>,
       ) => Effect.Effect<void, never>,
     ) {
+      if (isEverythingWorkspaceId(input.workspaceId)) {
+        return yield* new WorkspaceProfileError({
+          operation: "setThreadVisibility",
+          message: `Cannot change thread membership for the built-in "${EVERYTHING_WORKSPACE_PROFILE_NAME}" workspace.`,
+        });
+      }
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError((cause) =>
           toWorkspaceProfileError("setThreadVisibility", cause, "Failed to read settings."),
@@ -943,18 +1136,24 @@ const make = Effect.gen(function* () {
         settings.workspaces,
         settings.defaultWorkspaceId,
       );
-      const activeWorkspaceIds = new Set(normalized.workspaces.map((ws) => ws.id));
-      if (!activeWorkspaceIds.has(input.workspaceId)) {
+      const activeConcreteWorkspaceIds = new Set(
+        getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
+      );
+      if (!activeConcreteWorkspaceIds.has(input.workspaceId)) {
         return yield* new WorkspaceProfileError({
           operation: "setThreadVisibility",
           message: `Workspace "${input.workspaceId}" does not exist.`,
         });
       }
+      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
+        normalized.workspaces,
+        normalized.defaultWorkspaceId,
+      );
 
       const existingRows = (yield* materializeLegacyThreadRows(
         input.threadId,
-        normalized.defaultWorkspaceId,
-      )).filter((row) => activeWorkspaceIds.has(row.workspaceId));
+        defaultConcreteWorkspaceId,
+      )).filter((row) => activeConcreteWorkspaceIds.has(row.workspaceId));
       const existing = existingRows.find((row) => row.workspaceId === input.workspaceId);
       const now = yield* nowIso();
       const baseline = yield* store
@@ -1078,7 +1277,7 @@ const make = Effect.gen(function* () {
               "Failed to read updated thread workspace states.",
             ),
           ),
-        )).filter((row) => activeWorkspaceIds.has(row.workspaceId));
+        )).filter((row) => activeConcreteWorkspaceIds.has(row.workspaceId));
       yield* publish({
         kind: "thread.states.replaced",
         threadId: input.threadId,
@@ -1131,10 +1330,13 @@ const make = Effect.gen(function* () {
         workspaceProfileId,
         normalized.defaultWorkspaceId,
       );
+      if (isEverythingWorkspaceId(targetWorkspace.id)) {
+        return [] as ReadonlyArray<ThreadId>;
+      }
       return yield* store
         .listArchivedOrHiddenThreadIdsForWorkspace(
           targetWorkspace.id,
-          normalized.workspaces.map((ws) => ws.id),
+          getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
         )
         .pipe(
           Effect.mapError((cause) =>
@@ -1163,10 +1365,13 @@ const make = Effect.gen(function* () {
         settings.workspaces,
         settings.defaultWorkspaceId,
       );
+      if (isEverythingWorkspaceId(normalized.defaultWorkspaceId)) {
+        return [] as ReadonlyArray<ThreadId>;
+      }
       return yield* store
         .listArchivedOrHiddenThreadIdsForWorkspace(
           normalized.defaultWorkspaceId,
-          normalized.workspaces.map((ws) => ws.id),
+          getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
         )
         .pipe(
           Effect.mapError((cause) =>
@@ -1217,12 +1422,25 @@ const make = Effect.gen(function* () {
         settings.workspaces,
         settings.defaultWorkspaceId,
       );
-      const activeWorkspaceIds = new Set(normalized.workspaces.map((ws) => ws.id));
+      const activeConcreteIds = new Set(
+        getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
+      );
+      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
+        normalized.workspaces,
+        normalized.defaultWorkspaceId,
+      );
       const requestedWorkspaceId =
         ("workspaceProfileId" in command ? command.workspaceProfileId : undefined) ??
         fallbackWorkspaceProfileId ??
         undefined;
       const effectiveWorkspaceId = resolveActiveWorkspaceId(normalized, requestedWorkspaceId);
+      const isEverything = isEverythingWorkspaceId(effectiveWorkspaceId);
+
+      const isNonListedThread = (threadId: ThreadId) =>
+        store.getThreadBaseline(threadId).pipe(
+          Effect.map((baseline) => baseline !== null && !baseline.isListed),
+          Effect.orElseSucceed(() => false),
+        );
 
       switch (command.type) {
         case "thread.create": {
@@ -1237,10 +1455,12 @@ const make = Effect.gen(function* () {
 
         case "thread.fork": {
           const result = yield* dispatchGlobal(command);
-          yield* recordThreadCreated({
-            threadId: command.targetThreadId,
-            workspaceProfileId: effectiveWorkspaceId,
-          });
+          if (command.sideChat !== true) {
+            yield* recordThreadCreated({
+              threadId: command.targetThreadId,
+              workspaceProfileId: effectiveWorkspaceId,
+            });
+          }
           return result;
         }
 
@@ -1263,12 +1483,63 @@ const make = Effect.gen(function* () {
 
         case "message.dispatch": {
           const result = yield* dispatchGlobal(command);
+          if (yield* isNonListedThread(command.threadId)) {
+            return result;
+          }
           const existingRows = yield* materializeLegacyThreadRows(
             command.threadId,
-            normalized.defaultWorkspaceId,
+            defaultConcreteWorkspaceId,
           );
-          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const now = yield* nowIso();
+          if (isEverything) {
+            const concreteRows = existingRows.filter((entry) =>
+              activeConcreteIds.has(entry.workspaceId),
+            );
+            if (concreteRows.length > 0) {
+              const unsettled = concreteRows
+                .filter((entry) => entry.archivedAt === null && entry.settledAt !== null)
+                .map((entry) => ({ ...entry, settledAt: null }));
+              if (unsettled.length > 0) {
+                yield* store
+                  .upsertMany(unsettled)
+                  .pipe(
+                    Effect.mapError((cause) =>
+                      toWorkspaceProfileError(
+                        "message.dispatch",
+                        cause,
+                        "Failed to record workspace message activity.",
+                      ),
+                    ),
+                  );
+                yield* publish({ kind: "upsert", entries: unsettled });
+              }
+            } else {
+              const fallbackEntry: ThreadWorkspaceStateEntry = {
+                threadId: command.threadId,
+                workspaceId: defaultConcreteWorkspaceId,
+                seenAt: now,
+                lastSentAt: now,
+                settledAt: null,
+                archivedAt: null,
+                pinnedAt: null,
+                group: null,
+              };
+              yield* store
+                .upsert(fallbackEntry)
+                .pipe(
+                  Effect.mapError((cause) =>
+                    toWorkspaceProfileError(
+                      "message.dispatch",
+                      cause,
+                      "Failed to record workspace message activity.",
+                    ),
+                  ),
+                );
+              yield* publish({ kind: "upsert", entries: [fallbackEntry] });
+            }
+            return result;
+          }
+          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const nextEntry: ThreadWorkspaceStateEntry = {
             threadId: command.threadId,
             workspaceId: effectiveWorkspaceId,
@@ -1295,15 +1566,67 @@ const make = Effect.gen(function* () {
         }
 
         case "thread.settle": {
+          if (yield* isNonListedThread(command.threadId)) {
+            return yield* dispatchGlobal(command);
+          }
           const existingRows = yield* materializeLegacyThreadRows(
             command.threadId,
-            normalized.defaultWorkspaceId,
+            defaultConcreteWorkspaceId,
           );
-          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const now = yield* nowIso();
           const settledAt = command.settledAt
             ? IsoDateTime.make(DateTime.formatIso(command.settledAt))
             : now;
+          if (isEverything) {
+            const concreteRows = existingRows.filter((row) =>
+              activeConcreteIds.has(row.workspaceId),
+            );
+            const targetRows =
+              concreteRows.length > 0
+                ? concreteRows
+                : [
+                    {
+                      threadId: command.threadId,
+                      workspaceId: defaultConcreteWorkspaceId,
+                      seenAt: now,
+                      lastSentAt: null,
+                      settledAt,
+                      archivedAt: null,
+                      pinnedAt: null,
+                      group: null,
+                    } satisfies ThreadWorkspaceStateEntry,
+                  ];
+            const settledEntries = targetRows.map((entry) => ({
+              ...entry,
+              settledAt,
+              pinnedAt: null,
+            }));
+            yield* store
+              .upsertMany(settledEntries)
+              .pipe(
+                Effect.mapError((cause) =>
+                  toWorkspaceProfileError(
+                    "thread.settle",
+                    cause,
+                    "Failed to persist global workspace settle.",
+                  ),
+                ),
+              );
+            for (const entry of settledEntries) {
+              yield* updateWorkspaceDefaultViewPinOrGroup(entry.workspaceId, command.threadId, {
+                kind: "unpin",
+              });
+            }
+            yield* updateWorkspaceDefaultViewPinOrGroup(
+              EVERYTHING_WORKSPACE_PROFILE_ID,
+              command.threadId,
+              { kind: "unpin" },
+            );
+            const result = yield* dispatchGlobal(command);
+            yield* publish({ kind: "upsert", entries: settledEntries });
+            return result;
+          }
+          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const nextEntry: ThreadWorkspaceStateEntry = {
             threadId: command.threadId,
             workspaceId: effectiveWorkspaceId,
@@ -1334,7 +1657,7 @@ const make = Effect.gen(function* () {
               Effect.mapError((cause) =>
                 toWorkspaceProfileError("thread.settle", cause, "Failed to read consensus rows."),
               ),
-            )).filter((row) => activeWorkspaceIds.has(row.workspaceId));
+            )).filter((row) => activeConcreteIds.has(row.workspaceId) && row.archivedAt === null);
           const allSettled = allRows.length > 0 && allRows.every((row) => row.settledAt !== null);
           const result = allSettled
             ? yield* dispatchGlobal(command)
@@ -1344,12 +1667,53 @@ const make = Effect.gen(function* () {
         }
 
         case "thread.unsettle": {
+          if (yield* isNonListedThread(command.threadId)) {
+            return yield* dispatchGlobal(command);
+          }
           const existingRows = yield* materializeLegacyThreadRows(
             command.threadId,
-            normalized.defaultWorkspaceId,
+            defaultConcreteWorkspaceId,
           );
-          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const now = yield* nowIso();
+          if (isEverything) {
+            const concreteRows = existingRows.filter((row) =>
+              activeConcreteIds.has(row.workspaceId),
+            );
+            const targetRows =
+              concreteRows.length > 0
+                ? concreteRows
+                : [
+                    {
+                      threadId: command.threadId,
+                      workspaceId: defaultConcreteWorkspaceId,
+                      seenAt: now,
+                      lastSentAt: null,
+                      settledAt: null,
+                      archivedAt: null,
+                      pinnedAt: null,
+                      group: null,
+                    } satisfies ThreadWorkspaceStateEntry,
+                  ];
+            const unsettledEntries = targetRows.map((entry) => ({
+              ...entry,
+              settledAt: null,
+            }));
+            yield* store
+              .upsertMany(unsettledEntries)
+              .pipe(
+                Effect.mapError((cause) =>
+                  toWorkspaceProfileError(
+                    "thread.unsettle",
+                    cause,
+                    "Failed to persist global workspace unsettle.",
+                  ),
+                ),
+              );
+            const result = yield* dispatchGlobal(command);
+            yield* publish({ kind: "upsert", entries: unsettledEntries });
+            return result;
+          }
+          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const nextEntry: ThreadWorkspaceStateEntry = {
             threadId: command.threadId,
             workspaceId: effectiveWorkspaceId,
@@ -1395,7 +1759,7 @@ const make = Effect.gen(function* () {
               ? IsoDateTime.make(DateTime.formatIso(command.settledAt))
               : now;
             const updates = existingRows
-              .filter((row) => row.settledAt === null)
+              .filter((row) => activeConcreteIds.has(row.workspaceId) && row.settledAt === null)
               .map((row) => ({ ...row, settledAt, pinnedAt: null }));
             if (updates.length > 0) {
               yield* store
@@ -1416,55 +1780,99 @@ const make = Effect.gen(function* () {
         }
 
         case "thread.archive": {
+          if (yield* isNonListedThread(command.threadId)) {
+            return yield* dispatchGlobal(command);
+          }
+          // Archiving always applies globally across all workspaces.
           const existingRows = yield* materializeLegacyThreadRows(
             command.threadId,
-            normalized.defaultWorkspaceId,
+            defaultConcreteWorkspaceId,
           );
-          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const now = yield* nowIso();
-          const nextEntry: ThreadWorkspaceStateEntry = {
-            threadId: command.threadId,
-            workspaceId: effectiveWorkspaceId,
-            seenAt: existing?.seenAt ?? now,
-            lastSentAt: existing?.lastSentAt ?? null,
-            settledAt: existing?.settledAt ?? null,
-            archivedAt: now,
-            pinnedAt: existing?.pinnedAt ?? null,
-            group: existing?.group ?? null,
-          };
+          const concreteRows = existingRows.filter((row) => activeConcreteIds.has(row.workspaceId));
+          const archivedEntries: ThreadWorkspaceStateEntry[] =
+            concreteRows.length > 0
+              ? concreteRows.map((entry) => ({
+                  ...entry,
+                  archivedAt: now,
+                  pinnedAt: null,
+                }))
+              : [
+                  {
+                    threadId: command.threadId,
+                    workspaceId: isEverything ? defaultConcreteWorkspaceId : effectiveWorkspaceId,
+                    seenAt: now,
+                    lastSentAt: null,
+                    settledAt: null,
+                    archivedAt: now,
+                    pinnedAt: null,
+                    group: null,
+                  },
+                ];
           yield* store
-            .upsert(nextEntry)
+            .upsertMany(archivedEntries)
             .pipe(
               Effect.mapError((cause) =>
                 toWorkspaceProfileError(
                   "thread.archive",
                   cause,
-                  "Failed to persist per-workspace archive.",
+                  "Failed to persist global workspace archive.",
                 ),
               ),
             );
-          const allRows = (yield* store
-            .listByThreadId(command.threadId)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError("thread.archive", cause, "Failed to read consensus rows."),
-              ),
-            )).filter((row) => activeWorkspaceIds.has(row.workspaceId));
-          const allArchived = allRows.length > 0 && allRows.every((row) => row.archivedAt !== null);
-          const result = allArchived
-            ? yield* dispatchGlobal(command)
-            : ({ sequence: yield* latestSequence(), replayed: false } as const);
-          yield* publish({ kind: "upsert", entries: [nextEntry] });
+          const result = yield* dispatchGlobal(command);
+          yield* publish({ kind: "upsert", entries: archivedEntries });
           return result;
         }
 
         case "thread.unarchive": {
+          if (yield* isNonListedThread(command.threadId)) {
+            return yield* dispatchGlobal(command);
+          }
           const existingRows = yield* materializeLegacyThreadRows(
             command.threadId,
-            normalized.defaultWorkspaceId,
+            defaultConcreteWorkspaceId,
           );
-          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const now = yield* nowIso();
+          if (isEverything) {
+            const concreteRows = existingRows.filter((row) =>
+              activeConcreteIds.has(row.workspaceId),
+            );
+            const targetRows =
+              concreteRows.length > 0
+                ? concreteRows
+                : [
+                    {
+                      threadId: command.threadId,
+                      workspaceId: defaultConcreteWorkspaceId,
+                      seenAt: now,
+                      lastSentAt: null,
+                      settledAt: null,
+                      archivedAt: null,
+                      pinnedAt: null,
+                      group: null,
+                    } satisfies ThreadWorkspaceStateEntry,
+                  ];
+            const unarchivedEntries = targetRows.map((entry) => ({
+              ...entry,
+              archivedAt: null,
+            }));
+            yield* store
+              .upsertMany(unarchivedEntries)
+              .pipe(
+                Effect.mapError((cause) =>
+                  toWorkspaceProfileError(
+                    "thread.unarchive",
+                    cause,
+                    "Failed to persist global workspace unarchive.",
+                  ),
+                ),
+              );
+            const result = yield* dispatchGlobal(command);
+            yield* publish({ kind: "upsert", entries: unarchivedEntries });
+            return result;
+          }
+          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const nextEntry: ThreadWorkspaceStateEntry = {
             threadId: command.threadId,
             workspaceId: effectiveWorkspaceId,
@@ -1502,9 +1910,20 @@ const make = Effect.gen(function* () {
         }
 
         case "thread.pin": {
+          if (yield* isNonListedThread(command.threadId)) {
+            return yield* dispatchGlobal(command);
+          }
+          if (isEverything) {
+            yield* updateWorkspaceDefaultViewPinOrGroup(
+              EVERYTHING_WORKSPACE_PROFILE_ID,
+              command.threadId,
+              { kind: "pin" },
+            );
+            return yield* dispatchGlobal(command);
+          }
           const existingRows = yield* materializeLegacyThreadRows(
             command.threadId,
-            normalized.defaultWorkspaceId,
+            defaultConcreteWorkspaceId,
           );
           const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const now = yield* nowIso();
@@ -1533,7 +1952,7 @@ const make = Effect.gen(function* () {
             kind: "pin",
           });
           let result: WorkspaceProfileCommandDispatchResult;
-          if (effectiveWorkspaceId === normalized.defaultWorkspaceId) {
+          if (effectiveWorkspaceId === defaultConcreteWorkspaceId) {
             result = yield* dispatchGlobal(command);
           } else {
             const baseline = yield* store
@@ -1555,9 +1974,20 @@ const make = Effect.gen(function* () {
         }
 
         case "thread.unpin": {
+          if (yield* isNonListedThread(command.threadId)) {
+            return yield* dispatchGlobal(command);
+          }
+          if (isEverything) {
+            yield* updateWorkspaceDefaultViewPinOrGroup(
+              EVERYTHING_WORKSPACE_PROFILE_ID,
+              command.threadId,
+              { kind: "unpin" },
+            );
+            return yield* dispatchGlobal(command);
+          }
           const existingRows = yield* materializeLegacyThreadRows(
             command.threadId,
-            normalized.defaultWorkspaceId,
+            defaultConcreteWorkspaceId,
           );
           const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const now = yield* nowIso();
@@ -1586,7 +2016,7 @@ const make = Effect.gen(function* () {
             kind: "unpin",
           });
           const result =
-            effectiveWorkspaceId === normalized.defaultWorkspaceId
+            effectiveWorkspaceId === defaultConcreteWorkspaceId
               ? yield* dispatchGlobal(command)
               : ({ sequence: yield* latestSequence(), replayed: false } as const);
           yield* publish({ kind: "upsert", entries: [nextEntry] });
@@ -1594,9 +2024,20 @@ const make = Effect.gen(function* () {
         }
 
         case "thread.group.set": {
+          if (yield* isNonListedThread(command.threadId)) {
+            return yield* dispatchGlobal(command);
+          }
+          if (isEverything) {
+            yield* updateWorkspaceDefaultViewPinOrGroup(
+              EVERYTHING_WORKSPACE_PROFILE_ID,
+              command.threadId,
+              { kind: "group", group: command.group },
+            );
+            return yield* dispatchGlobal(command);
+          }
           const existingRows = yield* materializeLegacyThreadRows(
             command.threadId,
-            normalized.defaultWorkspaceId,
+            defaultConcreteWorkspaceId,
           );
           const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           const now = yield* nowIso();
@@ -1626,7 +2067,7 @@ const make = Effect.gen(function* () {
             group: command.group,
           });
           const result =
-            effectiveWorkspaceId === normalized.defaultWorkspaceId
+            effectiveWorkspaceId === defaultConcreteWorkspaceId
               ? yield* dispatchGlobal(command)
               : ({ sequence: yield* latestSequence(), replayed: false } as const);
           yield* publish({ kind: "upsert", entries: [nextEntry] });
@@ -1651,7 +2092,9 @@ const make = Effect.gen(function* () {
         settings.workspaces,
         settings.defaultWorkspaceId,
       );
-      const activeIds = new Set(normalized.workspaces.map((ws) => ws.id));
+      const activeConcreteIds = new Set(
+        getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
+      );
       const states = (yield* store
         .listByThreadId(shell.id)
         .pipe(
@@ -1662,7 +2105,7 @@ const make = Effect.gen(function* () {
               "Failed to read thread workspace state.",
             ),
           ),
-        )).filter((row) => activeIds.has(row.workspaceId));
+        )).filter((row) => activeConcreteIds.has(row.workspaceId));
       const targetWorkspaceProfile = resolveWorkspaceProfile(
         normalized.workspaces,
         workspaceProfileId,
@@ -1692,7 +2135,9 @@ const make = Effect.gen(function* () {
           settings.workspaces,
           settings.defaultWorkspaceId,
         );
-        const activeIds = new Set(normalized.workspaces.map((ws) => ws.id));
+        const activeConcreteIds = new Set(
+          getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
+        );
         const statesByThread = yield* store
           .listByThreadIds(shells.map((s) => s.id))
           .pipe(
@@ -1716,7 +2161,7 @@ const make = Effect.gen(function* () {
             targetWorkspaceProfile,
             environmentId,
             statesForThread: (statesByThread.get(shell.id) ?? []).filter((row) =>
-              activeIds.has(row.workspaceId),
+              activeConcreteIds.has(row.workspaceId),
             ),
           }),
         );

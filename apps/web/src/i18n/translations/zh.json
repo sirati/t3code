@@ -6037,6 +6037,7 @@
   "dbd3febb5f3e109a": "打开运行",
   "687716a9a272fdbc": ["无法下载 ", ["name"]],
   "42c2b330d1501e1d": "附件不可用。",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "e4213495c52a2956": "无法中断当前这一轮。",
   "5a396eeba2174be7": "无法添加到聊天",
   "730483f0d07d3c11": "输入框正忙，请在就绪后重试。",
@@ -6060,6 +6061,8 @@
       }
     ]
   ],
+  "f0069d727b1ab87a": "Activating…",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "e45dcf348dd8213e": "此连接无法修改会话。",
   "4cf9f622f256004d": "找不到工作区文件夹",
   "4a57287a5c4bd4c6": "正在准备机器",
@@ -6067,6 +6070,7 @@
   "5fe8a6634a3529f6": "正在发送反馈",
   "67a503b54c93e830": "正在加载消息",
   "1d71de619ed453a1": "正在准备工作树",
+  "4d00bfb609d8175e": "This thread is in another workspace.",
   "14e47f82040ceff1": "复制命令时剪贴板 API 不可用。",
   "fe23c9028563a843": "无法将命令复制到剪贴板。",
   "53aa3165c34a2082": "复制命令",
@@ -7361,6 +7365,7 @@
   "e1e4c1a19b43ccce": "Hidden",
   "3fa8f2db539948b2": "加载中",
   "b655b62eded46c1a": "无法加载更早的会话，点击重试",
+  "0b8749c2d0d1621f": "Other Workspaces",
   "08ff4b5e32bc46b8": "没有匹配的项目。",
   "6392f9e0f61ae70c": "暂无项目",
   "19df05d390e2c3ae": "显示所有项目",
@@ -14576,6 +14581,7 @@
   "90affb45e8855742": ["在 ", ["host"], " 上打开"],
   "3e8600bbd366d3b6": "复制链接",
   "dbffeb94bb6f66bb": "复制其他",
+  "0dd90bba2559ad88": "Archive everywhere",
   "6a3ad942ccef649c": "无法复制链接",
   "aa33f1bf18961089": "已请求我审查",
   "01ae2533bad86ff9": "我创建的",
@@ -20120,6 +20126,30 @@
   "3619518d439b259d": "例如：工作、个人",
   "a9b1d067ab7aafb8": "无法重命名工作区。",
   "a42b4f7f552c4c1c": "重命名工作区",
+  "99e1c0775746204a": "Delete workspace",
+  "18a220a22e572e76": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled thread. Choose what to do with it before deleting."
+        ],
+        "other": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled threads. Choose what to do with them before deleting."
+        ]
+      }
+    ]
+  ],
+  "d5bd7df51307f66c": "Target workspace",
   "276733fc555906a9": "此环境中的每个工作区都拥有独立的会话视图、置顶项、分组和收件箱可见性。",
   "abaca0971371a217": "是否在此工作区中显示所有现有会话？",
   "89c3f791395ae0ac": "是，包含现有会话",
@@ -20128,6 +20158,19 @@
   "980c6674c62ef522": "从空白开始，仅显示在此工作区中新建的会话。旧会话仍可搜索。",
   "135f0709b8df3c56": "工作区名称",
   "5bd3f8983b016d1e": "创建工作区",
+  "5b1b93d00c0cf2c5": [
+    "Move all unsettled threads to ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "863a0e664ed6a9a7": "Keeps them active in the default workspace.",
+  "fd7795b0a8e2d7d8": "Move to a different workspace",
+  "a94d6744747cd43a": "Choose another workspace to keep these threads active in.",
+  "93aacb7f7be6b2da": "Settle everything",
+  "2bad814b51bb4ab8": "Settles them for this workspace and only settles globally if no other workspace has them active.",
+  "6beb48a78b5c1680": "Delete workspace",
   "2a3ac6c5345aff3c": "切换工作区，或选择标准客户端在此环境中看到的默认工作区。",
   "2543655df54b5176": "当前",
   "7129bf31afe48ca7": "默认工作区",

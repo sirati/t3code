@@ -116,6 +116,7 @@ export function SidebarSectionHeader(props: {
     | "not-settled-header"
     | "snoozed-header"
     | "settled-header"
+    | "other-workspaces-header"
     | "hidden-header";
   label: string;
   /** A muted trailing count. */
@@ -132,9 +133,11 @@ export function SidebarSectionHeader(props: {
         ? "not-settled"
         : props.marker === "snoozed-header"
           ? "snoozed"
-          : props.marker === "hidden-header"
-            ? "hidden"
-            : "settled";
+          : props.marker === "other-workspaces-header"
+            ? "other-workspaces"
+            : props.marker === "hidden-header"
+              ? "hidden"
+              : "settled";
   return (
     <SortableSidebarMarker
       marker={props.marker}

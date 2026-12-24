@@ -3,6 +3,7 @@ import {
   validateWorkspaceProfileName,
 } from "@t3tools/client-runtime/state/workspace-profiles";
 import {
+  isEverythingWorkspaceId,
   sanitizeWorkspaceProfileName,
   type EnvironmentId,
   type T3WorkspaceProfile,
@@ -66,6 +67,9 @@ export function resolveWorkspaceRenameSubmission(
   | { readonly action: "commit"; readonly name: string }
   | { readonly action: "noop" }
   | { readonly action: "error"; readonly message: string } {
+  if (isEverythingWorkspaceId(input.workspace.id)) {
+    return { action: "noop" };
+  }
   const errorMessage = workspaceNameValidationMessage(
     input.nextName,
     input.existingWorkspaces,

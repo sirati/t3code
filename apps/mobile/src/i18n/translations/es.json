@@ -12638,6 +12638,28 @@
   "cb0d9494d5cc454a": "No se pudo eliminar el espacio de trabajo",
   "d6bf5f7099281e28": "No se pudo actualizar el espacio de trabajo predeterminado",
   "953a39483d2b1317": "Crear espacio de trabajo",
+  "928c33c3b635b701": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " unsettled thread"],
+        "other": [["count"], " unsettled threads"]
+      }
+    ]
+  ],
+  "ad312e97c0b7a734": ["Delete “", ["name"], "”?"],
+  "4d49b1f58b00224f": [
+    "Choose what to do with ",
+    ["countLabel"],
+    " in this workspace before deleting it."
+  ],
+  "f3d4f61e5ec1d31f": ["Move all unsettled threads to ", ["name"]],
+  "841d364e7142f965": "Keeps them active in the default workspace.",
+  "09dd1db0fdb16cb2": "Move to a different workspace",
+  "16672977a31f97ca": "Move all unsettled threads into another workspace.",
+  "d73fe8d7462199e3": "Settle everything",
+  "6a9fe036c4edbf60": "Settles them for this workspace, and only marks a thread globally settled if no other workspace still has it active.",
   "8d19ef8795c8bf79": "Cada espacio de trabajo tiene sus propias vistas de hilos, elementos fijados, grupos y visibilidad de bandeja de entrada en este entorno.",
   "1329b6ce9097ea24": "Sí, incluir los hilos existentes",
   "7dd47007d9989977": "Los hilos activos existentes comienzan activos y los ya cerrados comienzan cerrados.",
@@ -12645,6 +12667,7 @@
   "44f6caefe9f6f960": "Empezar vacío solo con los hilos nuevos creados en este espacio de trabajo. Los hilos anteriores siguen siendo buscables.",
   "3619518d439b259d": "p. ej., Trabajo, Personal",
   "e9ad45543ac9b906": "El espacio de trabajo activo solo se aplica a este dispositivo. Los perfiles de espacio de trabajo se sincronizan entre los entornos conectados.",
+  "cd726016f1362d1f": "Built-in",
   "0325345a208bc875": "Activo",
   "12ba7656499a5d7b": ["Renombrar ", ["name"]],
   "d810ec7c6078968a": ["Eliminar ", ["name"]],
@@ -13183,6 +13206,8 @@
   "95954cda3130bded": "Envía los comentarios de aprobación sin adjuntos ni contexto añadido.",
   "3dc87739c7bec663": "No se pudo editar el mensaje",
   "2d70e3b344c65591": "No se pudo mostrar la conversación",
+  "77d747adec231522": "This thread is in another workspace.",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "3931dd33281646aa": "Iniciando la tarea…",
   "1e4799a24780496c": "Copiar enlace del prompt",
   "c8b554791f39f200": [["title"], " ", ["before"], " → ", ["after"], " tokens"],
@@ -13270,6 +13295,7 @@
   "004a7c346792b455": ["No se puede acceder a ", ["environment"]],
   "b0ef7fe4b1bf4c1d": "El hilo se abre cuando se conecte.",
   "4f612bf1873cfdc6": "Reintentando…",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "4e7c2a355bae7758": ["Subagente de ", ["title"]],
   "6dc6e15aee107fc5": ["De ", ["origin"]],
   "41205c2f80ac7c09": "No se pudo reanudar el hilo",
@@ -13439,6 +13465,19 @@
   ],
   "212c7a5ff1b4dcb4": "Contrae los hilos resueltos.",
   "09c38219cc596953": "Expande los hilos resueltos.",
+  "ef82a49623c60123": "Other Workspaces",
+  "64fa4cfbb6ba87c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " thread in other workspaces"],
+        "other": [["count"], " threads in other workspaces"]
+      }
+    ]
+  ],
+  "3b1154554b8212b4": "Collapses threads from other workspaces.",
+  "d3e075a2ece07833": "Expands threads from other workspaces.",
   "e6998174694df4fb": "Not Settled",
   "0403a897ad6aad35": [
     [
@@ -13483,7 +13522,9 @@
     ]
   ],
   "44cce1ae2a0c6181": "Organizar hilos…",
+  "58a7bd2e654ce08f": "Archive everywhere",
   "76381aba1fa60acd": "Prueba a copiar este hilo de nuevo.",
+  "ddf8d04593735d6e": ["Archive ", ["title"], " everywhere"],
   "3f2c947ba5cd21d9": "Abre el hilo. Desliza a la izquierda para archivarlo.",
   "efa198520bc8e843": "Abre el hilo. Desliza a la izquierda para archivar o posponer.",
   "5d62b7e79f946033": "Abre el hilo. Desliza a la izquierda para reactivarlo.",

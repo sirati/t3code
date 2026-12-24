@@ -118,6 +118,7 @@ import {
   ThreadListGroupHeader,
   ThreadListHiddenShelfHeader,
   ThreadListNotSettledShelfHeader,
+  ThreadListOtherWorkspacesShelfHeader,
   ThreadListPendingRow,
   ThreadListRow,
   ThreadListSettledShelfHeader,
@@ -228,7 +229,15 @@ interface HomeScreenProps {
 
 const ESTIMATED_THREAD_LIST_ROW_HEIGHT = 72;
 
-type HomeListItem = ThreadListRowItem | ThreadListShelfSpacerItem;
+type HomeListItem =
+  | ThreadListRowItem
+  | ThreadListShelfSpacerItem
+  | {
+      readonly type: "list-show-more";
+      readonly key: string;
+      readonly hiddenCount: number;
+      readonly state?: "loading" | "failed";
+    };
 // Rows away from the viewport skip their swipe actions (see
 // swipe-row-activation), so render further ahead: a fast fling then reaches
 // rows that are already built instead of rows still being rebuilt.
@@ -498,7 +507,17 @@ export function HomeScreen(props: HomeScreenProps) {
   const handleUnsettleThread = props.onUnsettleThread;
   const [noticeClearance, setNoticeClearance] = useState(0);
   const [settledVisibleCount, setSettledVisibleCount] = useState(THREAD_LIST_SETTLED_INITIAL_COUNT);
-  const settledResetKey = `${props.selectedEnvironmentId ?? "all"}:${projectScopeKey ?? "all"}:${props.searchQuery.trim()}`;
+  const {
+    workspaces: mobileWorkspaces,
+    activeWorkspace: activeMobileWorkspace,
+    statesByEnvironment: workspaceStatesByEnvironment,
+    isThreadInOtherWorkspaces,
+    shouldArchiveEverywhere,
+    getThreadWorkspaceEntries,
+    getRowSentFromLabel,
+    setThreadVisibility,
+  } = useMobileWorkspaces();
+  const settledResetKey = `${activeMobileWorkspace.id}:${props.selectedEnvironmentId ?? "all"}:${projectScopeKey ?? "all"}:${props.searchQuery.trim()}`;
   const [lastSettledResetKey, setLastSettledResetKey] = useState(settledResetKey);
   if (lastSettledResetKey !== settledResetKey) {
     setLastSettledResetKey(settledResetKey);
@@ -514,6 +533,7 @@ export function HomeScreen(props: HomeScreenProps) {
     workingShelfExpanded,
     notSettledShelfExpanded,
     hiddenShelfExpanded,
+    otherWorkspacesShelfExpanded,
     boringSidebarEnabled,
     collapsedProjectFolderKeys,
     toggledGroupKeys,
@@ -523,6 +543,7 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleWorkingShelf,
     toggleNotSettledShelf,
     toggleHiddenShelf,
+    toggleOtherWorkspacesShelf,
     toggleProjectFolder,
   } = useThreadListShelfPreferences();
   const {
@@ -535,14 +556,15 @@ export function HomeScreen(props: HomeScreenProps) {
     setThreadPinned: setThreadPinnedInView,
     setThreadsPinned: setThreadsPinnedInView,
   } = useMobileThreadViews();
-  const {
-    workspaces: mobileWorkspaces,
-    activeWorkspace: activeMobileWorkspace,
-    statesByEnvironment: workspaceStatesByEnvironment,
-    getThreadWorkspaceEntries,
-    getRowSentFromLabel,
-    setThreadVisibility,
-  } = useMobileWorkspaces();
+  const otherWorkspaceThreadKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const thread of props.threads) {
+      if (isThreadInOtherWorkspaces(thread)) {
+        keys.add(scopedThreadKey(thread.environmentId, thread.id));
+      }
+    }
+    return keys;
+  }, [props.threads, isThreadInOtherWorkspaces]);
   const handleSetThreadWorkspaceVisibility = useStableCallback(
     (targetThread: EnvironmentThreadShell, workspaceId: T3WorkspaceProfileId, visible: boolean) => {
       void setThreadVisibility({
@@ -670,6 +692,8 @@ export function HomeScreen(props: HomeScreenProps) {
     hideWorkingShelf,
     mailboxMode: isMailboxViewMode,
     hiddenThreadKeys,
+    activeWorkspaceId: activeMobileWorkspace.id,
+    otherWorkspaceThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes: activeThreadView.mailboxSnoozes,
     pinnedBehavior: activeThreadView.pinnedBehavior,
@@ -682,6 +706,7 @@ export function HomeScreen(props: HomeScreenProps) {
     ungroupedThreadKeys: activeThreadView.ungroupedThreadKeys,
     notSettledShelfExpanded,
     hiddenShelfExpanded,
+    otherWorkspacesShelfExpanded,
     projectFolders,
     snoozedShelfExpanded,
     settledShelfExpanded,
@@ -863,11 +888,37 @@ export function HomeScreen(props: HomeScreenProps) {
     },
     onBeforeEnterSelection: () => openSwipeableRef.current?.close(),
   });
-  const homeListItems = insertThreadListShelfSpacer(threadListItems);
+  const homeBaseListItems: readonly Exclude<HomeListItem, ThreadListShelfSpacerItem>[] = (() => {
+    if (!settledShelfExpanded || threadListLayout.hiddenSettledCount <= 0) {
+      return threadListItems;
+    }
+    const showMoreItem: Exclude<HomeListItem, ThreadListShelfSpacerItem> = {
+      type: "list-show-more",
+      key: "list-show-more",
+      hiddenCount: threadListLayout.hiddenSettledCount,
+      ...(olderSettledShelf.loading
+        ? { state: "loading" as const }
+        : olderSettledFailed
+          ? { state: "failed" as const }
+          : {}),
+    };
+    const insertIndex = threadListItems.findIndex(
+      (entry) => entry.type === "list-other-workspaces-shelf" || entry.type === "list-hidden-shelf",
+    );
+    return insertIndex < 0
+      ? [...threadListItems, showMoreItem]
+      : [
+          ...threadListItems.slice(0, insertIndex),
+          showMoreItem,
+          ...threadListItems.slice(insertIndex),
+        ];
+  })();
+  const homeListItems = insertThreadListShelfSpacer(homeBaseListItems);
   const hasAnyThreads =
     props.threads.some((thread) => thread.archivedAt === null) ||
     props.pendingTasks.length > 0 ||
     threadListLayout.settledCount > 0 ||
+    threadListLayout.otherWorkspacesCount > 0 ||
     (boringSidebarEnabled &&
       (props.projects.some((project) => project.pinnedAt != null && project.archivedAt == null) ||
         scopedProjectGroup !== null ||
@@ -922,6 +973,9 @@ export function HomeScreen(props: HomeScreenProps) {
   const homeItemsAreEqual = (previous: HomeListItem, item: HomeListItem): boolean => {
     if (previous.type === "list-shelf-spacer" && item.type === "list-shelf-spacer") {
       return true;
+    }
+    if (previous.type === "list-show-more" && item.type === "list-show-more") {
+      return previous.hiddenCount === item.hiddenCount && previous.state === item.state;
     }
     if (isThreadListRowItem(previous) && isThreadListRowItem(item)) {
       return threadListRowsAreEqual(previous, item);
@@ -1059,6 +1113,29 @@ export function HomeScreen(props: HomeScreenProps) {
         />
       );
     }
+    if (item.type === "list-other-workspaces-shelf") {
+      return (
+        <ThreadListOtherWorkspacesShelfHeader
+          count={item.count}
+          disabled={item.disabled}
+          expanded={item.expanded}
+          onToggle={toggleOtherWorkspacesShelf}
+          pane={sidebarSurface ? "sidebar" : "screen"}
+        />
+      );
+    }
+    if (item.type === "list-show-more") {
+      return (
+        <ThreadListShowMoreRow
+          pane={sidebarSurface ? "sidebar" : "screen"}
+          hiddenCount={item.hiddenCount}
+          {...(item.state === undefined ? {} : { state: item.state })}
+          onPress={() =>
+            showMoreOlderSettled(olderSettledShelf, olderSettledFailed, showMoreSettled)
+          }
+        />
+      );
+    }
     if (item.type === "list-hidden-shelf") {
       return (
         <ThreadListHiddenShelfHeader
@@ -1133,6 +1210,7 @@ export function HomeScreen(props: HomeScreenProps) {
         onOpenThreadPullRequests={handleOpenThreadPullRequests}
         onDeleteThread={handleDeleteThread}
         onArchiveThread={props.onArchiveThread}
+        archiveEverywhere={shouldArchiveEverywhere(thread)}
         onRenameThread={handleRenameThread}
         onRegenerateThreadTitle={handleRegenerateThreadTitle}
         titleRegenerationSupported={titleRegenerationEnvironmentIds.has(thread.environmentId)}
@@ -1167,7 +1245,7 @@ export function HomeScreen(props: HomeScreenProps) {
         }}
         workspaceEntries={getThreadWorkspaceEntries(thread)}
         onSetThreadWorkspaceVisibility={handleSetThreadWorkspaceVisibility}
-        sentFromLabel={getRowSentFromLabel(thread, hasSearchQuery, m)}
+        sentFromLabel={getRowSentFromLabel(thread, m)}
         onSetThreadAutoSettle={handleSetThreadAutoSettle}
         onMoveThread={handleMoveThread}
         onSwipeableClose={handleSwipeableClose}
@@ -1443,22 +1521,6 @@ export function HomeScreen(props: HomeScreenProps) {
                 ListHeaderComponent={listHeader}
                 // Lifted above the rows so an iOS filter menu's dismissal morph is not covered.
                 ListHeaderComponentStyle={{ zIndex: 1 }}
-                ListFooterComponent={
-                  settledShelfExpanded && threadListLayout.hiddenSettledCount > 0 ? (
-                    <ThreadListShowMoreRow
-                      pane={sidebarSurface ? "sidebar" : "screen"}
-                      hiddenCount={threadListLayout.hiddenSettledCount}
-                      {...(olderSettledShelf.loading
-                        ? { state: "loading" as const }
-                        : olderSettledFailed
-                          ? { state: "failed" as const }
-                          : {})}
-                      onPress={() =>
-                        showMoreOlderSettled(olderSettledShelf, olderSettledFailed, showMoreSettled)
-                      }
-                    />
-                  ) : null
-                }
                 // Rows inset their own content, so the card needs the same inset to clear the edges.
                 ListEmptyComponent={
                   <View className={sidebarSurface ? "px-3" : "px-5"}>{listEmpty}</View>

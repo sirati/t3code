@@ -11982,6 +11982,28 @@
   "cb0d9494d5cc454a": "ワークスペースを削除できませんでした",
   "d6bf5f7099281e28": "デフォルトのワークスペースを更新できませんでした",
   "953a39483d2b1317": "ワークスペースを作成",
+  "928c33c3b635b701": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " unsettled thread"],
+        "other": [["count"], " unsettled threads"]
+      }
+    ]
+  ],
+  "ad312e97c0b7a734": ["Delete “", ["name"], "”?"],
+  "4d49b1f58b00224f": [
+    "Choose what to do with ",
+    ["countLabel"],
+    " in this workspace before deleting it."
+  ],
+  "f3d4f61e5ec1d31f": ["Move all unsettled threads to ", ["name"]],
+  "841d364e7142f965": "Keeps them active in the default workspace.",
+  "09dd1db0fdb16cb2": "Move to a different workspace",
+  "16672977a31f97ca": "Move all unsettled threads into another workspace.",
+  "d73fe8d7462199e3": "Settle everything",
+  "6a9fe036c4edbf60": "Settles them for this workspace, and only marks a thread globally settled if no other workspace still has it active.",
   "8d19ef8795c8bf79": "各ワークスペースは、この環境上で独自のスレッドビュー、ピン留め、グループ、受信トレイ表示を持ちます。",
   "1329b6ce9097ea24": "はい、既存のスレッドを含める",
   "7dd47007d9989977": "既存のアクティブなスレッドはアクティブな状態で、完了済みのスレッドは完了済みとして開始されます。",
@@ -11989,6 +12011,7 @@
   "44f6caefe9f6f960": "このワークスペースで新規作成されたスレッドのみで開始します。過去のスレッドは引き続き検索できます。",
   "3619518d439b259d": "例: 仕事、個人",
   "e9ad45543ac9b906": "アクティブなワークスペースはこのデバイスにのみ適用されます。ワークスペースプロファイルは接続済みの環境間で同期されます。",
+  "cd726016f1362d1f": "Built-in",
   "0325345a208bc875": "アクティブ",
   "12ba7656499a5d7b": [["name"], " の名前を変更"],
   "d810ec7c6078968a": [["name"], " を削除"],
@@ -12519,6 +12542,8 @@
   "95954cda3130bded": "承認のフィードバックは、添付ファイルや追加のコンテキストなしで送信してください。",
   "3dc87739c7bec663": "メッセージを編集できませんでした",
   "2d70e3b344c65591": "会話を表示できませんでした",
+  "77d747adec231522": "This thread is in another workspace.",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "3931dd33281646aa": "タスクを開始しています…",
   "1e4799a24780496c": "プロンプトのリンクをコピー",
   "c8b554791f39f200": [["title"], " ", ["before"], " → ", ["after"], " トークン"],
@@ -12606,6 +12631,7 @@
   "004a7c346792b455": [["environment"], " に接続できません"],
   "b0ef7fe4b1bf4c1d": "接続されるとスレッドが開きます。",
   "4f612bf1873cfdc6": "再試行しています…",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "4e7c2a355bae7758": [["title"], " のサブエージェント"],
   "6dc6e15aee107fc5": [["origin"], " から"],
   "41205c2f80ac7c09": "スレッドを再開できませんでした",
@@ -12763,6 +12789,19 @@
   ],
   "212c7a5ff1b4dcb4": "対応済みのスレッドを折りたたみます。",
   "09c38219cc596953": "対応済みのスレッドを展開します。",
+  "ef82a49623c60123": "Other Workspaces",
+  "64fa4cfbb6ba87c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " thread in other workspaces"],
+        "other": [["count"], " threads in other workspaces"]
+      }
+    ]
+  ],
+  "3b1154554b8212b4": "Collapses threads from other workspaces.",
+  "d3e075a2ece07833": "Expands threads from other workspaces.",
   "e6998174694df4fb": "Not Settled",
   "0403a897ad6aad35": [
     [
@@ -12806,7 +12845,9 @@
     ]
   ],
   "44cce1ae2a0c6181": "スレッドを並べ替え…",
+  "58a7bd2e654ce08f": "Archive everywhere",
   "76381aba1fa60acd": "このスレッドをもう一度コピーしてください。",
+  "ddf8d04593735d6e": ["Archive ", ["title"], " everywhere"],
   "3f2c947ba5cd21d9": "スレッドを開きます。左にスワイプするとアーカイブします。",
   "efa198520bc8e843": "スレッドを開きます。左にスワイプするとアーカイブとスヌーズの操作を表示します。",
   "5d62b7e79f946033": "スレッドを開きます。左にスワイプすると再開します。",

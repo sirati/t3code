@@ -14,6 +14,8 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { mobilePreferencesAtom } from "../../state/preferences";
@@ -390,6 +392,11 @@ export interface ThreadDetailScreenProps {
   ) => void;
   readonly onSubmitUserInput: () => Promise<unknown>;
   readonly onDismissUserInput: () => Promise<unknown>;
+  readonly otherWorkspaceGate?: {
+    readonly workspaceName: string;
+    readonly activating: boolean;
+  } | null;
+  readonly onActivateOtherWorkspace?: () => void;
   readonly showContent?: boolean;
 }
 
@@ -920,7 +927,12 @@ function ThreadDetailBody(
   const backgroundLine = props.onCloseBackground ? workLine("background", background, true) : null;
   const userActionLine = workLine("user-action", userAction, backgroundLine === null);
   const lifecycleLine = ((): ThreadStatusLineModel | null => {
-    if (contentPresentationKind !== "ready" || !(lifecycleSnoozed || settled || woke)) return null;
+    if (
+      props.otherWorkspaceGate ||
+      contentPresentationKind !== "ready" ||
+      !(lifecycleSnoozed || settled || woke)
+    )
+      return null;
     const actionLabel = lifecycleSnoozed
       ? gt`Wake now`
       : settled
@@ -2328,6 +2340,34 @@ function ThreadDetailBody(
                                 })
                         }
                       />
+                    </View>
+                  ) : props.otherWorkspaceGate ? (
+                    <View
+                      testID="mobile-other-workspace-composer-gate"
+                      className="self-center px-3 pt-1.5"
+                      style={{
+                        width: "100%",
+                        maxWidth: contentMaxWidth,
+                        paddingBottom: composerBottomInset + 6,
+                      }}
+                    >
+                      <View className="flex-row items-center justify-between gap-3 rounded-2xl border border-border-subtle bg-card px-3.5 py-2.5">
+                        <Text className="min-w-0 flex-1 text-xs text-foreground-muted">
+                          {gt`This thread is in another workspace.`}
+                        </Text>
+                        <View testID="mobile-activate-in-workspace-button">
+                          <Button
+                            tone="primary"
+                            size="compact"
+                            loading={props.otherWorkspaceGate.activating}
+                            disabled={
+                              !props.canOperateThread || props.otherWorkspaceGate.activating
+                            }
+                            label={gt`Activate in workspace ${{ name: props.otherWorkspaceGate.workspaceName }}`}
+                            onPress={() => props.onActivateOtherWorkspace?.()}
+                          />
+                        </View>
+                      </View>
                     </View>
                   ) : (
                     <>

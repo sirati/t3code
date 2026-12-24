@@ -12621,6 +12621,28 @@
   "cb0d9494d5cc454a": "Não foi possível excluir o workspace",
   "d6bf5f7099281e28": "Não foi possível atualizar o workspace padrão",
   "953a39483d2b1317": "Criar workspace",
+  "928c33c3b635b701": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " unsettled thread"],
+        "other": [["count"], " unsettled threads"]
+      }
+    ]
+  ],
+  "ad312e97c0b7a734": ["Delete “", ["name"], "”?"],
+  "4d49b1f58b00224f": [
+    "Choose what to do with ",
+    ["countLabel"],
+    " in this workspace before deleting it."
+  ],
+  "f3d4f61e5ec1d31f": ["Move all unsettled threads to ", ["name"]],
+  "841d364e7142f965": "Keeps them active in the default workspace.",
+  "09dd1db0fdb16cb2": "Move to a different workspace",
+  "16672977a31f97ca": "Move all unsettled threads into another workspace.",
+  "d73fe8d7462199e3": "Settle everything",
+  "6a9fe036c4edbf60": "Settles them for this workspace, and only marks a thread globally settled if no other workspace still has it active.",
   "8d19ef8795c8bf79": "Cada workspace tem suas próprias visualizações de threads, fixações, grupos e visibilidade na caixa de entrada neste ambiente.",
   "1329b6ce9097ea24": "Sim, incluir threads existentes",
   "7dd47007d9989977": "Threads ativas existentes começam ativas e as já concluídas começam concluídas.",
@@ -12628,6 +12650,7 @@
   "44f6caefe9f6f960": "Começar vazio apenas com novas threads criadas neste workspace. Threads antigas continuam pesquisáveis.",
   "3619518d439b259d": "ex.: Trabalho, Pessoal",
   "e9ad45543ac9b906": "O workspace ativo se aplica apenas a este dispositivo. Os perfis de workspace são sincronizados entre ambientes conectados.",
+  "cd726016f1362d1f": "Built-in",
   "0325345a208bc875": "Ativo",
   "12ba7656499a5d7b": ["Renomear ", ["name"]],
   "d810ec7c6078968a": ["Excluir ", ["name"]],
@@ -13178,6 +13201,8 @@
   "95954cda3130bded": "Envie o feedback da aprovação sem anexos nem contexto adicional.",
   "3dc87739c7bec663": "Não foi possível editar a mensagem",
   "2d70e3b344c65591": "Não foi possível exibir a conversa",
+  "77d747adec231522": "This thread is in another workspace.",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "3931dd33281646aa": "Iniciando a tarefa…",
   "1e4799a24780496c": "Copiar link do prompt",
   "c8b554791f39f200": [["title"], " ", ["before"], " → ", ["after"], " tokens"],
@@ -13265,6 +13290,7 @@
   "004a7c346792b455": ["Não foi possível alcançar ", ["environment"]],
   "b0ef7fe4b1bf4c1d": "A thread abre quando a conexão for feita.",
   "4f612bf1873cfdc6": "Tentando novamente…",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "4e7c2a355bae7758": ["Subagente de ", ["title"]],
   "6dc6e15aee107fc5": ["De ", ["origin"]],
   "41205c2f80ac7c09": "Não foi possível retomar a thread",
@@ -13432,6 +13458,19 @@
   ],
   "212c7a5ff1b4dcb4": "Recolhe as threads concluídas.",
   "09c38219cc596953": "Expande as threads concluídas.",
+  "ef82a49623c60123": "Other Workspaces",
+  "64fa4cfbb6ba87c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " thread in other workspaces"],
+        "other": [["count"], " threads in other workspaces"]
+      }
+    ]
+  ],
+  "3b1154554b8212b4": "Collapses threads from other workspaces.",
+  "d3e075a2ece07833": "Expands threads from other workspaces.",
   "e6998174694df4fb": "Not Settled",
   "0403a897ad6aad35": [
     [
@@ -13476,7 +13515,9 @@
     ]
   ],
   "44cce1ae2a0c6181": "Organizar threads…",
+  "58a7bd2e654ce08f": "Archive everywhere",
   "76381aba1fa60acd": "Tente copiar esta thread novamente.",
+  "ddf8d04593735d6e": ["Archive ", ["title"], " everywhere"],
   "3f2c947ba5cd21d9": "Abre a thread. Deslize para a esquerda para arquivar.",
   "efa198520bc8e843": "Abre a thread. Deslize para a esquerda para arquivar e adiar.",
   "5d62b7e79f946033": "Abre a thread. Deslize para a esquerda para despertar.",

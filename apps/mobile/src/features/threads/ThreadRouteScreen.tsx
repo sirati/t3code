@@ -701,28 +701,19 @@ function ThreadRouteHeader(
     readonly statusAccent: boolean;
     readonly environmentLabel: string | null;
     readonly originLabel: string | null;
-    readonly sentFromLabel?: string | null;
   },
 ) {
   const m = useMessages();
   const projects = useProjects();
   const projectGroupingSettings = useMobileProjectGroupingSettings();
-  const {
-    project,
-    statusLabel,
-    statusAccent,
-    environmentLabel,
-    originLabel,
-    sentFromLabel,
-    ...headerProps
-  } = props;
+  const { project, statusLabel, statusAccent, environmentLabel, originLabel, ...headerProps } =
+    props;
   const projectTitle = project
     ? (scratchProjectDefaultLabel(project, m) ??
       resolveProjectDisplayTitle(project, projects, projectGroupingSettings))
     : null;
   const subtitle =
-    statusLabel ??
-    [projectTitle, environmentLabel, originLabel, sentFromLabel].filter(Boolean).join(" · ");
+    statusLabel ?? [projectTitle, environmentLabel, originLabel].filter(Boolean).join(" · ");
   return (
     <ThreadHeader
       {...headerProps}
@@ -750,7 +741,15 @@ function ThreadRouteContent(
     selectedThreadProject,
     selectedEnvironmentConnection,
   } = useThreadSelection();
-  const { getSentFromLabel } = useMobileWorkspaces();
+  const {
+    activeWorkspace: activeMobileWorkspace,
+    isThreadInOtherWorkspaces,
+    projectThreadForActiveWorkspace,
+    setThreadVisibility,
+  } = useMobileWorkspaces();
+  const [activatingWorkspaceThreadKey, setActivatingWorkspaceThreadKey] = useState<string | null>(
+    null,
+  );
   useRememberThreadProject(selectedThreadProject);
   const canOperateThread = useEnvironmentScope(
     selectedThread?.environmentId ?? null,
@@ -928,14 +927,36 @@ function ThreadRouteContent(
   const routeConnectionError = routeEnvironmentRuntime
     ? runtimeConnectionErrorText(routeEnvironmentRuntime, m)
     : null;
-  const selectedThreadWithDraftSettings = selectedThread
+  const projectedSelectedThread =
+    selectedThread && selectedThreadListed
+      ? projectThreadForActiveWorkspace(selectedThread)
+      : selectedThread;
+  const selectedThreadWithDraftSettings = projectedSelectedThread
     ? {
-        ...selectedThread,
-        modelSelection: composer.modelSelection ?? selectedThread.modelSelection,
-        runtimeMode: composer.runtimeMode ?? selectedThread.runtimeMode,
-        interactionMode: composer.interactionMode ?? selectedThread.interactionMode,
+        ...projectedSelectedThread,
+        modelSelection: composer.modelSelection ?? projectedSelectedThread.modelSelection,
+        runtimeMode: composer.runtimeMode ?? projectedSelectedThread.runtimeMode,
+        interactionMode: composer.interactionMode ?? projectedSelectedThread.interactionMode,
       }
     : null;
+  const selectedThreadInOtherWorkspaces = Boolean(
+    selectedThread && selectedThreadListed && isThreadInOtherWorkspaces(selectedThread),
+  );
+  const handleActivateInActiveWorkspace = useStableCallback(async () => {
+    if (!selectedThread) return;
+    const key = scopedThreadKey(selectedThread.environmentId, selectedThread.id);
+    if (activatingWorkspaceThreadKey === key) return;
+    setActivatingWorkspaceThreadKey(key);
+    const succeeded = await setThreadVisibility({
+      threadRef: { environmentId: selectedThread.environmentId, threadId: selectedThread.id },
+      workspaceId: activeMobileWorkspace.id,
+      visible: true,
+    });
+    setActivatingWorkspaceThreadKey((current) => (current === key ? null : current));
+    if (!succeeded) {
+      Dialog.alert(gt`Could not activate thread in workspace`, gt`Try again.`);
+    }
+  });
 
   const usesNativeHeaderGlass = NATIVE_LIQUID_GLASS_SUPPORTED;
   const delegatedFrom = selectedThread?.delegatedFrom ?? null;
@@ -952,8 +973,6 @@ function ThreadRouteContent(
       : selectedThread?.linkOrigin
         ? gt`From ${{ origin: selectedThread.linkOrigin.label }}`
         : null;
-  const headerSentFromLabel =
-    selectedThreadListed && selectedThread ? getSentFromLabel(selectedThread, m) : null;
   const gitStatus = useEnvironmentQuery(
     selectedThread !== null && selectedThreadCwd !== null
       ? vcsEnvironment.status({
@@ -1650,7 +1669,6 @@ function ThreadRouteContent(
               statusAccent={syncingMessages}
               environmentLabel={selectedEnvironmentConnection?.environmentLabel ?? null}
               originLabel={headerOriginLabel}
-              sentFromLabel={headerSentFromLabel}
               gitControls={threadGitControlProps}
               activityMenu={activityMenu}
               hasThreadCwd={selectedThreadCwd !== null}
@@ -1663,6 +1681,19 @@ function ThreadRouteContent(
         }
         canOperateThread={canOperateThread}
         selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
+        otherWorkspaceGate={
+          selectedThreadInOtherWorkspaces
+            ? {
+                workspaceName: activeMobileWorkspace.name,
+                activating:
+                  activatingWorkspaceThreadKey ===
+                  scopedThreadKey(selectedThread.environmentId, selectedThread.id),
+              }
+            : null
+        }
+        onActivateOtherWorkspace={
+          selectedThreadInOtherWorkspaces ? () => void handleActivateInActiveWorkspace() : undefined
+        }
         selectedThreadDetailRef={selectedThreadDetailRef}
         sideChats={activity?.kind === "side-chats" ? sideChats : pendingSideChats}
         onCloseSideChats={activity?.kind === "side-chats" ? hideActivity : undefined}

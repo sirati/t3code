@@ -23,6 +23,7 @@ export interface ThreadBaselineSnapshot {
   readonly archivedAt: IsoDateTime | null;
   readonly pinnedAt: IsoDateTime | null;
   readonly group: ThreadGroup | null;
+  readonly isListed: boolean;
 }
 
 interface RawThreadWorkspaceStateRow {
@@ -44,6 +45,7 @@ interface RawThreadBaselineRow {
   readonly settled_at: string | null;
   readonly pinned_at: string | null;
   readonly group_json: string | null;
+  readonly is_listed: number;
 }
 
 const decodeThreadGroup = Schema.decodeUnknownOption(Schema.fromJsonString(ThreadGroup));
@@ -83,6 +85,7 @@ function mapBaselineRow(row: RawThreadBaselineRow): ThreadBaselineSnapshot {
     archivedAt: row.archived_at === null ? null : IsoDateTime.make(row.archived_at),
     pinnedAt: row.pinned_at === null ? null : IsoDateTime.make(row.pinned_at),
     group: parseGroupJson(row.group_json),
+    isListed: row.is_listed !== 0,
   };
 }
 
@@ -105,6 +108,9 @@ export class WorkspaceProfileStore extends Context.Service<
       ReadonlyMap<ThreadId, ReadonlyArray<ThreadWorkspaceStateEntry>>,
       PersistenceSqlError
     >;
+    readonly listUnsettledByWorkspaceId: (
+      workspaceId: T3WorkspaceProfileId,
+    ) => Effect.Effect<ReadonlyArray<ThreadWorkspaceStateEntry>, PersistenceSqlError>;
     readonly listArchivedOrHiddenThreadIdsForWorkspace: (
       workspaceId: T3WorkspaceProfileId,
       activeWorkspaceIds: ReadonlyArray<T3WorkspaceProfileId>,
@@ -148,10 +154,24 @@ const make = Effect.gen(function* () {
         ),
       );
 
+  // Matches `isListedThreadLineage` so subagents, side chats, and workflow steps never bloat workspace state.
+  const listedThreadSql = sql`(
+    NOT json_valid(t.payload_json)
+    OR (
+      json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+      AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
+      AND json_extract(t.payload_json, '$.lineage.workflowStep') IS NOT 1
+    )
+  )`;
+
   const listAll = Effect.fn("WorkspaceProfileStore.listAll")(function* () {
     const rows = yield* sql<RawThreadWorkspaceStateRow>`
-      SELECT thread_id, workspace_id, seen_at, last_sent_at, settled_at, archived_at, pinned_at, group_json
-      FROM thread_workspace_state
+      SELECT s.thread_id, s.workspace_id, s.seen_at, s.last_sent_at, s.settled_at, s.archived_at, s.pinned_at, s.group_json
+      FROM thread_workspace_state s
+      INNER JOIN orchestration_v2_projection_threads t
+        ON t.thread_id = s.thread_id
+      WHERE t.deleted_at IS NULL
+        AND ${listedThreadSql}
     `.pipe(wrapError("WorkspaceProfileStore.listAll"));
     return rows.map(mapStateRow);
   });
@@ -206,6 +226,24 @@ const make = Effect.gen(function* () {
     return grouped as ReadonlyMap<ThreadId, ReadonlyArray<ThreadWorkspaceStateEntry>>;
   });
 
+  const listUnsettledByWorkspaceId = Effect.fn("WorkspaceProfileStore.listUnsettledByWorkspaceId")(
+    function* (workspaceId: T3WorkspaceProfileId) {
+      const rows = yield* sql<RawThreadWorkspaceStateRow>`
+        SELECT s.thread_id, s.workspace_id, s.seen_at, s.last_sent_at, s.settled_at, s.archived_at, s.pinned_at, s.group_json
+        FROM thread_workspace_state s
+        INNER JOIN orchestration_v2_projection_threads t
+          ON t.thread_id = s.thread_id
+        WHERE s.workspace_id = ${workspaceId}
+          AND s.archived_at IS NULL
+          AND s.settled_at IS NULL
+          AND t.deleted_at IS NULL
+          AND t.archived_at IS NULL
+          AND ${listedThreadSql}
+      `.pipe(wrapError("WorkspaceProfileStore.listUnsettledByWorkspaceId"));
+      return rows.map(mapStateRow);
+    },
+  );
+
   const listArchivedOrHiddenThreadIdsForWorkspace = Effect.fn(
     "WorkspaceProfileStore.listArchivedOrHiddenThreadIdsForWorkspace",
   )(function* (
@@ -223,6 +261,7 @@ const make = Effect.gen(function* () {
       INNER JOIN orchestration_v2_projection_threads t
         ON t.thread_id = s.thread_id
       WHERE t.deleted_at IS NULL
+        AND ${listedThreadSql}
     `.pipe(wrapError("WorkspaceProfileStore.listArchivedOrHiddenThreadIdsForWorkspace"));
     const byThread = new Map<
       ThreadId,
@@ -253,15 +292,17 @@ const make = Effect.gen(function* () {
   )(function* () {
     const rows = yield* sql<RawThreadBaselineRow>`
       SELECT
-        thread_id,
-        created_at,
-        archived_at,
-        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END AS settled_override,
-        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END AS settled_at,
-        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pinnedAt') END AS pinned_at,
-        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.group') END AS group_json
-      FROM orchestration_v2_projection_threads
-      WHERE deleted_at IS NULL
+        t.thread_id,
+        t.created_at,
+        t.archived_at,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledOverride') END AS settled_override,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledAt') END AS settled_at,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.pinnedAt') END AS pinned_at,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.group') END AS group_json,
+        1 AS is_listed
+      FROM orchestration_v2_projection_threads t
+      WHERE t.deleted_at IS NULL
+        AND ${listedThreadSql}
     `.pipe(wrapError("WorkspaceProfileStore.listExistingNonDeletedThreads"));
     return rows.map(mapBaselineRow);
   });
@@ -271,15 +312,16 @@ const make = Effect.gen(function* () {
   ) {
     const rows = yield* sql<RawThreadBaselineRow>`
       SELECT
-        thread_id,
-        created_at,
-        archived_at,
-        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END AS settled_override,
-        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END AS settled_at,
-        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.pinnedAt') END AS pinned_at,
-        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.group') END AS group_json
-      FROM orchestration_v2_projection_threads
-      WHERE thread_id = ${threadId} AND deleted_at IS NULL
+        t.thread_id,
+        t.created_at,
+        t.archived_at,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledOverride') END AS settled_override,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledAt') END AS settled_at,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.pinnedAt') END AS pinned_at,
+        CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.group') END AS group_json,
+        CASE WHEN ${listedThreadSql} THEN 1 ELSE 0 END AS is_listed
+      FROM orchestration_v2_projection_threads t
+      WHERE t.thread_id = ${threadId} AND t.deleted_at IS NULL
       LIMIT 1
     `.pipe(wrapError("WorkspaceProfileStore.getThreadBaseline"));
     const first = rows[0];
@@ -369,6 +411,7 @@ const make = Effect.gen(function* () {
     listByThreadId,
     listByWorkspaceId,
     listByThreadIds,
+    listUnsettledByWorkspaceId,
     listArchivedOrHiddenThreadIdsForWorkspace,
     listExistingNonDeletedThreads,
     getThreadBaseline,

@@ -1,10 +1,15 @@
 import {
   WORKSPACE_PROFILE_NAME_MAX_LENGTH,
+  getConcreteWorkspaceProfiles,
+  isEverythingWorkspaceId,
+  resolveDefaultConcreteWorkspaceId,
   sanitizeWorkspaceProfileName,
   type T3WorkspaceProfile,
   type T3WorkspaceProfileId,
+  type WorkspaceProfileDeleteUnsettledThreadsAction,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { canDeleteWorkspaceProfile } from "@t3tools/client-runtime/state/workspace-profiles";
+import { T, useGT, Var, plural, part } from "gt-react";
 import {
   CheckIcon,
   LayoutGridIcon,
@@ -298,6 +303,220 @@ function RenameWorkspaceDialog(props: RenameWorkspaceDialogProps) {
   );
 }
 
+interface DeleteWorkspaceDialogProps {
+  readonly workspace: T3WorkspaceProfile | null;
+  readonly unsettledCount: number;
+  readonly concreteWorkspaces: ReadonlyArray<T3WorkspaceProfile>;
+  readonly defaultWorkspaceId: T3WorkspaceProfileId;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly onConfirmDelete: (
+    workspaceId: T3WorkspaceProfileId,
+    action: WorkspaceProfileDeleteUnsettledThreadsAction,
+  ) => Promise<boolean>;
+}
+
+function DeleteWorkspaceDialog(props: DeleteWorkspaceDialogProps) {
+  const {
+    workspace,
+    unsettledCount,
+    concreteWorkspaces,
+    defaultWorkspaceId,
+    onOpenChange,
+    onConfirmDelete,
+  } = props;
+  const gt = useGT();
+  const otherConcrete = concreteWorkspaces.filter((ws) => ws.id !== workspace?.id);
+  const defaultConcreteId = resolveDefaultConcreteWorkspaceId(
+    concreteWorkspaces,
+    defaultWorkspaceId,
+  );
+  const defaultTarget = otherConcrete.find((ws) => ws.id === defaultConcreteId) ?? null;
+  const nonDefaultTargets = otherConcrete.filter((ws) => ws.id !== defaultTarget?.id);
+  const defaultMode: "move-default" | "move-other" | "settle" = defaultTarget
+    ? "move-default"
+    : otherConcrete.length > 0
+      ? "move-other"
+      : "settle";
+  const [mode, setMode] = useState<"move-default" | "move-other" | "settle">(defaultMode);
+  const [selectedOtherId, setSelectedOtherId] = useState<T3WorkspaceProfileId>(
+    nonDefaultTargets[0]?.id ?? otherConcrete[0]?.id ?? defaultConcreteId,
+  );
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!workspace) return;
+    let action: WorkspaceProfileDeleteUnsettledThreadsAction;
+    if (mode === "move-default" && defaultTarget) {
+      action = { kind: "move", targetWorkspaceId: defaultTarget.id };
+    } else if (mode === "move-other" && otherConcrete.length > 0) {
+      const targetId =
+        otherConcrete.find((ws) => ws.id === selectedOtherId)?.id ?? otherConcrete[0]!.id;
+      action = { kind: "move", targetWorkspaceId: targetId };
+    } else {
+      action = { kind: "settle" };
+    }
+    setSubmitting(true);
+    const deleted = await onConfirmDelete(workspace.id, action);
+    setSubmitting(false);
+    if (deleted) {
+      onOpenChange(false);
+    }
+  };
+
+  return (
+    <Dialog open={workspace !== null} onOpenChange={onOpenChange}>
+      <DialogPopup className="max-w-md" data-testid="delete-workspace-dialog">
+        <form className="flex min-h-0 flex-col" onSubmit={(event) => void handleSubmit(event)}>
+          <DialogHeader>
+            <DialogTitle>{gt`Delete workspace`}</DialogTitle>
+            <DialogDescription>
+              {workspace
+                ? gt`${plural(
+                    { count: unsettledCount },
+                    {
+                      one: part`"${{ name: workspace.name }}" has ${{ count: unsettledCount }} unsettled thread. Choose what to do with it before deleting.`,
+                      other: part`"${{ name: workspace.name }}" has ${{ count: unsettledCount }} unsettled threads. Choose what to do with them before deleting.`,
+                    },
+                  )}`
+                : null}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            <div className="grid gap-2">
+              {defaultTarget ? (
+                <label
+                  className={cn(
+                    "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 text-sm transition-colors",
+                    mode === "move-default"
+                      ? "border-primary bg-primary/5"
+                      : "border-border hover:bg-muted/40",
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="deleteUnsettledAction"
+                    checked={mode === "move-default"}
+                    onChange={() => setMode("move-default")}
+                    data-testid="delete-workspace-move-default"
+                    className="mt-0.5"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-medium text-foreground">
+                      <T>
+                        Move all unsettled threads to <Var>{defaultTarget.name}</Var>
+                      </T>
+                    </span>
+                    <span className="block text-xs text-muted-foreground">
+                      <T>Keeps them active in the default workspace.</T>
+                    </span>
+                  </span>
+                </label>
+              ) : null}
+              {otherConcrete.length > 0 && (nonDefaultTargets.length > 0 || !defaultTarget) ? (
+                <div
+                  className={cn(
+                    "rounded-lg border px-3 py-2 text-sm transition-colors",
+                    mode === "move-other"
+                      ? "border-primary bg-primary/5"
+                      : "border-border hover:bg-muted/40",
+                  )}
+                >
+                  <label className="flex cursor-pointer items-start gap-2.5">
+                    <input
+                      type="radio"
+                      name="deleteUnsettledAction"
+                      checked={mode === "move-other"}
+                      onChange={() => setMode("move-other")}
+                      data-testid="delete-workspace-move-other"
+                      className="mt-0.5"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="block font-medium text-foreground">
+                        <T>Move to a different workspace</T>
+                      </span>
+                      <span className="block text-xs text-muted-foreground">
+                        <T>Choose another workspace to keep these threads active in.</T>
+                      </span>
+                    </span>
+                  </label>
+                  {mode === "move-other" ? (
+                    <div className="mt-2 pl-6">
+                      <select
+                        aria-label={gt`Target workspace`}
+                        value={selectedOtherId}
+                        onChange={(event) => setSelectedOtherId(event.target.value)}
+                        data-testid="delete-workspace-target-select"
+                        className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground"
+                      >
+                        {(nonDefaultTargets.length > 0 ? nonDefaultTargets : otherConcrete).map(
+                          (candidate) => (
+                            <option key={candidate.id} value={candidate.id}>
+                              {candidate.name}
+                            </option>
+                          ),
+                        )}
+                      </select>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+              <label
+                className={cn(
+                  "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 text-sm transition-colors",
+                  mode === "settle"
+                    ? "border-primary bg-primary/5"
+                    : "border-border hover:bg-muted/40",
+                )}
+              >
+                <input
+                  type="radio"
+                  name="deleteUnsettledAction"
+                  checked={mode === "settle"}
+                  onChange={() => setMode("settle")}
+                  data-testid="delete-workspace-settle"
+                  className="mt-0.5"
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium text-foreground">
+                    <T>Settle everything</T>
+                  </span>
+                  <span className="block text-xs text-muted-foreground">
+                    <T>
+                      Settles them for this workspace and only settles globally if no other
+                      workspace has them active.
+                    </T>
+                  </span>
+                </span>
+              </label>
+            </div>
+          </DialogPanel>
+          <DialogFooter>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={submitting}
+              onClick={() => onOpenChange(false)}
+            >
+              <T>Cancel</T>
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              variant="destructive"
+              disabled={submitting}
+              data-testid="delete-workspace-confirm"
+            >
+              <T>Delete workspace</T>
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
 export function WorkspaceProfilesSettingsSection() {
   const gt = useGT();
   const {
@@ -310,12 +529,26 @@ export function WorkspaceProfilesSettingsSection() {
     renameWorkspace,
     deleteWorkspace,
     setDefaultWorkspace,
+    countUnsettledThreads,
   } = useWorkspaceProfiles();
   const [createOpen, setCreateOpen] = useState(false);
   const [renamingWorkspace, setRenamingWorkspace] = useState<T3WorkspaceProfile | null>(null);
+  const [deletingWorkspace, setDeletingWorkspace] = useState<{
+    readonly workspace: T3WorkspaceProfile;
+    readonly unsettledCount: number;
+  } | null>(null);
 
-  const canDelete = workspaces.length > 1;
+  const concreteWorkspaces = getConcreteWorkspaceProfiles(workspaces);
   const disabled = environmentId === null;
+
+  const handleDeleteClick = (workspace: T3WorkspaceProfile) => {
+    const unsettledCount = countUnsettledThreads(workspace.id);
+    if (unsettledCount > 0) {
+      setDeletingWorkspace({ workspace, unsettledCount });
+      return;
+    }
+    void deleteWorkspace({ workspaceId: workspace.id });
+  };
 
   return (
     <div className="space-y-3" data-testid="workspace-profiles-settings">
@@ -342,6 +575,12 @@ export function WorkspaceProfilesSettingsSection() {
         {workspaces.map((workspace) => {
           const isActive = workspace.id === activeWorkspace.id;
           const isDefault = workspace.id === defaultWorkspaceId;
+          const isBuiltIn = isEverythingWorkspaceId(workspace.id);
+          const canDeleteThis = canDeleteWorkspaceProfile({
+            workspaceId: workspace.id,
+            workspaces,
+            defaultWorkspaceIds: [defaultWorkspaceId],
+          });
           return (
             <div
               key={workspace.id}
@@ -353,6 +592,11 @@ export function WorkspaceProfilesSettingsSection() {
                 <span className="truncate text-sm font-medium text-foreground">
                   {workspace.name}
                 </span>
+                {isBuiltIn ? (
+                  <span className="rounded bg-muted px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
+                    <T>Built-in</T>
+                  </span>
+                ) : null}
                 {isActive ? (
                   <span className="rounded bg-primary/12 px-1.5 py-0.5 text-2xs font-medium text-primary">
                     <T>Active</T>
@@ -390,26 +634,30 @@ export function WorkspaceProfilesSettingsSection() {
                     <T>Set default</T>
                   </Button>
                 ) : null}
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={disabled}
-                  aria-label={gt`Rename ${{ name: workspace.name }}`}
-                  onClick={() => setRenamingWorkspace(workspace)}
-                  data-testid={`workspace-profile-rename-${workspace.id}`}
-                >
-                  <PencilIcon className="size-3.5" aria-hidden />
-                </Button>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={disabled || !canDelete}
-                  aria-label={gt`Delete ${{ name: workspace.name }}`}
-                  onClick={() => void deleteWorkspace({ workspaceId: workspace.id })}
-                  data-testid={`workspace-profile-delete-${workspace.id}`}
-                >
-                  <Trash2Icon className="size-3.5" aria-hidden />
-                </Button>
+                {!isBuiltIn ? (
+                  <>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={disabled}
+                      aria-label={gt`Rename ${{ name: workspace.name }}`}
+                      onClick={() => setRenamingWorkspace(workspace)}
+                      data-testid={`workspace-profile-rename-${workspace.id}`}
+                    >
+                      <PencilIcon className="size-3.5" aria-hidden />
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={disabled || !canDeleteThis}
+                      aria-label={gt`Delete ${{ name: workspace.name }}`}
+                      onClick={() => handleDeleteClick(workspace)}
+                      data-testid={`workspace-profile-delete-${workspace.id}`}
+                    >
+                      <Trash2Icon className="size-3.5" aria-hidden />
+                    </Button>
+                  </>
+                ) : null}
               </div>
             </div>
           );
@@ -438,6 +686,20 @@ export function WorkspaceProfilesSettingsSection() {
           if (!open) setRenamingWorkspace(null);
         }}
         onRename={(workspaceId, name) => renameWorkspace({ workspaceId, name })}
+      />
+
+      <DeleteWorkspaceDialog
+        key={deletingWorkspace?.workspace.id ?? "none"}
+        workspace={deletingWorkspace?.workspace ?? null}
+        unsettledCount={deletingWorkspace?.unsettledCount ?? 0}
+        concreteWorkspaces={concreteWorkspaces}
+        defaultWorkspaceId={defaultWorkspaceId}
+        onOpenChange={(open) => {
+          if (!open) setDeletingWorkspace(null);
+        }}
+        onConfirmDelete={(workspaceId, unsettledThreadsAction) =>
+          deleteWorkspace({ workspaceId, unsettledThreadsAction })
+        }
       />
     </div>
   );

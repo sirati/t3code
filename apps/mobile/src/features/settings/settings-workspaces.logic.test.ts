@@ -162,6 +162,11 @@ describe("settings-workspaces.logic", () => {
       "utf8",
     );
 
+    const threadDetailSource = NodeFS.readFileSync(
+      NodePath.join(MOBILE_SRC_DIR, "features/threads/ThreadDetailScreen.tsx"),
+      "utf8",
+    );
+
     // Strictly modal-free without nested SafeAreaProvider or Compose SheetHeader.
     expect(screenSource).not.toContain("<Modal");
     expect(screenSource).not.toContain("<SafeAreaProvider");
@@ -184,10 +189,15 @@ describe("settings-workspaces.logic", () => {
     expect(stackSource).toContain("SettingsWorkspaces:");
     expect(commandPaletteSource).toContain('openSettings(navigation, "SettingsWorkspaces")');
 
-    // Thread Show in workspace + Sent from indicator wired across rows, header, and detail screen.
+    // Thread Show in workspace + Sent from row status + Archive everywhere + Other Workspaces gate.
     expect(threadListItemsSource).toContain("buildMobileShowInWorkspaceMenuAction");
     expect(threadListItemsSource).toContain('testID="mobile-thread-sent-from-indicator"');
+    expect(threadListItemsSource).toContain("Archive everywhere");
+    expect(threadListItemsSource).toContain("Other Workspaces");
     expect(threadHeaderSource).toContain("buildMobileShowInWorkspaceAppBarItem");
-    expect(threadRouteSource).toContain("getSentFromLabel(selectedThread, m)");
+    // Sent from must NOT appear in the chat title bar / ThreadRouteHeader.
+    expect(threadRouteSource).not.toContain("sentFromLabel");
+    expect(threadDetailSource).toContain('testID="mobile-activate-in-workspace-button"');
+    expect(threadDetailSource).toContain("Activate in workspace");
   });
 });

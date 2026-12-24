@@ -1,8 +1,9 @@
 import { orderPinnedEnvironmentsFirst } from "@t3tools/client-runtime/state/presentation";
-import type {
-  EnvironmentId,
-  EnvironmentMachineKind,
-  T3WorkspaceProfileId,
+import {
+  isEverythingWorkspaceId,
+  type EnvironmentId,
+  type EnvironmentMachineKind,
+  type T3WorkspaceProfileId,
 } from "@t3tools/contracts";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
@@ -79,8 +80,14 @@ export function buildHomeListFilterMenuItems(
   },
   resolve: MessageResolver = mSource,
 ): AppBarMenuItem[] {
+  const concreteWorkspaceCount =
+    props.workspaces?.filter((workspace) => !isEverythingWorkspaceId(workspace.id)).length ?? 0;
+  const showWorkspacesMenu =
+    props.workspaces !== undefined &&
+    props.onSelectWorkspace !== undefined &&
+    (concreteWorkspaceCount > 1 || isEverythingWorkspaceId(props.activeWorkspaceId));
   const items: AppBarMenuItem[] = [
-    ...(props.workspaces && props.workspaces.length > 1 && props.onSelectWorkspace
+    ...(showWorkspacesMenu && props.workspaces
       ? [
           {
             id: "workspaces",

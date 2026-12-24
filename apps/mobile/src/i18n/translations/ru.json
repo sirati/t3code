@@ -13419,6 +13419,28 @@
   "cb0d9494d5cc454a": "Не удалось удалить рабочее пространство",
   "d6bf5f7099281e28": "Не удалось обновить рабочее пространство по умолчанию",
   "953a39483d2b1317": "Создать рабочее пространство",
+  "928c33c3b635b701": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " unsettled thread"],
+        "other": [["count"], " unsettled threads"]
+      }
+    ]
+  ],
+  "ad312e97c0b7a734": ["Delete “", ["name"], "”?"],
+  "4d49b1f58b00224f": [
+    "Choose what to do with ",
+    ["countLabel"],
+    " in this workspace before deleting it."
+  ],
+  "f3d4f61e5ec1d31f": ["Move all unsettled threads to ", ["name"]],
+  "841d364e7142f965": "Keeps them active in the default workspace.",
+  "09dd1db0fdb16cb2": "Move to a different workspace",
+  "16672977a31f97ca": "Move all unsettled threads into another workspace.",
+  "d73fe8d7462199e3": "Settle everything",
+  "6a9fe036c4edbf60": "Settles them for this workspace, and only marks a thread globally settled if no other workspace still has it active.",
   "8d19ef8795c8bf79": "У каждого рабочего пространства в этой среде есть собственные представления тредов, закрепления, группы и видимость входящих.",
   "1329b6ce9097ea24": "Да, включить существующие треды",
   "7dd47007d9989977": "Существующие активные треды останутся активными, а завершённые — завершёнными.",
@@ -13426,6 +13448,7 @@
   "44f6caefe9f6f960": "Начать с нуля только с новыми тредами, созданными в этом рабочем пространстве. Старые треды останутся доступны в поиске.",
   "3619518d439b259d": "напр. Работа, Личное",
   "e9ad45543ac9b906": "Активное рабочее пространство применяется только на этом устройстве. Профили рабочих пространств синхронизируются между подключёнными средами.",
+  "cd726016f1362d1f": "Built-in",
   "0325345a208bc875": "Активно",
   "12ba7656499a5d7b": ["Переименовать ", ["name"]],
   "d810ec7c6078968a": ["Удалить ", ["name"]],
@@ -13996,6 +14019,8 @@
   "95954cda3130bded": "Отправьте отзыв на подтверждение без вложений и добавленного контекста.",
   "3dc87739c7bec663": "Не удалось изменить сообщение",
   "2d70e3b344c65591": "Не удалось отобразить беседу",
+  "77d747adec231522": "This thread is in another workspace.",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "3931dd33281646aa": "Запуск задачи…",
   "1e4799a24780496c": "Копировать ссылку на промпт",
   "c8b554791f39f200": [["title"], " ", ["before"], " → ", ["after"], " токенов"],
@@ -14083,6 +14108,7 @@
   "004a7c346792b455": ["Не удаётся подключиться к ", ["environment"]],
   "b0ef7fe4b1bf4c1d": "Тред откроется, как только подключение появится.",
   "4f612bf1873cfdc6": "Повторная попытка…",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "4e7c2a355bae7758": ["Субагент ", ["title"]],
   "6dc6e15aee107fc5": ["Из ", ["origin"]],
   "41205c2f80ac7c09": "Не удалось возобновить тред",
@@ -14260,6 +14286,19 @@
   ],
   "212c7a5ff1b4dcb4": "Сворачивает разобранные треды.",
   "09c38219cc596953": "Разворачивает разобранные треды.",
+  "ef82a49623c60123": "Other Workspaces",
+  "64fa4cfbb6ba87c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " thread in other workspaces"],
+        "other": [["count"], " threads in other workspaces"]
+      }
+    ]
+  ],
+  "3b1154554b8212b4": "Collapses threads from other workspaces.",
+  "d3e075a2ece07833": "Expands threads from other workspaces.",
   "e6998174694df4fb": "Not Settled",
   "0403a897ad6aad35": [
     [
@@ -14306,7 +14345,9 @@
     ]
   ],
   "44cce1ae2a0c6181": "Упорядочить треды…",
+  "58a7bd2e654ce08f": "Archive everywhere",
   "76381aba1fa60acd": "Попробуйте скопировать этот тред ещё раз.",
+  "ddf8d04593735d6e": ["Archive ", ["title"], " everywhere"],
   "3f2c947ba5cd21d9": "Открывает тред. Смахните влево, чтобы архивировать.",
   "efa198520bc8e843": "Открывает тред. Смахните влево, чтобы архивировать или отложить.",
   "5d62b7e79f946033": "Открывает тред. Смахните влево, чтобы разбудить.",

@@ -111,6 +111,7 @@ import {
   ThreadListGroupHeader,
   ThreadListHiddenShelfHeader,
   ThreadListNotSettledShelfHeader,
+  ThreadListOtherWorkspacesShelfHeader,
   ThreadListPendingRow,
   ThreadListRow,
   ThreadListSettledShelfHeader,
@@ -216,7 +217,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     activeWorkspace: activeMobileWorkspace,
     statesByEnvironment: workspaceStatesByEnvironment,
     selectWorkspace: selectMobileWorkspace,
-    isThreadVisibleInActiveWorkspace,
+    isThreadInOtherWorkspaces,
+    shouldArchiveEverywhere,
     projectThreadForActiveWorkspace,
     getThreadWorkspaceEntries,
     getRowSentFromLabel,
@@ -224,8 +226,17 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   } = useMobileWorkspaces();
   const threads = useMemo(() => {
     if (searching) return rawThreads;
-    return rawThreads.map(projectThreadForActiveWorkspace).filter(isThreadVisibleInActiveWorkspace);
-  }, [rawThreads, searching, projectThreadForActiveWorkspace, isThreadVisibleInActiveWorkspace]);
+    return rawThreads.map(projectThreadForActiveWorkspace);
+  }, [rawThreads, searching, projectThreadForActiveWorkspace]);
+  const otherWorkspaceThreadKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const thread of threads) {
+      if (isThreadInOtherWorkspaces(thread)) {
+        keys.add(scopedThreadKey(thread.environmentId, thread.id));
+      }
+    }
+    return keys;
+  }, [threads, isThreadInOtherWorkspaces]);
   const handleSetThreadWorkspaceVisibility = useStableCallback(
     (targetThread: EnvironmentThreadShell, workspaceId: T3WorkspaceProfileId, visible: boolean) => {
       void setThreadVisibility({
@@ -360,7 +371,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const [noticeClearance, setNoticeClearance] = useState(0);
   const [settledVisibleCount, setSettledVisibleCount] = useState(THREAD_LIST_SETTLED_INITIAL_COUNT);
   const listActive = tabActive && props.visible;
-  const settledResetKey = `${options.selectedEnvironmentId ?? "all"}:${selectedProjectKey ?? "all"}:${props.searchQuery.trim()}`;
+  const settledResetKey = `${activeMobileWorkspace.id}:${options.selectedEnvironmentId ?? "all"}:${selectedProjectKey ?? "all"}:${props.searchQuery.trim()}`;
   const [lastSettledResetKey, setLastSettledResetKey] = useState(settledResetKey);
   const resetSelection = lastSettledResetKey !== settledResetKey;
   if (resetSelection) {
@@ -382,6 +393,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     workingShelfExpanded,
     notSettledShelfExpanded,
     hiddenShelfExpanded,
+    otherWorkspacesShelfExpanded,
     boringSidebarEnabled,
     collapsedProjectFolderKeys,
     toggledGroupKeys,
@@ -391,6 +403,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     toggleWorkingShelf,
     toggleNotSettledShelf,
     toggleHiddenShelf,
+    toggleOtherWorkspacesShelf,
     toggleProjectFolder,
   } = useThreadListShelfPreferences();
   const {
@@ -515,6 +528,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     hideWorkingShelf,
     mailboxMode: isMailboxViewMode,
     hiddenThreadKeys,
+    activeWorkspaceId: activeMobileWorkspace.id,
+    otherWorkspaceThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes: activeThreadView.mailboxSnoozes,
     pinnedBehavior: activeThreadView.pinnedBehavior,
@@ -527,6 +542,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     ungroupedThreadKeys: activeThreadView.ungroupedThreadKeys,
     notSettledShelfExpanded,
     hiddenShelfExpanded,
+    otherWorkspacesShelfExpanded,
     projectFolders,
     snoozedShelfExpanded,
     settledShelfExpanded,
@@ -646,22 +662,31 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       },
       onBeforeEnterSelection: () => openSwipeableRef.current?.close(),
     });
-  const baseListItems: readonly Exclude<SidebarListItem, ThreadListShelfSpacerItem>[] =
-    settledShelfExpanded && threadListLayout.hiddenSettledCount > 0
-      ? [
-          ...threadListItems,
-          {
-            type: "list-show-more",
-            key: "list-show-more",
-            hiddenCount: threadListLayout.hiddenSettledCount,
-            ...(olderSettledShelf.loading
-              ? { state: "loading" as const }
-              : olderSettledFailed
-                ? { state: "failed" as const }
-                : {}),
-          },
-        ]
-      : threadListItems;
+  const baseListItems: readonly Exclude<SidebarListItem, ThreadListShelfSpacerItem>[] = (() => {
+    if (!settledShelfExpanded || threadListLayout.hiddenSettledCount <= 0) {
+      return threadListItems;
+    }
+    const showMoreItem: Exclude<SidebarListItem, ThreadListShelfSpacerItem> = {
+      type: "list-show-more",
+      key: "list-show-more",
+      hiddenCount: threadListLayout.hiddenSettledCount,
+      ...(olderSettledShelf.loading
+        ? { state: "loading" as const }
+        : olderSettledFailed
+          ? { state: "failed" as const }
+          : {}),
+    };
+    const insertIndex = threadListItems.findIndex(
+      (entry) => entry.type === "list-other-workspaces-shelf" || entry.type === "list-hidden-shelf",
+    );
+    return insertIndex < 0
+      ? [...threadListItems, showMoreItem]
+      : [
+          ...threadListItems.slice(0, insertIndex),
+          showMoreItem,
+          ...threadListItems.slice(insertIndex),
+        ];
+  })();
   const listItems: readonly SidebarListItem[] = insertThreadListShelfSpacer(baseListItems);
   const iosListPaddingBottom = Math.max(noticeClearance, Math.max(insets.bottom, 16) + 16);
   const androidListPaddingBottom = Math.max(
@@ -887,6 +912,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             onOpenThreadPullRequests={handleOpenThreadPullRequests}
             onDeleteThread={confirmDeleteThread}
             onArchiveThread={archiveThread}
+            archiveEverywhere={shouldArchiveEverywhere(thread)}
             onRenameThread={renameThread}
             onRegenerateThreadTitle={regenerateThreadTitle}
             titleRegenerationSupported={titleRegenerationEnvironmentIds.has(thread.environmentId)}
@@ -923,7 +949,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             onMoveThread={moveThread}
             workspaceEntries={getThreadWorkspaceEntries(thread)}
             onSetThreadWorkspaceVisibility={handleSetThreadWorkspaceVisibility}
-            sentFromLabel={getRowSentFromLabel(thread, searching, messages)}
+            sentFromLabel={getRowSentFromLabel(thread, messages)}
             onSwipeableClose={handleSwipeableClose}
             onSwipeableWillOpen={handleSwipeableWillOpen}
             simultaneousSwipeGesture={sidebarScrollGesture}
@@ -1013,6 +1039,16 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             disabled={item.disabled}
             expanded={item.expanded}
             onToggle={toggleSettledShelf}
+            pane="sidebar"
+          />
+        );
+      case "list-other-workspaces-shelf":
+        return (
+          <ThreadListOtherWorkspacesShelfHeader
+            count={item.count}
+            disabled={item.disabled}
+            expanded={item.expanded}
+            onToggle={toggleOtherWorkspacesShelf}
             pane="sidebar"
           />
         );

@@ -22,6 +22,7 @@ import {
   type ManagedPolicySummary,
   globalIdleCompaction,
   isSecretReference,
+  getConcreteWorkspaceProfiles,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
   normalizeWorkspaceProfiles,
@@ -176,18 +177,22 @@ const normalizeServerSettings = (
         next.workspaces,
         next.defaultWorkspaceId,
       );
+      const concreteWorkspaces = getConcreteWorkspaceProfiles(normalizedWorkspaces.workspaces);
+      const soleConcrete = concreteWorkspaces.length === 1 ? concreteWorkspaces[0]! : null;
       const migratedWorkspaces =
-        normalizedWorkspaces.workspaces.length === 1 &&
-        normalizedWorkspaces.workspaces[0]!.threadViews.length === 0 &&
-        normalizedWorkspaces.workspaces[0]!.mailboxQueueDeferrals.length === 0 &&
+        soleConcrete !== null &&
+        soleConcrete.threadViews.length === 0 &&
+        soleConcrete.mailboxQueueDeferrals.length === 0 &&
         (topViews.length > 0 || topDeferrals.length > 0)
-          ? [
-              {
-                ...normalizedWorkspaces.workspaces[0]!,
-                threadViews: topViews,
-                mailboxQueueDeferrals: topDeferrals,
-              },
-            ]
+          ? normalizedWorkspaces.workspaces.map((ws) =>
+              ws.id === soleConcrete.id
+                ? {
+                    ...ws,
+                    threadViews: topViews,
+                    mailboxQueueDeferrals: topDeferrals,
+                  }
+                : ws,
+            )
           : normalizedWorkspaces.workspaces;
       const defaultWorkspace =
         migratedWorkspaces.find((ws) => ws.id === normalizedWorkspaces.defaultWorkspaceId) ??

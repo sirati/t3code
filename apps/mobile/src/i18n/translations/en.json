@@ -12427,6 +12427,28 @@
   "cb0d9494d5cc454a": "Could not delete workspace",
   "d6bf5f7099281e28": "Could not update default workspace",
   "953a39483d2b1317": "Create workspace",
+  "928c33c3b635b701": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " unsettled thread"],
+        "other": [["count"], " unsettled threads"]
+      }
+    ]
+  ],
+  "ad312e97c0b7a734": ["Delete “", ["name"], "”?"],
+  "4d49b1f58b00224f": [
+    "Choose what to do with ",
+    ["countLabel"],
+    " in this workspace before deleting it."
+  ],
+  "f3d4f61e5ec1d31f": ["Move all unsettled threads to ", ["name"]],
+  "841d364e7142f965": "Keeps them active in the default workspace.",
+  "09dd1db0fdb16cb2": "Move to a different workspace",
+  "16672977a31f97ca": "Move all unsettled threads into another workspace.",
+  "d73fe8d7462199e3": "Settle everything",
+  "6a9fe036c4edbf60": "Settles them for this workspace, and only marks a thread globally settled if no other workspace still has it active.",
   "8d19ef8795c8bf79": "Each workspace has its own thread views, pins, groups, and inbox visibility on this environment.",
   "1329b6ce9097ea24": "Yes, include existing threads",
   "7dd47007d9989977": "Existing active threads start active and already-settled threads start settled.",
@@ -12434,6 +12456,7 @@
   "44f6caefe9f6f960": "Start empty with only new threads created in this workspace. Older threads stay searchable.",
   "3619518d439b259d": "e.g. Work, Personal",
   "e9ad45543ac9b906": "Active workspace applies only to this device. Workspace profiles sync across connected environments.",
+  "cd726016f1362d1f": "Built-in",
   "0325345a208bc875": "Active",
   "12ba7656499a5d7b": ["Rename ", ["name"]],
   "d810ec7c6078968a": ["Delete ", ["name"]],
@@ -12965,6 +12988,8 @@
   "95954cda3130bded": "Send approval feedback without attachments or added context.",
   "3dc87739c7bec663": "Could not edit message",
   "2d70e3b344c65591": "The conversation couldn't be displayed",
+  "77d747adec231522": "This thread is in another workspace.",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "3931dd33281646aa": "Starting the task…",
   "1e4799a24780496c": "Copy prompt link",
   "c8b554791f39f200": [["title"], " ", ["before"], " → ", ["after"], " tokens"],
@@ -13052,6 +13077,7 @@
   "004a7c346792b455": ["Can't reach ", ["environment"]],
   "b0ef7fe4b1bf4c1d": "The thread opens once it connects.",
   "4f612bf1873cfdc6": "Retrying…",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "4e7c2a355bae7758": ["Subagent of ", ["title"]],
   "6dc6e15aee107fc5": ["From ", ["origin"]],
   "41205c2f80ac7c09": "Could not resume thread",
@@ -13217,6 +13243,19 @@
   ],
   "212c7a5ff1b4dcb4": "Collapses the settled threads.",
   "09c38219cc596953": "Expands the settled threads.",
+  "ef82a49623c60123": "Other Workspaces",
+  "64fa4cfbb6ba87c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " thread in other workspaces"],
+        "other": [["count"], " threads in other workspaces"]
+      }
+    ]
+  ],
+  "3b1154554b8212b4": "Collapses threads from other workspaces.",
+  "d3e075a2ece07833": "Expands threads from other workspaces.",
   "e6998174694df4fb": "Not Settled",
   "0403a897ad6aad35": [
     [
@@ -13261,7 +13300,9 @@
     ]
   ],
   "44cce1ae2a0c6181": "Arrange threads…",
+  "58a7bd2e654ce08f": "Archive everywhere",
   "76381aba1fa60acd": "Try copying this thread again.",
+  "ddf8d04593735d6e": ["Archive ", ["title"], " everywhere"],
   "3f2c947ba5cd21d9": "Opens the thread. Swipe left to archive.",
   "efa198520bc8e843": "Opens the thread. Swipe left for archive and snooze actions.",
   "5d62b7e79f946033": "Opens the thread. Swipe left to wake.",

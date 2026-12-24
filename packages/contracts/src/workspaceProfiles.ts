@@ -12,13 +12,20 @@ import {
 } from "./threadViews.ts";
 import {
   DEFAULT_WORKSPACE_PROFILE_ID,
+  EVERYTHING_WORKSPACE_PROFILE_ID,
   T3WorkspaceProfileId,
   WORKSPACE_PROFILE_ID_MAX_LENGTH,
 } from "./workspaceProfileId.ts";
 
-export { DEFAULT_WORKSPACE_PROFILE_ID, T3WorkspaceProfileId, WORKSPACE_PROFILE_ID_MAX_LENGTH };
+export {
+  DEFAULT_WORKSPACE_PROFILE_ID,
+  EVERYTHING_WORKSPACE_PROFILE_ID,
+  T3WorkspaceProfileId,
+  WORKSPACE_PROFILE_ID_MAX_LENGTH,
+};
 
 export const DEFAULT_WORKSPACE_PROFILE_NAME = "Default";
+export const EVERYTHING_WORKSPACE_PROFILE_NAME = "Everything";
 export const DEFAULT_WORKSPACE_PROFILE_CREATED_AT = "1970-01-01T00:00:00.000Z";
 export const WORKSPACE_PROFILE_NAME_MAX_LENGTH = 64;
 export const MAX_WORKSPACE_PROFILES = 64;
@@ -64,6 +71,47 @@ export const DEFAULT_WORKSPACE_PROFILE: T3WorkspaceProfile = {
   threadViews: [],
   mailboxQueueDeferrals: [],
 };
+
+export const EVERYTHING_WORKSPACE_PROFILE: T3WorkspaceProfile = {
+  id: EVERYTHING_WORKSPACE_PROFILE_ID,
+  name: EVERYTHING_WORKSPACE_PROFILE_NAME,
+  createdAt: DEFAULT_WORKSPACE_PROFILE_CREATED_AT,
+  threadViews: [],
+  mailboxQueueDeferrals: [],
+};
+
+export function isEverythingWorkspaceId(
+  workspaceId: T3WorkspaceProfileId | string | null | undefined,
+): boolean {
+  return workspaceId === EVERYTHING_WORKSPACE_PROFILE_ID;
+}
+
+export function isBuiltInWorkspaceProfileId(
+  workspaceId: T3WorkspaceProfileId | string | null | undefined,
+): boolean {
+  return workspaceId === EVERYTHING_WORKSPACE_PROFILE_ID;
+}
+
+export function getConcreteWorkspaceProfiles<T extends Pick<T3WorkspaceProfile, "id">>(
+  workspaces: ReadonlyArray<T>,
+): ReadonlyArray<T> {
+  return workspaces.filter((ws) => ws.id !== EVERYTHING_WORKSPACE_PROFILE_ID);
+}
+
+export function resolveDefaultConcreteWorkspaceId(
+  workspaces: ReadonlyArray<Pick<T3WorkspaceProfile, "id">>,
+  defaultWorkspaceId?: T3WorkspaceProfileId | null,
+): T3WorkspaceProfileId {
+  const concrete = getConcreteWorkspaceProfiles(workspaces);
+  if (
+    defaultWorkspaceId &&
+    defaultWorkspaceId !== EVERYTHING_WORKSPACE_PROFILE_ID &&
+    concrete.some((ws) => ws.id === defaultWorkspaceId)
+  ) {
+    return defaultWorkspaceId;
+  }
+  return concrete[0]?.id ?? DEFAULT_WORKSPACE_PROFILE_ID;
+}
 
 export const ThreadWorkspaceStateEntry = Schema.Struct({
   threadId: ThreadId,
@@ -139,8 +187,21 @@ export const WorkspaceProfileRenameInput = Schema.Struct({
 });
 export type WorkspaceProfileRenameInput = typeof WorkspaceProfileRenameInput.Type;
 
+export const WorkspaceProfileDeleteUnsettledThreadsAction = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("move"),
+    targetWorkspaceId: T3WorkspaceProfileId,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("settle"),
+  }),
+]);
+export type WorkspaceProfileDeleteUnsettledThreadsAction =
+  typeof WorkspaceProfileDeleteUnsettledThreadsAction.Type;
+
 export const WorkspaceProfileDeleteInput = Schema.Struct({
   workspaceId: T3WorkspaceProfileId,
+  unsettledThreadsAction: Schema.optional(WorkspaceProfileDeleteUnsettledThreadsAction),
 });
 export type WorkspaceProfileDeleteInput = typeof WorkspaceProfileDeleteInput.Type;
 
@@ -195,17 +256,19 @@ export function createWorkspaceProfileId(
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^[^a-z0-9]+|[-_]+$/g, "")
     .slice(0, 48);
+  const reserved = new Set(existingIds);
+  reserved.add(EVERYTHING_WORKSPACE_PROFILE_ID);
   const seed = baseSlug.length > 0 ? baseSlug : "workspace";
-  if (!existingIds.has(seed)) {
+  if (!reserved.has(seed)) {
     return seed;
   }
   for (let suffix = 2; suffix < 10_000; suffix += 1) {
     const candidate = `${seed.slice(0, WORKSPACE_PROFILE_ID_MAX_LENGTH - String(suffix).length - 1)}-${suffix}`;
-    if (!existingIds.has(candidate)) {
+    if (!reserved.has(candidate)) {
       return candidate;
     }
   }
-  return `workspace-${existingIds.size + 1}`;
+  return `workspace-${reserved.size + 1}`;
 }
 
 function dedupeScopedKeys(
@@ -242,7 +305,11 @@ function normalizeDefaultViewGroups(
 }
 
 export function normalizeWorkspaceProfile(workspace: T3WorkspaceProfile): T3WorkspaceProfile {
-  const name = sanitizeWorkspaceProfileName(workspace.name) || DEFAULT_WORKSPACE_PROFILE_NAME;
+  const isEverything = workspace.id === EVERYTHING_WORKSPACE_PROFILE_ID;
+  const name = isEverything
+    ? EVERYTHING_WORKSPACE_PROFILE_NAME
+    : sanitizeWorkspaceProfileName(workspace.name) || DEFAULT_WORKSPACE_PROFILE_NAME;
+  const createdAt = isEverything ? DEFAULT_WORKSPACE_PROFILE_CREATED_AT : workspace.createdAt;
   const threadViews = normalizeThreadViews(workspace.threadViews);
   const mailboxQueueDeferrals = normalizeMailboxQueueDeferrals(workspace.mailboxQueueDeferrals);
   const defaultViewPinnedThreadKeys = dedupeScopedKeys(
@@ -253,7 +320,7 @@ export function normalizeWorkspaceProfile(workspace: T3WorkspaceProfile): T3Work
   return {
     id: workspace.id,
     name,
-    createdAt: workspace.createdAt,
+    createdAt,
     ...(workspace.updatedAt !== undefined ? { updatedAt: workspace.updatedAt } : {}),
     threadViews,
     mailboxQueueDeferrals,
@@ -270,20 +337,29 @@ export function normalizeWorkspaceProfiles(
   readonly defaultWorkspaceId: T3WorkspaceProfileId;
 } {
   const seen = new Set<string>();
-  const normalized: T3WorkspaceProfile[] = [];
+  const concrete: T3WorkspaceProfile[] = [];
+  let everything: T3WorkspaceProfile | null = null;
   for (const workspace of workspaces ?? []) {
     if (!workspace.id || seen.has(workspace.id)) continue;
     seen.add(workspace.id);
-    normalized.push(normalizeWorkspaceProfile(workspace));
-    if (normalized.length >= MAX_WORKSPACE_PROFILES) break;
+    if (workspace.id === EVERYTHING_WORKSPACE_PROFILE_ID) {
+      everything = normalizeWorkspaceProfile(workspace);
+      continue;
+    }
+    if (concrete.length >= MAX_WORKSPACE_PROFILES - 1) continue;
+    concrete.push(normalizeWorkspaceProfile(workspace));
   }
-  if (normalized.length === 0) {
-    normalized.push(DEFAULT_WORKSPACE_PROFILE);
+  if (concrete.length === 0) {
+    concrete.push(DEFAULT_WORKSPACE_PROFILE);
   }
+  const normalized: ReadonlyArray<T3WorkspaceProfile> = [
+    ...concrete,
+    everything ?? EVERYTHING_WORKSPACE_PROFILE,
+  ];
   const resolvedDefault =
     defaultWorkspaceId && normalized.some((ws) => ws.id === defaultWorkspaceId)
       ? defaultWorkspaceId
-      : normalized[0]!.id;
+      : concrete[0]!.id;
   return {
     workspaces: normalized,
     defaultWorkspaceId: resolvedDefault,

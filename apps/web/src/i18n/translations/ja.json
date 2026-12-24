@@ -6311,6 +6311,7 @@
   "dbd3febb5f3e109a": "実行を開く",
   "687716a9a272fdbc": [["name"], " をダウンロードできませんでした"],
   "42c2b330d1501e1d": "添付ファイルを利用できません。",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "e4213495c52a2956": "現在のターンを中断できませんでした。",
   "5a396eeba2174be7": "チャットに追加できません",
   "730483f0d07d3c11": "入力欄がビジー状態です。準備ができてからもう一度お試しください。",
@@ -6334,6 +6335,8 @@
       }
     ]
   ],
+  "f0069d727b1ab87a": "Activating…",
+  "20fd6e8cf75e6e7d": ["Activate in workspace ", ["name"]],
   "e45dcf348dd8213e": "この接続ではスレッドを変更できません。",
   "4cf9f622f256004d": "作業フォルダーが見つかりません",
   "4a57287a5c4bd4c6": "マシンを準備しています",
@@ -6341,6 +6344,7 @@
   "5fe8a6634a3529f6": "フィードバックを送信しています",
   "67a503b54c93e830": "メッセージを読み込んでいます",
   "1d71de619ed453a1": "ワークツリーを準備しています",
+  "4d00bfb609d8175e": "This thread is in another workspace.",
   "14e47f82040ceff1": "コマンドをコピーする際にクリップボード API を利用できませんでした。",
   "fe23c9028563a843": "コマンドをクリップボードにコピーできませんでした。",
   "53aa3165c34a2082": "コマンドをコピー",
@@ -7641,6 +7645,7 @@
   "e1e4c1a19b43ccce": "Hidden",
   "3fa8f2db539948b2": "読み込み中",
   "b655b62eded46c1a": "以前のスレッドを読み込めませんでした。再試行",
+  "0b8749c2d0d1621f": "Other Workspaces",
   "08ff4b5e32bc46b8": "一致するプロジェクトはありません。",
   "6392f9e0f61ae70c": "プロジェクトはまだありません",
   "19df05d390e2c3ae": "すべてのプロジェクトを表示",
@@ -14926,6 +14931,7 @@
   "90affb45e8855742": [["host"], " で開く"],
   "3e8600bbd366d3b6": "リンクをコピー",
   "dbffeb94bb6f66bb": "その他をコピー",
+  "0dd90bba2559ad88": "Archive everywhere",
   "6a3ad942ccef649c": "リンクをコピーできませんでした",
   "aa33f1bf18961089": "レビューを依頼されたもの",
   "01ae2533bad86ff9": "作成したもの",
@@ -20592,6 +20598,30 @@
   "3619518d439b259d": "例: 仕事、個人",
   "a9b1d067ab7aafb8": "ワークスペースの名前を変更できませんでした。",
   "a42b4f7f552c4c1c": "ワークスペース名を変更",
+  "99e1c0775746204a": "Delete workspace",
+  "18a220a22e572e76": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled thread. Choose what to do with it before deleting."
+        ],
+        "other": [
+          "\"",
+          ["name"],
+          "\" has ",
+          ["count"],
+          " unsettled threads. Choose what to do with them before deleting."
+        ]
+      }
+    ]
+  ],
+  "d5bd7df51307f66c": "Target workspace",
   "276733fc555906a9": "各ワークスペースは、この環境上で独自のスレッドビュー、ピン留め、グループ、受信トレイ表示を持ちます。",
   "abaca0971371a217": "既存のすべてのスレッドをこのワークスペースに表示しますか？",
   "89c3f791395ae0ac": "はい、既存のスレッドを含める",
@@ -20600,6 +20630,19 @@
   "980c6674c62ef522": "このワークスペースで新規作成されたスレッドのみで開始します。過去のスレッドは引き続き検索できます。",
   "135f0709b8df3c56": "ワークスペース名",
   "5bd3f8983b016d1e": "ワークスペースを作成",
+  "5b1b93d00c0cf2c5": [
+    "Move all unsettled threads to ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "863a0e664ed6a9a7": "Keeps them active in the default workspace.",
+  "fd7795b0a8e2d7d8": "Move to a different workspace",
+  "a94d6744747cd43a": "Choose another workspace to keep these threads active in.",
+  "93aacb7f7be6b2da": "Settle everything",
+  "2bad814b51bb4ab8": "Settles them for this workspace and only settles globally if no other workspace has them active.",
+  "6beb48a78b5c1680": "Delete workspace",
   "2a3ac6c5345aff3c": "ワークスペースを切り替えたり、この環境で標準クライアントに表示するデフォルトのワークスペースを選択したりできます。",
   "2543655df54b5176": "アクティブ",
   "7129bf31afe48ca7": "デフォルトのワークスペース",

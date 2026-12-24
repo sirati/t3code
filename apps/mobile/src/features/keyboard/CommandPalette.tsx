@@ -567,7 +567,7 @@ export function CommandPalette(props: {
       const project = projectByKey.get(scopedProjectKey(thread.environmentId, thread.projectId));
       const environment =
         savedConnectionsById[thread.environmentId]?.environmentLabel ?? thread.environmentId;
-      const sentFromLabel = getRowSentFromLabel(thread, true, m);
+      const sentFromLabel = getRowSentFromLabel(thread, m);
       return {
         key: scopedThreadKey(thread.environmentId, thread.id),
         kind: "thread",

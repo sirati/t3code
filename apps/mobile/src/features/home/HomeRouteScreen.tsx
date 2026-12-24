@@ -87,8 +87,13 @@ export function HomeRouteScreen() {
       visible,
     ),
   );
-  const { isThreadVisibleInActiveWorkspace, projectThreadForActiveWorkspace } =
-    useMobileWorkspaces();
+  const {
+    workspaces: mobileWorkspaces,
+    activeWorkspace: activeMobileWorkspace,
+    selectWorkspace: selectMobileWorkspace,
+    isThreadVisibleInActiveWorkspace,
+    projectThreadForActiveWorkspace,
+  } = useMobileWorkspaces();
   const threads = useMemo(() => {
     if (searching) return rawThreads;
     return rawThreads.map(projectThreadForActiveWorkspace).filter(isThreadVisibleInActiveWorkspace);
@@ -245,6 +250,13 @@ export function HomeRouteScreen() {
               activeViewId: activeThreadView.id,
               onSelectView: selectThreadView,
               onManageViews: () => openThreadViewSwitcher(),
+              workspaces: mobileWorkspaces.map((workspaceItem) => ({
+                id: workspaceItem.id,
+                name: workspaceItem.name,
+              })),
+              activeWorkspaceId: activeMobileWorkspace.id,
+              onSelectWorkspace: selectMobileWorkspace,
+              onManageWorkspaces: () => openSettings(navigation, "SettingsWorkspaces"),
               selectedEnvironmentId,
               selectedProjectKey,
               onEnvironmentChange: setSelectedEnvironmentId,

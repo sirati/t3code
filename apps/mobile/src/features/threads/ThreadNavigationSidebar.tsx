@@ -17,8 +17,10 @@ import {
   usesDefaultViewPins,
 } from "@t3tools/client-runtime/state/thread-list";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, type T3WorkspaceProfileId } from "@t3tools/contracts";
 import { useMobileThreadViews } from "../../state/threadViews";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
+import * as Dialog from "../../components/ui/Dialog";
 import { useStableCallback } from "../../lib/useStableCallback";
 import { useGT, useMessages } from "gt-react-native";
 import { useActiveNewTask } from "../../state/active-new-task";
@@ -157,6 +159,7 @@ interface ThreadNavigationSidebarProps {
   readonly selectedThreadKey: string | null;
   readonly onOpenSettings: () => void;
   readonly onOpenEnvironmentSettings: () => void;
+  readonly onOpenWorkspacesSettings?: () => void;
   readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
   readonly onOpenPendingTask: (pendingTask: PendingNewTask) => void;
@@ -204,9 +207,37 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   // The workspace keeps a hidden sidebar mounted. Search results read live rows, so the held
   // list is off screen and catches up meanwhile.
   useThreadListOnScreen(tabActive && props.visible && !searching);
-  const threads = useAtomValueWhileVisible(
+  const rawThreads = useAtomValueWhileVisible(
     searching ? searchThreadShellsAtom : steadyNavigationThreadShellsAtom,
     tabActive,
+  );
+  const {
+    workspaces: mobileWorkspaces,
+    activeWorkspace: activeMobileWorkspace,
+    statesByEnvironment: workspaceStatesByEnvironment,
+    selectWorkspace: selectMobileWorkspace,
+    isThreadVisibleInActiveWorkspace,
+    projectThreadForActiveWorkspace,
+    getThreadWorkspaceEntries,
+    getRowSentFromLabel,
+    setThreadVisibility,
+  } = useMobileWorkspaces();
+  const threads = useMemo(() => {
+    if (searching) return rawThreads;
+    return rawThreads.map(projectThreadForActiveWorkspace).filter(isThreadVisibleInActiveWorkspace);
+  }, [rawThreads, searching, projectThreadForActiveWorkspace, isThreadVisibleInActiveWorkspace]);
+  const handleSetThreadWorkspaceVisibility = useStableCallback(
+    (targetThread: EnvironmentThreadShell, workspaceId: T3WorkspaceProfileId, visible: boolean) => {
+      void setThreadVisibility({
+        threadRef: { environmentId: targetThread.environmentId, threadId: targetThread.id },
+        workspaceId,
+        visible,
+      }).then((succeeded) => {
+        if (!succeeded) {
+          Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);
+        }
+      });
+    },
   );
   const selectedThreadKey = useSidebarRowThreadKey(props.selectedThreadKey);
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
@@ -707,6 +738,9 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   // Recycle equality needs project/search data for titles and favicons; keep reorder support on items and the snooze minute in rows to limit updates.
   const listExtraData = {
     activeThreadView,
+    mobileWorkspaces,
+    activeMobileWorkspace,
+    workspaceStatesByEnvironment,
     snoozeMenuLocale,
     activeNewTask,
     selectedThreadKey: selectedThreadKey ?? "",
@@ -887,6 +921,9 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             }}
             onSetThreadAutoSettle={setThreadAutoSettle}
             onMoveThread={moveThread}
+            workspaceEntries={getThreadWorkspaceEntries(thread)}
+            onSetThreadWorkspaceVisibility={handleSetThreadWorkspaceVisibility}
+            sentFromLabel={getRowSentFromLabel(thread, searching, messages)}
             onSwipeableClose={handleSwipeableClose}
             onSwipeableWillOpen={handleSwipeableWillOpen}
             simultaneousSwipeGesture={sidebarScrollGesture}
@@ -1020,6 +1057,15 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           {
             environments,
             projects: projectFilterOptions,
+            workspaces: mobileWorkspaces.map((workspaceItem) => ({
+              id: workspaceItem.id,
+              name: workspaceItem.name,
+            })),
+            activeWorkspaceId: activeMobileWorkspace.id,
+            onSelectWorkspace: selectMobileWorkspace,
+            ...(props.onOpenWorkspacesSettings
+              ? { onManageWorkspaces: props.onOpenWorkspacesSettings }
+              : {}),
             selectedEnvironmentId: options.selectedEnvironmentId,
             selectedProjectKey,
             onEnvironmentChange: setSelectedEnvironmentId,

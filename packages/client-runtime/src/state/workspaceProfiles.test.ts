@@ -12,6 +12,8 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
   applyWorkspaceThreadStateStreamEvent,
+  buildThreadWorkspaceVisibilityEntries,
+  canDeleteWorkspaceProfile,
   createWorkspaceProfilesConvergenceController,
   formatSentFromWorkspaceLabel,
   isStaleSettledThread,
@@ -24,8 +26,10 @@ import {
   resolveConvergedWorkspacesState,
   resolveOtherOwnerWorkspaceNames,
   resolveThreadOriginWorkspace,
+  resolveThreadRowSentFromLabel,
   resolveThreadVisibleWorkspaceIds,
   updateWorkspaceProfileInSettings,
+  validateWorkspaceProfileName,
   type ProjectableWorkspaceThreadShell,
   type WorkspaceSyncEnvironmentTarget,
 } from "./workspaceProfiles.ts";
@@ -492,5 +496,134 @@ describe("workspaceProfiles client-runtime state", () => {
     ]);
     expect(bootstrap.workspaces.map((w) => w.id)).toEqual(["personal", "work"]);
     controller.dispose();
+  });
+
+  it("validates workspace names, guards default/last workspace deletion, and builds thread visibility & Sent from badges", () => {
+    expect(validateWorkspaceProfileName("   ", [PERSONAL, WORK])).toBe("required");
+    expect(validateWorkspaceProfileName("work", [PERSONAL, WORK])).toBe("duplicate");
+    expect(validateWorkspaceProfileName("WORK", [PERSONAL, WORK], "work")).toBeNull();
+    expect(validateWorkspaceProfileName("Side Projects", [PERSONAL, WORK])).toBeNull();
+
+    // Sole workspace cannot be deleted; default workspaces cannot be deleted; non-default can.
+    expect(
+      canDeleteWorkspaceProfile({
+        workspaceId: "personal",
+        workspaces: [PERSONAL],
+        defaultWorkspaceIds: new Set(["personal"]),
+      }),
+    ).toBe(false);
+    expect(
+      canDeleteWorkspaceProfile({
+        workspaceId: "personal",
+        workspaces: [PERSONAL, WORK],
+        defaultWorkspaceIds: new Set(["personal"]),
+      }),
+    ).toBe(false);
+    expect(
+      canDeleteWorkspaceProfile({
+        workspaceId: "work",
+        workspaces: [PERSONAL, WORK],
+        defaultWorkspaceIds: new Set(["personal"]),
+      }),
+    ).toBe(true);
+
+    // Visibility entries return empty for 1 workspace, disable the sole visible workspace when >1 exist.
+    expect(
+      buildThreadWorkspaceVisibilityEntries({
+        workspaces: [PERSONAL],
+        defaultWorkspaceId: "personal",
+        statesForThread: [],
+      }),
+    ).toEqual([]);
+    const singleVisible = buildThreadWorkspaceVisibilityEntries({
+      workspaces: [PERSONAL, WORK],
+      defaultWorkspaceId: "personal",
+      statesForThread: [
+        {
+          threadId: THREAD_1,
+          workspaceId: "personal",
+          seenAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
+          lastSentAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        },
+      ],
+    });
+    expect(singleVisible).toEqual([
+      { id: "personal", name: "Personal", visible: true, disabled: true },
+      { id: "work", name: "Work", visible: false, disabled: false },
+    ]);
+
+    const bothVisible = buildThreadWorkspaceVisibilityEntries({
+      workspaces: [PERSONAL, WORK],
+      defaultWorkspaceId: "personal",
+      statesForThread: [
+        {
+          threadId: THREAD_1,
+          workspaceId: "personal",
+          seenAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
+          lastSentAt: IsoDateTime.make("2026-04-10T08:00:00.000Z"),
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        },
+        {
+          threadId: THREAD_1,
+          workspaceId: "work",
+          seenAt: IsoDateTime.make("2026-04-10T09:00:00.000Z"),
+          lastSentAt: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        },
+      ],
+    });
+    expect(bothVisible).toEqual([
+      { id: "personal", name: "Personal", visible: true, disabled: false },
+      { id: "work", name: "Work", visible: true, disabled: false },
+    ]);
+
+    // Sent from <Name> row badge rules.
+    expect(
+      resolveThreadRowSentFromLabel({
+        hasMultipleWorkspaces: false,
+        activeWorkspaceId: "personal",
+        originWorkspace: { id: "work", name: "Work" },
+        isVisibleInActiveWorkspace: true,
+        searching: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveThreadRowSentFromLabel({
+        hasMultipleWorkspaces: true,
+        activeWorkspaceId: "personal",
+        originWorkspace: { id: "personal", name: "Personal" },
+        isVisibleInActiveWorkspace: true,
+        searching: false,
+      }),
+    ).toBeNull();
+    const otherOriginLabel = resolveThreadRowSentFromLabel({
+      hasMultipleWorkspaces: true,
+      activeWorkspaceId: "personal",
+      originWorkspace: { id: "work", name: "Work" },
+      isVisibleInActiveWorkspace: true,
+      searching: false,
+    });
+    expect(otherOriginLabel).toBe("Sent from Work");
+    expect(otherOriginLabel?.toLowerCase()).not.toContain("workspace");
+
+    const hiddenSearchResultLabel = resolveThreadRowSentFromLabel({
+      hasMultipleWorkspaces: true,
+      activeWorkspaceId: "personal",
+      originWorkspace: { id: "work", name: "Work" },
+      isVisibleInActiveWorkspace: false,
+      searching: true,
+    });
+    expect(hiddenSearchResultLabel).toBe("Sent from Work");
+    expect(hiddenSearchResultLabel?.toLowerCase()).not.toContain("workspace");
   });
 });

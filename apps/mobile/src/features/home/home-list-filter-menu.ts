@@ -1,11 +1,15 @@
 import { orderPinnedEnvironmentsFirst } from "@t3tools/client-runtime/state/presentation";
-import type { EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  EnvironmentMachineKind,
+  T3WorkspaceProfileId,
+} from "@t3tools/contracts";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 
 import { mSource, msg } from "gt-react-native";
 
-import { ENVIRONMENT_MACHINE_SYMBOLS } from "../../components/EnvironmentMachineSymbol";
+import { ENVIRONMENT_MACHINE_SYMBOLS } from "../../components/environment-machine-symbols";
 import type { AppBarMenuItem } from "../../components/ui/AppBar.types";
 import type { MessageResolver } from "../../i18n/messages";
 import type { WorkspaceEnvironment } from "../../state/workspaceModel";
@@ -50,6 +54,11 @@ export interface HomeListFilterMenuView {
   readonly mailbox: boolean;
 }
 
+export interface HomeListFilterMenuWorkspace {
+  readonly id: T3WorkspaceProfileId;
+  readonly name: string;
+}
+
 export function buildHomeListFilterMenuItems(
   props: {
     readonly environments: ReadonlyArray<HomeListFilterMenuEnvironment>;
@@ -58,6 +67,10 @@ export function buildHomeListFilterMenuItems(
     readonly activeViewId?: string;
     readonly onSelectView?: (viewId: string) => void;
     readonly onManageViews?: () => void;
+    readonly workspaces?: ReadonlyArray<HomeListFilterMenuWorkspace>;
+    readonly activeWorkspaceId?: T3WorkspaceProfileId;
+    readonly onSelectWorkspace?: (workspaceId: T3WorkspaceProfileId) => void;
+    readonly onManageWorkspaces?: () => void;
     readonly selectedEnvironmentId: EnvironmentId | null;
     readonly selectedProjectKey: string | null;
     readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
@@ -67,6 +80,33 @@ export function buildHomeListFilterMenuItems(
   resolve: MessageResolver = mSource,
 ): AppBarMenuItem[] {
   const items: AppBarMenuItem[] = [
+    ...(props.workspaces && props.workspaces.length > 1 && props.onSelectWorkspace
+      ? [
+          {
+            id: "workspaces",
+            title: resolve(msg({ context: "filter menu heading" })`Workspace`),
+            items: [
+              ...props.workspaces.map((workspace) => ({
+                id: `workspace:${workspace.id}`,
+                title: workspace.name,
+                icon: "square.grid.2x2" as const,
+                selected: props.activeWorkspaceId === workspace.id,
+                onPress: () => props.onSelectWorkspace?.(workspace.id),
+              })),
+              ...(props.onManageWorkspaces
+                ? [
+                    {
+                      id: "workspace:manage",
+                      title: resolve(msg("Manage workspaces…")),
+                      icon: "gearshape" as const,
+                      onPress: props.onManageWorkspaces,
+                    },
+                  ]
+                : []),
+            ],
+          },
+        ]
+      : []),
     ...(props.views && props.views.length > 0 && props.onSelectView
       ? [
           {

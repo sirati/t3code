@@ -131,6 +131,7 @@ import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/s
 import { workspacePreparationRetryRunIds } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { useProjects, useSideChats } from "../../state/entities";
 import { useMobileProjectGroupingSettings } from "../../state/project-grouping";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import {
   projectThreadContentPresentation,
   THREAD_CONTENT_READY,
@@ -700,19 +701,28 @@ function ThreadRouteHeader(
     readonly statusAccent: boolean;
     readonly environmentLabel: string | null;
     readonly originLabel: string | null;
+    readonly sentFromLabel?: string | null;
   },
 ) {
   const m = useMessages();
   const projects = useProjects();
   const projectGroupingSettings = useMobileProjectGroupingSettings();
-  const { project, statusLabel, statusAccent, environmentLabel, originLabel, ...headerProps } =
-    props;
+  const {
+    project,
+    statusLabel,
+    statusAccent,
+    environmentLabel,
+    originLabel,
+    sentFromLabel,
+    ...headerProps
+  } = props;
   const projectTitle = project
     ? (scratchProjectDefaultLabel(project, m) ??
       resolveProjectDisplayTitle(project, projects, projectGroupingSettings))
     : null;
   const subtitle =
-    statusLabel ?? [projectTitle, environmentLabel, originLabel].filter(Boolean).join(" · ");
+    statusLabel ??
+    [projectTitle, environmentLabel, originLabel, sentFromLabel].filter(Boolean).join(" · ");
   return (
     <ThreadHeader
       {...headerProps}
@@ -740,6 +750,7 @@ function ThreadRouteContent(
     selectedThreadProject,
     selectedEnvironmentConnection,
   } = useThreadSelection();
+  const { getSentFromLabel } = useMobileWorkspaces();
   useRememberThreadProject(selectedThreadProject);
   const canOperateThread = useEnvironmentScope(
     selectedThread?.environmentId ?? null,
@@ -941,6 +952,8 @@ function ThreadRouteContent(
       : selectedThread?.linkOrigin
         ? gt`From ${{ origin: selectedThread.linkOrigin.label }}`
         : null;
+  const headerSentFromLabel =
+    selectedThreadListed && selectedThread ? getSentFromLabel(selectedThread, m) : null;
   const gitStatus = useEnvironmentQuery(
     selectedThread !== null && selectedThreadCwd !== null
       ? vcsEnvironment.status({
@@ -1637,6 +1650,7 @@ function ThreadRouteContent(
               statusAccent={syncingMessages}
               environmentLabel={selectedEnvironmentConnection?.environmentLabel ?? null}
               originLabel={headerOriginLabel}
+              sentFromLabel={headerSentFromLabel}
               gitControls={threadGitControlProps}
               activityMenu={activityMenu}
               hasThreadCwd={selectedThreadCwd !== null}

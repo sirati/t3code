@@ -3,31 +3,45 @@ import {
   AuthSettingsWriteScope,
   DEFAULT_WORKSPACE_PROFILE,
   DEFAULT_WORKSPACE_PROFILE_ID,
+  createWorkspaceProfileId,
   normalizeWorkspaceProfiles,
   resolveWorkspaceProfile,
+  sanitizeWorkspaceProfileName,
   type EnvironmentId,
+  type ScopedThreadRef,
   type T3WorkspaceProfile,
   type T3WorkspaceProfileId,
+  type ThreadId,
+  type ThreadWorkspaceStateEntry,
 } from "@t3tools/contracts";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
+  buildThreadWorkspaceVisibilityEntries,
   buildWorkspaceSettingsPatchForEnvironment,
+  canDeleteWorkspaceProfile,
   createWorkspaceProfileEnvironmentAtoms,
   createWorkspaceProfilesConvergenceController,
+  formatSentFromWorkspaceLabel,
   isMultiWorkspaceSnapshot,
+  isThreadSeenByWorkspace,
   isThreadVisibleInWorkspace,
   nextWorkspacesUpdatedAt,
   projectThreadShellForWorkspace,
   registerActiveWorkspaceIdResolver,
   resolveConvergedWorkspacesState,
+  resolveThreadOriginWorkspace,
+  resolveThreadRowSentFromLabel,
+  resolveThreadVisibleWorkspaceIds,
   type EnvironmentWorkspaceThreadStates,
   type ProjectableWorkspaceThreadShell,
+  type ThreadWorkspaceVisibilityEntry,
   type WorkspaceSyncEnvironmentTarget,
   type WorkspaceSyncSettingsSnapshot,
   type WorkspaceSyncSource,
 } from "@t3tools/client-runtime/state/workspace-profiles";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { type M, mSource } from "gt-react-native";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
@@ -37,6 +51,7 @@ import { mobilePreferencesAtom, saveMobilePreferences } from "./preferences";
 import { connectedEnvironmentIdsAtom } from "./presentation";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { environmentSession, readEnvironmentScope, readEnvironmentScopeDenied } from "./session";
+import { useAtomCommand } from "./use-atom-command";
 
 export const workspaceProfileEnvironment =
   createWorkspaceProfileEnvironmentAtoms(connectionAtomRuntime);
@@ -139,13 +154,60 @@ export function useMobileWorkspaces() {
   const statesByEnvironment = useAtomValue(
     mobileWorkspaceThreadStatesMapAtom(JSON.stringify(environmentIds)),
   );
+  const createWorkspaceCmd = useAtomCommand(workspaceProfileEnvironment.createWorkspace, {
+    reportFailure: false,
+  });
+  const renameWorkspaceCmd = useAtomCommand(workspaceProfileEnvironment.renameWorkspace, {
+    reportFailure: false,
+  });
+  const deleteWorkspaceCmd = useAtomCommand(workspaceProfileEnvironment.deleteWorkspace, {
+    reportFailure: false,
+  });
+  const setDefaultWorkspaceCmd = useAtomCommand(workspaceProfileEnvironment.setDefaultWorkspace, {
+    reportFailure: false,
+  });
+  const setThreadVisibilityCmd = useAtomCommand(workspaceProfileEnvironment.setThreadVisibility, {
+    reportFailure: false,
+  });
 
   const resolveEnvContext = (environmentId: EnvironmentId) => {
-    const defaultWorkspaceId =
-      serverConfigs.get(environmentId)?.settings.defaultWorkspaceId ?? synced.defaultWorkspaceId;
+    const envSettings = serverConfigs.get(environmentId)?.settings;
+    const normalizedEnv = normalizeWorkspaceProfiles(
+      synced.workspaces.length > 0 ? synced.workspaces : envSettings?.workspaces,
+      envSettings?.defaultWorkspaceId ?? synced.defaultWorkspaceId,
+    );
     const statesForEnv =
       statesByEnvironment.get(environmentId) ?? EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES;
-    return { defaultWorkspaceId, statesForEnv };
+    return {
+      workspaces: normalizedEnv.workspaces,
+      defaultWorkspaceId: normalizedEnv.defaultWorkspaceId,
+      statesForEnv,
+    };
+  };
+
+  const resolveMutationTargets = (explicitEnvId?: EnvironmentId): ReadonlyArray<EnvironmentId> => {
+    if (explicitEnvId) return [explicitEnvId];
+    return readConnectedWritableEnvironmentIds();
+  };
+
+  const getEnvironmentDefaultWorkspaceId = (environmentId: EnvironmentId): T3WorkspaceProfileId =>
+    resolveEnvContext(environmentId).defaultWorkspaceId;
+
+  const getThreadStates = (
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): ReadonlyArray<ThreadWorkspaceStateEntry> =>
+    statesByEnvironment.get(environmentId)?.statesByThreadId.get(threadId) ?? [];
+
+  const isThreadSeenByActiveWorkspace = (
+    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id">,
+  ): boolean => {
+    const { defaultWorkspaceId, statesForEnv } = resolveEnvContext(thread.environmentId);
+    return isThreadSeenByWorkspace({
+      workspaceId: synced.activeWorkspace.id,
+      defaultWorkspaceId,
+      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+    });
   };
 
   const isThreadVisibleInActiveWorkspace = (
@@ -154,6 +216,34 @@ export function useMobileWorkspaces() {
     const { defaultWorkspaceId, statesForEnv } = resolveEnvContext(thread.environmentId);
     return isThreadVisibleInWorkspace({
       workspaceId: synced.activeWorkspace.id,
+      defaultWorkspaceId,
+      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      archivedAt: thread.archivedAt,
+    });
+  };
+
+  const getVisibleWorkspaceIds = (
+    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id" | "archivedAt">,
+  ): ReadonlySet<T3WorkspaceProfileId> => {
+    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvContext(
+      thread.environmentId,
+    );
+    return resolveThreadVisibleWorkspaceIds({
+      workspaces,
+      defaultWorkspaceId,
+      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+      archivedAt: thread.archivedAt,
+    });
+  };
+
+  const getThreadWorkspaceEntries = (
+    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id" | "archivedAt">,
+  ): ReadonlyArray<ThreadWorkspaceVisibilityEntry> => {
+    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvContext(
+      thread.environmentId,
+    );
+    return buildThreadWorkspaceVisibilityEntries({
+      workspaces,
       defaultWorkspaceId,
       statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
       archivedAt: thread.archivedAt,
@@ -171,22 +261,246 @@ export function useMobileWorkspaces() {
     });
   };
 
+  const getThreadOriginWorkspace = (
+    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id">,
+  ): { readonly id: T3WorkspaceProfileId; readonly name: string } | null => {
+    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvContext(
+      thread.environmentId,
+    );
+    return resolveThreadOriginWorkspace({
+      defaultWorkspaceId,
+      workspaces,
+      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+    });
+  };
+
+  const getSentFromLabel = (
+    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id">,
+    resolve: M = mSource,
+  ): string | null => {
+    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvContext(
+      thread.environmentId,
+    );
+    if (workspaces.length <= 1) return null;
+    const origin = resolveThreadOriginWorkspace({
+      defaultWorkspaceId,
+      workspaces,
+      statesForThread: statesForEnv.statesByThreadId.get(thread.id) ?? [],
+    });
+    return origin ? formatSentFromWorkspaceLabel(origin.name, resolve) : null;
+  };
+
+  const getRowSentFromLabel = (
+    thread: Pick<ProjectableWorkspaceThreadShell, "environmentId" | "id" | "archivedAt">,
+    searching: boolean,
+    resolve: M = mSource,
+  ): string | null => {
+    const { workspaces, defaultWorkspaceId, statesForEnv } = resolveEnvContext(
+      thread.environmentId,
+    );
+    const statesForThread = statesForEnv.statesByThreadId.get(thread.id) ?? [];
+    const originWorkspace = resolveThreadOriginWorkspace({
+      defaultWorkspaceId,
+      workspaces,
+      statesForThread,
+    });
+    const visible = isThreadVisibleInWorkspace({
+      workspaceId: synced.activeWorkspace.id,
+      defaultWorkspaceId,
+      statesForThread,
+      archivedAt: thread.archivedAt,
+    });
+    return resolveThreadRowSentFromLabel(
+      {
+        hasMultipleWorkspaces: workspaces.length > 1,
+        activeWorkspaceId: synced.activeWorkspace.id,
+        originWorkspace,
+        isVisibleInActiveWorkspace: visible,
+        searching,
+      },
+      resolve,
+    );
+  };
+
+  const selectWorkspace = async (workspaceId: T3WorkspaceProfileId): Promise<void> => {
+    await runAtomCommand(
+      appAtomRegistry,
+      saveMobilePreferences,
+      { activeWorkspaceId: workspaceId },
+      { reportFailure: false },
+    );
+  };
+
+  const defaultWorkspaceIdsAcrossEnvironments = (): ReadonlySet<T3WorkspaceProfileId> => {
+    const ids = new Set<T3WorkspaceProfileId>([synced.defaultWorkspaceId]);
+    for (const config of serverConfigs.values()) {
+      ids.add(config.settings.defaultWorkspaceId);
+    }
+    return ids;
+  };
+
   return {
     ...synced,
+    activeWorkspaceId: synced.activeWorkspace.id,
+    hasMultipleWorkspaces: synced.workspaces.length > 1,
+    statesByEnvironment,
+    getEnvironmentDefaultWorkspaceId,
+    getThreadStates,
+    isThreadSeenByActiveWorkspace,
     isThreadVisibleInActiveWorkspace,
+    getVisibleWorkspaceIds,
+    getThreadWorkspaceEntries,
     projectThreadForActiveWorkspace,
-    selectWorkspace: (workspaceId: T3WorkspaceProfileId) => {
+    getThreadOriginWorkspace,
+    getSentFromLabel,
+    getRowSentFromLabel,
+    selectWorkspace,
+    createWorkspace: async (input: {
+      readonly name: string;
+      readonly includeExistingThreads: boolean;
+      readonly environmentId?: EnvironmentId;
+    }): Promise<T3WorkspaceProfile | null> => {
+      const targetIds = resolveMutationTargets(input.environmentId);
+      if (targetIds.length === 0) return null;
+      const cleanName = sanitizeWorkspaceProfileName(input.name);
+      if (cleanName.length === 0) return null;
+      const existingIds = new Set(synced.workspaces.map((ws) => ws.id));
+      const sharedId = createWorkspaceProfileId(cleanName, existingIds);
+      const results = await Promise.all(
+        targetIds.map((envId) =>
+          createWorkspaceCmd({
+            environmentId: envId,
+            input: {
+              id: sharedId,
+              name: cleanName,
+              includeExistingThreads: input.includeExistingThreads,
+            },
+          }),
+        ),
+      );
+      const firstSuccess = results.find((result) => result._tag === "Success");
+      if (!firstSuccess) return null;
+      const nextUpdatedAt = nextWorkspacesUpdatedAt(
+        synced.workspacesUpdatedAt,
+        new Date().toISOString(),
+      );
       void runAtomCommand(
         appAtomRegistry,
         saveMobilePreferences,
-        { activeWorkspaceId: workspaceId },
+        {
+          localWorkspaces: firstSuccess.value.workspaces,
+          localWorkspacesUpdatedAt: nextUpdatedAt,
+        },
         { reportFailure: false },
       );
+      return firstSuccess.value.workspace;
+    },
+    renameWorkspace: async (input: {
+      readonly workspaceId: T3WorkspaceProfileId;
+      readonly name: string;
+      readonly environmentId?: EnvironmentId;
+    }): Promise<boolean> => {
+      const targetIds = resolveMutationTargets(input.environmentId);
+      if (targetIds.length === 0) return false;
+      const cleanName = sanitizeWorkspaceProfileName(input.name);
+      if (cleanName.length === 0) return false;
+      const results = await Promise.all(
+        targetIds.map((envId) =>
+          renameWorkspaceCmd({
+            environmentId: envId,
+            input: { workspaceId: input.workspaceId, name: cleanName },
+          }),
+        ),
+      );
+      const firstSuccess = results.find((result) => result._tag === "Success");
+      if (!firstSuccess) return false;
+      const nextUpdatedAt = nextWorkspacesUpdatedAt(
+        synced.workspacesUpdatedAt,
+        new Date().toISOString(),
+      );
+      void runAtomCommand(
+        appAtomRegistry,
+        saveMobilePreferences,
+        {
+          localWorkspaces: firstSuccess.value.workspaces,
+          localWorkspacesUpdatedAt: nextUpdatedAt,
+        },
+        { reportFailure: false },
+      );
+      return true;
+    },
+    deleteWorkspace: async (input: {
+      readonly workspaceId: T3WorkspaceProfileId;
+      readonly environmentId?: EnvironmentId;
+    }): Promise<boolean> => {
+      if (
+        !canDeleteWorkspaceProfile({
+          workspaceId: input.workspaceId,
+          workspaces: synced.workspaces,
+          defaultWorkspaceIds: defaultWorkspaceIdsAcrossEnvironments(),
+        })
+      ) {
+        return false;
+      }
+      const targetIds = resolveMutationTargets(input.environmentId);
+      if (targetIds.length === 0) return false;
+      const results = await Promise.all(
+        targetIds.map((envId) =>
+          deleteWorkspaceCmd({
+            environmentId: envId,
+            input: { workspaceId: input.workspaceId },
+          }),
+        ),
+      );
+      const firstSuccess = results.find((result) => result._tag === "Success");
+      if (!firstSuccess) return false;
+      const nextUpdatedAt = nextWorkspacesUpdatedAt(
+        synced.workspacesUpdatedAt,
+        new Date().toISOString(),
+      );
+      void runAtomCommand(
+        appAtomRegistry,
+        saveMobilePreferences,
+        {
+          localWorkspaces: firstSuccess.value.workspaces,
+          localWorkspacesUpdatedAt: nextUpdatedAt,
+          ...(synced.activeWorkspace.id === input.workspaceId
+            ? { activeWorkspaceId: firstSuccess.value.defaultWorkspaceId }
+            : {}),
+        },
+        { reportFailure: false },
+      );
+      return true;
+    },
+    setDefaultWorkspace: async (input: {
+      readonly workspaceId: T3WorkspaceProfileId;
+      readonly environmentId: EnvironmentId;
+    }): Promise<boolean> => {
+      const result = await setDefaultWorkspaceCmd({
+        environmentId: input.environmentId,
+        input: { workspaceId: input.workspaceId },
+      });
+      return result._tag === "Success";
+    },
+    setThreadVisibility: async (input: {
+      readonly threadRef: ScopedThreadRef;
+      readonly workspaceId: T3WorkspaceProfileId;
+      readonly visible: boolean;
+    }): Promise<boolean> => {
+      const result = await setThreadVisibilityCmd({
+        environmentId: input.threadRef.environmentId,
+        input: {
+          threadId: input.threadRef.threadId,
+          workspaceId: input.workspaceId,
+          visible: input.visible,
+        },
+      });
+      return result._tag === "Success";
     },
   };
 }
 
-function readConnectedWritableEnvironmentIds(): ReadonlyArray<EnvironmentId> {
+export function readConnectedWritableEnvironmentIds(): ReadonlyArray<EnvironmentId> {
   const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
   const writable: EnvironmentId[] = [];
   for (const environmentId of serverConfigs.keys()) {

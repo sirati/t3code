@@ -30,6 +30,7 @@ import {
 } from "@t3tools/contracts";
 import {
   canOpenInterAgentSender,
+  forkDisruptionQueuedLabelKey,
   resolveInterAgentSenderTarget,
   resolveUserMessagePresentation,
 } from "@t3tools/client-runtime/user-message";
@@ -41,6 +42,7 @@ import {
   ChevronDownIcon,
   ChevronUpIcon,
   Clock3Icon,
+  GitForkIcon,
   MessagesSquareIcon,
   PencilIcon,
   XIcon,
@@ -179,8 +181,11 @@ export function QueuedRunsControl({
       stopBlocksPromotion: queued[serverIndex]!.stopBlocksPromotion,
       serverIndex,
       text,
-      // A guest's message keeps the guest's words; the owner can cancel it, not rewrite it.
-      editable: context?.guest === undefined,
+      // Guest and fork-disruption system messages cannot be rewritten in the composer.
+      editable:
+        context?.guest === undefined &&
+        resolveUserMessagePresentation(message ?? { id: run.userMessageId, role: "user", text })
+          .attribution !== "fork-disruption",
       attachments,
       thumbnails: attachments.filter(isImageAttachment).map<ChatImageAttachment>((attachment) => {
         const previewUrl = queuedImageUrlById.get(attachment.id);
@@ -262,6 +267,9 @@ export function QueuedRunsControl({
       if (
         !latest ||
         latest.context?.guest !== undefined ||
+        resolveUserMessagePresentation(
+          latest.message ?? { id: latest.run.userMessageId, role: "user", text: latest.text },
+        ).attribution === "fork-disruption" ||
         props.editingRunId !== null ||
         props.isSavingEdit === true ||
         props.editBlockedReason !== null ||
@@ -362,6 +370,7 @@ export function QueuedRunsControl({
               <QueuedMessage
                 environmentId={props.environmentId}
                 message={item.message}
+                messageId={item.messageId}
                 previewText={previewText}
                 thumbnails={item.thumbnails}
                 isEditing={isEditing}
@@ -617,6 +626,7 @@ function QueuedMessageText(props: {
 function QueuedMessage(props: {
   readonly environmentId: EnvironmentId;
   readonly message: QueuedRunMessage | undefined;
+  readonly messageId: MessageId | null;
   readonly previewText: string;
   readonly thumbnails: ReadonlyArray<ChatImageAttachment>;
   readonly isEditing: boolean;
@@ -626,8 +636,18 @@ function QueuedMessage(props: {
   readonly onImageExpand: (preview: ExpandedImagePreview) => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const canOpenThreads = use(SideThreadsOpenContext);
-  const presentation = props.message ? resolveUserMessagePresentation(props.message) : null;
+  const presentation =
+    props.message !== undefined
+      ? resolveUserMessagePresentation(props.message)
+      : props.messageId !== null
+        ? resolveUserMessagePresentation({
+            id: props.messageId,
+            role: "user",
+            text: props.previewText,
+          })
+        : null;
   const attribution = presentation?.attribution ?? null;
   const scheduledTaskId = presentation?.scheduledTaskId;
   // A linked environment's agent sent it from a thread there.
@@ -676,6 +696,33 @@ function QueuedMessage(props: {
           }
         : null;
   const bodyVisible = fold === null || expanded;
+
+  if (attribution === "fork-disruption" && presentation?.forkDisruption !== undefined) {
+    const forkLabel = m(forkDisruptionQueuedLabelKey(presentation.forkDisruption.kind));
+    return (
+      <>
+        <div
+          data-fork-disruption-queued={presentation.forkDisruption.kind}
+          className="flex min-w-0 items-center gap-1.5 rounded-full border border-dashed border-muted-foreground/30 px-2.5 py-1 text-xs text-muted-foreground"
+        >
+          <GitForkIcon aria-hidden="true" className="size-3.5 shrink-0 text-icon-muted" />
+          <span>{forkLabel}</span>
+        </div>
+        <div className="flex items-center gap-0.5 pe-1 text-xs text-muted-foreground">
+          {props.message ? (
+            <span className="me-1 flex items-center gap-2 px-1 opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/queued:opacity-100">
+              <TimelineRowTimestamp
+                createdAt={DateTime.formatIso(props.message.createdAt)}
+                timestampFormat={props.timestampFormat}
+                alwaysVisible
+              />
+            </span>
+          ) : null}
+          {props.children}
+        </div>
+      </>
+    );
+  }
 
   return (
     <>

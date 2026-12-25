@@ -79,7 +79,10 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { HandoffEndpoints } from "@t3tools/client-runtime/handoff";
 import {
   IDLE_COMPACTING_LABELS,
+  type ForkDisruptionTimelineState,
+  deriveForkDisruptionTimelineState,
   fileQuotePreview,
+  forkDisruptionTimelineLabelKey,
   resolveInterAgentSenderTarget,
   resolveUserMessageFileCards,
   resolveUserMessagePresentation,
@@ -2279,6 +2282,7 @@ function renderFeedEntry(
     readonly workGroupScrollPositions: Map<string, ThreadWorkGroupScrollPosition>;
     readonly unsettledTurnId: RunId | null;
     readonly compactionLabelsByEntryId: ReadonlyMap<string, { title: string; compacting: string }>;
+    readonly forkDisruptionState: ForkDisruptionTimelineState;
     readonly locale: string;
     readonly onCancelPendingWorkRowCopy: () => void;
     readonly onCopyWorkRow: (request: WorkRowCopyRequest) => void;
@@ -2686,6 +2690,35 @@ function renderFeedEntry(
           iconColor={iconSubtleColor}
           active={active}
         />
+      );
+    }
+    if (
+      isUser &&
+      presentation.attribution === "fork-disruption" &&
+      presentation.forkDisruption !== undefined
+    ) {
+      const kind = presentation.forkDisruption.kind;
+      const yieldState =
+        kind === "yield" ? props.forkDisruptionState.byYieldMessageId.get(message.id) : undefined;
+      const continued = yieldState?.continued === true;
+      const active =
+        kind === "yield" &&
+        !continued &&
+        props.forkDisruptionState.openYieldMessageId === message.id &&
+        (entry.pendingMessage !== undefined ||
+          message.projectedItem?.item.status === "pending" ||
+          message.projectedItem?.item.status === "running" ||
+          (props.unsettledTurnId !== null && message.runId === props.unsettledTurnId));
+      return (
+        <>
+          <ThreadContextDivider
+            label={props.m(forkDisruptionTimelineLabelKey({ kind, continued, active }))}
+            icon="arrow.triangle.branch"
+            iconColor={iconSubtleColor}
+            active={active}
+          />
+          {modelSwitchNote ? <View className="items-end">{modelSwitchNote}</View> : null}
+        </>
       );
     }
     if (isUser && presentation.attribution === "automation") {
@@ -4576,12 +4609,30 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       ),
     [appendPendingTurn, basePresentedFeed, props.toolCallVisibility, m, guestShare],
   );
+  const forkDisruptionState = useMemo(
+    () =>
+      deriveForkDisruptionTimelineState(
+        presentedFeed.flatMap((entry) => (entry.type === "message" ? [entry.message] : [])),
+      ),
+    [presentedFeed],
+  );
+  const visiblePresentedFeed = useMemo(
+    () =>
+      forkDisruptionState.absorbedContinueMessageIds.size === 0
+        ? presentedFeed
+        : presentedFeed.filter(
+            (entry) =>
+              entry.type !== "message" ||
+              !forkDisruptionState.absorbedContinueMessageIds.has(entry.message.id),
+          ),
+    [presentedFeed, forkDisruptionState],
+  );
   const pendingFoldMessageId =
-    presentedFeed.findLast((entry) => entry.type === "pending-fold")?.messageId ?? null;
+    visiblePresentedFeed.findLast((entry) => entry.type === "pending-fold")?.messageId ?? null;
   const jumpRunId =
     jumpReady &&
-    !presentedFeed.some((entry) => threadFeedEntryMatchesSource(entry, jumpToMessageId))
-      ? messageFoldRunId(props.feed, jumpToMessageId, presentedFeed, props.latestRun)
+    !visiblePresentedFeed.some((entry) => threadFeedEntryMatchesSource(entry, jumpToMessageId))
+      ? messageFoldRunId(props.feed, jumpToMessageId, visiblePresentedFeed, props.latestRun)
       : null;
   if (jumpRunId && !expandedTurnIds.has(jumpRunId)) {
     setInteractionState((current) => ({
@@ -4595,12 +4646,12 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       : null;
   const setupAnchorIndex =
     props.worktreeSetup || props.preparingWorktree
-      ? resolveWorktreeSetupAnchorIndex(presentedFeed, handedOffSetup)
+      ? resolveWorktreeSetupAnchorIndex(visiblePresentedFeed, handedOffSetup)
       : -1;
   // As on web, setup still running after the agent took the turn rides on the live Working row.
   const setupFoldRowId =
     handedOffSetup?.phase === "running"
-      ? (presentedFeed.find(
+      ? (visiblePresentedFeed.find(
           (entry, index) =>
             index > setupAnchorIndex &&
             entry.type === "run-fold" &&
@@ -4610,7 +4661,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const [groupFeed] = useState(createThreadFeedGrouping);
   const groupedFeed = useMemo(
     () =>
-      groupFeed(presentedFeed, {
+      groupFeed(visiblePresentedFeed, {
         workflowOpeningMessageId: workflowOpening?.messageId,
         setupAnchorIndex,
         unfoldedFeed: props.feed,
@@ -4618,7 +4669,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       }),
     [
       groupFeed,
-      presentedFeed,
+      visiblePresentedFeed,
       workflowOpening?.messageId,
       setupAnchorIndex,
       props.feed,
@@ -4639,14 +4690,19 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     [props.historyControls?.gaps, groupedFeed],
   );
   const gapRowsKey = gapSeamsByRow.size === 0 ? "" : JSON.stringify([...gapSeamsByRow]);
+  const forkDisruptionKey =
+    forkDisruptionState.byYieldMessageId.size === 0
+      ? ""
+      : `${forkDisruptionState.byYieldMessageId.size}:${forkDisruptionState.absorbedContinueMessageIds.size}:${forkDisruptionState.openYieldMessageId ?? ""}`;
   const historyLoading = props.historyControls?.loading ?? false;
   const listExtraData = {
     appearance: listAppearanceData,
     pendingFoldMessageId,
-    setupAnchorId: presentedFeed[setupAnchorIndex]?.id,
+    setupAnchorId: visiblePresentedFeed[setupAnchorIndex]?.id,
     setupFoldRowId,
     gapRowsKey,
     gapLoading: gapSeamsByRow.size > 0 && historyLoading,
+    forkDisruptionKey,
   };
   const onLoadGap = props.historyControls?.onLoadGap;
   const gapControls = (rowId: string | null) =>
@@ -5359,6 +5415,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             workGroupScrollPositions,
             unsettledTurnId,
             compactionLabelsByEntryId,
+            forkDisruptionState,
             locale,
             onCancelPendingWorkRowCopy: cancelPendingWorkRowCopy,
             onCopyWorkRow,
@@ -5506,7 +5563,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
               const { attribution } = resolveUserMessagePresentation(entry.message);
               return attribution === "automation" ||
                 attribution === "agent" ||
-                attribution === "postbox"
+                attribution === "postbox" ||
+                attribution === "fork-disruption"
                 ? `message:${attribution}`
                 : `message:${entry.message.role}`;
             }}

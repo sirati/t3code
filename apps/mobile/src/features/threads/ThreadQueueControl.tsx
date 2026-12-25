@@ -13,6 +13,7 @@ import {
 import { queuedRunMoves } from "@t3tools/client-runtime/state/thread-workflows";
 import {
   canOpenInterAgentSender,
+  forkDisruptionQueuedLabelKey,
   resolveInterAgentSenderTarget,
   resolveUserMessagePresentation,
   withoutVoiceReferences,
@@ -375,6 +376,12 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         </Text>
       ) : null}
       {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
+        const presentation = resolveUserMessagePresentation(
+          message ?? { id: run.userMessageId, role: "user", text },
+        );
+        const isForkDisruption =
+          presentation.attribution === "fork-disruption" &&
+          presentation.forkDisruption !== undefined;
         const controls = resolveThreadQueueRowControls({
           busy: busyRunId !== null,
           canPromoteToSteer:
@@ -386,14 +393,16 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           editBlocked: editBlockedReason !== null,
           isEditing: editing?.runId === run.id,
           isSavingEdit,
-          isGuestMessage: context?.guest !== undefined,
+          isGuestMessage: context?.guest !== undefined || isForkDisruption,
           text: withoutVoiceReferences(text, context, attachments),
         });
         const title =
-          composerModelMentionsToPlainText(
-            controls.displayText,
-            (source) => mentionedModels.find((model) => model.source === source)?.label,
-          ) || (attachments.length > 0 ? gt`Attachments` : gt`Queued message`);
+          isForkDisruption && presentation.forkDisruption
+            ? m(forkDisruptionQueuedLabelKey(presentation.forkDisruption.kind))
+            : composerModelMentionsToPlainText(
+                controls.displayText,
+                (source) => mentionedModels.find((model) => model.source === source)?.label,
+              ) || (attachments.length > 0 ? gt`Attachments` : gt`Queued message`);
         return (
           <View key={run.id} className="flex-row items-center bg-sheet">
             <QueueRowSwipeable
@@ -453,31 +462,54 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                     onPress={() => void act(run.id, "edit")}
                     className="min-h-14 flex-row items-center gap-2.5 py-2.5 active:opacity-70"
                   >
-                    <QueueAttachmentThumbnails
-                      environmentId={target.environmentId}
-                      attachments={attachments}
-                      onPressPreview={setPreviewFile}
-                    />
-                    <View className="min-w-0 flex-1 gap-0.5">
-                      {message ? (
-                        <QueuedRunSender environmentId={target.environmentId} message={message} />
-                      ) : null}
-                      <Text
-                        className={
-                          controls.isEditing
-                            ? "text-sm text-foreground-muted"
-                            : "text-sm text-foreground"
-                        }
-                        numberOfLines={1}
-                      >
-                        {context?.guest === undefined ? null : (
-                          <Text className="font-t3-medium text-adaptive-fuchsia-600-300">
-                            {`${context.guest.name}  `}
+                    {isForkDisruption ? (
+                      <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
+                        <SymbolView
+                          name="arrow.triangle.branch"
+                          size={13}
+                          weight="medium"
+                          tintColorClassName="accent-foreground-muted"
+                          type="monochrome"
+                        />
+                        <Text
+                          className="min-w-0 flex-1 text-sm text-foreground-muted"
+                          numberOfLines={1}
+                        >
+                          {title}
+                        </Text>
+                      </View>
+                    ) : (
+                      <>
+                        <QueueAttachmentThumbnails
+                          environmentId={target.environmentId}
+                          attachments={attachments}
+                          onPressPreview={setPreviewFile}
+                        />
+                        <View className="min-w-0 flex-1 gap-0.5">
+                          {message ? (
+                            <QueuedRunSender
+                              environmentId={target.environmentId}
+                              message={message}
+                            />
+                          ) : null}
+                          <Text
+                            className={
+                              controls.isEditing
+                                ? "text-sm text-foreground-muted"
+                                : "text-sm text-foreground"
+                            }
+                            numberOfLines={1}
+                          >
+                            {context?.guest === undefined ? null : (
+                              <Text className="font-t3-medium text-adaptive-fuchsia-600-300">
+                                {`${context.guest.name}  `}
+                              </Text>
+                            )}
+                            {title}
                           </Text>
-                        )}
-                        {title}
-                      </Text>
-                    </View>
+                        </View>
+                      </>
+                    )}
                     {controls.isEditing ? (
                       <Text className="shrink-0 text-2xs uppercase tracking-wide text-primary">
                         {gt({

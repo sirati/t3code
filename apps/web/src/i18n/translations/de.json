@@ -2703,6 +2703,12 @@
   "01072a167f10eb08": "Wird komprimiert…",
   "cd7b04b6cf312a8e": "Vor Ablauf des Caches automatisch komprimiert",
   "29996e99c60908c9": "Kontext vor dem Senden komprimiert",
+  "3c90bd1023591977": "Thread wird zum Forken unterbrochen…",
+  "440adcd81c36ce77": "Thread zum Forken unterbrochen",
+  "233b6031315c1deb": "Thread zum Forken unterbrochen · Fortgesetzt",
+  "c714e1a0864afa51": "Nach Fork fortgesetzt",
+  "f96abb0e50e1c725": "Thread wird zum Forken unterbrochen",
+  "da8861c624616ffa": "Wird nach Fork fortgesetzt",
   "b4dc01021faf4127": "Verknüpfe diese Umgebung mit T3 Connect, um eine öffentliche URL zu erhalten.",
   "c197c95f5ed66584": "Nur dieser Computer kann diese Adresse aufrufen. Verknüpfe T3 Connect für eine öffentliche URL.",
   "656bc2938fa43ab7": "Funktioniert überall, wo die Adresse dieser Umgebung erreichbar ist, zum Beispiel über Tailscale oder deinen eigenen Proxy. Verknüpfe T3 Connect für eine öffentliche URL.",
@@ -11415,6 +11421,20 @@
       "v": "v"
     },
     " herunterladen"
+  ],
+  "458beb206bbbc2c0": [
+    "Unterbrochen um ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "d824d0e996e13cfa": [
+    "Fortgesetzt um ",
+    {
+      "i": 1,
+      "v": "v"
+    }
   ],
   "31c5a7eb89641aba": "Ab hier bearbeiten",
   "918cd5477d0c0e9b": "Vollständige Nachricht anzeigen",

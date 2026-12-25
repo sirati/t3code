@@ -32,7 +32,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
-import { settleAndArchiveEphemeralFork } from "../orchestration-v2/forkHelpers.ts";
+import { settleEphemeralFork } from "../orchestration-v2/forkHelpers.ts";
 import type * as SideChatCacheForkService from "../orchestration-v2/SideChatCacheForkService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
@@ -123,7 +123,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Wait for the hidden fork task turn, run structured reflection, rejoin only if `hasNewInfo`, and archive the fork. */
+/** Wait for the hidden fork task turn, run structured reflection, rejoin only if `hasNewInfo`, and settle the fork. */
 const runForkReflectionAndRejoin = Effect.fn("ForkSendService.runForkReflectionAndRejoin")(
   function* (params: {
     readonly threads: ThreadManagement.ThreadManagementService["Service"];
@@ -257,7 +257,7 @@ const runForkReflectionAndRejoin = Effect.fn("ForkSendService.runForkReflectionA
       Effect.ensuring(
         Effect.uninterruptible(
           Effect.suspend(() =>
-            settleAndArchiveEphemeralFork({
+            settleEphemeralFork({
               dispatch: params.threads.dispatch,
               pinStore: params.pinStore,
               forkThreadId: params.forkThreadId,
@@ -355,7 +355,7 @@ export const runForkLoop = Effect.fn("ForkSendService.runForkLoop")(function* (
       })
       .pipe(
         Effect.tapError(() =>
-          settleAndArchiveEphemeralFork({
+          settleEphemeralFork({
             dispatch: deps.threads.dispatch,
             pinStore: deps.pinStore,
             forkThreadId,
@@ -381,7 +381,7 @@ export const runForkLoop = Effect.fn("ForkSendService.runForkLoop")(function* (
       })
       .pipe(
         Effect.tapError(() =>
-          settleAndArchiveEphemeralFork({
+          settleEphemeralFork({
             dispatch: deps.threads.dispatch,
             pinStore: deps.pinStore,
             forkThreadId,
@@ -593,7 +593,7 @@ export const sendToThreadFork = Effect.fn("ForkSendService.sendToThreadFork")(fu
               deps.threadManagement.getThreadShell(forkThreadId).pipe(
                 Effect.flatMap((shell) =>
                   shell !== null && shell.deletedAt === null
-                    ? settleAndArchiveEphemeralFork({
+                    ? settleEphemeralFork({
                         dispatch: deps.threadManagement.dispatch,
                         pinStore: deps.pinStore,
                         forkThreadId,
@@ -667,7 +667,7 @@ export const sendToThreadFork = Effect.fn("ForkSendService.sendToThreadFork")(fu
           .pipe(
             Effect.tapError(() =>
               forkCreated
-                ? settleAndArchiveEphemeralFork({
+                ? settleEphemeralFork({
                     dispatch: deps.threadManagement.dispatch,
                     pinStore: deps.pinStore,
                     forkThreadId,

@@ -252,6 +252,7 @@ import {
 } from "./orchestration-v2/threadHistoryPaging.ts";
 import {
   compactThreadStreamItemForWire,
+  isHiddenWireDomainEvent,
   makeLiveBodyDeduper,
   omitProjectionCheckpointFilesForWire,
   projectDomainEventForWire,
@@ -1623,6 +1624,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           afterSequence,
         })
         .pipe(
+          Stream.filter((stored) => !isHiddenWireDomainEvent(stored.event)),
           Stream.map(threadStreamEventItem),
           coalesceThreadLiveStream,
           Stream.mapError(
@@ -1647,7 +1649,10 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           skipUnknownEventTypes: true,
         })
         .pipe(
-          Stream.filter((stored) => stored.event.type !== "subagent.reparented"),
+          Stream.filter(
+            (stored) =>
+              stored.event.type !== "subagent.reparented" && !isHiddenWireDomainEvent(stored.event),
+          ),
           Stream.map((stored) => ({
             kind: "event" as const,
             sequence: stored.sequence,

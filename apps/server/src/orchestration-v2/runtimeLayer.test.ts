@@ -3682,11 +3682,70 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
       );
       assert.lengthOf(activeOnlyShell.archivedThreads, 0);
+      const archivedSubagentId = ThreadId.make("thread-archived-subagent");
+      const archivedImplicitForkId = ThreadId.make("fork-send:archived-legacy");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("runtime-layer-lifecycle-create-subagent"),
+        threadId: archivedSubagentId,
+        projectId,
+        title: "Archived Subagent",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        subagentParent: { parentThreadId: joinerId, rootThreadId: joinerId },
+        createdBy: "system",
+        creationSource: "server",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("runtime-layer-lifecycle-archive-subagent"),
+        threadId: archivedSubagentId,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("runtime-layer-lifecycle-create-implicit"),
+        threadId: archivedImplicitForkId,
+        projectId,
+        title: "[Fork] Legacy Archived",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "system",
+        creationSource: "server",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("runtime-layer-lifecycle-archive-implicit"),
+        threadId: archivedImplicitForkId,
+      });
+
       const archiveOnlyShell = yield* orchestrator.getShellSnapshot({ location: "archive" });
       assert.lengthOf(archiveOnlyShell.threads, 0);
       assert.include(
         archiveOnlyShell.archivedThreads.map((thread) => thread.id),
         threadId,
+      );
+      assert.notInclude(
+        archiveOnlyShell.archivedThreads.map((thread) => thread.id),
+        archivedSubagentId,
+      );
+      assert.notInclude(
+        archiveOnlyShell.archivedThreads.map((thread) => thread.id),
+        archivedImplicitForkId,
+      );
+      // Explicit threadIds lookups still return the archived rows when specifically requested.
+      const explicitArchived = yield* orchestrator.getShellSnapshot({
+        location: "archive",
+        threadIds: [archivedSubagentId, archivedImplicitForkId],
+      });
+      assert.includeMembers(
+        explicitArchived.archivedThreads.map((thread) => thread.id),
+        [archivedSubagentId, archivedImplicitForkId],
       );
       assert.deepEqual(
         shellStreamItemFromThreadShell({

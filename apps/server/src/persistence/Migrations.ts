@@ -517,6 +517,11 @@ const migrationEntries = [
     "PruneSubthreadWorkspaceStates",
     () => import("./Migrations/180_PruneSubthreadWorkspaceStates.ts"),
   ],
+  [
+    181,
+    "NormalizeLegacyImplicitJobForks",
+    () => import("./Migrations/181_NormalizeLegacyImplicitJobForks.ts"),
+  ],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

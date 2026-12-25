@@ -40,47 +40,39 @@ export function clearThreadAccountPin(
   pinStore.forgetThread(threadId);
 }
 
-export const settleAndArchiveEphemeralFork = Effect.fn("forkHelpers.settleAndArchiveEphemeralFork")(
-  function* <E>(input: {
-    readonly dispatch: (command: OrchestrationV2ServerCommand) => Effect.Effect<unknown, E>;
-    readonly pinStore?:
-      | Pick<CliproxyAccountPinStoreShape, "clearPinnedAccount" | "forgetThread">
-      | undefined;
-    readonly forkThreadId: ThreadId;
-    readonly commandPrefix: string;
-    readonly stopIfActive?: boolean | undefined;
-    readonly stopReason?: string | undefined;
-    readonly stopCommandId?: CommandId | undefined;
-    readonly settleCommandId?: CommandId | undefined;
-    readonly archiveCommandId?: CommandId | undefined;
-  }) {
-    clearThreadAccountPin(input.pinStore, input.forkThreadId);
-    if (input.stopIfActive === true) {
-      yield* input
-        .dispatch({
-          type: "thread.stop",
-          commandId: input.stopCommandId ?? CommandId.make(`${input.commandPrefix}:stop`),
-          threadId: input.forkThreadId,
-          reason: input.stopReason ?? "Ephemeral fork run ended.",
-        })
-        .pipe(Effect.ignore);
-    }
+export const settleEphemeralFork = Effect.fn("forkHelpers.settleEphemeralFork")(function* <
+  E,
+>(input: {
+  readonly dispatch: (command: OrchestrationV2ServerCommand) => Effect.Effect<unknown, E>;
+  readonly pinStore?:
+    | Pick<CliproxyAccountPinStoreShape, "clearPinnedAccount" | "forgetThread">
+    | undefined;
+  readonly forkThreadId: ThreadId;
+  readonly commandPrefix: string;
+  readonly stopIfActive?: boolean | undefined;
+  readonly stopReason?: string | undefined;
+  readonly stopCommandId?: CommandId | undefined;
+  readonly settleCommandId?: CommandId | undefined;
+}) {
+  clearThreadAccountPin(input.pinStore, input.forkThreadId);
+  if (input.stopIfActive === true) {
     yield* input
       .dispatch({
-        type: "thread.settle",
-        commandId: input.settleCommandId ?? CommandId.make(`${input.commandPrefix}:settle`),
+        type: "thread.stop",
+        commandId: input.stopCommandId ?? CommandId.make(`${input.commandPrefix}:stop`),
         threadId: input.forkThreadId,
+        reason: input.stopReason ?? "Ephemeral fork run ended.",
       })
       .pipe(Effect.ignore);
-    yield* input
-      .dispatch({
-        type: "thread.archive",
-        commandId: input.archiveCommandId ?? CommandId.make(`${input.commandPrefix}:archive`),
-        threadId: input.forkThreadId,
-      })
-      .pipe(Effect.ignore);
-  },
-);
+  }
+  yield* input
+    .dispatch({
+      type: "thread.settle",
+      commandId: input.settleCommandId ?? CommandId.make(`${input.commandPrefix}:settle`),
+      threadId: input.forkThreadId,
+    })
+    .pipe(Effect.ignore);
+});
 
 export const resolveDriverKind = Effect.fn("forkHelpers.resolveDriverKind")(function* (
   providerRegistry: Option.Option<ProviderRegistry.ProviderRegistry["Service"]>,

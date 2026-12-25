@@ -910,7 +910,9 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
           const escalationMsg = harness.sent.find(
             (s) => s.threadId === escalateRes.message.escalatedThreadId,
           );
-          expect(escalationMsg?.text).toContain("decide and execute all three outcomes");
+          expect(escalationMsg?.text).toContain("Own this escalation end-to-end");
+          expect(escalationMsg?.text).toContain("do not punt to the main thread");
+          expect(escalationMsg?.text).toContain("never send thanks or acknowledgments");
           expect(escalationMsg?.text).toContain("t3_thread_send");
           expect(escalationMsg?.text).toContain(setup.mailbox.baseThreadId);
           expect(escalationMsg?.text).not.toContain("t3_mailbox_instruct");
@@ -1507,6 +1509,74 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
             relationshipToParent: "subagent",
             rootThreadId: rootThread,
           });
+
+          // Vanilla projection also hides postbox-escalation:* and legacy fork-send:* from global snapshots
+          // and live single-shell pushes, exposes postbox-escalation:* only inside [postbox]'s family,
+          // and normalizes any legacy fork-send:* lineage to subagent without sideChat inside its parent family.
+          const legacyForkSendId = ThreadId.make("fork-send:legacy-vanilla-1");
+          const legacyForkSendShell = {
+            ...subShell,
+            id: legacyForkSendId,
+            title: "[Fork] Legacy Job",
+            lineage: {
+              parentThreadId: subAgentThread,
+              relationshipToParent: "fork" as const,
+              rootThreadId: rootThread,
+              sideChat: true,
+            },
+          };
+          const shellsWithEscalationAndForkSend = [
+            ...harness.shells.values(),
+            legacyForkSendShell,
+          ] as unknown as ReadonlyArray<
+            Parameters<
+              typeof PostboxVanillaProjection.projectShellsForVanillaPostbox
+            >[0]["shells"][number]
+          >;
+          const escalatedId = escalateRes.message.escalatedThreadId!;
+
+          const globalVanilla2 = PostboxVanillaProjection.projectShellsForVanillaPostbox({
+            shells: shellsWithEscalationAndForkSend,
+            baseThreads: postboxBaseToOwner,
+          });
+          expect(globalVanilla2.map((s) => s.id)).not.toContain(escalatedId);
+          expect(globalVanilla2.map((s) => s.id)).not.toContain(legacyForkSendId);
+          expect(
+            PostboxVanillaProjection.projectSingleShellForVanillaPostbox({
+              shell: directEscalatedShell as unknown as Parameters<
+                typeof PostboxVanillaProjection.projectSingleShellForVanillaPostbox
+              >[0]["shell"],
+              baseThreads: postboxBaseToOwner,
+            }),
+          ).toEqual({ visible: false });
+          expect(
+            PostboxVanillaProjection.projectSingleShellForVanillaPostbox({
+              shell: legacyForkSendShell as unknown as Parameters<
+                typeof PostboxVanillaProjection.projectSingleShellForVanillaPostbox
+              >[0]["shell"],
+              baseThreads: postboxBaseToOwner,
+            }),
+          ).toEqual({ visible: false });
+
+          const ownerFamilyVanilla2 = PostboxVanillaProjection.projectShellsForVanillaPostbox({
+            shells: shellsWithEscalationAndForkSend,
+            baseThreads: postboxBaseToOwner,
+            requestedFamilyThreadId: subAgentThread,
+          });
+          expect(ownerFamilyVanilla2.map((s) => s.id)).not.toContain(escalatedId);
+          const projectedLegacyForkSend = ownerFamilyVanilla2.find(
+            (s) => s.id === legacyForkSendId,
+          );
+          expect(projectedLegacyForkSend?.lineage.relationshipToParent).toBe("subagent");
+          expect(projectedLegacyForkSend?.lineage.sideChat).toBeUndefined();
+
+          const postboxFamilyVanilla2 = PostboxVanillaProjection.projectShellsForVanillaPostbox({
+            shells: shellsWithEscalationAndForkSend,
+            baseThreads: postboxBaseToOwner,
+            requestedFamilyThreadId: postboxBaseId,
+          });
+          expect(postboxFamilyVanilla2.map((s) => s.id)).toContain(escalatedId);
+          expect(postboxFamilyVanilla2.map((s) => s.id)).not.toContain(legacyForkSendId);
 
           // Post-processing state has 0 processing items and all 4 items with actions & metadata.
           const finalState = yield* svc.getPostboxState({ ownerThreadId: subAgentThread });

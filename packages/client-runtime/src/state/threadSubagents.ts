@@ -1,5 +1,6 @@
 import * as DateTime from "effect/DateTime";
 import {
+  isImplicitJobForkThreadId,
   isOrchestrationV2WorkActive,
   type EnvironmentId,
   type NodeId,
@@ -636,8 +637,8 @@ export function hasAnyThreadSubagents(input: {
       !rolledBackOnlyChildThreadIds.has(shell.id) &&
       !isPostboxManagedThreadShell(shell, input.currentThreadId) &&
       shell.lineage.parentThreadId === input.currentThreadId &&
-      shell.lineage.relationshipToParent === "subagent" &&
-      shell.lineage.sideChat !== true,
+      ((shell.lineage.relationshipToParent === "subagent" && shell.lineage.sideChat !== true) ||
+        isImplicitJobForkThreadId(shell.id)),
   );
 }
 
@@ -732,8 +733,8 @@ export function deriveThreadSubagentsOverview(input: {
     if (
       isHidden(shell.id) ||
       isPostboxManagedThreadShell(shell, input.currentThreadId) ||
-      shell.lineage.relationshipToParent !== "subagent" ||
-      shell.lineage.sideChat === true
+      (!isImplicitJobForkThreadId(shell.id) &&
+        (shell.lineage.relationshipToParent !== "subagent" || shell.lineage.sideChat === true))
     ) {
       continue;
     }

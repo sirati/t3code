@@ -57,7 +57,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { parseEnvBoolean, parseEnvInt, rememberBoundedSet } from "../util/boundedCollection.ts";
-import { clearThreadAccountPin, settleAndArchiveEphemeralFork } from "./forkHelpers.ts";
+import { clearThreadAccountPin, settleEphemeralFork } from "./forkHelpers.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as SelfForkService from "./SelfForkService.ts";
 
@@ -443,7 +443,7 @@ const make = Effect.gen(function* () {
     if (activeVerifierByParent.get(session.parentThreadId) === session.verifierThreadId) {
       activeVerifierByParent.delete(session.parentThreadId);
     }
-    yield* settleAndArchiveEphemeralFork({
+    yield* settleEphemeralFork({
       dispatch: orchestrator.dispatch,
       pinStore,
       forkThreadId: session.verifierThreadId,
@@ -454,7 +454,6 @@ const make = Effect.gen(function* () {
         `server:verifier-stop:${session.verifierThreadId}:${session.outcome}`,
       ),
       settleCommandId: CommandId.make(`server:verifier-settle:${session.verifierThreadId}`),
-      archiveCommandId: CommandId.make(`server:verifier-archive:${session.verifierThreadId}`),
     });
   });
 

@@ -318,6 +318,71 @@ describe("thread relationships", () => {
       ]),
     );
   });
+
+  it("treats legacy implicit job fork shells with relationshipToParent fork and sideChat as subagents, never forks", () => {
+    const owner = ThreadId.make("thread:owner");
+    const legacyForkSend = ThreadId.make("fork-send:legacy-1");
+    const legacyLoop = ThreadId.make("agent-city:fork-loop:legacy-2");
+
+    const graph = deriveThreadRelationshipGraph({
+      threads: [
+        {
+          id: owner,
+          title: "Owner",
+          status: "completed",
+          archivedAt: null,
+          forkedFrom: null,
+          lineage: { rootThreadId: owner, parentThreadId: null, relationshipToParent: null },
+        },
+        {
+          id: legacyForkSend,
+          title: "[Fork] Legacy task",
+          status: "completed",
+          archivedAt: null,
+          forkedFrom: { type: "run", threadId: owner, runId: "run:1" },
+          lineage: {
+            rootThreadId: owner,
+            parentThreadId: owner,
+            relationshipToParent: "fork",
+            sideChat: true,
+          },
+        },
+        {
+          id: legacyLoop,
+          title: "Legacy loop",
+          status: "completed",
+          archivedAt: null,
+          forkedFrom: { type: "run", threadId: owner, runId: "run:1" },
+          lineage: {
+            rootThreadId: owner,
+            parentThreadId: owner,
+            relationshipToParent: "fork",
+            sideChat: true,
+          },
+        },
+      ] as never,
+      projection: null,
+    });
+
+    const ownerRows = immediateThreadRelationships(graph, owner);
+    expect(ownerRows.find((row) => row.threadId === legacyForkSend)?.edge.kind).toBe("subagent");
+    expect(ownerRows.find((row) => row.threadId === legacyLoop)?.edge.kind).toBe("subagent");
+    expect(ownerRows.filter((row) => row.edge.kind === "fork")).toEqual([]);
+    expect(
+      resolveMergeBackTargetThreadId({
+        thread: {
+          id: legacyForkSend,
+          forkedFrom: { type: "run", threadId: owner, runId: "run:1" },
+          lineage: {
+            rootThreadId: owner,
+            parentThreadId: owner,
+            relationshipToParent: "fork",
+            sideChat: true,
+          },
+        },
+      } as never),
+    ).toBeNull();
+  });
 });
 
 const current = ThreadId.make("thread-current");

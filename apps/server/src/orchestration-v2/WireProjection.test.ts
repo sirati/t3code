@@ -2,6 +2,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
+  ContextTransferId,
   MessageId,
   ContextHandoffId,
   ProviderThreadId,
@@ -12,6 +13,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   TurnItemId,
+  type OrchestrationV2ContextTransfer,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -29,6 +31,8 @@ import {
   compactHistoryPageForWire,
   capProjectionCheckpointFilesForWire,
   compactThreadStreamItemForWire,
+  isHiddenImplicitJobForkTransfer,
+  isHiddenWireDomainEvent,
   makeLiveBodyDeduper,
   projectTurnItemForWire,
   projectTurnItemForDetail,
@@ -1018,5 +1022,94 @@ describe("compactItemBodies wire projection", () => {
     const clientItem = restoreSubagentBodies(third.event.payload, clientSettled);
     expect(clientItem.result).toBe(clientSettled.result);
     expect(clientItem.resultOmitted).toBe(true);
+  });
+
+  it("strips implicit job fork contextTransfers from wire projections and live events while preserving user forks", () => {
+    const owner = ThreadId.make("thread-owner");
+    const makeTransfer = (
+      id: string,
+      type: OrchestrationV2ContextTransfer["type"],
+      targetThreadId: string,
+    ): OrchestrationV2ContextTransfer => ({
+      id: ContextTransferId.make(id),
+      type,
+      sourceThreadId: owner,
+      targetThreadId: ThreadId.make(targetThreadId),
+      sourcePoint: { threadId: owner },
+      basePoint: null,
+      sourceProviderInstanceId: null,
+      targetProviderInstanceId: null,
+      targetRunId: null,
+      status: "consumed",
+      resolution: null,
+      createdBy: "system",
+      error: null,
+      createdAt: at,
+      updatedAt: at,
+      consumedAt: at,
+    });
+
+    const userFork = makeTransfer("ct:user-fork", "fork", "019c0000-0000-7000-8000-000000000001");
+    const hiddenTransfers = [
+      makeTransfer("ct:fork-send", "fork", "fork-send:session:key"),
+      makeTransfer("ct:fork-loop", "fork", "agent-city:fork-loop:run-1:fork"),
+      makeTransfer("ct:triage", "fork", "postbox-triage:abc"),
+      makeTransfer("ct:escalation", "fork", "postbox-escalation:def"),
+      makeTransfer("ct:reminder", "fork", "t3-reminder-fork:fire-1"),
+      makeTransfer("ct:verifier", "fork", "t3-verifier:owner:run-1"),
+    ];
+    const mergeBack = makeTransfer("ct:merge-back", "merge_back", "fork-send:session:key");
+
+    for (const transfer of hiddenTransfers) {
+      expect(isHiddenImplicitJobForkTransfer(transfer)).toBe(true);
+      expect(
+        isHiddenWireDomainEvent({
+          id: EventId.make(`evt:created:${transfer.id}`),
+          type: "context-transfer.created",
+          threadId: owner,
+          occurredAt: at,
+          payload: transfer,
+        }),
+      ).toBe(true);
+      expect(
+        isHiddenWireDomainEvent({
+          id: EventId.make(`evt:updated:${transfer.id}`),
+          type: "context-transfer.updated",
+          threadId: owner,
+          occurredAt: at,
+          payload: transfer,
+        }),
+      ).toBe(true);
+    }
+
+    expect(isHiddenImplicitJobForkTransfer(userFork)).toBe(false);
+    expect(isHiddenImplicitJobForkTransfer(mergeBack)).toBe(false);
+    expect(
+      isHiddenWireDomainEvent({
+        id: EventId.make("evt:user-fork"),
+        type: "context-transfer.created",
+        threadId: owner,
+        occurredAt: at,
+        payload: userFork,
+      }),
+    ).toBe(false);
+
+    const projection = {
+      thread: { id: owner },
+      checkpoints: [],
+      contextHandoffs: [],
+      contextTransfers: [userFork, ...hiddenTransfers, mergeBack],
+      subagents: [],
+      turnItems: [],
+      visibleTurnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+
+    const projected = projectThreadProjectionForWire(projection);
+    expect(projected.contextTransfers.map((transfer) => transfer.id)).toEqual([
+      userFork.id,
+      mergeBack.id,
+    ]);
+    // Raw source projection remains untouched for internal server readers.
+    expect(projection.contextTransfers).toHaveLength(hiddenTransfers.length + 2);
   });
 });

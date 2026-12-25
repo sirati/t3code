@@ -2,6 +2,7 @@ import {
   type AuthSessionId,
   getConcreteWorkspaceProfiles,
   isEverythingWorkspaceId,
+  isImplicitJobForkThreadId,
   IsoDateTime,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
@@ -453,7 +454,11 @@ export const projectArchivedShellsForVanilla = Effect.fn(
       sessionWorkspaceId,
     )).filter((thread) => thread.archivedAt !== null);
   }
-  if (!input.postboxUi && Option.isSome(input.agentCityOption)) {
+  archivedThreads = archivedThreads.filter(
+    (thread) =>
+      thread.lineage.relationshipToParent !== "subagent" && !isImplicitJobForkThreadId(thread.id),
+  );
+  if (!input.postboxUi) {
     const postboxBaseToOwner = yield* loadPostboxBaseThreadsMap(input.agentCityOption, true);
     archivedThreads = PostboxVanillaProjection.projectShellsForVanillaPostbox({
       shells: archivedThreads,

@@ -52,7 +52,7 @@ import {
   clearThreadAccountPin,
   latestForkableRun,
   providerThreadForRun,
-  settleAndArchiveEphemeralFork,
+  settleEphemeralFork,
 } from "../orchestration-v2/forkHelpers.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
@@ -485,7 +485,7 @@ const make = Effect.gen(function* () {
         session.outcome,
         MAX_REMEMBERED_FORK_OUTCOMES,
       );
-      yield* settleAndArchiveEphemeralFork({
+      yield* settleEphemeralFork({
         dispatch: orchestrator.dispatch,
         pinStore,
         forkThreadId: session.forkThreadId,
@@ -496,7 +496,6 @@ const make = Effect.gen(function* () {
           `server:reminder-fork-stop:${session.forkThreadId}:${session.outcome}`,
         ),
         settleCommandId: CommandId.make(`server:reminder-fork-settle:${session.forkThreadId}`),
-        archiveCommandId: CommandId.make(`server:reminder-fork-archive:${session.forkThreadId}`),
       });
     },
   );

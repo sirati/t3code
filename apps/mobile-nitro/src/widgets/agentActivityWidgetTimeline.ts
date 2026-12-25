@@ -34,6 +34,7 @@ export interface AgentActivityText {
   readonly workCompleted: string;
   readonly statusOutOfDate: string;
   readonly approval: string;
+  readonly secret?: string;
   readonly input: string;
   readonly noActiveAgents: string;
   readonly activeAgents: Readonly<Record<string, string>>;
@@ -76,6 +77,7 @@ export function agentActivityText(
     workCompleted: resolve(msg("Agent work completed")),
     statusOutOfDate: resolve(msg("Agent status out of date")),
     approval: resolve(msg({ context: "agent waits for an approval" })`Approval`),
+    secret: resolve(msg({ context: "agent waits for a secret" })`Secret`),
     input: resolve(msg({ context: "agent waits for user input" })`Input`),
     noActiveAgents: resolve(msg("No active agents")),
     activeAgents: countTable(maxCount, (count) =>

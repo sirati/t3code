@@ -3606,6 +3606,7 @@
   ],
   "f5655e9e3559a718": "Trabajando",
   "8f87dd57633cf866": "Necesita aprobación",
+  "3bb3c3d5825fa17a": "Necesita secreto",
   "775c4a4f12684201": "Necesita tu respuesta",
   "0a85b907cb9dc873": "Terminado",
   "7648cd8201317d85": "Falló",
@@ -3796,7 +3797,7 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], " h"],
   "82e06f1c9780e8ed": [["days"], " d"],
-  "758efd84eae21704": [
+  "da4c77933469ba56": [
     [
       "kind",
       "select",
@@ -3808,7 +3809,8 @@
             {
               "approval": "El subagente necesita aprobación",
               "input": "El subagente necesita una respuesta",
-              "other": "El subagente te necesita"
+              "other": "El subagente te necesita",
+              "secret": "El subagente necesita un secreto"
             }
           ]
         ],
@@ -3819,14 +3821,15 @@
             {
               "approval": "El chat lateral necesita aprobación",
               "input": "El chat lateral necesita una respuesta",
-              "other": "El chat lateral te necesita"
+              "other": "El chat lateral te necesita",
+              "secret": "El chat lateral necesita un secreto"
             }
           ]
         ]
       }
     ]
   ],
-  "7aeb4495850c05f1": [
+  "fa556dd02300cae7": [
     [
       "kind",
       "select",
@@ -3838,7 +3841,8 @@
             {
               "approval": [["count"], " hilos necesitan aprobación"],
               "input": [["count"], " hilos necesitan una respuesta"],
-              "other": [["count"], " hilos te necesitan"]
+              "other": [["count"], " hilos te necesitan"],
+              "secret": [["count"], " hilos necesitan un secreto"]
             }
           ]
         ],
@@ -3849,7 +3853,8 @@
             {
               "approval": [["count"], " chats laterales necesitan aprobación"],
               "input": [["count"], " chats laterales necesitan una respuesta"],
-              "other": [["count"], " chats laterales te necesitan"]
+              "other": [["count"], " chats laterales te necesitan"],
+              "secret": [["count"], " chats laterales necesitan un secreto"]
             }
           ]
         ],
@@ -3860,7 +3865,8 @@
             {
               "approval": [["count"], " subagentes necesitan aprobación"],
               "input": [["count"], " subagentes necesitan una respuesta"],
-              "other": [["count"], " subagentes te necesitan"]
+              "other": [["count"], " subagentes te necesitan"],
+              "secret": [["count"], " subagentes necesitan un secreto"]
             }
           ]
         ]
@@ -7816,6 +7822,7 @@
   "e00d3a5841d2ccdc": "Haz una pregunta aparte mientras este hilo sigue trabajando.",
   "39727ba5f67a4a40": ["Hilo en ", ["label"]],
   "f95dc5670367329e": "necesita aprobación",
+  "79b6844df5fa8ef0": "necesita secreto",
   "89d8a5ccb300286d": "necesita respuesta",
   "d619870e078d6648": "en curso",
   "b89d7e6572690055": "Abrir una vista",
@@ -7948,6 +7955,7 @@
   "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
   "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Aprobación pendiente",
+  "a60ffc8b207cd701": "Esperando secreto",
   "1fa6718f54a57470": "Esperando respuesta",
   "058666c8064ee0d4": "Solicitud de invitado",
   "81637e5d81ca080e": "Conectando",
@@ -8116,6 +8124,7 @@
   "9e383abf5d2617a2": "Could not allow request",
   "6da3ba658cab60dc": "Could not disallow request",
   "957f597e50409e51": "Hilo completado",
+  "c48b9620cac2f1b7": "Se necesita un secreto",
   "641b628eee739c41": "Se necesita aprobación",
   "a4620bf76d66be52": "Allow",
   "3850a6ef2611d486": "Disallow",
@@ -10720,6 +10729,7 @@
   "7fd704ecd22e0262": "No se pudo borrar el objetivo.",
   "ec4a8e73f4673cde": "Descartar el aviso de cambio de rama",
   "c186a804cc67f057": "Abrir aprobación",
+  "edf39dbbbbdea018": "Abrir secreto",
   "f7a70ef48552c98f": "Abrir pregunta",
   "9ac6bebc42b426de": "Reanudar",
   "426354e32729bb5a": "Borrar",
@@ -18257,7 +18267,7 @@
       "c": "Más información"
     }
   ],
-  "b98758fde5f1896b": "Alertas del sistema cuando un hilo termina, falla o necesita una respuesta o aprobación. Se aplica a este dispositivo mientras T3 Code está abierto.",
+  "82b017dc68eb9865": "Alertas del sistema cuando un hilo termina, falla o necesita un secreto o aprobación. Se aplica a este dispositivo mientras T3 Code está abierto.",
   "8f3543ce0f2efc8f": "Las notificaciones requieren un navegador compatible con HTTPS, o la app de escritorio. Solo sonido sigue disponible.",
   "ef17f1556922239b": "Las notificaciones no están disponibles en este navegador. Solo sonido sigue disponible.",
   "9ee6f063bf6f5ed6": "Permite las notificaciones en los ajustes del navegador o del sistema y vuelve a elegir esta opción. Solo sonido sigue disponible.",
@@ -19871,8 +19881,8 @@
   "7c0512387c3a42ea": "Estable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Última",
-  "80a5a5cada75eaa6": "Aprobaciones, preguntas y fallos. Los turnos terminados no avisan.",
-  "cbf6a6bbc17e75e1": "Muestra un aviso cuando otro hilo termina, falla o necesita una respuesta o aprobación mientras la app está en primer plano.",
+  "66ddde73c98f8b5b": "Aprobaciones, secretos y fallos. Los turnos terminados no avisan.",
+  "0c75cfc80c3a6f31": "Muestra un aviso cuando otro hilo termina, falla o necesita un secreto o aprobación mientras la app está en primer plano.",
   "83ca942c7163904f": "Combina los repositorios coincidentes de distintos entornos.",
   "609da998ca13521e": "Orden de los proyectos en el selector de la barra lateral y en la paleta de comandos.",
   "b4c541137a76b351": "Agrupa los hilos activos y en seguimiento en la sección En curso. Vuelven arriba de la bandeja de entrada cuando te necesitan. La barra lateral simple (en Experimentos) no tiene sección En curso.",
@@ -22204,6 +22214,7 @@
   "a64bf8a49e0b84ca": "Trabajando",
   "9842880493c5d4b3": "Esperando",
   "4e36ecfa529e06a6": "Aprobación",
+  "a1ab537100fd5734": "Secreto",
   "853f8ef3cf7eddc8": "Respuesta",
   "6a2627f2d443b9d1": "Solicitud",
   "4e2cda7e59c8b279": "Limitado",
@@ -23370,6 +23381,7 @@
   "d705a8ecb8581a52": "Te pregunta",
   "59242bf7656eda70": "En pausa",
   "8abb35a2b7c99f0a": "Pasos hasta ahora",
+  "35060ccd7fbb0494": "Necesita secreto",
   "06e22c4e59d9e3e0": "espera tu aprobación",
   "f96ef44f51316f7c": "empezando",
   "f93922a9de93c2fb": "trabajando",
@@ -23388,6 +23400,7 @@
   "3d1a88af11cc773c": "esperó",
   "fd9f4d3d3f64f954": "en cola",
   "eb26df2cde78651e": ["en ejecución desde hace ", ["duration"]],
+  "9a9d7c945e7e2c30": "necesita secreto",
   "5cf1711f75abaf49": "Ver en directo",
   "2a1ec0dca9cd50a0": "Transcripción",
   "5c79467a48def53e": "no puede continuar hasta que su versión del flujo de trabajo vuelva a registrarse",

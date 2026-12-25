@@ -107,7 +107,9 @@ import { startThreadNotifications } from "./ThreadNotificationCoordinator";
 let registry: AtomRegistry.AtomRegistry;
 const shellAtom = Atom.family((_id: string) => Atom.make<unknown>(null));
 const environmentIdsAtom = Atom.make<ReadonlyArray<string>>([]);
-const noRequestsAtom = Atom.make<ReadonlyMap<string, "approval" | "user_input">>(new Map());
+const noRequestsAtom = Atom.make<ReadonlyMap<string, "approval" | "secret" | "user_input">>(
+  new Map(),
+);
 const noDelegatedAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
 const projectsAtom = Atom.make(
   ["project", "other"].map((id) => ({
@@ -145,6 +147,7 @@ const thread = {
   title: "Test thread",
   archivedAt: null as string | null,
   hasPendingApprovals: false,
+  hasPendingSecret: false,
   hasPendingUserInput: false,
   pendingRequestId: "request-1",
   session: null as { status: string } | null,
@@ -184,11 +187,19 @@ function toV2ThreadShell(input: typeof thread) {
         : latestTurn.state === "error" || input.session?.status === "error"
           ? "failed"
           : "running",
-    pendingRuntimeRequest: input.hasPendingUserInput
-      ? { id: input.pendingRequestId, kind: "user_input", createdAt: SHELL_NOW }
-      : input.hasPendingApprovals
-        ? { id: input.pendingRequestId, kind: "command", createdAt: SHELL_NOW }
-        : null,
+    pendingRuntimeRequest: input.hasPendingSecret
+      ? {
+          id: input.pendingRequestId,
+          kind: "user_input",
+          createdAt: SHELL_NOW,
+          userOnly: true,
+          secret: true,
+        }
+      : input.hasPendingUserInput
+        ? { id: input.pendingRequestId, kind: "user_input", createdAt: SHELL_NOW }
+        : input.hasPendingApprovals
+          ? { id: input.pendingRequestId, kind: "command", createdAt: SHELL_NOW }
+          : null,
     latestVisibleMessage: null,
     latestUserMessageAt: null,
     hasActionableProposedPlan: false,
@@ -312,7 +323,7 @@ it.each(["hasPendingApprovals"] as const)(
   },
 );
 
-it.each(["hasPendingApprovals"] as const)(
+it.each(["hasPendingApprovals", "hasPendingSecret"] as const)(
   "notifies once per %s request, not again as queued runs start behind it",
   async (flag) => {
     await using app = setup();
@@ -326,11 +337,41 @@ it.each(["hasPendingApprovals"] as const)(
     state.shells.set("one", waiting("turn-1", "request-1"));
     state.shells.set("one", waiting("turn-2", "request-1"));
     state.shells.set("one", waiting("turn-2", "request-2"));
-    const title = flag === "hasPendingApprovals" ? "Approval needed" : "Input needed";
+    const title = flag === "hasPendingApprovals" ? "Approval needed" : "Secret needed";
     await vi.waitFor(() => expect(TestNotification.sent).toHaveLength(2));
     expect(TestNotification.sent.map(({ title }) => title)).toEqual([title, title]);
   },
 );
+
+it("does not notify for non-secret user_input requests", async () => {
+  await using app = setup();
+  app.start();
+  state.shells.set("one", shell({ hasPendingUserInput: true, pendingRequestId: "plain-input-1" }));
+  state.shells.set("one", shell({ hasPendingUserInput: true, pendingRequestId: "plain-input-2" }));
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(TestNotification.sent).toHaveLength(0);
+  expect(state.toast).not.toHaveBeenCalled();
+
+  // Entering secret state on the same thread immediately notifies as "Secret needed".
+  state.shells.set("one", shell({ hasPendingSecret: true, pendingRequestId: "secret-1" }));
+  await vi.waitFor(() => expect(TestNotification.sent).toHaveLength(1));
+  expect(TestNotification.sent[0]?.title).toBe("Secret needed");
+});
+
+it("notifies once as Secret needed for a subagent secret request and ignores subagent user_input", async () => {
+  await using app = setup();
+  registry.set(environmentIdsAtom, ["one"]);
+  app.start();
+  registry.set(noRequestsAtom, new Map([["thread", "user_input"]]));
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(TestNotification.sent).toHaveLength(0);
+
+  registry.set(noRequestsAtom, new Map([["thread", "secret"]]));
+  await vi.waitFor(() => expect(TestNotification.sent).toHaveLength(1));
+  expect(TestNotification.sent[0]?.title).toBe("Secret needed");
+});
 
 it.each([false])(
   "presents one completion when a monitor ends with a final wake (disconnected: %s)",
@@ -397,7 +438,7 @@ it.each([false])(
   },
 );
 
-it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
+it.each(["hasPendingApprovals", "hasPendingSecret"] as const)(
   "notifies for offline completion and %s once across reconnects",
   async (flag) => {
     await using app = setup();
@@ -433,14 +474,14 @@ it.each(["hasPendingApprovals", "hasPendingUserInput"] as const)(
     expect(TestNotification.sent.map(({ title }) => title)).toEqual([
       "Approval needed",
       "Thread completed",
-      flag === "hasPendingApprovals" ? "Approval needed" : "Input needed",
+      flag === "hasPendingApprovals" ? "Approval needed" : "Secret needed",
     ]);
     state.shells.set("one", { ...shell(completed, asking, offline, done), status: "cached" });
     state.shells.set("one", shell(completed, asking, offline, done));
     expect(TestNotification.sent.map(({ title }) => title)).toEqual([
       "Approval needed",
       "Thread completed",
-      flag === "hasPendingApprovals" ? "Approval needed" : "Input needed",
+      flag === "hasPendingApprovals" ? "Approval needed" : "Secret needed",
     ]);
   },
 );

@@ -23,12 +23,13 @@ internal enum class ActivityPhase(
   STARTING("Connecting", "Starting", "Working", "Open", "#0284C7", "#7DD3FC"),
   RUNNING("Working", "Working", "Working", "Open", "#0284C7", "#7DD3FC"),
   APPROVAL("Approval", "Approval needed", "Approve", "Approve", "#D97706", "#FCD34D"),
+  SECRET("Secret", "Secret needed", "Secret", "Open", "#D97706", "#FCD34D"),
   INPUT("Input", "Question for you", "Answer", "Answer", "#4F46E5", "#A5B4FC"),
   STALE("Waiting", "Waiting for an update", "Waiting", "Open", "#64748B", "#94A3B8"),
   COMPLETED("Done", "Finished", "Done", "Open", "#059669", "#6EE7B7"),
   FAILED("Failed", "Failed", "Failed", "Open", "#DC2626", "#FCA5A5");
 
-  val needsUser get() = this == APPROVAL || this == INPUT
+  val needsUser get() = this == APPROVAL || this == SECRET || this == INPUT
   val finished get() = this == COMPLETED || this == FAILED
 
   fun colorFor(context: Context): Int {
@@ -57,7 +58,13 @@ internal fun activityPhase(data: Map<String, String>, rows: List<ActivityRow>): 
     "starting" -> ActivityPhase.STARTING
     "running" -> ActivityPhase.RUNNING
     "waiting_for_approval" -> ActivityPhase.APPROVAL
-    "waiting_for_input" -> ActivityPhase.INPUT
+    "waiting_for_secret" -> ActivityPhase.SECRET
+    "waiting_for_input" ->
+      if (rows.firstOrNull()?.status == ActivityPhase.SECRET.status) {
+        ActivityPhase.SECRET
+      } else {
+        ActivityPhase.INPUT
+      }
     "stale" -> ActivityPhase.STALE
     "completed" -> ActivityPhase.COMPLETED
     "failed" -> ActivityPhase.FAILED

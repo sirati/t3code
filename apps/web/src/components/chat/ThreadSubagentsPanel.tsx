@@ -534,9 +534,11 @@ function SubagentRowItem(props: {
   const attention =
     attentionKind === "approval"
       ? gt`Needs approval`
-      : attentionKind === "user_input"
-        ? gt`Needs input`
-        : null;
+      : attentionKind === "secret"
+        ? gt`Needs secret`
+        : attentionKind === "user_input"
+          ? gt`Needs input`
+          : null;
   const preview = formatCompactPreview(
     (subagent ? subagentDetailPreview(subagent) : null) ??
       (childShell?.latestVisibleMessage?.role === "assistant"

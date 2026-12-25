@@ -161,9 +161,10 @@ export function resolveListedAncestorThreadRef(
 }
 
 const requestOf = (thread: OrchestrationV2ThreadShell): PendingSubagentRequest | null => {
-  const kind = thread.pendingRuntimeRequest?.kind;
-  if (kind === undefined || kind === "auth_refresh") return null;
-  return kind === "user_input" ? "user_input" : "approval";
+  const request = thread.pendingRuntimeRequest;
+  if (request === null || request.kind === "auth_refresh") return null;
+  if (request.kind !== "user_input") return "approval";
+  return request.secret === true ? "secret" : "user_input";
 };
 
 // A wait only the user can end has no card and outlives the child's run; its end wakes the child.
@@ -190,7 +191,7 @@ export function subagentRequest(thread: OrchestrationV2ThreadShell): PendingSuba
 /** A user-only card or wait keeps its mark through roll-ups; clients see it as user_input. */
 type RolledUpRequest = PendingSubagentRequest | "user_only_input";
 
-const REQUEST_RANK = { user_input: 0, user_only_input: 1, approval: 2 } as const;
+const REQUEST_RANK = { user_input: 0, user_only_input: 1, secret: 2, approval: 3 } as const;
 
 const stronger = <B extends RolledUpRequest | null>(a: RolledUpRequest | null | undefined, b: B) =>
   a == null || (b !== null && REQUEST_RANK[b] > REQUEST_RANK[a]) ? b : a;
@@ -298,11 +299,23 @@ const sameRequests = (
 };
 
 export function childThreadInputsTitle(
-  children: ReadonlyArray<Pick<EnvironmentThreadShell, "hasPendingApprovals" | "lineage">>,
+  children: ReadonlyArray<
+    Pick<EnvironmentThreadShell, "hasPendingApprovals" | "hasPendingSecret" | "lineage">
+  >,
   resolve: M = mSource,
 ): string {
   const approvals = children.filter((child) => child.hasPendingApprovals).length;
-  const need = approvals === 0 ? "input" : approvals === children.length ? "approval" : "you";
+  const secrets = children.filter(
+    (child) => !child.hasPendingApprovals && child.hasPendingSecret === true,
+  ).length;
+  const need =
+    approvals === children.length
+      ? "approval"
+      : secrets === children.length
+        ? "secret"
+        : approvals === 0 && secrets === 0
+          ? "input"
+          : "you";
   const sideChats = children.filter((child) => child.lineage.sideChat === true).length;
   const kind = sideChats === children.length ? "sideChat" : sideChats === 0 ? "subagent" : "thread";
   const count = children.length;
@@ -315,6 +328,7 @@ export function childThreadInputsTitle(
             { need },
             {
               input: "Side chat needs input",
+              secret: "Side chat needs secret",
               approval: "Side chat needs approval",
               other: "Side chat needs you",
             },
@@ -323,6 +337,7 @@ export function childThreadInputsTitle(
             { need },
             {
               input: "Subagent needs input",
+              secret: "Subagent needs secret",
               approval: "Subagent needs approval",
               other: "Subagent needs you",
             },
@@ -339,6 +354,7 @@ export function childThreadInputsTitle(
           { need },
           {
             input: part`${{ count: String(count) }} side chats need input`,
+            secret: part`${{ count: String(count) }} side chats need secret`,
             approval: part`${{ count: String(count) }} side chats need approval`,
             other: part`${{ count: String(count) }} side chats need you`,
           },
@@ -347,6 +363,7 @@ export function childThreadInputsTitle(
           { need },
           {
             input: part`${{ count: String(count) }} subagents need input`,
+            secret: part`${{ count: String(count) }} subagents need secret`,
             approval: part`${{ count: String(count) }} subagents need approval`,
             other: part`${{ count: String(count) }} subagents need you`,
           },
@@ -355,6 +372,7 @@ export function childThreadInputsTitle(
           { need },
           {
             input: part`${{ count: String(count) }} threads need input`,
+            secret: part`${{ count: String(count) }} threads need secret`,
             approval: part`${{ count: String(count) }} threads need approval`,
             other: part`${{ count: String(count) }} threads need you`,
           },
@@ -1038,7 +1056,8 @@ export function createEnvironmentThreadShellAtoms(input: {
             thread.environmentId === next[index]?.environmentId &&
             thread.id === next[index]?.id &&
             thread.title === next[index]?.title &&
-            thread.hasPendingApprovals === next[index]?.hasPendingApprovals,
+            thread.hasPendingApprovals === next[index]?.hasPendingApprovals &&
+            thread.hasPendingSecret === next[index]?.hasPendingSecret,
         )
       ) {
         return previous;
@@ -1075,6 +1094,7 @@ export function createEnvironmentThreadShellAtoms(input: {
             thread.id === next[index]?.id &&
             thread.title === next[index]?.title &&
             thread.hasPendingApprovals === next[index]?.hasPendingApprovals &&
+            thread.hasPendingSecret === next[index]?.hasPendingSecret &&
             thread.hasPendingUserInput === next[index]?.hasPendingUserInput &&
             thread.pendingGuestMessageCount === next[index]?.pendingGuestMessageCount &&
             thread.pendingSubagentRequest === next[index]?.pendingSubagentRequest,

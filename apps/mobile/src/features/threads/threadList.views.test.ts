@@ -372,6 +372,52 @@ describe("mobile threadList views, mailbox Not Settled, and Hidden shelves", () 
     ]);
   });
 
+  it("jumps pending secret and input threads to the top of the mobile mailbox queue ahead of older done threads", () => {
+    const doneOld = makeShell("done-old", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T09:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const askingInput = makeShell("asking-input", {
+      hasPendingUserInput: true,
+      pendingUserInputAt: "2026-04-10T11:02:00.000Z",
+      runtime: { status: "running" } as EnvironmentThreadShell["runtime"],
+    });
+    const askingSecret = makeShell("asking-secret", {
+      hasPendingUserInput: true,
+      hasPendingSecret: true,
+      pendingUserInputAt: "2026-04-10T11:06:00.000Z",
+      pendingSecretAt: "2026-04-10T11:06:00.000Z",
+      runtime: { status: "running" } as EnvironmentThreadShell["runtime"],
+    });
+    const subagentSecret = makeShell("subagent-secret", {
+      pendingSubagentRequest: "secret",
+      updatedAt: "2026-04-10T11:08:00.000Z",
+      runtime: { status: "running" } as EnvironmentThreadShell["runtime"],
+    });
+
+    const layout = buildThreadListItems({
+      threads: [doneOld, subagentSecret, askingSecret, askingInput],
+      environmentId: null,
+      projectRefs: null,
+      searchQuery: "",
+      now: NOW,
+      mailboxMode: true,
+    });
+    expect(layout.workingCount).toBe(0);
+    expect(layout.items.map((item) => item.thread.id)).toEqual([
+      "asking-input",
+      "asking-secret",
+      "subagent-secret",
+      "done-old",
+    ]);
+    expect(resolveNextMailboxThread(layout.mailboxQueueThreads ?? [], `${ENV}:done-old`)?.id).toBe(
+      "asking-input",
+    );
+  });
+
   it("advances to the top of the unfiltered FIFO mailbox queue and closes search even when opened from search", () => {
     const mailboxView: ThreadView = {
       ...DEFAULT_THREAD_VIEW,

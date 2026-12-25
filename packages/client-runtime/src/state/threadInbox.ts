@@ -21,7 +21,9 @@ type WorkingThreadInput = Pick<
   | "runtime"
   | "remoteWorking"
 > & {
+  readonly hasPendingSecret?: EnvironmentThreadShell["hasPendingSecret"] | undefined;
   readonly pendingBackgroundTasks?: EnvironmentThreadShell["pendingBackgroundTasks"] | undefined;
+  readonly source?: Pick<EnvironmentThreadShell["source"], "pendingRuntimeRequest"> | undefined;
 };
 
 export function isThreadWorking(thread: WorkingThreadInput): boolean {
@@ -31,7 +33,14 @@ export function isThreadWorking(thread: WorkingThreadInput): boolean {
 
 /** Like `isThreadWorking`, but a pending guest request does not pause the run itself. */
 export function isThreadRunWorking(thread: WorkingThreadInput): boolean {
-  if (thread.hasPendingApprovals || thread.hasPendingUserInput) return false;
+  if (
+    thread.hasPendingApprovals ||
+    thread.hasPendingSecret === true ||
+    thread.source?.pendingRuntimeRequest?.secret === true ||
+    thread.hasPendingUserInput
+  ) {
+    return false;
+  }
   if (thread.pendingSubagentRequest != null) return false;
   if (thread.remoteWorking) return true;
   if (!threadRuntimeIsActive(thread.runtime) && thread.runtime?.status !== "idle") return false;
@@ -371,6 +380,8 @@ export function createInboxReturnTracker() {
             endedAt !== previous.endedAt ? endedAt : (previous.pending?.completedAt ?? null);
           const actionable =
             thread.hasPendingApprovals ||
+            thread.hasPendingSecret === true ||
+            thread.source?.pendingRuntimeRequest?.secret === true ||
             thread.hasPendingUserInput ||
             thread.pendingSubagentRequest != null ||
             (thread.pendingGuestMessageCount ?? 0) > 0 ||

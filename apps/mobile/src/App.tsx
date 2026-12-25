@@ -45,6 +45,7 @@ import {
   installAgentNotificationNavigation,
   setAgentNotificationPathname,
 } from "./features/agent-awareness/notificationNavigation";
+import { installSecretNotificationCoordinator } from "./features/agent-awareness/secretNotifications";
 import {
   installAppShortcuts,
   republishAppShortcuts,
@@ -299,6 +300,7 @@ const appServiceDisposers = [
   installComposerAttachmentUploads(),
   startIncomingShareInbox(),
   installAgentNotificationNavigation(linkToAppPath),
+  installSecretNotificationCoordinator(),
   installAppShortcuts(linkToAppPath),
   installAppUpdateChecks(),
   installAndroidSelfUpdateCoordinator(),

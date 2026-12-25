@@ -3635,6 +3635,7 @@
   ],
   "f5655e9e3559a718": "En cours",
   "8f87dd57633cf866": "Approbation requise",
+  "3bb3c3d5825fa17a": "Secret requis",
   "775c4a4f12684201": "Attend votre réponse",
   "0a85b907cb9dc873": "Terminé",
   "7648cd8201317d85": "Échec",
@@ -3825,7 +3826,7 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], " h"],
   "82e06f1c9780e8ed": [["days"], " j"],
-  "758efd84eae21704": [
+  "da4c77933469ba56": [
     [
       "kind",
       "select",
@@ -3837,7 +3838,8 @@
             {
               "approval": "Le sous-agent attend une approbation",
               "input": "Le sous-agent attend une réponse",
-              "other": "Le sous-agent a besoin de vous"
+              "other": "Le sous-agent a besoin de vous",
+              "secret": "Le sous-agent attend un secret"
             }
           ]
         ],
@@ -3848,14 +3850,15 @@
             {
               "approval": "La discussion annexe attend une approbation",
               "input": "La discussion annexe attend une réponse",
-              "other": "La discussion annexe a besoin de vous"
+              "other": "La discussion annexe a besoin de vous",
+              "secret": "La discussion annexe attend un secret"
             }
           ]
         ]
       }
     ]
   ],
-  "7aeb4495850c05f1": [
+  "fa556dd02300cae7": [
     [
       "kind",
       "select",
@@ -3867,7 +3870,8 @@
             {
               "approval": [["count"], " fils attendent une approbation"],
               "input": [["count"], " fils attendent une réponse"],
-              "other": [["count"], " fils ont besoin de vous"]
+              "other": [["count"], " fils ont besoin de vous"],
+              "secret": [["count"], " fils attendent un secret"]
             }
           ]
         ],
@@ -3878,7 +3882,8 @@
             {
               "approval": [["count"], " discussions annexes attendent une approbation"],
               "input": [["count"], " discussions annexes attendent une réponse"],
-              "other": [["count"], " discussions annexes ont besoin de vous"]
+              "other": [["count"], " discussions annexes ont besoin de vous"],
+              "secret": [["count"], " discussions annexes attendent un secret"]
             }
           ]
         ],
@@ -3889,7 +3894,8 @@
             {
               "approval": [["count"], " sous-agents attendent une approbation"],
               "input": [["count"], " sous-agents attendent une réponse"],
-              "other": [["count"], " sous-agents ont besoin de vous"]
+              "other": [["count"], " sous-agents ont besoin de vous"],
+              "secret": [["count"], " sous-agents attendent un secret"]
             }
           ]
         ]
@@ -7863,6 +7869,7 @@
   "e00d3a5841d2ccdc": "Posez une question annexe pendant que ce fil continue de travailler.",
   "39727ba5f67a4a40": ["Fil sur ", ["label"]],
   "f95dc5670367329e": "approbation requise",
+  "79b6844df5fa8ef0": "secret requis",
   "89d8a5ccb300286d": "réponse requise",
   "d619870e078d6648": "en cours",
   "b89d7e6572690055": "Ouvrir une surface",
@@ -7995,6 +8002,7 @@
   "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
   "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Approbation en attente",
+  "a60ffc8b207cd701": "Secret attendu",
   "1fa6718f54a57470": "Réponse attendue",
   "058666c8064ee0d4": "Demande d’invité",
   "81637e5d81ca080e": "Connexion",
@@ -8163,6 +8171,7 @@
   "9e383abf5d2617a2": "Could not allow request",
   "6da3ba658cab60dc": "Could not disallow request",
   "957f597e50409e51": "Fil terminé",
+  "c48b9620cac2f1b7": "Secret requis",
   "641b628eee739c41": "Approbation requise",
   "a4620bf76d66be52": "Allow",
   "3850a6ef2611d486": "Disallow",
@@ -10797,6 +10806,7 @@
   "7fd704ecd22e0262": "Échec de l’effacement de l’objectif.",
   "ec4a8e73f4673cde": "Ignorer l’avis de changement de branche",
   "c186a804cc67f057": "Ouvrir l’approbation",
+  "edf39dbbbbdea018": "Ouvrir le secret",
   "f7a70ef48552c98f": "Ouvrir la question",
   "9ac6bebc42b426de": "Reprendre",
   "426354e32729bb5a": "Effacer",
@@ -18348,7 +18358,7 @@
       "c": "En savoir plus"
     }
   ],
-  "b98758fde5f1896b": "Alertes système quand un fil se termine, échoue ou attend une réponse ou une approbation. S’applique à cet appareil tant que T3 Code est ouvert.",
+  "82b017dc68eb9865": "Alertes système quand un fil se termine, échoue ou attend un secret ou une approbation. S’applique à cet appareil tant que T3 Code est ouvert.",
   "8f3543ce0f2efc8f": "Les notifications nécessitent un navigateur compatible via HTTPS, ou l’app de bureau. Le son seul reste disponible.",
   "ef17f1556922239b": "Les notifications ne sont pas disponibles dans ce navigateur. Le son seul reste disponible.",
   "9ee6f063bf6f5ed6": "Autorisez les notifications dans les paramètres de votre navigateur ou de votre système, puis choisissez à nouveau cette option. Le son seul reste disponible.",
@@ -19972,8 +19982,8 @@
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Dernière",
-  "80a5a5cada75eaa6": "Approbations, questions et échecs. Les tours terminés restent silencieux.",
-  "cbf6a6bbc17e75e1": "Affiche une notification quand un autre fil se termine, échoue ou attend une réponse ou une approbation pendant que l’app est active.",
+  "66ddde73c98f8b5b": "Approbations, secrets et échecs. Les tours terminés restent silencieux.",
+  "0c75cfc80c3a6f31": "Affiche une notification quand un autre fil se termine, échoue ou attend un secret ou une approbation pendant que l’app est active.",
   "83ca942c7163904f": "Regroupe les dépôts identiques de tous les environnements.",
   "609da998ca13521e": "Ordre des projets dans le sélecteur de la barre latérale et dans la palette de commandes.",
   "b4c541137a76b351": "Regroupe les fils en cours et en surveillance dans une section En cours. Ils reviennent en haut de la boîte de réception quand ils ont besoin de vous. La barre latérale classique de Labs n’a pas de section En cours.",
@@ -22325,6 +22335,7 @@
   "a64bf8a49e0b84ca": "En cours",
   "9842880493c5d4b3": "En attente",
   "4e36ecfa529e06a6": "Approbation",
+  "a1ab537100fd5734": "Secret",
   "853f8ef3cf7eddc8": "Réponse",
   "6a2627f2d443b9d1": "Demande",
   "4e2cda7e59c8b279": "Limité",
@@ -23488,6 +23499,7 @@
   "d705a8ecb8581a52": "Vous pose une question",
   "59242bf7656eda70": "En pause",
   "8abb35a2b7c99f0a": "Étapes jusqu’ici",
+  "35060ccd7fbb0494": "Secret requis",
   "06e22c4e59d9e3e0": "attend ton approbation",
   "f96ef44f51316f7c": "démarre",
   "f93922a9de93c2fb": "en cours",
@@ -23506,6 +23518,7 @@
   "3d1a88af11cc773c": "a attendu",
   "fd9f4d3d3f64f954": "en attente",
   "eb26df2cde78651e": ["en cours depuis ", ["duration"]],
+  "9a9d7c945e7e2c30": "secret requis",
   "5cf1711f75abaf49": "Suivre en direct",
   "2a1ec0dca9cd50a0": "Transcription",
   "5c79467a48def53e": "ne peut pas continuer tant que sa version du workflow n’est pas de nouveau enregistrée",

@@ -6,6 +6,7 @@ export interface ThreadActivityInput {
   readonly userInputRequestId: string | null;
   /** The thread shell's pending request, which secret and link cards have only there. */
   readonly shellRequestId: string | null;
+  readonly shellPendingSecret?: boolean;
   readonly shellPendingUserInput: boolean;
   readonly working: boolean;
   readonly run: { readonly runId: RunId; readonly status: OrchestrationV2RunStatus } | null;
@@ -38,11 +39,13 @@ export function nextThreadActivitySnapshot(
       status:
         approvalRequestId !== null
           ? "approval"
-          : userInputRequestId !== null || input.shellPendingUserInput
-            ? "input"
-            : input.working
-              ? "working"
-              : "idle",
+          : input.shellPendingSecret === true
+            ? "secret"
+            : userInputRequestId !== null || input.shellPendingUserInput
+              ? "input"
+              : input.working
+                ? "working"
+                : "idle",
       requestId,
       runId: input.run?.runId ?? null,
       runStatus: input.run?.status ?? null,

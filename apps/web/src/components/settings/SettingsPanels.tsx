@@ -892,7 +892,7 @@ export function GeneralSettingsPanel() {
         <NotificationSettings />
         <SettingsRow
           {...setting("notifications-only-when-needed")}
-          description={<T>Approvals, questions and failures. Finished turns stay quiet.</T>}
+          description={<T>Approvals, secrets and failures. Finished turns stay quiet.</T>}
           control={
             <Switch
               checked={settings.notificationsOnlyWhenNeeded}
@@ -908,7 +908,7 @@ export function GeneralSettingsPanel() {
           {...setting("in-app-notifications")}
           description={
             <T>
-              Show a toast when another thread finishes, fails, or needs input or approval while
+              Show a toast when another thread finishes, fails, or needs a secret or approval while
               this app has focus.
             </T>
           }

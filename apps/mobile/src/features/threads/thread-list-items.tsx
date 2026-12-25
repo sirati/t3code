@@ -219,6 +219,12 @@ const STATUS_LABEL_BY_STATUS: Partial<Record<ThreadListStatus, StatusLabel>> = {
     className: "text-warning-foreground",
     iconTintClassName: "accent-warning-foreground",
   },
+  secret: {
+    label: msg({ context: "thread status, waiting for a secret" })`Secret`,
+    icon: "lock.fill",
+    className: "text-warning-foreground",
+    iconTintClassName: "accent-warning-foreground",
+  },
   input: {
     label: msg({ context: "thread status, waiting for user input" })`Input`,
     icon: "questionmark.circle.fill",

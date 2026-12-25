@@ -166,7 +166,9 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
                   request && child
                     ? request.hasPendingApprovals
                       ? gt`Open approval`
-                      : gt`Open question`
+                      : request.hasPendingSecret === true
+                        ? gt`Open secret`
+                        : gt`Open question`
                     : info?.statusLabel;
                 return (
                   <Pressable

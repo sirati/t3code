@@ -345,11 +345,11 @@ describe("mailbox queue partitioning, deferrals, pinnedBehavior, and hidden shel
         thread.id === "newly-finished-2" ? Date.parse("2026-04-10T11:05:00.000Z") : undefined,
     });
     expect(initialPartition.activeThreads.map((t) => t.id)).toEqual([
+      "asking-question",
       "older-done",
       "middle-done",
       "newly-finished-1",
       "newly-finished-2",
-      "asking-question",
     ]);
 
     // Pressing Enter without a message requeues `older-done` at the very end behind all existing items.
@@ -361,10 +361,10 @@ describe("mailbox queue partitioning, deferrals, pinnedBehavior, and hidden shel
       mailboxQueueDeferrals: deferrals,
     });
     expect(afterRequeue.activeThreads.map((t) => t.id)).toEqual([
+      "asking-question",
       "middle-done",
       "newly-finished-1",
       "newly-finished-2",
-      "asking-question",
       "older-done",
     ]);
 
@@ -399,13 +399,88 @@ describe("mailbox queue partitioning, deferrals, pinnedBehavior, and hidden shel
       mailboxQueueDeferrals: deferrals,
     });
     expect(afterLaterArrivals.activeThreads.map((t) => t.id)).toEqual([
+      "asking-question",
       "middle-done",
       "newly-finished-1",
       "newly-finished-2",
-      "asking-question",
       "older-done",
       "woke-later",
       "finished-later",
+    ]);
+  });
+
+  it("prioritizes secret and user-input threads at the top of the mailbox queue, respects FIFO, and lets deferral requeue them", () => {
+    const olderDone = makeThread("older-done", {
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T09:00:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const inputFirst = makeThread("input-first", {
+      hasPendingUserInput: true,
+      pendingUserInputAt: "2026-04-10T11:01:00.000Z",
+      runtime: { status: "running" } as EnvironmentThreadShell["runtime"],
+    });
+    const secretSecond = makeThread("secret-second", {
+      hasPendingUserInput: true,
+      hasPendingSecret: true,
+      pendingUserInputAt: "2026-04-10T11:05:00.000Z",
+      pendingSecretAt: "2026-04-10T11:05:00.000Z",
+      runtime: { status: "running" } as EnvironmentThreadShell["runtime"],
+    });
+    const subagentSecret = makeThread("subagent-secret", {
+      pendingSubagentRequest: "secret",
+      updatedAt: "2026-04-10T11:09:00.000Z",
+      runtime: { status: "running" } as EnvironmentThreadShell["runtime"],
+    });
+
+    const partitioned = partitionThreadList({
+      threads: [olderDone, subagentSecret, secretSecond, inputFirst],
+      now: NOW,
+      mailboxMode: true,
+    });
+    // Running threads waiting on input/secret immediately leave the Working shelf for top of queue.
+    expect(partitioned.workingThreads).toEqual([]);
+    expect(partitioned.activeThreads.map((t) => t.id)).toEqual([
+      "input-first",
+      "secret-second",
+      "subagent-secret",
+      "older-done",
+    ]);
+
+    // Explicitly requeuing the #1 input thread moves it behind non-deferred items so auto-advance doesn't loop.
+    const deferred = deferMailboxThread([], inputFirst, "2026-04-10T11:10:00.000Z");
+    const afterDefer = partitionThreadList({
+      threads: [olderDone, subagentSecret, secretSecond, inputFirst],
+      now: NOW,
+      mailboxMode: true,
+      mailboxQueueDeferrals: deferred,
+    });
+    expect(afterDefer.activeThreads.map((t) => t.id)).toEqual([
+      "secret-second",
+      "subagent-secret",
+      "older-done",
+      "input-first",
+    ]);
+
+    // A newer secret request after deferral restores top priority.
+    const newSecretOnDeferred = {
+      ...inputFirst,
+      hasPendingSecret: true,
+      pendingSecretAt: "2026-04-10T11:12:00.000Z",
+    };
+    const afterNewSecret = partitionThreadList({
+      threads: [olderDone, subagentSecret, secretSecond, newSecretOnDeferred],
+      now: NOW,
+      mailboxMode: true,
+      mailboxQueueDeferrals: deferred,
+    });
+    expect(afterNewSecret.activeThreads.map((t) => t.id)).toEqual([
+      "secret-second",
+      "subagent-secret",
+      "input-first",
+      "older-done",
     ]);
   });
 

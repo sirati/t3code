@@ -22,6 +22,7 @@ import {
   RESUME_AFTER_FORK_PROMPT,
   RunAttemptId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   TURN_COMPLETION_VERIFIER_THREAD_ID_PREFIX,
   TurnItemId,
@@ -43,13 +44,17 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -142,10 +147,12 @@ function makeHarness(options: {
   readonly sideChatIsNonSideChat?: boolean;
   readonly failForkDispatch?: boolean;
   readonly failSteerDispatch?: boolean;
+  readonly failContinueSteerDispatch?: boolean;
   readonly autoCompleteYieldStatus?: OrchestrationV2Run["status"] | "never";
   readonly autoBindSideChat?: boolean;
   readonly busyForkPolicySetting?: Partial<BusyForkPolicy>;
   readonly configOverride?: Partial<SideChatCacheForkService.SideChatCacheForkConfig>;
+  readonly sqlClient?: SqlClient.SqlClient;
   readonly onSteer?: (input: {
     readonly command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
     readonly sourceRecord: MutableThreadRecord;
@@ -613,8 +620,18 @@ function makeHarness(options: {
             }
             if (command.dispatchMode.type === "steer_active") {
               const steerTargetRunId = command.dispatchMode.targetRunId;
-              timeline.push(`steer:${command.threadId}`);
-              if (options.failSteerDispatch) {
+              const isContinueSteer = command.text === RESUME_AFTER_FORK_PROMPT;
+              timeline.push(
+                isContinueSteer
+                  ? `continue-steer:${command.threadId}`
+                  : `steer:${command.threadId}`,
+              );
+              if (isContinueSteer && options.failContinueSteerDispatch) {
+                return yield* new TestDispatchFailure({
+                  message: "Simulated continue steer failure",
+                });
+              }
+              if (!isContinueSteer && options.failSteerDispatch) {
                 return yield* new TestDispatchFailure({ message: "Simulated steer failure" });
               }
               record.messages.push({
@@ -626,11 +643,14 @@ function makeHarness(options: {
                 text: command.text,
                 attachments: [],
                 streaming: false,
-                createdBy: "system",
-                creationSource: "server",
+                createdBy: command.createdBy,
+                creationSource: command.creationSource,
                 createdAt: NOW,
                 updatedAt: NOW,
               });
+              if (isContinueSteer) {
+                return { sequence, storedEvents: [] };
+              }
               if (options.onSteer !== undefined) {
                 yield* options.onSteer({ command, sourceRecord: record, emitEvent });
               } else if (options.autoCompleteYieldStatus !== "never") {
@@ -668,6 +688,20 @@ function makeHarness(options: {
               threadId: command.threadId,
               userMessageId: command.messageId,
             };
+            record.messages.push({
+              id: command.messageId,
+              threadId: command.threadId,
+              runId,
+              nodeId: NodeId.make(`node:msg:${command.messageId}`),
+              role: "user",
+              text: command.text,
+              attachments: [],
+              streaming: false,
+              createdBy: command.createdBy,
+              creationSource: command.creationSource,
+              createdAt: NOW,
+              updatedAt: NOW,
+            });
             const event: OrchestrationV2DomainEvent = {
               id: EventId.make(`evt:msg-run:${sequence + 1}`),
               type: "run.created",
@@ -801,12 +835,25 @@ function makeHarness(options: {
         options.configOverride,
       ),
       NodeCrypto.layer,
+      ...(options.sqlClient === undefined
+        ? []
+        : [Layer.succeed(SqlClient.SqlClient, options.sqlClient)]),
     );
 
-    const layer = SideChatCacheForkService.layer.pipe(Layer.provide(deps));
+    const makeLayer = (overrideSqlClient?: SqlClient.SqlClient) =>
+      SideChatCacheForkService.layer.pipe(
+        Layer.provide(
+          overrideSqlClient === undefined
+            ? deps
+            : Layer.merge(deps, Layer.succeed(SqlClient.SqlClient, overrideSqlClient)),
+        ),
+      );
+
+    const layer = makeLayer();
 
     return {
       layer,
+      makeLayer,
       sourceThreadId,
       sideChatThreadId,
       completedRunId,
@@ -1359,7 +1406,7 @@ describe("SideChatCacheForkService (unified cache-preserving fork)", () => {
         expect(overrideOut.resumedMainThread).toBe(false);
         expect(overrideOut.continueSkippedReason).toBe("override_steer_received");
 
-        // 2. Yield timeout with fallbackOnYieldTimeout -> falls back cleanly
+        // 2. Yield timeout with fallbackOnYieldTimeout -> falls back AND resumes parent via steer_or_queue
         const timeoutHarness = yield* makeHarness({
           driver: "antigravity",
           busy: true,
@@ -1378,8 +1425,11 @@ describe("SideChatCacheForkService (unified cache-preserving fork)", () => {
         yield* TestClock.adjust("100 millis");
         const timeoutOut = yield* Fiber.join(timeoutFiber);
         expect(timeoutOut.strategy).toBe("antigravity_yield_timeout_fallback");
-        expect(timeoutOut.resumedMainThread).toBe(false);
-        expect(timeoutOut.continueSkippedReason).toBe("yield_not_completed");
+        expect(timeoutOut.resumedMainThread).toBe(true);
+        expect(timeoutOut.continueSkippedReason).toBeNull();
+        expect(timeoutHarness.timeline).toContain(
+          `continue-steer:${timeoutHarness.sourceThreadId}`,
+        );
 
         // 3. Yield interrupted by user -> aborts fork and skips 'continue'
         const interruptHarness = yield* makeHarness({
@@ -1769,5 +1819,648 @@ describe("SideChatCacheForkService (unified cache-preserving fork)", () => {
         );
         expect(YIELD_TO_FORK_PROMPT).toBe(ANTIGRAVITY_YIELD_TO_FORK_PROMPT);
       }),
+  );
+
+  it.effect(
+    "detectMainThreadOverride ignores pre-existing queued runs and inter-agent/system/scheduled traffic, but still skips on new human overrides or newly settled/closed threads",
+    () =>
+      Effect.gen(function* () {
+        // 1. Exact reproduction of thread 0bf0efdd: inter-agent run queued BEFORE yield steer arrives
+        const preQueuedHarness = yield* makeHarness({ driver: "antigravity", busy: true });
+        const preQueuedMsgId = MessageId.make("message:mcp:checkin-10");
+        const preQueuedRunId = RunId.make("run:parent-prequeued-10");
+        preQueuedHarness.sourceRecord.messages.push({
+          id: preQueuedMsgId,
+          threadId: preQueuedHarness.sourceThreadId,
+          runId: preQueuedRunId,
+          nodeId: NodeId.make("node:prequeued-10"),
+          role: "user",
+          text: "Inter-agent check-in queued before yield",
+          attachments: [],
+          streaming: false,
+          createdBy: "agent",
+          creationSource: "mcp",
+          createdAt: NOW,
+          updatedAt: NOW,
+        });
+        preQueuedHarness.sourceRecord.runs.push({
+          ...preQueuedHarness.sourceRecord.runs[0]!,
+          id: preQueuedRunId,
+          ordinal: 3,
+          status: "queued",
+          userMessageId: preQueuedMsgId,
+          rootNodeId: null,
+          activeAttemptId: null,
+          queuePosition: 1,
+          startedAt: null,
+          completedAt: null,
+        });
+        const preQueuedOut = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) => svc.forkPreservingCache({ threadId: preQueuedHarness.sourceThreadId }),
+        ).pipe(Effect.provide(preQueuedHarness.layer));
+        expect(preQueuedOut.strategy).toBe("antigravity_yield_fork_continue");
+        expect(preQueuedOut.resumedMainThread).toBe(true);
+        expect(preQueuedOut.continueSkippedReason).toBeNull();
+        expect(preQueuedHarness.timeline).toContain(`continue:${preQueuedHarness.sourceThreadId}`);
+
+        // 2. Inter-agent steer, system message, and scheduled-task queued run arriving DURING yield do NOT suppress continue
+        const nonHumanDuringYield = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          onSteer: ({ sourceRecord, emitEvent }) =>
+            Effect.gen(function* () {
+              const active = sourceRecord.runs.at(-1)!;
+              sourceRecord.messages.push(
+                {
+                  id: MessageId.make("message:mcp:agent-steer"),
+                  threadId: sourceRecord.thread.id,
+                  runId: active.id,
+                  nodeId: NodeId.make("node:agent-steer"),
+                  role: "user",
+                  text: "Agent check-in steer",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  createdAt: NOW,
+                  updatedAt: NOW,
+                },
+                {
+                  id: MessageId.make("msg:system-note"),
+                  threadId: sourceRecord.thread.id,
+                  runId: active.id,
+                  nodeId: NodeId.make("node:system-note"),
+                  role: "user",
+                  text: "System notice",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "system",
+                  creationSource: "server",
+                  createdAt: NOW,
+                  updatedAt: NOW,
+                },
+                {
+                  id: MessageId.make("msg:scheduled-run"),
+                  threadId: sourceRecord.thread.id,
+                  runId: RunId.make("run:scheduled-3"),
+                  nodeId: null,
+                  role: "user",
+                  text: "Scheduled prompt",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user",
+                  creationSource: "server",
+                  scheduledTaskId: ScheduledTaskId.make("task:nightly"),
+                  createdAt: NOW,
+                  updatedAt: NOW,
+                },
+              );
+              sourceRecord.runs.push({
+                ...active,
+                id: RunId.make("run:scheduled-3"),
+                ordinal: active.ordinal + 1,
+                status: "queued",
+                userMessageId: MessageId.make("msg:scheduled-run"),
+                rootNodeId: null,
+                activeAttemptId: null,
+                queuePosition: 1,
+                startedAt: null,
+                completedAt: null,
+              });
+              // Auto-settlement timestamp without manual override also does not suppress continue.
+              sourceRecord.thread = { ...sourceRecord.thread, settledAt: NOW };
+              yield* emitEvent({
+                id: EventId.make("evt:non-human-yield-done"),
+                type: "run.updated",
+                threadId: sourceRecord.thread.id,
+                runId: active.id,
+                providerInstanceId: active.providerInstanceId,
+                occurredAt: NOW,
+                payload: { ...active, status: "completed", completedAt: NOW },
+              });
+            }),
+        });
+        const nonHumanOut = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) => svc.forkPreservingCache({ threadId: nonHumanDuringYield.sourceThreadId }),
+        ).pipe(Effect.provide(nonHumanDuringYield.layer));
+        expect(nonHumanOut.strategy).toBe("antigravity_yield_fork_continue");
+        expect(nonHumanOut.resumedMainThread).toBe(true);
+        expect(nonHumanOut.continueSkippedReason).toBeNull();
+
+        // 3. New human-queued run arriving during yield DOES suppress continue with override_message_queued
+        const humanQueuedHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          onSteer: ({ sourceRecord, emitEvent }) =>
+            Effect.gen(function* () {
+              const active = sourceRecord.runs.at(-1)!;
+              const humanMsgId = MessageId.make("msg:human-queued");
+              const humanRunId = RunId.make("run:human-queued-3");
+              sourceRecord.messages.push({
+                id: humanMsgId,
+                threadId: sourceRecord.thread.id,
+                runId: humanRunId,
+                nodeId: null,
+                role: "user",
+                text: "Do something else next",
+                attachments: [],
+                streaming: false,
+                createdBy: "user",
+                creationSource: "web",
+                createdAt: NOW,
+                updatedAt: NOW,
+              });
+              sourceRecord.runs.push({
+                ...active,
+                id: humanRunId,
+                ordinal: active.ordinal + 1,
+                status: "queued",
+                userMessageId: humanMsgId,
+                rootNodeId: null,
+                activeAttemptId: null,
+                queuePosition: 1,
+                startedAt: null,
+                completedAt: null,
+              });
+              yield* emitEvent({
+                id: EventId.make("evt:human-queued-yield-done"),
+                type: "run.updated",
+                threadId: sourceRecord.thread.id,
+                runId: active.id,
+                providerInstanceId: active.providerInstanceId,
+                occurredAt: NOW,
+                payload: { ...active, status: "completed", completedAt: NOW },
+              });
+            }),
+        });
+        const humanQueuedOut = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) => svc.forkPreservingCache({ threadId: humanQueuedHarness.sourceThreadId }),
+        ).pipe(Effect.provide(humanQueuedHarness.layer));
+        expect(humanQueuedOut.strategy).toBe("antigravity_yield_fork_override_detected");
+        expect(humanQueuedOut.resumedMainThread).toBe(false);
+        expect(humanQueuedOut.continueSkippedReason).toBe("override_message_queued");
+        expect(
+          humanQueuedHarness.timeline.some(
+            (entry) => entry.startsWith("continue:") || entry.startsWith("continue-steer:"),
+          ),
+        ).toBe(false);
+
+        // 4. Thread already settled before yield still resumes; newly manually settled during yield skips
+        const alreadySettledHarness = yield* makeHarness({ driver: "antigravity", busy: true });
+        alreadySettledHarness.sourceRecord.thread = {
+          ...alreadySettledHarness.sourceRecord.thread,
+          settledOverride: "settled",
+          settledAt: NOW,
+        };
+        const alreadySettledOut = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) => svc.forkPreservingCache({ threadId: alreadySettledHarness.sourceThreadId }),
+        ).pipe(Effect.provide(alreadySettledHarness.layer));
+        expect(alreadySettledOut.resumedMainThread).toBe(true);
+        expect(alreadySettledOut.continueSkippedReason).toBeNull();
+
+        const newlySettledHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          onSteer: ({ sourceRecord, emitEvent }) =>
+            Effect.gen(function* () {
+              sourceRecord.thread = {
+                ...sourceRecord.thread,
+                settledOverride: "settled",
+                settledAt: NOW,
+              };
+              const active = sourceRecord.runs.at(-1)!;
+              yield* emitEvent({
+                id: EventId.make("evt:newly-settled-yield-done"),
+                type: "run.updated",
+                threadId: sourceRecord.thread.id,
+                runId: active.id,
+                providerInstanceId: active.providerInstanceId,
+                occurredAt: NOW,
+                payload: { ...active, status: "completed", completedAt: NOW },
+              });
+            }),
+        });
+        const newlySettledOut = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) => svc.forkPreservingCache({ threadId: newlySettledHarness.sourceThreadId }),
+        ).pipe(Effect.provide(newlySettledHarness.layer));
+        expect(newlySettledOut.resumedMainThread).toBe(false);
+        expect(newlySettledOut.continueSkippedReason).toBe("source_thread_closed");
+      }),
+  );
+
+  it.effect(
+    "yield timeout and caller fiber interruption always send 'continue' via steer_or_queue (with queue fallback) across both forkPreservingCache and side-chat dispatch",
+    () =>
+      Effect.gen(function* () {
+        // 1. forkPreservingCache timeout with fallbackOnYieldTimeout: false -> throws yield_timeout AND still sends continue via steer_active
+        const timeoutFailHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          autoCompleteYieldStatus: "never",
+          configOverride: { yieldTimeoutMs: 50 },
+        });
+        const timeoutFailFiber = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) =>
+            svc.forkPreservingCache({
+              threadId: timeoutFailHarness.sourceThreadId,
+              yieldTimeoutMs: 50,
+              fallbackOnYieldTimeout: false,
+            }),
+        ).pipe(
+          Effect.provide(timeoutFailHarness.layer),
+          Effect.flip,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* TestClock.adjust("100 millis");
+        const timeoutErr = yield* Fiber.join(timeoutFailFiber);
+        expect(timeoutErr).toBeInstanceOf(CachePreservingForkError);
+        expect(timeoutErr.code).toBe("yield_timeout");
+        expect(timeoutFailHarness.timeline).toContain(
+          `continue-steer:${timeoutFailHarness.sourceThreadId}`,
+        );
+
+        // 2. When steer_active continue fails in a race, steer_or_queue immediately falls back to queue_after_active with explicitQueue: true
+        const raceFallbackHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          autoCompleteYieldStatus: "never",
+          failContinueSteerDispatch: true,
+          configOverride: { yieldTimeoutMs: 50 },
+        });
+        const raceFallbackFiber = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) =>
+            svc.forkPreservingCache({
+              threadId: raceFallbackHarness.sourceThreadId,
+              yieldTimeoutMs: 50,
+              fallbackOnYieldTimeout: false,
+            }),
+        ).pipe(
+          Effect.provide(raceFallbackHarness.layer),
+          Effect.flip,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* TestClock.adjust("100 millis");
+        const raceErr = yield* Fiber.join(raceFallbackFiber);
+        expect(raceErr.code).toBe("yield_timeout");
+        expect(raceFallbackHarness.timeline).toContain(
+          `continue-steer:${raceFallbackHarness.sourceThreadId}`,
+        );
+        expect(raceFallbackHarness.timeline).toContain(
+          `continue:${raceFallbackHarness.sourceThreadId}`,
+        );
+        const queuedContinue = raceFallbackHarness.dispatchedCommands.find(
+          ({ command }) =>
+            command.type === "message.dispatch" &&
+            command.threadId === raceFallbackHarness.sourceThreadId &&
+            command.text === RESUME_AFTER_FORK_PROMPT &&
+            command.dispatchMode.type === "queue_after_active",
+        );
+        expect(queuedContinue?.command).toMatchObject({
+          dispatchMode: { type: "queue_after_active" },
+          explicitQueue: true,
+        });
+
+        // 3. dispatchMessageWithOutcome (side-chat) timeout -> falls back AND still resumes parent via steer_or_queue
+        const sideTimeoutHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          autoCompleteYieldStatus: "never",
+          configOverride: { yieldTimeoutMs: 50 },
+        });
+        const sideCmd = makeMessageDispatchCommand({
+          threadId: sideTimeoutHarness.sideChatThreadId,
+        });
+        const sideTimeoutFiber = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) =>
+            svc.dispatchMessageWithOutcome(sideCmd, () =>
+              sideTimeoutHarness.dispatchInnerFor(sideCmd),
+            ),
+        ).pipe(
+          Effect.provide(sideTimeoutHarness.layer),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* TestClock.adjust("100 millis");
+        const sideTimeoutOut = yield* Fiber.join(sideTimeoutFiber);
+        expect(sideTimeoutOut.strategy).toBe("antigravity_yield_fallback");
+        expect(sideTimeoutOut.resumedMainThread).toBe(true);
+        expect(sideTimeoutOut.continueSkippedReason).toBeNull();
+        expect(sideTimeoutHarness.timeline).toContain(
+          `continue-steer:${sideTimeoutHarness.sourceThreadId}`,
+        );
+
+        // 4. Caller fiber interruption during waitForParentRunToSettle -> onInterrupt sends continue via steer_or_queue
+        const steerSentDeferred = yield* Deferred.make<void>();
+        const interruptWaitHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          onSteer: () => Deferred.succeed(steerSentDeferred, undefined).pipe(Effect.asVoid),
+          configOverride: { yieldTimeoutMs: 60_000 },
+        });
+        const callerFiber = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) => svc.forkPreservingCache({ threadId: interruptWaitHarness.sourceThreadId }),
+        ).pipe(
+          Effect.provide(interruptWaitHarness.layer),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.await(steerSentDeferred);
+        yield* Fiber.interrupt(callerFiber);
+        expect(interruptWaitHarness.timeline).toContain(
+          `continue-steer:${interruptWaitHarness.sourceThreadId}`,
+        );
+        const continueSteerCommands = interruptWaitHarness.dispatchedCommands.filter(
+          ({ command }) =>
+            command.type === "message.dispatch" &&
+            command.threadId === interruptWaitHarness.sourceThreadId &&
+            command.text === RESUME_AFTER_FORK_PROMPT,
+        );
+        expect(continueSteerCommands).toHaveLength(1);
+        expect(continueSteerCommands[0]?.command).toMatchObject({
+          dispatchMode: { type: "steer_active", targetRunId: interruptWaitHarness.activeRunId },
+        });
+      }),
+  );
+
+  it.effect(
+    "SQLite pending_fork_yields persists mid-yield, recovers unclosed yields once on startup, and stays idempotent when continue-msg already exists",
+    () =>
+      Effect.gen(function* () {
+        const realSql = yield* SqlClient.SqlClient;
+        const insertQueue = yield* Queue.unbounded<string>();
+        const deleteQueue = yield* Queue.unbounded<string>();
+        const wrapSql = (sql: SqlClient.SqlClient): SqlClient.SqlClient =>
+          new Proxy(sql, {
+            apply(target, thisArg, argArray) {
+              const result = Reflect.apply(target, thisArg, argArray) as Effect.Effect<
+                ReadonlyArray<unknown>,
+                SqlError.SqlError
+              >;
+              const strings = argArray[0];
+              const queryText = Array.isArray(strings) ? strings.join("") : "";
+              if (queryText.includes("INSERT OR REPLACE INTO pending_fork_yields")) {
+                const insertedId = typeof argArray[1] === "string" ? argArray[1] : "";
+                return Effect.tap(result, () => Queue.offer(insertQueue, insertedId));
+              }
+              if (queryText.includes("DELETE FROM pending_fork_yields")) {
+                const deletedId = typeof argArray[1] === "string" ? argArray[1] : "";
+                return Effect.tap(result, () => Queue.offer(deleteQueue, deletedId));
+              }
+              return result;
+            },
+          });
+        const trackedSql = wrapSql(realSql);
+
+        // 1. Live yield persists row while waiting and deletes it once continue finishes
+        const releaseLiveYield = yield* Deferred.make<void>();
+        const liveHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          sqlClient: trackedSql,
+          onSteer: ({ sourceRecord, emitEvent }) =>
+            Effect.forkDetach(
+              Effect.gen(function* () {
+                yield* Deferred.await(releaseLiveYield);
+                const active = sourceRecord.runs.at(-1)!;
+                yield* emitEvent({
+                  id: EventId.make("evt:live-sqlite-yield-done"),
+                  type: "run.updated",
+                  threadId: sourceRecord.thread.id,
+                  runId: active.id,
+                  providerInstanceId: active.providerInstanceId,
+                  occurredAt: NOW,
+                  payload: { ...active, status: "completed", completedAt: NOW },
+                });
+              }),
+            ).pipe(Effect.asVoid),
+        });
+        const liveFiber = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) => svc.forkPreservingCache({ threadId: liveHarness.sourceThreadId }),
+        ).pipe(Effect.provide(liveHarness.layer), Effect.forkChild({ startImmediately: true }));
+        const persistedId = yield* Queue.take(insertQueue);
+        expect(persistedId).toContain("cache-fork:yield-msg:");
+        const duringYield = yield* realSql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM pending_fork_yields WHERE yield_message_id = ${persistedId}
+        `;
+        expect(duringYield[0]?.count).toBe(1);
+        yield* Deferred.succeed(releaseLiveYield, undefined);
+        const liveOut = yield* Fiber.join(liveFiber);
+        expect(liveOut.resumedMainThread).toBe(true);
+        const deletedLiveId = yield* Queue.take(deleteQueue);
+        expect(deletedLiveId).toBe(persistedId);
+        const remainingAfterLive = yield* realSql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM pending_fork_yields
+        `;
+        expect(remainingAfterLive[0]?.count).toBe(0);
+
+        // 2. Crash recovery (idle parent): seed unclosed pending_fork_yields row, boot fresh service layer -> dispatches continue once via queue & deletes row
+        const recoveryHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: false,
+          sqlClient: trackedSql,
+        });
+        const crashedYieldMsgId = MessageId.make("cache-fork:yield-msg:crashed-1");
+        recoveryHarness.sourceRecord.messages.push({
+          id: crashedYieldMsgId,
+          threadId: recoveryHarness.sourceThreadId,
+          runId: recoveryHarness.completedRunId,
+          nodeId: NodeId.make("node:crashed-yield-1"),
+          role: "user",
+          text: YIELD_TO_FORK_PROMPT,
+          attachments: [],
+          streaming: false,
+          createdBy: "system",
+          creationSource: "server",
+          createdAt: NOW,
+          updatedAt: NOW,
+        });
+        yield* realSql`
+          INSERT INTO pending_fork_yields (
+            yield_message_id,
+            source_thread_id,
+            yielded_run_id,
+            yielded_run_ordinal,
+            token_prefix,
+            baseline_run_ids_json,
+            baseline_user_message_ids_json,
+            created_at
+          ) VALUES (
+            ${crashedYieldMsgId},
+            ${recoveryHarness.sourceThreadId},
+            ${recoveryHarness.completedRunId},
+            1,
+            'cache-fork',
+            ${JSON.stringify([recoveryHarness.completedRunId])},
+            ${JSON.stringify([])},
+            '2026-12-23T10:30:00.000Z'
+          )
+        `;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* Layer.build(recoveryHarness.makeLayer(trackedSql));
+            const deletedId = yield* Queue.take(deleteQueue);
+            expect(deletedId).toBe(crashedYieldMsgId);
+          }),
+        );
+        const recoveredContinues = recoveryHarness.dispatchedCommands.filter(
+          ({ command }) =>
+            command.type === "message.dispatch" &&
+            command.threadId === recoveryHarness.sourceThreadId &&
+            command.text === RESUME_AFTER_FORK_PROMPT,
+        );
+        expect(recoveredContinues).toHaveLength(1);
+        expect(recoveredContinues[0]?.command).toMatchObject({
+          dispatchMode: { type: "queue_after_active" },
+          explicitQueue: true,
+        });
+        const remainingAfterRecovery = yield* realSql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM pending_fork_yields
+        `;
+        expect(remainingAfterRecovery[0]?.count).toBe(0);
+
+        // 3. Crash recovery (still-running kept session): dispatches continue via steer_active & deletes row
+        const busyRecoveryHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          sqlClient: trackedSql,
+        });
+        const crashedBusyYieldMsgId = MessageId.make("side-chat-fork:yield-msg:crashed-busy");
+        busyRecoveryHarness.sourceRecord.messages.push({
+          id: crashedBusyYieldMsgId,
+          threadId: busyRecoveryHarness.sourceThreadId,
+          runId: busyRecoveryHarness.activeRunId,
+          nodeId: NodeId.make("node:crashed-yield-busy"),
+          role: "user",
+          text: YIELD_TO_FORK_PROMPT,
+          attachments: [],
+          streaming: false,
+          createdBy: "system",
+          creationSource: "server",
+          createdAt: NOW,
+          updatedAt: NOW,
+        });
+        yield* realSql`
+          INSERT INTO pending_fork_yields (
+            yield_message_id,
+            source_thread_id,
+            yielded_run_id,
+            yielded_run_ordinal,
+            token_prefix,
+            baseline_run_ids_json,
+            baseline_user_message_ids_json,
+            created_at
+          ) VALUES (
+            ${crashedBusyYieldMsgId},
+            ${busyRecoveryHarness.sourceThreadId},
+            ${busyRecoveryHarness.activeRunId},
+            2,
+            'side-chat-fork',
+            ${JSON.stringify([busyRecoveryHarness.completedRunId, busyRecoveryHarness.activeRunId])},
+            ${JSON.stringify([])},
+            '2026-12-23T10:30:00.000Z'
+          )
+        `;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* Layer.build(busyRecoveryHarness.makeLayer(trackedSql));
+            const deletedId = yield* Queue.take(deleteQueue);
+            expect(deletedId).toBe(crashedBusyYieldMsgId);
+          }),
+        );
+        const busyRecoveredContinues = busyRecoveryHarness.dispatchedCommands.filter(
+          ({ command }) =>
+            command.type === "message.dispatch" &&
+            command.threadId === busyRecoveryHarness.sourceThreadId &&
+            command.text === RESUME_AFTER_FORK_PROMPT,
+        );
+        expect(busyRecoveredContinues).toHaveLength(1);
+        expect(busyRecoveredContinues[0]?.command).toMatchObject({
+          dispatchMode: { type: "steer_active", targetRunId: busyRecoveryHarness.activeRunId },
+        });
+        const remainingAfterBusyRecovery = yield* realSql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM pending_fork_yields
+        `;
+        expect(remainingAfterBusyRecovery[0]?.count).toBe(0);
+
+        // 4. Idempotent crash recovery: if a continue-msg ALREADY exists after yield_message_id, skip dispatch & delete row
+        const idempotentHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: false,
+          sqlClient: trackedSql,
+        });
+        const idempotentYieldMsgId = MessageId.make("cache-fork:yield-msg:already-continued");
+        const existingContinueMsgId = MessageId.make("cache-fork:continue-msg:prior-boot");
+        idempotentHarness.sourceRecord.messages.push(
+          {
+            id: idempotentYieldMsgId,
+            threadId: idempotentHarness.sourceThreadId,
+            runId: idempotentHarness.completedRunId,
+            nodeId: NodeId.make("node:idem-yield"),
+            role: "user",
+            text: YIELD_TO_FORK_PROMPT,
+            attachments: [],
+            streaming: false,
+            createdBy: "system",
+            creationSource: "server",
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+          {
+            id: existingContinueMsgId,
+            threadId: idempotentHarness.sourceThreadId,
+            runId: RunId.make("run:already-continued"),
+            nodeId: NodeId.make("node:idem-continue"),
+            role: "user",
+            text: RESUME_AFTER_FORK_PROMPT,
+            attachments: [],
+            streaming: false,
+            createdBy: "system",
+            creationSource: "server",
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        );
+        yield* realSql`
+          INSERT INTO pending_fork_yields (
+            yield_message_id,
+            source_thread_id,
+            yielded_run_id,
+            yielded_run_ordinal,
+            token_prefix,
+            baseline_run_ids_json,
+            baseline_user_message_ids_json,
+            created_at
+          ) VALUES (
+            ${idempotentYieldMsgId},
+            ${idempotentHarness.sourceThreadId},
+            ${idempotentHarness.completedRunId},
+            1,
+            'cache-fork',
+            ${JSON.stringify([idempotentHarness.completedRunId])},
+            ${JSON.stringify([])},
+            '2026-12-23T10:30:00.000Z'
+          )
+        `;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* Layer.build(idempotentHarness.makeLayer(trackedSql));
+            const deletedId = yield* Queue.take(deleteQueue);
+            expect(deletedId).toBe(idempotentYieldMsgId);
+          }),
+        );
+        expect(idempotentHarness.dispatchedCommands).toHaveLength(0);
+        const remainingAfterIdempotent = yield* realSql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM pending_fork_yields
+        `;
+        expect(remainingAfterIdempotent[0]?.count).toBe(0);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });

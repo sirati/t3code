@@ -9,7 +9,9 @@ import {
   latestProviderTurnForAttempt,
   MessageId,
   orchestrationV2RunWorkStartedAt,
+  PositiveInt,
   RESUME_AFTER_FORK_PROMPT,
+  RunId,
   YIELD_TO_FORK_PROMPT,
   type CachePreservingForkContinueSkipReason,
   type CachePreservingForkInput,
@@ -36,7 +38,6 @@ import {
   type OrchestrationV2TurnItem,
   type ProviderDriverKind,
   type ProviderInstanceId,
-  type RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -51,7 +52,8 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import type * as Schema from "effect/Schema";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Hex from "effect/encoding/Hex";
@@ -59,6 +61,7 @@ import * as Hex from "effect/encoding/Hex";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { parseEnvPositiveInt } from "../util/boundedCollection.ts";
 import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
@@ -405,44 +408,126 @@ function sideChatYieldStrategy(
   return "yield_fallback";
 }
 
+type ContinueDispatchStrategy = "queue" | "steer_or_queue";
+type ForkTokenPrefix = "cache-fork" | "side-chat-fork";
+
+interface PendingForkYieldRow {
+  readonly yield_message_id: string;
+  readonly source_thread_id: string;
+  readonly yielded_run_id: string;
+  readonly yielded_run_ordinal: number;
+  readonly token_prefix: string;
+  readonly baseline_run_ids_json: string;
+  readonly baseline_user_message_ids_json: string;
+  readonly created_at: string;
+}
+
+const StringArrayJson = Schema.fromJsonString(Schema.Array(Schema.String));
+const decodeStringArrayJson = Schema.decodeUnknownOption(StringArrayJson);
+const encodeStringArrayJson = Schema.encodeSync(StringArrayJson);
+
+function parseJsonStringSet(raw: string): ReadonlySet<string> {
+  const decoded = decodeStringArrayJson(raw);
+  return decoded._tag === "Some" ? new Set(decoded.value) : new Set();
+}
+
+function parseTokenPrefix(raw: string): ForkTokenPrefix {
+  return raw === "side-chat-fork" ? "side-chat-fork" : "cache-fork";
+}
+
+function isForkControlMessageId(messageId: string): boolean {
+  return messageId.startsWith("cache-fork:") || messageId.startsWith("side-chat-fork:");
+}
+
+function isContinueMessageId(messageId: string): boolean {
+  return (
+    messageId.startsWith("cache-fork:continue-msg:") ||
+    messageId.startsWith("side-chat-fork:continue-msg:")
+  );
+}
+
+function hasContinueMessageAfterYield(input: {
+  readonly messages: ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "id">>;
+  readonly yieldMessageId: MessageId;
+  readonly baselineUserMessageIds: ReadonlySet<string>;
+}): boolean {
+  const yieldIndex = input.messages.findIndex((message) => message.id === input.yieldMessageId);
+  if (yieldIndex >= 0) {
+    return input.messages.slice(yieldIndex + 1).some((message) => isContinueMessageId(message.id));
+  }
+  return input.messages.some(
+    (message) => isContinueMessageId(message.id) && !input.baselineUserMessageIds.has(message.id),
+  );
+}
+
+function isHumanOverrideMessage(
+  message: Pick<
+    OrchestrationV2ConversationMessage,
+    "id" | "role" | "createdBy" | "scheduledTaskId" | "notification" | "delegatedCompletion"
+  >,
+  yieldMessageId: MessageId,
+): boolean {
+  return (
+    message.role === "user" &&
+    message.createdBy === "user" &&
+    message.scheduledTaskId === undefined &&
+    message.notification === undefined &&
+    message.delegatedCompletion === undefined &&
+    message.id !== yieldMessageId &&
+    !isForkControlMessageId(message.id)
+  );
+}
+
 function isCancelledBeforeStart(run: OrchestrationV2Run): boolean {
   return run.status === "cancelled" && run.startedAt === null;
 }
 
 function detectMainThreadOverride(input: {
-  readonly thread: Pick<
-    OrchestrationV2AppThread,
-    "deletedAt" | "archivedAt" | "settledAt" | "settledOverride"
-  >;
+  readonly thread: Pick<OrchestrationV2AppThread, "deletedAt" | "archivedAt" | "settledOverride">;
+  readonly baselineSettledOverride?: OrchestrationV2AppThread["settledOverride"] | undefined;
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
-  readonly messages: ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "id" | "role">>;
+  readonly messages: ReadonlyArray<
+    Pick<
+      OrchestrationV2ConversationMessage,
+      "id" | "role" | "createdBy" | "scheduledTaskId" | "notification" | "delegatedCompletion"
+    >
+  >;
   readonly yieldedRun: Pick<OrchestrationV2Run, "id" | "ordinal">;
   readonly yieldMessageId: MessageId;
+  readonly baselineRunIds: ReadonlySet<string>;
   readonly baselineUserMessageIds: ReadonlySet<string>;
 }): CachePreservingForkContinueSkipReason | null {
   if (
     input.thread.deletedAt !== null ||
     input.thread.archivedAt !== null ||
-    input.thread.settledAt !== null ||
-    input.thread.settledOverride === "settled"
+    (input.baselineSettledOverride !== "settled" && input.thread.settledOverride === "settled")
   ) {
     return "source_thread_closed";
   }
 
-  const hasOverridingRun = input.runs.some(
-    (run) =>
-      run.id !== input.yieldedRun.id &&
-      !isCancelledBeforeStart(run) &&
-      (run.status === "queued" || run.ordinal > input.yieldedRun.ordinal),
-  );
+  const messagesById = new Map(input.messages.map((message) => [message.id, message]));
+
+  const hasOverridingRun = input.runs.some((run) => {
+    if (
+      input.baselineRunIds.has(run.id) ||
+      run.id === input.yieldedRun.id ||
+      isCancelledBeforeStart(run) ||
+      !(run.status === "queued" || run.ordinal > input.yieldedRun.ordinal)
+    ) {
+      return false;
+    }
+    const triggerMessage = messagesById.get(run.userMessageId);
+    return (
+      triggerMessage !== undefined && isHumanOverrideMessage(triggerMessage, input.yieldMessageId)
+    );
+  });
   if (hasOverridingRun) {
     return "override_message_queued";
   }
 
   const hasOverridingUserMessage = input.messages.some(
     (message) =>
-      message.role === "user" &&
-      message.id !== input.yieldMessageId &&
+      isHumanOverrideMessage(message, input.yieldMessageId) &&
       !input.baselineUserMessageIds.has(message.id),
   );
   if (hasOverridingUserMessage) {
@@ -916,7 +1001,10 @@ const make = Effect.gen(function* () {
   const workspaceProfiles = Option.getOrUndefined(
     yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
   );
+  const sqlClient = yield* Effect.serviceOption(SqlClient.SqlClient);
   const yieldLocks = yield* KeyedLock.make<ThreadId>();
+  const activeYieldMessageIds = new Set<string>();
+  let pendingYieldsTableReady = false;
   let fallbackTokenSequence = 0;
 
   const nextToken = (prefix: string) =>
@@ -1269,19 +1357,125 @@ const make = Effect.gen(function* () {
     return { bound: true, timedOut: false };
   });
 
+  const ensurePendingYieldsTable = Effect.fn("SideChatCacheForkService.ensurePendingYieldsTable")(
+    function* (sql: SqlClient.SqlClient) {
+      if (pendingYieldsTableReady) return true;
+      const createExit = yield* Effect.exit(
+        sql`
+          CREATE TABLE IF NOT EXISTS pending_fork_yields (
+            yield_message_id TEXT PRIMARY KEY,
+            source_thread_id TEXT NOT NULL,
+            yielded_run_id TEXT NOT NULL,
+            yielded_run_ordinal INTEGER NOT NULL,
+            token_prefix TEXT NOT NULL,
+            baseline_run_ids_json TEXT NOT NULL,
+            baseline_user_message_ids_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+          )
+        `,
+      );
+      if (Exit.isFailure(createExit)) {
+        if (Cause.hasInterruptsOnly(createExit.cause)) {
+          return yield* Effect.interrupt;
+        }
+        yield* Effect.logWarning("Failed to ensure pending_fork_yields table", {
+          cause: createExit.cause,
+        });
+        return false;
+      }
+      pendingYieldsTableReady = true;
+      return true;
+    },
+  );
+
+  const persistPendingYield = Effect.fn("SideChatCacheForkService.persistPendingYield")(
+    function* (params: {
+      readonly yieldMessageId: MessageId;
+      readonly sourceThreadId: ThreadId;
+      readonly yieldedRun: Pick<OrchestrationV2Run, "id" | "ordinal">;
+      readonly tokenPrefix: ForkTokenPrefix;
+      readonly baselineRunIds: ReadonlySet<string>;
+      readonly baselineUserMessageIds: ReadonlySet<string>;
+    }) {
+      activeYieldMessageIds.add(params.yieldMessageId);
+      if (Option.isNone(sqlClient)) return;
+      const sql = sqlClient.value;
+      if (!(yield* ensurePendingYieldsTable(sql))) return;
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      const baselineRunIdsJson = encodeStringArrayJson([...params.baselineRunIds]);
+      const baselineUserMessageIdsJson = encodeStringArrayJson([...params.baselineUserMessageIds]);
+      yield* sql`
+      INSERT OR REPLACE INTO pending_fork_yields (
+        yield_message_id,
+        source_thread_id,
+        yielded_run_id,
+        yielded_run_ordinal,
+        token_prefix,
+        baseline_run_ids_json,
+        baseline_user_message_ids_json,
+        created_at
+      ) VALUES (
+        ${params.yieldMessageId},
+        ${params.sourceThreadId},
+        ${params.yieldedRun.id},
+        ${params.yieldedRun.ordinal},
+        ${params.tokenPrefix},
+        ${baselineRunIdsJson},
+        ${baselineUserMessageIdsJson},
+        ${createdAt}
+      )
+    `.pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Failed to persist pending fork yield row", {
+                sourceThreadId: params.sourceThreadId,
+                yieldMessageId: params.yieldMessageId,
+                cause,
+              }),
+        ),
+      );
+    },
+  );
+
+  const deletePendingYield = Effect.fn("SideChatCacheForkService.deletePendingYield")(function* (
+    yieldMessageId: MessageId,
+  ) {
+    activeYieldMessageIds.delete(yieldMessageId);
+    if (Option.isNone(sqlClient)) return;
+    const sql = sqlClient.value;
+    if (!(yield* ensurePendingYieldsTable(sql))) return;
+    yield* sql`
+      DELETE FROM pending_fork_yields
+      WHERE yield_message_id = ${yieldMessageId}
+    `.pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("Failed to delete pending fork yield row", {
+              yieldMessageId,
+              cause,
+            }),
+      ),
+    );
+  });
+
   const maybeSendContinueToParent = Effect.fn("SideChatCacheForkService.maybeSendContinueToParent")(
     function* (params: {
       readonly sourceThreadId: ThreadId;
       readonly yieldedRun: Pick<OrchestrationV2Run, "id" | "ordinal">;
       readonly yieldMessageId: MessageId;
+      readonly baselineRunIds: ReadonlySet<string>;
       readonly baselineUserMessageIds: ReadonlySet<string>;
-      readonly tokenPrefix: "cache-fork" | "side-chat-fork";
+      readonly baselineSettledOverride?: OrchestrationV2AppThread["settledOverride"] | undefined;
+      readonly tokenPrefix: ForkTokenPrefix;
+      readonly dispatchStrategy?: ContinueDispatchStrategy | undefined;
     }): Effect.fn.Return<{
       readonly resumedMainThread: boolean;
       readonly continueSkippedReason: CachePreservingForkContinueSkipReason | null;
     }> {
       const latest = yield* orchestrator
-        .getThreadRecords(params.sourceThreadId, ["runs", "messages"])
+        .getThreadRecords(params.sourceThreadId, ["runs", "messages", "providerTurns"])
         .pipe(Effect.orElseSucceed(() => undefined));
       if (latest === undefined) {
         return {
@@ -1292,10 +1486,12 @@ const make = Effect.gen(function* () {
 
       const skipReason = detectMainThreadOverride({
         thread: latest.thread,
+        baselineSettledOverride: params.baselineSettledOverride,
         runs: latest.runs,
         messages: latest.messages,
         yieldedRun: params.yieldedRun,
         yieldMessageId: params.yieldMessageId,
+        baselineRunIds: params.baselineRunIds,
         baselineUserMessageIds: params.baselineUserMessageIds,
       });
       if (skipReason !== null) {
@@ -1311,6 +1507,54 @@ const make = Effect.gen(function* () {
           resumedMainThread: false,
           continueSkippedReason: skipReason,
         };
+      }
+
+      const dispatchStrategy: ContinueDispatchStrategy = params.dispatchStrategy ?? "queue";
+      if (dispatchStrategy === "steer_or_queue") {
+        const steerable = latestSteerableRun(latest);
+        if (steerable !== undefined) {
+          const steerCommandId = CommandId.make(
+            yield* nextToken(`${params.tokenPrefix}:continue-steer`),
+          );
+          const steerMessageId = MessageId.make(
+            yield* nextToken(`${params.tokenPrefix}:continue-msg`),
+          );
+          const steerExit = yield* Effect.exit(
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: steerCommandId,
+              threadId: params.sourceThreadId,
+              messageId: steerMessageId,
+              text: RESUME_AFTER_FORK_PROMPT,
+              attachments: [],
+              modelSelection: steerable.modelSelection,
+              dispatchMode: {
+                type: "steer_active",
+                targetRunId: steerable.id,
+              },
+              createdBy: "system",
+              creationSource: "server",
+            }),
+          );
+          if (Exit.isSuccess(steerExit)) {
+            return {
+              resumedMainThread: true,
+              continueSkippedReason: null,
+            };
+          }
+          if (Cause.hasInterruptsOnly(steerExit.cause)) {
+            return yield* Effect.interrupt;
+          }
+          yield* Effect.logWarning(
+            "steer_active post-fork continue failed; falling back to queue_after_active",
+            {
+              sourceThreadId: params.sourceThreadId,
+              yieldedRunId: params.yieldedRun.id,
+              targetRunId: steerable.id,
+              cause: steerExit.cause,
+            },
+          );
+        }
       }
 
       const continueCommandId = CommandId.make(yield* nextToken(`${params.tokenPrefix}:continue`));
@@ -1350,15 +1594,29 @@ const make = Effect.gen(function* () {
     },
   );
 
-  // Guarantees a yielded parent is resumed (unless overridden) even on fork error or interruption.
+  interface PostYieldResumer {
+    readonly ensureResumeIfStillNeeded: Effect.Effect<void>;
+    readonly getResumeResult: () => {
+      readonly resumedMainThread: boolean;
+      readonly continueSkippedReason: CachePreservingForkContinueSkipReason | null;
+    };
+    readonly setDispatchStrategy: (strategy: ContinueDispatchStrategy) => void;
+    readonly markCancelled: () => Effect.Effect<void>;
+  }
+
+  // Guarantees a yielded parent is resumed (unless overridden) even on timeout, fork error, or interruption.
   const makePostYieldResumer = (params: {
     readonly sourceThreadId: ThreadId;
     readonly yieldedRun: Pick<OrchestrationV2Run, "id" | "ordinal">;
     readonly yieldMessageId: MessageId;
+    readonly baselineRunIds: ReadonlySet<string>;
     readonly baselineUserMessageIds: ReadonlySet<string>;
-    readonly tokenPrefix: "cache-fork" | "side-chat-fork";
-  }) => {
+    readonly baselineSettledOverride?: OrchestrationV2AppThread["settledOverride"] | undefined;
+    readonly tokenPrefix: ForkTokenPrefix;
+    readonly dispatchStrategy?: ContinueDispatchStrategy | undefined;
+  }): PostYieldResumer => {
     let continueHandled = false;
+    let dispatchStrategy: ContinueDispatchStrategy = params.dispatchStrategy ?? "queue";
     let resumeResult: {
       readonly resumedMainThread: boolean;
       readonly continueSkippedReason: CachePreservingForkContinueSkipReason | null;
@@ -1371,20 +1629,36 @@ const make = Effect.gen(function* () {
       Effect.suspend(() => {
         if (continueHandled) return Effect.void;
         continueHandled = true;
-        return maybeSendContinueToParent(params).pipe(
+        return maybeSendContinueToParent({
+          ...params,
+          dispatchStrategy,
+        }).pipe(
           Effect.tap((outcome) =>
             Effect.sync(() => {
               resumeResult = outcome;
             }),
           ),
+          Effect.ensuring(deletePendingYield(params.yieldMessageId)),
           Effect.asVoid,
         );
       }),
     );
 
+    const markCancelled = () =>
+      Effect.uninterruptible(
+        Effect.suspend(() => {
+          continueHandled = true;
+          return deletePendingYield(params.yieldMessageId);
+        }),
+      );
+
     return {
       ensureResumeIfStillNeeded,
       getResumeResult: () => resumeResult,
+      setDispatchStrategy: (next) => {
+        dispatchStrategy = next;
+      },
+      markCancelled,
     };
   };
 
@@ -1415,6 +1689,10 @@ const make = Effect.gen(function* () {
     | {
         readonly kind: "timed_out";
         readonly activeRun: OrchestrationV2Run;
+        readonly yieldMessageId: MessageId;
+        readonly baselineRunIds: ReadonlySet<string>;
+        readonly baselineUserMessageIds: ReadonlySet<string>;
+        readonly resumer: PostYieldResumer;
       }
     | {
         readonly kind: "interrupted";
@@ -1428,7 +1706,9 @@ const make = Effect.gen(function* () {
         readonly kind: "yielded";
         readonly settledRun: OrchestrationV2Run;
         readonly yieldMessageId: MessageId;
+        readonly baselineRunIds: ReadonlySet<string>;
         readonly baselineUserMessageIds: ReadonlySet<string>;
+        readonly resumer: PostYieldResumer;
       };
 
   const steerParentAndWaitForYield = Effect.fn(
@@ -1437,17 +1717,23 @@ const make = Effect.gen(function* () {
     readonly sourceThreadId: ThreadId;
     readonly initialRecords: SourceRecords | null;
     readonly initialActiveRun: OrchestrationV2Run;
-    readonly tokenPrefix: "cache-fork" | "side-chat-fork";
+    readonly tokenPrefix: ForkTokenPrefix;
     readonly yieldTimeoutMs: number;
     readonly steerRetryDelayMs: number;
     readonly maxSteerStartRetries: number;
     readonly acceptWaitingOnYield: boolean;
+    readonly onResumerReady?: ((resumer: PostYieldResumer) => void) | undefined;
   }): Effect.fn.Return<SteerYieldOutcome> {
-    const baselineUserMessageIds = new Set<string>(
+    let baselineRunIds: ReadonlySet<string> = new Set(
+      (params.initialRecords?.runs ?? []).map((run) => run.id),
+    );
+    let baselineUserMessageIds: ReadonlySet<string> = new Set(
       (params.initialRecords?.messages ?? [])
         .filter((message) => message.role === "user")
         .map((message) => message.id),
     );
+    let baselineSettledOverride: OrchestrationV2AppThread["settledOverride"] =
+      params.initialRecords?.thread.settledOverride ?? null;
 
     const waitForSettlingRun = Effect.fn("SideChatCacheForkService.waitForSettlingRun")(function* (
       waitingRun: OrchestrationV2Run,
@@ -1499,6 +1785,14 @@ const make = Effect.gen(function* () {
 
       const steerable = latestSteerableRun(currentSource);
       if (steerable !== undefined) {
+        baselineRunIds = new Set(currentSource.runs.map((run) => run.id));
+        baselineUserMessageIds = new Set(
+          currentSource.messages
+            .filter((message) => message.role === "user")
+            .map((message) => message.id),
+        );
+        baselineSettledOverride = currentSource.thread.settledOverride;
+
         const afterSequence = yield* orchestrator
           .getThreadEventSequence(params.sourceThreadId)
           .pipe(Effect.orElseSucceed(() => 0));
@@ -1564,35 +1858,179 @@ const make = Effect.gen(function* () {
       return { kind: "never_steerable" as const, activeRun: params.initialActiveRun };
     }
 
-    const waited = yield* waitForParentRunToSettle({
+    const resumer = makePostYieldResumer({
       sourceThreadId: params.sourceThreadId,
-      runId: yieldedTargetRun.id,
-      afterSequence: yieldAfterSequence,
-      timeoutMs: params.yieldTimeoutMs,
-      acceptWaiting: params.acceptWaitingOnYield,
+      yieldedRun: yieldedTargetRun,
+      yieldMessageId,
+      baselineRunIds,
+      baselineUserMessageIds,
+      baselineSettledOverride,
+      tokenPrefix: params.tokenPrefix,
+      dispatchStrategy: "steer_or_queue",
     });
+
+    // Persist before restoring interrupts so timeout, interrupt, or server crash always recovers `continue`.
+    const waited = yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        yield* persistPendingYield({
+          yieldMessageId,
+          sourceThreadId: params.sourceThreadId,
+          yieldedRun: yieldedTargetRun,
+          tokenPrefix: params.tokenPrefix,
+          baselineRunIds,
+          baselineUserMessageIds,
+        });
+        params.onResumerReady?.(resumer);
+        return yield* restore(
+          waitForParentRunToSettle({
+            sourceThreadId: params.sourceThreadId,
+            runId: yieldedTargetRun.id,
+            afterSequence: yieldAfterSequence,
+            timeoutMs: params.yieldTimeoutMs,
+            acceptWaiting: params.acceptWaitingOnYield,
+          }),
+        ).pipe(Effect.onInterrupt(() => resumer.ensureResumeIfStillNeeded));
+      }),
+    );
+
     if (waited.timedOut) {
-      return { kind: "timed_out" as const, activeRun: yieldedTargetRun };
+      return {
+        kind: "timed_out" as const,
+        activeRun: yieldedTargetRun,
+        yieldMessageId,
+        baselineRunIds,
+        baselineUserMessageIds,
+        resumer,
+      };
     }
     if (waited.deleted) {
+      yield* resumer.markCancelled();
       return { kind: "source_deleted" as const };
     }
 
     const settledRun = waited.run ?? yieldedTargetRun;
     if (settledRun.status === "interrupted" || settledRun.status === "cancelled") {
+      yield* resumer.markCancelled();
       return { kind: "interrupted" as const, settledRun };
     }
     if (settledRun.status !== "completed" && settledRun.status !== "waiting") {
+      yield* resumer.markCancelled();
       return { kind: "failed_status" as const, settledRun };
     }
 
+    resumer.setDispatchStrategy("queue");
     return {
       kind: "yielded" as const,
       settledRun,
       yieldMessageId,
+      baselineRunIds,
       baselineUserMessageIds,
+      resumer,
     };
   });
+
+  const recoverPendingForkYields = Effect.fn("SideChatCacheForkService.recoverPendingForkYields")(
+    function* () {
+      if (Option.isNone(sqlClient)) return;
+      const sql = sqlClient.value;
+      if (!(yield* ensurePendingYieldsTable(sql))) return;
+      const rows = yield* sql<PendingForkYieldRow>`
+        SELECT
+          yield_message_id,
+          source_thread_id,
+          yielded_run_id,
+          yielded_run_ordinal,
+          token_prefix,
+          baseline_run_ids_json,
+          baseline_user_message_ids_json,
+          created_at
+        FROM pending_fork_yields
+        ORDER BY created_at ASC
+      `.pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Failed to load pending fork yields for startup recovery", {
+                cause,
+              }).pipe(Effect.as([] as ReadonlyArray<PendingForkYieldRow>)),
+        ),
+      );
+
+      for (const row of rows) {
+        const yieldMessageId = MessageId.make(row.yield_message_id);
+        if (activeYieldMessageIds.has(yieldMessageId)) {
+          continue;
+        }
+        const sourceThreadId = ThreadId.make(row.source_thread_id);
+        const yieldedRun = {
+          id: RunId.make(row.yielded_run_id),
+          ordinal: PositiveInt.make(Math.max(1, Math.trunc(row.yielded_run_ordinal))),
+        };
+        const tokenPrefix = parseTokenPrefix(row.token_prefix);
+        const baselineRunIds = parseJsonStringSet(row.baseline_run_ids_json);
+        const baselineUserMessageIds = parseJsonStringSet(row.baseline_user_message_ids_json);
+
+        yield* yieldLocks.withLock(
+          sourceThreadId,
+          Effect.gen(function* () {
+            if (activeYieldMessageIds.has(yieldMessageId)) {
+              return;
+            }
+            const latest = yield* orchestrator
+              .getThreadRecords(sourceThreadId, ["runs", "messages", "providerTurns"])
+              .pipe(Effect.orElseSucceed(() => undefined));
+            if (latest !== undefined) {
+              const alreadyContinued = hasContinueMessageAfterYield({
+                messages: latest.messages,
+                yieldMessageId,
+                baselineUserMessageIds,
+              });
+              if (alreadyContinued) {
+                yield* Effect.logInfo(
+                  "Skipping startup recovery continue; continue message already exists after yield",
+                  {
+                    sourceThreadId,
+                    yieldedRunId: yieldedRun.id,
+                    yieldMessageId,
+                  },
+                );
+              } else {
+                const outcome = yield* maybeSendContinueToParent({
+                  sourceThreadId,
+                  yieldedRun,
+                  yieldMessageId,
+                  baselineRunIds,
+                  baselineUserMessageIds,
+                  tokenPrefix,
+                  dispatchStrategy: "steer_or_queue",
+                });
+                yield* Effect.logInfo("Processed pending fork yield during startup recovery", {
+                  sourceThreadId,
+                  yieldedRunId: yieldedRun.id,
+                  yieldMessageId,
+                  resumedMainThread: outcome.resumedMainThread,
+                  continueSkippedReason: outcome.continueSkippedReason,
+                });
+              }
+            }
+            yield* deletePendingYield(yieldMessageId);
+          }),
+        );
+      }
+    },
+  );
+
+  if (Option.isSome(sqlClient)) {
+    yield* forkParked(
+      recoverPendingForkYields().pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Failed to recover pending fork yields on startup", { cause }),
+        ),
+      ),
+    );
+  }
 
   const executeForkAndOptionalStart = Effect.fn(
     "SideChatCacheForkService.executeForkAndOptionalStart",
@@ -1944,175 +2382,194 @@ const make = Effect.gen(function* () {
         const driverLabel = driver ?? "thread";
         const yieldTimeoutMs =
           input.yieldTimeoutMs ?? configOverride?.yieldTimeoutMs ?? DEFAULT_BUSY_YIELD_TIMEOUT_MS;
-        const yieldOutcome = yield* steerParentAndWaitForYield({
-          sourceThreadId: input.threadId,
-          initialRecords: records,
-          initialActiveRun: activeRun,
-          tokenPrefix: "cache-fork",
-          yieldTimeoutMs,
-          steerRetryDelayMs: config.steerRetryDelayMs,
-          maxSteerStartRetries: config.maxSteerStartRetries,
-          acceptWaitingOnYield: true,
-        });
+        let activeResumer: PostYieldResumer | null = null;
 
-        switch (yieldOutcome.kind) {
-          case "waiting_settled": {
-            if (yieldOutcome.waited.timedOut) {
-              return yield* new CachePreservingForkError({
-                code: "yield_timeout",
-                sourceThreadId: input.threadId,
-                targetThreadId,
-                message: `Timed out after ${yieldTimeoutMs}ms waiting for ${driverLabel} run ${yieldOutcome.settledRun.id} to settle before fork.`,
+        return yield* Effect.gen(function* () {
+          const yieldOutcome = yield* steerParentAndWaitForYield({
+            sourceThreadId: input.threadId,
+            initialRecords: records,
+            initialActiveRun: activeRun,
+            tokenPrefix: "cache-fork",
+            yieldTimeoutMs,
+            steerRetryDelayMs: config.steerRetryDelayMs,
+            maxSteerStartRetries: config.maxSteerStartRetries,
+            acceptWaitingOnYield: true,
+            onResumerReady: (resumer) => {
+              activeResumer = resumer;
+            },
+          });
+
+          switch (yieldOutcome.kind) {
+            case "waiting_settled": {
+              if (yieldOutcome.waited.timedOut) {
+                return yield* new CachePreservingForkError({
+                  code: "yield_timeout",
+                  sourceThreadId: input.threadId,
+                  targetThreadId,
+                  message: `Timed out after ${yieldTimeoutMs}ms waiting for ${driverLabel} run ${yieldOutcome.settledRun.id} to settle before fork.`,
+                });
+              }
+              if (yieldOutcome.waited.deleted) {
+                return yield* new CachePreservingForkError({
+                  code: "source_deleted",
+                  sourceThreadId: input.threadId,
+                  targetThreadId,
+                  message: `Source thread ${input.threadId} has been deleted.`,
+                });
+              }
+              const settledRecords = yield* loadSourceStateOrFail(input.threadId);
+              return yield* finishDirect({
+                sourceRecords: settledRecords,
+                sourcePoint: input.sourcePoint ?? {
+                  type: "run",
+                  runId: yieldOutcome.settledRun.id,
+                },
+                canonicalRun: yieldOutcome.settledRun,
+                strategy: "idle_direct",
+                sourceWasBusy: false,
               });
             }
-            if (yieldOutcome.waited.deleted) {
+            case "became_idle": {
+              const latestAfterIdle = latestForkableRun(yieldOutcome.records.runs);
+              return yield* finishDirect({
+                sourceRecords: yieldOutcome.records,
+                sourcePoint: defaultIdleSourcePoint(latestAfterIdle),
+                canonicalRun: latestAfterIdle,
+                strategy: "idle_direct",
+                sourceWasBusy: false,
+              });
+            }
+            case "source_deleted":
               return yield* new CachePreservingForkError({
                 code: "source_deleted",
                 sourceThreadId: input.threadId,
                 targetThreadId,
                 message: `Source thread ${input.threadId} has been deleted.`,
               });
-            }
-            const settledRecords = yield* loadSourceStateOrFail(input.threadId);
-            return yield* finishDirect({
-              sourceRecords: settledRecords,
-              sourcePoint: input.sourcePoint ?? { type: "run", runId: yieldOutcome.settledRun.id },
-              canonicalRun: yieldOutcome.settledRun,
-              strategy: "idle_direct",
-              sourceWasBusy: false,
-            });
-          }
-          case "became_idle": {
-            const latestAfterIdle = latestForkableRun(yieldOutcome.records.runs);
-            return yield* finishDirect({
-              sourceRecords: yieldOutcome.records,
-              sourcePoint: defaultIdleSourcePoint(latestAfterIdle),
-              canonicalRun: latestAfterIdle,
-              strategy: "idle_direct",
-              sourceWasBusy: false,
-            });
-          }
-          case "source_deleted":
-            return yield* new CachePreservingForkError({
-              code: "source_deleted",
-              sourceThreadId: input.threadId,
-              targetThreadId,
-              message: `Source thread ${input.threadId} has been deleted.`,
-            });
-          case "steer_failed":
-            return yield* new CachePreservingForkError({
-              code: "yield_failed",
-              sourceThreadId: input.threadId,
-              targetThreadId,
-              message: `Could not steer busy ${driverLabel} thread ${input.threadId} to yield: ${errorMessage(Cause.squash(yieldOutcome.cause))}`,
-              cause: yieldOutcome.cause,
-            });
-          case "never_steerable":
-            return yield* new CachePreservingForkError({
-              code: "yield_timeout",
-              sourceThreadId: input.threadId,
-              targetThreadId,
-              message: `Busy ${driverLabel} run ${yieldOutcome.activeRun.id} never became steerable before yield retry limit.`,
-            });
-          case "timed_out": {
-            yield* Effect.logWarning("Timed out waiting for active turn to yield for fork", {
-              sourceThreadId: input.threadId,
-              driver,
-              activeRunId: yieldOutcome.activeRun.id,
-              yieldTimeoutMs,
-              fallbackOnYieldTimeout: input.fallbackOnYieldTimeout === true,
-            });
-            if (input.fallbackOnYieldTimeout === true) {
-              const latestRecords = yield* loadSourceStateOrFail(input.threadId);
-              const fallbackSourceRun = latestForkableRun(latestRecords.runs);
-              return yield* finishDirect({
-                sourceRecords: latestRecords,
-                sourcePoint:
-                  input.sourcePoint ??
-                  (fallbackSourceRun === undefined
-                    ? { type: "latest_stable" }
-                    : { type: "run", runId: fallbackSourceRun.id }),
-                canonicalRun: fallbackSourceRun,
-                strategy: yieldResultStrategy(driver, "timeout_fallback"),
-                sourceWasBusy: true,
-                continueSkippedReason: "yield_not_completed",
-              });
-            }
-            return yield* new CachePreservingForkError({
-              code: "yield_timeout",
-              sourceThreadId: input.threadId,
-              targetThreadId,
-              message: `Timed out after ${yieldTimeoutMs}ms waiting for ${driverLabel} thread ${input.threadId} (run ${yieldOutcome.activeRun.id}) to yield before fork.`,
-            });
-          }
-          case "interrupted":
-            return yield* new CachePreservingForkError({
-              code: "yield_interrupted",
-              sourceThreadId: input.threadId,
-              targetThreadId,
-              message: `${driverLabel} run ${yieldOutcome.settledRun.id} was ${yieldOutcome.settledRun.status} while yielding for fork; aborting fork and skipping continue.`,
-            });
-          case "failed_status":
-            return yield* new CachePreservingForkError({
-              code: "yield_failed",
-              sourceThreadId: input.threadId,
-              targetThreadId,
-              message: `${driverLabel} run ${yieldOutcome.settledRun.id} ended with status "${yieldOutcome.settledRun.status}" while yielding for fork; skipping continue.`,
-            });
-          case "yielded": {
-            const { settledRun, yieldMessageId, baselineUserMessageIds } = yieldOutcome;
-            const resumer = makePostYieldResumer({
-              sourceThreadId: input.threadId,
-              yieldedRun: settledRun,
-              yieldMessageId,
-              baselineUserMessageIds,
-              tokenPrefix: "cache-fork",
-            });
-
-            return yield* Effect.gen(function* () {
-              const preferredAccount = yield* resolvePreferredAccount(input.threadId);
-              const settledRecords = yield* loadSourceStateOrFail(input.threadId);
-              const settledTurn = providerTurnForRun(settledRecords, settledRun);
-
-              // Fork before resuming parent so `sourceBusy` stays false at the idle turn boundary.
-              const forkResult = yield* executeForkAndOptionalStart({
-                input,
-                sourceThread: settledRecords.thread,
-                targetThreadId,
-                forkKind,
-                driver,
-                preferredAccount,
-                sourcePoint: input.sourcePoint ?? { type: "run", runId: settledRun.id },
-                parentContextTokens: parentContextTokensFromTurn(settledTurn),
-                canonicalSourcePoint: { threadId: input.threadId, runId: settledRun.id },
-              });
-
-              yield* resumer.ensureResumeIfStillNeeded;
-              const resumeResult = resumer.getResumeResult();
-
-              return {
+            case "steer_failed":
+              return yield* new CachePreservingForkError({
+                code: "yield_failed",
                 sourceThreadId: input.threadId,
                 targetThreadId,
-                transferId: forkResult.transferId,
-                forkKind,
-                driver,
-                strategy: yieldResultStrategy(
+                message: `Could not steer busy ${driverLabel} thread ${input.threadId} to yield: ${errorMessage(Cause.squash(yieldOutcome.cause))}`,
+                cause: yieldOutcome.cause,
+              });
+            case "never_steerable":
+              return yield* new CachePreservingForkError({
+                code: "yield_timeout",
+                sourceThreadId: input.threadId,
+                targetThreadId,
+                message: `Busy ${driverLabel} run ${yieldOutcome.activeRun.id} never became steerable before yield retry limit.`,
+              });
+            case "timed_out": {
+              const { resumer } = yieldOutcome;
+              return yield* Effect.gen(function* () {
+                yield* Effect.logWarning("Timed out waiting for active turn to yield for fork", {
+                  sourceThreadId: input.threadId,
                   driver,
-                  resumeResult.resumedMainThread ? "continue" : "override",
-                ),
-                sourceWasBusy: true,
-                preferredAccount,
-                yieldedRunId: settledRun.id,
-                resumedMainThread: resumeResult.resumedMainThread,
-                continueSkippedReason: resumeResult.continueSkippedReason,
-                initialRunId: forkResult.initialRunId,
-                ...(forkResult.initialRunStatus === undefined
-                  ? {}
-                  : { initialRunStatus: forkResult.initialRunStatus }),
-              };
-            }).pipe(Effect.ensuring(resumer.ensureResumeIfStillNeeded));
+                  activeRunId: yieldOutcome.activeRun.id,
+                  yieldTimeoutMs,
+                  fallbackOnYieldTimeout: input.fallbackOnYieldTimeout === true,
+                });
+                if (input.fallbackOnYieldTimeout === true) {
+                  const latestRecords = yield* loadSourceStateOrFail(input.threadId);
+                  const fallbackSourceRun = latestForkableRun(latestRecords.runs);
+                  const fallbackResult = yield* finishDirect({
+                    sourceRecords: latestRecords,
+                    sourcePoint:
+                      input.sourcePoint ??
+                      (fallbackSourceRun === undefined
+                        ? { type: "latest_stable" }
+                        : { type: "run", runId: fallbackSourceRun.id }),
+                    canonicalRun: fallbackSourceRun,
+                    strategy: yieldResultStrategy(driver, "timeout_fallback"),
+                    sourceWasBusy: true,
+                    continueSkippedReason: "yield_not_completed",
+                  });
+                  yield* resumer.ensureResumeIfStillNeeded;
+                  const resumeResult = resumer.getResumeResult();
+                  return {
+                    ...fallbackResult,
+                    resumedMainThread: resumeResult.resumedMainThread,
+                    continueSkippedReason: resumeResult.continueSkippedReason,
+                  };
+                }
+                return yield* new CachePreservingForkError({
+                  code: "yield_timeout",
+                  sourceThreadId: input.threadId,
+                  targetThreadId,
+                  message: `Timed out after ${yieldTimeoutMs}ms waiting for ${driverLabel} thread ${input.threadId} (run ${yieldOutcome.activeRun.id}) to yield before fork.`,
+                });
+              }).pipe(Effect.ensuring(resumer.ensureResumeIfStillNeeded));
+            }
+            case "interrupted":
+              return yield* new CachePreservingForkError({
+                code: "yield_interrupted",
+                sourceThreadId: input.threadId,
+                targetThreadId,
+                message: `${driverLabel} run ${yieldOutcome.settledRun.id} was ${yieldOutcome.settledRun.status} while yielding for fork; aborting fork and skipping continue.`,
+              });
+            case "failed_status":
+              return yield* new CachePreservingForkError({
+                code: "yield_failed",
+                sourceThreadId: input.threadId,
+                targetThreadId,
+                message: `${driverLabel} run ${yieldOutcome.settledRun.id} ended with status "${yieldOutcome.settledRun.status}" while yielding for fork; skipping continue.`,
+              });
+            case "yielded": {
+              const { settledRun, resumer } = yieldOutcome;
+
+              return yield* Effect.gen(function* () {
+                const preferredAccount = yield* resolvePreferredAccount(input.threadId);
+                const settledRecords = yield* loadSourceStateOrFail(input.threadId);
+                const settledTurn = providerTurnForRun(settledRecords, settledRun);
+
+                // Fork before resuming parent so `sourceBusy` stays false at the idle turn boundary.
+                const forkResult = yield* executeForkAndOptionalStart({
+                  input,
+                  sourceThread: settledRecords.thread,
+                  targetThreadId,
+                  forkKind,
+                  driver,
+                  preferredAccount,
+                  sourcePoint: input.sourcePoint ?? { type: "run", runId: settledRun.id },
+                  parentContextTokens: parentContextTokensFromTurn(settledTurn),
+                  canonicalSourcePoint: { threadId: input.threadId, runId: settledRun.id },
+                });
+
+                yield* resumer.ensureResumeIfStillNeeded;
+                const resumeResult = resumer.getResumeResult();
+
+                return {
+                  sourceThreadId: input.threadId,
+                  targetThreadId,
+                  transferId: forkResult.transferId,
+                  forkKind,
+                  driver,
+                  strategy: yieldResultStrategy(
+                    driver,
+                    resumeResult.resumedMainThread ? "continue" : "override",
+                  ),
+                  sourceWasBusy: true,
+                  preferredAccount,
+                  yieldedRunId: settledRun.id,
+                  resumedMainThread: resumeResult.resumedMainThread,
+                  continueSkippedReason: resumeResult.continueSkippedReason,
+                  initialRunId: forkResult.initialRunId,
+                  ...(forkResult.initialRunStatus === undefined
+                    ? {}
+                    : { initialRunStatus: forkResult.initialRunStatus }),
+                };
+              }).pipe(Effect.ensuring(resumer.ensureResumeIfStillNeeded));
+            }
           }
-        }
+        }).pipe(
+          Effect.ensuring(
+            Effect.suspend(() =>
+              activeResumer === null ? Effect.void : activeResumer.ensureResumeIfStillNeeded,
+            ),
+          ),
+        );
       }),
     );
   });
@@ -2580,145 +3037,176 @@ const make = Effect.gen(function* () {
               })),
             );
 
-          const yieldOutcome = yield* steerParentAndWaitForYield({
-            sourceThreadId: need.sourceThreadId,
-            initialRecords: sourceRecords,
-            initialActiveRun: need.activeRun,
-            tokenPrefix: "side-chat-fork",
-            yieldTimeoutMs: config.yieldTimeoutMs,
-            steerRetryDelayMs: config.steerRetryDelayMs,
-            maxSteerStartRetries: config.maxSteerStartRetries,
-            acceptWaitingOnYield: true,
-          });
+          let activeResumer: PostYieldResumer | null = null;
 
-          switch (yieldOutcome.kind) {
-            case "waiting_settled": {
-              const settledRecords = yield* loadSourceStateOrNull(need.sourceThreadId);
-              const reanchorRunId =
-                !yieldOutcome.waited.deleted &&
-                (yieldOutcome.settledRun.status === "completed" ||
-                  yieldOutcome.settledRun.status === "waiting")
-                  ? yieldOutcome.settledRun.id
-                  : null;
-              return yield* finishDirectAffinity(
-                reanchorRunId,
-                settledRecords,
-                "settling_parent_reanchor",
-              );
-            }
-            case "became_idle": {
-              const latestHead = latestExecutedNonRolledBackRun(yieldOutcome.records.runs);
-              const targetInstanceId =
-                need.pendingForkTransfer.sourceProviderInstanceId ??
-                (command.modelSelection ?? yieldOutcome.records.thread.modelSelection).instanceId;
-              const reanchorRunId =
-                latestHead !== undefined &&
-                isReanchorableIdleRun({
-                  run: latestHead,
-                  targetInstanceId,
-                  providerThreads: yieldOutcome.records.providerThreads,
-                  attempts: yieldOutcome.records.attempts,
-                })
-                  ? latestHead.id
-                  : null;
-              return yield* finishDirectAffinity(
-                reanchorRunId,
-                yieldOutcome.records,
-                "direct_affinity_only",
-              );
-            }
-            case "source_deleted":
-              return yield* finishYieldFallback(null, "source_thread_closed");
-            case "steer_failed":
-            case "never_steerable":
-            case "timed_out":
-            case "interrupted":
-            case "failed_status": {
-              yield* Effect.logWarning(
-                "Parent turn did not yield cleanly for side chat; falling back to normal dispatch",
-                {
-                  sourceThreadId: need.sourceThreadId,
-                  targetThreadId: command.threadId,
-                  driver: need.driver,
-                  reason: yieldOutcome.kind,
-                },
-              );
-              const latestSource = yield* loadSourceStateOrNull(need.sourceThreadId);
-              return yield* finishYieldFallback(latestSource, "yield_not_completed");
-            }
-            case "yielded": {
-              const { settledRun, yieldMessageId, baselineUserMessageIds } = yieldOutcome;
-              const resumer = makePostYieldResumer({
-                sourceThreadId: need.sourceThreadId,
-                yieldedRun: settledRun,
-                yieldMessageId,
-                baselineUserMessageIds,
-                tokenPrefix: "side-chat-fork",
-              });
+          return yield* Effect.gen(function* () {
+            const yieldOutcome = yield* steerParentAndWaitForYield({
+              sourceThreadId: need.sourceThreadId,
+              initialRecords: sourceRecords,
+              initialActiveRun: need.activeRun,
+              tokenPrefix: "side-chat-fork",
+              yieldTimeoutMs: config.yieldTimeoutMs,
+              steerRetryDelayMs: config.steerRetryDelayMs,
+              maxSteerStartRetries: config.maxSteerStartRetries,
+              acceptWaitingOnYield: true,
+              onResumerReady: (resumer) => {
+                activeResumer = resumer;
+              },
+            });
 
-              return yield* Effect.gen(function* () {
+            switch (yieldOutcome.kind) {
+              case "waiting_settled": {
                 const settledRecords = yield* loadSourceStateOrNull(need.sourceThreadId);
-                const applied = yield* applySoftAffinityAndDispatch({
-                  targetThreadId: command.threadId,
-                  sourceThreadId: need.sourceThreadId,
-                  pendingForkTransfer: need.pendingForkTransfer,
-                  driver: need.driver,
-                  reanchorRunId: settledRun.id,
-                  parentContextTokensFallback: latestParentContextTokens(
-                    settledRecords,
-                    settledRun.id,
-                  ),
-                  dispatchInner,
-                });
-
-                // Wait for native session/fork bind before resuming parent so sourceBusy stays false.
-                const nativeRunId = plannedNativeForkRunId(applied.dispatch);
-                let waitedForNativeBind = false;
-                let nativeBindTimedOut = false;
-                if (nativeRunId !== null) {
-                  waitedForNativeBind = true;
-                  const bindResult = yield* waitForSideChatNativeForkBind({
+                const reanchorRunId =
+                  !yieldOutcome.waited.deleted &&
+                  (yieldOutcome.settledRun.status === "completed" ||
+                    yieldOutcome.settledRun.status === "waiting")
+                    ? yieldOutcome.settledRun.id
+                    : null;
+                return yield* finishDirectAffinity(
+                  reanchorRunId,
+                  settledRecords,
+                  "settling_parent_reanchor",
+                );
+              }
+              case "became_idle": {
+                const latestHead = latestExecutedNonRolledBackRun(yieldOutcome.records.runs);
+                const targetInstanceId =
+                  need.pendingForkTransfer.sourceProviderInstanceId ??
+                  (command.modelSelection ?? yieldOutcome.records.thread.modelSelection).instanceId;
+                const reanchorRunId =
+                  latestHead !== undefined &&
+                  isReanchorableIdleRun({
+                    run: latestHead,
+                    targetInstanceId,
+                    providerThreads: yieldOutcome.records.providerThreads,
+                    attempts: yieldOutcome.records.attempts,
+                  })
+                    ? latestHead.id
+                    : null;
+                return yield* finishDirectAffinity(
+                  reanchorRunId,
+                  yieldOutcome.records,
+                  "direct_affinity_only",
+                );
+              }
+              case "source_deleted":
+                return yield* finishYieldFallback(null, "source_thread_closed");
+              case "timed_out": {
+                const { resumer } = yieldOutcome;
+                return yield* Effect.gen(function* () {
+                  yield* Effect.logWarning(
+                    "Parent turn timed out while yielding for side chat; falling back to normal dispatch and resuming parent",
+                    {
+                      sourceThreadId: need.sourceThreadId,
+                      targetThreadId: command.threadId,
+                      driver: need.driver,
+                      activeRunId: yieldOutcome.activeRun.id,
+                    },
+                  );
+                  const latestSource = yield* loadSourceStateOrNull(need.sourceThreadId);
+                  const fallbackOutcome = yield* finishYieldFallback(
+                    latestSource,
+                    "yield_not_completed",
+                  );
+                  yield* resumer.ensureResumeIfStillNeeded;
+                  const resumeResult = resumer.getResumeResult();
+                  return {
+                    ...fallbackOutcome,
+                    resumedMainThread: resumeResult.resumedMainThread,
+                    continueSkippedReason: resumeResult.continueSkippedReason,
+                  };
+                }).pipe(Effect.ensuring(resumer.ensureResumeIfStillNeeded));
+              }
+              case "steer_failed":
+              case "never_steerable":
+              case "interrupted":
+              case "failed_status": {
+                yield* Effect.logWarning(
+                  "Parent turn did not yield cleanly for side chat; falling back to normal dispatch",
+                  {
+                    sourceThreadId: need.sourceThreadId,
                     targetThreadId: command.threadId,
-                    runId: nativeRunId,
-                    afterSequence: applied.sequenceBeforeDispatch,
-                    timeoutMs: config.nativeBindTimeoutMs,
+                    driver: need.driver,
+                    reason: yieldOutcome.kind,
+                  },
+                );
+                const latestSource = yield* loadSourceStateOrNull(need.sourceThreadId);
+                return yield* finishYieldFallback(latestSource, "yield_not_completed");
+              }
+              case "yielded": {
+                const { settledRun, resumer } = yieldOutcome;
+
+                return yield* Effect.gen(function* () {
+                  const settledRecords = yield* loadSourceStateOrNull(need.sourceThreadId);
+                  const applied = yield* applySoftAffinityAndDispatch({
+                    targetThreadId: command.threadId,
+                    sourceThreadId: need.sourceThreadId,
+                    pendingForkTransfer: need.pendingForkTransfer,
+                    driver: need.driver,
+                    reanchorRunId: settledRun.id,
+                    parentContextTokensFallback: latestParentContextTokens(
+                      settledRecords,
+                      settledRun.id,
+                    ),
+                    dispatchInner,
                   });
-                  nativeBindTimedOut = bindResult.timedOut;
-                  if (nativeBindTimedOut) {
-                    yield* Effect.logWarning(
-                      "Timed out waiting for side chat native session/fork bind before resuming parent",
-                      {
-                        sourceThreadId: need.sourceThreadId,
-                        targetThreadId: command.threadId,
-                        sideChatRunId: nativeRunId,
-                        nativeBindTimeoutMs: config.nativeBindTimeoutMs,
-                      },
-                    );
+
+                  // Wait for native session/fork bind before resuming parent so sourceBusy stays false.
+                  const nativeRunId = plannedNativeForkRunId(applied.dispatch);
+                  let waitedForNativeBind = false;
+                  let nativeBindTimedOut = false;
+                  if (nativeRunId !== null) {
+                    waitedForNativeBind = true;
+                    const bindResult = yield* waitForSideChatNativeForkBind({
+                      targetThreadId: command.threadId,
+                      runId: nativeRunId,
+                      afterSequence: applied.sequenceBeforeDispatch,
+                      timeoutMs: config.nativeBindTimeoutMs,
+                    });
+                    nativeBindTimedOut = bindResult.timedOut;
+                    if (nativeBindTimedOut) {
+                      yield* Effect.logWarning(
+                        "Timed out waiting for side chat native session/fork bind before resuming parent",
+                        {
+                          sourceThreadId: need.sourceThreadId,
+                          targetThreadId: command.threadId,
+                          sideChatRunId: nativeRunId,
+                          nativeBindTimeoutMs: config.nativeBindTimeoutMs,
+                        },
+                      );
+                    }
                   }
-                }
 
-                yield* resumer.ensureResumeIfStillNeeded;
-                const resumeResult = resumer.getResumeResult();
+                  yield* resumer.ensureResumeIfStillNeeded;
+                  const resumeResult = resumer.getResumeResult();
 
-                return {
-                  dispatch: applied.dispatch,
-                  strategy: sideChatYieldStrategy(
-                    need.driver,
-                    resumeResult.resumedMainThread ? "continue" : "override",
-                  ),
-                  skipReason: null,
-                  sourceThreadId: need.sourceThreadId,
-                  preferredAccount: applied.preferredAccount,
-                  reanchoredSourceRunId: applied.reanchoredSourceRunId,
-                  yieldedRunId: settledRun.id,
-                  waitedForNativeBind,
-                  nativeBindTimedOut,
-                  resumedMainThread: resumeResult.resumedMainThread,
-                  continueSkippedReason: resumeResult.continueSkippedReason,
-                };
-              }).pipe(Effect.ensuring(resumer.ensureResumeIfStillNeeded));
+                  return {
+                    dispatch: applied.dispatch,
+                    strategy: sideChatYieldStrategy(
+                      need.driver,
+                      resumeResult.resumedMainThread ? "continue" : "override",
+                    ),
+                    skipReason: null,
+                    sourceThreadId: need.sourceThreadId,
+                    preferredAccount: applied.preferredAccount,
+                    reanchoredSourceRunId: applied.reanchoredSourceRunId,
+                    yieldedRunId: settledRun.id,
+                    waitedForNativeBind,
+                    nativeBindTimedOut,
+                    resumedMainThread: resumeResult.resumedMainThread,
+                    continueSkippedReason: resumeResult.continueSkippedReason,
+                  };
+                }).pipe(Effect.ensuring(resumer.ensureResumeIfStillNeeded));
+              }
             }
-          }
+          }).pipe(
+            Effect.ensuring(
+              Effect.suspend(() =>
+                activeResumer === null ? Effect.void : activeResumer.ensureResumeIfStillNeeded,
+              ),
+            ),
+          );
         }),
       );
     });

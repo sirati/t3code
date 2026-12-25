@@ -2202,4 +2202,121 @@ describe("sidebar custom views: pinMode, groupMode, and bulk hide", () => {
     await expect.element(searchInput).toHaveValue("");
     await expect.element(screen.getByText("Oldest Done")).toBeVisible();
   });
+
+  it("renders Secret (never Input) for secret requests and moves both secret and input to the top of the mailbox queue", async () => {
+    using stack = new DisposableStack();
+    stack.defer(() => {
+      __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+      __resetLocalThreadViewsFallbackForTests();
+      vi.mocked(useNowMinute).mockReset();
+      vi.mocked(useProjects).mockReset();
+      vi.mocked(useQuietThreadShells).mockReset();
+      vi.mocked(useThreadRouteTarget).mockReset();
+    });
+
+    const proj = project("mailbox-secret");
+    const olderDone = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("mb-done"),
+      title: "Older Done",
+      createdAt: "2026-04-10T07:00:00.000Z",
+      updatedAt: "2026-04-10T09:00:00.000Z",
+      lastVisitedAt: "2026-04-10T08:00:00.000Z",
+      runtime: null,
+      latestRun: {
+        runId: RunId.make("run-done"),
+        status: "completed",
+        requestedAt: "2026-04-10T08:30:00.000Z",
+        startedAt: "2026-04-10T08:31:00.000Z",
+        completedAt: "2026-04-10T09:00:00.000Z",
+        assistantMessageId: null,
+      },
+    });
+    const askingInput = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("mb-input"),
+      title: "Question Thread",
+      createdAt: "2026-04-10T07:00:00.000Z",
+      updatedAt: "2026-04-10T11:02:00.000Z",
+      hasPendingUserInput: true,
+      pendingUserInputAt: "2026-04-10T11:02:00.000Z",
+    });
+    const askingSecret = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("mb-secret"),
+      title: "Secret Thread",
+      createdAt: "2026-04-10T07:00:00.000Z",
+      updatedAt: "2026-04-10T11:05:00.000Z",
+      hasPendingUserInput: true,
+      hasPendingSecret: true,
+      pendingUserInputAt: "2026-04-10T11:05:00.000Z",
+      pendingSecretAt: "2026-04-10T11:05:00.000Z",
+    });
+    const threads = [olderDone, askingSecret, askingInput];
+    const doneKey = scopedThreadKey(scopeThreadRef(olderDone.environmentId, olderDone.id));
+    const inputKey = scopedThreadKey(scopeThreadRef(askingInput.environmentId, askingInput.id));
+    const secretKey = scopedThreadKey(scopeThreadRef(askingSecret.environmentId, askingSecret.id));
+
+    const mailboxView = customView({ id: "view-mb-secret", name: "Mailbox", mode: "mailbox" });
+    writeLocalThreadViewsFallback({
+      threadViews: [mailboxView],
+      mailboxQueueDeferrals: [],
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      activeThreadViewId: "view-mb-secret",
+      sidebarWorkingShelfEnabled: true,
+    });
+
+    vi.mocked(useNowMinute).mockReturnValue("2026-04-10T12:00");
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue(threads);
+    vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([proj.environmentId]));
+    vi.mocked(readEnvironmentServerConfigLoaded).mockReturnValue(true);
+
+    const root = createRootRoute({
+      component: () => (
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      ),
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({ getParentRoute: () => root, path: "/" }),
+        createRoute({ getParentRoute: () => root, path: "/$environmentId/$threadId" }),
+      ]),
+      history: createMemoryHistory({ initialEntries: [`/${proj.environmentId}/${olderDone.id}`] }),
+      disableGlobalCatchBoundary: true,
+    });
+
+    await using screen = await render(
+      <I18nProvider>
+        <RouterProvider router={router} />
+      </I18nProvider>,
+      { router: false },
+    );
+
+    await expect.element(screen.getByText("Secret Thread")).toBeVisible();
+    const renderedKeys = Array.from(
+      screen.container.querySelectorAll<HTMLElement>("[data-sidebar-row]"),
+    )
+      .map((element) => element.dataset.sidebarRow)
+      .filter((key) => key !== undefined && !key.startsWith("shelf:"));
+    expect(renderedKeys).toEqual([inputKey, secretKey, doneKey]);
+
+    const secretRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${secretKey}"]`,
+    )!;
+    expect(secretRow.textContent).toContain("Secret");
+    expect(secretRow.textContent).not.toContain("Input");
+
+    const inputRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${inputKey}"]`,
+    )!;
+    expect(inputRow.textContent).toContain("Input");
+  });
 });

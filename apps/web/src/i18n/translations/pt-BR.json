@@ -3612,6 +3612,7 @@
   ],
   "f5655e9e3559a718": "Trabalhando",
   "8f87dd57633cf866": "Precisa de aprovação",
+  "3bb3c3d5825fa17a": "Precisa de segredo",
   "775c4a4f12684201": "Precisa da sua resposta",
   "0a85b907cb9dc873": "Concluído",
   "7648cd8201317d85": "Falhou",
@@ -3802,7 +3803,7 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], "h"],
   "82e06f1c9780e8ed": [["days"], "d"],
-  "758efd84eae21704": [
+  "da4c77933469ba56": [
     [
       "kind",
       "select",
@@ -3814,7 +3815,8 @@
             {
               "approval": "O subagente precisa de aprovação",
               "input": "O subagente precisa de uma resposta",
-              "other": "O subagente precisa de você"
+              "other": "O subagente precisa de você",
+              "secret": "O subagente precisa de um segredo"
             }
           ]
         ],
@@ -3825,14 +3827,15 @@
             {
               "approval": "O chat paralelo precisa de aprovação",
               "input": "O chat paralelo precisa de uma resposta",
-              "other": "O chat paralelo precisa de você"
+              "other": "O chat paralelo precisa de você",
+              "secret": "O chat paralelo precisa de um segredo"
             }
           ]
         ]
       }
     ]
   ],
-  "7aeb4495850c05f1": [
+  "fa556dd02300cae7": [
     [
       "kind",
       "select",
@@ -3844,7 +3847,8 @@
             {
               "approval": [["count"], " threads precisam de aprovação"],
               "input": [["count"], " threads precisam de uma resposta"],
-              "other": [["count"], " threads precisam de você"]
+              "other": [["count"], " threads precisam de você"],
+              "secret": [["count"], " threads precisam de um segredo"]
             }
           ]
         ],
@@ -3855,7 +3859,8 @@
             {
               "approval": [["count"], " chats paralelos precisam de aprovação"],
               "input": [["count"], " chats paralelos precisam de uma resposta"],
-              "other": [["count"], " chats paralelos precisam de você"]
+              "other": [["count"], " chats paralelos precisam de você"],
+              "secret": [["count"], " chats paralelos precisam de um segredo"]
             }
           ]
         ],
@@ -3866,7 +3871,8 @@
             {
               "approval": [["count"], " subagentes precisam de aprovação"],
               "input": [["count"], " subagentes precisam de uma resposta"],
-              "other": [["count"], " subagentes precisam de você"]
+              "other": [["count"], " subagentes precisam de você"],
+              "secret": [["count"], " subagentes precisam de um segredo"]
             }
           ]
         ]
@@ -7816,6 +7822,7 @@
   "e00d3a5841d2ccdc": "Faça uma pergunta paralela enquanto esta thread continua trabalhando.",
   "39727ba5f67a4a40": ["Thread em ", ["label"]],
   "f95dc5670367329e": "precisa de aprovação",
+  "79b6844df5fa8ef0": "precisa de segredo",
   "89d8a5ccb300286d": "precisa de resposta",
   "d619870e078d6648": "em execução",
   "b89d7e6572690055": "Abrir uma superfície",
@@ -7948,6 +7955,7 @@
   "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
   "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Aprovação pendente",
+  "a60ffc8b207cd701": "Aguardando segredo",
   "1fa6718f54a57470": "Aguardando resposta",
   "058666c8064ee0d4": "Pedido de convidado",
   "81637e5d81ca080e": "Conectando",
@@ -8116,6 +8124,7 @@
   "9e383abf5d2617a2": "Could not allow request",
   "6da3ba658cab60dc": "Could not disallow request",
   "957f597e50409e51": "Thread concluída",
+  "c48b9620cac2f1b7": "Segredo necessário",
   "641b628eee739c41": "Aprovação necessária",
   "a4620bf76d66be52": "Allow",
   "3850a6ef2611d486": "Disallow",
@@ -10761,6 +10770,7 @@
   "7fd704ecd22e0262": "Falha ao limpar o objetivo.",
   "ec4a8e73f4673cde": "Dispensar aviso de mudança de branch",
   "c186a804cc67f057": "Abrir aprovação",
+  "edf39dbbbbdea018": "Abrir segredo",
   "f7a70ef48552c98f": "Abrir pergunta",
   "9ac6bebc42b426de": "Retomar",
   "426354e32729bb5a": "Limpar",
@@ -18295,7 +18305,7 @@
       "c": "Mais informações"
     }
   ],
-  "b98758fde5f1896b": "Alertas do sistema quando uma thread termina, falha ou precisa de uma resposta ou aprovação. Vale para este dispositivo enquanto o T3 Code está aberto.",
+  "82b017dc68eb9865": "Alertas do sistema quando uma thread termina, falha ou precisa de um segredo ou aprovação. Vale para este dispositivo enquanto o T3 Code está aberto.",
   "8f3543ce0f2efc8f": "As notificações exigem um navegador compatível via HTTPS ou o app desktop. A opção só som continua disponível.",
   "ef17f1556922239b": "As notificações não estão disponíveis neste navegador. A opção só som continua disponível.",
   "9ee6f063bf6f5ed6": "Permita notificações nas configurações do navegador ou do sistema e escolha esta opção novamente. A opção só som continua disponível.",
@@ -19902,8 +19912,8 @@
   "7c0512387c3a42ea": "Estável",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Mais recente",
-  "80a5a5cada75eaa6": "Aprovações, perguntas e falhas. Turnos concluídos ficam em silêncio.",
-  "cbf6a6bbc17e75e1": "Mostra um aviso quando outra thread termina, falha ou precisa de uma resposta ou aprovação enquanto o app está em foco.",
+  "66ddde73c98f8b5b": "Aprovações, segredos e falhas. Turnos concluídos ficam em silêncio.",
+  "0c75cfc80c3a6f31": "Mostra um aviso quando outra thread termina, falha ou precisa de um segredo ou aprovação enquanto o app está em foco.",
   "83ca942c7163904f": "Combina repositórios correspondentes entre ambientes.",
   "609da998ca13521e": "Ordem dos projetos no seletor da barra lateral e na paleta de comandos.",
   "b4c541137a76b351": "Agrupa as threads em andamento e em monitoramento em uma seção Trabalhando. Elas voltam ao topo da caixa de entrada quando precisam de você. A barra lateral sem graça do Labs não tem seção Trabalhando.",
@@ -22233,6 +22243,7 @@
   "a64bf8a49e0b84ca": "Trabalhando",
   "9842880493c5d4b3": "Aguardando",
   "4e36ecfa529e06a6": "Aprovação",
+  "a1ab537100fd5734": "Segredo",
   "853f8ef3cf7eddc8": "Resposta",
   "6a2627f2d443b9d1": "Pedido",
   "4e2cda7e59c8b279": "Limitada",
@@ -23393,6 +23404,7 @@
   "d705a8ecb8581a52": "Pergunta a você",
   "59242bf7656eda70": "Pausada",
   "8abb35a2b7c99f0a": "Etapas até agora",
+  "35060ccd7fbb0494": "Precisa de segredo",
   "06e22c4e59d9e3e0": "aguarda sua aprovação",
   "f96ef44f51316f7c": "iniciando",
   "f93922a9de93c2fb": "trabalhando",
@@ -23411,6 +23423,7 @@
   "3d1a88af11cc773c": "aguardou",
   "fd9f4d3d3f64f954": "na fila",
   "eb26df2cde78651e": ["em execução há ", ["duration"]],
+  "9a9d7c945e7e2c30": "precisa de segredo",
   "5cf1711f75abaf49": "Assistir ao vivo",
   "2a1ec0dca9cd50a0": "Transcrição",
   "5c79467a48def53e": "não pode continuar até que a versão do workflow seja registrada novamente",

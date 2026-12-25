@@ -256,7 +256,13 @@ function BackgroundWorkDetailsContent(
       );
       const action = request ? (
         <span className="text-info-foreground group-hover/subagent:underline underline-offset-2">
-          {request.hasPendingApprovals ? <T>Open approval</T> : <T>Open question</T>}
+          {request.hasPendingApprovals ? (
+            <T>Open approval</T>
+          ) : request.hasPendingSecret ? (
+            <T>Open secret</T>
+          ) : (
+            <T>Open question</T>
+          )}
         </span>
       ) : null;
       return { ...row, action };

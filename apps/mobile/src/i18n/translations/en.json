@@ -145,6 +145,7 @@
   "1e214b4c22f50149": "Agent work completed",
   "6b2f7deb47aa1b0f": "Agent status out of date",
   "12e4510bcfeef6b2": "Approval",
+  "412d9915cc66759e": "Secret",
   "7d9704d50fa99df2": "Input",
   "9a26c77caf8469e4": "No active agents",
   "63765670d612e2c0": [
@@ -702,6 +703,7 @@
   "6709f3d2bb833134": "Reconnecting",
   "7ca97056e5a14fad": "Offline",
   "eaea9892f463184a": "Approval",
+  "24a977787dd3ae37": "Secret",
   "6e1d559a3856612e": "Input",
   "9c1bd163f5d267d7": "Request",
   "a7c7e020c4e22e3b": "Setting up",
@@ -2487,7 +2489,7 @@
   "abc04b5094bd38d5": "Show running agents and pending approvals on the Lock Screen and Dynamic Island",
   "1d8d992f311ad550": "Agent activity",
   "4bc673fc6e560b1e": "Device Notifications",
-  "cf478ef4da4e52df": "Approvals, questions and finished work, from every environment on your account",
+  "0b63797c4e206ea0": "Approvals, secrets and finished work, from every environment on your account",
   "e23d70029f516309": "Turn off Live Activity preference",
   "3282ec1a1be28f04": "Live Update Settings",
   "e9d767f444ae7a87": "Couldn't open Settings",
@@ -8016,6 +8018,7 @@
   ],
   "f5655e9e3559a718": "Working",
   "8f87dd57633cf866": "Needs approval",
+  "3bb3c3d5825fa17a": "Needs secret",
   "775c4a4f12684201": "Needs your input",
   "7648cd8201317d85": "Failed",
   "cfc3f175863ddf0f": "Stopped",
@@ -8196,7 +8199,7 @@
   "8d962e28492f3fd6": [["minutes"], "m"],
   "410d2dafa1c24692": [["hours"], "h"],
   "82e06f1c9780e8ed": [["days"], "d"],
-  "758efd84eae21704": [
+  "da4c77933469ba56": [
     [
       "kind",
       "select",
@@ -8208,7 +8211,8 @@
             {
               "approval": "Subagent needs approval",
               "input": "Subagent needs input",
-              "other": "Subagent needs you"
+              "other": "Subagent needs you",
+              "secret": "Subagent needs secret"
             }
           ]
         ],
@@ -8219,14 +8223,15 @@
             {
               "approval": "Side chat needs approval",
               "input": "Side chat needs input",
-              "other": "Side chat needs you"
+              "other": "Side chat needs you",
+              "secret": "Side chat needs secret"
             }
           ]
         ]
       }
     ]
   ],
-  "7aeb4495850c05f1": [
+  "fa556dd02300cae7": [
     [
       "kind",
       "select",
@@ -8238,7 +8243,8 @@
             {
               "approval": [["count"], " threads need approval"],
               "input": [["count"], " threads need input"],
-              "other": [["count"], " threads need you"]
+              "other": [["count"], " threads need you"],
+              "secret": [["count"], " threads need secret"]
             }
           ]
         ],
@@ -8249,7 +8255,8 @@
             {
               "approval": [["count"], " side chats need approval"],
               "input": [["count"], " side chats need input"],
-              "other": [["count"], " side chats need you"]
+              "other": [["count"], " side chats need you"],
+              "secret": [["count"], " side chats need secret"]
             }
           ]
         ],
@@ -8260,7 +8267,8 @@
             {
               "approval": [["count"], " subagents need approval"],
               "input": [["count"], " subagents need input"],
-              "other": [["count"], " subagents need you"]
+              "other": [["count"], " subagents need you"],
+              "secret": [["count"], " subagents need secret"]
             }
           ]
         ]
@@ -11180,6 +11188,7 @@
   "25d449961765212f": "Failed to read notification permissions.",
   "e2609c7786505d7f": "Failed to request notification permissions.",
   "6a23e2b2e563f467": "Agent alerts",
+  "c48b9620cac2f1b7": "Secret needed",
   "35e12960e0e466ce": "Could not create Agent City",
   "90c409c436c51b40": "Failed to launch Agent City.",
   "72be2cabaf5294be": "No active Agent Cities",
@@ -13001,6 +13010,7 @@
   "9a471246c0b75e69": "Subagents",
   "9aea90dd2673afd1": "Resize command output",
   "a97a2bca7216d622": "Open approval",
+  "a6be6438300524a5": "Open secret",
   "820ab9da43259b4a": "Open question",
   "c3ae82e703d6e80b": "Nothing running in the background.",
   "67fcf7c0cfe9aba4": "Usage limits unavailable",
@@ -13047,6 +13057,7 @@
   "a1af3dde46a1f1f9": "Force stop the agent",
   "53fefcb6e5f1ac2f": "It has not answered Stop. Force stop ends the turn and kills the agent's processes, unless other working threads share them.",
   "00a81a460be9ba18": ["Open approval from ", ["title"]],
+  "752cc590300999e5": ["Open secret from ", ["title"]],
   "dbfac68a98ec122a": ["Open question from ", ["title"]],
   "3f4ff0cbfbaa6f2b": "Resume goal",
   "38333eaa6421616f": "Clear goal",
@@ -13204,6 +13215,7 @@
   "7e1628e78b2e4870": "Options",
   "33b3a991b631fde5": ["Open side chat ", ["title"]],
   "fb66d39aaa1fec32": ["Open side chat ", ["title"], ", needs approval"],
+  "485f36675aac6af5": ["Open side chat ", ["title"], ", needs secret"],
   "3ed6c4abd72e6b31": ["Open side chat ", ["title"], ", needs input"],
   "0393de22f4c75ab3": "Side chats",
   "7f2677966de2725a": [["label"], " workflow, ", ["status"]],
@@ -14668,7 +14680,7 @@
   "308d0f4d21435be5": [["target"], " is not online in T3 Code."],
   "8b02d3cdb4d6ac64": "Start T3 Code there, then reconnect to link without a pairing code.",
   "652e3e4292197762": "Only when a thread needs you",
-  "c484a6192b725afd": "Approvals, questions and failures. Finished turns stay quiet.",
+  "c9528d65ccbcd973": "Approvals, secrets and failures. Finished turns stay quiet.",
   "733b1f24386eec96": "Couldn't update notifications",
   "4c4d9a8e710982ea": [
     "Your choice is saved, but this device could not reach ",

@@ -704,6 +704,10 @@
       "types": "./src/state/threadAlertKinds.ts",
       "default": "./src/state/threadAlertKinds.ts"
     },
+    "./state/secret-notifications": {
+      "types": "./src/state/secretNotifications.ts",
+      "default": "./src/state/secretNotifications.ts"
+    },
     "./state/thread-visits": {
       "types": "./src/state/threadVisits.ts",
       "default": "./src/state/threadVisits.ts"

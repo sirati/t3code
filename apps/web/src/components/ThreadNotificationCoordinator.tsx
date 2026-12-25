@@ -29,6 +29,7 @@ import { AsyncResult, type AtomRegistry } from "effect/reactivity";
 import {
   CircleAlertIcon,
   CircleCheckIcon,
+  KeyRoundIcon,
   MessageCircleQuestionIcon,
   ShieldQuestionIcon,
 } from "lucide-react";
@@ -110,6 +111,43 @@ interface WatchedEnvironment {
   previous: Map<ThreadId, NotificationState>;
   reconnecting: boolean;
   readonly gate: ReturnType<typeof createThreadNotificationGate<ThreadId>>;
+}
+
+function resolveLocalSubagentSecretRequestId(
+  parentThreadId: ThreadId,
+  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+): RuntimeRequestId | null {
+  const childrenByParent = new Map<ThreadId, OrchestrationV2ThreadShell[]>();
+  for (const candidate of threads) {
+    const parentId = candidate.lineage.parentThreadId;
+    if (
+      parentId === null ||
+      (candidate.lineage.relationshipToParent !== "subagent" && candidate.lineage.sideChat !== true)
+    ) {
+      continue;
+    }
+    const list = childrenByParent.get(parentId);
+    if (list) list.push(candidate);
+    else childrenByParent.set(parentId, [candidate]);
+  }
+  const seen = new Set<ThreadId>([parentThreadId]);
+  const queue: ThreadId[] = [parentThreadId];
+  let latest: { readonly id: RuntimeRequestId; readonly createdAtMs: number } | null = null;
+  for (const current of queue) {
+    for (const child of childrenByParent.get(current) ?? []) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      queue.push(child.id);
+      const pending = child.pendingRuntimeRequest;
+      if (pending?.kind === "user_input" && pending.secret === true) {
+        const createdAtMs = pending.createdAt.epochMilliseconds;
+        if (latest === null || createdAtMs >= latest.createdAtMs) {
+          latest = { id: pending.id, createdAtMs };
+        }
+      }
+    }
+  }
+  return latest?.id ?? null;
 }
 
 /**
@@ -496,13 +534,15 @@ export function startThreadNotifications(
         ? m(msg("Thread completed"))
         : status === "approval"
           ? m(msg("Approval needed"))
-          : status === "limited"
-            ? m(msg("Usage limit reached"))
-            : status === "failed"
-              ? m(msg("Thread failed"))
-              : status === "request"
-                ? m(msg("Guest request"))
-                : m(msg("Input needed"));
+          : status === "secret"
+            ? m(msg("Secret needed"))
+            : status === "limited"
+              ? m(msg("Usage limit reached"))
+              : status === "failed"
+                ? m(msg("Thread failed"))
+                : status === "request"
+                  ? m(msg("Guest request"))
+                  : m(msg("Input needed"));
     if (hasNotificationSound(mode)) {
       void playNotificationSound(kind, () =>
         hasNotificationSound(getClientSettings().notificationMode),
@@ -556,6 +596,8 @@ export function startThreadNotifications(
               <CircleCheckIcon aria-hidden className="size-4 text-success-foreground" />
             ) : status === "approval" ? (
               <ShieldQuestionIcon aria-hidden className="size-4 text-warning-foreground" />
+            ) : status === "secret" ? (
+              <KeyRoundIcon aria-hidden className="size-4 text-warning-foreground" />
             ) : status === "limited" ? (
               <CircleAlertIcon aria-hidden className="size-4 text-warning-foreground" />
             ) : status === "failed" ? (
@@ -661,13 +703,16 @@ export function startThreadNotifications(
       let status = resolveThreadListStatus(thread);
       if (status === "ready" && thread.latestRun?.status === "failed") status = "failed";
       const needsAttention =
-        status === "input" ||
+        status === "secret" ||
         status === "action" ||
         status === "request" ||
         status === "approval" ||
         status === "failed" ||
         status === "limited";
-      const requestId = needsAttention ? resolveBackgroundThreadRequest(thread).requestId : null;
+      const backgroundRequest = needsAttention ? resolveBackgroundThreadRequest(thread) : null;
+      const requestId =
+        backgroundRequest?.requestId ??
+        (status === "secret" ? resolveLocalSubagentSecretRequestId(thread.id, threads) : null);
       // Queued messages become the latest run while a request stays pending, so a request
       // with an id is keyed by that id alone and announces once.
       const attention = !needsAttention

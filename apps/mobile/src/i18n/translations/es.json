@@ -149,6 +149,7 @@
   "1e214b4c22f50149": "El trabajo del agente terminó",
   "6b2f7deb47aa1b0f": "Estado del agente desactualizado",
   "12e4510bcfeef6b2": "Aprobación",
+  "412d9915cc66759e": "Secreto",
   "7d9704d50fa99df2": "Respuesta",
   "9a26c77caf8469e4": "No hay agentes activos",
   "63765670d612e2c0": [
@@ -711,6 +712,7 @@
   "6709f3d2bb833134": "Reconectando",
   "7ca97056e5a14fad": "Sin conexión",
   "eaea9892f463184a": "Aprobación",
+  "24a977787dd3ae37": "Secreto",
   "6e1d559a3856612e": "Respuesta",
   "9c1bd163f5d267d7": "Solicitud",
   "a7c7e020c4e22e3b": "Preparando",
@@ -2517,7 +2519,7 @@
   "abc04b5094bd38d5": "Mostrar agentes en ejecución y aprobaciones pendientes en la pantalla de bloqueo y Dynamic Island",
   "1d8d992f311ad550": "Actividad de agentes",
   "4bc673fc6e560b1e": "Notificaciones del dispositivo",
-  "cf478ef4da4e52df": "Aprobaciones, preguntas y trabajo terminado de todos los entornos de tu cuenta",
+  "0b63797c4e206ea0": "Aprobaciones, secretos y trabajo terminado de todos los entornos de tu cuenta",
   "e23d70029f516309": "Desactivar la preferencia de Actividad en directo",
   "3282ec1a1be28f04": "Ajustes de actualizaciones en directo",
   "e9d767f444ae7a87": "No se pudo abrir Ajustes",
@@ -8167,6 +8169,7 @@
   ],
   "f5655e9e3559a718": "Trabajando",
   "8f87dd57633cf866": "Necesita aprobación",
+  "3bb3c3d5825fa17a": "Necesita secreto",
   "775c4a4f12684201": "Necesita tu respuesta",
   "7648cd8201317d85": "Falló",
   "cfc3f175863ddf0f": "Detenido",
@@ -8347,7 +8350,7 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], " h"],
   "82e06f1c9780e8ed": [["days"], " d"],
-  "758efd84eae21704": [
+  "da4c77933469ba56": [
     [
       "kind",
       "select",
@@ -8359,7 +8362,8 @@
             {
               "approval": "El subagente necesita aprobación",
               "input": "El subagente necesita una respuesta",
-              "other": "El subagente te necesita"
+              "other": "El subagente te necesita",
+              "secret": "El subagente necesita un secreto"
             }
           ]
         ],
@@ -8370,14 +8374,15 @@
             {
               "approval": "El chat lateral necesita aprobación",
               "input": "El chat lateral necesita una respuesta",
-              "other": "El chat lateral te necesita"
+              "other": "El chat lateral te necesita",
+              "secret": "El chat lateral necesita un secreto"
             }
           ]
         ]
       }
     ]
   ],
-  "7aeb4495850c05f1": [
+  "fa556dd02300cae7": [
     [
       "kind",
       "select",
@@ -8389,7 +8394,8 @@
             {
               "approval": [["count"], " hilos necesitan aprobación"],
               "input": [["count"], " hilos necesitan una respuesta"],
-              "other": [["count"], " hilos te necesitan"]
+              "other": [["count"], " hilos te necesitan"],
+              "secret": [["count"], " hilos necesitan un secreto"]
             }
           ]
         ],
@@ -8400,7 +8406,8 @@
             {
               "approval": [["count"], " chats laterales necesitan aprobación"],
               "input": [["count"], " chats laterales necesitan una respuesta"],
-              "other": [["count"], " chats laterales te necesitan"]
+              "other": [["count"], " chats laterales te necesitan"],
+              "secret": [["count"], " chats laterales necesitan un secreto"]
             }
           ]
         ],
@@ -8411,7 +8418,8 @@
             {
               "approval": [["count"], " subagentes necesitan aprobación"],
               "input": [["count"], " subagentes necesitan una respuesta"],
-              "other": [["count"], " subagentes te necesitan"]
+              "other": [["count"], " subagentes te necesitan"],
+              "secret": [["count"], " subagentes necesitan un secreto"]
             }
           ]
         ]
@@ -11382,6 +11390,7 @@
   "25d449961765212f": "No se pudieron leer los permisos de notificaciones.",
   "e2609c7786505d7f": "No se pudieron solicitar los permisos de notificaciones.",
   "6a23e2b2e563f467": "Alertas de agentes",
+  "c48b9620cac2f1b7": "Se necesita un secreto",
   "35e12960e0e466ce": "Could not create Agent City",
   "90c409c436c51b40": "Failed to launch Agent City.",
   "72be2cabaf5294be": "No active Agent Cities",
@@ -13219,6 +13228,7 @@
   "9a471246c0b75e69": "Subagentes",
   "9aea90dd2673afd1": "Ajustar la altura de la salida del comando",
   "a97a2bca7216d622": "Abrir aprobación",
+  "a6be6438300524a5": "Abrir secreto",
   "820ab9da43259b4a": "Abrir pregunta",
   "c3ae82e703d6e80b": "No hay nada ejecutándose en segundo plano.",
   "67fcf7c0cfe9aba4": "Límites de uso no disponibles",
@@ -13265,6 +13275,7 @@
   "a1af3dde46a1f1f9": "Forzar la detención del agente",
   "53fefcb6e5f1ac2f": "No ha respondido a Detener. Forzar la detención termina el turno y mata los procesos del agente, salvo que otros hilos en curso los compartan.",
   "00a81a460be9ba18": ["Abrir la aprobación de ", ["title"]],
+  "752cc590300999e5": ["Abrir el secreto de ", ["title"]],
   "dbfac68a98ec122a": ["Abrir la pregunta de ", ["title"]],
   "3f4ff0cbfbaa6f2b": "Reanudar objetivo",
   "38333eaa6421616f": "Borrar objetivo",
@@ -13422,6 +13433,7 @@
   "7e1628e78b2e4870": "Opciones",
   "33b3a991b631fde5": ["Abrir el chat lateral ", ["title"]],
   "fb66d39aaa1fec32": ["Abrir el chat lateral ", ["title"], ", necesita aprobación"],
+  "485f36675aac6af5": ["Abrir el chat lateral ", ["title"], ", necesita un secreto"],
   "3ed6c4abd72e6b31": ["Abrir el chat lateral ", ["title"], ", necesita una respuesta"],
   "0393de22f4c75ab3": "Chats laterales",
   "7f2677966de2725a": ["Flujo de trabajo ", ["label"], ", ", ["status"]],
@@ -14911,7 +14923,7 @@
   "308d0f4d21435be5": [["target"], " no está en línea en T3 Code."],
   "8b02d3cdb4d6ac64": "Inicia T3 Code allí y vuelve a conectar para vincular sin un código de emparejamiento.",
   "652e3e4292197762": "Solo cuando un hilo te necesita",
-  "c484a6192b725afd": "Aprobaciones, preguntas y fallos. Los turnos terminados no avisan.",
+  "c9528d65ccbcd973": "Aprobaciones, secretos y fallos. Los turnos terminados no avisan.",
   "733b1f24386eec96": "No se pudieron actualizar las notificaciones",
   "4c4d9a8e710982ea": [
     "Tu elección está guardada, pero este dispositivo no pudo conectar con ",

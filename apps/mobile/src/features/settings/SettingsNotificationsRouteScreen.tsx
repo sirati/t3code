@@ -597,7 +597,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
           <SettingsSwitchRow
             icon="person.badge.clock"
             label={gt`Only when a thread needs you`}
-            subtitle={gt`Approvals, questions and failures. Finished turns stay quiet.`}
+            subtitle={gt`Approvals, secrets and failures. Finished turns stay quiet.`}
             disabled={
               !agentAwarenessPlatform.supported ||
               !agentAwarenessPushAvailable ||

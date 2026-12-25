@@ -4278,6 +4278,7 @@
   ],
   "f5655e9e3559a718": "W toku",
   "8f87dd57633cf866": "Wymaga zatwierdzenia",
+  "3bb3c3d5825fa17a": "Wymaga sekretu",
   "775c4a4f12684201": "Wymaga Twojej odpowiedzi",
   "0a85b907cb9dc873": "Gotowe",
   "7648cd8201317d85": "Niepowodzenie",
@@ -4486,7 +4487,7 @@
   "8d962e28492f3fd6": [["minutes"], "m"],
   "410d2dafa1c24692": [["hours"], "h"],
   "82e06f1c9780e8ed": [["days"], "d"],
-  "758efd84eae21704": [
+  "da4c77933469ba56": [
     [
       "kind",
       "select",
@@ -4498,7 +4499,8 @@
             {
               "approval": "Subagent wymaga zatwierdzenia",
               "input": "Subagent wymaga odpowiedzi",
-              "other": "Subagent potrzebuje Ciebie"
+              "other": "Subagent potrzebuje Ciebie",
+              "secret": "Subagent wymaga sekretu"
             }
           ]
         ],
@@ -4509,14 +4511,15 @@
             {
               "approval": "Czat boczny wymaga zatwierdzenia",
               "input": "Czat boczny wymaga odpowiedzi",
-              "other": "Czat boczny potrzebuje Ciebie"
+              "other": "Czat boczny potrzebuje Ciebie",
+              "secret": "Czat boczny wymaga sekretu"
             }
           ]
         ]
       }
     ]
   ],
-  "7aeb4495850c05f1": [
+  "fa556dd02300cae7": [
     [
       "kind",
       "select",
@@ -4528,7 +4531,8 @@
             {
               "approval": [["count"], " wątki wymagają zatwierdzenia"],
               "input": [["count"], " wątki wymagają odpowiedzi"],
-              "other": [["count"], " wątki potrzebują Ciebie"]
+              "other": [["count"], " wątki potrzebują Ciebie"],
+              "secret": [["count"], " wątki wymagają sekretu"]
             }
           ]
         ],
@@ -4539,7 +4543,8 @@
             {
               "approval": [["count"], " czaty boczne wymagają zatwierdzenia"],
               "input": [["count"], " czaty boczne wymagają odpowiedzi"],
-              "other": [["count"], " czaty boczne potrzebują Ciebie"]
+              "other": [["count"], " czaty boczne potrzebują Ciebie"],
+              "secret": [["count"], " czaty boczne wymagają sekretu"]
             }
           ]
         ],
@@ -4550,7 +4555,8 @@
             {
               "approval": [["count"], " subagenty wymagają zatwierdzenia"],
               "input": [["count"], " subagenty wymagają odpowiedzi"],
-              "other": [["count"], " subagenty potrzebują Ciebie"]
+              "other": [["count"], " subagenty potrzebują Ciebie"],
+              "secret": [["count"], " subagenty wymagają sekretu"]
             }
           ]
         ]
@@ -8586,6 +8592,7 @@
   "e00d3a5841d2ccdc": "Zadaj poboczne pytanie, podczas gdy ten wątek dalej pracuje.",
   "39727ba5f67a4a40": ["Wątek na ", ["label"]],
   "f95dc5670367329e": "wymaga zatwierdzenia",
+  "79b6844df5fa8ef0": "wymaga sekretu",
   "89d8a5ccb300286d": "wymaga danych wejściowych",
   "d619870e078d6648": "uruchomiony",
   "b89d7e6572690055": "Otwórz powierzchnię",
@@ -8718,6 +8725,7 @@
   "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
   "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Oczekuje na zatwierdzenie",
+  "a60ffc8b207cd701": "Oczekuje na sekret",
   "1fa6718f54a57470": "Oczekuje na dane",
   "058666c8064ee0d4": "Prośba gościa",
   "81637e5d81ca080e": "Łączenie",
@@ -8892,6 +8900,7 @@
   "9e383abf5d2617a2": "Could not allow request",
   "6da3ba658cab60dc": "Could not disallow request",
   "957f597e50409e51": "Wątek ukończony",
+  "c48b9620cac2f1b7": "Wymagany sekret",
   "641b628eee739c41": "Wymagane zatwierdzenie",
   "a4620bf76d66be52": "Allow",
   "3850a6ef2611d486": "Disallow",
@@ -11744,6 +11753,7 @@
   "7fd704ecd22e0262": "Nie udało się wyczyścić celu.",
   "ec4a8e73f4673cde": "Zamknij powiadomienie o zmianie gałęzi",
   "c186a804cc67f057": "Otwórz zatwierdzenie",
+  "edf39dbbbbdea018": "Otwórz sekret",
   "f7a70ef48552c98f": "Otwórz pytanie",
   "9ac6bebc42b426de": "Wznów",
   "426354e32729bb5a": "Wyczyść",
@@ -19727,7 +19737,7 @@
       "c": "Więcej informacji"
     }
   ],
-  "b98758fde5f1896b": "Alerty systemowe, gdy wątek się zakończy, zakończy się niepowodzeniem albo wymaga danych lub zatwierdzenia. Dotyczy tego urządzenia, gdy T3 Code jest otwarty.",
+  "82b017dc68eb9865": "Alerty systemowe, gdy wątek się zakończy, zakończy się niepowodzeniem albo wymaga sekretu lub zatwierdzenia. Dotyczy tego urządzenia, gdy T3 Code jest otwarty.",
   "8f3543ce0f2efc8f": "Powiadomienia wymagają obsługiwanej przeglądarki przez HTTPS lub aplikacji pulpitowej. Sam dźwięk nadal jest dostępny.",
   "ef17f1556922239b": "Powiadomienia są niedostępne w tej przeglądarce. Sam dźwięk nadal jest dostępny.",
   "9ee6f063bf6f5ed6": "Zezwól na powiadomienia w ustawieniach przeglądarki lub systemu, a potem wybierz tę opcję ponownie. Sam dźwięk nadal jest dostępny.",
@@ -21357,8 +21367,8 @@
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Najnowsza",
-  "80a5a5cada75eaa6": "Zatwierdzenia, pytania i niepowodzenia. Zakończone tury nie wysyłają powiadomień.",
-  "cbf6a6bbc17e75e1": "Pokazuj powiadomienie, gdy inny wątek kończy się, kończy się niepowodzeniem lub wymaga danych wejściowych lub zatwierdzenia, gdy ta aplikacja ma fokus.",
+  "66ddde73c98f8b5b": "Zatwierdzenia, sekrety i niepowodzenia. Zakończone tury nie wysyłają powiadomień.",
+  "0c75cfc80c3a6f31": "Pokazuj powiadomienie, gdy inny wątek kończy się, kończy się niepowodzeniem lub wymaga sekretu albo zatwierdzenia, gdy ta aplikacja ma fokus.",
   "83ca942c7163904f": "Łącz pasujące repozytoria między środowiskami.",
   "609da998ca13521e": "Kolejność projektów w selektorze projektów na pasku bocznym i palecie poleceń.",
   "b4c541137a76b351": "Zwiń wątki robocze i monitorowane do sekcji roboczej. Wracają na górę skrzynki odbiorczej, gdy potrzebują Cię. Nudny pasek boczny w Laboratorium nie ma sekcji roboczej.",
@@ -23821,6 +23831,7 @@
   "a64bf8a49e0b84ca": "Pracuje",
   "9842880493c5d4b3": "Czeka",
   "4e36ecfa529e06a6": "Zatwierdzenie",
+  "a1ab537100fd5734": "Sekret",
   "853f8ef3cf7eddc8": "Wejście",
   "6a2627f2d443b9d1": "Żądanie",
   "4e2cda7e59c8b279": "Ograniczone",
@@ -25061,6 +25072,7 @@
   "d705a8ecb8581a52": "Pyta Cię",
   "59242bf7656eda70": "Wstrzymane",
   "8abb35a2b7c99f0a": "Kroki do tej pory",
+  "35060ccd7fbb0494": "Wymaga sekretu",
   "06e22c4e59d9e3e0": "czeka na Twoje zatwierdzenie",
   "f96ef44f51316f7c": "startuje",
   "f93922a9de93c2fb": "pracuje",
@@ -25079,6 +25091,7 @@
   "3d1a88af11cc773c": "czekało",
   "fd9f4d3d3f64f954": "w kolejce",
   "eb26df2cde78651e": ["działa od ", ["duration"]],
+  "9a9d7c945e7e2c30": "wymaga sekretu",
   "5cf1711f75abaf49": "Oglądaj na żywo",
   "2a1ec0dca9cd50a0": "Transkrypt",
   "5c79467a48def53e": "nie może kontynuować, dopóki jego wersja workflowu nie zostanie ponownie zarejestrowana",

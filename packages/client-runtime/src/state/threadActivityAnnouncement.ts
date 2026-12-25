@@ -3,12 +3,13 @@ import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
-export type ThreadActivityStatus = "working" | "approval" | "input" | "idle";
+export type ThreadActivityStatus = "working" | "approval" | "secret" | "input" | "idle";
 
 /** Background threads say these too, so a status sounds the same wherever it's heard. */
 export const THREAD_STATUS_TEXT = {
   working: msg("Working"),
   approval: msg("Needs approval"),
+  secret: msg("Needs secret"),
   input: msg("Needs your input"),
   done: msg("Done"),
   failed: msg("Failed"),
@@ -146,13 +147,17 @@ export function nextThreadAnnouncement(
         ? previous.snapshot.status === "approval" && previous.snapshot.requestId === next.requestId
           ? null
           : resolve(THREAD_STATUS_TEXT.approval)
-        : next.status === "input"
-          ? previous.snapshot.status === "input" && previous.snapshot.requestId === next.requestId
+        : next.status === "secret"
+          ? previous.snapshot.status === "secret" && previous.snapshot.requestId === next.requestId
             ? null
-            : resolve(THREAD_STATUS_TEXT.input)
-          : turnStarted
-            ? resolve(THREAD_STATUS_TEXT.working)
-            : null;
+            : resolve(THREAD_STATUS_TEXT.secret)
+          : next.status === "input"
+            ? previous.snapshot.status === "input" && previous.snapshot.requestId === next.requestId
+              ? null
+              : resolve(THREAD_STATUS_TEXT.input)
+            : turnStarted
+              ? resolve(THREAD_STATUS_TEXT.working)
+              : null;
     return { memory: { ...memory, turnRunId: nextTurnRunId }, announcement };
   }
 

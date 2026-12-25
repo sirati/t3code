@@ -41,13 +41,19 @@ export function AgentActivityWidget(
   type Foreground = Parameters<typeof foregroundStyle>[0];
   const primaryForeground = { type: "hierarchical", style: "primary" } as const;
   const secondaryForeground = { type: "hierarchical", style: "secondary" } as const;
-  const phaseTint = (phase: AgentActivityPhase): Foreground => {
+  const phaseTint = (phase: AgentActivityPhase, status?: string): Foreground => {
     if (monochrome) return primaryForeground;
     switch (phase) {
       case "waiting_for_approval":
         return isLightScheme ? "#d97706" : "#fcd34d";
       case "waiting_for_input":
-        return isLightScheme ? "#4f46e5" : "#a5b4fc";
+        return status === "Secret"
+          ? isLightScheme
+            ? "#d97706"
+            : "#fcd34d"
+          : isLightScheme
+            ? "#4f46e5"
+            : "#a5b4fc";
       case "failed":
         return isLightScheme ? "#dc2626" : "#fca5a5";
       case "completed":
@@ -92,7 +98,7 @@ export function AgentActivityWidget(
             : rows.length > 0
               ? (text?.done ?? "Done")
               : "";
-  const summaryTint = rows[0] ? phaseTint(rows[0].phase) : secondaryForeground;
+  const summaryTint = rows[0] ? phaseTint(rows[0].phase, rows[0].status) : secondaryForeground;
   const emptyMessage = loaded
     ? (props.subtitle ?? text?.noActiveAgents ?? "No active agents")
     : "Open T3 Code to load agent activity";
@@ -136,7 +142,7 @@ export function AgentActivityWidget(
         <Text
           modifiers={[
             font({ weight: "medium", size: 11 }),
-            foregroundStyle(phaseTint(row.phase)),
+            foregroundStyle(phaseTint(row.phase, row.status)),
             lineLimit(1),
           ]}
         >
@@ -161,7 +167,7 @@ export function AgentActivityWidget(
         <Text
           modifiers={[
             font({ weight: "semibold", size: 11 }),
-            foregroundStyle(phaseTint(row.phase)),
+            foregroundStyle(phaseTint(row.phase, row.status)),
             layoutPriority(1),
           ]}
         >

@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { hasPendingSecretRequest } from "@t3tools/client-runtime/state/thread-status";
 import {
   isAtomCommandInterrupted,
   atomCommandFailureMessage,
@@ -1265,6 +1266,7 @@ const selectShellModelInstanceId = (shell: EnvironmentThreadShell | null) =>
 const selectShellModel = (shell: EnvironmentThreadShell | null) =>
   shell === null ? null : shell.modelSelection.model;
 const selectWorkflowAgentLiveStatus = (shell: EnvironmentThreadShell | null) => {
+  if (shell !== null && hasPendingSecretRequest(shell)) return "secret";
   if (shell?.hasPendingUserInput === true) return "input";
   if (shell?.hasPendingApprovals === true) return "approval";
   if (shell?.runtime?.status === "preparing" || shell?.runtime?.status === "starting") {
@@ -1331,11 +1333,13 @@ function WorkflowBeatRow({
   // An agent's own approval or question needs a person as much as the workflow's does.
   const agentAsks =
     beat.kind === "agent" && under
-      ? liveStatus === "input"
-        ? gt({ context: "a workflow step waits on a person's answer" })`Asks you`
-        : liveStatus === "approval"
-          ? gt`waits for your approval`
-          : null
+      ? liveStatus === "secret"
+        ? gt({ context: "a workflow step waits on a secret from a person" })`Needs secret`
+        : liveStatus === "input"
+          ? gt({ context: "a workflow step waits on a person's answer" })`Asks you`
+          : liveStatus === "approval"
+            ? gt`waits for your approval`
+            : null
       : null;
   // A question waits on a person until its step ends, answered or not; the list of open
   // questions drops it a moment before the step reports done.
@@ -1815,13 +1819,15 @@ function WorkflowAgentCard({
   const start = summary.said === null ? null : workflowSaidStart(summary.said, SAID_SHOWN);
   const liveWord = !under
     ? null
-    : liveStatus === "input"
-      ? gt({ context: "a workflow step waits on a person's answer" })`Asks you`
-      : liveStatus === "approval"
-        ? gt`waits for your approval`
-        : liveStatus === "starting"
-          ? gt`starting`
-          : gt`working`;
+    : liveStatus === "secret"
+      ? gt({ context: "a workflow step waits on a secret from a person" })`needs secret`
+      : liveStatus === "input"
+        ? gt({ context: "a workflow step waits on a person's answer" })`Asks you`
+        : liveStatus === "approval"
+          ? gt`waits for your approval`
+          : liveStatus === "starting"
+            ? gt`starting`
+            : gt`working`;
   const sub = [
     modelSlug === null ? null : formatModelSlugName(modelSlug),
     liveWord,

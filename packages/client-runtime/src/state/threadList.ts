@@ -227,6 +227,8 @@ export type PartitionableThread = Pick<
   | "updatedAt"
   | "activeOrderKey"
 > & {
+  readonly hasPendingSecret?: EnvironmentThreadShell["hasPendingSecret"] | undefined;
+  readonly pendingSecretAt?: EnvironmentThreadShell["pendingSecretAt"] | undefined;
   readonly lastVisitedAt?: EnvironmentThreadShell["lastVisitedAt"] | undefined;
   readonly blockedOnThreadWait?: EnvironmentThreadShell["blockedOnThreadWait"] | undefined;
   readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"] | undefined;

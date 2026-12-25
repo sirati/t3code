@@ -11127,6 +11127,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.equal(shell?.pendingRuntimeRequest?.id, "secret:b");
         assert.isTrue(shell?.pendingRuntimeRequest?.blocking);
         assert.isTrue(shell?.pendingRuntimeRequest?.userOnly);
+        assert.isTrue(shell?.pendingRuntimeRequest?.secret);
       }
 
       const requestId = RuntimeRequestId.make(`request:${suffix}:async`);
@@ -11186,7 +11187,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               yield* projectionStore.getThreadProjection(threadId),
             ),
           ]) {
-            assert.equal(shell?.pendingRuntimeRequest?.id, fresh ? requestId : "secret:b");
+            assert.equal(shell?.pendingRuntimeRequest?.id, "secret:b");
+            assert.isTrue(shell?.pendingRuntimeRequest?.secret);
           }
         }
       }
@@ -11222,6 +11224,72 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           [thread?.pendingRuntimeRequest?.userOnly, memoryShell.pendingRuntimeRequest?.userOnly],
           terminal ? [undefined, undefined] : [true, true],
         );
+        assert.deepEqual(
+          [thread?.pendingRuntimeRequest?.secret, memoryShell.pendingRuntimeRequest?.secret],
+          terminal ? [undefined, undefined] : ([true, true] as Array<true | undefined>),
+        );
+      }
+
+      // A waiting link_request does not set secret: true, yields to a waiting secret_request,
+      // and surfaces without secret: true once the secret cards complete.
+      yield* sql`
+        UPDATE orchestration_v2_projection_runs
+        SET status = 'running', payload_json = json_set(payload_json, '$.status', 'running')
+        WHERE run_id = ${runId}
+      `;
+      yield* projectionStore.apply({
+        id: EventId.make(`event:${suffix}:link`),
+        type: "turn-item.updated",
+        threadId,
+        runId,
+        nodeId,
+        driver,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make("link:d"),
+          threadId,
+          runId,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 5,
+          status: "waiting",
+          title: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: DateTime.add(now, { seconds: 10 }),
+          type: "link_request",
+          hint: "Pair laptop",
+          reason: "Link machine",
+          linkStatus: "pending",
+        },
+      });
+      for (const shell of [
+        (yield* projectionStore.getShellSnapshot()).threads.find(
+          (thread) => thread.id === threadId,
+        ),
+        ProjectionStore.threadShellFromProjection(
+          yield* projectionStore.getThreadProjection(threadId),
+        ),
+      ]) {
+        assert.equal(shell?.pendingRuntimeRequest?.id, "secret:b");
+        assert.isTrue(shell?.pendingRuntimeRequest?.secret);
+      }
+      yield* addSecret("secret:a", 2, "completed");
+      yield* addSecret("secret:b", 3, "completed");
+      for (const shell of [
+        (yield* projectionStore.getShellSnapshot()).threads.find(
+          (thread) => thread.id === threadId,
+        ),
+        ProjectionStore.threadShellFromProjection(
+          yield* projectionStore.getThreadProjection(threadId),
+        ),
+      ]) {
+        assert.equal(shell?.pendingRuntimeRequest?.id, "link:d");
+        assert.isTrue(shell?.pendingRuntimeRequest?.userOnly);
+        assert.isUndefined(shell?.pendingRuntimeRequest?.secret);
       }
     }),
   );

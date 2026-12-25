@@ -39,7 +39,12 @@ struct AgentActivityLiveActivity: Widget {
           .widgetURL(model.deepLinkURL)
       } compactTrailing: {
         if model.showCompactGlyph {
-          Image(systemName: AgentPhaseStyle.symbol(model.heroRow?.phase ?? "running"))
+          Image(
+            systemName: AgentPhaseStyle.symbol(
+              model.heroRow?.phase ?? "running",
+              status: model.heroRow?.status
+            )
+          )
             .resizable()
             .aspectRatio(contentMode: .fit)
             .frame(width: 14, height: 14)
@@ -56,12 +61,17 @@ struct AgentActivityLiveActivity: Widget {
         }
       } minimal: {
         if let hero = model.heroRow {
-          Image(systemName: AgentPhaseStyle.symbol(hero.phase))
+          Image(systemName: AgentPhaseStyle.symbol(hero.phase, status: hero.status))
             .resizable()
             .aspectRatio(contentMode: .fit)
             .frame(width: 13, height: 13)
             .foregroundStyle(
-              AgentPhaseStyle.color(hero.phase, colorScheme: .dark, monochrome: false)
+              AgentPhaseStyle.color(
+                hero.phase,
+                status: hero.status,
+                colorScheme: .dark,
+                monochrome: false
+              )
             )
             .widgetURL(model.deepLinkURL)
         } else {
@@ -165,8 +175,11 @@ private struct AgentActivityLiveModel {
 
   var compactTrailingLabel: String {
     if let attentionRow {
-      return attentionRow.phase == "waiting_for_approval"
-        ? (text?.approval ?? "Approval")
+      if attentionRow.phase == "waiting_for_approval" {
+        return text?.approval ?? "Approval"
+      }
+      return attentionRow.status == "Secret"
+        ? (text?.secret ?? "Secret")
         : (text?.input ?? "Input")
     }
     if failedRow != nil {
@@ -178,6 +191,7 @@ private struct AgentActivityLiveModel {
   func tint(for colorScheme: ColorScheme, monochrome: Bool, isLuminanceReduced: Bool = false) -> Color {
     AgentPhaseStyle.color(
       heroRow?.phase,
+      status: heroRow?.status,
       colorScheme: colorScheme,
       monochrome: monochrome,
       isLuminanceReduced: isLuminanceReduced
@@ -185,9 +199,10 @@ private struct AgentActivityLiveModel {
   }
 
   func headerTint(for colorScheme: ColorScheme, monochrome: Bool, isLuminanceReduced: Bool = false) -> Color {
-    let phase = attentionRow?.phase ?? failedRow?.phase ?? heroRow?.phase
+    let row = attentionRow ?? failedRow ?? heroRow
     return AgentPhaseStyle.color(
-      phase,
+      row?.phase,
+      status: row?.status,
       colorScheme: colorScheme,
       monochrome: monochrome,
       isLuminanceReduced: isLuminanceReduced
@@ -340,6 +355,7 @@ private struct AgentActivitySmallBanner: View {
             .foregroundStyle(
               AgentPhaseStyle.color(
                 row.phase,
+                status: row.status,
                 colorScheme: colorScheme,
                 monochrome: monochrome,
                 isLuminanceReduced: isLuminanceReduced
@@ -376,6 +392,7 @@ private struct AgentActivityCompactRow: View {
         .foregroundStyle(
           AgentPhaseStyle.color(
             row.phase,
+            status: row.status,
             colorScheme: colorScheme,
             monochrome: monochrome,
             isLuminanceReduced: isLuminanceReduced

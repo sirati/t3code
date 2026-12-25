@@ -224,7 +224,9 @@ export interface EnvironmentThreadShell {
   readonly latestUserAuthoredMessageAt?: string | null;
   readonly hasPendingApprovals: boolean;
   readonly hasPendingUserInput: boolean;
+  readonly hasPendingSecret?: boolean;
   readonly pendingUserInputAt?: string | null;
+  readonly pendingSecretAt?: string | null;
   readonly pendingSubagentRequest?: PendingSubagentRequest | null;
   /** Guest messages waiting for the owner to send or dismiss. */
   readonly pendingGuestMessageCount?: number;
@@ -331,7 +333,7 @@ export function scopeProject(
   return { ...project, environmentId };
 }
 
-export type PendingSubagentRequest = "approval" | "user_input";
+export type PendingSubagentRequest = "approval" | "secret" | "user_input";
 
 export function presentThreadShell(
   environmentId: EnvironmentId,
@@ -371,6 +373,13 @@ export function presentThreadShell(
       ? iso(thread.pendingRuntimeRequest.createdAt)
       : null,
   );
+  const hasPendingSecret =
+    thread.pendingRuntimeRequest?.kind === "user_input" &&
+    thread.pendingRuntimeRequest.secret === true;
+  const pendingSecretAt =
+    hasPendingSecret && thread.pendingRuntimeRequest !== null
+      ? iso(thread.pendingRuntimeRequest.createdAt)
+      : null;
   const pullRequests = threadPullRequestsOf(thread);
   const branchPullRequest = thread.branchPullRequest ?? null;
   return {
@@ -415,7 +424,9 @@ export function presentThreadShell(
     // Async questions count too, so a thread with any open question leaves Working. So does a
     // wait on work only the user can finish; that has no card, and its own end wakes the agent.
     hasPendingUserInput: thread.pendingRuntimeRequest?.kind === "user_input" || waitsOnUserAction,
+    hasPendingSecret,
     pendingUserInputAt,
+    pendingSecretAt,
     pendingSubagentRequest,
     pendingGuestMessageCount: thread.pendingGuestMessageCount ?? 0,
     hasActionableProposedPlan: thread.hasActionableProposedPlan,

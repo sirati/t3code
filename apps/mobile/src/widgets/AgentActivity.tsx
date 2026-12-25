@@ -55,6 +55,7 @@ export interface AgentActivityText {
   readonly workCompleted: string;
   readonly statusOutOfDate: string;
   readonly approval: string;
+  readonly secret?: string;
   readonly input: string;
   readonly noActiveAgents: string;
   readonly activeAgents: Readonly<Record<string, string>>;
@@ -89,7 +90,7 @@ function AgentActivity(
 
   // iPhone uses dark Live Activity material, macOS light; choose the web palette variant by color scheme.
   const isLightScheme = environment.colorScheme === "light";
-  const phaseTint = (phase: AgentActivityPhase | undefined): Foreground => {
+  const phaseTint = (phase: AgentActivityPhase | undefined, status?: string): Foreground => {
     if (environment.isLuminanceReduced) {
       return secondaryForeground;
     }
@@ -100,7 +101,13 @@ function AgentActivity(
       case "waiting_for_approval":
         return isLightScheme ? "#d97706" : "#fcd34d";
       case "waiting_for_input":
-        return isLightScheme ? "#4f46e5" : "#a5b4fc";
+        return status === "Secret"
+          ? isLightScheme
+            ? "#d97706"
+            : "#fcd34d"
+          : isLightScheme
+            ? "#4f46e5"
+            : "#a5b4fc";
       case "failed":
         return isLightScheme ? "#dc2626" : "#fca5a5";
       case "completed":
@@ -141,11 +148,11 @@ function AgentActivity(
   const attentionRow = attentionRows[0];
   const failedRow = activities.find((row) => row.phase === "failed");
   const heroRow = attentionRow ?? failedRow ?? row0;
-  const tint = phaseTint(heroRow?.phase);
+  const tint = phaseTint(heroRow?.phase, heroRow?.status);
   const headerTint = attentionRow
-    ? phaseTint(attentionRow.phase)
+    ? phaseTint(attentionRow.phase, attentionRow.status)
     : failedRow
-      ? phaseTint(failedRow.phase)
+      ? phaseTint(failedRow.phase, failedRow.status)
       : tint;
 
   const allDone = props.activeCount === 0;
@@ -183,12 +190,12 @@ function AgentActivity(
   const linkModifiers = deepLink ? [widgetURL(deepLink)] : [];
 
   type SFName = NonNullable<ComponentProps<typeof Image>["systemName"]>;
-  const phaseSymbol = (phase: AgentActivityPhase): SFName => {
+  const phaseSymbol = (phase: AgentActivityPhase, status?: string): SFName => {
     switch (phase) {
       case "waiting_for_approval":
         return "exclamationmark.circle.fill";
       case "waiting_for_input":
-        return "questionmark.circle.fill";
+        return status === "Secret" ? "lock.fill" : "questionmark.circle.fill";
       case "failed":
         return "xmark.octagon.fill";
       case "completed":
@@ -238,7 +245,7 @@ function AgentActivity(
       <Text
         modifiers={[
           font({ weight: "semibold", size: 11 }),
-          foregroundStyle(phaseTint(row.phase)),
+          foregroundStyle(phaseTint(row.phase, row.status)),
           layoutPriority(1),
         ]}
       >
@@ -338,7 +345,9 @@ function AgentActivity(
               {row0.threadTitle}
             </Text>
             <Spacer minLength={6} />
-            <Text modifiers={[font({ size: 11 }), foregroundStyle(phaseTint(row0.phase))]}>
+            <Text
+              modifiers={[font({ size: 11 }), foregroundStyle(phaseTint(row0.phase, row0.status))]}
+            >
               {row0.status}
             </Text>
           </HStack>
@@ -357,7 +366,7 @@ function AgentActivity(
           ...linkModifiers,
         ]}
       >
-        {renderGlyph(phaseSymbol(heroRow?.phase ?? "running"), 14, tint)}
+        {renderGlyph(phaseSymbol(heroRow?.phase ?? "running", heroRow?.status), 14, tint)}
       </HStack>
     ) : (
       <Text
@@ -373,8 +382,11 @@ function AgentActivity(
           ? attentionRow.phase === "waiting_for_approval"
             ? // oxlint-disable-next-line t3code/no-untranslated-copy -- fallback for a Live Activity without translated text
               (text?.approval ?? "Approval")
-            : // oxlint-disable-next-line t3code/no-untranslated-copy -- fallback for a Live Activity without translated text
-              (text?.input ?? "Input")
+            : attentionRow.status === "Secret"
+              ? // oxlint-disable-next-line t3code/no-untranslated-copy -- fallback for a Live Activity without translated text
+                (text?.secret ?? "Secret")
+              : // oxlint-disable-next-line t3code/no-untranslated-copy -- fallback for a Live Activity without translated text
+                (text?.input ?? "Input")
           : failedRow
             ? // oxlint-disable-next-line t3code/no-untranslated-copy -- fallback for a Live Activity without translated text
               (text?.failed ?? "Failed")
@@ -382,7 +394,12 @@ function AgentActivity(
       </Text>
     ),
     minimal: heroRow
-      ? renderGlyph(phaseSymbol(heroRow.phase), 13, phaseTint(heroRow.phase), linkModifiers)
+      ? renderGlyph(
+          phaseSymbol(heroRow.phase, heroRow.status),
+          13,
+          phaseTint(heroRow.phase, heroRow.status),
+          linkModifiers,
+        )
       : renderLogo(11, tint, linkModifiers),
     expandedLeading: (
       <HStack spacing={5} alignment="center" modifiers={[padding({ leading: 4, vertical: 4 })]}>

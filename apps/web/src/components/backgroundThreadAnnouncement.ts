@@ -12,11 +12,12 @@ import {
   runOutcomeText,
   THREAD_STATUS_TEXT,
 } from "@t3tools/client-runtime/state/thread-activity-announcement";
+import { hasOwnPendingSecret } from "@t3tools/client-runtime/state/thread-status";
 
 export interface BackgroundThreadSnapshot {
   readonly key: string;
   readonly title: string;
-  readonly request: "approval" | "input" | null;
+  readonly request: "approval" | "secret" | "input" | null;
   /** Null for a subagent's request, which the parent's shell only knows by kind. */
   readonly requestId: string | null;
   readonly runId: RunId | null;
@@ -31,7 +32,7 @@ export interface BackgroundThreadSnapshot {
 export function resolveBackgroundThreadRequest(
   thread: Pick<
     SidebarThreadSummary,
-    "hasPendingApprovals" | "hasPendingUserInput" | "pendingSubagentRequest"
+    "hasPendingApprovals" | "hasPendingSecret" | "hasPendingUserInput" | "pendingSubagentRequest"
   > & {
     readonly source: Pick<SidebarThreadSummary["source"], "pendingRuntimeRequest">;
   },
@@ -39,6 +40,8 @@ export function resolveBackgroundThreadRequest(
   const ownRequestId = thread.source.pendingRuntimeRequest?.id ?? null;
   if (thread.hasPendingApprovals) return { request: "approval", requestId: ownRequestId };
   if (thread.pendingSubagentRequest === "approval") return { request: "approval", requestId: null };
+  if (hasOwnPendingSecret(thread)) return { request: "secret", requestId: ownRequestId };
+  if (thread.pendingSubagentRequest === "secret") return { request: "secret", requestId: null };
   if (thread.hasPendingUserInput) return { request: "input", requestId: ownRequestId };
   if (thread.pendingSubagentRequest === "user_input") return { request: "input", requestId: null };
   return { request: null, requestId: null };

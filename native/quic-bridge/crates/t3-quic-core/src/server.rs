@@ -184,6 +184,67 @@ use crate::transport::{
 
 const BULK_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 
+/// Compute a deterministic BLAKE3 hex digest for the executable at `path`.
+///
+/// Streams file bytes directly into BLAKE3; if reading fails, falls back to hashing the
+/// canonicalized path plus file size and modification timestamp.
+pub fn compute_binary_hash_for_path(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut file) = std::fs::File::open(&canonical).or_else(|_| std::fs::File::open(path)) {
+        let mut hasher = blake3::Hasher::new();
+        if std::io::copy(&mut file, &mut hasher).is_ok() {
+            return hasher.finalize().to_hex().to_string();
+        }
+    }
+    compute_binary_hash_fallback(&canonical)
+}
+
+/// Compute a deterministic binary identity for the currently running executable.
+pub fn current_binary_hash() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        #[cfg(target_os = "linux")]
+        {
+            let canonical = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+            // `/proc/self/exe` still reads the running inode if the binary was unlinked on disk.
+            if let Ok(mut file) = std::fs::File::open(&canonical)
+                .or_else(|_| std::fs::File::open(&exe))
+                .or_else(|_| std::fs::File::open("/proc/self/exe"))
+            {
+                let mut hasher = blake3::Hasher::new();
+                if std::io::copy(&mut file, &mut hasher).is_ok() {
+                    return hasher.finalize().to_hex().to_string();
+                }
+            }
+            return compute_binary_hash_fallback(&canonical);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return compute_binary_hash_for_path(&exe);
+        }
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fallback:unknown-exe:");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+fn compute_binary_hash_fallback(canonical_path: &Path) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fallback:");
+    hasher.update(canonical_path.to_string_lossy().as_bytes());
+    if let Ok(meta) = std::fs::metadata(canonical_path) {
+        hasher.update(b":size=");
+        hasher.update(&meta.len().to_le_bytes());
+        if let Ok(modified) = meta.modified()
+            && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            hasher.update(b":mtime=");
+            hasher.update(&dur.as_nanos().to_le_bytes());
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuicServerReady {
@@ -730,5 +791,34 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "shutdown should wake parked upstream connect promptly"
         );
+    }
+
+    #[test]
+    fn binary_hash_is_deterministic_and_changes_with_binary_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_a = dir.path().join("bridge-a");
+        let bin_b = dir.path().join("bridge-b");
+        std::fs::write(&bin_a, b"binary-payload-v1").unwrap();
+        std::fs::write(&bin_b, b"binary-payload-v2").unwrap();
+
+        let hash_a1 = compute_binary_hash_for_path(&bin_a);
+        let hash_a2 = compute_binary_hash_for_path(&bin_a);
+        let hash_b = compute_binary_hash_for_path(&bin_b);
+
+        assert_eq!(hash_a1.len(), 64);
+        assert_eq!(hash_a1, hash_a2);
+        assert_ne!(hash_a1, hash_b);
+        assert_eq!(hash_a1, blake3::hash(b"binary-payload-v1").to_hex().as_str());
+
+        let missing = dir.path().join("does-not-exist");
+        let fallback_1 = compute_binary_hash_for_path(&missing);
+        let fallback_2 = compute_binary_hash_for_path(&missing);
+        assert_eq!(fallback_1.len(), 64);
+        assert_eq!(fallback_1, fallback_2);
+        assert_ne!(fallback_1, hash_a1);
+
+        let cur = current_binary_hash();
+        assert_eq!(cur.len(), 64);
+        assert_eq!(cur, current_binary_hash());
     }
 }

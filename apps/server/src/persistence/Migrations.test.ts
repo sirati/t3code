@@ -259,6 +259,142 @@ describe("runMigrations", () => {
       assert.deepStrictEqual(JSON.parse(event!.payload_json), JSON.parse(row!.payload_json));
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
+
+  it.effect(
+    "prunes subthread and orphan thread_workspace_state rows in migration 180 while keeping listed threads",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 179 });
+
+        const insertThread = (threadId: string, payloadJson: string) => sql`
+          INSERT INTO orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+            active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json
+          )
+          VALUES (
+            ${threadId}, 'proj-1', ${threadId}, 'codex', 'full-access', 'default',
+            NULL, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', NULL, NULL, ${payloadJson}
+          )
+        `;
+
+        const insertState = (threadId: string, workspaceId: string) => sql`
+          INSERT INTO thread_workspace_state (
+            thread_id, workspace_id, seen_at, last_sent_at, sent_from_workspace_id,
+            settled_at, archived_at, pinned_at, group_json
+          )
+          VALUES (
+            ${threadId}, ${workspaceId}, '2026-12-01T00:00:00.000Z', NULL, NULL,
+            NULL, NULL, NULL, NULL
+          )
+        `;
+
+        yield* insertThread(
+          "t-top",
+          JSON.stringify({
+            lineage: { rootThreadId: "t-top", parentThreadId: null, relationshipToParent: null },
+            delegatedFrom: null,
+          }),
+        );
+        yield* insertThread(
+          "t-fork",
+          JSON.stringify({
+            lineage: {
+              rootThreadId: "t-top",
+              parentThreadId: "t-top",
+              relationshipToParent: "fork",
+            },
+          }),
+        );
+        yield* insertThread("t-malformed", "not valid json");
+        yield* insertThread(
+          "t-subagent",
+          JSON.stringify({
+            lineage: {
+              rootThreadId: "t-top",
+              parentThreadId: "t-top",
+              relationshipToParent: "subagent",
+            },
+          }),
+        );
+        yield* insertThread(
+          "t-sidechat",
+          JSON.stringify({
+            lineage: {
+              rootThreadId: "t-top",
+              parentThreadId: "t-top",
+              relationshipToParent: "fork",
+              sideChat: true,
+            },
+          }),
+        );
+        yield* insertThread(
+          "t-workflow-step",
+          JSON.stringify({
+            lineage: {
+              rootThreadId: "t-top",
+              parentThreadId: "t-top",
+              relationshipToParent: null,
+              workflowStep: true,
+            },
+          }),
+        );
+        yield* insertThread(
+          "t-delegated",
+          JSON.stringify({
+            lineage: {
+              rootThreadId: "t-delegated",
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+            delegatedFrom: { environmentId: "env-remote", threadId: "t-remote-parent" },
+          }),
+        );
+
+        for (const ws of ["default", "default-2", "jolly"]) {
+          yield* insertState("t-top", ws);
+        }
+        yield* insertState("t-fork", "default");
+        yield* insertState("t-fork", "jolly");
+        yield* insertState("t-malformed", "default");
+        for (const prunedId of [
+          "t-subagent",
+          "t-sidechat",
+          "t-workflow-step",
+          "t-delegated",
+          "t-orphan-missing",
+        ]) {
+          yield* insertState(prunedId, "default");
+          yield* insertState(prunedId, "jolly");
+        }
+
+        yield* runMigrations();
+
+        const readRemaining = () =>
+          sql<{ readonly thread_id: string; readonly workspace_id: string }>`
+            SELECT thread_id, workspace_id
+            FROM thread_workspace_state
+            ORDER BY thread_id, workspace_id
+          `;
+
+        const expected = [
+          { thread_id: "t-fork", workspace_id: "default" },
+          { thread_id: "t-fork", workspace_id: "jolly" },
+          { thread_id: "t-malformed", workspace_id: "default" },
+          { thread_id: "t-top", workspace_id: "default" },
+          { thread_id: "t-top", workspace_id: "default-2" },
+          { thread_id: "t-top", workspace_id: "jolly" },
+        ];
+        assert.deepStrictEqual(yield* readRemaining(), expected);
+
+        // Re-running the migration SQL directly must be completely idempotent.
+        const migration180 = (yield* Effect.promise(
+          () => import("./Migrations/180_PruneSubthreadWorkspaceStates.ts"),
+        )).default;
+        yield* migration180;
+        assert.deepStrictEqual(yield* readRemaining(), expected);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });
 
 // The npm launcher reads the highest migration id from these file names.

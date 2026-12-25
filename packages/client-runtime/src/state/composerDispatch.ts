@@ -4,7 +4,7 @@ import {
   parseSideChatCommand,
 } from "@t3tools/shared/composerTrigger";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
-import { msg } from "gt-i18n";
+import { msg, type Msg } from "gt-i18n";
 
 import { parseCodexFeedbackCommand } from "./threadFeedback.ts";
 
@@ -15,6 +15,365 @@ export type ForkLatest = (consumeCommand: () => boolean) => Promise<void>;
 
 export type ComposerDispatchMode = "auto" | "queue" | "steer" | "restart";
 export type ActiveTurnComposerAction = Exclude<ComposerDispatchMode, "auto">;
+export type ComposerFollowUpBehavior = Extract<ActiveTurnComposerAction, "queue" | "steer">;
+
+export type ComposerSendOptionKind = "send_stay" | "steer" | "queue" | "steer_stay" | "queue_stay";
+
+export interface ComposerSendOption {
+  readonly id: string;
+  readonly kind: ComposerSendOptionKind;
+  readonly followUp: ActiveTurnComposerAction | undefined;
+  readonly stayInThread: boolean;
+  readonly isAlternateFollowUp: boolean;
+}
+
+export interface ComposerSendRequest {
+  readonly followUp?: ActiveTurnComposerAction | undefined;
+  readonly stayInThread?: boolean | undefined;
+}
+
+export interface ResolveComposerSendOptionsInput {
+  readonly editingQueuedMessage: boolean;
+  readonly running: boolean;
+  readonly canSteer: boolean;
+  readonly followUpBehavior: ComposerFollowUpBehavior;
+  readonly isMailboxMode: boolean;
+  readonly isMailboxAdvanceEligible: boolean;
+  readonly deliveryDeferred: boolean;
+}
+
+export const COMPOSER_SEND_LONG_PRESS_DURATION_MS = 250;
+export const COMPOSER_SEND_LONG_PRESS_MOVE_SLOP_PX = 10;
+
+export const COMPOSER_SEND_OPTION_LABEL: Record<ComposerSendOptionKind, string | Msg> = {
+  send_stay: msg("Send & stay"),
+  steer: msg({ context: "verb, sends the message into the running turn" })`Steer`,
+  queue: msg({ context: "verb, sends the message after the current turn" })`Queue`,
+  steer_stay: msg("Steer & stay"),
+  queue_stay: msg("Queue & stay"),
+};
+
+export const COMPOSER_SEND_OPTION_SUBTITLE: Record<ComposerSendOptionKind, string | Msg> = {
+  send_stay: msg("Stay in this thread"),
+  steer: msg("Interrupt what the agent is doing"),
+  queue: msg("Run after the current turn"),
+  steer_stay: msg("Interrupt turn and stay in this thread"),
+  queue_stay: msg("Run after turn and stay in this thread"),
+};
+
+/**
+ * Resolves secondary Send options shown in the Telegram-style popup above Send.
+ * Excludes the primary tap action; ordered top-to-bottom so the most common
+ * slide-up target sits at the bottom closest to the Send button.
+ */
+export function resolveComposerSendOptions(
+  input: ResolveComposerSendOptionsInput,
+): ReadonlyArray<ComposerSendOption> {
+  if (input.editingQueuedMessage) return [];
+  const canAdvanceMailbox = input.isMailboxMode && input.isMailboxAdvanceEligible;
+
+  if (!input.running) {
+    if (!canAdvanceMailbox) return [];
+    if (input.deliveryDeferred) {
+      return [
+        {
+          id: "queue-stay",
+          kind: "queue_stay",
+          followUp: undefined,
+          stayInThread: true,
+          isAlternateFollowUp: false,
+        },
+      ];
+    }
+    return [
+      {
+        id: "send-stay",
+        kind: "send_stay",
+        followUp: undefined,
+        stayInThread: true,
+        isAlternateFollowUp: false,
+      },
+    ];
+  }
+
+  if (!input.canSteer) {
+    if (!canAdvanceMailbox) return [];
+    return [
+      {
+        id: "queue-stay",
+        kind: "queue_stay",
+        followUp: "queue",
+        stayInThread: true,
+        isAlternateFollowUp: false,
+      },
+    ];
+  }
+
+  if (input.followUpBehavior === "steer") {
+    if (!canAdvanceMailbox) {
+      return [
+        {
+          id: "queue",
+          kind: "queue",
+          followUp: "queue",
+          stayInThread: false,
+          isAlternateFollowUp: true,
+        },
+      ];
+    }
+    return [
+      {
+        id: "queue-stay",
+        kind: "queue_stay",
+        followUp: "queue",
+        stayInThread: true,
+        isAlternateFollowUp: true,
+      },
+      {
+        id: "queue",
+        kind: "queue",
+        followUp: "queue",
+        stayInThread: false,
+        isAlternateFollowUp: true,
+      },
+      {
+        id: "steer-stay",
+        kind: "steer_stay",
+        followUp: "steer",
+        stayInThread: true,
+        isAlternateFollowUp: false,
+      },
+    ];
+  }
+
+  if (!canAdvanceMailbox) {
+    return [
+      {
+        id: "steer",
+        kind: "steer",
+        followUp: "steer",
+        stayInThread: false,
+        isAlternateFollowUp: true,
+      },
+    ];
+  }
+
+  return [
+    {
+      id: "steer-stay",
+      kind: "steer_stay",
+      followUp: "steer",
+      stayInThread: true,
+      isAlternateFollowUp: true,
+    },
+    {
+      id: "steer",
+      kind: "steer",
+      followUp: "steer",
+      stayInThread: false,
+      isAlternateFollowUp: true,
+    },
+    {
+      id: "queue-stay",
+      kind: "queue_stay",
+      followUp: "queue",
+      stayInThread: true,
+      isAlternateFollowUp: false,
+    },
+  ];
+}
+
+export interface ComposerSendPopupPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface ComposerSendPopupRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface ComposerSendPopupOptionBox {
+  readonly option: ComposerSendOption;
+  readonly rect: ComposerSendPopupRect;
+}
+
+export interface ComposerSendPopupFrame {
+  readonly left: number;
+  readonly bottom: number;
+  readonly width: number;
+  readonly maxHeight: number;
+}
+
+export type ComposerSendPopupReleaseOutcome =
+  | { readonly action: "select"; readonly option: ComposerSendOption }
+  | { readonly action: "keep-open" }
+  | { readonly action: "dismiss" };
+
+const DEFAULT_POPUP_MARGIN = 12;
+const DEFAULT_POPUP_GAP = 8;
+const DEFAULT_HORIZONTAL_SLOP = 28;
+const DEFAULT_VERTICAL_SLOP = 3;
+const DEFAULT_ANCHOR_KEEP_OPEN_SLOP = 14;
+
+function pointInsideRect(
+  point: ComposerSendPopupPoint,
+  rect: ComposerSendPopupRect,
+  slopX: number,
+  slopY: number,
+): boolean {
+  return (
+    rect.width > 0 &&
+    rect.height > 0 &&
+    point.x >= rect.x - slopX &&
+    point.x <= rect.x + rect.width + slopX &&
+    point.y >= rect.y - slopY &&
+    point.y <= rect.y + rect.height + slopY
+  );
+}
+
+function distanceSquaredToRectCenter(
+  point: ComposerSendPopupPoint,
+  rect: ComposerSendPopupRect,
+): number {
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  const dx = point.x - cx;
+  const dy = point.y - cy;
+  return dx * dx + dy * dy;
+}
+
+/**
+ * Computes a viewport-clamped frame directly above and right-aligned to the Send button.
+ */
+export function computeComposerSendPopupFrame(input: {
+  readonly anchor: ComposerSendPopupRect;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly desiredWidth: number;
+  readonly margin?: number;
+  readonly gap?: number;
+  readonly insets?: {
+    readonly top?: number;
+    readonly bottom?: number;
+    readonly left?: number;
+    readonly right?: number;
+  };
+  readonly hinge?: { readonly x: number; readonly width: number } | null;
+}): ComposerSendPopupFrame {
+  const margin = input.margin ?? DEFAULT_POPUP_MARGIN;
+  const gap = input.gap ?? DEFAULT_POPUP_GAP;
+  const safeTop = Math.max(margin, (input.insets?.top ?? 0) + margin);
+  const safeBottom = Math.max(margin, (input.insets?.bottom ?? 0) + margin);
+  const safeLeftInset = Math.max(margin, (input.insets?.left ?? 0) + margin);
+  const safeRightInset = Math.max(margin, (input.insets?.right ?? 0) + margin);
+
+  let regionStart = 0;
+  let regionEnd = input.viewportWidth;
+  if (input.hinge) {
+    const anchorCenterX = input.anchor.x + input.anchor.width / 2;
+    if (anchorCenterX < input.hinge.x) regionEnd = input.hinge.x;
+    else regionStart = input.hinge.x + input.hinge.width;
+  }
+
+  const minLeft = regionStart + (regionStart === 0 ? safeLeftInset : margin);
+  const maxRight = regionEnd - (regionEnd === input.viewportWidth ? safeRightInset : margin);
+  const availableWidth = Math.max(120, maxRight - minLeft);
+  const width = Math.min(input.desiredWidth, availableWidth);
+  const maxLeft = Math.max(minLeft, maxRight - width);
+  const preferredLeft = input.anchor.x + input.anchor.width - width;
+  const left = Math.min(Math.max(preferredLeft, minLeft), maxLeft);
+  const bottom = Math.max(safeBottom, input.viewportHeight - input.anchor.y + gap);
+  const maxHeight = Math.max(120, input.viewportHeight - safeTop - bottom);
+
+  return { left, bottom, width, maxHeight };
+}
+
+/**
+ * Hit-tests a live pointer coordinate against rendered Send popup option rows.
+ * Exact hits win; horizontal swipe slop catches slight thumb drift within a row's vertical band.
+ */
+export function resolveComposerSendPopupHit(
+  point: ComposerSendPopupPoint | null,
+  boxes: ReadonlyArray<ComposerSendPopupOptionBox>,
+  options?: {
+    readonly horizontalSlop?: number;
+    readonly verticalSlop?: number;
+  },
+): ComposerSendOption | null {
+  if (point === null || boxes.length === 0) return null;
+  const horizontalSlop = options?.horizontalSlop ?? DEFAULT_HORIZONTAL_SLOP;
+  const verticalSlop = options?.verticalSlop ?? DEFAULT_VERTICAL_SLOP;
+
+  let exactMatch: ComposerSendPopupOptionBox | null = null;
+  let exactDist = Number.POSITIVE_INFINITY;
+  for (const box of boxes) {
+    if (pointInsideRect(point, box.rect, 0, verticalSlop)) {
+      const dist = distanceSquaredToRectCenter(point, box.rect);
+      if (dist < exactDist) {
+        exactDist = dist;
+        exactMatch = box;
+      }
+    }
+  }
+  if (exactMatch !== null) return exactMatch.option;
+
+  let slopMatch: ComposerSendPopupOptionBox | null = null;
+  let slopDist = Number.POSITIVE_INFINITY;
+  for (const box of boxes) {
+    if (pointInsideRect(point, box.rect, horizontalSlop, verticalSlop)) {
+      const dist = distanceSquaredToRectCenter(point, box.rect);
+      if (dist < slopDist) {
+        slopDist = dist;
+        slopMatch = box;
+      }
+    }
+  }
+  return slopMatch?.option ?? null;
+}
+
+/**
+ * Resolves the release of a long-press-and-slide gesture on Send:
+ * - Over an option -> select and send with that option
+ * - Still on the Send button -> keep popup open in click/tap mode
+ * - Slid outside both -> dismiss without sending
+ */
+export function resolveComposerSendPopupReleaseOutcome(input: {
+  readonly point: ComposerSendPopupPoint | null;
+  readonly hoveredOption: ComposerSendOption | null;
+  readonly anchorRect: ComposerSendPopupRect;
+  readonly optionBoxes: ReadonlyArray<ComposerSendPopupOptionBox>;
+  readonly cancelled: boolean;
+  readonly anchorKeepOpenSlop?: number;
+  readonly horizontalSlop?: number;
+  readonly verticalSlop?: number;
+}): ComposerSendPopupReleaseOutcome {
+  if (input.cancelled) return { action: "dismiss" };
+
+  const hit =
+    input.point !== null
+      ? resolveComposerSendPopupHit(input.point, input.optionBoxes, {
+          ...(input.horizontalSlop === undefined ? {} : { horizontalSlop: input.horizontalSlop }),
+          ...(input.verticalSlop === undefined ? {} : { verticalSlop: input.verticalSlop }),
+        })
+      : input.hoveredOption;
+
+  if (hit !== null) {
+    return { action: "select", option: hit };
+  }
+
+  const keepOpenSlop = input.anchorKeepOpenSlop ?? DEFAULT_ANCHOR_KEEP_OPEN_SLOP;
+  if (
+    input.point !== null &&
+    pointInsideRect(input.point, input.anchorRect, keepOpenSlop, keepOpenSlop)
+  ) {
+    return { action: "keep-open" };
+  }
+
+  return { action: "dismiss" };
+}
 
 export function resolveComposerDispatchMode(input: {
   readonly running: boolean;

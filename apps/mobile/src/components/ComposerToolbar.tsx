@@ -287,6 +287,9 @@ export function ComposerToolbarScroller(props: {
 export function ComposerActionButton(props: {
   readonly size?: "regular" | "large";
   readonly accessibilityLabel: string;
+  readonly accessibilityHint?: string | undefined;
+  readonly accessibilityActions?: PressableProps["accessibilityActions"];
+  readonly onAccessibilityAction?: PressableProps["onAccessibilityAction"];
   readonly label?: string | undefined;
   readonly testID?: string | undefined;
   readonly disabled?: boolean;
@@ -311,6 +314,9 @@ export function ComposerActionButton(props: {
     <Pressable
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
+      accessibilityHint={props.accessibilityHint}
+      accessibilityActions={props.accessibilityActions}
+      onAccessibilityAction={props.onAccessibilityAction}
       accessibilityRole="button"
       accessibilityState={{ disabled: props.disabled }}
       className={cn(

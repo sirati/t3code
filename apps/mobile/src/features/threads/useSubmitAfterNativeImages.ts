@@ -1,7 +1,10 @@
 import { useEffect, useEffectEvent, useState, useSyncExternalStore } from "react";
 import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
 
-type HeldSend = { readonly followUp?: ActiveTurnComposerAction };
+type HeldSend = {
+  readonly followUp?: ActiveTurnComposerAction;
+  readonly stayInThread?: boolean;
+};
 type PasteState = {
   readonly pendingImages: number;
   readonly pendingText: number;
@@ -59,12 +62,12 @@ function createPasteQueue() {
         finish(1, success);
       };
     },
-    afterDictation: (followUp?: ActiveTurnComposerAction) => {
+    afterDictation: (followUp?: ActiveTurnComposerAction, stayInThread?: boolean) => {
       // An accepted paste can start and fail entirely between the tap and transcription.
       const previousFailures = failures;
       return () => {
         if (failures !== previousFailures) return;
-        held = { followUp };
+        held = stayInThread ? { followUp, stayInThread: true } : { followUp };
         update();
       };
     },
@@ -76,9 +79,9 @@ function createPasteQueue() {
         missingImages += delta;
       } else if (delta < 0) finish(-delta, true);
     },
-    deferSend: (followUp?: ActiveTurnComposerAction) => {
+    deferSend: (followUp?: ActiveTurnComposerAction, stayInThread?: boolean) => {
       if (!pending) return false;
-      held = { followUp };
+      held = stayInThread ? { followUp, stayInThread: true } : { followUp };
       return true;
     },
     take: (send: HeldSend) => {
@@ -103,7 +106,7 @@ export function useSubmitAfterNativeImages(props: {
   readonly readResetGeneration: () => number;
   readonly blocked: boolean;
   readonly onPasteImages: (uris: ReadonlyArray<string>) => Promise<boolean>;
-  readonly onSubmit: (followUp?: ActiveTurnComposerAction) => void;
+  readonly onSubmit: (followUp?: ActiveTurnComposerAction, stayInThread?: boolean) => void;
 }) {
   const { draftKey } = props;
   const generation = props.readResetGeneration();
@@ -116,8 +119,10 @@ export function useSubmitAfterNativeImages(props: {
     queue.snapshot,
   );
   const sendReleased = useEffectEvent((send: HeldSend) => {
-    if (generation === props.readResetGeneration() && queue.take(send))
-      props.onSubmit(send.followUp);
+    if (generation === props.readResetGeneration() && queue.take(send)) {
+      if (send.stayInThread) props.onSubmit(send.followUp, true);
+      else props.onSubmit(send.followUp);
+    }
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- submit from the render containing both the transcript and imported paste
   useEffect(() => {

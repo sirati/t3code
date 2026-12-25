@@ -129,6 +129,7 @@ import {
   loadBalancingSendWarning,
   multipleModelSendBlock,
   referencedThreadContexts,
+  shouldAdvanceWebMailboxOnSend,
 } from "./composerSend.logic";
 import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
@@ -547,6 +548,9 @@ export function useComposerSend(input: ComposerSendInput) {
     detachedOverride?: {
       readonly prompt: string;
       readonly sendContext: ReturnType<NonNullable<ComposerHandleRef["current"]>["getSendContext"]>;
+    },
+    sendOptions?: {
+      readonly stayInThread?: boolean;
     },
   ) => {
     // After a wait the composer can show another draft: another thread's, a question's answer, or a
@@ -1814,13 +1818,16 @@ export function useComposerSend(input: ComposerSendInput) {
     }
 
     // Snapshot the next thread now; starting a turn can move this thread in the list.
-    const mailboxAutoAdvance =
-      !isLocalDraftThread && isActiveThreadViewMailboxMode()
-        ? (planAdvanceToNextMailboxThread(scopeThreadRef(environmentId, threadIdForSend)) ??
-          (() => {
-            void navigate({ to: "/" });
-          }))
-        : null;
+    const mailboxAutoAdvance = shouldAdvanceWebMailboxOnSend({
+      isLocalDraftThread,
+      isMailboxMode: isActiveThreadViewMailboxMode(),
+      stayInThread: sendOptions?.stayInThread,
+    })
+      ? (planAdvanceToNextMailboxThread(scopeThreadRef(environmentId, threadIdForSend)) ??
+        (() => {
+          void navigate({ to: "/" });
+        }))
+      : null;
     const advanceToNextThread =
       mailboxAutoAdvance === null && submissionIntent === "next" && !isLocalDraftThread
         ? (planAdvanceToNextThread(scopeThreadRef(environmentId, threadIdForSend)) ??
@@ -2233,6 +2240,9 @@ export function useComposerSend(input: ComposerSendInput) {
       readonly prompt: string;
       readonly sendContext: ReturnType<NonNullable<ComposerHandleRef["current"]>["getSendContext"]>;
     },
+    sendOptions?: {
+      readonly stayInThread?: boolean;
+    },
   ) =>
     sendWithRefs(
       {
@@ -2247,6 +2257,7 @@ export function useComposerSend(input: ComposerSendInput) {
       submissionIntent,
       directAnnotation,
       detachedOverride,
+      sendOptions,
     );
 
   const onSendLatest = useStableCallback(onSend);

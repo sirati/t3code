@@ -271,6 +271,7 @@ import {
   ThreadComposer,
   type ThreadComposerProps,
 } from "./ThreadComposer";
+import { shouldAdvanceMobileMailboxOnSend } from "./composerSendPresentation";
 import { ComposerPopoverHost } from "./ComposerPopoverHost";
 import { ThreadFeed, type ThreadFeedHistoryControls } from "./ThreadFeed";
 import { WorkspaceMutationIdProvider } from "./WorkspaceMutationIdProvider";
@@ -1696,6 +1697,7 @@ function ThreadDetailBody(
   const handleSendMessage = async (
     followUp?: ActiveTurnComposerAction,
     stillSendable?: () => boolean,
+    options?: { readonly stayInThread?: boolean },
   ) => {
     const scope = threadScope.current.signal;
     const targetThreadKey = selectedThreadKey;
@@ -1747,13 +1749,17 @@ function ThreadDetailBody(
             );
           }
         : undefined;
-    const mailboxAdvance =
-      !props.draftMode && isMailboxMode && props.connectionStateLabel === "connected"
-        ? planMobileMailboxAdvance({
-            environmentId: props.environmentId,
-            threadId: props.selectedThread.id,
-          })
-        : null;
+    const mailboxAdvance = shouldAdvanceMobileMailboxOnSend({
+      draftMode: Boolean(props.draftMode),
+      isMailboxMode,
+      connected: props.connectionStateLabel === "connected",
+      stayInThread: options?.stayInThread,
+    })
+      ? planMobileMailboxAdvance({
+          environmentId: props.environmentId,
+          threadId: props.selectedThread.id,
+        })
+      : null;
     let dismissingKeyboard = false;
     const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
       if (
@@ -2564,6 +2570,12 @@ function ThreadDetailBody(
                         onResumeQueue={props.onResumeQueue}
                         onMailboxRequeue={canMailboxRequeue ? handleMailboxRequeue : undefined}
                         mailboxRequeueDisabled={props.connectionStateLabel !== "connected"}
+                        isMailboxMode={isMailboxMode}
+                        isMailboxAdvanceEligible={
+                          !props.draftMode &&
+                          isMailboxMode &&
+                          props.connectionStateLabel === "connected"
+                        }
                         onSendMessage={handleSendMessage}
                         onShowUsageLimits={showUsageLimits}
                         canSwitchProvider={props.canSwitchThreadProvider}

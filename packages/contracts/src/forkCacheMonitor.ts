@@ -40,8 +40,7 @@ export const ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT = "continue";
 /** Provider-agnostic alias for the resume prompt sent after a clean yield-to-fork. */
 export const RESUME_AFTER_FORK_PROMPT = ANTIGRAVITY_RESUME_AFTER_FORK_PROMPT;
 
-export const DEFAULT_ANTIGRAVITY_YIELD_TIMEOUT_MS = 60_000;
-export const DEFAULT_BUSY_YIELD_TIMEOUT_MS = DEFAULT_ANTIGRAVITY_YIELD_TIMEOUT_MS;
+export const DEFAULT_BUSY_YIELD_TIMEOUT_MS = 60_000;
 
 export const BusyForkStrategy = Schema.Literals([
   "auto",

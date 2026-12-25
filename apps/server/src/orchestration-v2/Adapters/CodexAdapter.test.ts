@@ -76,11 +76,13 @@ import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.t
 import { CODEX_DEFAULT_INSTANCE_ID, CODEX_DRIVER_KIND } from "./CodexAdapterSupport.ts";
 import {
   CliproxyAccountPinStore,
+  makeCliproxyAccountPinStore,
+} from "../../provider/antigravityAuthSupport.ts";
+import {
   CLIPROXY_PARENT_SESSION_ID_HEADER,
   CLIPROXY_PREFERRED_ACCOUNT_HEADER,
   CLIPROXY_PROVIDER_HEADER,
-  makeCliproxyAccountPinStore,
-} from "../../provider/antigravityAuthSupport.ts";
+} from "../../usage/cliproxyAccountAffinity.ts";
 import { CliproxySessionAffinityLookup } from "../../usage/cliproxyApi.ts";
 import * as CodexAdapter from "./CodexAdapter.ts";
 import {

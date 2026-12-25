@@ -110,15 +110,6 @@ export type MailboxHarnessConfig = typeof MailboxHarnessConfig.Type;
 export const MailboxHarnessConfigMap = Schema.Record(ProviderDriverKind, MailboxHarnessConfig);
 export type MailboxHarnessConfigMap = typeof MailboxHarnessConfigMap.Type;
 
-export const MailboxTriageDecisionAction = Schema.Literals([
-  "forward",
-  "trim",
-  "escalate",
-  "redirect",
-  "withhold",
-]);
-export type MailboxTriageDecisionAction = typeof MailboxTriageDecisionAction.Type;
-
 export const MailboxTriageAction = Schema.Literals([
   "forward",
   "trim",

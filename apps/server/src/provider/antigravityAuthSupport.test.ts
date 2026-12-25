@@ -18,7 +18,6 @@ import {
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
   ANTIGRAVITY_RELAY_ACCOUNT_ENV,
   ANTIGRAVITY_RELAY_INSTANCE_ENV,
-  ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV,
   ANTIGRAVITY_RELAY_PREFERRED_ACCOUNT_ENV,
   ANTIGRAVITY_RELAY_TARGET_MODEL_ENV,
   ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
@@ -26,10 +25,6 @@ import {
   type AntigravityProfile,
   appendAntigravityRelayTargetModelToUrl,
   buildAntigravityAcpSpawnInput,
-  buildCliproxyPinHeaders,
-  CLIPROXY_AUTH_ID_HEADER,
-  CLIPROXY_PARENT_SESSION_ID_HEADER,
-  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
   deriveAntigravityRelayInstanceId,
   extractAntigravityRelayAccountFromLog,
   extractAntigravityRelayAccountFromStatus,
@@ -44,8 +39,15 @@ import {
   probeAntigravityRelayStatusAccount,
   sanitizeAntigravityRelayInstance,
   sanitizeAntigravityRelayTargetModel,
-  sanitizeCliproxyPinAccount,
 } from "./antigravityAuthSupport.ts";
+import {
+  ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV,
+  buildCliproxyPinHeaders,
+  CLIPROXY_AUTH_ID_HEADER,
+  CLIPROXY_PARENT_SESSION_ID_HEADER,
+  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
+  sanitizeCliproxyPinAccount,
+} from "../usage/cliproxyAccountAffinity.ts";
 
 const authorizationUrl =
   "https://accounts.google.com/o/oauth2/v2/auth?response_type=code" +

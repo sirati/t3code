@@ -27,16 +27,10 @@ import * as AcpErrors from "effect-acp/errors";
 
 import {
   ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV,
-  buildCliproxyPinHeaders,
-  CLIPROXY_AUTH_ID_HEADER,
-  CLIPROXY_PARENT_SESSION_ID_HEADER,
-  CLIPROXY_PIN_ACCOUNT_HEADER,
-  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
-  CLIPROXY_PROVIDER_HEADER,
   readCliproxyAuthIdFromHeaders,
   sanitizeCliproxyPinAccount,
   sanitizeCliproxySessionId,
-} from "@t3tools/contracts";
+} from "../usage/cliproxyAccountAffinity.ts";
 
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -54,18 +48,6 @@ export const ANTIGRAVITY_RELAY_TARGET_MODEL_ENV = "AGY_RELAY_TARGET_MODEL";
 export const ANTIGRAVITY_RELAY_PREFERRED_ACCOUNT_ENV = "AGY_RELAY_PREFERRED_ACCOUNT";
 export const ANTIGRAVITY_RELAY_ACCOUNT_ENV = "AGY_RELAY_ACCOUNT";
 export const ANTIGRAVITY_RELAY_INSTANCE_ENV = "AGY_RELAY_INSTANCE";
-export {
-  ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV,
-  buildCliproxyPinHeaders,
-  CLIPROXY_AUTH_ID_HEADER,
-  CLIPROXY_PARENT_SESSION_ID_HEADER,
-  CLIPROXY_PIN_ACCOUNT_HEADER,
-  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
-  CLIPROXY_PROVIDER_HEADER,
-  readCliproxyAuthIdFromHeaders,
-  sanitizeCliproxyPinAccount,
-  sanitizeCliproxySessionId,
-};
 
 const ANTIGRAVITY_RELAY_URL_ENV_KEYS = [
   "CLOUD_CODE_URL",
@@ -125,7 +107,7 @@ export function sanitizeAntigravityRelayPinAccount(
   return sanitizeCliproxyPinAccount(account);
 }
 
-export interface AntigravityRelayTarget {
+interface AntigravityRelayTarget {
   readonly origin: string;
   readonly pathPrefix: string;
   readonly instance: string;
@@ -133,7 +115,7 @@ export interface AntigravityRelayTarget {
   readonly model?: string | undefined;
 }
 
-export function parseAntigravityRelayTarget(
+function parseAntigravityRelayTarget(
   rawUrl: string | null | undefined,
 ): AntigravityRelayTarget | undefined {
   const trimmed = rawUrl?.trim();
@@ -197,7 +179,7 @@ export function appendAntigravityRelayPinAccountToUrl(rawUrl: string, pinAccount
   return rewriteAntigravityRelayUrl(rawUrl, { pinAccount: safeAccount });
 }
 
-export function buildAntigravityRelayStatusUrl(
+function buildAntigravityRelayStatusUrl(
   target: Pick<AntigravityRelayTarget, "origin" | "pathPrefix">,
   cascadeId?: string | null | undefined,
 ): string {
@@ -233,14 +215,6 @@ export function isDirectGoogleAntigravityEnv(env: NodeJS.ProcessEnv): boolean {
     host === "google.com" ||
     host.endsWith(".google.com")
   );
-}
-
-export function antigravityRelayStatusUrlFromEnv(
-  env: NodeJS.ProcessEnv,
-  cascadeId?: string | null | undefined,
-): string | undefined {
-  const target = antigravityRelayTargetFromEnv(env);
-  return target === undefined ? undefined : buildAntigravityRelayStatusUrl(target, cascadeId);
 }
 
 const ANTIGRAVITY_LOG_CLIPROXY_AUTH_ID =
@@ -324,7 +298,7 @@ const decodeOAuthTokenFile = Schema.decodeUnknownOption(
   ),
 );
 
-export interface ParsedAntigravityOAuthToken {
+interface ParsedAntigravityOAuthToken {
   readonly accessToken: string | undefined;
   readonly email: string | undefined;
 }
@@ -444,7 +418,7 @@ export const discoverAntigravityRelayTargetFromProfileLogs = Effect.fn(
 
 const RELAY_STATUS_PROBE_TIMEOUT_MS = 2_000;
 
-export interface ProbeAntigravityRelayStatusAccountInput {
+interface ProbeAntigravityRelayStatusAccountInput {
   readonly env: NodeJS.ProcessEnv;
   readonly profileDirectory: string;
   readonly profileMcpLogFile?: string | undefined;
@@ -787,7 +761,7 @@ export function isAntigravitySignInRequiredError(error: unknown): boolean {
   );
 }
 
-export interface AntigravityInstanceDirectories {
+interface AntigravityInstanceDirectories {
   readonly profile: string;
   /** Per-process temp folders from earlier releases; the driver only sweeps leftovers here. */
   readonly runtimeTemp: string;

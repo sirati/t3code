@@ -135,7 +135,6 @@ import {
   formatClaudeResumeCompactionQuestion,
 } from "@t3tools/shared/claudeCompaction";
 import {
-  buildCliproxyPinHeaders,
   type AgentFeedbackMode,
   type ChatAttachment,
   type CustomModelSetting,
@@ -326,16 +325,15 @@ import {
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
 
-import {
-  CliproxyAccountPinStore,
-  sanitizeAntigravityRelayPinAccount,
-} from "../../provider/antigravityAuthSupport.ts";
+import { CliproxyAccountPinStore } from "../../provider/antigravityAuthSupport.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import {
-  CliproxySessionAffinityFetch,
-  CliproxySessionAffinityLookup,
+  buildCliproxyPinHeaders,
+  sanitizeCliproxyPinAccount,
+} from "../../usage/cliproxyAccountAffinity.ts";
+import {
   isConfiguredCliproxyEndpoint,
-  lookupCliproxySessionAffinityFromSettings,
+  makeCliproxyAffinityLookup,
 } from "../../usage/cliproxyApi.ts";
 import {
   CLAUDE_DEFAULT_INSTANCE_ID,
@@ -7107,8 +7105,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const secretResolver = Option.getOrUndefined(
     yield* Effect.serviceOption(SecretResolver.SecretResolver),
   );
-  const capturedCliproxyLookup = yield* CliproxySessionAffinityLookup;
-  const capturedCliproxyFetch = yield* CliproxySessionAffinityFetch;
+  const cliproxyAffinity = yield* makeCliproxyAffinityLookup({
+    getSettings: Option.isSome(serverSettings)
+      ? serverSettings.value.getSettings.pipe(Effect.orElseSucceed(() => undefined))
+      : Effect.undefined,
+    secretResolver,
+  });
   const forkParentNativeSessionByNativeThread = new Map<string, string>();
   const forkParentNativeSessionByThreadId = new Map<ThreadId, string>();
   const readUsageLimitSources = Effect.fn("ClaudeAdapter.readUsageLimitSources")(function* () {
@@ -7122,24 +7124,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     claudeSessionId: string,
     proxyBaseUrl: string,
   ) {
-    const currentLookup = (yield* CliproxySessionAffinityLookup) ?? capturedCliproxyLookup;
-    const currentFetch = yield* CliproxySessionAffinityFetch;
-    const fetchFn = currentFetch === globalThis.fetch ? capturedCliproxyFetch : currentFetch;
-    return yield* lookupCliproxySessionAffinityFromSettings({
-      getSettings: Option.isSome(serverSettings)
-        ? serverSettings.value.getSettings.pipe(Effect.orElseSucceed(() => undefined))
-        : Effect.undefined,
-      secretResolver,
-      input: {
-        sessionId: claudeSessionId,
-        provider: "claude",
-        endpointUrl: proxyBaseUrl,
-      },
-      fetchFn,
-    }).pipe(
-      Effect.provideService(CliproxySessionAffinityLookup, currentLookup),
-      Effect.map(sanitizeAntigravityRelayPinAccount),
-    );
+    return yield* cliproxyAffinity.lookup({
+      sessionId: claudeSessionId,
+      provider: "claude",
+      endpointUrl: proxyBaseUrl,
+    });
   });
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
   const loadModelCatalog = (
@@ -19618,7 +19607,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     : yield* pinStore
                         .resolveBoundAccount(sourceAppThreadId)
                         .pipe(Effect.orElseSucceed(() => undefined))) ??
-                  sanitizeAntigravityRelayPinAccount(
+                  sanitizeCliproxyPinAccount(
                     forkInput.sourceProviderThread.nativeMetadata?.cliproxyServingAccountId,
                   ) ??
                   (sourceAppThreadId === null

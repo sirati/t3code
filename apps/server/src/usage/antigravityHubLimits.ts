@@ -79,15 +79,19 @@ function iso(value: string | null | undefined): string | undefined {
 }
 
 // Google's JSON leaves out a zero fraction, so a spent quota arrives with only its reset time.
-function remainingFraction(quota: {
-  readonly remaining_fraction?: number | null | undefined;
-  readonly reset_time?: string | null | undefined;
+export function remainingFraction(quota: {
+  readonly remaining_fraction?: unknown;
+  readonly reset_time?: unknown;
   readonly remaining_amount?: unknown;
 }): number | undefined {
   if (typeof quota.remaining_fraction === "number" && Number.isFinite(quota.remaining_fraction)) {
     return Math.max(0, Math.min(1, quota.remaining_fraction));
   }
-  return quota.reset_time && (quota.remaining_amount ?? null) === null ? 0 : undefined;
+  return typeof quota.reset_time === "string" &&
+    quota.reset_time.trim() !== "" &&
+    (quota.remaining_amount ?? null) === null
+    ? 0
+    : undefined;
 }
 
 function quotaWindow(

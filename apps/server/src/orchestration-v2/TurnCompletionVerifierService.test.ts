@@ -37,19 +37,21 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import {
-  ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV,
-  buildCliproxyPinHeaders,
   buildTurnCompletionVerifierInitialPrompt,
-  CLIPROXY_AUTH_ID_HEADER,
-  CLIPROXY_PARENT_SESSION_ID_HEADER,
-  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
-  readCliproxyAuthIdFromHeaders,
-  sanitizeCliproxyPinAccount,
   TURN_COMPLETION_VERIFIER_DONE_TOOL,
   TURN_COMPLETION_VERIFIER_MESSAGE_PARENT_TOOL,
   TURN_COMPLETION_VERIFIER_TASK_LIST_TOOL,
   TURN_COMPLETION_VERIFIER_THREAD_ID_PREFIX,
 } from "../../../../packages/contracts/src/turnCompletionVerifier.ts";
+import {
+  ANTIGRAVITY_RELAY_PIN_ACCOUNT_ENV,
+  buildCliproxyPinHeaders,
+  CLIPROXY_AUTH_ID_HEADER,
+  CLIPROXY_PARENT_SESSION_ID_HEADER,
+  CLIPROXY_PREFERRED_ACCOUNT_HEADER,
+  readCliproxyAuthIdFromHeaders,
+  sanitizeCliproxyPinAccount,
+} from "../usage/cliproxyAccountAffinity.ts";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import {
   ANTIGRAVITY_RELAY_ACCOUNT_ENV,

@@ -27,8 +27,6 @@ import {
   isDeliveredProviderTurn,
   isOrchestrationV2WorkActive,
   parseGoalCommand,
-  sanitizeCliproxyPinAccount,
-  sanitizeCliproxySessionId,
   type ProviderDriverKind,
   type ProviderSessionId,
   type ProviderThreadId,
@@ -71,11 +69,12 @@ import {
   deriveAntigravityRelayInstanceId,
   sanitizeAntigravityRelayInstance,
 } from "../provider/antigravityAuthSupport.ts";
+import { classifyAcpNativeSessionUnusableError } from "@t3tools/provider-acp/server/adapter";
 import {
-  CliproxySessionAffinityFetch,
-  CliproxySessionAffinityLookup,
-  lookupCliproxySessionAffinityFromSettings,
-} from "../usage/cliproxyApi.ts";
+  sanitizeCliproxyPinAccount,
+  sanitizeCliproxySessionId,
+} from "../usage/cliproxyAccountAffinity.ts";
+import { makeCliproxyAffinityLookup } from "../usage/cliproxyApi.ts";
 import {
   makeFindRemovedWorktree,
   makeRestoreMissingWorktree,
@@ -362,22 +361,7 @@ const outcomeUnknown = (error: unknown): boolean =>
 // An ACP agent that restarted under a loaded thread reloads its session when the turn starts, before
 // any prompt. Only a demonstrably unusable native session (never transient/timeout/auth/quota errors)
 // may abandon the live session and recover in a fresh one.
-const NATIVE_SESSION_LOAD_METHODS: ReadonlySet<unknown> = new Set([
-  "session/load",
-  "session/resume",
-]);
-const PROTOCOL_LINE_TOO_LARGE_PATTERN = /protocol line (?:that is )?too large/iu;
-const ACP_TRANSIENT_OR_AUTH_LOAD_ERROR_PATTERN =
-  /\b(?:unauthorized|unauthenticated|auth(?:entication)? (?:required|failed|expired)|sign in|login required|no browser is available|rate limit|quota|resource_exhausted|quota_exhausted|too many requests|timeout|timed out|deadline exceeded|temporarily unavailable|service unavailable|bad gateway|gateway timeout|econnrefused|econnreset|etimedout|enotfound|network|proxy|502|503|504|429)\b/iu;
-const ACP_MISSING_SESSION_PATTERN =
-  /\b(?:session|conversation|thread|chat|trajectory)\b[^\n]{0,80}\b(?:not found|does not exist|missing|deleted|expired|unknown|removed)\b|\b(?:session_not_found|no such session|unknown session|session not found|enoent)\b/iu;
-const ACP_CORRUPTED_SESSION_PATTERN =
-  /\b(?:corrupt(?:ed)?|malformed|unreadable|invalid (?:history|transcript|session|trajectory|database)|cannot be deserialized|parse error)\b/iu;
-const ACP_INCOMPATIBLE_SESSION_PATTERN =
-  /\b(?:another workspace|different workspace|workspace mismatch|wrong workspace|incompatible)\b/iu;
-
 const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
-const isAcpTransportError = Schema.is(EffectAcpErrors.AcpTransportError);
 
 const errorRequiresSignIn = (error: unknown): boolean => {
   const seen = new Set<unknown>();
@@ -418,49 +402,7 @@ const nativeSessionUnusableReason = (
   if (errorRequiresSignIn(error) || structuredCauseFailure(error)?.class === "usage_limit") {
     return undefined;
   }
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  for (let depth = 0; depth < 16 && current != null && !seen.has(current); depth++) {
-    seen.add(current);
-    if (Cause.isCause(current)) {
-      current = Cause.squash(current);
-      continue;
-    }
-    if (
-      (isProviderAdapterResumeThreadError(current) || isProviderAdapterTurnStartError(current)) &&
-      current.nativeSessionUnusable !== undefined
-    ) {
-      return current.nativeSessionUnusable;
-    }
-    if (isAcpTransportError(current)) {
-      const detail = current.detail ?? "";
-      const causeMessage = current.cause instanceof Error ? current.cause.message : "";
-      if (
-        PROTOCOL_LINE_TOO_LARGE_PATTERN.test(detail) ||
-        PROTOCOL_LINE_TOO_LARGE_PATTERN.test(causeMessage)
-      ) {
-        return "corrupted";
-      }
-      return undefined;
-    }
-    if (isAcpRequestError(current) && NATIVE_SESSION_LOAD_METHODS.has(current.method)) {
-      if (current.code === -32000) return undefined;
-      if (current.code === -32002) return "missing";
-      if (current.code === -32601) return "unsupported";
-      if (current.code === -32602) return "incompatible";
-      if (ACP_TRANSIENT_OR_AUTH_LOAD_ERROR_PATTERN.test(current.errorMessage)) return undefined;
-      if (ACP_INCOMPATIBLE_SESSION_PATTERN.test(current.errorMessage)) return "incompatible";
-      if (ACP_CORRUPTED_SESSION_PATTERN.test(current.errorMessage)) return "corrupted";
-      if (ACP_MISSING_SESSION_PATTERN.test(current.errorMessage)) return "missing";
-      return undefined;
-    }
-    if (typeof current === "object" && "cause" in current) {
-      current = (current as Record<string, unknown>).cause;
-    } else {
-      break;
-    }
-  }
-  return undefined;
+  return classifyAcpNativeSessionUnusableError(error, { requireLoadOrResumeMethod: true });
 };
 
 const canRecoverResumeFailureInFreshSession = (
@@ -712,8 +654,10 @@ export const layer: Layer.Layer<
     const secretResolver = Option.getOrUndefined(
       yield* Effect.serviceOption(SecretResolver.SecretResolver),
     );
-    const capturedCliproxyLookup = yield* CliproxySessionAffinityLookup;
-    const capturedCliproxyFetch = yield* CliproxySessionAffinityFetch;
+    const cliproxyAffinity = yield* makeCliproxyAffinityLookup({
+      getSettings: serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined)),
+      secretResolver,
+    });
 
     const resolveForkParentCliproxyAccount = Effect.fn(
       "orchestrationV2.providerTurnStart.resolveForkParentCliproxyAccount",
@@ -774,19 +718,10 @@ export const layer: Layer.Layer<
               (candidate): candidate is string => candidate !== undefined,
             );
       if (candidateSessionIds.length === 0) return undefined;
-      const currentLookup = (yield* CliproxySessionAffinityLookup) ?? capturedCliproxyLookup;
-      const currentFetch = yield* CliproxySessionAffinityFetch;
-      const fetchFn = currentFetch === globalThis.fetch ? capturedCliproxyFetch : currentFetch;
       for (const sessionId of candidateSessionIds) {
-        const fromHub = yield* lookupCliproxySessionAffinityFromSettings({
-          getSettings: serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined)),
-          secretResolver,
-          input: { sessionId, provider: cliproxyProvider },
-          fetchFn,
-        }).pipe(
-          Effect.provideService(CliproxySessionAffinityLookup, currentLookup),
-          Effect.orElseSucceed(() => undefined),
-        );
+        const fromHub = yield* cliproxyAffinity
+          .lookup({ sessionId, provider: cliproxyProvider })
+          .pipe(Effect.orElseSucceed(() => undefined));
         if (fromHub !== undefined) return fromHub;
       }
       return undefined;

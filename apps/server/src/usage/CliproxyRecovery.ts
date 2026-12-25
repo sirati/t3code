@@ -11,6 +11,13 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 
+import { remainingFraction } from "./antigravityHubLimits.ts";
+import {
+  cliproxyManagementEndpointUrl,
+  cliproxyManagementKeyOf,
+  isEnabledCliproxySource,
+} from "./cliproxyApi.ts";
+
 export class CliproxyRecoveryError extends Schema.TaggedError<CliproxyRecoveryError>()(
   "CliproxyRecoveryError",
   {
@@ -168,19 +175,6 @@ function isFreeTier(tier: string | undefined): boolean {
     tier === "standard" ||
     /\bfree\b/.test(tier)
   );
-}
-
-// Google's JSON omits a zero remaining_fraction, leaving only reset_time on exhausted quotas.
-function quotaRemainingFraction(quota: Record<string, unknown>): number | undefined {
-  const remaining = quota.remaining_fraction;
-  if (typeof remaining === "number" && Number.isFinite(remaining)) {
-    return Math.max(0, Math.min(1, remaining));
-  }
-  const resetTime = quota.reset_time;
-  const remainingAmount = quota.remaining_amount;
-  return typeof resetTime === "string" && resetTime.trim() !== "" && remainingAmount == null
-    ? 0
-    : undefined;
 }
 
 function activeCooldownBlockUntil(
@@ -443,7 +437,7 @@ function evaluateAntigravityRouteAvailability(
         if (bucket.disabled === true) continue;
         if (typeof bucket.bucket_id !== "string") continue;
         if (!antigravityWindowLimitsModel({ id: bucket.bucket_id }, route.model ?? null)) continue;
-        const remaining = quotaRemainingFraction(bucket);
+        const remaining = remainingFraction(bucket);
         if (remaining === undefined || remaining > 0) continue;
         const resetMs =
           typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
@@ -460,7 +454,7 @@ function evaluateAntigravityRouteAvailability(
         if (typeof item.model !== "string" || !antigravityModelMatches(item.model, route.model)) {
           continue;
         }
-        const remaining = quotaRemainingFraction(item);
+        const remaining = remainingFraction(item);
         if (remaining === undefined || remaining > 0) continue;
         const resetMs =
           typeof item.reset_time === "string" ? Date.parse(item.reset_time) : Number.NaN;
@@ -503,36 +497,16 @@ export function routeAvailableInAuthFiles(value: unknown, route: RecoveryRoute, 
   return evaluateAuthFilesRouteAvailability(value, route, nowMs).status === "available";
 }
 
-function managementKeyOf(config: UsageLimitSourceConfig): string {
-  return typeof config.managementKey === "string" ? config.managementKey.trim() : "";
-}
-
-function baseManagementPath(url: URL): string {
-  return url.pathname.replace(/(?:\/(?:v[08]\/management|management\.html))?\/?$/i, "");
-}
-
-function authFilesUrl(config: UsageLimitSourceConfig) {
-  const url = new URL(config.url);
-  url.pathname = `${baseManagementPath(url)}/v0/management/auth-files`;
-  url.search = "";
-  url.hash = "";
-  return url;
-}
-
-function antigravityQuotaUrl(config: UsageLimitSourceConfig) {
-  const url = new URL(config.url);
-  url.pathname = `${baseManagementPath(url)}/v8/management/antigravity/quota`;
-  url.search = "";
-  url.hash = "";
-  return url;
+function managementEndpointUrl(config: UsageLimitSourceConfig, relativePath: string): URL {
+  const resolved = cliproxyManagementEndpointUrl(config.url, relativePath);
+  if (resolved === undefined) throw new Error("Invalid CLIProxy hub URL");
+  return new URL(resolved);
 }
 
 function recoveryUrl(config: UsageLimitSourceConfig, id: string, watch = false) {
   if (!/^[A-Za-z0-9_-]{16}$/.test(id)) throw new Error("Invalid recovery identifier");
-  const url = new URL(config.url);
-  url.pathname = `${baseManagementPath(url)}/v8/management/routing/recovery/${id}`;
+  const url = managementEndpointUrl(config, `v8/management/routing/recovery/${id}`);
   url.search = watch ? "?watch=true" : "";
-  url.hash = "";
   return url;
 }
 
@@ -544,10 +518,7 @@ function routeAvailabilityUrl(
   const provider = input.provider.trim();
   const model = input.model?.trim();
   if (!provider || !model) return undefined;
-  const url = new URL(config.url);
-  url.pathname = `${baseManagementPath(url)}/v8/management/routing/availability`;
-  url.search = "";
-  url.hash = "";
+  const url = managementEndpointUrl(config, "v8/management/routing/availability");
   url.searchParams.set("provider", provider);
   url.searchParams.set("model", model);
   const sessionId = input.sessionId?.trim();
@@ -568,10 +539,6 @@ function recoveryState(value: unknown, id: string) {
   throw new Error("Invalid recovery state");
 }
 
-function isEnabledCliproxySource(source: UsageLimitSourceConfig): boolean {
-  return source.kind === "cliproxy" && source.enabled && managementKeyOf(source) !== "";
-}
-
 export const make = Effect.gen(function* () {
   const fetchRecovery = yield* RecoveryFetch;
   const lookup = Effect.fn("CliproxyRecovery.lookup")(function (
@@ -581,7 +548,7 @@ export const make = Effect.gen(function* () {
     return Effect.tryPromise({
       try: async (signal) => {
         const response = await fetchRecovery(recoveryUrl(config, id), {
-          headers: { Authorization: `Bearer ${managementKeyOf(config)}` },
+          headers: { Authorization: `Bearer ${cliproxyManagementKeyOf(config)}` },
           signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
           redirect: "error",
         });
@@ -606,7 +573,7 @@ export const make = Effect.gen(function* () {
       try: async (signal) => {
         const response = await fetchRecovery(recoveryUrl(config, id, true), {
           headers: {
-            Authorization: `Bearer ${managementKeyOf(config)}`,
+            Authorization: `Bearer ${cliproxyManagementKeyOf(config)}`,
             Accept: "text/event-stream",
           },
           signal,
@@ -699,11 +666,11 @@ export const make = Effect.gen(function* () {
   const readAuthFiles = (config: UsageLimitSourceConfig, nowMs: number) =>
     Effect.tryPromise({
       try: (signal) => {
-        const key = `${config.url}\u0000${managementKeyOf(config)}`;
+        const key = `${config.url}\u0000${cliproxyManagementKeyOf(config)}`;
         const cached = listings.get(key);
         if (cached !== undefined && nowMs - cached.at < AUTH_FILES_CACHE_MS) return cached.body;
-        const body = fetchRecovery(authFilesUrl(config), {
-          headers: { Authorization: `Bearer ${managementKeyOf(config)}` },
+        const body = fetchRecovery(managementEndpointUrl(config, "v0/management/auth-files"), {
+          headers: { Authorization: `Bearer ${cliproxyManagementKeyOf(config)}` },
           signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
           redirect: "error",
         }).then(async (response) => {
@@ -726,14 +693,17 @@ export const make = Effect.gen(function* () {
   const readAntigravityQuota = (config: UsageLimitSourceConfig, nowMs: number) =>
     Effect.tryPromise({
       try: (signal) => {
-        const key = `${config.url}\u0000${managementKeyOf(config)}`;
+        const key = `${config.url}\u0000${cliproxyManagementKeyOf(config)}`;
         const cached = antigravityQuotas.get(key);
         if (cached !== undefined && nowMs - cached.at < AUTH_FILES_CACHE_MS) return cached.body;
-        const body = fetchRecovery(antigravityQuotaUrl(config), {
-          headers: { Authorization: `Bearer ${managementKeyOf(config)}` },
-          signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-          redirect: "error",
-        }).then(async (response) => {
+        const body = fetchRecovery(
+          managementEndpointUrl(config, "v8/management/antigravity/quota"),
+          {
+            headers: { Authorization: `Bearer ${cliproxyManagementKeyOf(config)}` },
+            signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+            redirect: "error",
+          },
+        ).then(async (response) => {
           if (response.status === 404) {
             await response.body?.cancel();
             return undefined;
@@ -761,7 +731,7 @@ export const make = Effect.gen(function* () {
     return yield* Effect.tryPromise({
       try: async (signal) => {
         const response = await fetchRecovery(url, {
-          headers: { Authorization: `Bearer ${managementKeyOf(config)}` },
+          headers: { Authorization: `Bearer ${cliproxyManagementKeyOf(config)}` },
           signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
           redirect: "error",
         });
@@ -786,7 +756,7 @@ export const make = Effect.gen(function* () {
       try: (signal) =>
         fetchRecovery(url, {
           headers: {
-            Authorization: `Bearer ${managementKeyOf(config)}`,
+            Authorization: `Bearer ${cliproxyManagementKeyOf(config)}`,
             Accept: "text/event-stream",
           },
           signal,

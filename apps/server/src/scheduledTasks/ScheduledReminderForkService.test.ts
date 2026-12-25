@@ -8,7 +8,10 @@ import {
   OrchestrationV2DomainEvent,
   OrchestrationV2TurnItem,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
   RunId,
   ScheduledTaskId,
   ThreadId,
@@ -106,9 +109,17 @@ function makeFakeOrchestratorAndSink(parentThreadId: ThreadId, parentRun1: Orche
   const writtenEvents: Array<OrchestrationV2DomainEvent> = [];
   let nextRunSeq = 10;
 
+  const parentProviderThreadId = ProviderThreadId.make(`pt:${parentThreadId}`);
+  const seededRun: OrchestrationV2Run = {
+    ...parentRun1,
+    providerThreadId: parentRun1.providerThreadId ?? parentProviderThreadId,
+  };
   threads.set(parentThreadId, {
-    thread: makeThread(parentThreadId, NOW, { projectId: PROJECT_ID }),
-    runs: [parentRun1],
+    thread: makeThread(parentThreadId, NOW, {
+      projectId: PROJECT_ID,
+      activeProviderThreadId: seededRun.providerThreadId,
+    }),
+    runs: [seededRun],
     messages: [],
     turnItems: [],
   });
@@ -135,7 +146,32 @@ function makeFakeOrchestratorAndSink(parentThreadId: ThreadId, parentRun1: Orche
           attempts: [],
           nodes: [],
           providerSessions: [],
-          providerThreads: [],
+          providerThreads:
+            requestedFields.has("providerThreads") && state.thread.activeProviderThreadId !== null
+              ? [
+                  {
+                    id: state.thread.activeProviderThreadId,
+                    appThreadId: state.thread.id,
+                    ownerNodeId: null,
+                    providerInstanceId: PROVIDER_INSTANCE_ID,
+                    driver: ProviderDriverKind.make("codex"),
+                    providerSessionId: ProviderSessionId.make(`ps:${state.thread.id}`),
+                    status: "idle" as const,
+                    nativeThreadRef: {
+                      driver: ProviderDriverKind.make("codex"),
+                      nativeId: `native:${state.thread.id}`,
+                      strength: "strong" as const,
+                    },
+                    nativeConversationHeadRef: null,
+                    handoffIds: [],
+                    forkedFrom: null,
+                    firstRunOrdinal: 1,
+                    lastRunOrdinal: 1,
+                    createdAt: NOW,
+                    updatedAt: NOW,
+                  },
+                ]
+              : [],
           providerTurns: [],
           plans: [],
           checkpointScopes: [],
@@ -556,8 +592,9 @@ it.effect(
       );
       expect(forkCmd1?.type).toBe("thread.fork");
       if (forkCmd1?.type === "thread.fork") {
-        expect(forkCmd1.sideChat).toBe(true);
-        expect(forkCmd1.sourcePoint).toEqual({ type: "latest_stable" });
+        expect(forkCmd1.asSubagent).toBe(true);
+        expect(forkCmd1.sideChat).toBeUndefined();
+        expect(forkCmd1.sourcePoint).toEqual({ type: "run", runId: parentRun1.id });
       }
 
       const forkDispatch1 = fake.dispatched.find(

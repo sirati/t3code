@@ -178,6 +178,146 @@ describe("thread relationships", () => {
       } as never),
     ).toBeNull();
   });
+
+  it("never emits transfer/fork rows for archived or live implicit job forks or asSubagent forks", () => {
+    const owner = ThreadId.make("thread:owner");
+    const postboxBase = ThreadId.make("postbox-base:owner");
+    const genuineFork = ThreadId.make("thread:user-fork");
+    const archivedForkSend = ThreadId.make("fork-send:old-1");
+    const archivedForkLoop = ThreadId.make("agent-city:fork-loop:old-2");
+    const archivedTriage = ThreadId.make("postbox-triage:old-3");
+    const archivedEscalation = ThreadId.make("postbox-escalation:old-4");
+    const archivedReminder = ThreadId.make("t3-reminder-fork:old-5");
+    const archivedVerifier = ThreadId.make("t3-verifier:old-6");
+    const liveSubagentFork = ThreadId.make("thread:custom-subagent-fork");
+    const liveEscalation = ThreadId.make("postbox-escalation:live-1");
+
+    const graph = deriveThreadRelationshipGraph({
+      threads: [
+        {
+          id: owner,
+          title: "Owner",
+          status: "completed",
+          archivedAt: null,
+          forkedFrom: null,
+          lineage: { rootThreadId: owner, parentThreadId: null, relationshipToParent: null },
+        },
+        {
+          id: postboxBase,
+          title: "[postbox]",
+          status: "idle",
+          archivedAt: null,
+          forkedFrom: null,
+          lineage: { rootThreadId: owner, parentThreadId: owner, relationshipToParent: "subagent" },
+        },
+        {
+          id: liveSubagentFork,
+          title: "[Task] Worker",
+          status: "completed",
+          archivedAt: null,
+          forkedFrom: { type: "run", threadId: owner, runId: "run:1" },
+          lineage: { rootThreadId: owner, parentThreadId: owner, relationshipToParent: "subagent" },
+        },
+        {
+          id: liveEscalation,
+          title: "[Escalation] Storage change",
+          status: "running",
+          archivedAt: null,
+          forkedFrom: { type: "run", threadId: owner, runId: "run:1" },
+          lineage: {
+            rootThreadId: owner,
+            parentThreadId: postboxBase,
+            relationshipToParent: "subagent",
+          },
+        },
+      ] as never,
+      projection: {
+        thread: {
+          id: owner,
+          forkedFrom: null,
+          lineage: { rootThreadId: owner, parentThreadId: null, relationshipToParent: null },
+        },
+        subagents: [],
+        contextTransfers: [
+          { type: "fork", sourceThreadId: owner, targetThreadId: genuineFork, status: "consumed" },
+          {
+            type: "fork",
+            sourceThreadId: owner,
+            targetThreadId: archivedForkSend,
+            status: "consumed",
+          },
+          {
+            type: "fork",
+            sourceThreadId: owner,
+            targetThreadId: archivedForkLoop,
+            status: "consumed",
+          },
+          {
+            type: "fork",
+            sourceThreadId: owner,
+            targetThreadId: archivedTriage,
+            status: "consumed",
+          },
+          {
+            type: "fork",
+            sourceThreadId: owner,
+            targetThreadId: archivedEscalation,
+            status: "consumed",
+          },
+          {
+            type: "fork",
+            sourceThreadId: owner,
+            targetThreadId: archivedReminder,
+            status: "consumed",
+          },
+          {
+            type: "fork",
+            sourceThreadId: owner,
+            targetThreadId: archivedVerifier,
+            status: "consumed",
+          },
+          {
+            type: "fork",
+            sourceThreadId: owner,
+            targetThreadId: liveSubagentFork,
+            status: "consumed",
+          },
+          {
+            type: "fork",
+            sourceThreadId: owner,
+            targetThreadId: liveEscalation,
+            status: "consumed",
+          },
+        ],
+      } as never,
+    });
+
+    const ownerRelationships = immediateThreadRelationships(graph, owner);
+    const transferTargets = ownerRelationships
+      .filter((row) => row.edge.kind === "transfer" || row.edge.kind === "fork")
+      .map((row) => row.threadId);
+    expect(transferTargets).toEqual([genuineFork]);
+
+    // Live subagent fork attaches as subagent under owner (never transfer/fork).
+    expect(ownerRelationships.find((row) => row.threadId === liveSubagentFork)?.edge.kind).toBe(
+      "subagent",
+    );
+
+    // Live postbox escalation attaches as subagent under postboxBase, NOT directly under owner.
+    expect(ownerRelationships.some((row) => row.threadId === liveEscalation)).toBe(false);
+    expect(immediateThreadRelationships(graph, postboxBase)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          threadId: liveEscalation,
+          edge: expect.objectContaining({
+            sourceThreadId: postboxBase,
+            targetThreadId: liveEscalation,
+            kind: "subagent",
+          }),
+        }),
+      ]),
+    );
+  });
 });
 
 const current = ThreadId.make("thread-current");

@@ -746,6 +746,29 @@ export function isForkLoopThreadId(threadId: string): boolean {
   return threadId.toLowerCase().startsWith(FORK_LOOP_THREAD_ID_PREFIX);
 }
 
+const POSTBOX_ESCALATION_THREAD_ID_PREFIX = "postbox-escalation:";
+
+export function isPostboxEscalationThreadId(threadId: string): boolean {
+  return threadId.toLowerCase().startsWith(POSTBOX_ESCALATION_THREAD_ID_PREFIX);
+}
+
+/**
+ * Matches server-created implicit job forks (`mode: "fork"`, fork-loop, postbox triage/escalation,
+ * scheduled reminder forks, and turn completion verifiers) that attach as subagents rather than
+ * user-facing conversation forks.
+ */
+export function isImplicitJobForkThreadId(threadId: string): boolean {
+  const lower = threadId.toLowerCase();
+  return (
+    lower.startsWith(FORK_SEND_THREAD_ID_PREFIX) ||
+    lower.startsWith(FORK_LOOP_THREAD_ID_PREFIX) ||
+    lower.startsWith("postbox-triage:") ||
+    lower.startsWith(POSTBOX_ESCALATION_THREAD_ID_PREFIX) ||
+    lower.startsWith("t3-reminder-fork:") ||
+    lower.startsWith("t3-verifier:")
+  );
+}
+
 export const OrchestratorMcpThreadSendInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   threadId: ThreadId,
@@ -773,7 +796,7 @@ export const OrchestratorMcpThreadSendResult = Schema.Struct({
   forkThreadId: Schema.optional(ThreadId),
   forkLink: Schema.optional(Schema.String),
   messageId: MessageId,
-  runId: RunId,
+  runId: Schema.NullOr(RunId),
   taskId: Schema.optional(NodeId),
   status: OrchestrationV2RunStatus,
   delivery: Schema.Literals(["started", "queued", "steered", "restarted", "forked"]),

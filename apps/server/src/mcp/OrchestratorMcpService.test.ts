@@ -70,7 +70,13 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
+import * as ThreadCompactService from "../agentCity/ThreadCompactService.ts";
+import {
+  CliproxyAccountPinStore,
+  makeCliproxyAccountPinStore,
+} from "../provider/antigravityAuthSupport.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -5193,11 +5199,12 @@ describe("OrchestratorMcpService thread stop", () => {
           clientRequestId: "k1",
         });
         assert.equal(first.delivery, "queued");
+        assert.isNotNull(first.runId);
         yield* orchestrator.dispatch({
           type: "queued-run.edit",
           commandId: CommandId.make("edit:k1"),
           threadId,
-          runId: RunId.make(first.runId),
+          runId: RunId.make(first.runId!),
           text: "Message A, edited by the user",
         });
 
@@ -5556,7 +5563,7 @@ describe("OrchestratorMcpService thread stop", () => {
             now: nowIso,
           });
 
-          // 1. Registered postbox-base:* thread names ownerThreadId, postboxId, t3_mailbox, and t3_mailbox_instruct.
+          // 1. Registered postbox-base:* thread (when AgentCityService is unavailable) rejects with normal t3_thread_send guidance.
           const baseErr = yield* service
             .sendToThread(client, {
               threadId: postboxBaseId,
@@ -5565,11 +5572,11 @@ describe("OrchestratorMcpService thread stop", () => {
             .pipe(Effect.flip);
           assert.equal(baseErr.code, "thread_not_sendable");
           assert.include(baseErr.message, ownerThreadId);
-          assert.include(baseErr.message, postboxId);
-          assert.include(baseErr.message, "t3_mailbox");
-          assert.include(baseErr.message, "t3_mailbox_instruct");
+          assert.include(baseErr.message, "t3_thread_send");
+          assert.notInclude(baseErr.message, "t3_mailbox_instruct");
+          assert.notInclude(baseErr.message, 'action: "send"');
 
-          // 2. Non-prefixed base thread registered in AgentCityStore is also blocked with owner/postbox hint.
+          // 2. Non-prefixed base thread registered in AgentCityStore is also blocked cleanly.
           const cityBaseErr = yield* service
             .sendToThread(client, {
               threadId: cityPostboxBaseId,
@@ -5578,8 +5585,8 @@ describe("OrchestratorMcpService thread stop", () => {
             .pipe(Effect.flip);
           assert.equal(cityBaseErr.code, "thread_not_sendable");
           assert.include(cityBaseErr.message, "thread:city-owner");
-          assert.include(cityBaseErr.message, cityPostboxId);
-          assert.include(cityBaseErr.message, "t3_mailbox_instruct");
+          assert.include(cityBaseErr.message, "t3_thread_send");
+          assert.notInclude(cityBaseErr.message, "t3_mailbox_instruct");
 
           // 3. Unregistered postbox-base:* thread still blocked by prefix fallback.
           const orphanErr = yield* service
@@ -5589,10 +5596,10 @@ describe("OrchestratorMcpService thread stop", () => {
             })
             .pipe(Effect.flip);
           assert.equal(orphanErr.code, "thread_not_sendable");
-          assert.include(orphanErr.message, "t3_mailbox");
-          assert.include(orphanErr.message, "t3_mailbox_instruct");
+          assert.include(orphanErr.message, "t3_thread_send");
+          assert.notInclude(orphanErr.message, "t3_mailbox_instruct");
 
-          // 4. Ephemeral postbox-triage:* fork is blocked and points to t3_mailbox (action: "send") with owner/postbox hint.
+          // 4. Ephemeral postbox-triage:* fork is blocked and points to normal t3_thread_send on owner thread.
           const triageErr = yield* service
             .sendToThread(client, {
               threadId: triageForkId,
@@ -5601,8 +5608,8 @@ describe("OrchestratorMcpService thread stop", () => {
             .pipe(Effect.flip);
           assert.equal(triageErr.code, "thread_not_sendable");
           assert.include(triageErr.message, ownerThreadId);
-          assert.include(triageErr.message, postboxId);
-          assert.include(triageErr.message, "t3_mailbox");
+          assert.include(triageErr.message, "t3_thread_send");
+          assert.notInclude(triageErr.message, "t3_mailbox");
 
           // Verify zero messages were dispatched to any of the guarded threads.
           for (const guardedId of [
@@ -5614,6 +5621,570 @@ describe("OrchestratorMcpService thread stop", () => {
             const projection = yield* orchestrator.getThreadProjection(guardedId);
             assert.deepEqual(projection.messages, []);
           }
+        }).pipe(Effect.provide(layerTest));
+      }),
+  );
+
+  it.effect(
+    "t3_thread_send routes asynchronously into Postbox for owner & postbox-base targets, updates instructions for owner->postbox-base, preserves mode:fork and non-postbox sends, and honors clientRequestId idempotency",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("mcp-thread-send-unified-postbox");
+        const cityStoreLayer = AgentCityStore.layer.pipe(
+          Layer.provide(NodeSqliteClient.layer({ filename: ":memory:" })),
+        );
+
+        const startedTurns = yield* Queue.unbounded<{
+          readonly turn: ProviderAdapter.ProviderAdapterTurnInput;
+          readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterEvent>;
+        }>();
+
+        const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
+          instanceId,
+          driver,
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: (input) =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+              return {
+                instanceId,
+                driver,
+                providerSessionId: input.providerSessionId,
+                providerSession: {
+                  id: input.providerSessionId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  status: "ready",
+                  cwd,
+                  model: modelSelection.model,
+                  capabilities: CodexProviderCapabilities,
+                  createdAt: now,
+                  updatedAt: now,
+                  lastError: null,
+                },
+                events: Stream.fromQueue(events),
+                ensureThread: ({ threadId: appThreadId }) =>
+                  Effect.succeed({
+                    id: ProviderThreadId.make(`provider-thread:${appThreadId}`),
+                    driver,
+                    providerInstanceId: instanceId,
+                    providerSessionId: input.providerSessionId,
+                    appThreadId,
+                    ownerNodeId: null,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: `native:${appThreadId}`,
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "idle",
+                    firstRunOrdinal: null,
+                    lastRunOrdinal: null,
+                    handoffIds: [],
+                    forkedFrom: null,
+                    createdAt: now,
+                    updatedAt: now,
+                  }),
+                resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+                forkThread: ({ targetThreadId }) =>
+                  Effect.succeed({
+                    id: ProviderThreadId.make(`provider-thread:${targetThreadId}`),
+                    driver,
+                    providerInstanceId: instanceId,
+                    providerSessionId: input.providerSessionId,
+                    appThreadId: targetThreadId,
+                    ownerNodeId: null,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: `native:${targetThreadId}`,
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "idle",
+                    firstRunOrdinal: null,
+                    lastRunOrdinal: null,
+                    handoffIds: [],
+                    forkedFrom: null,
+                    createdAt: now,
+                    updatedAt: now,
+                  }),
+                startTurn: (turn) =>
+                  Effect.gen(function* () {
+                    yield* Queue.offer(events, {
+                      type: "provider_turn.updated",
+                      driver,
+                      providerTurn: {
+                        id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+                        providerThreadId: turn.providerThread.id,
+                        nodeId: turn.rootNodeId,
+                        runAttemptId: turn.attemptId,
+                        nativeTurnRef: {
+                          driver,
+                          nativeId: `native-turn:${turn.attemptId}`,
+                          strength: "strong",
+                        },
+                        ordinal: turn.providerTurnOrdinal,
+                        status: "running",
+                        startedAt: now,
+                        completedAt: null,
+                      },
+                    });
+                    yield* Queue.offer(startedTurns, { turn, events });
+                  }),
+                steerTurn: () => Effect.die("unused"),
+                interruptTurn: () => Effect.void,
+                respondToRuntimeRequest: () => Effect.die("unused"),
+                readThreadSnapshot: () => Effect.die("unused"),
+                rollbackThread: () => Effect.die("unused"),
+              };
+            }),
+        };
+
+        const isolatedBase = McpToolkitSupport.makeMcpTestBaseLayer({
+          prefix: "t3-mcp-thread-send-unified-postbox-",
+          name: "mcp-thread-send-unified-postbox",
+          runEffectWorker: false,
+          adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+          providerRegistry: ProviderRegistryMock.layer([
+            {
+              instanceId,
+              driver,
+              status: "ready",
+              enabled: true,
+              installed: true,
+              auth: { status: "authenticated" },
+              models: [
+                {
+                  slug: modelSelection.model,
+                  name: modelSelection.model,
+                  isCustom: false,
+                  capabilities: null,
+                },
+              ],
+            } as unknown as ServerProvider,
+          ]),
+          environmentDescriptor: defaultEnvDescriptor,
+        });
+        const postboxBaseDeps = Layer.mergeAll(
+          isolatedBase,
+          cityStoreLayer,
+          Layer.succeed(CliproxyAccountPinStore, makeCliproxyAccountPinStore()),
+        );
+        const compactLayer = ThreadCompactService.layer.pipe(Layer.provideMerge(postboxBaseDeps));
+        const agentCityLayer = AgentCityService.layer.pipe(Layer.provideMerge(compactLayer));
+        const layerTest = OrchestratorMcpService.layer.pipe(Layer.provideMerge(agentCityLayer));
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const cityStore = yield* AgentCityStore.AgentCityStore;
+          const cityService = yield* AgentCityService.AgentCityService;
+
+          yield* Effect.forkScoped(
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "run.created" ||
+                  event.type === "run.updated" ||
+                  event.type === "provider-turn.updated",
+              ),
+              Stream.runForEach(() => worker.drain()),
+            ),
+            { startImmediately: true },
+          );
+
+          const completeTurn = (
+            started: {
+              readonly turn: ProviderAdapter.ProviderAdapterTurnInput;
+              readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterEvent>;
+            },
+            replyText: string,
+          ) =>
+            Effect.gen(function* () {
+              const runDone = yield* orchestrator.streamDomainEvents.pipe(
+                Stream.filter(
+                  (event) =>
+                    event.threadId === started.turn.threadId &&
+                    event.type === "run.updated" &&
+                    event.payload.id === started.turn.runId &&
+                    event.payload.status === "completed",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+                (effect) => Effect.forkScoped(effect, { startImmediately: true }),
+              );
+              const now = yield* DateTime.now;
+              const providerTurnId = ProviderTurnId.make(`provider-turn:${started.turn.attemptId}`);
+              yield* Queue.offer(started.events, {
+                type: "turn_item.updated",
+                driver,
+                turnItem: {
+                  id: TurnItemId.make(`item:${started.turn.attemptId}`),
+                  threadId: started.turn.threadId,
+                  runId: started.turn.runId,
+                  nodeId: started.turn.rootNodeId,
+                  providerThreadId: started.turn.providerThread.id,
+                  providerTurnId,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: started.turn.providerTurnOrdinal * 10 + 1,
+                  type: "assistant_message",
+                  messageId: MessageId.make(`assistant:${started.turn.attemptId}`),
+                  text: replyText,
+                  streaming: false,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              });
+              yield* Queue.offer(started.events, {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: {
+                  id: providerTurnId,
+                  providerThreadId: started.turn.providerThread.id,
+                  nodeId: started.turn.rootNodeId,
+                  runAttemptId: started.turn.attemptId,
+                  nativeTurnRef: {
+                    driver,
+                    nativeId: `native-turn:${started.turn.attemptId}`,
+                    strength: "strong",
+                  },
+                  ordinal: started.turn.providerTurnOrdinal,
+                  status: "completed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              });
+              yield* Queue.offer(started.events, {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: started.turn.providerThread.id,
+                providerTurnId,
+                runOrdinal: started.turn.runOrdinal,
+                status: "completed",
+                failure: null,
+                threadDisposition: "reusable",
+              });
+              yield* Fiber.join(runDone);
+            });
+
+          const projectId = ProjectId.make("project:mcp-unified-postbox");
+          const ownerThreadId = ThreadId.make("thread:unified-owner");
+          const senderThreadId = ThreadId.make("thread:unified-sender");
+          const plainThreadId = ThreadId.make("thread:unified-plain");
+          const disabledOwnerId = ThreadId.make("thread:unified-disabled-owner");
+          const postboxBaseId = ThreadId.make("postbox-base:unified-owner");
+          const disabledBaseId = ThreadId.make("postbox-base:unified-disabled");
+          const postboxId = PostboxId.make("postbox:unified-owner");
+          const nowIso = IsoDateTime.make("2026-12-25T10:00:00.000Z");
+
+          const createThread = (
+            id: ThreadId,
+            title: string,
+            extra?: Partial<
+              Extract<OrchestrationV2ServerCommand, { readonly type: "thread.create" }>
+            >,
+          ) =>
+            orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`create:${id}`),
+              threadId: id,
+              projectId,
+              title,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: cwd,
+              createdBy: "agent",
+              creationSource: "mcp",
+              ...extra,
+            });
+
+          yield* createThread(ownerThreadId, "Unified Owner");
+          yield* createThread(senderThreadId, "Unified Sender");
+          yield* createThread(plainThreadId, "Plain Thread");
+          yield* createThread(disabledOwnerId, "Disabled Postbox Owner");
+          yield* createThread(postboxBaseId, "[postbox]", {
+            interactionMode: "plan",
+            subagentParent: { parentThreadId: ownerThreadId, rootThreadId: ownerThreadId },
+          });
+          yield* createThread(disabledBaseId, "[postbox]", {
+            interactionMode: "plan",
+            subagentParent: { parentThreadId: disabledOwnerId, rootThreadId: disabledOwnerId },
+          });
+
+          // Give sender, owner, and postbox-base live/completed runs as needed.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("seed:sender-run"),
+            threadId: senderThreadId,
+            messageId: MessageId.make("msg:seed-sender"),
+            text: "Sender active",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          const senderLiveTurn = yield* Queue.take(startedTurns);
+
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("seed:owner-run"),
+            threadId: ownerThreadId,
+            messageId: MessageId.make("msg:seed-owner"),
+            text: "Owner active",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          const ownerLiveTurn = yield* Queue.take(startedTurns);
+
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("seed:postbox-base-init"),
+            threadId: postboxBaseId,
+            messageId: MessageId.make("msg:seed-postbox-base"),
+            text: "Postbox bootstrap",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "system",
+            creationSource: "server",
+          });
+          yield* worker.drain();
+          const baseInitTurn = yield* Queue.take(startedTurns);
+          yield* completeTurn(baseInitTurn, "Ready.");
+
+          const initialBaseForkRunId = baseInitTurn.turn.runId;
+          yield* cityStore.upsertMailbox({
+            postboxId,
+            ownerThreadId,
+            baseThreadId: postboxBaseId,
+            cityId: null,
+            harness: null,
+            modelSelection,
+            fallbackChain: [],
+            activeFallbackIndex: NonNegativeInt.make(0),
+            baseForkRunId: initialBaseForkRunId,
+            additionalInstructions: [],
+            enabled: true,
+            now: nowIso,
+          });
+          yield* cityStore.upsertMailbox({
+            postboxId: PostboxId.make("postbox:unified-disabled"),
+            ownerThreadId: disabledOwnerId,
+            baseThreadId: disabledBaseId,
+            cityId: null,
+            harness: null,
+            modelSelection,
+            fallbackChain: [],
+            activeFallbackIndex: NonNegativeInt.make(0),
+            baseForkRunId: null,
+            additionalInstructions: [],
+            enabled: false,
+            now: nowIso,
+          });
+
+          const senderScope: McpInvocationScope = {
+            ...client,
+            client: undefined,
+            requestNamespace: "unified-sender",
+            thread: {
+              threadId: senderThreadId,
+              providerSessionId: `session:${senderThreadId}`,
+              providerInstanceId: instanceId,
+            },
+          };
+          const ownerScope: McpInvocationScope = {
+            ...client,
+            client: undefined,
+            requestNamespace: "unified-owner",
+            thread: {
+              threadId: ownerThreadId,
+              providerSessionId: `session:${ownerThreadId}`,
+              providerInstanceId: instanceId,
+            },
+          };
+
+          // 1. Sender -> owner thread with enabled Postbox returns IMMEDIATELY before triage runs,
+          //    without leaking triage fields, while recording the message and spawning triage async!
+          const sentToOwner = yield* service.sendToThread(senderScope, {
+            threadId: ownerThreadId,
+            message: "Deployment notice for owner",
+            clientRequestId: "postbox-req-1",
+          });
+          assert.equal(sentToOwner.threadId, ownerThreadId);
+          assert.equal(sentToOwner.runId, null);
+          assert.equal(sentToOwner.status, "queued");
+          assert.equal(sentToOwner.delivery, "queued");
+          assert.isUndefined((sentToOwner as Record<string, unknown>).held);
+          assert.isUndefined((sentToOwner as Record<string, unknown>).delivered);
+          assert.isUndefined((sentToOwner as Record<string, unknown>).triageSummary);
+
+          // DB row exists immediately in processing state before triage fork completes!
+          const stored1 = yield* cityStore.getMailboxMessage(
+            sentToOwner.messageId as unknown as Parameters<typeof cityStore.getMailboxMessage>[0],
+          );
+          assert.isNotNull(stored1);
+          assert.equal(stored1!.rawBody, "Deployment notice for owner");
+          assert.equal(stored1!.status, "processing");
+          assert.isNull(stored1!.triageAction);
+
+          // 8. Replay with same clientRequestId is idempotent (no duplicate row or triage fork).
+          const replayed = yield* service.sendToThread(senderScope, {
+            threadId: ownerThreadId,
+            message: "Deployment notice for owner",
+            clientRequestId: "postbox-req-1",
+          });
+          assert.equal(replayed.messageId, sentToOwner.messageId);
+          assert.equal(replayed.runId, null);
+
+          const conflict = yield* service
+            .sendToThread(senderScope, {
+              threadId: ownerThreadId,
+              message: "Different payload",
+              clientRequestId: "postbox-req-1",
+            })
+            .pipe(Effect.flip);
+          assert.equal(conflict.code, "invalid_request");
+
+          // Let background triage turn #1 start and verify triage fork is created and completes asynchronously.
+          const triageTurn1 = yield* Queue.take(startedTurns);
+          assert.isTrue(triageTurn1.turn.threadId.startsWith("postbox-triage:"));
+
+          // 4. Direct t3_thread_send to ephemeral postbox-triage:* fork is rejected cleanly.
+          const triageErr = yield* service
+            .sendToThread(senderScope, {
+              threadId: triageTurn1.turn.threadId,
+              message: "Replying directly to triage fork",
+            })
+            .pipe(Effect.flip);
+          assert.equal(triageErr.code, "thread_not_sendable");
+          assert.include(triageErr.message, ownerThreadId);
+          assert.include(triageErr.message, "t3_thread_send");
+          assert.notInclude(triageErr.message, "t3_mailbox_instruct");
+          assert.notInclude(triageErr.message, 'action: "send"');
+
+          yield* cityService.executeMailboxTriageAction({
+            callerThreadId: triageTurn1.turn.threadId,
+            action: "withhold",
+            compactSummary: "Sender shared a routine deployment notice.",
+            reason: "Routine notice.",
+          });
+          yield* completeTurn(triageTurn1, "Done.");
+
+          // 2. Non-owner targeting postbox-base:* succeeds immediately, routes asynchronously
+          //    into owner's Postbox triage fork, and does NOT pollute postbox-base:*!
+          const baseBeforeNonOwner = yield* orchestrator.getThreadProjection(postboxBaseId);
+          const sentToBaseByOther = yield* service.sendToThread(senderScope, {
+            threadId: postboxBaseId,
+            message: "Non-owner message sent to postbox-base",
+          });
+          assert.equal(sentToBaseByOther.runId, null);
+          assert.equal(sentToBaseByOther.status, "queued");
+          assert.equal(sentToBaseByOther.delivery, "queued");
+
+          const triageTurn2 = yield* Queue.take(startedTurns);
+          assert.isTrue(triageTurn2.turn.threadId.startsWith("postbox-triage:"));
+          yield* cityService.executeMailboxTriageAction({
+            callerThreadId: triageTurn2.turn.threadId,
+            action: "withhold",
+            compactSummary: "Non-owner message routed via postbox base.",
+            reason: "Archived.",
+          });
+          yield* completeTurn(triageTurn2, "Done.");
+
+          const baseAfterNonOwner = yield* orchestrator.getThreadProjection(postboxBaseId);
+          assert.equal(baseAfterNonOwner.messages.length, baseBeforeNonOwner.messages.length);
+
+          // 3. Owner targeting its own postbox-base:* updates instructions and advances baseForkRunId!
+          const instrSent = yield* service.sendToThread(ownerScope, {
+            threadId: postboxBaseId,
+            message: "Always hold routine build notifications.",
+          });
+          assert.equal(instrSent.threadId, postboxBaseId);
+          assert.equal(instrSent.runId, null);
+          assert.equal(instrSent.status, "queued");
+          assert.equal(instrSent.delivery, "queued");
+
+          const instrTurn = yield* Queue.take(startedTurns);
+          assert.equal(instrTurn.turn.threadId, postboxBaseId);
+          yield* completeTurn(instrTurn, "Understood.");
+
+          // Subsequent incoming mail queues behind baseThreadLock and sees the updated baseForkRunId!
+          const postInstrMail = yield* service.sendToThread(senderScope, {
+            threadId: ownerThreadId,
+            message: "Post-instruction build check",
+          });
+          assert.equal(postInstrMail.runId, null);
+          const triageTurn3 = yield* Queue.take(startedTurns);
+          assert.isTrue(triageTurn3.turn.threadId.startsWith("postbox-triage:"));
+
+          const updatedMailbox = yield* cityStore.getMailboxByOwnerThreadId(ownerThreadId);
+          assert.isNotNull(updatedMailbox);
+          assert.equal(updatedMailbox!.baseForkRunId, instrTurn.turn.runId);
+          assert.notEqual(updatedMailbox!.baseForkRunId, initialBaseForkRunId);
+          assert.deepEqual(updatedMailbox!.additionalInstructions, [
+            "Always hold routine build notifications.",
+          ]);
+
+          const triageFork3Proj = yield* orchestrator.getThreadProjection(
+            triageTurn3.turn.threadId,
+          );
+          assert.equal(
+            triageFork3Proj.thread.forkedFrom?.type === "run"
+              ? triageFork3Proj.thread.forkedFrom.runId
+              : null,
+            instrTurn.turn.runId,
+          );
+
+          yield* cityService.executeMailboxTriageAction({
+            callerThreadId: triageTurn3.turn.threadId,
+            action: "withhold",
+            compactSummary: "Build notification held per updated instructions.",
+            reason: "Per updated instructions.",
+          });
+          yield* completeTurn(triageTurn3, "Done.");
+
+          // 5. mode: "fork" on owner WITH enabled Postbox runs hidden fork-and-rejoin directly (NOT Postbox).
+          const messagesBeforeFork = yield* cityStore.listMailboxMessages({ postboxId });
+          yield* completeTurn(ownerLiveTurn, "Owner idle for fork.");
+          const forkSent = yield* service.sendToThread(senderScope, {
+            threadId: ownerThreadId,
+            message: "Quick read-only check in hidden fork",
+            mode: "fork",
+          });
+          assert.equal(forkSent.delivery, "forked");
+          assert.isDefined(forkSent.forkThreadId);
+          assert.isNotNull(forkSent.runId);
+          const messagesAfterFork = yield* cityStore.listMailboxMessages({ postboxId });
+          assert.equal(messagesAfterFork.length, messagesBeforeFork.length);
+
+          // 6. Threads WITHOUT an enabled Postbox (plain thread & disabled Postbox) send directly as normal.
+          const plainSent = yield* service.sendToThread(senderScope, {
+            threadId: plainThreadId,
+            message: "Direct hello to plain thread",
+          });
+          assert.isNotNull(plainSent.runId);
+          assert.equal(plainSent.delivery, "started");
+
+          const disabledSent = yield* service.sendToThread(senderScope, {
+            threadId: disabledOwnerId,
+            message: "Direct hello to disabled postbox owner",
+          });
+          assert.isNotNull(disabledSent.runId);
+          assert.equal(disabledSent.delivery, "started");
+
+          yield* completeTurn(senderLiveTurn, "Done.");
         }).pipe(Effect.provide(layerTest));
       }),
   );
@@ -5985,9 +6556,10 @@ describe("OrchestratorMcpService thread stop", () => {
             .pipe(Effect.flip);
           assert.equal(conflictErr.code, "invalid_request");
 
-          // Fork is hidden (sideChat: true) with zero thread_workspace_state rows and excluded from thread list.
+          // Fork attaches as a subagent (never sideChat/fork) with zero thread_workspace_state rows and excluded from thread list.
           const noopForkProjection = yield* orchestrator.getThreadProjection(noopForkId);
-          assert.equal(noopForkProjection.thread.lineage.sideChat, true);
+          assert.equal(noopForkProjection.thread.lineage.relationshipToParent, "subagent");
+          assert.isUndefined(noopForkProjection.thread.lineage.sideChat);
           assert.equal(noopForkProjection.thread.lineage.parentThreadId, targetThreadId);
           const workspaceStateRows = yield* sql<{ readonly count: number }>`
             SELECT COUNT(*) as count FROM thread_workspace_state WHERE thread_id = ${noopForkId}
@@ -6033,9 +6605,13 @@ describe("OrchestratorMcpService thread stop", () => {
           assert.equal(untouchedTarget.runs.length, targetBeforeFork.runs.length);
           assert.equal(untouchedTarget.messages.length, targetBeforeFork.messages.length);
 
-          // Hidden fork is still discoverable via target's childForks on t3_thread_read.
+          // Implicit job forks attach as subagents and are excluded from conversation childForks.
           const targetRead = yield* service.readThread(senderScope, { threadId: targetThreadId });
-          assert.isTrue(targetRead.childForks?.some((fork) => fork.threadId === noopForkId));
+          assert.isFalse(
+            targetRead.childForks?.some((fork) => fork.threadId === noopForkId) ?? false,
+          );
+          const directForkRead = yield* service.readThread(senderScope, { threadId: noopForkId });
+          assert.equal(directForkRead.thread.threadId, noopForkId);
 
           const rejoinForkArchived = yield* orchestrator.streamDomainEvents.pipe(
             Stream.filter(

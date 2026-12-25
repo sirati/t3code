@@ -27,12 +27,15 @@ import {
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as SideChatCacheForkService from "../orchestration-v2/SideChatCacheForkService.ts";
 import * as ThreadForkService from "../orchestration-v2/ThreadForkService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -45,8 +48,12 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentCityService from "./AgentCityService.ts";
 import * as AgentCityStore from "./AgentCityStore.ts";
+import {
+  MailboxInboxConfigOverride,
+  makeMailboxInboxBroker,
+  type MailboxInboxBrokerShape,
+} from "./MailboxInboxBroker.ts";
 import * as PostboxVanillaProjection from "./PostboxVanillaProjection.ts";
-import { type BusyThreadForkInput, MailboxBusyThreadForkHook } from "./MailboxForkHook.ts";
 import * as ThreadCompactService from "./ThreadCompactService.ts";
 
 interface MockThreadShell {
@@ -113,12 +120,10 @@ const makeProvider = (options: {
 function makeMailboxTestHarness(options?: {
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly settingsPatch?: Record<string, unknown>;
-  readonly busyForkHook?: (
-    input: BusyThreadForkInput,
-  ) => Effect.Effect<
-    { readonly targetThreadId: ThreadId; readonly usedCachePreservingFork: boolean },
-    never
-  >;
+  readonly sharedInboxBroker?: MailboxInboxBrokerShape;
+  readonly onCacheFork?: (
+    input: SideChatCacheForkService.CachePreservingForkRequest,
+  ) => Effect.Effect<SideChatCacheForkService.CachePreservingForkOutcome, never>;
   readonly onSend?: (ctx: {
     readonly threadId: ThreadId;
     readonly text: string;
@@ -476,8 +481,17 @@ function makeMailboxTestHarness(options?: {
     Layer.succeed(ServerSettings.ServerSettingsService, serverSettings),
     Layer.succeed(ThreadCompactService.ThreadCompactService, compactService),
     Layer.succeed(CliproxyAccountPinStore, pinStore),
-    ...(options?.busyForkHook
-      ? [Layer.succeed(MailboxBusyThreadForkHook, options.busyForkHook)]
+    ...(options?.sharedInboxBroker
+      ? [Layer.succeed(MailboxInboxConfigOverride, { sharedBroker: options.sharedInboxBroker })]
+      : []),
+    ...(options?.onCacheFork
+      ? [
+          Layer.succeed(SideChatCacheForkService.SideChatCacheForkService, {
+            forkPreservingCache: options.onCacheFork,
+            dispatchMessage: (_cmd, inner) => inner(),
+            dispatchMessageWithOutcome: () => Effect.die("unused"),
+          }),
+        ]
       : []),
     NodeCrypto.layer,
   );
@@ -737,27 +751,46 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
   );
 
   it.effect(
-    "supports all remaining triage actions: trim, escalate (with busy-thread cache-preserving fork hook), redirect wrapper, and self_clarify wrapper",
+    "supports all remaining triage actions: trim, escalate (as subagent under postbox-base via unified cache-preserving fork), redirect wrapper, and self_clarify wrapper",
     () =>
       Effect.gen(function* () {
-        const busyHookCalls: BusyThreadForkInput[] = [];
+        const cacheForkCalls: SideChatCacheForkService.CachePreservingForkRequest[] = [];
         let modeToExecute: "trim" | "escalate" | "redirect" | "self_clarify_then_withhold" = "trim";
         const redirectTarget = ThreadId.make("thread:specialist-agent");
 
         const harness = makeMailboxTestHarness({
-          busyForkHook: (input) =>
+          onCacheFork: (input) =>
             Effect.sync(() => {
-              busyHookCalls.push(input);
-              const source = harness.shells.get(input.sourceThreadId)!;
-              harness.shells.set(input.targetThreadId, {
+              cacheForkCalls.push(input);
+              const source = harness.shells.get(input.threadId)!;
+              const targetThreadId = input.targetThreadId ?? ThreadId.make("postbox-escalation:1");
+              harness.shells.set(targetThreadId, {
                 ...source,
-                id: input.targetThreadId,
-                title: input.title,
+                id: targetThreadId,
+                title: input.title ?? "Escalation",
+                lineage: {
+                  parentThreadId: input.attachParentThreadId ?? source.id,
+                  relationshipToParent: input.asSubagent ? "subagent" : "fork",
+                  rootThreadId: source.lineage.rootThreadId,
+                },
                 activeRunId: null,
                 activityRunStatus: null,
                 status: "idle",
               });
-              return { targetThreadId: input.targetThreadId, usedCachePreservingFork: true };
+              return {
+                sourceThreadId: input.threadId,
+                targetThreadId,
+                transferId: ContextTransferId.make(`tr:${targetThreadId}`),
+                forkKind: input.forkKind ?? "escalate",
+                driver: ProviderDriverKind.make("antigravity"),
+                strategy: "busy_native_direct" as const,
+                sourceWasBusy: true,
+                preferredAccount: harness.pinStore.getPinnedAccount(input.threadId) ?? null,
+                yieldedRunId: null,
+                resumedMainThread: false,
+                continueSkippedReason: "not_yielded" as const,
+                initialRunId: null,
+              };
             }),
           onSend: ({ threadId, service }) =>
             Effect.gen(function* () {
@@ -844,32 +877,44 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
           );
           expect(trimRes.message.deliveredText).toContain(trimRes.message.id);
 
-          // 2. Escalate on BUSY main thread invokes pluggable cache-preserving busy-thread fork hook
-          //    and propagates busyForkStrategy / busyForkPolicy from sendThroughPostbox!
+          // 2. Escalate on BUSY main thread invokes unified SideChatCacheForkService
+          //    attaching as a subagent under postbox-base (NOT sideChat/fork on owner)!
           modeToExecute = "escalate";
           const escalateRes = yield* svc.sendThroughPostbox(
             {
               toThreadId: mainThread,
               externalSource: "architect",
               body: "Should we replace SQLite with Postgres right now?",
-              busyForkStrategy: "yield_current_turn",
+              busyForkStrategy: "last_completed_turn",
               busyForkPolicy: { maxNewTokensForDirectFork: 2_000 },
             },
             { environmentId: EnvironmentId.make("env:prod") },
           );
           expect(escalateRes.message.triageAction).toBe("escalate");
-          expect(busyHookCalls).toHaveLength(1);
-          expect(busyHookCalls[0]?.sourceThreadId).toBe(mainThread);
-          expect(busyHookCalls[0]?.purpose).toBe("mailbox_escalation");
-          expect(busyHookCalls[0]?.pinnedAccount).toBe("acct-main@example.com");
-          expect(busyHookCalls[0]?.busyForkStrategy).toBe("yield_current_turn");
-          expect(busyHookCalls[0]?.busyForkPolicy).toEqual({ maxNewTokensForDirectFork: 2_000 });
+          expect(cacheForkCalls).toHaveLength(1);
+          expect(cacheForkCalls[0]).toMatchObject({
+            threadId: mainThread,
+            forkKind: "escalate",
+            asSubagent: true,
+            attachParentThreadId: setup.mailbox.baseThreadId,
+            busyForkStrategy: "last_completed_turn",
+            busyForkPolicy: { maxNewTokensForDirectFork: 2_000 },
+          });
+          expect(cacheForkCalls[0]?.sideChat).toBeUndefined();
+          const escalatedShell = harness.shells.get(escalateRes.message.escalatedThreadId!);
+          expect(escalatedShell?.lineage).toEqual({
+            parentThreadId: setup.mailbox.baseThreadId,
+            relationshipToParent: "subagent",
+            rootThreadId: mainThread,
+          });
           const escalationMsg = harness.sent.find(
             (s) => s.threadId === escalateRes.message.escalatedThreadId,
           );
           expect(escalationMsg?.text).toContain("decide and execute all three outcomes");
-          expect(escalationMsg?.text).toContain("t3_mailbox_instruct");
-          expect(escalationMsg?.text).toContain("additional_instructions");
+          expect(escalationMsg?.text).toContain("t3_thread_send");
+          expect(escalationMsg?.text).toContain(setup.mailbox.baseThreadId);
+          expect(escalationMsg?.text).not.toContain("t3_mailbox_instruct");
+          expect(escalationMsg?.text).not.toContain('action: "send"');
 
           // 3. Redirect wrapper includes clickable original thread link & does NOT tell target to forward back
           modeToExecute = "redirect";
@@ -1027,7 +1072,10 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
     "delivers urgent mail through async receive without disrupting chat, and falls back to steering after 1 minute if unhandled",
     () =>
       Effect.gen(function* () {
+        const brokerScope = yield* Scope.make();
+        const sharedBroker = makeMailboxInboxBroker(brokerScope);
         const harness = makeMailboxTestHarness({
+          sharedInboxBroker: sharedBroker,
           onSend: ({ threadId, service }) =>
             Effect.gen(function* () {
               if (!threadId.startsWith("postbox-triage:")) return;
@@ -1049,9 +1097,9 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
 
           yield* svc.setupMailbox({ ownerThreadId: mainThread });
 
-          // 1. Active blocking receiver catches urgent mail non-disruptively (zero chat steer!).
+          // 1. Active receiver on shared broker catches urgent mail non-disruptively (zero chat steer!).
           const receiveFiber = yield* Effect.forkChild(
-            svc.receiveMailboxMessages({ threadId: mainThread, waitMs: 30_000 }),
+            sharedBroker.receive({ threadId: mainThread, waitMs: 30_000 }),
           );
           yield* Effect.yieldNow;
 
@@ -1094,7 +1142,10 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
           const reloadedSecond = yield* svc.readMailboxMessage(secondSend.message.id);
           expect(reloadedSecond?.deliveryMethod).toBe("steer_fallback");
           expect(reloadedSecond?.deliveredRunId).toBe(mainSteers[0]?.runId);
-        }).pipe(Effect.provide(harness.layer));
+        }).pipe(
+          Effect.provide(harness.layer),
+          Effect.ensuring(Scope.close(brokerScope, { _tag: "Success", value: undefined } as never)),
+        );
       }),
   );
 
@@ -1164,7 +1215,7 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
             rootThreadId: ownerThread,
           });
 
-          // `t3_mailbox_instruct` (`additional_instructions` and `re_audit_mail`) continue working.
+          // `instructMailbox` (`additional_instructions` and `re_audit_mail`) continue working internally.
           const instructRes = yield* svc.instructMailbox({
             ownerThreadId: ownerThread,
             type: "additional_instructions",
@@ -1193,8 +1244,8 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
             .pipe(Effect.flip);
           expect(toBaseErr.code).toBe("invalid_request");
           expect(toBaseErr.message).toContain(ownerThread);
-          expect(toBaseErr.message).toContain(setup.mailbox.postboxId);
-          expect(toBaseErr.message).toContain("t3_mailbox_instruct");
+          expect(toBaseErr.message).toContain("t3_thread_send");
+          expect(toBaseErr.message).not.toContain("t3_mailbox_instruct");
 
           const toTriageErr = yield* svc
             .sendThroughPostbox({
@@ -1205,7 +1256,8 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
             .pipe(Effect.flip);
           expect(toTriageErr.code).toBe("invalid_request");
           expect(toTriageErr.message).toContain(ownerThread);
-          expect(toTriageErr.message).toContain(setup.mailbox.postboxId);
+          expect(toTriageErr.message).toContain("t3_thread_send");
+          expect(toTriageErr.message).not.toContain("t3_mailbox");
 
           // Neither rejected call polluted postbox-base or inserted new mailbox messages.
           expect(harness.sent).toHaveLength(sentCountBefore);
@@ -1449,6 +1501,12 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
           expect(escalateRes.message.status).toBe("escalated");
           expect(escalateRes.message.deliveryMode).toBe("escalated");
           expect(escalateRes.message.escalatedThreadId).not.toBeNull();
+          const directEscalatedShell = harness.shells.get(escalateRes.message.escalatedThreadId!);
+          expect(directEscalatedShell?.lineage).toEqual({
+            parentThreadId: postboxBaseId,
+            relationshipToParent: "subagent",
+            rootThreadId: rootThread,
+          });
 
           // Post-processing state has 0 processing items and all 4 items with actions & metadata.
           const finalState = yield* svc.getPostboxState({ ownerThreadId: subAgentThread });
@@ -1462,6 +1520,135 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
           expect(
             finalState.items.find((item) => item.id === escalateRes.message.id)?.escalationThreadId,
           ).toBe(escalateRes.message.escalatedThreadId);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "enqueueMailboxMessage and enqueueMailboxInstruction return immediately, sequence on baseThreadLock, and honor messageId idempotency",
+    () =>
+      Effect.gen(function* () {
+        const instructionGate = yield* Deferred.make<void>();
+        const instructionEntered = yield* Deferred.make<void>();
+        const triageGate = yield* Deferred.make<void>();
+        const triageEntered = yield* Deferred.make<void>();
+        const triageCompleted = yield* Deferred.make<void>();
+        const order: string[] = [];
+
+        const harness = makeMailboxTestHarness({
+          onSend: ({ threadId, text, service }) =>
+            Effect.gen(function* () {
+              if (
+                threadId.startsWith("postbox-base:") &&
+                text.includes("[Main Agent Instruction Update]")
+              ) {
+                order.push("instruction:start");
+                yield* Deferred.succeed(instructionEntered, undefined);
+                yield* Deferred.await(instructionGate);
+                order.push("instruction:end");
+                return;
+              }
+              if (threadId.startsWith("postbox-triage:")) {
+                order.push("triage:start");
+                yield* Deferred.succeed(triageEntered, undefined);
+                yield* Deferred.await(triageGate);
+                yield* service().executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  action: "withhold",
+                  compactSummary: "Routine status update held in mailbox.",
+                  reason: "Updated instructions say to hold routine updates.",
+                });
+                order.push("triage:end");
+                yield* Deferred.succeed(triageCompleted, undefined);
+              }
+            }),
+        });
+
+        const ownerThread = ThreadId.make("thread:async-enqueue-owner");
+        const senderThread = ThreadId.make("thread:async-enqueue-sender");
+        harness.registerThread({ id: ownerThread, title: "Async Owner" });
+        harness.registerThread({ id: senderThread, title: "Async Sender" });
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentCityService.AgentCityService;
+          harness.setCapturedService(svc);
+
+          const setup = yield* svc.setupMailbox({ ownerThreadId: ownerThread });
+          const initialForkRunId = setup.mailbox.baseForkRunId;
+
+          // 1. Enqueue an instruction update: returns immediately before the base turn finishes.
+          const instrEnq = yield* svc.enqueueMailboxInstruction({
+            ownerThreadId: ownerThread,
+            postboxId: setup.mailbox.postboxId,
+            instructions: "Hold routine status updates.",
+            requestId: "req-inst-1",
+          });
+          expect(instrEnq.replayed).toBe(false);
+          expect(order).toEqual([]);
+
+          // 2. Immediately enqueue mail (even via postbox-base): returns immediately, inserts DB row,
+          //    and queues behind baseThreadLock until the instruction update finishes!
+          const msgId = MailboxMessageId.make("mbx-idempotent-1");
+          const mailEnq = yield* svc.enqueueMailboxMessage({
+            messageId: msgId,
+            toThreadId: setup.mailbox.baseThreadId,
+            fromThreadId: senderThread,
+            body: "Routine status ping from build bot.",
+          });
+          expect(mailEnq.replayed).toBe(false);
+          expect(mailEnq.messageId).toBe(msgId);
+          expect(mailEnq.ownerThreadId).toBe(ownerThread);
+
+          // Row is already persisted as processing before triage runs, with no triage verdict yet.
+          const pendingRow = yield* svc.readMailboxMessage(msgId);
+          expect(pendingRow?.status).toBe("processing");
+          expect(pendingRow?.triageAction).toBeNull();
+
+          // Replaying the same messageId is idempotent and creates no duplicate rows or forks.
+          const replayEnq = yield* svc.enqueueMailboxMessage({
+            messageId: msgId,
+            toThreadId: ownerThread,
+            fromThreadId: senderThread,
+            body: "Routine status ping from build bot.",
+          });
+          expect(replayEnq.replayed).toBe(true);
+          expect(replayEnq.messageId).toBe(msgId);
+
+          // Conflicting body on same messageId fails cleanly.
+          const conflictErr = yield* svc
+            .enqueueMailboxMessage({
+              messageId: msgId,
+              toThreadId: ownerThread,
+              fromThreadId: senderThread,
+              body: "Different payload for same id.",
+            })
+            .pipe(Effect.flip);
+          expect(conflictErr.code).toBe("invalid_request");
+
+          // Instruction starts first; triage MUST wait until instruction finishes and updates baseForkRunId.
+          yield* Deferred.await(instructionEntered);
+          expect(order).toEqual(["instruction:start"]);
+
+          yield* Deferred.succeed(instructionGate, undefined);
+          yield* Deferred.await(triageEntered);
+          expect(order).toEqual(["instruction:start", "instruction:end", "triage:start"]);
+
+          const afterInstr = yield* svc.getMailboxStatus({ ownerThreadId: ownerThread });
+          expect(afterInstr.mailbox?.baseForkRunId).not.toBe(initialForkRunId);
+          expect(afterInstr.mailbox?.additionalInstructions).toContain(
+            "Hold routine status updates.",
+          );
+
+          // Complete triage and verify DB state.
+          yield* Deferred.succeed(triageGate, undefined);
+          yield* Deferred.await(triageCompleted);
+          const finalRow = yield* svc.readMailboxMessage(msgId);
+          expect(finalRow?.triageAction).toBe("withhold");
+          expect(finalRow?.status).toBe("held");
+          const allMessages = yield* svc.listMailboxMessages({
+            postboxId: setup.mailbox.postboxId,
+          });
+          expect(allMessages).toHaveLength(1);
         }).pipe(Effect.provide(harness.layer));
       }),
   );

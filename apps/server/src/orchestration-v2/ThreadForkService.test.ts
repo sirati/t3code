@@ -117,6 +117,7 @@ const planFork = (
   options: {
     readonly sideChat?: boolean;
     readonly asSubagent?: boolean;
+    readonly attachParentThreadId?: ThreadId;
     readonly createdBy?: OrchestrationV2Actor;
     readonly creationSource?: OrchestrationV2CreationSource;
     readonly targetThreadId?: ThreadId;
@@ -499,4 +500,57 @@ it.effect("ThreadForkServiceV2.plan supports server-only asSubagent forks (postb
       runId: sourceRun.id,
     });
   }),
+);
+
+it.effect(
+  "ThreadForkServiceV2.plan supports attachParentThreadId and ForkAttachParentOverride on server asSubagent forks (postbox escalation)",
+  () =>
+    Effect.gen(function* () {
+      const ownerRun = makeSourceRun("completed");
+      const ownerProjection = makeSourceProjection(ownerRun);
+      const postboxBaseId = ThreadId.make("postbox-base:owner-escalation");
+      const escalationId = ThreadId.make("postbox-escalation:subagent-1");
+
+      const directAttached = yield* planFork(ownerRun, ownerProjection, {
+        asSubagent: true,
+        attachParentThreadId: postboxBaseId,
+        createdBy: "system",
+        creationSource: "server",
+        targetThreadId: escalationId,
+      });
+      assert.deepEqual(directAttached.targetThread.lineage, {
+        parentThreadId: postboxBaseId,
+        relationshipToParent: "subagent",
+        rootThreadId: sourceThreadId,
+      });
+      assert.deepEqual(directAttached.targetThread.forkedFrom, {
+        type: "run",
+        threadId: sourceThreadId,
+        runId: ownerRun.id,
+      });
+
+      const viaOverride = yield* planFork(ownerRun, ownerProjection, {
+        asSubagent: true,
+        createdBy: "system",
+        creationSource: "server",
+        targetThreadId: ThreadId.make("postbox-escalation:subagent-2"),
+      }).pipe(Effect.provideService(ThreadForkService.ForkAttachParentOverride, postboxBaseId));
+      assert.deepEqual(viaOverride.targetThread.lineage, {
+        parentThreadId: postboxBaseId,
+        relationshipToParent: "subagent",
+        rootThreadId: sourceThreadId,
+      });
+      assert.deepEqual(viaOverride.targetThread.forkedFrom, {
+        type: "run",
+        threadId: sourceThreadId,
+        runId: ownerRun.id,
+      });
+
+      const rejectedNonSubagent = yield* planFork(ownerRun, ownerProjection, {
+        attachParentThreadId: postboxBaseId,
+        createdBy: "system",
+        creationSource: "server",
+      }).pipe(Effect.flip);
+      assert.equal(rejectedNonSubagent._tag, "ThreadForkPlanError");
+    }),
 );

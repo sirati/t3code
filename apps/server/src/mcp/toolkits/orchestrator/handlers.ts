@@ -10,6 +10,8 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
+import * as AgentCityService from "../../../agentCity/AgentCityService.ts";
+import * as AgentCityStore from "../../../agentCity/AgentCityStore.ts";
 import * as AsyncInboxService from "../../../agentCity/AsyncInboxService.ts";
 import type {
   AsyncInboxDelivery,
@@ -278,6 +280,56 @@ const handlers = {
                   activeRunId,
                 );
                 if (hasVerifiedListener) {
+                  const agentCityStoreOpt = yield* Effect.serviceOption(
+                    AgentCityStore.AgentCityStore,
+                  );
+                  const agentCityServiceOpt = yield* Effect.serviceOption(
+                    AgentCityService.AgentCityService,
+                  );
+                  const targetIdLower = targetShell.id.toLowerCase();
+                  const mailboxByBase = Option.isSome(agentCityStoreOpt)
+                    ? yield* agentCityStoreOpt.value
+                        .getMailboxByBaseThreadId(targetShell.id)
+                        .pipe(Effect.orElseSucceed(() => null))
+                    : null;
+
+                  // Let OrchestratorMcpService route registered postbox-base targets (owner
+                  // instructions or non-owner async triage), and never bypass an enabled Postbox.
+                  if (mailboxByBase !== null && Option.isSome(agentCityServiceOpt)) {
+                    return yield* service.sendToThread(scope, input);
+                  }
+                  if (
+                    mailboxByBase === null &&
+                    !targetIdLower.startsWith("postbox-base:") &&
+                    !targetIdLower.startsWith("postbox-triage:") &&
+                    Option.isSome(agentCityStoreOpt) &&
+                    Option.isSome(agentCityServiceOpt)
+                  ) {
+                    const mailboxByOwner = yield* agentCityStoreOpt.value
+                      .getMailboxByOwnerThreadId(targetShell.id)
+                      .pipe(Effect.orElseSucceed(() => null));
+                    if (mailboxByOwner !== null && mailboxByOwner.enabled) {
+                      const callerThreadId = scope.thread?.threadId;
+                      const callerShell =
+                        callerThreadId === undefined
+                          ? null
+                          : yield* threads
+                              .getThreadShell(callerThreadId)
+                              .pipe(Effect.orElseSucceed(() => null));
+                      const callerIdLower = callerThreadId?.toLowerCase() ?? "";
+                      const bypassesPostbox =
+                        callerThreadId === mailboxByOwner.ownerThreadId ||
+                        callerThreadId === mailboxByOwner.baseThreadId ||
+                        (callerIdLower.startsWith("postbox-triage:") &&
+                          callerShell?.lineage.parentThreadId === mailboxByOwner.baseThreadId) ||
+                        (callerIdLower.startsWith("postbox-escalation:") &&
+                          callerShell?.lineage.parentThreadId === mailboxByOwner.ownerThreadId);
+                      if (!bypassesPostbox) {
+                        return yield* service.sendToThread(scope, input);
+                      }
+                    }
+                  }
+
                   yield* assertSendableThread(targetShell, scope.thread?.threadId);
 
                   const senderThreadId =

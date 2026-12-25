@@ -1,5 +1,6 @@
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import {
+  isImplicitJobForkThreadId,
   isIntermediateCheckpointBaseline,
   isOrchestrationV2WorkActive,
   findProviderHandoffAtRewindBoundary,
@@ -14620,7 +14621,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       return sql
         .withTransaction(
           Effect.gen(function* () {
-            const matchingRows = yield* sql<{
+            const rawMatchingRows = yield* sql<{
               readonly thread_id: string;
               readonly title: string;
               readonly forked_from_run_id: string | null;
@@ -14635,6 +14636,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               FROM orchestration_v2_projection_threads t
               WHERE t.deleted_at IS NULL
                 AND t.thread_id <> ${parentThreadId}
+                AND COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') <> 'subagent'
                 AND CASE WHEN json_valid(t.payload_json)
                   THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END = (
                   SELECT json_extract(member.payload_json, '$.lineage.rootThreadId')
@@ -14650,6 +14652,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ${includeArchived ? sql`` : sql`AND t.archived_at IS NULL`}
               ORDER BY t.updated_at DESC, t.created_at DESC, t.thread_id DESC
             `;
+            const matchingRows = rawMatchingRows.filter(
+              (row) =>
+                !isImplicitJobForkThreadId(row.thread_id) &&
+                !row.thread_id.toLowerCase().startsWith("scheduled-reminder:"),
+            );
             const totalCount = matchingRows.length;
             if (totalCount === 0) {
               return {

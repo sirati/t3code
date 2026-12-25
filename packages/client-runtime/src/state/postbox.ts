@@ -1,4 +1,5 @@
 import {
+  isPostboxEscalationThreadId,
   WS_METHODS,
   type EnvironmentId,
   type OrchestrationV2Subagent,
@@ -25,6 +26,7 @@ import {
 
 export const POSTBOX_BASE_THREAD_ID_PREFIX = "postbox-base:";
 export const POSTBOX_TRIAGE_THREAD_ID_PREFIX = "postbox-triage:";
+export { isPostboxEscalationThreadId };
 export const POSTBOX_VANILLA_TITLE = "[postbox]";
 
 export function isPostboxBaseThreadId(threadId: ThreadId | string | null | undefined): boolean {
@@ -65,7 +67,7 @@ export function isPostboxManagedThreadShell(
     return false;
   }
 
-  if (isPostboxTriageThreadId(shell.id)) {
+  if (isPostboxTriageThreadId(shell.id) || isPostboxEscalationThreadId(shell.id)) {
     return true;
   }
 
@@ -92,7 +94,7 @@ export function isPostboxManagedSubagent(
     if (postboxBaseThreadId != null && childId === postboxBaseThreadId) {
       return childId !== currentThreadId;
     }
-    if (isPostboxTriageThreadId(childId)) {
+    if (isPostboxTriageThreadId(childId) || isPostboxEscalationThreadId(childId)) {
       return !isPostboxBaseThreadId(currentThreadId);
     }
   }

@@ -715,7 +715,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           const fork1 = dispatched.find((cmd) => cmd.type === "thread.fork");
           expect(fork1?.type).toBe("thread.fork");
           if (fork1?.type !== "thread.fork") return;
-          expect(fork1.sideChat).toBe(true);
+          expect(fork1.asSubagent).toBe(true);
+          expect(fork1.sideChat).toBeUndefined();
           expect(pinStore.getPinnedAccount(fork1.targetThreadId)).toBe("auth-acct-primary");
 
           const initialDispatch = dispatched.find(

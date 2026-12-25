@@ -48,10 +48,17 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import {
+  clearThreadAccountPin,
+  latestForkableRun,
+  providerThreadForRun,
+  settleAndArchiveEphemeralFork,
+} from "../orchestration-v2/forkHelpers.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { parseEnvBoolean, rememberBoundedSet, setBoundedMap } from "../util/boundedCollection.ts";
 
 const MAX_REMEMBERED_FORK_OUTCOMES = 1_024;
 const MAX_KNOWN_FORK_THREADS = 4_096;
@@ -173,14 +180,6 @@ export function evaluateScheduledReminderForkEligibility(
     return { eligible: false, reason: "parent_worktree_pending" };
   }
   return { eligible: true };
-}
-
-export function parseEnvBoolean(value: string | undefined): boolean | undefined {
-  if (value === undefined) return undefined;
-  const normalized = value.trim().toLowerCase();
-  if (normalized === "1" || normalized === "true" || normalized === "on") return true;
-  if (normalized === "0" || normalized === "false" || normalized === "off") return false;
-  return undefined;
 }
 
 export function resolveForkScheduledRemindersEnabled(input: {
@@ -308,24 +307,6 @@ function toSessionInfo(session: MutableReminderForkSession): ScheduledReminderFo
   };
 }
 
-function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
-  map.delete(key);
-  map.set(key, value);
-  for (const oldest of map.keys()) {
-    if (map.size <= maxSize) break;
-    map.delete(oldest);
-  }
-}
-
-function addBoundedSet<T>(set: Set<T>, key: T, maxSize: number): void {
-  set.delete(key);
-  set.add(key);
-  for (const oldest of set) {
-    if (set.size <= maxSize) break;
-    set.delete(oldest);
-  }
-}
-
 function deliveryFromStoredEvents(
   dispatched: Orchestrator.OrchestratorV2DispatchResult,
   messageId: MessageId,
@@ -431,7 +412,7 @@ const make = Effect.gen(function* () {
   const recentOutcomesByFork = new Map<ThreadId, ScheduledReminderForkOutcome>();
 
   const registerActiveSession = (session: MutableReminderForkSession) => {
-    addBoundedSet(knownForkThreads, session.forkThreadId, MAX_KNOWN_FORK_THREADS);
+    rememberBoundedSet(knownForkThreads, session.forkThreadId, MAX_KNOWN_FORK_THREADS);
     activeSessionsByFork.set(session.forkThreadId, session);
     let taskForks = activeForksByTask.get(session.taskId);
     if (taskForks === undefined) {
@@ -504,35 +485,19 @@ const make = Effect.gen(function* () {
         session.outcome,
         MAX_REMEMBERED_FORK_OUTCOMES,
       );
-      pinStore.clearPinnedAccount(session.forkThreadId);
-      pinStore.forgetThread(session.forkThreadId);
-
-      if (options.stopIfActive === true) {
-        yield* orchestrator
-          .dispatch({
-            type: "thread.stop",
-            commandId: CommandId.make(
-              `server:reminder-fork-stop:${session.forkThreadId}:${session.outcome}`,
-            ),
-            threadId: session.forkThreadId,
-            reason: options.stopReason ?? "Forked scheduled reminder cancelled.",
-          })
-          .pipe(Effect.ignore);
-      }
-      yield* orchestrator
-        .dispatch({
-          type: "thread.settle",
-          commandId: CommandId.make(`server:reminder-fork-settle:${session.forkThreadId}`),
-          threadId: session.forkThreadId,
-        })
-        .pipe(Effect.ignore);
-      yield* orchestrator
-        .dispatch({
-          type: "thread.archive",
-          commandId: CommandId.make(`server:reminder-fork-archive:${session.forkThreadId}`),
-          threadId: session.forkThreadId,
-        })
-        .pipe(Effect.ignore);
+      yield* settleAndArchiveEphemeralFork({
+        dispatch: orchestrator.dispatch,
+        pinStore,
+        forkThreadId: session.forkThreadId,
+        commandPrefix: `server:reminder-fork:${session.forkThreadId}`,
+        stopIfActive: options.stopIfActive,
+        stopReason: options.stopReason ?? "Forked scheduled reminder cancelled.",
+        stopCommandId: CommandId.make(
+          `server:reminder-fork-stop:${session.forkThreadId}:${session.outcome}`,
+        ),
+        settleCommandId: CommandId.make(`server:reminder-fork-settle:${session.forkThreadId}`),
+        archiveCommandId: CommandId.make(`server:reminder-fork-archive:${session.forkThreadId}`),
+      });
     },
   );
 
@@ -737,7 +702,7 @@ const make = Effect.gen(function* () {
         return { _tag: "fallback", reason: "disabled" } as const;
       }
       const parentRecords = yield* orchestrator
-        .getThreadRecords(input.parentThreadId, ["runs"])
+        .getThreadRecords(input.parentThreadId, ["runs", "providerThreads", "attempts"])
         .pipe(Effect.orElseSucceed(() => undefined));
       const parentThread = parentRecords?.thread ?? null;
       const parentWorktreePending =
@@ -785,9 +750,20 @@ const make = Effect.gen(function* () {
 
       const rollbackFork = Effect.sync(() => {
         unregisterActiveSession(session);
-        pinStore.clearPinnedAccount(forkThreadId);
-        pinStore.forgetThread(forkThreadId);
+        clearThreadAccountPin(pinStore, forkThreadId);
       });
+
+      const forkableRun =
+        parentRecords === undefined ? undefined : latestForkableRun(parentRecords.runs);
+      const hasProviderBackedForkSource =
+        parentRecords !== undefined &&
+        forkableRun !== undefined &&
+        providerThreadForRun(parentRecords, forkableRun) !== undefined;
+      const forkSourcePoint = hasProviderBackedForkSource
+        ? forkableRun.checkpointId !== null
+          ? ({ type: "latest_stable" } as const)
+          : ({ type: "run", runId: forkableRun.id } as const)
+        : ({ type: "latest_stable" } as const);
 
       const forkExit = yield* Effect.exit(
         orchestrator.dispatch({
@@ -795,9 +771,12 @@ const make = Effect.gen(function* () {
           commandId: CommandId.make(`server:reminder-fork:${input.fireKey}`),
           sourceThreadId: input.parentThreadId,
           targetThreadId: forkThreadId,
-          sourcePoint: { type: "latest_stable" },
-          title: `Reminder: ${input.task.title}`,
-          sideChat: true,
+          sourcePoint: forkSourcePoint,
+          title: `[Reminder] ${input.task.title}`,
+          asSubagent: true,
+          // Orchestrator requires sideChat alongside latest_stable when no provider-backed source
+          // run exists yet (digest fallback on Turn 1 / 0-run threads).
+          ...(hasProviderBackedForkSource ? {} : { sideChat: true }),
           createdBy: "system",
           creationSource: "server",
         }),

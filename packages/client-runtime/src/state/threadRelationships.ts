@@ -1,4 +1,5 @@
 import {
+  isImplicitJobForkThreadId,
   isOrchestrationV2WorkActive,
   orchestrationV2SubagentDisplayStatus,
   type OrchestrationV2ThreadShell,
@@ -9,6 +10,7 @@ import * as DateTime from "effect/DateTime";
 import type { ThreadStructure } from "./models.ts";
 import {
   isPostboxBaseThreadId,
+  isPostboxEscalationThreadId,
   isPostboxManagedThreadShell,
   isPostboxTriageThreadId,
 } from "./postbox.ts";
@@ -125,9 +127,11 @@ export function deriveThreadRelationshipGraph(input: {
       : threads;
   for (const thread of lineageThreads) {
     const parentThreadId =
-      thread.forkedFrom?.type === "run"
-        ? thread.forkedFrom.threadId
-        : thread.lineage.parentThreadId;
+      thread.lineage.relationshipToParent === "subagent" && thread.lineage.parentThreadId !== null
+        ? thread.lineage.parentThreadId
+        : thread.forkedFrom?.type === "run"
+          ? thread.forkedFrom.threadId
+          : thread.lineage.parentThreadId;
     if (parentThreadId === null) continue;
     addEdge({
       sourceThreadId: parentThreadId,
@@ -155,6 +159,15 @@ export function deriveThreadRelationshipGraph(input: {
     }
     for (const transfer of input.projection.contextTransfers) {
       if (transfer.sourceThreadId === transfer.targetThreadId) continue;
+      if (transfer.type === "fork") {
+        const targetNode = nodes.get(transfer.targetThreadId);
+        if (
+          isImplicitJobForkThreadId(transfer.targetThreadId) ||
+          targetNode?.thread?.lineage.relationshipToParent === "subagent"
+        ) {
+          continue;
+        }
+      }
       addEdge({
         sourceThreadId: transfer.sourceThreadId,
         targetThreadId: transfer.targetThreadId,
@@ -213,7 +226,10 @@ export function filterPostboxManagedRelationshipRows(input: {
     ) {
       return false;
     }
-    if (isPostboxTriageThreadId(row.threadId) && !isPostboxBaseThreadId(input.currentThreadId)) {
+    if (
+      (isPostboxTriageThreadId(row.threadId) || isPostboxEscalationThreadId(row.threadId)) &&
+      !isPostboxBaseThreadId(input.currentThreadId)
+    ) {
       return false;
     }
     return true;

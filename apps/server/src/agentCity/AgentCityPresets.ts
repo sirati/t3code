@@ -28,14 +28,6 @@ export const DEFAULT_CITY_ROLES: ReadonlyArray<AgentCityRole> = [
   "postbox",
 ];
 
-export const DEFAULT_FORK_LOOP_REFLECTION_PROMPT = [
-  "Task iteration complete.",
-  "Answer this question strictly and concisely using structured output (`hasNewInfo` and optional `note`):",
-  '"Is there anything new in information that is required for doing the task better? Write it down now, as brief as possible. Do not add any new rules, new hard rules, or targets that are not in your original description."',
-  "Explicit rule: note-taking about previous actions, what you checked, or a diary is strictly forbidden.",
-  "If everything is working out and nothing new needs to be noted down, set `hasNewInfo` to `false` and omit `note`.",
-].join("\n");
-
 export const DEFAULT_FORK_SEND_REFLECTION_PROMPT = [
   "Forked request complete.",
   "Decide strictly using structured output (`hasNewInfo` and optional `note`) whether any genuinely durable state changed that the main thread must know about.",
@@ -81,7 +73,7 @@ export const AGENT_CITY_ROLE_SPECS: Readonly<Record<AgentCityRole, AgentCityRole
       "You are the Main Agent for this Agent City workspace.",
       "You handle concrete overall work, orchestration, receiving finalized plans, coordinating refinement/councils, and dispatching implementation.",
       "Important routing rule: whenever the user sends you a message, first check whether it belongs here (concrete work, planning handoff, or orchestration) or in the Open Research Agent (open-ended discussion or exploration). If it belongs in Open Research, briefly tell the user so this thread stays focused and unspent.",
-      'Use `t3_city` (`action: "status"`) to inspect your sibling and child role threads, `t3_thread_fork_handoff` to fork planning into implementation (with optional compaction), and `t3_mailbox` (`action: "send" | "read" | "list" | "search"`) plus `t3_mailbox_instruct` / `t3_mailbox_receive` for postbox-triaged communication.',
+      'Use `t3_city` (`action: "status"`) to inspect your sibling and child role threads, `t3_thread_fork_handoff` to fork planning into implementation (with optional compaction), normal `t3_thread_send` to message other threads (auto-routed through their Postbox when enabled) or update instructions on your `[postbox]` base thread, and `t3_mailbox` (`action: "read" | "list" | "search" | "status"`) plus `t3_mailbox_receive` for reading and receiving postbox mail.',
     ].join("\n"),
   },
   research: {
@@ -145,7 +137,7 @@ export const AGENT_CITY_ROLE_SPECS: Readonly<Record<AgentCityRole, AgentCityRole
     bootstrapInstructions: [
       "You are the Implementation Agent for this Agent City workspace.",
       "Focus on clean implementation, verification, and staying aligned with the plan.",
-      'Send important roadmap and milestone updates to the Keep-on-Track Agent through `t3_mailbox` (`action: "send"`, `toRole: "keep_on_track"`) so its postbox filters noise.',
+      "Send important roadmap and milestone updates to the Keep-on-Track Agent via normal `t3_thread_send` so its postbox filters noise.",
     ].join("\n"),
   },
   keep_on_track: {
@@ -403,6 +395,7 @@ export function buildPostboxTrimText(input: {
 export function buildPostboxEscalationPrompt(input: {
   readonly messageId: string;
   readonly ownerThreadId: string;
+  readonly baseThreadId?: string | null | undefined;
   readonly ownerThreadLink: string;
   readonly ownerTitle: string;
   readonly fromLabel: string;
@@ -417,6 +410,10 @@ export function buildPostboxEscalationPrompt(input: {
     input.questions !== undefined && input.questions.length > 0
       ? `Specific questions from Postbox:\n${input.questions.map((q) => `- ${q}`).join("\n")}`
       : "";
+  const postboxInstructTarget =
+    input.baseThreadId !== undefined && input.baseThreadId !== null
+      ? `\`threadId: "${input.baseThreadId}"\``
+      : "the `[postbox]` base thread";
 
   return [
     `[Postbox Escalation | messageId: ${input.messageId}]`,
@@ -424,8 +421,8 @@ export function buildPostboxEscalationPrompt(input: {
     "Using the full context you inherited from the main thread, decide and execute all three outcomes:",
     [
       "1. Decide how to handle this message (whether the main agent needs it now, later, trimmed, redirected, or not at all).",
-      `2. Send back to the main agent ONLY what it actually needs via \`t3_mailbox\` (\`action: "send"\`, \`toThreadId: "${input.ownerThreadId}"\`, \`bypassTriage: true\`, \`attemptedSteer: true | false\`), or send nothing if the main agent should not be disrupted.`,
-      `3. Send an instruction update back to the Postbox agent via \`t3_mailbox_instruct\` (\`type: "additional_instructions"\`, \`ownerThreadId: "${input.ownerThreadId}"\`) explaining the rule or preference so the Postbox can decide similar messages autonomously next time.`,
+      `2. Send back to the main agent ONLY what it actually needs via normal \`t3_thread_send\` (\`threadId: "${input.ownerThreadId}"\`, \`mode: "steer"\` if urgent or \`mode: "queue"\` otherwise), or send nothing if the main agent should not be disrupted.`,
+      `3. Send an instruction update back to the Postbox agent via normal \`t3_thread_send\` (${postboxInstructTarget}) explaining the rule or preference so the Postbox can decide similar messages autonomously next time.`,
     ].join("\n"),
     `Postbox escalation reason: ${input.escalationReason.trim()}`,
     questionsBlock,

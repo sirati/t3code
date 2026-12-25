@@ -1,21 +1,15 @@
 import {
   AgentCityId,
-  AgentCityRole,
   AgentCitySummary,
   BusyForkPolicyPatch,
   BusyForkStrategy,
-  ForkLoopRunResult,
-  IsoDateTime,
   MailboxBrowseResult,
   MailboxDeliveryId,
   MailboxInboxDelivery,
-  MailboxInstructResult,
-  MailboxInstructionType,
   MailboxMessageId,
   MailboxModelFallbackEntry,
   MailboxReadResult,
   MailboxSearchResult,
-  MailboxSendResult,
   MailboxSetupResult,
   MailboxStatusResult,
   MailboxTriageActionResult,
@@ -34,9 +28,13 @@ import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import * as AgentCityService from "../../../agentCity/AgentCityService.ts";
+import * as AsyncInboxService from "../../../agentCity/AsyncInboxService.ts";
 import * as ThreadCompactService from "../../../agentCity/ThreadCompactService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+
+const POSTBOX_TRIAGE_TOOL_NAMES = ["t3_mailbox_triage"] as const;
+export const POSTBOX_TRIAGE_TOOL_NAME_SET: ReadonlySet<string> = new Set(POSTBOX_TRIAGE_TOOL_NAMES);
 
 const ThreadCompactTool = Tool.make("t3_thread_compact", {
   description:
@@ -57,7 +55,8 @@ const ThreadCompactTool = Tool.make("t3_thread_compact", {
 })
   .annotate(Tool.Title, "Compact thread")
   .annotate(Tool.Strict, true)
-  .annotate(Tool.Destructive, true);
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const ThreadForkHandoffTool = Tool.make("t3_thread_fork_handoff", {
   description:
@@ -88,13 +87,14 @@ const ThreadForkHandoffTool = Tool.make("t3_thread_fork_handoff", {
 })
   .annotate(Tool.Title, "Fork thread with handoff")
   .annotate(Tool.Strict, true)
-  .annotate(Tool.Destructive, true);
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const MailboxTool = Tool.make("t3_mailbox", {
   description:
-    "Agent Mailbox & Postbox. `setup`: attach/configure a mailbox for this thread (with optional model & quota fallback chain). `status`: inspect mailbox config and async inbox status. `send`: send a message through a recipient's postbox (set `attemptedSteer` if interrupting). `list`: browse mail compact summaries only (pass `query` to search summary+body). `search`: search both compact summaries and full bodies. `read`: fetch full original message by `messageId`.",
+    "Agent Mailbox & Postbox. `setup`: attach/configure a mailbox for this thread (with optional model & quota fallback chain). `status`: inspect mailbox config and async inbox status. `list`: browse mail compact summaries only (pass `query` to search summary+body). `search`: search both compact summaries and full bodies. `read`: fetch full original message by `messageId`. Senders send mail with normal `t3_thread_send` (automatically routed into the recipient's Postbox when enabled). Owners update Postbox instructions by sending normal `t3_thread_send` to their `[postbox]` base thread.",
   parameters: Schema.Struct({
-    action: Schema.Literals(["setup", "status", "send", "read", "list", "search"]),
+    action: Schema.Literals(["setup", "status", "read", "list", "search"]),
     ownerThreadId: Schema.optional(ThreadId),
     title: Schema.optional(TrimmedNonEmptyString),
     modelSelection: Schema.optional(ModelSelection),
@@ -104,24 +104,13 @@ const MailboxTool = Tool.make("t3_mailbox", {
     cityId: Schema.optional(AgentCityId),
     postboxId: Schema.optional(PostboxId),
     messageId: Schema.optional(MailboxMessageId),
-    fromThreadId: Schema.optional(ThreadId),
-    externalSource: Schema.optional(TrimmedNonEmptyString),
     toThreadId: Schema.optional(ThreadId),
-    toRole: Schema.optional(AgentCityRole),
-    subject: Schema.optional(TrimmedNonEmptyString),
-    body: Schema.optional(TrimmedNonEmptyString),
-    attemptedSteer: Schema.optional(Schema.Boolean),
-    bypassTriage: Schema.optional(Schema.Boolean),
-    compactSummary: Schema.optional(Schema.String),
-    busyForkStrategy: Schema.optional(BusyForkStrategy),
-    busyForkPolicy: Schema.optional(BusyForkPolicyPatch),
     query: Schema.optional(TrimmedNonEmptyString),
     limit: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
   }),
   success: Schema.Union([
     MailboxSetupResult,
     MailboxStatusResult,
-    MailboxSendResult,
     MailboxReadResult,
     MailboxBrowseResult,
     MailboxSearchResult,
@@ -136,32 +125,8 @@ const MailboxTool = Tool.make("t3_mailbox", {
 })
   .annotate(Tool.Title, "Agent mailbox")
   .annotate(Tool.Strict, true)
-  .annotate(Tool.Destructive, true);
-
-const MailboxInstructTool = Tool.make("t3_mailbox_instruct", {
-  description:
-    "Update your mailbox Postbox agent. `additional_instructions`: delivered directly to the unforked base postbox thread so that completed turn becomes the new fork point. `re_audit_mail`: re-audits existing/recent mail against updated instructions.",
-  parameters: Schema.Struct({
-    type: MailboxInstructionType,
-    ownerThreadId: Schema.optional(ThreadId),
-    postboxId: Schema.optional(PostboxId),
-    instructions: Schema.optional(TrimmedNonEmptyString),
-    messageIds: Schema.optional(Schema.Array(MailboxMessageId)),
-    since: Schema.optional(IsoDateTime),
-    limit: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
-  }),
-  success: MailboxInstructResult,
-  failure: OrchestratorMcpFailure,
-  failureMode: "return" as const,
-  dependencies: [
-    McpInvocationContext.McpInvocationContext,
-    AgentCityService.AgentCityService,
-    ThreadManagementService.ThreadManagementService,
-  ],
-})
-  .annotate(Tool.Title, "Instruct mailbox")
-  .annotate(Tool.Strict, true)
-  .annotate(Tool.Destructive, true);
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const MailboxTriageTool = Tool.make("t3_mailbox_triage", {
   description:
@@ -196,7 +161,7 @@ const MailboxTriageTool = Tool.make("t3_mailbox_triage", {
   .annotate(Tool.Title, "Postbox triage action")
   .annotate(Tool.Strict, true)
   .annotate(Tool.Destructive, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.postboxTriageOnly);
 
 export const AsyncInboxSourceKindSchema = Schema.Literals([
   "mailbox",
@@ -248,11 +213,7 @@ const MailboxReceiveTool = Tool.make("t3_mailbox_receive", {
   success: MailboxReceiveToolResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return" as const,
-  dependencies: [
-    McpInvocationContext.McpInvocationContext,
-    AgentCityService.AgentCityService,
-    ThreadManagementService.ThreadManagementService,
-  ],
+  dependencies: [McpInvocationContext.McpInvocationContext, AsyncInboxService.AsyncInboxService],
 })
   .annotate(Tool.Title, "Receive mailbox messages")
   .annotate(Tool.Readonly, true)
@@ -262,34 +223,22 @@ const MailboxReceiveTool = Tool.make("t3_mailbox_receive", {
 
 const CityTool = Tool.make("t3_city", {
   description:
-    "Agent City control. `status`: inspect the current thread's city workers, roles, threadIds, and postbox routes. `fork_loop`: run `taskPrompt` in a hidden fork of `baseThreadId` and append a durable note only if new info is found.",
+    "Inspect the current thread's Agent City workers, roles, threadIds, and postbox routes.",
   parameters: Schema.Struct({
-    action: Schema.Literals(["status", "fork_loop"]),
+    action: Schema.Literals(["status"]),
     cityId: Schema.optional(AgentCityId),
     threadId: Schema.optional(ThreadId),
-    baseThreadId: Schema.optional(ThreadId),
-    taskPrompt: Schema.optional(TrimmedNonEmptyString),
-    reflectionPrompt: Schema.optional(Schema.String),
-    title: Schema.optional(TrimmedNonEmptyString),
-    busyForkStrategy: Schema.optional(BusyForkStrategy),
-    busyForkPolicy: Schema.optional(BusyForkPolicyPatch),
   }),
-  success: Schema.Union([
-    Schema.Struct({ city: Schema.NullOr(AgentCitySummary) }),
-    ForkLoopRunResult,
-  ]),
+  success: Schema.Struct({ city: Schema.NullOr(AgentCitySummary) }),
   failure: OrchestratorMcpFailure,
   failureMode: "return" as const,
-  dependencies: [
-    McpInvocationContext.McpInvocationContext,
-    AgentCityService.AgentCityService,
-    ThreadCompactService.ThreadCompactService,
-    ThreadManagementService.ThreadManagementService,
-  ],
+  dependencies: [McpInvocationContext.McpInvocationContext, AgentCityService.AgentCityService],
 })
   .annotate(Tool.Title, "Agent city")
+  .annotate(Tool.Readonly, true)
   .annotate(Tool.Strict, true)
-  .annotate(Tool.Destructive, true);
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 export const AgentCityToolkit = Toolkit.make(
   ThreadCompactTool,
@@ -298,13 +247,7 @@ export const AgentCityToolkit = Toolkit.make(
   CityTool,
 );
 
-/**
- * Dedicated mailbox instruction, forked postbox triage, and non-disruptive async receive tools.
- * Exported as a separate toolkit so `McpHttpServer` compiles without editing `t3McpToolPresentation.ts`
- * or `McpHttpServer.ts`; wire into `McpHttpServer` once presentation entries are added.
- */
-export const AgentCityMailboxToolkit = Toolkit.make(
-  MailboxInstructTool,
-  MailboxTriageTool,
-  MailboxReceiveTool,
-);
+export const AgentCityMailboxToolkit = Toolkit.make(MailboxReceiveTool);
+
+/** Scoped exclusively to active postbox triage forks; registered outside `layerTools`. */
+export const PostboxTriageToolkit = Toolkit.make(MailboxTriageTool);

@@ -21,6 +21,7 @@ import { withProxyLimitRecoveryCapability } from "../rpc/http.ts";
 import { resolveUserMessagePresentation } from "../userMessage.ts";
 import {
   isPostboxBaseThreadId,
+  isPostboxEscalationThreadId,
   isPostboxManagedSubagent,
   isPostboxManagedThreadShell,
   isPostboxTriageThreadId,
@@ -142,11 +143,14 @@ describe("postbox client-runtime helpers", () => {
     const ownerId = ThreadId.make("thread:owner");
     const baseId = ThreadId.make("postbox-base:abc");
     const triageId = ThreadId.make("postbox-triage:def");
+    const escalationId = ThreadId.make("postbox-escalation:ghi");
     const normalId = ThreadId.make("thread:worker-1");
 
     expect(isPostboxBaseThreadId(baseId)).toBe(true);
     expect(isPostboxTriageThreadId(triageId)).toBe(true);
+    expect(isPostboxEscalationThreadId(escalationId)).toBe(true);
     expect(isPostboxBaseThreadId(normalId)).toBe(false);
+    expect(isPostboxEscalationThreadId(normalId)).toBe(false);
     expect(
       isPostboxManagedThreadShell(
         makeShell({
@@ -174,6 +178,28 @@ describe("postbox client-runtime helpers", () => {
         makeShell({
           id: triageId,
           title: "Triage 1",
+          parentThreadId: baseId,
+          relationshipToParent: "subagent",
+        }),
+        baseId,
+      ),
+    ).toBe(false);
+    expect(
+      isPostboxManagedThreadShell(
+        makeShell({
+          id: escalationId,
+          title: "[Escalation] Review",
+          parentThreadId: baseId,
+          relationshipToParent: "subagent",
+        }),
+        ownerId,
+      ),
+    ).toBe(true);
+    expect(
+      isPostboxManagedThreadShell(
+        makeShell({
+          id: escalationId,
+          title: "[Escalation] Review",
           parentThreadId: baseId,
           relationshipToParent: "subagent",
         }),

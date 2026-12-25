@@ -2,7 +2,6 @@ import {
   buildSelfForkParentResumeMessage,
   CommandId,
   deriveSelfForkTitle,
-  latestProviderTurnForAttempt,
   MessageId,
   OrchestratorMcpFailure,
   SELF_FORK_MAX_PENDING_PER_RUN,
@@ -48,7 +47,9 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import { forkParked } from "../serverActivation.ts";
+import { rememberBoundedSet, setBoundedMap } from "../util/boundedCollection.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
+import { clearThreadAccountPin, providerTurnForRun } from "./forkHelpers.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
@@ -105,22 +106,6 @@ export type ImmediateSelfForkEligibilityDecision =
       readonly reason: SelfForkDeferralReason;
       readonly note: string;
     };
-
-function providerTurnForRun(
-  attempts: ReadonlyArray<OrchestrationV2RunAttempt>,
-  providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>,
-  run: OrchestrationV2Run,
-): OrchestrationV2ProviderTurn | undefined {
-  if (run.activeAttemptId === null) return undefined;
-  const latest = latestProviderTurnForAttempt(providerTurns, run.activeAttemptId);
-  if (latest !== undefined) return latest;
-  const namedTurnId = attempts.find(
-    (candidate) => candidate.id === run.activeAttemptId,
-  )?.providerTurnId;
-  return namedTurnId === undefined || namedTurnId === null
-    ? undefined
-    : providerTurns.find((turn) => turn.id === namedTurnId);
-}
 
 /**
  * Decides whether `mode: "immediate_from_last_completed"` can fork immediately with a native
@@ -180,7 +165,10 @@ export function evaluateImmediateSelfForkEligibility(
     };
   }
 
-  const sourceTurn = providerTurnForRun(input.attempts, input.providerTurns, sourceRun);
+  const sourceTurn = providerTurnForRun(
+    { attempts: input.attempts, providerTurns: input.providerTurns },
+    sourceRun,
+  );
   const hasNativeTurnBoundary = sourceTurn?.nativeTurnRef != null;
   if (!canForkBusySourceNatively(capabilities, hasNativeTurnBoundary)) {
     return {
@@ -224,24 +212,6 @@ type ClientRequestRecord =
       readonly kind: "completed";
       readonly result: SelfForkForkedResult;
     };
-
-function rememberBoundedSet(set: Set<string>, key: string, maxSize: number): void {
-  set.delete(key);
-  set.add(key);
-  for (const oldest of set) {
-    if (set.size <= maxSize) break;
-    set.delete(oldest);
-  }
-}
-
-function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
-  map.delete(key);
-  map.set(key, value);
-  for (const oldest of map.keys()) {
-    if (map.size <= maxSize) break;
-    map.delete(oldest);
-  }
-}
 
 function clientRequestKey(threadId: ThreadId, clientRequestId: string): string {
   return `${threadId}\0${clientRequestId}`;
@@ -473,8 +443,7 @@ const make = Effect.gen(function* () {
 
     const rollbackPin = Effect.sync(() => {
       if (params.preferredAccount !== null) {
-        pinStore.clearPinnedAccount(targetThreadId);
-        pinStore.forgetThread(targetThreadId);
+        clearThreadAccountPin(pinStore, targetThreadId);
       }
     });
 

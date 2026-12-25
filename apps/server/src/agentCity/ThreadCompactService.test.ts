@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 import * as CachePreservingForkService from "./CachePreservingForkService.ts";
 import * as ThreadCompactService from "./ThreadCompactService.ts";
 
@@ -34,6 +35,10 @@ function makeTestHarness(options: {
   const dispatched: Array<{ readonly type: string; readonly payload: Record<string, unknown> }> =
     [];
   const cacheForkCalls: Array<CachePreservingForkInput> = [];
+  const inheritedWorkspaceCalls: Array<{
+    readonly sourceThreadId: ThreadId | null | undefined;
+    readonly targetThreadId: ThreadId;
+  }> = [];
   let runSeq = 0;
 
   const instanceId = ProviderInstanceId.make("provider-test");
@@ -161,18 +166,34 @@ function makeTestHarness(options: {
       })
     : Layer.empty;
 
+  const workspaceProfilesLayer = Layer.succeed(WorkspaceProfileService.WorkspaceProfileService, {
+    inheritThreadWorkspaces: (
+      input: Parameters<
+        WorkspaceProfileService.WorkspaceProfileService["Service"]["inheritThreadWorkspaces"]
+      >[0],
+    ) =>
+      Effect.sync(() => {
+        inheritedWorkspaceCalls.push({
+          sourceThreadId: input.sourceThreadId,
+          targetThreadId: input.targetThreadId,
+        });
+        return [];
+      }),
+  } as unknown as WorkspaceProfileService.WorkspaceProfileService["Service"]);
+
   const layer = ThreadCompactService.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         Layer.succeed(ThreadManagement.ThreadManagementService, threadMgmt),
         Layer.succeed(ProviderRegistry.ProviderRegistry, providerRegistry),
         cacheForkLayer,
+        workspaceProfilesLayer,
         NodeCrypto.layer,
       ),
     ),
   );
 
-  return { layer, sent, dispatched, cacheForkCalls, registerThread };
+  return { layer, sent, dispatched, cacheForkCalls, inheritedWorkspaceCalls, registerThread };
 }
 
 describe("ThreadCompactService", () => {
@@ -375,6 +396,45 @@ describe("ThreadCompactService", () => {
           busyForkStrategy: "last_completed_turn",
           busyForkPolicy: { maxActiveTurnAgeMsForDirectFork: 600_000 },
         });
+      }),
+  );
+
+  it.effect(
+    "inherits workspace affinity only for listed forkWithHandoff calls and never for sideChat forks or runForkLoop",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeTestHarness({
+          driver: "antigravity",
+          reflectionOutput: { hasNewInfo: false },
+          replyByThreadText: () => "Done.",
+        });
+        const sourceThread = ThreadId.make("thread:compact-ws-source");
+        harness.registerThread(sourceThread, "Source Thread");
+
+        const listed = yield* Effect.flatMap(ThreadCompactService.ThreadCompactService, (svc) =>
+          svc.forkWithHandoff({
+            sourceThreadId: sourceThread,
+            role: "implementation",
+          }),
+        ).pipe(Effect.provide(harness.layer));
+
+        yield* Effect.flatMap(ThreadCompactService.ThreadCompactService, (svc) =>
+          svc.forkWithHandoff({
+            sourceThreadId: sourceThread,
+            sideChat: true,
+          }),
+        ).pipe(Effect.provide(harness.layer));
+
+        yield* Effect.flatMap(ThreadCompactService.ThreadCompactService, (svc) =>
+          svc.runForkLoop({
+            baseThreadId: sourceThread,
+            taskPrompt: "Check CI.",
+          }),
+        ).pipe(Effect.provide(harness.layer));
+
+        expect(harness.inheritedWorkspaceCalls).toEqual([
+          { sourceThreadId: sourceThread, targetThreadId: listed.targetThreadId },
+        ]);
       }),
   );
 });

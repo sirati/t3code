@@ -68,6 +68,7 @@ import {
 } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 import * as CachePreservingForkService from "./CachePreservingForkService.ts";
 import * as ForkCacheMonitor from "./ForkCacheMonitor.ts";
 
@@ -547,12 +548,33 @@ function makeHarness(options: {
           }),
         } as unknown as ServerSettings.ServerSettingsService["Service"]);
 
+  const inheritedWorkspaceCalls: Array<{
+    readonly sourceThreadId: ThreadId | null | undefined;
+    readonly targetThreadId: ThreadId;
+  }> = [];
+
+  const workspaceProfilesLayer = Layer.succeed(WorkspaceProfileService.WorkspaceProfileService, {
+    inheritThreadWorkspaces: (
+      input: Parameters<
+        WorkspaceProfileService.WorkspaceProfileService["Service"]["inheritThreadWorkspaces"]
+      >[0],
+    ) =>
+      Effect.sync(() => {
+        inheritedWorkspaceCalls.push({
+          sourceThreadId: input.sourceThreadId,
+          targetThreadId: input.targetThreadId,
+        });
+        return [];
+      }),
+  } as unknown as WorkspaceProfileService.WorkspaceProfileService["Service"]);
+
   const deps = Layer.mergeAll(
     Layer.succeed(ThreadManagement.ThreadManagementService, threadMgmt),
     Layer.succeed(ProviderRegistry.ProviderRegistry, providerRegistry),
     Layer.succeed(CliproxyAccountPinStore, pinStore),
     monitorStubLayer,
     settingsLayer,
+    workspaceProfilesLayer,
     Layer.succeed(Orchestrator.OrchestratorV2, {} as Orchestrator.OrchestratorV2["Service"]),
     NodeCrypto.layer,
   );
@@ -567,6 +589,7 @@ function makeHarness(options: {
     sourceRecord,
     timeline,
     registeredForks,
+    inheritedWorkspaceCalls,
     pinStore,
   };
 }
@@ -1428,6 +1451,36 @@ describe("CachePreservingForkService", () => {
             (e) => e.kind === "send" && e.detail.threadId === agyPortableHarness.sourceThreadId,
           ),
         ).toHaveLength(0);
+      }),
+  );
+
+  it.effect(
+    "inherits workspace affinity only for listed cache-preserving forks and never for sideChat: true forks",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeHarness({ driver: "claudeAgent", busy: false });
+        const listedTarget = ThreadId.make("thread:cache-fork-listed");
+        const sideChatTarget = ThreadId.make("thread:cache-fork-sidechat");
+
+        yield* Effect.flatMap(CachePreservingForkService.CachePreservingForkService, (svc) =>
+          Effect.gen(function* () {
+            yield* svc.forkPreservingCache({
+              threadId: harness.sourceThreadId,
+              targetThreadId: listedTarget,
+              forkKind: "fork",
+            });
+            yield* svc.forkPreservingCache({
+              threadId: harness.sourceThreadId,
+              targetThreadId: sideChatTarget,
+              forkKind: "side_chat",
+              sideChat: true,
+            });
+          }),
+        ).pipe(Effect.provide(harness.layer));
+
+        expect(harness.inheritedWorkspaceCalls).toEqual([
+          { sourceThreadId: harness.sourceThreadId, targetThreadId: listedTarget },
+        ]);
       }),
   );
 });

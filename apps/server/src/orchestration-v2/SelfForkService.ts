@@ -51,6 +51,7 @@ import { forkParked } from "../serverActivation.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 
 const MAX_REMEMBERED_ENTRIES = 4_096;
 const DEFAULT_FORK_TRANSFER_SETTLE_TIMEOUT_MS = 15_000;
@@ -331,6 +332,9 @@ const make = Effect.gen(function* () {
     ProviderAdapterRegistry.ProviderAdapterRegistryV2,
   );
   const serverEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const workspaceProfiles = Option.getOrUndefined(
+    yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
+  );
   const forkSettleTimeoutMs = yield* SelfForkTransferSettleTimeoutMs;
   const threadLock = yield* KeyedLock.make<ThreadId>();
 
@@ -498,6 +502,24 @@ const make = Effect.gen(function* () {
     }
 
     const forkDispatched = forkExit.value;
+    if (workspaceProfiles !== undefined) {
+      yield* workspaceProfiles
+        .inheritThreadWorkspaces({
+          sourceThreadId: params.sourceThread.id,
+          targetThreadId,
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Failed to inherit workspace affinity onto self-forked thread", {
+                  sourceThreadId: params.sourceThread.id,
+                  targetThreadId,
+                  cause,
+                }),
+          ),
+        );
+    }
     const transferEvent = forkDispatched.storedEvents.find(
       (stored) => stored.event.type === "context-transfer.created",
     );

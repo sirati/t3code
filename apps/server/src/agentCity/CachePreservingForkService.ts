@@ -52,6 +52,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 import * as ForkCacheMonitor from "./ForkCacheMonitor.ts";
 
 const ANTIGRAVITY_DRIVER = "antigravity";
@@ -475,6 +476,9 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const forkCacheMonitor = yield* Effect.serviceOption(ForkCacheMonitor.ForkCacheMonitor);
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const workspaceProfiles = Option.getOrUndefined(
+    yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
+  );
   const pinStore = yield* CliproxyAccountPinStore;
   const random = yield* SecureRandom.SecureRandom;
   const yieldLocks = yield* KeyedLock.make<ThreadId>();
@@ -597,6 +601,27 @@ const make = Effect.gen(function* () {
     }
 
     const forkDispatch = forkDispatchExit.value;
+    if (workspaceProfiles !== undefined && input.sideChat !== true) {
+      yield* workspaceProfiles
+        .inheritThreadWorkspaces({
+          sourceThreadId: input.threadId,
+          targetThreadId,
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning(
+                  "Failed to inherit workspace affinity onto cache-preserving fork",
+                  {
+                    sourceThreadId: input.threadId,
+                    targetThreadId,
+                    cause,
+                  },
+                ),
+          ),
+        );
+    }
     const transferEvent = forkDispatch.storedEvents.find(
       (stored) => stored.event.type === "context-transfer.created",
     );

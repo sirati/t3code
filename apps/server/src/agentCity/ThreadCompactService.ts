@@ -25,6 +25,7 @@ import {
   subagentResultForRun,
 } from "@t3tools/provider-core/server/subagentProjection";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -40,6 +41,7 @@ import {
   type CliproxyAccountPinStoreShape,
 } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 import {
   buildForkHandoffPrelude,
   DEFAULT_FORK_COMPACT_INSTRUCTIONS,
@@ -179,6 +181,9 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const cachePreservingFork = yield* Effect.serviceOption(
     CachePreservingForkService.CachePreservingForkService,
+  );
+  const workspaceProfiles = Option.getOrUndefined(
+    yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
   );
   const pinStore = Option.getOrUndefined(yield* Effect.serviceOption(CliproxyAccountPinStore));
 
@@ -465,6 +470,25 @@ const make = Effect.gen(function* () {
           creationSource: "server",
         })
         .pipe(Effect.mapError(mapError("fork_failed", "Could not fork thread")));
+
+      if (workspaceProfiles !== undefined && input.sideChat !== true) {
+        yield* workspaceProfiles
+          .inheritThreadWorkspaces({
+            sourceThreadId: input.sourceThreadId,
+            targetThreadId,
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Failed to inherit workspace affinity onto handoff fork", {
+                    sourceThreadId: input.sourceThreadId,
+                    targetThreadId,
+                    cause,
+                  }),
+            ),
+          );
+      }
 
       const transferEvent = forkDispatch.storedEvents.find(
         (stored) => stored.event.type === "context-transfer.created",

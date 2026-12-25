@@ -11,6 +11,7 @@ import {
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -33,6 +34,7 @@ import type * as ThreadManagement from "../../../orchestration-v2/ThreadManageme
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
+import * as WorkspaceProfileService from "../../../workspaceProfiles/WorkspaceProfileService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
 import { ThreadToolkit } from "./tools.ts";
@@ -290,6 +292,27 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               creationSource: "mcp",
             })
             .pipe(Effect.mapError(dispatchFailure));
+          const workspaceProfiles = yield* Effect.serviceOption(
+            WorkspaceProfileService.WorkspaceProfileService,
+          );
+          if (Option.isSome(workspaceProfiles)) {
+            yield* workspaceProfiles.value
+              .inheritThreadWorkspaces({
+                sourceThreadId: projection.thread.id,
+                targetThreadId,
+              })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.interrupt
+                    : Effect.logWarning("Failed to inherit workspace affinity onto forked thread", {
+                        sourceThreadId: projection.thread.id,
+                        targetThreadId,
+                        cause,
+                      }),
+                ),
+              );
+          }
           return { sequence: result.sequence, targetThreadId };
         }),
     ),

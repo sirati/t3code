@@ -104,6 +104,8 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
+import * as WorkspaceProfileStore from "../workspaceProfiles/WorkspaceProfileStore.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
@@ -562,7 +564,14 @@ const layerIsolatedMcpEnvironment = (options: {
     Layer.provideMerge(PeerLinks.layer),
     Layer.provide(FetchHttpClient.layer),
   );
+  const layerWorkspaceProfileStore = WorkspaceProfileStore.layer.pipe(Layer.provide(layerDatabase));
+  const layerWorkspaceProfiles = WorkspaceProfileService.layer.pipe(
+    Layer.provideMerge(layerWorkspaceProfileStore),
+    Layer.provide(layerSettings),
+    Layer.provide(layerEnv),
+  );
   const layerSupport = McpToolkitSupport.layerMcpToolkitSupport.pipe(
+    Layer.provideMerge(layerWorkspaceProfiles),
     Layer.provideMerge(layerPeerLinks),
     Layer.provideMerge(layerEnv),
     Layer.provideMerge(layerThreadsBase),
@@ -3340,6 +3349,84 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           const untouched = yield* orchestrator.getThreadProjection(empty.threads[0]!.threadId);
           assert.equal(untouched.messages.length, 0);
           assert.equal(untouched.runs.length, 0);
+        }).pipe(Effect.provide(layerTest));
+      }),
+  );
+
+  it.effect(
+    "createThreads inherits the spawning thread's non-default workspace affinity onto newly created threads",
+    () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("codex");
+        const cwd = yield* checkpointWorkspace("mcp-create-workspace");
+        const layerTest = layerIsolatedMcpEnvironment({
+          name: "mcp-create-workspace",
+          runtimePolicyOverride: { cwd },
+          adapters: [makeStubAdapter(codexInstanceId, driver)],
+          settings: {
+            providerInstances: {
+              [codexInstanceId]: { driver: "codex", enabled: true },
+            },
+          },
+          providers: [providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" })],
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const workspaceProfiles = yield* WorkspaceProfileService.WorkspaceProfileService;
+          const workspaceStore = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+
+          const work = yield* workspaceProfiles.createWorkspace({
+            name: "Work",
+            includeExistingThreads: false,
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("ws-parent:create"),
+            threadId: parentThreadId,
+            projectId,
+            title: "Workspace parent",
+            modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          yield* workspaceProfiles.recordThreadCreated({
+            threadId: parentThreadId,
+            workspaceProfileId: work.workspace.id,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("ws-parent:start"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("ws-parent:message"),
+            text: "Spawn two threads.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+
+          const created = yield* service.createThreads(scope, {
+            threads: [
+              { title: "Worker A", target: { driverKind: driver, model: "gpt-5.4" } },
+              { title: "Worker B", target: { driverKind: driver, model: "gpt-5.4" } },
+            ],
+            clientRequestId: "ws-inherit-batch",
+          });
+          assert.equal(created.threads.length, 2);
+          for (const thread of created.threads) {
+            const rows = yield* workspaceStore.listByThreadId(thread.threadId);
+            assert.deepStrictEqual(
+              rows.map((row) => row.workspaceId),
+              [work.workspace.id],
+            );
+            assert.isNull(rows[0]?.sentFromWorkspaceId);
+            assert.isNull(rows[0]?.settledAt);
+          }
         }).pipe(Effect.provide(layerTest));
       }),
   );

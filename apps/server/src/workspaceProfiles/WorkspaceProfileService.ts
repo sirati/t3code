@@ -145,6 +145,13 @@ export class WorkspaceProfileService extends Context.Service<
       readonly promotedThreadId: ThreadId;
     }) => Effect.Effect<ReadonlyArray<ThreadWorkspaceStateEntry>, WorkspaceProfileError>;
 
+    readonly inheritThreadWorkspaces: (input: {
+      readonly sourceThreadId: ThreadId | null | undefined;
+      readonly targetThreadId: ThreadId;
+      readonly group?: ThreadGroup | null | undefined;
+      readonly fallbackWorkspaceProfileId?: T3WorkspaceProfileId | null | undefined;
+    }) => Effect.Effect<ReadonlyArray<ThreadWorkspaceStateEntry>, WorkspaceProfileError>;
+
     readonly clearSubthreadWorkspaceStates: (
       threadId: ThreadId,
     ) => Effect.Effect<void, WorkspaceProfileError>;
@@ -414,6 +421,26 @@ const make = Effect.gen(function* () {
       normalized.defaultWorkspaceId,
     ).id;
 
+  const resolveConcreteWorkspaceId = (
+    normalized: {
+      readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
+      readonly defaultWorkspaceId: T3WorkspaceProfileId;
+    },
+    requestedWorkspaceId: T3WorkspaceProfileId | null | undefined,
+  ): T3WorkspaceProfileId => {
+    const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
+      normalized.workspaces,
+      normalized.defaultWorkspaceId,
+    );
+    const requestedEffective = resolveActiveWorkspaceId(
+      normalized,
+      requestedWorkspaceId ?? undefined,
+    );
+    return isEverythingWorkspaceId(requestedEffective)
+      ? defaultConcreteWorkspaceId
+      : requestedEffective;
+  };
+
   const listThreadStates = Effect.fn("WorkspaceProfileService.listThreadStates")(function* () {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.mapError((cause) =>
@@ -463,10 +490,7 @@ const make = Effect.gen(function* () {
         normalized.workspaces,
         normalized.defaultWorkspaceId,
       );
-      const requestedEffective = resolveActiveWorkspaceId(normalized, input.workspaceProfileId);
-      const effectiveWorkspaceId = isEverythingWorkspaceId(requestedEffective)
-        ? defaultConcreteWorkspaceId
-        : requestedEffective;
+      const effectiveWorkspaceId = resolveConcreteWorkspaceId(normalized, input.workspaceProfileId);
       const existingRows = input.reuseExistingThread
         ? yield* materializeLegacyThreadRows(input.threadId, defaultConcreteWorkspaceId)
         : yield* store
@@ -678,49 +702,71 @@ const make = Effect.gen(function* () {
     return ownerByThreadId;
   });
 
-  const copyThreadWorkspacesOnPromote = Effect.fn(
-    "WorkspaceProfileService.copyThreadWorkspacesOnPromote",
-  )(function* (input: { readonly sourceThreadId: ThreadId; readonly promotedThreadId: ThreadId }) {
+  const resolveInheritedWorkspaces = Effect.fn(
+    "WorkspaceProfileService.resolveInheritedWorkspaces",
+  )(function* (input: {
+    readonly operation: string;
+    readonly sourceThreadId: ThreadId | null | undefined;
+    readonly fallbackWorkspaceProfileId?: T3WorkspaceProfileId | null | undefined;
+  }) {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.mapError((cause) =>
-        toWorkspaceProfileError("copyThreadWorkspacesOnPromote", cause, "Failed to read settings."),
+        toWorkspaceProfileError(input.operation, cause, "Failed to read settings."),
       ),
     );
     const normalized = normalizeWorkspaceProfiles(settings.workspaces, settings.defaultWorkspaceId);
     const activeConcreteIds = new Set(
       getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
     );
-    const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
-      normalized.workspaces,
-      normalized.defaultWorkspaceId,
+    const fallbackConcreteWorkspaceId = resolveConcreteWorkspaceId(
+      normalized,
+      input.fallbackWorkspaceProfileId,
     );
 
-    const ownerThreadId = yield* resolveWorkspaceOwnerThreadId(input.sourceThreadId);
-    const sourceRows = (yield* store
-      .listByThreadId(ownerThreadId)
-      .pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "copyThreadWorkspacesOnPromote",
-            cause,
-            "Failed to read source thread workspace state.",
-          ),
-        ),
-      )).filter((row) => activeConcreteIds.has(row.workspaceId));
-
-    const visibleSourceRows = sourceRows.filter((row) => row.archivedAt === null);
     const targetWorkspaceIds: T3WorkspaceProfileId[] = [];
-    const seenWorkspaces = new Set<T3WorkspaceProfileId>();
     const sourceRowByWorkspace = new Map<T3WorkspaceProfileId, ThreadWorkspaceStateEntry>();
-    for (const row of visibleSourceRows) {
-      if (seenWorkspaces.has(row.workspaceId)) continue;
-      seenWorkspaces.add(row.workspaceId);
-      targetWorkspaceIds.push(row.workspaceId);
-      sourceRowByWorkspace.set(row.workspaceId, row);
+
+    if (input.sourceThreadId !== null && input.sourceThreadId !== undefined) {
+      const ownerThreadId = yield* resolveWorkspaceOwnerThreadId(input.sourceThreadId);
+      const sourceRows = (yield* store
+        .listByThreadId(ownerThreadId)
+        .pipe(
+          Effect.mapError((cause) =>
+            toWorkspaceProfileError(
+              input.operation,
+              cause,
+              "Failed to read source thread workspace state.",
+            ),
+          ),
+        )).filter((row) => activeConcreteIds.has(row.workspaceId) && row.archivedAt === null);
+
+      const seenWorkspaces = new Set<T3WorkspaceProfileId>();
+      for (const row of sourceRows) {
+        if (seenWorkspaces.has(row.workspaceId)) continue;
+        seenWorkspaces.add(row.workspaceId);
+        targetWorkspaceIds.push(row.workspaceId);
+        sourceRowByWorkspace.set(row.workspaceId, row);
+      }
     }
-    if (targetWorkspaceIds.length === 0 && activeConcreteIds.has(defaultConcreteWorkspaceId)) {
-      targetWorkspaceIds.push(defaultConcreteWorkspaceId);
+
+    if (targetWorkspaceIds.length === 0 && activeConcreteIds.has(fallbackConcreteWorkspaceId)) {
+      targetWorkspaceIds.push(fallbackConcreteWorkspaceId);
     }
+
+    return {
+      activeConcreteIds,
+      targetWorkspaceIds,
+      sourceRowByWorkspace,
+    };
+  });
+
+  const copyThreadWorkspacesOnPromote = Effect.fn(
+    "WorkspaceProfileService.copyThreadWorkspacesOnPromote",
+  )(function* (input: { readonly sourceThreadId: ThreadId; readonly promotedThreadId: ThreadId }) {
+    const { targetWorkspaceIds, sourceRowByWorkspace } = yield* resolveInheritedWorkspaces({
+      operation: "copyThreadWorkspacesOnPromote",
+      sourceThreadId: input.sourceThreadId,
+    });
 
     const promotedBaseline = yield* store
       .getThreadBaseline(input.promotedThreadId)
@@ -787,6 +833,88 @@ const make = Effect.gen(function* () {
     }
     return entries;
   });
+
+  const inheritThreadWorkspaces = Effect.fn("WorkspaceProfileService.inheritThreadWorkspaces")(
+    function* (input: {
+      readonly sourceThreadId: ThreadId | null | undefined;
+      readonly targetThreadId: ThreadId;
+      readonly group?: ThreadGroup | null | undefined;
+      readonly fallbackWorkspaceProfileId?: T3WorkspaceProfileId | null | undefined;
+    }) {
+      const targetBaseline = yield* store
+        .getThreadBaseline(input.targetThreadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (targetBaseline !== null && !targetBaseline.isListed) {
+        return [] as ReadonlyArray<ThreadWorkspaceStateEntry>;
+      }
+
+      const { activeConcreteIds, targetWorkspaceIds } = yield* resolveInheritedWorkspaces({
+        operation: "inheritThreadWorkspaces",
+        sourceThreadId: input.sourceThreadId,
+        fallbackWorkspaceProfileId: input.fallbackWorkspaceProfileId,
+      });
+
+      const existingRows = yield* store
+        .listByThreadId(input.targetThreadId)
+        .pipe(
+          Effect.mapError((cause) =>
+            toWorkspaceProfileError(
+              "inheritThreadWorkspaces",
+              cause,
+              "Failed to read target thread workspace state.",
+            ),
+          ),
+        );
+      const existingConcreteRows = existingRows.filter((row) =>
+        activeConcreteIds.has(row.workspaceId),
+      );
+      if (existingConcreteRows.length > 0) {
+        return existingConcreteRows;
+      }
+
+      if (targetWorkspaceIds.length === 0) {
+        return [] as ReadonlyArray<ThreadWorkspaceStateEntry>;
+      }
+
+      const now = yield* nowIso();
+      const group = input.group ?? null;
+      const entries: ThreadWorkspaceStateEntry[] = targetWorkspaceIds.map((workspaceId) => ({
+        threadId: input.targetThreadId,
+        workspaceId,
+        seenAt: now,
+        lastSentAt: now,
+        sentFromWorkspaceId: null,
+        settledAt: null,
+        archivedAt: null,
+        pinnedAt: null,
+        group,
+      }));
+
+      yield* store
+        .upsertMany(entries)
+        .pipe(
+          Effect.mapError((cause) =>
+            toWorkspaceProfileError(
+              "inheritThreadWorkspaces",
+              cause,
+              "Failed to persist inherited workspace ownership.",
+            ),
+          ),
+        );
+
+      if (group !== null) {
+        for (const workspaceId of targetWorkspaceIds) {
+          yield* updateWorkspaceDefaultViewPinOrGroup(workspaceId, input.targetThreadId, {
+            kind: "group",
+            group,
+          });
+        }
+      }
+
+      yield* publish({ kind: "upsert", entries });
+      return entries;
+    },
+  );
 
   const clearSubthreadWorkspaceStates = Effect.fn(
     "WorkspaceProfileService.clearSubthreadWorkspaceStates",
@@ -1747,6 +1875,7 @@ const make = Effect.gen(function* () {
 
     recordThreadCreated,
     copyThreadWorkspacesOnPromote,
+    inheritThreadWorkspaces,
     clearSubthreadWorkspaceStates,
 
     dispatchCommand: Effect.fn("WorkspaceProfileService.dispatchCommand")(function* <E, R>(
@@ -1800,11 +1929,18 @@ const make = Effect.gen(function* () {
 
         case "thread.fork": {
           const result = yield* dispatchGlobal(command);
-          if (command.sideChat !== true) {
-            yield* recordThreadCreated({
-              threadId: command.targetThreadId,
-              workspaceProfileId: effectiveWorkspaceId,
-            });
+          if (command.sideChat !== true && command.asSubagent !== true) {
+            if (isEverything) {
+              yield* inheritThreadWorkspaces({
+                sourceThreadId: command.sourceThreadId,
+                targetThreadId: command.targetThreadId,
+              });
+            } else {
+              yield* recordThreadCreated({
+                threadId: command.targetThreadId,
+                workspaceProfileId: effectiveWorkspaceId,
+              });
+            }
           }
           return result;
         }

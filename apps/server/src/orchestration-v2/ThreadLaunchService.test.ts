@@ -40,6 +40,8 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
+import * as WorkspaceProfileStore from "../workspaceProfiles/WorkspaceProfileStore.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
@@ -1056,4 +1058,121 @@ it.live(
         }).pipe(Effect.provide(layerTaskFolders));
       }),
     ),
+);
+
+it.effect(
+  "ThreadLaunchService inherits caller workspace affinity for listed threads and skips non-listed or caller-managed launches",
+  () =>
+    Effect.gen(function* () {
+      const base = McpToolkitSupport.makeMcpTestBaseLayer({
+        prefix: "t3-launch-workspace-",
+        name: "thread-launch-workspace",
+        adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([codexAdapter]),
+      });
+      const project = {
+        id: projectId,
+        title: "Project",
+        workspaceRoot: "/projects/launch-workspace",
+        repositoryIdentity: null,
+        faviconPath: null,
+        defaultModelSelection: modelSelection,
+        defaultThreadEnvMode: null,
+        scripts: [],
+        trackedFolders: [],
+        pinnedAt: null,
+        archivedAt: null,
+        createdAt: "2026-06-20T00:00:00.000Z",
+        updatedAt: "2026-06-20T00:00:00.000Z",
+        deletedAt: null,
+      } as const;
+      const workspaceStoreLayer = WorkspaceProfileStore.layer.pipe(Layer.provide(base));
+      const workspaceProfilesLayer = WorkspaceProfileService.layer.pipe(
+        Layer.provideMerge(workspaceStoreLayer),
+        Layer.provide(base),
+      );
+      const overrides = Layer.mergeAll(
+        Layer.effect(
+          ProjectService.ProjectService,
+          Effect.map(ProjectService.ProjectService, (service) =>
+            ProjectService.ProjectService.of({
+              ...service,
+              getById: (id) =>
+                Effect.succeed(id === projectId ? Option.some(project) : Option.none()),
+              getByWorkspaceRoot: () => Effect.succeedSome(project),
+            }),
+          ),
+        ),
+        Layer.succeed(
+          ProjectSetupScriptRunner.ProjectSetupScriptRunner,
+          ProjectSetupScriptRunner.ProjectSetupScriptRunner.of({
+            runForThread: () => Effect.succeed({ status: "no-script" as const }),
+          }),
+        ),
+        Layer.effect(
+          ManagedProjectFolders.ManagedProjectFolders,
+          Effect.map(ManagedProjectFolders.ManagedProjectFolders, (service) =>
+            ManagedProjectFolders.ManagedProjectFolders.of({
+              ...service,
+              scratchRoot: Effect.succeedNone,
+              settledScratchRoot: Effect.succeedNone,
+              isScratchProject: () => Effect.succeed(false),
+              folderForThread: () => Effect.succeedNone,
+              namedProjectsRoot: "/projects",
+            }),
+          ),
+        ),
+        workspaceProfilesLayer,
+      ).pipe(Layer.provideMerge(base));
+      const layerLaunch = Layer.fresh(ThreadLaunch.layer).pipe(Layer.provideMerge(overrides));
+
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const workspaceProfiles = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const workspaceStore = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+
+        const work = yield* workspaceProfiles.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+
+        // Create parent thread owned by Work (simulating WS launch + recordThreadCreated).
+        const parentId = ThreadId.make("thread:launch-ws-parent");
+        yield* launches.launch({
+          ...launchInput({ command: "launch:ws-parent", thread: parentId }),
+          skipWorkspaceAffinity: true,
+        });
+        assert.deepStrictEqual(yield* workspaceStore.listByThreadId(parentId), []);
+        yield* workspaceProfiles.recordThreadCreated({
+          threadId: parentId,
+          workspaceProfileId: work.workspace.id,
+        });
+
+        // Listed launch via callerThreadId (no initialMessage) inherits Work.
+        const spawnedId = ThreadId.make("thread:launch-ws-child");
+        yield* launches.launch({
+          ...launchInput({ command: "launch:ws-child", thread: spawnedId }),
+          callerThreadId: parentId,
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const spawnedRows = yield* workspaceStore.listByThreadId(spawnedId);
+        assert.deepStrictEqual(
+          spawnedRows.map((row) => row.workspaceId),
+          [work.workspace.id],
+        );
+        assert.isNull(spawnedRows[0]?.sentFromWorkspaceId);
+        assert.isNull(spawnedRows[0]?.settledAt);
+
+        // Subagent launch writes 0 rows.
+        const subagentId = ThreadId.make("thread:launch-ws-subagent");
+        yield* launches.launch({
+          ...launchInput({ command: "launch:ws-subagent", thread: subagentId }),
+          callerThreadId: parentId,
+          subagentParent: { parentThreadId: parentId, rootThreadId: parentId },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        assert.deepStrictEqual(yield* workspaceStore.listByThreadId(subagentId), []);
+      }).pipe(Effect.provide(layerLaunch));
+    }),
 );

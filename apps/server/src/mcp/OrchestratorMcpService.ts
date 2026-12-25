@@ -4835,6 +4835,27 @@ const make = Effect.gen(function* () {
                     ),
                   ),
                 );
+              if (workspaceProfiles !== undefined) {
+                yield* workspaceProfiles
+                  .inheritThreadWorkspaces({
+                    sourceThreadId: parent.thread.id,
+                    targetThreadId: threadId,
+                  })
+                  .pipe(
+                    Effect.catchCause((cause) =>
+                      Cause.hasInterruptsOnly(cause)
+                        ? Effect.interrupt
+                        : Effect.logWarning(
+                            "Failed to inherit workspace affinity onto created thread",
+                            {
+                              sourceThreadId: parent.thread.id,
+                              targetThreadId: threadId,
+                              cause,
+                            },
+                          ),
+                    ),
+                  );
+              }
               // A receipt can appear after target resolution; use the committed thread's selection.
               const resolvedModelSelection = (yield* threadManagement
                 .getThreadRecords(threadId, [])

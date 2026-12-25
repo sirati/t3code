@@ -130,7 +130,7 @@ const MailboxTool = Tool.make("t3_mailbox", {
 
 const MailboxTriageTool = Tool.make("t3_mailbox_triage", {
   description:
-    "Forked read-only Postbox triage actions. `submit_summary`: submit mandatory compact summary (<=3 sentences, <=30 words, no numbers/stats/abbreviations). `forward`: raw unmodified + steer. `trim`: section summary + quotes only where needed + steer. `escalate`: fork main thread ONLY if genuinely unable to decide. `redirect`: send to better-suited thread. `self_clarify`: clarify unclear prior instructions to unforked base postbox (never an action log). `withhold`: archive without delivering.",
+    "Forked read-only Postbox triage actions. `submit_summary`: submit mandatory compact summary (<=3 sentences, <=30 words, no numbers/stats/abbreviations). `forward`: raw unmodified + steer. `trim`: section summary + quotes only where needed + steer. `escalate`: fork main thread to handle the issue itself (ONLY when unable to triage). `redirect`: send to better-suited thread. `self_clarify`: clarify unclear prior instructions to unforked base postbox (never an action log). `withhold`: archive without delivering.",
   parameters: Schema.Struct({
     action: MailboxTriageToolAction,
     messageId: Schema.optional(MailboxMessageId),

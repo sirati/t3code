@@ -1,6 +1,8 @@
 import {
   CLIENT_CAPABILITIES_HEADER,
   CLIENT_CAPABILITIES_QUERY_PARAM,
+  isImplicitJobForkThreadId,
+  isPostboxEscalationThreadId,
   POSTBOX_UI_CAPABILITY,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
@@ -53,9 +55,31 @@ export function isPostboxTriageThread(
   shell: Pick<OrchestrationV2ThreadShell, "id" | "lineage">,
   baseThreads?: ReadonlyMap<ThreadId, ThreadId> | undefined,
 ): boolean {
-  if (shell.id.startsWith(POSTBOX_TRIAGE_THREAD_ID_PREFIX)) return true;
+  if (
+    shell.id.startsWith(POSTBOX_TRIAGE_THREAD_ID_PREFIX) ||
+    isPostboxEscalationThreadId(shell.id)
+  ) {
+    return true;
+  }
   const parentId = shell.lineage.parentThreadId;
   return parentId !== null && isPostboxBaseThreadId(parentId, baseThreads);
+}
+
+function normalizeImplicitJobForkThread<
+  T extends Pick<OrchestrationV2ThreadShell, "id" | "lineage">,
+>(thread: T): T {
+  if (!isImplicitJobForkThreadId(thread.id)) return thread;
+  if (thread.lineage.relationshipToParent === "subagent" && thread.lineage.sideChat !== true) {
+    return thread;
+  }
+  const { sideChat: _removedSideChat, ...restLineage } = thread.lineage;
+  return {
+    ...thread,
+    lineage: {
+      ...restLineage,
+      relationshipToParent: "subagent" as const,
+    },
+  };
 }
 
 function ownerThreadIdOfPostboxBase(
@@ -89,14 +113,36 @@ export function projectShellsForVanillaPostbox(input: {
     return ownerShell?.lineage.relationshipToParent === "subagent";
   };
 
+  const requestedBaseOwnerId =
+    requestedId !== undefined && isPostboxBaseThreadId(requestedId, input.baseThreads)
+      ? (input.baseThreads?.get(requestedId) ?? requestedParentId)
+      : null;
+
   const result: OrchestrationV2ThreadShell[] = [];
   for (const shell of input.shells) {
     if (isPostboxTriageThread(shell, input.baseThreads)) {
+      const allowedInRequestedFamily =
+        requestedId !== undefined &&
+        (shell.id === requestedId ||
+          (shell.lineage.parentThreadId === requestedId &&
+            (isPostboxBaseThreadId(requestedId, input.baseThreads) ||
+              (!shell.id.startsWith(POSTBOX_TRIAGE_THREAD_ID_PREFIX) &&
+                !isPostboxEscalationThreadId(shell.id)))) ||
+          (isPostboxEscalationThreadId(shell.id) &&
+            requestedBaseOwnerId !== null &&
+            shell.lineage.parentThreadId === requestedBaseOwnerId));
+      if (allowedInRequestedFamily) {
+        result.push(normalizeImplicitJobForkThread(shell));
+      }
+      continue;
+    }
+
+    if (isImplicitJobForkThreadId(shell.id)) {
       if (
         requestedId !== undefined &&
         (shell.lineage.parentThreadId === requestedId || shell.id === requestedId)
       ) {
-        result.push(shell);
+        result.push(normalizeImplicitJobForkThread(shell));
       }
       continue;
     }
@@ -131,6 +177,9 @@ export function projectSingleShellForVanillaPostbox(input: {
   | { readonly visible: false }
   | { readonly visible: true; readonly shell: OrchestrationV2ThreadShell } {
   if (isPostboxTriageThread(input.shell, input.baseThreads)) {
+    return { visible: false };
+  }
+  if (isImplicitJobForkThreadId(input.shell.id)) {
     return { visible: false };
   }
   if (isPostboxBaseThreadId(input.shell.id, input.baseThreads)) {
@@ -169,19 +218,21 @@ export function projectThreadProjectionForVanillaPostbox(
   projection: OrchestrationV2ThreadProjection,
   baseThreads?: ReadonlyMap<ThreadId, ThreadId> | undefined,
 ): OrchestrationV2ThreadProjection {
-  if (
-    !isPostboxBaseThreadId(projection.thread.id, baseThreads) ||
-    projection.thread.title === VANILLA_POSTBOX_TITLE
-  ) {
-    return projection;
-  }
-  return {
-    ...projection,
-    thread: {
-      ...projection.thread,
-      title: VANILLA_POSTBOX_TITLE,
-    },
-  };
+  const normalizedThread = normalizeImplicitJobForkThread(projection.thread);
+  const renamedThread =
+    isPostboxBaseThreadId(normalizedThread.id, baseThreads) &&
+    normalizedThread.title !== VANILLA_POSTBOX_TITLE
+      ? {
+          ...normalizedThread,
+          title: VANILLA_POSTBOX_TITLE,
+        }
+      : normalizedThread;
+  return renamedThread === projection.thread
+    ? projection
+    : {
+        ...projection,
+        thread: renamedThread,
+      };
 }
 
 const isPlainObject = (value: unknown): value is Readonly<Record<string, unknown>> => {

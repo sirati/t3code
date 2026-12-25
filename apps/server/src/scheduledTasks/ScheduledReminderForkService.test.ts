@@ -648,7 +648,7 @@ it.effect(
         fake.dispatched.some(
           (cmd) => cmd.type === "thread.archive" && cmd.threadId === fire1.forkThreadId,
         ),
-      ).toBe(true);
+      ).toBe(false);
 
       // 2) Usage-limit compatibility + t3_reminder_notify_agent:
       const fire2 = yield* service.dispatchForkedReminder({

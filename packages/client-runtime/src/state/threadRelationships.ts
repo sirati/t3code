@@ -45,7 +45,12 @@ export interface ThreadRelationshipWalkRow {
 export function resolveMergeBackTargetThreadId(
   projection: Pick<ThreadStructure, "thread"> | null,
 ): ThreadId | null {
-  if (projection?.thread.lineage.relationshipToParent !== "fork") return null;
+  if (
+    projection?.thread.lineage.relationshipToParent !== "fork" ||
+    isImplicitJobForkThreadId(projection.thread.id)
+  ) {
+    return null;
+  }
   return projection.thread.forkedFrom?.type === "run"
     ? projection.thread.forkedFrom.threadId
     : projection.thread.lineage.parentThreadId;
@@ -126,8 +131,10 @@ export function deriveThreadRelationshipGraph(input: {
       ? [...threads, { ...selectedThread, activityRunStatus: null, status: null }]
       : threads;
   for (const thread of lineageThreads) {
+    const isSubagent =
+      thread.lineage.relationshipToParent === "subagent" || isImplicitJobForkThreadId(thread.id);
     const parentThreadId =
-      thread.lineage.relationshipToParent === "subagent" && thread.lineage.parentThreadId !== null
+      isSubagent && thread.lineage.parentThreadId !== null
         ? thread.lineage.parentThreadId
         : thread.forkedFrom?.type === "run"
           ? thread.forkedFrom.threadId
@@ -136,7 +143,7 @@ export function deriveThreadRelationshipGraph(input: {
     addEdge({
       sourceThreadId: parentThreadId,
       targetThreadId: thread.id,
-      kind: thread.lineage.relationshipToParent === "subagent" ? "subagent" : "fork",
+      kind: isSubagent ? "subagent" : "fork",
       status: thread.activityRunStatus ?? thread.status,
     });
   }

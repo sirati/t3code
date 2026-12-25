@@ -12930,7 +12930,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               location === "active"
                 ? sql` AND t.archived_at IS NULL`
                 : location === "archive"
-                  ? sql` AND t.archived_at IS NOT NULL`
+                  ? sql` AND t.archived_at IS NOT NULL${
+                      threadId === undefined && threadIds === undefined && familyOf === undefined
+                        ? sql` AND ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'`
+                        : sql``
+                    }`
                   : sql``
             }${
               unsettledOnly
@@ -13799,11 +13803,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const worktreePath = options?.worktreePath;
       const worktreeKey =
         worktreePath === undefined ? undefined : normalizeProjectPathForComparison(worktreePath);
+      const excludeHiddenArchivedSubthreads =
+        options?.location === "archive" &&
+        options.threadIds === undefined &&
+        options.familyOf === undefined;
       const targetThreadRows = (yield* selectShellThreadRows(undefined, options)).filter(
         (row) =>
-          worktreePath === undefined ||
-          (row.worktree_path !== null &&
-            normalizeProjectPathForComparison(row.worktree_path) === worktreeKey),
+          (!excludeHiddenArchivedSubthreads || !isImplicitJobForkThreadId(row.thread_id)) &&
+          (worktreePath === undefined ||
+            (row.worktree_path !== null &&
+              normalizeProjectPathForComparison(row.worktree_path) === worktreeKey)),
       );
       const rows = yield* readShellRows(targetThreadRows);
       const sequenceRows = yield* sql<{ readonly snapshot_sequence: number | null }>`

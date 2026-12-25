@@ -855,9 +855,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           expect(yield* service.getVerifierSession(fork1.targetThreadId)).toBeUndefined();
           expect(
             dispatched.some(
-              (cmd) => cmd.type === "thread.archive" && cmd.threadId === fork1.targetThreadId,
+              (cmd) => cmd.type === "thread.settle" && cmd.threadId === fork1.targetThreadId,
             ),
           ).toBe(true);
+          expect(
+            dispatched.some(
+              (cmd) => cmd.type === "thread.archive" && cmd.threadId === fork1.targetThreadId,
+            ),
+          ).toBe(false);
 
           // 2) Parent finishes run 2 -> new verifier fork calls markDone -> no extra parent message!
           const parentState = threads.get(parentThreadId)!;

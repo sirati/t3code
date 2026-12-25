@@ -1,12 +1,13 @@
-import { isIntermediateCheckpointBaseline } from "@t3tools/contracts";
+import { isImplicitJobForkThreadId, isIntermediateCheckpointBaseline } from "@t3tools/contracts";
 import type {
   CheckpointId,
   MessageId,
   NodeId,
   OrchestrationV2Checkpoint,
   OrchestrationV2CheckpointFileTotals,
-  OrchestrationV2DomainEvent,
   OrchestrationV2ContextHandoff,
+  OrchestrationV2ContextTransfer,
+  OrchestrationV2DomainEvent,
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2StoredEvent,
   OrchestrationV2Subagent,
@@ -707,6 +708,19 @@ export function projectContextHandoffForWire(
   };
 }
 
+export function isHiddenImplicitJobForkTransfer(
+  transfer: Pick<OrchestrationV2ContextTransfer, "type" | "targetThreadId">,
+): boolean {
+  return transfer.type === "fork" && isImplicitJobForkThreadId(transfer.targetThreadId);
+}
+
+export function isHiddenWireDomainEvent(event: OrchestrationV2DomainEvent): boolean {
+  return (
+    (event.type === "context-transfer.created" || event.type === "context-transfer.updated") &&
+    isHiddenImplicitJobForkTransfer(event.payload)
+  );
+}
+
 export function projectThreadProjectionForWire(
   projection: OrchestrationV2ThreadProjection,
   options?: WireProjectionOptions,
@@ -720,10 +734,14 @@ export function projectThreadProjectionForWire(
     projectedById.set(key, projected);
     return projected;
   };
+  const contextTransfers = projection.contextTransfers.some(isHiddenImplicitJobForkTransfer)
+    ? projection.contextTransfers.filter((transfer) => !isHiddenImplicitJobForkTransfer(transfer))
+    : projection.contextTransfers;
   return {
     ...projection,
     checkpoints: projection.checkpoints.map(projectRewindCheckpoint),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
+    contextTransfers,
     ...(options?.compactItemBodies === true
       ? { subagents: projection.subagents.map(compactSubagentRecordForWire) }
       : {}),

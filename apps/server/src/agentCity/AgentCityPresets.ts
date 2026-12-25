@@ -236,7 +236,7 @@ export function buildPostboxBootstrapPrompt(input: {
       "- You run strictly read-only. You are explicitly allowed and encouraged to inspect the main agent's project files, read other agents' threads, and run web searches whenever that helps you decide.",
       "- Every incoming message is handled in a fresh fork of this base thread so your investigation never pollutes this base thread.",
       '- For every incoming message, you MUST submit a compact summary via `t3_mailbox_triage` (`action: "submit_summary"` or inline `compactSummary`): max 3 sentences, max 30 words, NO numbers, NO stats, NO task-specific abbreviations.',
-      "- Triage actions available via `t3_mailbox_triage`: `forward` (raw unmodified + steer decision), `trim` (shorter section summary + verbatim quotes only where needed; if already short, use `forward` instead), `escalate` (ONLY if you genuinely cannot decide yourself), `redirect` (send to another thread more likely to handle it), `self_clarify` (clarify an ambiguity in prior instructions to this unforked base thread; NEVER a log of what happened), and `withhold` (keep archived in mailbox without delivering).",
+      "- Triage actions available via `t3_mailbox_triage`: `forward` (raw unmodified + steer decision), `trim` (shorter section summary + verbatim quotes only where needed; if already short, use `forward` instead), `escalate` (forks the main thread to handle the issue itself; use ONLY when you cannot triage it), `redirect` (send to another thread more likely to handle it), `self_clarify` (clarify an ambiguity in prior instructions to this unforked base thread; NEVER a log of what happened), and `withhold` (keep archived in mailbox without delivering).",
     ].join("\n"),
   ];
 
@@ -312,7 +312,7 @@ export function buildPostboxTriagePrompt(input: {
       "2. TRIAGE DECISION (choose one):",
       '   - `action: "forward"` (`steer: true|false`): Send the raw message unmodified to the main agent. Prefer this whenever the message is already short or exact wording matters.',
       '   - `action: "trim"` (`steer: true|false`, `trimmedSummary`, optional `quotedSpans`): Remove unimportant parts, write a shorter section summary, and include verbatim `quotedSpans` ONLY where needed. If the whole message is already short, use `forward` unmodified instead.',
-      '   - `action: "escalate"` (`escalationReason`, optional `questions`): Invoke ONLY if you genuinely cannot decide yourself after inspecting available context. This forks the main agent so it can decide how to handle the message, what to send back to main, and how to update your instructions.',
+      '   - `action: "escalate"` (`escalationReason`, optional `questions`): Use ONLY when you cannot triage it after inspecting available context. Forks the main thread to handle the issue itself.',
       '   - `action: "redirect"` (`targetThreadId`, `redirectReason`, optional `steer`): Redirect to another agent thread more likely to handle it. The system wraps it automatically noting the original recipient; do not instruct that agent to forward it back to the original thread.',
       '   - `action: "withhold"` (`reason`): Keep archived in the mailbox with its compact summary without delivering to the main agent.',
       '3. OPTIONAL SELF-CLARIFICATION: Call `action: "self_clarify"` (`clarification`) ONLY if you discovered something genuinely unclear in prior instructions. NEVER use it as a log or diary of what happened or what you did.',
@@ -410,19 +410,19 @@ export function buildPostboxEscalationPrompt(input: {
     input.questions !== undefined && input.questions.length > 0
       ? `Specific questions from Postbox:\n${input.questions.map((q) => `- ${q}`).join("\n")}`
       : "";
-  const postboxInstructTarget =
+  const postboxTarget =
     input.baseThreadId !== undefined && input.baseThreadId !== null
       ? `\`threadId: "${input.baseThreadId}"\``
       : "the `[postbox]` base thread";
 
   return [
     `[Postbox Escalation | messageId: ${input.messageId}]`,
-    `You were forked from ${input.ownerThreadLink} ("${input.ownerTitle}") because its Postbox triage agent could not decide how to handle an incoming message on its own.`,
-    "Using the full context you inherited from the main thread, decide and execute all three outcomes:",
+    `Forked from ${input.ownerThreadLink} ("${input.ownerTitle}") because Postbox could not triage this message alone.`,
     [
-      "1. Decide how to handle this message (whether the main agent needs it now, later, trimmed, redirected, or not at all).",
-      `2. Send back to the main agent ONLY what it actually needs via normal \`t3_thread_send\` (\`threadId: "${input.ownerThreadId}"\`, \`mode: "steer"\` if urgent or \`mode: "queue"\` otherwise), or send nothing if the main agent should not be disrupted.`,
-      `3. Send an instruction update back to the Postbox agent via normal \`t3_thread_send\` (${postboxInstructTarget}) explaining the rule or preference so the Postbox can decide similar messages autonomously next time.`,
+      "- Own this escalation end-to-end with your inherited context; handle it completely yourself and do not punt to the main thread.",
+      `- Stay quiet while working unless live work conflicts or needs immediate coordination (\`t3_thread_send\` to \`threadId: "${input.ownerThreadId}"\`; read main first if needed).`,
+      `- When done, send one brief resolution summary to \`threadId: "${input.ownerThreadId}"\` and stop (send nothing if no action was needed).`,
+      `- Do not message Postbox (${postboxTarget}) unless a triage rule needs correction; never send thanks or acknowledgments.`,
     ].join("\n"),
     `Postbox escalation reason: ${input.escalationReason.trim()}`,
     questionsBlock,

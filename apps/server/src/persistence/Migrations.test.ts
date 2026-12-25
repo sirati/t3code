@@ -395,6 +395,261 @@ describe("runMigrations", () => {
         assert.deepStrictEqual(yield* readRemaining(), expected);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
+
+  it.effect(
+    "normalizes legacy implicit job forks in migration 181 while leaving real forks and live subagents untouched",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 180 });
+
+        const insertThread = (input: {
+          readonly threadId: string;
+          readonly title: string;
+          readonly updatedAt?: string;
+          readonly archivedAt?: string | null;
+          readonly payload: Record<string, unknown>;
+        }) => sql`
+          INSERT INTO orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+            active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json
+          )
+          VALUES (
+            ${input.threadId}, 'proj-1', ${input.title}, 'codex', 'full-access', 'default',
+            NULL, '2026-12-01T00:00:00.000Z', ${input.updatedAt ?? "2026-12-02T00:00:00.000Z"},
+            ${input.archivedAt ?? null}, NULL, ${JSON.stringify(input.payload)}
+          )
+        `;
+
+        const insertState = (threadId: string, workspaceId: string) => sql`
+          INSERT INTO thread_workspace_state (
+            thread_id, workspace_id, seen_at, last_sent_at, sent_from_workspace_id,
+            settled_at, archived_at, pinned_at, group_json
+          )
+          VALUES (
+            ${threadId}, ${workspaceId}, '2026-12-01T00:00:00.000Z', NULL, NULL,
+            NULL, NULL, NULL, NULL
+          )
+        `;
+
+        // Legacy archived fork-send:* row with [Fork] prefix, relationshipToParent: "fork", sideChat: true
+        yield* insertThread({
+          threadId: "fork-send:legacy-1",
+          title: "[Fork] GeistAttn Impl",
+          archivedAt: "2026-12-03T00:00:00.000Z",
+          payload: {
+            id: "fork-send:legacy-1",
+            title: "[Fork] GeistAttn Impl",
+            archivedAt: "2026-12-03T00:00:00.000Z",
+            settledAt: null,
+            settledOverride: null,
+            lineage: {
+              rootThreadId: "t-parent",
+              parentThreadId: "t-parent",
+              relationshipToParent: "fork",
+              sideChat: true,
+            },
+          },
+        });
+        yield* insertState("fork-send:legacy-1", "default");
+
+        // Legacy unarchived fork-send:* row with relationshipToParent: "fork" and sideChat: true
+        yield* insertThread({
+          threadId: "fork-send:legacy-unarchived",
+          title: "[Fork] Live Legacy",
+          updatedAt: "2026-12-04T00:00:00.000Z",
+          archivedAt: null,
+          payload: {
+            id: "fork-send:legacy-unarchived",
+            title: "[Fork] Live Legacy",
+            archivedAt: null,
+            settledAt: null,
+            settledOverride: null,
+            lineage: {
+              rootThreadId: "t-parent",
+              parentThreadId: "t-parent",
+              relationshipToParent: "fork",
+              sideChat: true,
+            },
+          },
+        });
+
+        // Legacy archived agent-city:fork-loop:* row
+        yield* insertThread({
+          threadId: "agent-city:fork-loop:old-1",
+          title: "Loop run",
+          archivedAt: "2026-12-05T00:00:00.000Z",
+          payload: {
+            id: "agent-city:fork-loop:old-1",
+            title: "Loop run",
+            archivedAt: "2026-12-05T00:00:00.000Z",
+            settledAt: "2026-12-05T00:00:00.000Z",
+            settledOverride: "settled",
+            lineage: {
+              rootThreadId: "t-parent",
+              parentThreadId: "t-parent",
+              relationshipToParent: "fork",
+              sideChat: true,
+            },
+          },
+        });
+
+        // Active post-Wave-13 postbox-triage:* subagent must NOT be force-settled
+        yield* insertThread({
+          threadId: "postbox-triage:live-1",
+          title: "[Postbox Triage] abc12345",
+          archivedAt: null,
+          payload: {
+            id: "postbox-triage:live-1",
+            title: "[Postbox Triage] abc12345",
+            archivedAt: null,
+            settledAt: null,
+            settledOverride: null,
+            lineage: {
+              rootThreadId: "t-parent",
+              parentThreadId: "postbox-base:owner",
+              relationshipToParent: "subagent",
+            },
+          },
+        });
+
+        // Real user conversation fork (UUID) must remain untouched
+        yield* insertThread({
+          threadId: "019c0000-0000-7000-8000-000000000001",
+          title: "[Fork] User Exploration",
+          archivedAt: "2026-12-06T00:00:00.000Z",
+          payload: {
+            id: "019c0000-0000-7000-8000-000000000001",
+            title: "[Fork] User Exploration",
+            archivedAt: "2026-12-06T00:00:00.000Z",
+            settledAt: null,
+            settledOverride: null,
+            lineage: {
+              rootThreadId: "t-parent",
+              parentThreadId: "t-parent",
+              relationshipToParent: "fork",
+            },
+          },
+        });
+        yield* insertState("019c0000-0000-7000-8000-000000000001", "default");
+
+        yield* runMigrations();
+
+        const readRows = () =>
+          sql<{
+            readonly thread_id: string;
+            readonly title: string;
+            readonly archived_at: string | null;
+            readonly payload_json: string;
+          }>`
+            SELECT thread_id, title, archived_at, payload_json
+            FROM orchestration_v2_projection_threads
+            ORDER BY thread_id
+          `;
+
+        const readStates = () =>
+          sql<{ readonly thread_id: string; readonly workspace_id: string }>`
+            SELECT thread_id, workspace_id
+            FROM thread_workspace_state
+            ORDER BY thread_id, workspace_id
+          `;
+
+        const verify = Effect.gen(function* () {
+          const rows = new Map((yield* readRows()).map((row) => [row.thread_id, row]));
+
+          const legacyArchived = rows.get("fork-send:legacy-1")!;
+          assert.strictEqual(legacyArchived.title, "[Task] GeistAttn Impl");
+          assert.isNull(legacyArchived.archived_at);
+          assert.deepStrictEqual(JSON.parse(legacyArchived.payload_json), {
+            id: "fork-send:legacy-1",
+            title: "[Task] GeistAttn Impl",
+            archivedAt: null,
+            settledAt: "2026-12-03T00:00:00.000Z",
+            settledOverride: "settled",
+            lineage: {
+              rootThreadId: "t-parent",
+              parentThreadId: "t-parent",
+              relationshipToParent: "subagent",
+            },
+          });
+
+          const legacyUnarchived = rows.get("fork-send:legacy-unarchived")!;
+          assert.strictEqual(legacyUnarchived.title, "[Task] Live Legacy");
+          assert.isNull(legacyUnarchived.archived_at);
+          assert.deepStrictEqual(JSON.parse(legacyUnarchived.payload_json), {
+            id: "fork-send:legacy-unarchived",
+            title: "[Task] Live Legacy",
+            archivedAt: null,
+            settledAt: "2026-12-04T00:00:00.000Z",
+            settledOverride: "settled",
+            lineage: {
+              rootThreadId: "t-parent",
+              parentThreadId: "t-parent",
+              relationshipToParent: "subagent",
+            },
+          });
+
+          const legacyLoop = rows.get("agent-city:fork-loop:old-1")!;
+          assert.strictEqual(legacyLoop.title, "Loop run");
+          assert.isNull(legacyLoop.archived_at);
+          assert.deepStrictEqual(JSON.parse(legacyLoop.payload_json), {
+            id: "agent-city:fork-loop:old-1",
+            title: "Loop run",
+            archivedAt: null,
+            settledAt: "2026-12-05T00:00:00.000Z",
+            settledOverride: "settled",
+            lineage: {
+              rootThreadId: "t-parent",
+              parentThreadId: "t-parent",
+              relationshipToParent: "subagent",
+            },
+          });
+
+          const liveTriage = rows.get("postbox-triage:live-1")!;
+          assert.deepStrictEqual(JSON.parse(liveTriage.payload_json), {
+            id: "postbox-triage:live-1",
+            title: "[Postbox Triage] abc12345",
+            archivedAt: null,
+            settledAt: null,
+            settledOverride: null,
+            lineage: {
+              rootThreadId: "t-parent",
+              parentThreadId: "postbox-base:owner",
+              relationshipToParent: "subagent",
+            },
+          });
+
+          const userFork = rows.get("019c0000-0000-7000-8000-000000000001")!;
+          assert.strictEqual(userFork.title, "[Fork] User Exploration");
+          assert.strictEqual(userFork.archived_at, "2026-12-06T00:00:00.000Z");
+          assert.deepStrictEqual(JSON.parse(userFork.payload_json), {
+            id: "019c0000-0000-7000-8000-000000000001",
+            title: "[Fork] User Exploration",
+            archivedAt: "2026-12-06T00:00:00.000Z",
+            settledAt: null,
+            settledOverride: null,
+            lineage: {
+              rootThreadId: "t-parent",
+              parentThreadId: "t-parent",
+              relationshipToParent: "fork",
+            },
+          });
+
+          assert.deepStrictEqual(yield* readStates(), [
+            { thread_id: "019c0000-0000-7000-8000-000000000001", workspace_id: "default" },
+          ]);
+        });
+
+        yield* verify;
+
+        // Re-running migration 181 directly must be completely idempotent.
+        const migration181 = (yield* Effect.promise(
+          () => import("./Migrations/181_NormalizeLegacyImplicitJobForks.ts"),
+        )).default;
+        yield* migration181;
+        yield* verify;
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });
 
 // The npm launcher reads the highest migration id from these file names.

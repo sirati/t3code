@@ -38,6 +38,7 @@ import {
   resolveLatestMergeBackRun,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import {
+  isImplicitJobForkThreadId,
   isProviderNativeSubagentThread,
   NodeId,
   type EnvironmentId,
@@ -740,7 +741,11 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
     sideChats = [],
   } = groupBy(visibleRelationships, ({ threadId, edge }) => {
     const isParent = isParentThreadRelationship(edge, props.threadId);
-    if (!isParent && graph.nodes.get(threadId)?.thread?.lineage.sideChat === true)
+    if (
+      !isParent &&
+      !isImplicitJobForkThreadId(threadId) &&
+      graph.nodes.get(threadId)?.thread?.lineage.sideChat === true
+    )
       return "sideChats";
     if (edge.kind !== "subagent" || isParent) return "related";
     return isFinishedAgentStatus(edge.status) ? "previous" : "active";
@@ -966,7 +971,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
       ? CornerLeftUpIcon
       : isSubagent
         ? BotIcon
-        : node?.thread?.lineage.sideChat === true
+        : !isImplicitJobForkThreadId(threadId) && node?.thread?.lineage.sideChat === true
           ? MessagesSquareIcon
           : GitForkIcon;
 
@@ -1021,7 +1026,8 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
       ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
       : "";
     const project = projects.find((project) => project.id === childThread?.projectId);
-    const isSideChat = node?.thread?.lineage.sideChat === true && !isParent;
+    const isSideChat =
+      !isImplicitJobForkThreadId(threadId) && node?.thread?.lineage.sideChat === true && !isParent;
     const hint = relationshipHint(edge, props.threadId, isSideChat, m);
     const openProps =
       isSideChat || (isSubagent && !isParent)

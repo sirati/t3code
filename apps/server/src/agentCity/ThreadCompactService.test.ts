@@ -295,7 +295,7 @@ describe("ThreadCompactService", () => {
       // Crucial invariant: zero messages were ever dispatched to baseThread!
       expect(harness.sent.filter((s) => s.threadId === baseThread)).toHaveLength(0);
       expect(harness.sent.filter((s) => s.threadId === result.forkThreadId)).toHaveLength(2);
-      // Implicit job fork is created as a subagent (never sideChat/fork), then settled and archived.
+      // Implicit job fork is created as a subagent (never sideChat/fork), then settled (never archived).
       expect(
         harness.dispatched.find((entry) => entry.type === "thread.fork")?.payload,
       ).toMatchObject({
@@ -309,10 +309,15 @@ describe("ThreadCompactService", () => {
       expect(
         harness.dispatched.filter(
           (entry) =>
-            (entry.type === "thread.settle" || entry.type === "thread.archive") &&
-            entry.payload.threadId === result.forkThreadId,
+            entry.type === "thread.settle" && entry.payload.threadId === result.forkThreadId,
         ),
-      ).toHaveLength(2);
+      ).toHaveLength(1);
+      expect(
+        harness.dispatched.some(
+          (entry) =>
+            entry.type === "thread.archive" && entry.payload.threadId === result.forkThreadId,
+        ),
+      ).toBe(false);
     }),
   );
 
@@ -348,10 +353,15 @@ describe("ThreadCompactService", () => {
         expect(
           harness.dispatched.filter(
             (entry) =>
-              (entry.type === "thread.settle" || entry.type === "thread.archive") &&
-              entry.payload.threadId === result.forkThreadId,
+              entry.type === "thread.settle" && entry.payload.threadId === result.forkThreadId,
           ),
-        ).toHaveLength(2);
+        ).toHaveLength(1);
+        expect(
+          harness.dispatched.some(
+            (entry) =>
+              entry.type === "thread.archive" && entry.payload.threadId === result.forkThreadId,
+          ),
+        ).toBe(false);
       }),
   );
 

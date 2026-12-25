@@ -6155,9 +6155,83 @@ describe("OrchestratorMcpService thread stop", () => {
           });
           yield* completeTurn(triageTurn3, "Done.");
 
+          // 4. Escalation fork nested under postbox-base:* bypasses Postbox interception when
+          //    sending to ownerThreadId and updates instructions when sending to postbox-base:*.
+          const escalationForkId = ThreadId.make("postbox-escalation:nested-under-base");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:postbox-escalation-nested"),
+            threadId: escalationForkId,
+            projectId,
+            title: "[Postbox Escalation] Nested",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            subagentParent: { parentThreadId: postboxBaseId, rootThreadId: ownerThreadId },
+            createdBy: "system",
+            creationSource: "server",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("msg:postbox-escalation-nested"),
+            threadId: escalationForkId,
+            messageId: MessageId.make("msg:postbox-escalation-nested"),
+            text: "Handle escalation end-to-end.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "system",
+            creationSource: "server",
+          });
+          const escalationLiveTurn = yield* Queue.take(startedTurns);
+          assert.equal(escalationLiveTurn.turn.threadId, escalationForkId);
+          const escalationScope: McpInvocationScope = {
+            ...client,
+            client: undefined,
+            requestNamespace: `session:${escalationForkId}`,
+            thread: {
+              threadId: escalationForkId,
+              providerSessionId: `session:${escalationForkId}`,
+              providerInstanceId: instanceId,
+            },
+          };
+
+          const messagesBeforeEscalationSend = yield* cityStore.listMailboxMessages({ postboxId });
+          const escalationToOwner = yield* service.sendToThread(escalationScope, {
+            threadId: ownerThreadId,
+            message: "Escalation resolved directly without re-entering Postbox.",
+            mode: "queue",
+          });
+          assert.isNotNull(escalationToOwner.runId);
+          assert.equal(escalationToOwner.threadId, ownerThreadId);
+          assert.equal(escalationToOwner.delivery, "queued");
+          const messagesAfterEscalationSend = yield* cityStore.listMailboxMessages({ postboxId });
+          assert.equal(messagesAfterEscalationSend.length, messagesBeforeEscalationSend.length);
+
+          const escalationToBase = yield* service.sendToThread(escalationScope, {
+            threadId: postboxBaseId,
+            message: "Clarification rule from escalation fork.",
+          });
+          assert.equal(escalationToBase.threadId, postboxBaseId);
+          assert.equal(escalationToBase.runId, null);
+          assert.equal(escalationToBase.delivery, "queued");
+          const escalationInstrTurn = yield* Queue.take(startedTurns);
+          assert.equal(escalationInstrTurn.turn.threadId, postboxBaseId);
+          assert.include(escalationInstrTurn.turn.message.text, "[Main Agent Instruction Update]");
+          assert.include(
+            escalationInstrTurn.turn.message.text,
+            "Clarification rule from escalation fork.",
+          );
+          yield* completeTurn(escalationInstrTurn, "Understood.");
+          yield* completeTurn(escalationLiveTurn, "Escalation complete.");
+
           // 5. mode: "fork" on owner WITH enabled Postbox runs hidden fork-and-rejoin directly (NOT Postbox).
           const messagesBeforeFork = yield* cityStore.listMailboxMessages({ postboxId });
           yield* completeTurn(ownerLiveTurn, "Owner idle for fork.");
+          const escalationOwnerTurn = yield* Queue.take(startedTurns);
+          assert.equal(escalationOwnerTurn.turn.threadId, ownerThreadId);
+          yield* completeTurn(escalationOwnerTurn, "Noted escalation summary.");
           const forkSent = yield* service.sendToThread(senderScope, {
             threadId: ownerThreadId,
             message: "Quick read-only check in hidden fork",
@@ -6510,10 +6584,9 @@ describe("OrchestratorMcpService thread stop", () => {
             issuedAt: 1,
           };
 
-          const noopArchived = yield* orchestrator.streamDomainEvents.pipe(
+          const noopSettled = yield* orchestrator.streamDomainEvents.pipe(
             Stream.filter(
-              (event) =>
-                event.type === "thread.archived" && event.threadId.startsWith("fork-send:"),
+              (event) => event.type === "thread.settled" && event.threadId.startsWith("fork-send:"),
             ),
             Stream.take(1),
             Stream.runHead,
@@ -6593,11 +6666,11 @@ describe("OrchestratorMcpService thread stop", () => {
             hasNewInfo: false,
           });
 
-          // Background fiber settles and archives the ephemeral fork.
-          yield* Fiber.join(noopArchived);
+          // Background fiber settles the ephemeral subagent fork without archiving it.
+          yield* Fiber.join(noopSettled);
           const settledNoopFork = yield* orchestrator.getThreadProjection(noopForkId);
           assert.equal(settledNoopFork.thread.settledOverride, "settled");
-          assert.isNotNull(settledNoopFork.thread.archivedAt);
+          assert.isNull(settledNoopFork.thread.archivedAt);
 
           // Target thread remained 100% untouched: still settled, zero new runs or messages!
           const untouchedTarget = yield* orchestrator.getThreadProjection(targetThreadId);
@@ -6613,10 +6686,10 @@ describe("OrchestratorMcpService thread stop", () => {
           const directForkRead = yield* service.readThread(senderScope, { threadId: noopForkId });
           assert.equal(directForkRead.thread.threadId, noopForkId);
 
-          const rejoinForkArchived = yield* orchestrator.streamDomainEvents.pipe(
+          const rejoinForkSettled = yield* orchestrator.streamDomainEvents.pipe(
             Stream.filter(
               (event) =>
-                event.type === "thread.archived" &&
+                event.type === "thread.settled" &&
                 event.threadId.startsWith("fork-send:") &&
                 event.threadId !== noopForkId,
             ),
@@ -6645,10 +6718,10 @@ describe("OrchestratorMcpService thread stop", () => {
             note: "Removed stale .venv during cleanup; run uv sync before tests.",
           });
 
-          yield* Fiber.join(rejoinForkArchived);
-          const archivedRejoinFork = yield* orchestrator.getThreadProjection(rejoinForkId);
-          assert.equal(archivedRejoinFork.thread.settledOverride, "settled");
-          assert.isNotNull(archivedRejoinFork.thread.archivedAt);
+          yield* Fiber.join(rejoinForkSettled);
+          const settledRejoinFork = yield* orchestrator.getThreadProjection(rejoinForkId);
+          assert.equal(settledRejoinFork.thread.settledOverride, "settled");
+          assert.isNull(settledRejoinFork.thread.archivedAt);
 
           const targetAfterRejoin = yield* orchestrator.getThreadProjection(targetThreadId);
           assert.equal(targetAfterRejoin.runs.length, 2);

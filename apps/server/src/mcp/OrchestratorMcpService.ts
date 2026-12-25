@@ -75,6 +75,7 @@ import {
   ThreadId,
   isImplicitJobForkThreadId,
   isOrchestrationV2WorkActive,
+  isPostboxEscalationThreadId,
   latestProviderTurnForAttempt,
   orchestratorMcpThreadReadOnly,
   resolveProjectProviderInstanceEnabled,
@@ -4474,10 +4475,16 @@ const make = Effect.gen(function* () {
         allowPostboxBase: true,
       });
 
-      const isEscalationForkOf = (ownerThreadId: ThreadId) =>
+      const isEscalationForkOf = (mailbox: {
+        readonly baseThreadId: ThreadId;
+        readonly ownerThreadId: ThreadId;
+      }) =>
         parent !== undefined &&
-        parent.thread.id.toLowerCase().startsWith("postbox-escalation:") &&
-        parent.thread.lineage.parentThreadId === ownerThreadId;
+        isPostboxEscalationThreadId(parent.thread.id) &&
+        (parent.thread.lineage.parentThreadId === mailbox.baseThreadId ||
+          parent.thread.lineage.parentThreadId === mailbox.ownerThreadId ||
+          (parent.thread.forkedFrom?.type === "run" &&
+            parent.thread.forkedFrom.threadId === mailbox.ownerThreadId));
 
       const isTriageForkOf = (baseThreadId: ThreadId) =>
         parent !== undefined &&
@@ -4562,7 +4569,7 @@ const make = Effect.gen(function* () {
         // Owner (or its escalation fork) targeting its own postbox-base updates instructions.
         if (
           parent?.thread.id === mailboxByBase.ownerThreadId ||
-          isEscalationForkOf(mailboxByBase.ownerThreadId)
+          isEscalationForkOf(mailboxByBase)
         ) {
           yield* agentCityService
             .enqueueMailboxInstruction(
@@ -4650,7 +4657,7 @@ const make = Effect.gen(function* () {
         parent?.thread.id !== mailboxByOwner.ownerThreadId &&
         parent?.thread.id !== mailboxByOwner.baseThreadId &&
         !isTriageForkOf(mailboxByOwner.baseThreadId) &&
-        !isEscalationForkOf(mailboxByOwner.ownerThreadId)
+        !isEscalationForkOf(mailboxByOwner)
       ) {
         if (target.thread.archivedAt !== null) {
           return yield* failure(

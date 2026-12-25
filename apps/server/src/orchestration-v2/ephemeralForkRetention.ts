@@ -1,10 +1,12 @@
-import type {
-  OrchestrationV2AppThread,
-  OrchestrationV2ContextHandoff,
-  OrchestrationV2TurnItem,
-  OrchestratorMcpChildForkKind,
-  RunId,
-  ThreadId,
+import {
+  isForkLoopThreadId,
+  isForkSendThreadId,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ContextHandoff,
+  type OrchestrationV2TurnItem,
+  type OrchestratorMcpChildForkKind,
+  type RunId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import type * as DateTime from "effect/DateTime";
 
@@ -87,7 +89,11 @@ export function isEphemeralForkThread(
   });
   if (kind !== "fork") return true;
   const idLower = thread.id.toLowerCase();
-  return idLower.startsWith("agent-city:fork-loop:") || idLower.startsWith("postbox-escalation:");
+  return (
+    isForkLoopThreadId(thread.id) ||
+    isForkSendThreadId(thread.id) ||
+    idLower.startsWith("postbox-escalation:")
+  );
 }
 
 export function isSettledOrArchivedThread(

@@ -262,7 +262,7 @@ const MailboxReceiveTool = Tool.make("t3_mailbox_receive", {
 
 const CityTool = Tool.make("t3_city", {
   description:
-    "Agent City control. `status`: inspect the current thread's city workers, roles, threadIds, and postbox routes. `fork_loop`: fork `baseThreadId` for a recurrent task, run `taskPrompt`, and append a brief durable note to the pre-fork base only if genuinely new info is found.",
+    "Agent City control. `status`: inspect the current thread's city workers, roles, threadIds, and postbox routes. `fork_loop`: run `taskPrompt` in a hidden fork of `baseThreadId` and append a durable note only if new info is found.",
   parameters: Schema.Struct({
     action: Schema.Literals(["status", "fork_loop"]),
     cityId: Schema.optional(AgentCityId),

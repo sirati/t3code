@@ -307,6 +307,7 @@ export function inferForkKind(input: {
   if (idLower.includes("escalat") || titleLower.includes("[escalat")) return "escalate";
   if (
     idLower.includes("fork-loop") ||
+    idLower.includes("fork-send") ||
     idLower.includes("agent-city:fork") ||
     titleLower.includes("(run)")
   ) {

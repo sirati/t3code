@@ -6,10 +6,7 @@ use std::sync::{Arc, OnceLock};
 use napi::bindgen_prelude::Function;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use t3_quic_core::client::{
-    DirectFileDownloadRequest, DirectFileUploadRequest, QuicClientManager,
-    QuicRpcStreamOpenRequest, TunnelBulkBatchRequest, TunnelEnsureRequest,
-};
+use t3_quic_core::client::{QuicClientManager, QuicRpcStreamOpenRequest, TunnelEnsureRequest};
 use t3_quic_core::redundancy::RedundancyMode;
 
 static SHARED_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -58,11 +55,12 @@ impl QuicTunnelManager {
     }
 
     #[napi]
-    pub async fn get_tunnel_statuses(&self) -> napi::Result<String> {
+    pub async fn get_tunnel_statuses(&self, include_history: Option<bool>) -> napi::Result<String> {
+        let include_history = include_history.unwrap_or(false);
         let manager = Arc::clone(&self.manager);
         let rt = runtime()?;
         let statuses = rt
-            .spawn(async move { manager.get_statuses().await })
+            .spawn(async move { manager.get_statuses_with_options(include_history).await })
             .await
             .map_err(|e| napi::Error::from_reason(format!("QUIC status join error: {e}")))?;
         serde_json::to_string(&statuses)
@@ -102,18 +100,20 @@ impl QuicTunnelManager {
             .callee_handled::<false>()
             .weak::<true>()
             .build()?;
-        self.manager.set_rpc_event_callback(Some(Arc::new(move |event| {
-            if let Ok(json) = serde_json::to_string(&event) {
-                let _ = tsfn.call(json, ThreadsafeFunctionCallMode::NonBlocking);
-            }
-        })));
+        self.manager
+            .set_rpc_event_callback(Some(Arc::new(move |event| {
+                if let Ok(json) = serde_json::to_string(&event) {
+                    let _ = tsfn.call(json, ThreadsafeFunctionCallMode::NonBlocking);
+                }
+            })));
         Ok(())
     }
 
     #[napi]
     pub async fn open_rpc_stream(&self, request_json: String) -> napi::Result<f64> {
-        let req: QuicRpcStreamOpenRequest = serde_json::from_str(&request_json)
-            .map_err(|e| napi::Error::from_reason(format!("invalid QUIC RPC stream request: {e}")))?;
+        let req: QuicRpcStreamOpenRequest = serde_json::from_str(&request_json).map_err(|e| {
+            napi::Error::from_reason(format!("invalid QUIC RPC stream request: {e}"))
+        })?;
         let manager = Arc::clone(&self.manager);
         let rt = runtime()?;
         let stream_id = rt
@@ -129,50 +129,5 @@ impl QuicTunnelManager {
         if stream_id.is_finite() && stream_id >= 0.0 {
             self.manager.close_rpc_stream(stream_id as u64);
         }
-    }
-
-    #[napi]
-    pub async fn download_file_to_path(&self, request_json: String) -> napi::Result<String> {
-        let req: DirectFileDownloadRequest = serde_json::from_str(&request_json)
-            .map_err(|e| napi::Error::from_reason(format!("invalid direct download request: {e}")))?;
-        let manager = Arc::clone(&self.manager);
-        let rt = runtime()?;
-        let res = rt
-            .spawn(async move { manager.download_file_to_path(req).await })
-            .await
-            .map_err(|e| napi::Error::from_reason(format!("QUIC download task error: {e}")))?
-            .map_err(napi::Error::from_reason)?;
-        serde_json::to_string(&res)
-            .map_err(|e| napi::Error::from_reason(format!("serialize error: {e}")))
-    }
-
-    #[napi]
-    pub async fn upload_file_from_path(&self, request_json: String) -> napi::Result<String> {
-        let req: DirectFileUploadRequest = serde_json::from_str(&request_json)
-            .map_err(|e| napi::Error::from_reason(format!("invalid direct upload request: {e}")))?;
-        let manager = Arc::clone(&self.manager);
-        let rt = runtime()?;
-        let res = rt
-            .spawn(async move { manager.upload_file_from_path(req).await })
-            .await
-            .map_err(|e| napi::Error::from_reason(format!("QUIC upload task error: {e}")))?
-            .map_err(napi::Error::from_reason)?;
-        serde_json::to_string(&res)
-            .map_err(|e| napi::Error::from_reason(format!("serialize error: {e}")))
-    }
-
-    #[napi]
-    pub async fn fetch_bulk_batch(&self, request_json: String) -> napi::Result<String> {
-        let req: TunnelBulkBatchRequest = serde_json::from_str(&request_json)
-            .map_err(|e| napi::Error::from_reason(format!("invalid bulk batch request: {e}")))?;
-        let manager = Arc::clone(&self.manager);
-        let rt = runtime()?;
-        let res = rt
-            .spawn(async move { manager.fetch_bulk_batch(req).await })
-            .await
-            .map_err(|e| napi::Error::from_reason(format!("QUIC batch task error: {e}")))?
-            .map_err(napi::Error::from_reason)?;
-        serde_json::to_string(&res)
-            .map_err(|e| napi::Error::from_reason(format!("serialize error: {e}")))
     }
 }

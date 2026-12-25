@@ -1,4 +1,22 @@
 import {
+  CLASS_IDX_BULK_FILE,
+  CLASS_IDX_BULK_SNAPSHOT,
+  CLASS_IDX_CONTROL,
+  CLASS_IDX_PREVIEW_TUNNEL,
+  CLASS_IDX_REALTIME_AUDIO,
+  CLASS_IDX_REALTIME_MEDIA,
+  CLASS_IDX_TERMINAL,
+  classifyTunnelHealth,
+  computeBulkFileTransferCount,
+  extractTelemetrySeries,
+  formatBytes,
+  formatRate,
+  formatRateAxis,
+  isLegacyQuicSession,
+  matchTunnelsForEnvironment,
+  type QuicHealthTone,
+} from "@t3tools/client-runtime/connection/quic-telemetry";
+import {
   QUIC_RPC_LANE_PRIORITIES,
   QUIC_RPC_LANES,
   type DesktopQuicTelemetrySample,
@@ -44,7 +62,7 @@ import {
 
 type TelemetryChartMode = "health" | "throughput" | "activity";
 
-type TypeHealthTone = "healthy" | "guarded" | "degraded" | "offline" | "bypassed";
+type TypeHealthTone = QuicHealthTone;
 
 type GtFn = ReturnType<typeof useGT>;
 
@@ -56,38 +74,6 @@ interface TrafficClassRow {
   readonly healthTone: TypeHealthTone;
   readonly detail: string;
   readonly enabled: boolean;
-}
-
-const LEGACY_ALPN = "t3-quic/1";
-
-// Wire class order of `classBytesPerSec` (see DesktopQuicTelemetrySample).
-const CLASS_IDX_CONTROL = 0;
-const CLASS_IDX_TERMINAL = 1;
-const CLASS_IDX_REALTIME_AUDIO = 2;
-const CLASS_IDX_REALTIME_MEDIA = 3;
-const CLASS_IDX_PREVIEW_TUNNEL = 4;
-const CLASS_IDX_BULK_SNAPSHOT = 5;
-const CLASS_IDX_BULK_FILE = 6;
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
-}
-
-function formatRate(bytesPerSec: number): string {
-  return `${formatBytes(Math.round(bytesPerSec))}/s`;
-}
-
-/** Compact byte-rate label for the narrow y axis ("850B", "12K", "3.4M"). */
-function formatRateAxis(bytesPerSec: number): string {
-  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)}B`;
-  if (bytesPerSec < 1024 * 1024) {
-    const k = bytesPerSec / 1024;
-    return `${k < 10 ? k.toFixed(1) : k.toFixed(0)}K`;
-  }
-  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)}M`;
 }
 
 function formatClock(tsMs: number): string {
@@ -111,36 +97,7 @@ function toneClasses(tone: TypeHealthTone): string {
   }
 }
 
-function isLegacySession(tunnel: DesktopQuicTunnelStatus | null): boolean {
-  return tunnel?.negotiatedAlpn === LEGACY_ALPN;
-}
-
-// Health is judged on loss and on how much redundancy the link currently needs. RTT is not a
-// health signal: it is set by distance (Germany to Taiwan is ~320 ms on a perfect path), so a
-// long but stable path is healthy.
-export function matchTunnelsForEnvironment(
-  tunnels: readonly DesktopQuicTunnelStatus[],
-  input: {
-    readonly preparedHttpBaseUrl?: string | null;
-    readonly routeHttpBaseUrls: ReadonlyArray<string>;
-  },
-): readonly DesktopQuicTunnelStatus[] {
-  const normalizedPrepared = input.preparedHttpBaseUrl?.replace(/\/+$/, "").toLowerCase();
-  const hosts = new Set<string>();
-  for (const raw of input.routeHttpBaseUrls) {
-    const host = URL.parse(raw)?.hostname.trim().toLowerCase();
-    if (host) hosts.add(host);
-  }
-  return tunnels.filter((tunnel) => {
-    if (
-      normalizedPrepared &&
-      tunnel.localHttpBaseUrl.replace(/\/+$/, "").toLowerCase() === normalizedPrepared
-    ) {
-      return true;
-    }
-    return hosts.has(tunnel.remoteHost.trim().toLowerCase());
-  });
-}
+export { matchTunnelsForEnvironment };
 
 export function computeOverallHealth(
   tunnel: DesktopQuicTunnelStatus,
@@ -149,22 +106,19 @@ export function computeOverallHealth(
   readonly label: string;
   readonly tone: TypeHealthTone;
 } {
-  if (!tunnel.connected) {
-    return tunnel.directFallbackAvailable === true
-      ? { label: gt`QUIC down · HTTPS fallback`, tone: "degraded" }
-      : { label: gt`Reconnecting`, tone: "offline" };
+  const health = classifyTunnelHealth(tunnel);
+  switch (health.kind) {
+    case "https-fallback":
+      return { label: gt`QUIC down · HTTPS fallback`, tone: health.tone };
+    case "reconnecting":
+      return { label: gt`Reconnecting`, tone: health.tone };
+    case "lossy":
+      return { label: gt`Lossy`, tone: health.tone };
+    case "protected":
+      return { label: gt`Protected ${{ factor: health.factor }}x`, tone: health.tone };
+    case "healthy":
+      return { label: gt`Healthy`, tone: health.tone };
   }
-  const lossPct = Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100;
-  if (lossPct >= 15) {
-    return { label: gt`Lossy`, tone: "degraded" };
-  }
-  if (lossPct >= 2 || tunnel.redundancyFactor > 1) {
-    return {
-      label: gt`Protected ${{ factor: tunnel.redundancyFactor }}x`,
-      tone: "guarded",
-    };
-  }
-  return { label: gt`Healthy`, tone: "healthy" };
 }
 
 function buildTrafficClassRows(
@@ -177,7 +131,7 @@ function buildTrafficClassRows(
   const onDirectFallback = tunnel !== null && !connected && tunnel.directFallbackAvailable === true;
   // A t3-quic/1 server (older bridge build) has no per-type routing, datagrams or bulk sidecar:
   // every loopback connection is spliced raw onto one QUIC stream and counted as control.
-  const legacy = connected && isLegacySession(tunnel);
+  const legacy = connected && isLegacyQuicSession(tunnel);
   const disconnectedHealth = (): { label: string; tone: TypeHealthTone } =>
     onDirectFallback
       ? { label: gt`HTTPS fallback`, tone: "degraded" }
@@ -187,13 +141,10 @@ function buildTrafficClassRows(
   const dup = tunnel?.redundancyFactor ?? 1;
   const bulkReady = tunnel?.bulkReady === true;
   const bulkDepth = tunnel?.bulkPipelineDepth ?? 0;
-  const bulkSent = tunnel?.bulkTransfersSent ?? 0;
-  const bulkRecv = tunnel?.bulkTransfersReceived ?? 0;
   const bulkP0 = tunnel?.bulkPriority0Transfers ?? 0;
   const bulkBatches = tunnel?.bulkBatchTransfers ?? 0;
   const directFiles = tunnel?.directFileTransfers ?? 0;
-  const bulkFileTransfers =
-    tunnel?.bulkFileTransfers ?? Math.max(directFiles, bulkSent + bulkRecv - bulkP0);
+  const bulkFileTransfers = tunnel ? computeBulkFileTransferCount(tunnel) : 0;
   const mdsParities = tunnel?.bulkMdsParitiesSent ?? 0;
   const videoDelivered = tunnel?.videoFramesDelivered ?? 0;
   const videoDropped = tunnel?.videoFramesDropped ?? 0;
@@ -464,28 +415,21 @@ function TelemetryGraph({
   const domain = timeDomain(samples, windowMs);
   const visible = domain === null ? [] : samples.filter((s) => s.tsMs >= domain.startMs);
 
-  const rttValues = visible.map((s) => s.rttMs);
-  const lossValues = visible.map((s) => s.lossPct);
-  const dupValues = visible.map((s) => s.redundancyFactor);
-  const downValues = visible.map((s) => s.downBytesPerSec ?? 0);
-  const upValues = visible.map((s) => s.upBytesPerSec ?? 0);
-  const interactiveRates = visible.map(
-    (s) =>
-      classRate(s, CLASS_IDX_CONTROL) +
-      classRate(s, CLASS_IDX_TERMINAL) +
-      classRate(s, CLASS_IDX_REALTIME_AUDIO),
-  );
-  const previewRates = visible.map((s) => classRate(s, CLASS_IDX_PREVIEW_TUNNEL));
-  const bulkRates = visible.map(
-    (s) => classRate(s, CLASS_IDX_BULK_SNAPSHOT) + classRate(s, CLASS_IDX_BULK_FILE),
-  );
-  const videoRates = visible.map((s) => classRate(s, CLASS_IDX_REALTIME_MEDIA));
-
-  const maxRtt = Math.max(50, ...rttValues) * 1.15;
-  const maxLoss = Math.max(10, ...lossValues) * 1.15;
-  const maxThroughput = Math.max(1024, ...downValues, ...upValues) * 1.15;
-  const maxActivity =
-    Math.max(512, ...interactiveRates, ...previewRates, ...bulkRates, ...videoRates) * 1.15;
+  const {
+    rttValues,
+    lossValues,
+    dupValues,
+    downValues,
+    upValues,
+    interactiveRates,
+    previewRates,
+    bulkRates,
+    videoRates,
+    maxRtt,
+    maxLoss,
+    maxThroughput,
+    maxActivity,
+  } = extractTelemetrySeries(visible);
 
   const primaryLabel =
     mode === "health"
@@ -818,7 +762,7 @@ function RpcLanesStrip({ tunnel }: { readonly tunnel: DesktopQuicTunnelStatus })
   const active = tunnel.rpcLaneActiveStreams;
   if (!streams && !bytes) return null;
   const totalStreams = (streams ?? []).reduce((sum, count) => sum + count, 0);
-  if (totalStreams === 0 && isLegacySession(tunnel)) return null;
+  if (totalStreams === 0 && isLegacyQuicSession(tunnel)) return null;
 
   return (
     <div className="space-y-1.5 rounded-md border border-border/50 bg-background/50 p-2.5">
@@ -929,7 +873,7 @@ function TunnelTelemetryCard({
   const rows = buildTrafficClassRows(tunnel, disabledSet, gt);
   const samples1h = tunnel.history1h ?? [];
   const samples5m = tunnel.history5m ?? [];
-  const legacy = tunnel.connected && isLegacySession(tunnel);
+  const legacy = tunnel.connected && isLegacyQuicSession(tunnel);
   const alpnLabel = tunnel.negotiatedAlpn ?? "t3-quic/2";
 
   // Until the tunnel has more history than the fast graph can hold, the 1 h graph would only

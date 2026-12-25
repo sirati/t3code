@@ -41,7 +41,6 @@ const decodeTunnelStatusesJson = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Array(DesktopQuicTunnelStatusSchema)),
 );
 const encodeUnknownJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-const decodeUnknownJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeRpcStreamEventJson = Schema.decodeUnknownOption(
   Schema.fromJsonString(QuicRpcStreamEventSchema),
 );
@@ -186,71 +185,6 @@ export function startDirectOriginForwarder(
   });
 }
 
-export interface DesktopQuicDirectFileDownloadInput {
-  readonly tunnelKey?: string;
-  readonly remoteHost?: string;
-  readonly path: string;
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly destPath: string;
-  readonly priority?: number;
-}
-
-export interface DesktopQuicDirectFileDownloadResult {
-  readonly status: number;
-  readonly bytesWritten: number;
-  readonly blake3Hex: string;
-  readonly goodputMbps: number;
-  readonly destPath: string;
-}
-
-export interface DesktopQuicDirectFileUploadInput {
-  readonly tunnelKey?: string;
-  readonly remoteHost?: string;
-  readonly method?: string;
-  readonly path: string;
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly srcPath: string;
-  readonly priority?: number;
-}
-
-export interface DesktopQuicDirectFileUploadResult {
-  readonly status: number;
-  readonly bytesSent: number;
-  readonly goodputMbps: number;
-  readonly bodyUtf8: string | null;
-}
-
-export interface DesktopQuicBulkBatchItemInput {
-  readonly objectId: number;
-  readonly method?: string;
-  readonly path: string;
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly priority?: number;
-  readonly deps?: ReadonlyArray<number>;
-}
-
-export interface DesktopQuicBulkBatchInput {
-  readonly tunnelKey?: string;
-  readonly remoteHost?: string;
-  readonly items: ReadonlyArray<DesktopQuicBulkBatchItemInput>;
-}
-
-export interface DesktopQuicBulkBatchItemResult {
-  readonly objectId: number;
-  readonly status: number;
-  readonly contentType: string | null;
-  readonly bodyLen: number;
-  readonly bodyUtf8: string | null;
-  readonly bodyBase64: string | null;
-  readonly error: string | null;
-}
-
-export interface DesktopQuicBulkBatchResult {
-  readonly items: ReadonlyArray<DesktopQuicBulkBatchItemResult>;
-  readonly totalBytes: number;
-  readonly goodputMbps: number;
-}
-
 export class DesktopQuicRpcStreamError extends Schema.TaggedError<DesktopQuicRpcStreamError>()(
   "DesktopQuicRpcStreamError",
   {
@@ -265,22 +199,15 @@ export class DesktopQuicTunnel extends Context.Service<
     readonly ensureTunnel: (
       input: DesktopQuicTunnelEnsureInput,
     ) => Effect.Effect<DesktopQuicTunnelEnsureResult | null>;
-    readonly getTunnelStatuses: Effect.Effect<readonly DesktopQuicTunnelStatus[]>;
+    readonly getTunnelStatuses: (options?: {
+      readonly includeHistory?: boolean;
+    }) => Effect.Effect<readonly DesktopQuicTunnelStatus[]>;
     readonly migrateTunnels: Effect.Effect<void>;
     readonly setRedundancyMode: (mode: QuicRedundancyMode) => Effect.Effect<void>;
     readonly setDisabledClasses: (
       classes: ReadonlyArray<QuicTransportClass>,
     ) => Effect.Effect<void>;
     readonly closeAllTunnels: Effect.Effect<void>;
-    readonly downloadFileToPath: (
-      input: DesktopQuicDirectFileDownloadInput,
-    ) => Effect.Effect<DesktopQuicDirectFileDownloadResult | null>;
-    readonly uploadFileFromPath: (
-      input: DesktopQuicDirectFileUploadInput,
-    ) => Effect.Effect<DesktopQuicDirectFileUploadResult | null>;
-    readonly fetchBulkBatch: (
-      input: DesktopQuicBulkBatchInput,
-    ) => Effect.Effect<DesktopQuicBulkBatchResult | null>;
     readonly openRpcStream: (
       input: QuicRpcStreamOpenRequest,
     ) => Effect.Effect<number, DesktopQuicRpcStreamError>;
@@ -293,14 +220,11 @@ export class DesktopQuicTunnel extends Context.Service<
 
 export interface NativeQuicTunnelManager {
   ensureTunnel(requestJson: string): Promise<string>;
-  getTunnelStatuses(): Promise<string>;
+  getTunnelStatuses(includeHistory?: boolean): Promise<string>;
   migrateTunnels(): void;
   setRedundancyMode(mode: string): void;
   setDisabledClasses?(classesJson: string): void;
   closeAllTunnels(): void;
-  downloadFileToPath?(requestJson: string): Promise<string>;
-  uploadFileFromPath?(requestJson: string): Promise<string>;
-  fetchBulkBatch?(requestJson: string): Promise<string>;
   setRpcEventCallback?(callback: (eventJson: string) => void): void;
   openRpcStream?(requestJson: string): Promise<number>;
   closeRpcStream?(streamId: number): void;
@@ -524,13 +448,16 @@ export const makeDesktopQuicTunnel = Effect.fn("DesktopQuicTunnel.make")(functio
         quicRpcStreams: nativeRpcSupported,
       };
     }),
-    getTunnelStatuses: Effect.gen(function* () {
+    getTunnelStatuses: Effect.fn("DesktopQuicTunnel.getTunnelStatuses")(function* (options?: {
+      readonly includeHistory?: boolean;
+    }) {
       const nativeManager = ensureNativeManager();
       if (!nativeManager) {
         return [] as readonly DesktopQuicTunnelStatus[];
       }
+      const includeHistory = options?.includeHistory ?? false;
       const raw = yield* Effect.tryPromise({
-        try: () => nativeManager.getTunnelStatuses(),
+        try: () => nativeManager.getTunnelStatuses(includeHistory),
         catch: () => "[]",
       }).pipe(Effect.orElseSucceed(() => "[]"));
       return yield* decodeTunnelStatusesJson(raw).pipe(
@@ -567,57 +494,6 @@ export const makeDesktopQuicTunnel = Effect.fn("DesktopQuicTunnel.make")(functio
       });
     }),
     closeAllTunnels: Effect.sync(closeAll),
-    downloadFileToPath: Effect.fn("DesktopQuicTunnel.downloadFileToPath")(function* (input) {
-      const nativeManager = ensureNativeManager();
-      if (!nativeManager?.downloadFileToPath) {
-        return null;
-      }
-      const payload = yield* encodeUnknownJson(input).pipe(Effect.orElseSucceed(() => null));
-      if (payload === null) return null;
-      const raw = yield* Effect.tryPromise({
-        try: () => nativeManager.downloadFileToPath!(payload),
-        catch: () => null,
-      }).pipe(Effect.orElseSucceed(() => null));
-      if (raw === null) return null;
-      return yield* decodeUnknownJson(raw).pipe(
-        Effect.map((parsed) => parsed as DesktopQuicDirectFileDownloadResult),
-        Effect.orElseSucceed(() => null),
-      );
-    }),
-    uploadFileFromPath: Effect.fn("DesktopQuicTunnel.uploadFileFromPath")(function* (input) {
-      const nativeManager = ensureNativeManager();
-      if (!nativeManager?.uploadFileFromPath) {
-        return null;
-      }
-      const payload = yield* encodeUnknownJson(input).pipe(Effect.orElseSucceed(() => null));
-      if (payload === null) return null;
-      const raw = yield* Effect.tryPromise({
-        try: () => nativeManager.uploadFileFromPath!(payload),
-        catch: () => null,
-      }).pipe(Effect.orElseSucceed(() => null));
-      if (raw === null) return null;
-      return yield* decodeUnknownJson(raw).pipe(
-        Effect.map((parsed) => parsed as DesktopQuicDirectFileUploadResult),
-        Effect.orElseSucceed(() => null),
-      );
-    }),
-    fetchBulkBatch: Effect.fn("DesktopQuicTunnel.fetchBulkBatch")(function* (input) {
-      const nativeManager = ensureNativeManager();
-      if (!nativeManager?.fetchBulkBatch) {
-        return null;
-      }
-      const payload = yield* encodeUnknownJson(input).pipe(Effect.orElseSucceed(() => null));
-      if (payload === null) return null;
-      const raw = yield* Effect.tryPromise({
-        try: () => nativeManager.fetchBulkBatch!(payload),
-        catch: () => null,
-      }).pipe(Effect.orElseSucceed(() => null));
-      if (raw === null) return null;
-      return yield* decodeUnknownJson(raw).pipe(
-        Effect.map((parsed) => parsed as DesktopQuicBulkBatchResult),
-        Effect.orElseSucceed(() => null),
-      );
-    }),
     openRpcStream: Effect.fn("DesktopQuicTunnel.openRpcStream")(function* (input) {
       const nativeManager = ensureNativeManager();
       if (!nativeManager?.openRpcStream) {

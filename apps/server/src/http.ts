@@ -630,19 +630,6 @@ const withEnhancedHttpCompression = <E, R>(
     })),
   );
 
-function isImplicitBulkHttpPath(rawUrl: string): boolean {
-  const path = rawUrl.split("?", 1)[0] ?? "";
-  return (
-    path.startsWith("/api/assets/") ||
-    path.startsWith("/api/orchestration/") ||
-    path.startsWith("/api/pull-requests/diff") ||
-    path.startsWith("/api/preview-stream/download") ||
-    path.startsWith("/api/mobile/android/apk") ||
-    path === "/android.apk" ||
-    (path.startsWith("/api/terminals/") && path.endsWith("/history"))
-  );
-}
-
 /**
  * Global HTTP response compression; skips semantic bulk responses when the local
  * QUIC bridge sets `X-T3-Quic-Bulk: 1` so `oxbulk-core` compresses once in Rust.
@@ -658,11 +645,7 @@ export const layerHttpCompression = HttpRouter.middleware(
       }
       return Effect.flatMap(httpEffect, (response) => {
         const transportClass = response.headers[T3_TRANSPORT_CLASS_HEADER];
-        if (
-          transportClass === "bulk-snapshot" ||
-          transportClass === "bulk-file" ||
-          isImplicitBulkHttpPath(request.url)
-        ) {
+        if (transportClass === "bulk-snapshot" || transportClass === "bulk-file") {
           return Effect.succeed(response);
         }
         return withEnhancedHttpCompression(Effect.succeed(response));

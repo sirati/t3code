@@ -6,11 +6,8 @@
 //! - Priority-aware lane scheduler reserving express lanes for Priority 0 transfers (shell
 //!   snapshot, active bounded thread, terminal scrollback) so background file transfers or APK
 //!   updates cannot starve critical UI paint.
-//! - Multi-object DAG batch transfers (`BatchBulkSender` + `MultiObjectSpooledSink`) with
-//!   explicit per-object priorities and dependency edges.
-//! - Direct-to-disk `FileBulkSender` / `FileBulkReceiver` transfers with zero intermediate copies.
+//! - Direct-to-disk `FileBulkReceiver` transfers with zero intermediate copies.
 
-use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -20,8 +17,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use oxbulk_core::{MemoryBudget, ObjectCompression, PathKind};
 use quinn_bulk::{
-    BatchBulkSender, BulkConfig, BulkSidecarDriver, BulkSink, BulkSource, CcTelemetryBridge,
-    CcTelemetrySnapshot, DelayTargetMode, FileBulkReceiver, FileBulkSender, TransferStats,
+    BulkConfig, BulkSidecarDriver, BulkSink, BulkSource, CcTelemetryBridge, CcTelemetrySnapshot,
+    DelayTargetMode, FileBulkReceiver, TransferStats,
 };
 use serde::Serialize;
 use tempfile::SpooledTempFile;
@@ -79,7 +76,6 @@ pub struct BulkMetricsSnapshot {
     pub bulk_active_transfers: u64,
     pub bulk_goodput_mbps: f64,
     pub bulk_priority_0_transfers: u64,
-    pub bulk_batch_transfers: u64,
     pub direct_file_transfers: u64,
     pub bulk_file_transfers: u64,
 }
@@ -95,7 +91,6 @@ pub struct BulkMetricsAtomic {
     active_transfers: AtomicU64,
     last_goodput_kbps: AtomicU64,
     priority_0_transfers: AtomicU64,
-    batch_transfers: AtomicU64,
     direct_file_transfers: AtomicU64,
     file_transfers: AtomicU64,
 }
@@ -118,11 +113,7 @@ impl BulkMetricsAtomic {
         }
     }
 
-    pub fn record_receive(&self, stats: &TransferStats) {
-        self.record_receive_with_priority(stats, BulkPriority::INTERACTIVE);
-    }
-
-    pub fn record_receive_with_priority(&self, stats: &TransferStats, priority: BulkPriority) {
+    pub fn record_receive(&self, stats: &TransferStats, priority: BulkPriority) {
         self.transfers_received.fetch_add(1, Ordering::Relaxed);
         self.bytes_received
             .fetch_add(stats.bytes_transferred, Ordering::Relaxed);
@@ -133,10 +124,6 @@ impl BulkMetricsAtomic {
         if kbps > 0 {
             self.last_goodput_kbps.store(kbps, Ordering::Relaxed);
         }
-    }
-
-    pub fn record_batch(&self) {
-        self.batch_transfers.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_direct_file(&self) {
@@ -160,7 +147,6 @@ impl BulkMetricsAtomic {
             bulk_active_transfers: self.active_transfers.load(Ordering::Relaxed),
             bulk_goodput_mbps: (self.last_goodput_kbps.load(Ordering::Relaxed) as f64) / 1_000.0,
             bulk_priority_0_transfers: self.priority_0_transfers.load(Ordering::Relaxed),
-            bulk_batch_transfers: self.batch_transfers.load(Ordering::Relaxed),
             direct_file_transfers: self.direct_file_transfers.load(Ordering::Relaxed),
             bulk_file_transfers: self.file_transfers.load(Ordering::Relaxed),
         }
@@ -182,13 +168,12 @@ impl Drop for ActiveTransferGuard {
     }
 }
 
-/// [`BulkSource`] backed by a [`SpooledTempFile`] with semantic priority and optional DAG deps.
+/// [`BulkSource`] backed by a [`SpooledTempFile`] with semantic priority.
 pub struct SpooledBulkSource {
     object_id: u32,
     file: SpooledTempFile,
     total_len: u64,
     priority: u32,
-    deps: Vec<u32>,
 }
 
 impl SpooledBulkSource {
@@ -198,17 +183,11 @@ impl SpooledBulkSource {
             file,
             total_len,
             priority: BulkPriority::INTERACTIVE.as_u32(),
-            deps: Vec::new(),
         }
     }
 
     pub fn with_priority(mut self, priority: BulkPriority) -> Self {
         self.priority = priority.as_u32();
-        self
-    }
-
-    pub fn with_deps(mut self, deps: Vec<u32>) -> Self {
-        self.deps = deps;
         self
     }
 }
@@ -227,7 +206,7 @@ impl BulkSource for SpooledBulkSource {
     }
 
     fn deps(&self) -> &[u32] {
-        &self.deps
+        &[]
     }
 
     fn read_at(&mut self, offset: u64, len: usize) -> io::Result<Bytes> {
@@ -329,67 +308,24 @@ impl BulkSink for SpooledBulkSink {
     }
 }
 
-/// Multi-object [`BulkSink`] collecting all objects of a [`BatchBulkSender`] DAG transfer into
-/// independent [`SpooledTempFile`]s with per-object BLAKE3 verification.
-pub struct MultiObjectSpooledSink {
-    max_per_object: u64,
-    entries: BTreeMap<u32, SpooledBulkSink>,
+/// Options for spooled bulk send/receive transfers.
+pub struct BulkTransferOptions {
+    pub priority: BulkPriority,
+    pub is_file: bool,
+    pub profiler: Option<ProfilerHandle>,
 }
 
-impl MultiObjectSpooledSink {
-    pub fn new(expected_ids: &[u32], max_per_object: u64) -> Self {
-        let mut entries = BTreeMap::new();
-        for &id in expected_ids {
-            entries.insert(id, SpooledBulkSink::new(id, max_per_object));
-        }
+impl Default for BulkTransferOptions {
+    fn default() -> Self {
         Self {
-            max_per_object,
-            entries,
+            priority: BulkPriority::INTERACTIVE,
+            is_file: false,
+            profiler: None,
         }
-    }
-
-    pub fn into_files(self) -> io::Result<BTreeMap<u32, (SpooledTempFile, u64)>> {
-        let mut out = BTreeMap::new();
-        for (id, sink) in self.entries {
-            out.insert(id, sink.into_rewound_file()?);
-        }
-        Ok(out)
     }
 }
 
-impl BulkSink for MultiObjectSpooledSink {
-    fn write_at(&mut self, object_id: u32, offset: u64, data: &[u8]) -> io::Result<()> {
-        let sink = self
-            .entries
-            .get_mut(&object_id)
-            .ok_or_else(|| io::Error::other(format!("unexpected batch object id {object_id}")))?;
-        let _ = self.max_per_object;
-        sink.write_at(object_id, offset, data)
-    }
-
-    fn verify_blake3(&mut self, object_id: u32) -> io::Result<Option<[u8; 32]>> {
-        let sink = self
-            .entries
-            .get_mut(&object_id)
-            .ok_or_else(|| io::Error::other(format!("unexpected batch object id {object_id}")))?;
-        sink.verify_blake3(object_id)
-    }
-
-    fn finish_object(
-        &mut self,
-        object_id: u32,
-        verified_blake3: [u8; 32],
-        total_bytes: u64,
-    ) -> io::Result<()> {
-        let sink = self
-            .entries
-            .get_mut(&object_id)
-            .ok_or_else(|| io::Error::other(format!("unexpected batch object id {object_id}")))?;
-        sink.finish_object(object_id, verified_blake3, total_bytes)
-    }
-}
-
-/// Pipelined bulk sidecar controller with priority express lanes, DAG batching, and direct disk I/O.
+/// Pipelined bulk sidecar controller with priority express lanes and direct disk I/O.
 pub struct BulkPlane {
     conn: quinn::Connection,
     driver: BulkSidecarDriver,
@@ -439,16 +375,6 @@ impl BulkPlane {
 
     /// Create a server-side pipelined bulk plane (allocates even transfer IDs: 2, 4, 6, ...).
     pub fn new_server(
-        conn: quinn::Connection,
-        rtt_hint: Duration,
-        requested_depth: usize,
-        metrics: Arc<BulkMetricsAtomic>,
-    ) -> Self {
-        Self::new_inner(conn, None, None, rtt_hint, requested_depth, false, metrics)
-    }
-
-    /// Create a server-side pipelined bulk plane with an optional read-only CC telemetry handle.
-    pub fn new_server_with_telemetry(
         conn: quinn::Connection,
         telemetry_cc_bridge: Option<Arc<CcTelemetryBridge>>,
         rtt_hint: Duration,
@@ -592,31 +518,19 @@ impl BulkPlane {
         }
     }
 
-    /// Send a single spooled object over `quinn-bulk` with explicit semantic priority.
+    /// Send a single spooled object over `quinn-bulk` with priority, classification, and optional profiler.
     pub async fn send_spooled(
         &self,
         transfer_id: u32,
         file: SpooledTempFile,
         total_len: u64,
-        priority: BulkPriority,
-    ) -> Result<TransferStats, String> {
-        self.send_spooled_profiled(transfer_id, file, total_len, priority, None)
-            .await
-    }
-
-    /// Send a single spooled object over `quinn-bulk` with optional transfer profiling.
-    pub async fn send_spooled_profiled(
-        &self,
-        transfer_id: u32,
-        file: SpooledTempFile,
-        total_len: u64,
-        priority: BulkPriority,
-        profiler: Option<ProfilerHandle>,
+        opts: BulkTransferOptions,
     ) -> Result<TransferStats, String> {
         let _active = ActiveTransferGuard::enter(&self.metrics);
-        let source = SpooledBulkSource::new(transfer_id, file, total_len).with_priority(priority);
+        let source =
+            SpooledBulkSource::new(transfer_id, file, total_len).with_priority(opts.priority);
         let send_fut = async {
-            if let Some(ref handle) = profiler {
+            if let Some(ref handle) = opts.profiler {
                 let wrapped = ProfiledBulkSource::new(source, handle.clone());
                 self.driver.send_object(transfer_id, wrapped).await
             } else {
@@ -628,7 +542,7 @@ impl BulkPlane {
             .await
             .map_err(|_| format!("bulk send transfer {transfer_id} timed out"))?
             .map_err(|e| format!("bulk send transfer {transfer_id} failed: {e}"))?;
-        if let Some(ref handle) = profiler {
+        if let Some(ref handle) = opts.profiler {
             let prep_ms = {
                 let mut done_ms = None;
                 handle.update_milestones(|m| {
@@ -637,152 +551,39 @@ impl BulkPlane {
                 done_ms
             };
             let quic_phase_dur = match prep_ms {
-                Some(prep_done) => Duration::from_millis(handle.elapsed_ms().saturating_sub(prep_done)),
+                Some(prep_done) => {
+                    Duration::from_millis(handle.elapsed_ms().saturating_sub(prep_done))
+                }
                 None => send_started.elapsed(),
             };
             handle.add_wait(WaitKind::QuicWrite, quic_phase_dur);
             handle.set_bytes(stats.bytes_transferred);
         }
-        self.metrics.record_send(&stats, priority);
-        Ok(stats)
-    }
-
-    /// Send a single spooled object and optionally attribute it to the bulk-file counter.
-    pub async fn send_spooled_classified(
-        &self,
-        transfer_id: u32,
-        file: SpooledTempFile,
-        total_len: u64,
-        priority: BulkPriority,
-        is_file: bool,
-    ) -> Result<TransferStats, String> {
-        let stats = self
-            .send_spooled(transfer_id, file, total_len, priority)
-            .await?;
-        if is_file {
+        self.metrics.record_send(&stats, opts.priority);
+        if opts.is_file {
             self.metrics.record_file_transfer();
         }
         Ok(stats)
     }
 
-    /// Send multiple objects in ONE coordinated [`BatchBulkSender`] DAG transfer with explicit
-    /// priorities and dependency edges.
-    pub async fn send_batch_spooled(
-        &self,
-        transfer_id: u32,
-        objects: Vec<SpooledBulkSource>,
-    ) -> Result<TransferStats, String> {
-        let _active = ActiveTransferGuard::enter(&self.metrics);
-        let mut batch = BatchBulkSender::new();
-        let mut highest_priority = BulkPriority::BACKGROUND;
-        for obj in objects {
-            if obj.priority() == 0 {
-                highest_priority = BulkPriority::CRITICAL;
-            } else if obj.priority() == 1 && highest_priority > BulkPriority::INTERACTIVE {
-                highest_priority = BulkPriority::INTERACTIVE;
-            }
-            batch.push(obj);
-        }
-        let stats = tokio::time::timeout(
-            BULK_TRANSFER_TIMEOUT,
-            batch.send(&self.driver, transfer_id),
-        )
-        .await
-        .map_err(|_| format!("bulk DAG batch transfer {transfer_id} timed out"))?
-        .map_err(|e| format!("bulk DAG batch transfer {transfer_id} failed: {e}"))?;
-        self.metrics.record_send(&stats, highest_priority);
-        self.metrics.record_batch();
-        Ok(stats)
-    }
-
-    /// Receive multiple objects of a coordinated DAG batch transfer into independent spooled files.
-    pub async fn receive_batch_spooled(
-        &self,
-        transfer_id: u32,
-        expected_object_ids: &[u32],
-        max_per_object: u64,
-    ) -> Result<(BTreeMap<u32, (SpooledTempFile, u64)>, TransferStats), String> {
-        self.receive_batch_spooled_with_priority(
-            transfer_id,
-            expected_object_ids,
-            max_per_object,
-            BulkPriority::INTERACTIVE,
-        )
-        .await
-    }
-
-    /// Receive multiple objects of a coordinated DAG batch transfer with semantic priority accounting.
-    pub async fn receive_batch_spooled_with_priority(
-        &self,
-        transfer_id: u32,
-        expected_object_ids: &[u32],
-        max_per_object: u64,
-        priority: BulkPriority,
-    ) -> Result<(BTreeMap<u32, (SpooledTempFile, u64)>, TransferStats), String> {
-        let _active = ActiveTransferGuard::enter(&self.metrics);
-        let mut sink = MultiObjectSpooledSink::new(expected_object_ids, max_per_object);
-        let fut = async {
-            if self.pipeline_depth > 1 {
-                self.driver
-                    .receive_transfer_into_sink(transfer_id, &mut sink)
-                    .await
-            } else {
-                self.driver.receive_into_sink(&mut sink).await
-            }
-        };
-        let stats = tokio::time::timeout(BULK_TRANSFER_TIMEOUT, fut)
-            .await
-            .map_err(|_| format!("bulk DAG batch receive {transfer_id} timed out"))?
-            .map_err(|e| format!("bulk DAG batch receive {transfer_id} failed: {e}"))?;
-        let files = sink
-            .into_files()
-            .map_err(|e| format!("bulk DAG batch rewind failed: {e}"))?;
-        self.metrics.record_receive_with_priority(&stats, priority);
-        self.metrics.record_batch();
-        Ok((files, stats))
-    }
-
-    /// Receive a single spooled object by transfer ID.
+    /// Receive a single spooled object by transfer ID with priority, classification, and optional profiler.
     pub async fn receive_spooled(
         &self,
         transfer_id: u32,
         max_bytes: u64,
-    ) -> Result<(SpooledTempFile, u64, TransferStats), String> {
-        self.receive_spooled_classified(transfer_id, max_bytes, BulkPriority::INTERACTIVE, false)
-            .await
-    }
-
-    /// Receive a single spooled object by transfer ID with semantic priority & file accounting.
-    pub async fn receive_spooled_classified(
-        &self,
-        transfer_id: u32,
-        max_bytes: u64,
-        priority: BulkPriority,
-        is_file: bool,
-    ) -> Result<(SpooledTempFile, u64, TransferStats), String> {
-        self.receive_spooled_profiled(transfer_id, max_bytes, priority, is_file, None)
-            .await
-    }
-
-    /// Receive a single spooled object by transfer ID with optional transfer profiling.
-    pub async fn receive_spooled_profiled(
-        &self,
-        transfer_id: u32,
-        max_bytes: u64,
-        priority: BulkPriority,
-        is_file: bool,
-        profiler: Option<ProfilerHandle>,
+        opts: BulkTransferOptions,
     ) -> Result<(SpooledTempFile, u64, TransferStats), String> {
         let _active = ActiveTransferGuard::enter(&self.metrics);
-        let mut sink = ProfiledSpooledBulkSink {
-            inner: SpooledBulkSink::new(transfer_id, max_bytes),
-            profiler: profiler.clone(),
-            last_write_done: Instant::now(),
-            bytes_written: 0,
-        };
-        if let Some(ref handle) = profiler {
+        if let Some(ref handle) = opts.profiler {
             handle.set_phase(TransferPhase::QuicRead);
         }
+        let mut sink = ProfiledBulkSink::new(
+            SpooledBulkSink::new(transfer_id, max_bytes),
+            None,
+            opts.profiler,
+            "bulk spooled sink write_at stall",
+            None,
+        );
         let fut = async {
             if self.pipeline_depth > 1 {
                 self.driver
@@ -800,82 +601,15 @@ impl BulkPlane {
             .inner
             .into_rewound_file()
             .map_err(|e| format!("bulk receive spool rewind failed: {e}"))?;
-        self.metrics.record_receive_with_priority(&stats, priority);
-        if is_file {
+        self.metrics.record_receive(&stats, opts.priority);
+        if opts.is_file {
             self.metrics.record_file_transfer();
         }
         Ok((file, len, stats))
     }
 
-    /// Direct-from-disk upload via [`FileBulkSender`] (zero intermediate loopback buffering).
-    pub async fn send_file_path(
-        &self,
-        transfer_id: u32,
-        src_path: &Path,
-        priority: BulkPriority,
-    ) -> Result<TransferStats, String> {
-        let _active = ActiveTransferGuard::enter(&self.metrics);
-        let sender = FileBulkSender::open(transfer_id, src_path)
-            .map_err(|e| format!("failed to open source file {}: {e}", src_path.display()))?
-            .with_priority(priority.as_u32());
-        let stats = tokio::time::timeout(
-            DIRECT_FILE_TRANSFER_TIMEOUT,
-            sender.send(&self.driver, transfer_id),
-        )
-        .await
-        .map_err(|_| format!("direct file send {transfer_id} timed out"))?
-        .map_err(|e| format!("direct file send {transfer_id} failed: {e}"))?;
-        self.metrics.record_send(&stats, priority);
-        self.metrics.record_direct_file();
-        self.metrics.record_file_transfer();
-        Ok(stats)
-    }
-
-    /// Direct-to-disk download via [`FileBulkReceiver`] (zero intermediate RAM/HTTP copies).
-    pub async fn receive_file_path(
-        &self,
-        transfer_id: u32,
-        dest_path: &Path,
-    ) -> Result<(TransferStats, [u8; 32]), String> {
-        self.receive_file_path_with_priority_and_progress(
-            transfer_id,
-            dest_path,
-            BulkPriority::INTERACTIVE,
-            None,
-        )
-        .await
-    }
-
-    /// Direct-to-disk download via [`FileBulkReceiver`] with live written-byte progress updates.
-    pub async fn receive_file_path_with_progress(
-        &self,
-        transfer_id: u32,
-        dest_path: &Path,
-        progress_bytes: Option<Arc<AtomicU64>>,
-    ) -> Result<(TransferStats, [u8; 32]), String> {
-        self.receive_file_path_with_priority_and_progress(
-            transfer_id,
-            dest_path,
-            BulkPriority::INTERACTIVE,
-            progress_bytes,
-        )
-        .await
-    }
-
-    /// Direct-to-disk download via [`FileBulkReceiver`] with priority accounting and progress updates.
-    pub async fn receive_file_path_with_priority_and_progress(
-        &self,
-        transfer_id: u32,
-        dest_path: &Path,
-        priority: BulkPriority,
-        progress_bytes: Option<Arc<AtomicU64>>,
-    ) -> Result<(TransferStats, [u8; 32]), String> {
-        self.receive_file_path_profiled(transfer_id, dest_path, priority, progress_bytes, None)
-            .await
-    }
-
     /// Direct-to-disk download via [`FileBulkReceiver`] with priority, live progress, and profiler.
-    pub async fn receive_file_path_profiled(
+    pub async fn receive_file_path(
         &self,
         transfer_id: u32,
         dest_path: &Path,
@@ -892,13 +626,13 @@ impl BulkPlane {
         if let Some(ref handle) = profiler {
             handle.set_phase(TransferPhase::QuicRead);
         }
-        let mut receiver = ProgressFileBulkReceiver {
+        let mut receiver = ProfiledBulkSink::new(
             inner,
             progress_bytes,
             profiler,
-            last_write_done: Instant::now(),
-            bytes_written: 0,
-        };
+            "file bulk receiver write_at stall",
+            Some("file bulk receiver blake3 verify stall"),
+        );
         let fut = async {
             if self.pipeline_depth > 1 {
                 self.driver
@@ -916,7 +650,7 @@ impl BulkPlane {
             .inner
             .verified_blake3()
             .ok_or_else(|| "direct file receiver missing verified blake3 digest".to_string())?;
-        self.metrics.record_receive_with_priority(&stats, priority);
+        self.metrics.record_receive(&stats, priority);
         self.metrics.record_direct_file();
         self.metrics.record_file_transfer();
         Ok((stats, blake3_hash))
@@ -998,8 +732,7 @@ impl BulkSource for ProfiledBulkSource {
 impl Drop for ProfiledBulkSource {
     fn drop(&mut self) {
         if let Some(prev) = self.last_read_done {
-            self.profiler
-                .add_wait(WaitKind::FecEncode, prev.elapsed());
+            self.profiler.add_wait(WaitKind::FecEncode, prev.elapsed());
         }
         let now_ms = self.profiler.elapsed_ms();
         self.profiler.update_milestones(|m| {
@@ -1012,84 +745,37 @@ impl Drop for ProfiledBulkSource {
     }
 }
 
-struct ProfiledSpooledBulkSink {
-    inner: SpooledBulkSink,
-    profiler: Option<ProfilerHandle>,
-    last_write_done: Instant,
-    bytes_written: u64,
-}
-
-impl BulkSink for ProfiledSpooledBulkSink {
-    fn write_at(&mut self, object_id: u32, offset: u64, data: &[u8]) -> io::Result<()> {
-        let entry = Instant::now();
-        let start_ms = self.profiler.as_ref().map(ProfilerHandle::elapsed_ms);
-        if let Some(ref p) = self.profiler {
-            p.add_wait(
-                WaitKind::QuicRead,
-                entry.saturating_duration_since(self.last_write_done),
-            );
-            p.set_phase(TransferPhase::DiskWrite);
-        }
-        let bytes_before = self.bytes_written;
-        self.inner.write_at(object_id, offset, data)?;
-        let elapsed = entry.elapsed();
-        self.bytes_written = self.bytes_written.saturating_add(data.len() as u64);
-        if let Some(ref p) = self.profiler {
-            p.add_wait(WaitKind::DiskWrite, elapsed);
-            p.add_bytes(data.len() as u64);
-            if elapsed.as_millis() as u64 >= STALL_THRESHOLD_MS
-                && let Some(s_ms) = start_ms
-            {
-                p.record_blocking_stall(
-                    TransferPhase::DiskWrite,
-                    s_ms,
-                    p.elapsed_ms(),
-                    bytes_before,
-                    self.bytes_written,
-                    Some("bulk spooled sink write_at stall".to_string()),
-                );
-            }
-            p.set_phase(TransferPhase::QuicRead);
-        }
-        self.last_write_done = Instant::now();
-        Ok(())
-    }
-
-    fn verify_blake3(&mut self, object_id: u32) -> io::Result<Option<[u8; 32]>> {
-        self.inner.verify_blake3(object_id)
-    }
-
-    fn finish_object(
-        &mut self,
-        object_id: u32,
-        verified_blake3: [u8; 32],
-        total_bytes: u64,
-    ) -> io::Result<()> {
-        let entry = Instant::now();
-        if let Some(ref p) = self.profiler {
-            p.set_phase(TransferPhase::Verifying);
-        }
-        let res = self
-            .inner
-            .finish_object(object_id, verified_blake3, total_bytes);
-        if let Some(ref p) = self.profiler {
-            p.add_wait(WaitKind::VerifyHash, entry.elapsed());
-            p.set_bytes(total_bytes);
-            p.set_phase(TransferPhase::Finishing);
-        }
-        res
-    }
-}
-
-struct ProgressFileBulkReceiver {
-    inner: FileBulkReceiver,
+struct ProfiledBulkSink<S> {
+    inner: S,
     progress_bytes: Option<Arc<AtomicU64>>,
     profiler: Option<ProfilerHandle>,
     last_write_done: Instant,
     bytes_written: u64,
+    write_stall_label: &'static str,
+    verify_stall_label: Option<&'static str>,
 }
 
-impl BulkSink for ProgressFileBulkReceiver {
+impl<S> ProfiledBulkSink<S> {
+    fn new(
+        inner: S,
+        progress_bytes: Option<Arc<AtomicU64>>,
+        profiler: Option<ProfilerHandle>,
+        write_stall_label: &'static str,
+        verify_stall_label: Option<&'static str>,
+    ) -> Self {
+        Self {
+            inner,
+            progress_bytes,
+            profiler,
+            last_write_done: Instant::now(),
+            bytes_written: 0,
+            write_stall_label,
+            verify_stall_label,
+        }
+    }
+}
+
+impl<S: BulkSink> BulkSink for ProfiledBulkSink<S> {
     fn write_at(&mut self, object_id: u32, offset: u64, data: &[u8]) -> io::Result<()> {
         let entry = Instant::now();
         let start_ms = self.profiler.as_ref().map(ProfilerHandle::elapsed_ms);
@@ -1119,7 +805,7 @@ impl BulkSink for ProgressFileBulkReceiver {
                     p.elapsed_ms(),
                     bytes_before,
                     self.bytes_written,
-                    Some("file bulk receiver write_at stall".to_string()),
+                    Some(self.write_stall_label.to_string()),
                 );
             }
             p.set_phase(TransferPhase::QuicRead);
@@ -1149,7 +835,8 @@ impl BulkSink for ProgressFileBulkReceiver {
         let elapsed = entry.elapsed();
         if let Some(ref p) = self.profiler {
             p.add_wait(WaitKind::VerifyHash, elapsed);
-            if elapsed.as_millis() as u64 >= STALL_THRESHOLD_MS
+            if let Some(label) = self.verify_stall_label
+                && elapsed.as_millis() as u64 >= STALL_THRESHOLD_MS
                 && let Some(s_ms) = start_ms
             {
                 p.record_blocking_stall(
@@ -1158,7 +845,7 @@ impl BulkSink for ProgressFileBulkReceiver {
                     p.elapsed_ms(),
                     total_bytes,
                     total_bytes,
-                    Some("file bulk receiver blake3 verify stall".to_string()),
+                    Some(label.to_string()),
                 );
             }
             p.set_bytes(total_bytes);
@@ -1299,25 +986,6 @@ mod tests {
     }
 
     #[test]
-    fn multi_object_spooled_sink_verifies_independent_objects() {
-        let a = vec![0x11u8; 4096];
-        let b = vec![0x22u8; 8192];
-        let ha = *blake3::hash(&a).as_bytes();
-        let hb = *blake3::hash(&b).as_bytes();
-
-        let mut sink = MultiObjectSpooledSink::new(&[10, 20], 64 * 1024);
-        sink.write_at(20, 0, &b).unwrap();
-        sink.write_at(10, 0, &a).unwrap();
-        sink.finish_object(10, ha, a.len() as u64).unwrap();
-        sink.finish_object(20, hb, b.len() as u64).unwrap();
-
-        let files = sink.into_files().unwrap();
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[&10].1, 4096);
-        assert_eq!(files[&20].1, 8192);
-    }
-
-    #[test]
     fn progress_file_bulk_receiver_tracks_bytes_and_verifies_blake3() {
         let temp_dir =
             std::env::temp_dir().join(format!("t3-bulk-progress-test-{}", std::process::id()));
@@ -1331,13 +999,13 @@ mod tests {
         let expected_hash = *blake3::hash(&payload).as_bytes();
         let counter = Arc::new(AtomicU64::new(0));
         let inner = FileBulkReceiver::create(&dest).unwrap();
-        let mut sink = ProgressFileBulkReceiver {
+        let mut sink = ProfiledBulkSink::new(
             inner,
-            progress_bytes: Some(Arc::clone(&counter)),
-            profiler: None,
-            last_write_done: Instant::now(),
-            bytes_written: 0,
-        };
+            Some(Arc::clone(&counter)),
+            None,
+            "file bulk receiver write_at stall",
+            Some("file bulk receiver blake3 verify stall"),
+        );
 
         let half = payload.len() / 2;
         sink.write_at(1, half as u64, &payload[half..]).unwrap();

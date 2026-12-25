@@ -14,10 +14,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { useEffect, useEffectEvent, useState } from "react";
 import {
   AuthRelayWriteScope,
-  type DesktopQuicTunnelStatus,
   type EnvironmentId,
-  type QuicRedundancyMode,
-  type QuicTransportClass,
   connectReachabilityHelpUrl,
   formatConnectReachable,
   resolveEnvironmentMachineKind,
@@ -76,17 +73,13 @@ import { type EnvironmentPresentation, useRelayEnvironmentDiscovery } from "~/st
 import { APP_VERSION } from "~/branding";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { useAtomCommand } from "../../state/use-atom-command";
-import {
-  persistClientSettingsUpdate,
-  useClientSettings,
-  useUpdateEnvironmentSettings,
-} from "~/hooks/useSettings";
+import { useUpdateEnvironmentSettings } from "~/hooks/useSettings";
 import { serverEnvironment } from "~/state/server";
 import {
-  computeOverallHealth,
-  matchTunnelsForEnvironment,
-  QuicConnectionTelemetry,
-} from "./QuicConnectionTelemetry";
+  EndpointQuicConnectivityPanel,
+  EndpointQuicConnectivityToggle,
+  useEndpointQuicConnectivity,
+} from "./EndpointQuicConnectivity";
 import {
   OutdatedServerUpdateAction,
   ServerUpdateAction,
@@ -186,17 +179,9 @@ export function SavedBackendListRow({
   const messages = useMessages();
   const gt = useGT();
   const [routesOpen, setRoutesOpen] = useState(initialRoutesOpen);
-  const [connectivityOpen, setConnectivityOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [diagnosisOpen, setDiagnosisOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
-  const [quicTunnels, setQuicTunnels] = useState<readonly DesktopQuicTunnelStatus[]>([]);
-  const quicBridge = window.desktopBridge?.quic;
-  const quicTransportEnabled = useClientSettings((settings) => settings.quicTransportEnabled);
-  const quicTransportRedundancy = useClientSettings((settings) => settings.quicTransportRedundancy);
-  const quicTransportDisabledClasses = useClientSettings(
-    (settings) => settings.quicTransportDisabledClasses,
-  );
   const environmentId = environment.environmentId;
   const unsupported = environment.connection.phase === "unsupported";
   const blocked = unsupported && !hasSavedBearerRoute(environment.entry);
@@ -269,65 +254,10 @@ export function SavedBackendListRow({
   );
   const routes = connectionRoutes(environment.entry);
   const routeCount = routes.length;
-  const remoteRouteHttpBaseUrls = routes.flatMap((route) => {
-    if (Option.isSome(route.profile) && route.profile.value._tag === "BearerConnectionProfile") {
-      const url = route.profile.value.httpBaseUrl;
-      const host = URL.parse(url)?.hostname;
-      if (host && !isLoopbackHostname(host)) {
-        return [url];
-      }
-    }
-    return [];
+  const quicConnectivity = useEndpointQuicConnectivity({
+    routes,
+    preparedHttpBaseUrl: prepared._tag === "Some" ? prepared.value.httpBaseUrl : null,
   });
-  const supportsEndpointQuic = quicBridge !== undefined && remoteRouteHttpBaseUrls.length > 0;
-  const preparedHttpBaseUrl = prepared._tag === "Some" ? prepared.value.httpBaseUrl : null;
-  const endpointTunnels = matchTunnelsForEnvironment(quicTunnels, {
-    preparedHttpBaseUrl,
-    routeHttpBaseUrls: remoteRouteHttpBaseUrls,
-  });
-  const primaryTunnel = endpointTunnels[0] ?? null;
-  const primaryTunnelHealth = primaryTunnel ? computeOverallHealth(primaryTunnel, gt) : null;
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Polls live QUIC/quinn-bulk telemetry for this endpoint row.
-  useEffect(() => {
-    if (!quicBridge || !supportsEndpointQuic) return;
-    let active = true;
-    const poll = () => {
-      void quicBridge.getTunnelStatuses().then(
-        (statuses) => {
-          if (active) setQuicTunnels(statuses);
-        },
-        () => {},
-      );
-    };
-    poll();
-    const timer = window.setInterval(poll, connectivityOpen ? 2_000 : 4_000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [quicBridge, supportsEndpointQuic, connectivityOpen]);
-
-  const handleToggleQuicClass = (transportClass: QuicTransportClass, nextEnabled: boolean) => {
-    const next = nextEnabled
-      ? quicTransportDisabledClasses.filter((cls) => cls !== transportClass)
-      : quicTransportDisabledClasses.includes(transportClass)
-        ? quicTransportDisabledClasses
-        : [...quicTransportDisabledClasses, transportClass];
-    void persistClientSettingsUpdate((current) => ({
-      ...current,
-      quicTransportDisabledClasses: next,
-    })).catch(() => {});
-    void quicBridge?.setDisabledClasses?.(next).catch(() => {});
-  };
-
-  const handleChangeQuicRedundancy = (mode: QuicRedundancyMode) => {
-    void persistClientSettingsUpdate((current) => ({
-      ...current,
-      quicTransportRedundancy: mode,
-    })).catch(() => {});
-    void quicBridge?.setRedundancyMode(mode).catch(() => {});
-  };
   const subtitleText = [
     environmentTransportLabel(environment, connectedTarget, messages),
     // The headline below names the failure in full.
@@ -413,51 +343,10 @@ export function SavedBackendListRow({
               )}
             />
           </button>
-          {supportsEndpointQuic ? (
-            <>
-              <span aria-hidden className="shrink-0">
-                ·
-              </span>
-              <button
-                type="button"
-                aria-expanded={connectivityOpen}
-                aria-controls={`remote-connectivity-${environmentId}`}
-                onClick={() => setConnectivityOpen((open) => !open)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
-              >
-                <T>Connectivity</T>
-                {primaryTunnel && primaryTunnelHealth ? (
-                  <span
-                    className={cn(
-                      "rounded-full border px-1.5 py-0 font-mono text-3xs leading-4",
-                      primaryTunnelHealth.tone === "healthy"
-                        ? "border-success/30 bg-success/10 text-success"
-                        : primaryTunnelHealth.tone === "guarded"
-                          ? "border-warning/30 bg-warning/10 text-warning"
-                          : primaryTunnelHealth.tone === "degraded"
-                            ? "border-warning/45 bg-warning-surface text-warning-foreground"
-                            : "border-error/35 bg-error-surface text-error-foreground",
-                    )}
-                  >
-                    {primaryTunnel.connected
-                      ? primaryTunnel.bulkReady
-                        ? gt`QUIC · ${{ lanes: primaryTunnel.bulkPipelineDepth ?? 0 }}L`
-                        : gt`QUIC`
-                      : primaryTunnel.directFallbackAvailable
-                        ? gt`HTTPS`
-                        : primaryTunnelHealth.label}
-                  </span>
-                ) : null}
-                <ChevronRightIcon
-                  aria-hidden
-                  className={cn(
-                    "size-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
-                    connectivityOpen && "rotate-90",
-                  )}
-                />
-              </button>
-            </>
-          ) : null}
+          <EndpointQuicConnectivityToggle
+            environmentId={environmentId}
+            connectivity={quicConnectivity}
+          />
           <span aria-hidden className="shrink-0">
             ·
           </span>
@@ -513,47 +402,10 @@ export function SavedBackendListRow({
               onAddRoute={() => onAddRoute(environment)}
             />
           )}
-          {supportsEndpointQuic && connectivityOpen && (
-            <div
-              id={`remote-connectivity-${environmentId}`}
-              className="mt-2 space-y-2.5 border-t border-border/50 pt-2.5"
-            >
-              {!quicTransportEnabled ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-                  <span>
-                    <T>
-                      QUIC transport is switched off on this device. This endpoint is using direct
-                      HTTPS/TCP.
-                    </T>
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      void persistClientSettingsUpdate((current) => ({
-                        ...current,
-                        quicTransportEnabled: true,
-                      })).catch(() => {});
-                    }}
-                  >
-                    <T>Enable QUIC</T>
-                  </Button>
-                </div>
-              ) : (
-                <QuicConnectionTelemetry
-                  tunnels={endpointTunnels}
-                  disabledClasses={quicTransportDisabledClasses}
-                  onToggleClass={handleToggleQuicClass}
-                  redundancyMode={quicTransportRedundancy}
-                  onChangeRedundancyMode={handleChangeQuicRedundancy}
-                  onMigratePath={() => {
-                    void quicBridge?.migrateTunnels().catch(() => {});
-                  }}
-                  emptyLabel={gt`No active QUIC tunnel for this endpoint yet (using HTTPS/TCP until a QUIC session connects).`}
-                />
-              )}
-            </div>
-          )}
+          <EndpointQuicConnectivityPanel
+            environmentId={environmentId}
+            connectivity={quicConnectivity}
+          />
           {permissionsOpen && (
             <div
               id={`remote-permissions-${environmentId}`}

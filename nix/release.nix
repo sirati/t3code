@@ -98,7 +98,7 @@ let
         text =
           if !supported then
             ''
-              echo ${lib.escapeShellArg "${name} requires a ${cfg.host} builder. See docs/operations/nix.md."} >&2
+              echo ${lib.escapeShellArg "${name} requires a ${cfg.host} builder. See docs/operations/06_nix.md."} >&2
               exit 1
             ''
           else

@@ -1,6 +1,5 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Streaming SHA-256 hashing, loopback peer check, and fallback transferId generation use node builtins directly.
+// oxlint-disable effecttsgo/node-builtin-import -- Streaming SHA-256 hashing and fallback transferId generation use node builtins directly.
 import * as NodeCrypto from "node:crypto";
-import * as NodeNet from "node:net";
 
 import {
   ANDROID_UPDATE_PROFILE_MAX_BODY_BYTES,
@@ -23,6 +22,7 @@ import {
   semanticBulkHeaders,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as ByteSize from "effect/ByteSize";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -61,7 +61,6 @@ const DEFAULT_PACKAGE_NAME = "com.t3tools.t3code";
 const SAMPLE_INTERVAL_MS = 250;
 const STALL_THRESHOLD_MS = 250;
 const STREAM_CHUNK_BYTES = 65_536;
-const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "::1", "localhost"]);
 
 const ApkSidecarManifest = Schema.Struct({
   packageName: Schema.optional(Schema.String),
@@ -112,10 +111,6 @@ function readRemoteAddress(source: unknown): string | undefined {
   return trimmed.startsWith("::ffff:") ? trimmed.slice("::ffff:".length) : trimmed;
 }
 
-function isLoopbackIp(address: string): boolean {
-  return (NodeNet.isIPv4(address) && address.startsWith("127.")) || address === "::1";
-}
-
 function hasProxyForwardingHeaders(request: HttpServerRequest.HttpServerRequest): boolean {
   return (
     request.headers["x-forwarded-for"] !== undefined ||
@@ -136,7 +131,7 @@ function isDirectLoopbackRequest(request: HttpServerRequest.HttpServerRequest): 
   if (hasProxyForwardingHeaders(request)) return false;
   const peer = readRemoteAddress(request.source);
   if (peer !== undefined) {
-    return isLoopbackIp(peer);
+    return isLocalLoopbackHost(peer);
   }
   // Web Request harness (HttpRouter.toWebHandler tests) has no Node socket; read source.url host.
   const sourceUrl =
@@ -145,11 +140,7 @@ function isDirectLoopbackRequest(request: HttpServerRequest.HttpServerRequest): 
       : undefined;
   if (typeof sourceUrl !== "string") return false;
   try {
-    const host = new URL(sourceUrl).hostname
-      .trim()
-      .toLowerCase()
-      .replace(/^\[(.*)\]$/, "$1");
-    return LOOPBACK_HOSTNAMES.has(host);
+    return isLocalLoopbackHost(new URL(sourceUrl).hostname);
   } catch {
     return false;
   }

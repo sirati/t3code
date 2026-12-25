@@ -10,7 +10,6 @@ import {
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
   MAX_WORKFLOW_SKIPPED_RUNS_KEPT,
   type ProviderInstanceId,
-  type QuicRedundancyMode,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
 
@@ -27,6 +26,7 @@ import { NumberField, NumberFieldGroup, NumberFieldInput } from "../ui/number-fi
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { commitNumberFieldOnEnter } from "./commitNumberFieldOnEnter";
+import { QuicTransportRow } from "./EndpointQuicConnectivity";
 import { ScopedSwitch } from "./ScopedSwitch";
 import {
   SettingResetButton,
@@ -645,89 +645,5 @@ function TriageModelRow() {
         </Select>
       }
     />
-  );
-}
-
-function QuicTransportRow() {
-  const searchableSetting = useSearchableSetting();
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
-  const gt = useGT();
-  const quicBridge = window.desktopBridge?.quic;
-
-  const redundancyLabels: Record<QuicRedundancyMode, string> = {
-    auto: gt`Adaptive (1x-3x)`,
-    "1": gt`Fixed 1x`,
-    "2": gt`Fixed 2x`,
-    "3": gt`Fixed 3x`,
-    off: gt`Off (plain QUIC)`,
-  };
-
-  return (
-    <SettingsRow
-      {...searchableSetting("quic-flaky-transport")}
-      devicePreference
-      description={gt`Route remote environments over a native Rust QUIC tunnel with semantic traffic classes: prioritized interactive streams, dedicated terminal sockets, unreliable QUIC datagram preview video with XOR FEC, and parallel quinn-bulk transfers.`}
-      control={
-        <Switch
-          checked={settings.quicTransportEnabled}
-          onCheckedChange={(checked) => updateSettings({ quicTransportEnabled: Boolean(checked) })}
-          aria-label={gt`QUIC flaky-link transport`}
-        />
-      }
-    >
-      {settings.quicTransportEnabled ? (
-        <div className="mt-2 mb-2 space-y-2.5 border-l-2 border-border/60 ps-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs text-muted-foreground">
-              <T>Default packet duplication mode</T>
-            </div>
-            <Select
-              value={settings.quicTransportRedundancy}
-              onValueChange={(nextValue) => {
-                if (
-                  nextValue === "auto" ||
-                  nextValue === "1" ||
-                  nextValue === "2" ||
-                  nextValue === "3" ||
-                  nextValue === "off"
-                ) {
-                  updateSettings({ quicTransportRedundancy: nextValue });
-                  void quicBridge?.setRedundancyMode(nextValue).catch(() => {});
-                }
-              }}
-            >
-              <SelectTrigger size="sm" className="w-44" aria-label={gt`Packet duplication mode`}>
-                <SelectValue>
-                  {(value: string | null) =>
-                    value && value in redundancyLabels
-                      ? redundancyLabels[value as QuicRedundancyMode]
-                      : redundancyLabels.auto
-                  }
-                </SelectValue>
-              </SelectTrigger>
-              <SelectPopup align="end" alignItemWithTrigger={false}>
-                {(Object.keys(redundancyLabels) as QuicRedundancyMode[]).map((mode) => (
-                  <SelectItem key={mode} hideIndicator value={mode}>
-                    {redundancyLabels[mode]}
-                  </SelectItem>
-                ))}
-              </SelectPopup>
-            </Select>
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span>
-              <T>
-                Live QUIC, quinn-bulk, 0-RTT reconnect telemetry, and per-type controls are shown
-                per endpoint under Environments.
-              </T>
-            </span>
-            <Button render={<Link to="/settings/connections" />} size="sm" variant="outline">
-              <T>Open Environments</T>
-            </Button>
-          </div>
-        </div>
-      ) : null}
-    </SettingsRow>
   );
 }

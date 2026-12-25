@@ -167,11 +167,11 @@ use crate::bulk::{
     server_send_bulk_bind_ack,
 };
 use crate::http_proxy::{
-    STREAM_KIND_BULK_BATCH, STREAM_KIND_CONTROL, STREAM_KIND_DIRECT_FILE, STREAM_KIND_HTTP_BULK,
-    STREAM_KIND_PREVIEW_VIDEO, STREAM_KIND_RAW_TCP, STREAM_KIND_RECONNECT_PREFETCH,
-    STREAM_KIND_RPC_STREAM, bridge_quic_and_tcp, handle_server_bulk_batch_stream,
-    handle_server_direct_file_stream, handle_server_http_bulk_stream, handle_server_rpc_stream,
-    server_read_reconnect_prefetch_req, server_write_reconnect_prefetch_resp,
+    STREAM_KIND_CONTROL, STREAM_KIND_DIRECT_FILE, STREAM_KIND_HTTP_BULK, STREAM_KIND_PREVIEW_VIDEO,
+    STREAM_KIND_RAW_TCP, STREAM_KIND_RECONNECT_PREFETCH, STREAM_KIND_RPC_STREAM,
+    bridge_quic_and_tcp, handle_server_direct_file_stream, handle_server_http_bulk_stream,
+    handle_server_rpc_stream, server_read_reconnect_prefetch_req,
+    server_write_reconnect_prefetch_resp,
 };
 use crate::preview_video::{PreviewVideoMetricsAtomic, handle_server_preview_video_stream};
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, server_redundancy_config};
@@ -356,7 +356,7 @@ impl BulkSessionRegistry {
                             .min(entry.max_depth)
                             .clamp(1, DEFAULT_BULK_PIPELINE_DEPTH);
                         let rtt = bulk_conn.rtt();
-                        let plane = Arc::new(BulkPlane::new_server_with_telemetry(
+                        let plane = Arc::new(BulkPlane::new_server(
                             bulk_conn,
                             bulk_cc_bridge.clone(),
                             rtt,
@@ -467,11 +467,7 @@ pub fn start_quic_server(
     let (upstream_tx, upstream_rx) = watch::channel(initial_upstream);
     let (detached_tx, detached_rx) = watch::channel(false);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let upstream_connector = UpstreamConnector::new(
-        upstream_rx,
-        detached_rx,
-        shutdown_rx.clone(),
-    );
+    let upstream_connector = UpstreamConnector::new(upstream_rx, detached_rx, shutdown_rx.clone());
     let server_metrics = Arc::new(BulkMetricsAtomic::default());
     let registry = BulkSessionRegistry::spawn(server_metrics, Some(bulk_cc_bridge));
 
@@ -552,8 +548,8 @@ pub fn start_quic_server(
                         }
 
                         // v2 interactive session: supports STREAM_KIND_CONTROL, STREAM_KIND_RAW_TCP,
-                        // STREAM_KIND_HTTP_BULK, STREAM_KIND_BULK_BATCH, STREAM_KIND_DIRECT_FILE,
-                        // and STREAM_KIND_PREVIEW_VIDEO (unreliable QUIC DATAGRAM live video).
+                        // STREAM_KIND_HTTP_BULK, STREAM_KIND_DIRECT_FILE, and
+                        // STREAM_KIND_PREVIEW_VIDEO (unreliable QUIC DATAGRAM live video).
                         let (bulk_tx, bulk_rx) = watch::channel::<Option<Arc<BulkPlane>>>(None);
                         let video_metrics = Arc::new(PreviewVideoMetricsAtomic::default());
                         let mut registered_session_id: Option<[u8; 16]> = None;
@@ -606,19 +602,6 @@ pub fn start_quic_server(
                                             bulk,
                                             Some(primary_conn),
                                             Some(flaky_sock),
-                                        )
-                                        .await;
-                                    });
-                                }
-                                STREAM_KIND_BULK_BATCH => {
-                                    let conn_upstream = connector.clone();
-                                    let bulk = bulk_rx.borrow().clone();
-                                    tokio::spawn(async move {
-                                        handle_server_bulk_batch_stream(
-                                            send,
-                                            recv,
-                                            conn_upstream,
-                                            bulk,
                                         )
                                         .await;
                                     });
@@ -808,7 +791,10 @@ mod tests {
         assert_eq!(hash_a1.len(), 64);
         assert_eq!(hash_a1, hash_a2);
         assert_ne!(hash_a1, hash_b);
-        assert_eq!(hash_a1, blake3::hash(b"binary-payload-v1").to_hex().as_str());
+        assert_eq!(
+            hash_a1,
+            blake3::hash(b"binary-payload-v1").to_hex().as_str()
+        );
 
         let missing = dir.path().join("does-not-exist");
         let fallback_1 = compute_binary_hash_for_path(&missing);

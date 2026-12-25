@@ -48,7 +48,7 @@ import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
 
 import { makeWsRpcProtocolClient, PING_TIMEOUT, type WsRpcProtocolClient } from "./protocol.ts";
-import { makeProtocolQuicStreams } from "./quicProtocol.ts";
+import { makeQuicRpcProtocolLayer } from "./quicProtocol.ts";
 import { NETWORK_BLOCKING_HINT, UNRESPONSIVE_HOST_HINT } from "../errors/network.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
@@ -582,172 +582,156 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       }).pipe(Effect.asVoid),
     });
     // The protocol never reopens its socket, so every frame counted here came
-    // from this session's transport.
+    // from this session's one socket.
     let inboundFrames = 0;
     const awaitingReply = yield* Latch.make();
-    const activeQuicRpc =
-      connection.quicRpc !== undefined && quicRpcTransport.available
-        ? connection.quicRpc
-        : undefined;
-    const layerProtocol: Layer.Layer<RpcClient.Protocol> =
-      activeQuicRpc !== undefined
-        ? Layer.effect(
-            RpcClient.Protocol,
-            makeProtocolQuicStreams({
-              connection,
-              tunnelKey: activeQuicRpc.tunnelKey,
-              transport: quicRpcTransport,
-              signer: dpopSigner,
-              remoteAuthorization,
-              hooks,
-              onInboundFrame: () => {
-                inboundFrames += 1;
-                awaitingReply.closeUnsafe();
-              },
-              onRequestSent: () => {
-                awaitingReply.openUnsafe();
-              },
-            }),
-          )
-        : (() => {
-            const countingWebSocketConstructor: typeof webSocketConstructor = (url, opts) => {
-              const socket = webSocketConstructor(url, opts);
-              socket.addEventListener("message", () => {
-                inboundFrames += 1;
-                awaitingReply.closeUnsafe();
-              });
-              return socket;
-            };
-            const socketUrl = new URL(connection.socketUrl);
-            socketUrl.searchParams.set(SOCKET_FRAME_PARTS_QUERY_PARAM, "1");
-            socketUrl.searchParams.set(SOCKET_FRAME_PARTS_V2_QUERY_PARAM, "1");
-            socketUrl.searchParams.set(
-              SOCKET_ACK_WINDOW_QUERY_PARAM,
-              String(DEFAULT_SOCKET_ACK_WINDOW),
-            );
-            const layerSocket = Layer.effect(
-              Socket.Socket,
-              Effect.gen(function* () {
-                const clock = yield* Clock.Clock;
-                const socket = joinSocketFrameParts(yield* Effect.service(Socket.Socket));
-                return withIdleOnlyClientPings(socket, clock, {
-                  pingInterval,
-                  pingTimeout: PING_TIMEOUT_DURATION,
-                  onPingTimeout: () => {
-                    pingTimedOut = true;
-                  },
-                  pingCohort,
-                });
+    const countingWebSocketConstructor: typeof webSocketConstructor = (url, options) => {
+      const socket = webSocketConstructor(url, options);
+      socket.addEventListener("message", () => {
+        inboundFrames += 1;
+        awaitingReply.closeUnsafe();
+      });
+      return socket;
+    };
+    const socketUrl = new URL(connection.socketUrl);
+    socketUrl.searchParams.set(SOCKET_FRAME_PARTS_QUERY_PARAM, "1");
+    socketUrl.searchParams.set(SOCKET_FRAME_PARTS_V2_QUERY_PARAM, "1");
+    socketUrl.searchParams.set(SOCKET_ACK_WINDOW_QUERY_PARAM, String(DEFAULT_SOCKET_ACK_WINDOW));
+    const layerSocket = Layer.effect(
+      Socket.Socket,
+      Effect.gen(function* () {
+        const clock = yield* Clock.Clock;
+        const socket = joinSocketFrameParts(yield* Effect.service(Socket.Socket));
+        return withIdleOnlyClientPings(socket, clock, {
+          pingInterval,
+          pingTimeout: PING_TIMEOUT_DURATION,
+          onPingTimeout: () => {
+            pingTimedOut = true;
+          },
+          pingCohort,
+        });
+      }),
+    ).pipe(
+      Layer.provide(
+        Socket.layerWebSocket(socketUrl.toString(), {
+          openTimeout: SOCKET_OPEN_TIMEOUT,
+          ...(connection.socketHeaders ? { headers: connection.socketHeaders } : {}),
+        }),
+      ),
+      Layer.provide(Layer.succeed(Socket.WebSocketConstructor, countingWebSocketConstructor)),
+    );
+    const layerProtocol = Layer.effect(
+      RpcClient.Protocol,
+      RpcClient.makeProtocolSocket({
+        // Owned by withIdleOnlyClientPings so idle suppression never arms a stale timeout.
+        pingInterval: Duration.infinity,
+        pingTimeout: Duration.infinity,
+        retryTransientErrors: false,
+        retryPolicy: Schedule.recurs(0),
+      }).pipe(
+        // Teardown sends an interrupt per open stream, and a write to a closed
+        // socket waits out the client's 1s interrupt timeout before reconnecting.
+        // Requests still go through, so they fail with the protocol error.
+        Effect.map((protocol) => ({
+          ...protocol,
+          run: (clientId, handle) =>
+            protocol.run(clientId, (message) =>
+              Effect.suspend(() => {
+                if (message._tag === "Chunk") {
+                  const id = String(message.requestId);
+                  if (!byteWindowedRequests.has(id) && !ackedChunksByRequest.has(id)) {
+                    ackedChunksByRequest.set(id, 0);
+                  }
+                } else if (message._tag === "Exit") {
+                  const id = String(message.requestId);
+                  byteWindowedRequests.delete(id);
+                  ackedChunksByRequest.delete(id);
+                } else if (message._tag === "Defect" || message._tag === "ClientProtocolError") {
+                  byteWindowedRequests.clear();
+                  ackedChunksByRequest.clear();
+                }
+                return handle(message);
               }),
-            ).pipe(
-              Layer.provide(
-                Socket.layerWebSocket(socketUrl.toString(), {
-                  openTimeout: SOCKET_OPEN_TIMEOUT,
-                  ...(connection.socketHeaders ? { headers: connection.socketHeaders } : {}),
-                }),
-              ),
-              Layer.provide(
-                Layer.succeed(Socket.WebSocketConstructor, countingWebSocketConstructor),
-              ),
-            );
-            return Layer.effect(
-              RpcClient.Protocol,
-              RpcClient.makeProtocolSocket({
-                // Owned by withIdleOnlyClientPings so idle suppression never arms a stale timeout.
-                pingInterval: Duration.infinity,
-                pingTimeout: Duration.infinity,
-                retryTransientErrors: false,
-                retryPolicy: Schedule.recurs(0),
-              }).pipe(
-                // Teardown sends an interrupt per open stream, and a write to a closed
-                // socket waits out the client's 1s interrupt timeout before reconnecting.
-                // Requests still go through, so they fail with the protocol error.
-                Effect.map((protocol) => ({
-                  ...protocol,
-                  run: (clientId, handle) =>
-                    protocol.run(clientId, (message) =>
-                      Effect.suspend(() => {
-                        if (message._tag === "Chunk") {
-                          const id = String(message.requestId);
-                          if (!byteWindowedRequests.has(id) && !ackedChunksByRequest.has(id)) {
-                            ackedChunksByRequest.set(id, 0);
-                          }
-                        } else if (message._tag === "Exit") {
-                          const id = String(message.requestId);
-                          byteWindowedRequests.delete(id);
-                          ackedChunksByRequest.delete(id);
-                        } else if (
-                          message._tag === "Defect" ||
-                          message._tag === "ClientProtocolError"
-                        ) {
-                          byteWindowedRequests.clear();
-                          ackedChunksByRequest.clear();
-                        }
-                        return handle(message);
-                      }),
-                    ),
-                  send: (clientId, request, transferables) =>
-                    Effect.suspend(() => {
-                      if (request._tag === "Request") {
-                        awaitingReply.openUnsafe();
-                        const id = String(request.id);
-                        if (SOCKET_BYTE_WINDOWED_STREAMS.has(request.tag)) {
-                          byteWindowedRequests.add(id);
-                        }
-                        return protocol.send(clientId, request, transferables).pipe(
-                          Effect.onError(() =>
-                            Effect.sync(() => {
-                              byteWindowedRequests.delete(id);
-                              ackedChunksByRequest.delete(id);
-                            }),
-                          ),
-                        );
-                      }
-                      if (request._tag === "Interrupt") {
-                        const id = String(request.requestId);
-                        byteWindowedRequests.delete(id);
-                        ackedChunksByRequest.delete(id);
-                      }
-                      if (Deferred.isDoneUnsafe(disconnected)) {
-                        return Effect.void;
-                      }
-                      if (request._tag === "Ack") {
-                        const id = String(request.requestId);
-                        if (byteWindowedRequests.has(id)) {
-                          return protocol.send(clientId, request, transferables);
-                        }
-                        if (effectiveAckWindow <= 1) {
-                          if (ackedChunksByRequest.has(id)) {
-                            ackedChunksByRequest.set(id, 0);
-                          }
-                          return protocol.send(clientId, request, transferables);
-                        }
-                        const ackedChunks = ackedChunksByRequest.get(id);
-                        if (ackedChunks === undefined) {
-                          return Effect.void;
-                        }
-                        const nextAckedChunks = ackedChunks + 1;
-                        if (nextAckedChunks < effectiveAckWindow) {
-                          ackedChunksByRequest.set(id, nextAckedChunks);
-                          return Effect.void;
-                        }
-                        ackedChunksByRequest.set(id, 0);
-                      }
-                      return protocol.send(clientId, request, transferables);
+            ),
+          send: (clientId, request, transferables) =>
+            Effect.suspend(() => {
+              if (request._tag === "Request") {
+                awaitingReply.openUnsafe();
+                const id = String(request.id);
+                if (SOCKET_BYTE_WINDOWED_STREAMS.has(request.tag)) {
+                  byteWindowedRequests.add(id);
+                }
+                return protocol.send(clientId, request, transferables).pipe(
+                  Effect.onError(() =>
+                    Effect.sync(() => {
+                      byteWindowedRequests.delete(id);
+                      ackedChunksByRequest.delete(id);
                     }),
-                })),
-              ),
-            ).pipe(
-              Layer.provide(
-                Layer.mergeAll(
-                  layerSocket,
-                  RpcSerialization.layerJson,
-                  Layer.succeed(RpcClient.ConnectionHooks, hooks),
-                ),
-              ),
-            );
-          })();
-    const protocolContext = yield* Layer.build(layerProtocol).pipe(
+                  ),
+                );
+              }
+              if (request._tag === "Interrupt") {
+                const id = String(request.requestId);
+                byteWindowedRequests.delete(id);
+                ackedChunksByRequest.delete(id);
+              }
+              if (Deferred.isDoneUnsafe(disconnected)) {
+                return Effect.void;
+              }
+              if (request._tag === "Ack") {
+                const id = String(request.requestId);
+                if (byteWindowedRequests.has(id)) {
+                  return protocol.send(clientId, request, transferables);
+                }
+                if (effectiveAckWindow <= 1) {
+                  if (ackedChunksByRequest.has(id)) {
+                    ackedChunksByRequest.set(id, 0);
+                  }
+                  return protocol.send(clientId, request, transferables);
+                }
+                const ackedChunks = ackedChunksByRequest.get(id);
+                if (ackedChunks === undefined) {
+                  return Effect.void;
+                }
+                const nextAckedChunks = ackedChunks + 1;
+                if (nextAckedChunks < effectiveAckWindow) {
+                  ackedChunksByRequest.set(id, nextAckedChunks);
+                  return Effect.void;
+                }
+                ackedChunksByRequest.set(id, 0);
+              }
+              return protocol.send(clientId, request, transferables);
+            }),
+        })),
+      ),
+    ).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerSocket,
+          RpcSerialization.layerJson,
+          Layer.succeed(RpcClient.ConnectionHooks, hooks),
+        ),
+      ),
+    );
+    const activeProtocolLayer =
+      connection.quicRpc !== undefined && quicRpcTransport.available
+        ? makeQuicRpcProtocolLayer({
+            connection,
+            tunnelKey: connection.quicRpc.tunnelKey,
+            transport: quicRpcTransport,
+            signer: dpopSigner,
+            remoteAuthorization,
+            hooks,
+            onInboundFrame: () => {
+              inboundFrames += 1;
+              awaitingReply.closeUnsafe();
+            },
+            onRequestSent: () => {
+              awaitingReply.openUnsafe();
+            },
+          })
+        : layerProtocol;
+    const protocolContext = yield* Layer.build(activeProtocolLayer).pipe(
       Effect.withSpan("environment.websocket.connect"),
     );
     // Building the protocol only starts the socket; this span times the

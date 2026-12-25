@@ -49,54 +49,6 @@ export interface MobileQuicDirectFileDownloadResult {
   readonly destPath: string;
 }
 
-export interface MobileQuicDirectFileUploadInput {
-  readonly tunnelKey?: string;
-  readonly remoteHost?: string;
-  readonly method?: string;
-  readonly path: string;
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly srcPath: string;
-  readonly priority?: number;
-}
-
-export interface MobileQuicDirectFileUploadResult {
-  readonly status: number;
-  readonly bytesSent: number;
-  readonly goodputMbps: number;
-  readonly bodyUtf8: string | null;
-}
-
-export interface MobileQuicBulkBatchItemInput {
-  readonly objectId: number;
-  readonly method?: string;
-  readonly path: string;
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly priority?: number;
-  readonly deps?: ReadonlyArray<number>;
-}
-
-export interface MobileQuicBulkBatchInput {
-  readonly tunnelKey?: string;
-  readonly remoteHost?: string;
-  readonly items: ReadonlyArray<MobileQuicBulkBatchItemInput>;
-}
-
-export interface MobileQuicBulkBatchItemResult {
-  readonly objectId: number;
-  readonly status: number;
-  readonly contentType: string | null;
-  readonly bodyLen: number;
-  readonly bodyUtf8: string | null;
-  readonly bodyBase64: string | null;
-  readonly error: string | null;
-}
-
-export interface MobileQuicBulkBatchResult {
-  readonly items: ReadonlyArray<MobileQuicBulkBatchItemResult>;
-  readonly totalBytes: number;
-  readonly goodputMbps: number;
-}
-
 interface NativeEventSubscription {
   remove(): void;
 }
@@ -104,14 +56,12 @@ interface NativeEventSubscription {
 interface NativeT3QuicTunnelModule {
   isAvailable(): boolean;
   ensureTunnel(requestJson: string): Promise<string | null>;
-  getTunnelStatuses(): Promise<string>;
+  getTunnelStatuses(includeHistory?: boolean): Promise<string>;
   migrateTunnels(): void;
   setRedundancyMode(mode: string): boolean;
   setDisabledClasses?(classesJson: string): boolean;
   closeAllTunnels(): void;
   downloadFileToPath?(requestJson: string): Promise<string | null>;
-  uploadFileFromPath?(requestJson: string): Promise<string | null>;
-  fetchBulkBatch?(requestJson: string): Promise<string | null>;
   openRpcStream?(requestJson: string): Promise<string | null>;
   closeRpcStream?(streamId: number): void;
   addListener?(
@@ -196,10 +146,12 @@ export async function ensureMobileQuicTunnel(
   }
 }
 
-export async function getMobileQuicTunnelStatuses(): Promise<readonly DesktopQuicTunnelStatus[]> {
+export async function getMobileQuicTunnelStatuses(options?: {
+  readonly includeHistory?: boolean;
+}): Promise<readonly DesktopQuicTunnelStatus[]> {
   if (!nativeModule?.isAvailable()) return [];
   try {
-    const raw = await nativeModule.getTunnelStatuses();
+    const raw = await nativeModule.getTunnelStatuses(options?.includeHistory ?? false);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed) ? (parsed as readonly DesktopQuicTunnelStatus[]) : [];
@@ -252,32 +204,6 @@ export async function downloadMobileQuicFileToPath(
     };
     if (typeof parsed.error === "string") return null;
     return parsed as MobileQuicDirectFileDownloadResult;
-  } catch {
-    return null;
-  }
-}
-
-export async function uploadMobileQuicFileFromPath(
-  input: MobileQuicDirectFileUploadInput,
-): Promise<MobileQuicDirectFileUploadResult | null> {
-  if (!nativeModule?.isAvailable() || !nativeModule.uploadFileFromPath) return null;
-  try {
-    const raw = await nativeModule.uploadFileFromPath(JSON.stringify(input));
-    if (!raw) return null;
-    return JSON.parse(raw) as MobileQuicDirectFileUploadResult;
-  } catch {
-    return null;
-  }
-}
-
-export async function fetchMobileQuicBulkBatch(
-  input: MobileQuicBulkBatchInput,
-): Promise<MobileQuicBulkBatchResult | null> {
-  if (!nativeModule?.isAvailable() || !nativeModule.fetchBulkBatch) return null;
-  try {
-    const raw = await nativeModule.fetchBulkBatch(JSON.stringify(input));
-    if (!raw) return null;
-    return JSON.parse(raw) as MobileQuicBulkBatchResult;
   } catch {
     return null;
   }

@@ -1,4 +1,19 @@
 import { connectionRoutes } from "@t3tools/client-runtime/connection";
+import {
+  buildAreaPolygon,
+  buildPolyline,
+  classifyTunnelHealth,
+  computeBulkFileTransferCount,
+  extractTelemetrySeries,
+  FAST_WINDOW_MS,
+  formatBytes,
+  formatRateAxis,
+  isLegacyQuicSession,
+  matchTunnelsForEnvironment,
+  timeDomain,
+  type ChartViewport,
+  type QuicHealthTone,
+} from "@t3tools/client-runtime/connection/quic-telemetry";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import {
   QUIC_RPC_LANE_PRIORITIES,
@@ -38,44 +53,24 @@ import { SettingsSection } from "../settings/components/SettingsSection";
 import { SettingsSwitchRow } from "../settings/components/SettingsSwitchRow";
 
 type ChartMode = "health" | "throughput" | "activity";
-type HealthTone = "healthy" | "guarded" | "degraded" | "offline" | "bypassed";
+type HealthTone = QuicHealthTone;
 
-const LEGACY_ALPN = "t3-quic/1";
-const CLASS_IDX_CONTROL = 0;
-const CLASS_IDX_TERMINAL = 1;
-const CLASS_IDX_REALTIME_AUDIO = 2;
-const CLASS_IDX_BULK_SNAPSHOT = 5;
-const CLASS_IDX_BULK_FILE = 6;
-
-const GRAPH_W = 320;
-const GRAPH_H = 112;
-const PAD_L = 32;
-const PAD_R = 8;
-const PAD_T = 10;
-const PAD_B = 18;
-const PLOT_W = GRAPH_W - PAD_L - PAD_R;
-const PLOT_H = GRAPH_H - PAD_T - PAD_B;
-const FAST_WINDOW_MS = 5 * 60_000;
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
-}
-
-function formatRateAxis(bytesPerSec: number): string {
-  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)}B`;
-  if (bytesPerSec < 1024 * 1024) {
-    const k = bytesPerSec / 1024;
-    return `${k < 10 ? k.toFixed(1) : k.toFixed(0)}K`;
-  }
-  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)}M`;
-}
-
-function classRate(sample: DesktopQuicTelemetrySample, idx: number): number {
-  return sample.classBytesPerSec?.[idx] ?? 0;
-}
+const MOBILE_GRAPH_VIEWPORT: ChartViewport = {
+  width: 320,
+  height: 112,
+  padLeft: 32,
+  padRight: 8,
+  padTop: 10,
+  padBottom: 18,
+};
+const {
+  width: GRAPH_W,
+  height: GRAPH_H,
+  padLeft: PAD_L,
+  padRight: PAD_R,
+  padTop: PAD_T,
+} = MOBILE_GRAPH_VIEWPORT;
+const PLOT_H = GRAPH_H - PAD_T - MOBILE_GRAPH_VIEWPORT.padBottom;
 
 const colorOf = (
   style: ReturnType<typeof useResolveClassNames>,
@@ -93,38 +88,19 @@ function useChartColors() {
   };
 }
 
-export function matchMobileTunnelsForEnvironment(
-  tunnels: readonly DesktopQuicTunnelStatus[],
-  input: {
-    readonly preparedHttpBaseUrl?: string | null;
-    readonly routeHttpBaseUrls: ReadonlyArray<string>;
-  },
-): readonly DesktopQuicTunnelStatus[] {
-  const normalizedPrepared = input.preparedHttpBaseUrl?.replace(/\/+$/, "").toLowerCase();
-  const hosts = new Set<string>();
-  for (const raw of input.routeHttpBaseUrls) {
-    const host = URL.parse(raw)?.hostname.trim().toLowerCase();
-    if (host) hosts.add(host);
-  }
-  return tunnels.filter((tunnel) => {
-    if (
-      normalizedPrepared &&
-      tunnel.localHttpBaseUrl.replace(/\/+$/, "").toLowerCase() === normalizedPrepared
-    ) {
-      return true;
-    }
-    return hosts.has(tunnel.remoteHost.trim().toLowerCase());
-  });
-}
+export const matchMobileTunnelsForEnvironment = matchTunnelsForEnvironment;
 
-export function useMobileQuicTunnels(pollMs = 2_000): readonly DesktopQuicTunnelStatus[] {
+export function useMobileQuicTunnels(
+  pollMs = 2_000,
+  includeHistory = false,
+): readonly DesktopQuicTunnelStatus[] {
   const [tunnels, setTunnels] = useState<readonly DesktopQuicTunnelStatus[]>([]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Polls native Rust QUIC tunnel statuses on an interval while mounted.
   useEffect(() => {
     if (!isMobileQuicAvailable()) return;
     let active = true;
     const poll = () => {
-      void getMobileQuicTunnelStatuses().then((statuses) => {
+      void getMobileQuicTunnelStatuses({ includeHistory }).then((statuses) => {
         if (active) setTunnels(statuses);
       });
     };
@@ -134,7 +110,7 @@ export function useMobileQuicTunnels(pollMs = 2_000): readonly DesktopQuicTunnel
       active = false;
       clearInterval(timer);
     };
-  }, [pollMs]);
+  }, [pollMs, includeHistory]);
   return tunnels;
 }
 
@@ -142,36 +118,37 @@ export function summarizeMobileQuicTunnel(
   tunnel: DesktopQuicTunnelStatus,
   gt: ReturnType<typeof useGT>,
 ): { readonly label: string; readonly tone: HealthTone } {
-  if (!tunnel.connected) {
-    return tunnel.directFallbackAvailable
-      ? { label: gt`QUIC down · HTTPS`, tone: "degraded" }
-      : { label: gt`QUIC reconnecting`, tone: "offline" };
+  const health = classifyTunnelHealth(tunnel);
+  if (health.kind === "https-fallback") {
+    return { label: gt`QUIC down · HTTPS`, tone: health.tone };
   }
-  const lossPct = Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100;
+  if (health.kind === "reconnecting") {
+    return { label: gt`QUIC reconnecting`, tone: health.tone };
+  }
   const bulkPart =
-    tunnel.bulkReady && tunnel.negotiatedAlpn !== LEGACY_ALPN
+    tunnel.bulkReady && !isLegacyQuicSession(tunnel)
       ? gt`${{ lanes: tunnel.bulkPipelineDepth ?? 0 }} bulk lanes`
       : null;
   const rtt = `${tunnel.rttMs.toFixed(0)} ms`;
-  if (lossPct >= 15) {
+  if (health.kind === "lossy") {
     return {
       label: bulkPart
         ? gt`QUIC lossy · ${{ bulk: bulkPart }} · ${{ rtt }}`
         : gt`QUIC lossy · ${{ rtt }}`,
-      tone: "degraded",
+      tone: health.tone,
     };
   }
-  if (tunnel.redundancyFactor > 1 || lossPct >= 2) {
+  if (health.kind === "protected") {
     return {
       label: bulkPart
-        ? gt`QUIC ${{ factor: tunnel.redundancyFactor }}x · ${{ bulk: bulkPart }} · ${{ rtt }}`
-        : gt`QUIC ${{ factor: tunnel.redundancyFactor }}x · ${{ rtt }}`,
-      tone: "guarded",
+        ? gt`QUIC ${{ factor: health.factor }}x · ${{ bulk: bulkPart }} · ${{ rtt }}`
+        : gt`QUIC ${{ factor: health.factor }}x · ${{ rtt }}`,
+      tone: health.tone,
     };
   }
   return {
     label: bulkPart ? gt`QUIC · ${{ bulk: bulkPart }} · ${{ rtt }}` : gt`QUIC · ${{ rtt }}`,
-    tone: "healthy",
+    tone: health.tone,
   };
 }
 
@@ -198,52 +175,25 @@ function MobileTelemetryGraph({
 }) {
   const gt = useGT();
   const colors = useChartColors();
-  const latestTs = samples.at(-1)?.tsMs ?? 0;
-  const oldestTs = samples[0]?.tsMs ?? 0;
-  const spanMs = Math.max(10_000, Math.min(FAST_WINDOW_MS, latestTs - oldestTs));
-  const startMs = latestTs > 0 ? latestTs - spanMs : 0;
-  const visible = samples.filter((s) => s.tsMs >= startMs);
-
-  const xOf = (tsMs: number) =>
-    latestTs <= startMs
-      ? PAD_L + PLOT_W
-      : PAD_L + ((tsMs - startMs) / (latestTs - startMs)) * PLOT_W;
-
-  const yOf = (val: number, max: number) => {
-    const clamped = Math.max(0, Math.min(val, max));
-    return PAD_T + PLOT_H - (clamped / max) * PLOT_H;
-  };
+  const domain = timeDomain(samples, FAST_WINDOW_MS, 10_000);
+  const visible = domain === null ? [] : samples.filter((s) => s.tsMs >= domain.startMs);
+  const spanMs = domain === null ? 10_000 : domain.endMs - domain.startMs;
 
   const toPoints = (values: readonly number[], max: number) =>
-    visible
-      .map((s, idx) => `${xOf(s.tsMs).toFixed(1)},${yOf(values[idx] ?? 0, max).toFixed(1)}`)
-      .join(" ");
+    domain === null ? "" : buildPolyline(visible, values, max, domain, MOBILE_GRAPH_VIEWPORT);
+  const toArea = (values: readonly number[], max: number) =>
+    domain === null ? "" : buildAreaPolygon(visible, values, max, domain, MOBILE_GRAPH_VIEWPORT);
 
-  const toArea = (values: readonly number[], max: number) => {
-    if (visible.length < 2) return "";
-    const pts = toPoints(values, max);
-    const firstX = xOf(visible[0]!.tsMs).toFixed(1);
-    const lastX = xOf(visible.at(-1)!.tsMs).toFixed(1);
-    const baseY = (PAD_T + PLOT_H).toFixed(1);
-    return `${firstX},${baseY} ${pts} ${lastX},${baseY}`;
-  };
-
-  const rttValues = visible.map((s) => s.rttMs);
-  const lossValues = visible.map((s) => s.lossPct);
-  const downValues = visible.map((s) => s.downBytesPerSec ?? 0);
-  const upValues = visible.map((s) => s.upBytesPerSec ?? 0);
-  const interactiveRates = visible.map(
-    (s) =>
-      classRate(s, CLASS_IDX_CONTROL) +
-      classRate(s, CLASS_IDX_TERMINAL) +
-      classRate(s, CLASS_IDX_REALTIME_AUDIO),
-  );
-  const bulkRates = visible.map(
-    (s) => classRate(s, CLASS_IDX_BULK_SNAPSHOT) + classRate(s, CLASS_IDX_BULK_FILE),
-  );
-
-  const maxRtt = Math.max(50, ...rttValues) * 1.15;
-  const maxRate = Math.max(1024, ...downValues, ...upValues) * 1.15;
+  const {
+    rttValues,
+    lossValues,
+    downValues,
+    upValues,
+    interactiveRates,
+    bulkRates,
+    maxRtt,
+    maxThroughput: maxRate,
+  } = extractTelemetrySeries(visible);
   const maxActivity = Math.max(1024, ...interactiveRates, ...bulkRates) * 1.15;
 
   const yTopLabel =
@@ -428,7 +378,7 @@ export function MobileQuicConnectivitySection({
   const prepared = useAtomValue(environmentSession.preparedConnectionValueAtom(environmentId));
   const preferences = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomCommand(saveMobilePreferences);
-  const allTunnels = useMobileQuicTunnels(2_000);
+  const allTunnels = useMobileQuicTunnels(2_000, true);
   const [chartMode, setChartMode] = useState<ChartMode>("health");
 
   if (!isMobileQuicAvailable() || entry === undefined) return null;
@@ -455,7 +405,7 @@ export function MobileQuicConnectivitySection({
   });
   const tunnel = matched[0] ?? null;
   const summary = tunnel ? summarizeMobileQuicTunnel(tunnel, gt) : null;
-  const legacy = tunnel?.connected === true && tunnel.negotiatedAlpn === LEGACY_ALPN;
+  const legacy = tunnel?.connected === true && isLegacyQuicSession(tunnel);
   const lossPct = tunnel ? Math.max(tunnel.rawLossRate, tunnel.quicLossRate) * 100 : 0;
 
   const toggleClass = (cls: QuicTransportClass, enabled: boolean) => {
@@ -525,16 +475,7 @@ export function MobileQuicConnectivitySection({
       id: "bulk-file",
       title: gt`Bulk File`,
       detail: tunnel
-        ? gt`${{
-            total:
-              tunnel.bulkFileTransfers ??
-              Math.max(
-                tunnel.directFileTransfers ?? 0,
-                (tunnel.bulkTransfersSent ?? 0) +
-                  (tunnel.bulkTransfersReceived ?? 0) -
-                  (tunnel.bulkPriority0Transfers ?? 0),
-              ),
-          }} objects (${{ direct: tunnel.directFileTransfers ?? 0 }} direct) · ${{ size: formatBytes(tunnel.bytesBulkFile ?? 0) }}`
+        ? gt`${{ total: computeBulkFileTransferCount(tunnel) }} objects (${{ direct: tunnel.directFileTransfers ?? 0 }} direct) · ${{ size: formatBytes(tunnel.bytesBulkFile ?? 0) }}`
         : gt`Attachments & updates`,
     },
   ];

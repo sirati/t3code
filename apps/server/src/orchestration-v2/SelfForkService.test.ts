@@ -56,6 +56,8 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as SelfForkService from "./SelfForkService.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
+import * as WorkspaceProfileStore from "../workspaceProfiles/WorkspaceProfileStore.ts";
 
 const NOW = DateTime.makeUnsafe("2026-12-23T10:30:00.000Z");
 const ENV_ID = EnvironmentId.make("env:self-fork-test");
@@ -1359,7 +1361,13 @@ it.effect(
         runEffectWorker: true,
         adapterRegistry: ProviderAdapterRegistry.layerSingle(scriptedAdapter),
       });
+      const workspaceStoreLayer = WorkspaceProfileStore.layer.pipe(Layer.provide(baseLayer));
+      const workspaceProfilesLayer = WorkspaceProfileService.layer.pipe(
+        Layer.provideMerge(workspaceStoreLayer),
+        Layer.provide(baseLayer),
+      );
       const fullLayer = SelfForkService.layer.pipe(
+        Layer.provideMerge(workspaceProfilesLayer),
         Layer.provideMerge(baseLayer),
         Layer.provideMerge(Layer.succeed(CliproxyAccountPinStore, pinStore)),
       );
@@ -1372,8 +1380,15 @@ it.effect(
           const projects = yield* ProjectService.ProjectService;
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const selfFork = yield* SelfForkService.SelfForkService;
+          const workspaceProfiles = yield* WorkspaceProfileService.WorkspaceProfileService;
+          const workspaceStore = yield* WorkspaceProfileStore.WorkspaceProfileStore;
 
           yield* selfFork.start();
+
+          const work = yield* workspaceProfiles.createWorkspace({
+            name: "Work",
+            includeExistingThreads: false,
+          });
 
           yield* projects.create({
             commandId: CommandId.make("cmd:create-project"),
@@ -1396,6 +1411,10 @@ it.effect(
             worktreePath: null,
             createdBy: "user",
             creationSource: "web",
+          });
+          yield* workspaceProfiles.recordThreadCreated({
+            threadId: parentThreadId,
+            workspaceProfileId: work.workspace.id,
           });
 
           pinStore.recordBoundAccount(parentThreadId, "acct-sqlite-e2e");
@@ -1488,6 +1507,10 @@ it.effect(
           expect(forkProjection.thread.lineage.parentThreadId).toBe(parentThreadId);
           expect(forkProjection.thread.lineage.relationshipToParent).toBe("fork");
           expect(forkProjection.thread.lineage.sideChat).toBeUndefined();
+          const forkWorkspaceRows = yield* workspaceStore.listByThreadId(targetThreadId);
+          expect(forkWorkspaceRows.map((row) => row.workspaceId)).toEqual([work.workspace.id]);
+          expect(forkWorkspaceRows[0]?.sentFromWorkspaceId).toBeNull();
+          expect(forkWorkspaceRows[0]?.settledAt).toBeNull();
           expect(forkProjection.contextTransfers[0]?.status).toBe("consumed");
           expect(forkProjection.contextTransfers[0]?.resolution?.strategy).toBe("native_fork");
           expect(forkProjection.messages[0]?.text).toBe(

@@ -2086,4 +2086,508 @@ describe("WorkspaceProfileService (SQLite)", () => {
         }
       }).pipe(Effect.provide(makeTestLayer())),
   );
+
+  it.effect(
+    "inheritThreadWorkspaces copies single and multi-workspace affinity from settled or active top-level threads, syncs group, and sets sentFromWorkspaceId and settledAt to null",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+        const settingsService = yield* ServerSettings.ServerSettingsService;
+
+        const work = yield* service.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+        const papa = yield* service.createWorkspace({
+          name: "Papa",
+          includeExistingThreads: false,
+        });
+
+        const singleSourceId = ThreadId.make("t-inherit-single-src");
+        const singleTargetId = ThreadId.make("t-inherit-single-dst");
+        const multiSourceId = ThreadId.make("t-inherit-multi-src");
+        const multiTargetId = ThreadId.make("t-inherit-multi-dst");
+        const group: ThreadGroup = { id: "grp-spawn", name: "Spawned" };
+
+        for (const id of [singleSourceId, singleTargetId, multiSourceId, multiTargetId]) {
+          yield* insertMockThread({
+            id,
+            createdAt: "2026-04-13T10:00:00.000Z",
+            settledOverride: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          });
+        }
+
+        // Single-workspace source is settled in Papa with a sentFromWorkspaceId badge.
+        yield* store.upsert({
+          threadId: singleSourceId,
+          workspaceId: papa.workspace.id,
+          seenAt: IsoDateTime.make("2026-04-13T10:00:00.000Z"),
+          lastSentAt: IsoDateTime.make("2026-04-13T10:00:00.000Z"),
+          sentFromWorkspaceId: "default",
+          settledAt: IsoDateTime.make("2026-04-13T10:10:00.000Z"),
+          archivedAt: null,
+          pinnedAt: IsoDateTime.make("2026-04-13T10:05:00.000Z"),
+          group: { id: "grp-parent", name: "Parent" },
+        });
+
+        const singleInherited = yield* service.inheritThreadWorkspaces({
+          sourceThreadId: singleSourceId,
+          targetThreadId: singleTargetId,
+        });
+        assert.deepStrictEqual(
+          singleInherited.map((entry) => entry.workspaceId),
+          [papa.workspace.id],
+        );
+        assert.isNull(singleInherited[0]?.sentFromWorkspaceId);
+        assert.isNull(singleInherited[0]?.settledAt);
+        assert.isNull(singleInherited[0]?.archivedAt);
+        assert.isNull(singleInherited[0]?.pinnedAt);
+        assert.isNull(singleInherited[0]?.group);
+        assert.isNotNull(singleInherited[0]?.lastSentAt);
+
+        // Multi-workspace source is active in Work and settled in Papa.
+        yield* store.upsertMany([
+          {
+            threadId: multiSourceId,
+            workspaceId: work.workspace.id,
+            seenAt: IsoDateTime.make("2026-04-13T10:00:00.000Z"),
+            lastSentAt: IsoDateTime.make("2026-04-13T10:00:00.000Z"),
+            sentFromWorkspaceId: "default",
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+          {
+            threadId: multiSourceId,
+            workspaceId: papa.workspace.id,
+            seenAt: IsoDateTime.make("2026-04-13T10:00:00.000Z"),
+            lastSentAt: null,
+            sentFromWorkspaceId: work.workspace.id,
+            settledAt: IsoDateTime.make("2026-04-13T10:15:00.000Z"),
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+        ]);
+
+        const multiInherited = yield* service.inheritThreadWorkspaces({
+          sourceThreadId: multiSourceId,
+          targetThreadId: multiTargetId,
+          group,
+        });
+        assert.deepStrictEqual(
+          multiInherited.map((entry) => entry.workspaceId).toSorted(),
+          [work.workspace.id, papa.workspace.id].toSorted(),
+        );
+        for (const entry of multiInherited) {
+          assert.isNull(entry.sentFromWorkspaceId);
+          assert.isNull(entry.settledAt);
+          assert.isNull(entry.archivedAt);
+          assert.isNull(entry.pinnedAt);
+          assert.deepStrictEqual(entry.group, group);
+        }
+
+        const settings = yield* settingsService.getSettings;
+        const scoped = `${ENV_ID}:${multiTargetId}`;
+        for (const wsId of [work.workspace.id, papa.workspace.id]) {
+          const ws = settings.workspaces.find((candidate) => candidate.id === wsId);
+          assert.deepStrictEqual(ws?.defaultViewGroups?.[scoped], group);
+        }
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "inheritThreadWorkspaces resolves through nested subagents to top-level ancestor, ignores archived workspaces, and falls back when unmaterialized or null source",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+
+        const work = yield* service.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+        const side = yield* service.createWorkspace({
+          name: "Side",
+          includeExistingThreads: false,
+        });
+
+        const rootId = ThreadId.make("t-inherit-root");
+        const childSubId = ThreadId.make("t-inherit-sub-1");
+        const grandChildSubId = ThreadId.make("t-inherit-sub-2");
+        const spawnedFromSubId = ThreadId.make("t-inherit-from-sub");
+        const archivedSourceId = ThreadId.make("t-inherit-archived-src");
+        const spawnedFromArchivedId = ThreadId.make("t-inherit-from-archived");
+        const legacySourceId = ThreadId.make("t-inherit-legacy-src");
+        const spawnedFromLegacyId = ThreadId.make("t-inherit-from-legacy");
+        const spawnedFromNullId = ThreadId.make("t-inherit-from-null");
+        const spawnedWithFallbackId = ThreadId.make("t-inherit-with-fallback");
+
+        for (const row of [
+          { id: rootId },
+          {
+            id: childSubId,
+            lineage: {
+              rootThreadId: rootId,
+              parentThreadId: rootId,
+              relationshipToParent: "subagent" as const,
+            },
+          },
+          {
+            id: grandChildSubId,
+            lineage: {
+              rootThreadId: rootId,
+              parentThreadId: childSubId,
+              relationshipToParent: "subagent" as const,
+            },
+          },
+          { id: spawnedFromSubId },
+          { id: archivedSourceId },
+          { id: spawnedFromArchivedId },
+          { id: legacySourceId },
+          { id: spawnedFromLegacyId },
+          { id: spawnedFromNullId },
+          { id: spawnedWithFallbackId },
+        ]) {
+          yield* insertMockThread({
+            id: row.id,
+            createdAt: "2026-04-13T11:00:00.000Z",
+            settledOverride: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+            ...(row.lineage === undefined ? {} : { lineage: row.lineage }),
+          });
+        }
+
+        // Root is visible in Work and archived in Side.
+        yield* store.upsertMany([
+          {
+            threadId: rootId,
+            workspaceId: work.workspace.id,
+            seenAt: IsoDateTime.make("2026-04-13T11:00:00.000Z"),
+            lastSentAt: IsoDateTime.make("2026-04-13T11:00:00.000Z"),
+            sentFromWorkspaceId: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          },
+          {
+            threadId: rootId,
+            workspaceId: side.workspace.id,
+            seenAt: IsoDateTime.make("2026-04-13T11:00:00.000Z"),
+            lastSentAt: null,
+            sentFromWorkspaceId: null,
+            settledAt: null,
+            archivedAt: IsoDateTime.make("2026-04-13T11:05:00.000Z"),
+            pinnedAt: null,
+            group: null,
+          },
+          {
+            threadId: archivedSourceId,
+            workspaceId: work.workspace.id,
+            seenAt: IsoDateTime.make("2026-04-13T11:00:00.000Z"),
+            lastSentAt: null,
+            sentFromWorkspaceId: null,
+            settledAt: null,
+            archivedAt: IsoDateTime.make("2026-04-13T11:05:00.000Z"),
+            pinnedAt: null,
+            group: null,
+          },
+        ]);
+
+        // Nested subagent inherits Work (and skips archived Side).
+        const fromSub = yield* service.inheritThreadWorkspaces({
+          sourceThreadId: grandChildSubId,
+          targetThreadId: spawnedFromSubId,
+        });
+        assert.deepStrictEqual(
+          fromSub.map((entry) => entry.workspaceId),
+          [work.workspace.id],
+        );
+
+        // Source with only archived rows falls back to default concrete workspace.
+        const fromArchived = yield* service.inheritThreadWorkspaces({
+          sourceThreadId: archivedSourceId,
+          targetThreadId: spawnedFromArchivedId,
+        });
+        assert.deepStrictEqual(
+          fromArchived.map((entry) => entry.workspaceId),
+          ["default"],
+        );
+
+        // Unmaterialized legacy source (0 rows) falls back to default concrete workspace.
+        const fromLegacy = yield* service.inheritThreadWorkspaces({
+          sourceThreadId: legacySourceId,
+          targetThreadId: spawnedFromLegacyId,
+        });
+        assert.deepStrictEqual(
+          fromLegacy.map((entry) => entry.workspaceId),
+          ["default"],
+        );
+
+        // Null source falls back to default concrete workspace (or explicit fallbackWorkspaceProfileId).
+        const fromNull = yield* service.inheritThreadWorkspaces({
+          sourceThreadId: null,
+          targetThreadId: spawnedFromNullId,
+        });
+        assert.deepStrictEqual(
+          fromNull.map((entry) => entry.workspaceId),
+          ["default"],
+        );
+
+        const withFallback = yield* service.inheritThreadWorkspaces({
+          sourceThreadId: null,
+          targetThreadId: spawnedWithFallbackId,
+          fallbackWorkspaceProfileId: side.workspace.id,
+        });
+        assert.deepStrictEqual(
+          withFallback.map((entry) => entry.workspaceId),
+          [side.workspace.id],
+        );
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
+
+  it.effect(
+    "inheritThreadWorkspaces refuses non-listed targets, publishes live upserts, is idempotent on retries, and Everything forks inherit source workspaces",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+
+        const work = yield* service.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+        const side = yield* service.createWorkspace({
+          name: "Side",
+          includeExistingThreads: false,
+        });
+
+        const sourceId = ThreadId.make("t-inherit-guard-src");
+        const targetSubagentId = ThreadId.make("t-inherit-target-sub");
+        const targetSideChatId = ThreadId.make("t-inherit-target-sidechat");
+        const targetWorkflowId = ThreadId.make("t-inherit-target-workflow");
+        const targetListedId = ThreadId.make("t-inherit-target-listed");
+        const forkEverythingId = ThreadId.make("t-fork-everything-target");
+        const forkConcreteId = ThreadId.make("t-fork-concrete-target");
+        const forkSideChatId = ThreadId.make("t-fork-sidechat-target");
+
+        yield* insertMockThread({
+          id: sourceId,
+          createdAt: "2026-04-13T12:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: targetSubagentId,
+          createdAt: "2026-04-13T12:01:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: sourceId,
+            parentThreadId: sourceId,
+            relationshipToParent: "subagent",
+          },
+        });
+        yield* insertMockThread({
+          id: targetSideChatId,
+          createdAt: "2026-04-13T12:01:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: sourceId,
+            parentThreadId: sourceId,
+            relationshipToParent: "fork",
+            sideChat: true,
+          },
+        });
+        yield* insertMockThread({
+          id: targetWorkflowId,
+          createdAt: "2026-04-13T12:01:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: targetWorkflowId,
+            parentThreadId: null,
+            relationshipToParent: null,
+            workflowStep: true,
+          },
+        });
+        for (const id of [targetListedId, forkEverythingId, forkConcreteId]) {
+          yield* insertMockThread({
+            id,
+            createdAt: "2026-04-13T12:02:00.000Z",
+            settledOverride: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: null,
+            group: null,
+          });
+        }
+        yield* insertMockThread({
+          id: forkSideChatId,
+          createdAt: "2026-04-13T12:02:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: sourceId,
+            parentThreadId: sourceId,
+            relationshipToParent: "fork",
+            sideChat: true,
+          },
+        });
+
+        yield* service.recordThreadCreated({
+          threadId: sourceId,
+          workspaceProfileId: work.workspace.id,
+        });
+
+        // Non-listed targets never get workspace state rows.
+        for (const nonListedId of [targetSubagentId, targetSideChatId, targetWorkflowId]) {
+          const rows = yield* service.inheritThreadWorkspaces({
+            sourceThreadId: sourceId,
+            targetThreadId: nonListedId,
+          });
+          assert.deepStrictEqual(rows, []);
+          assert.deepStrictEqual(yield* store.listByThreadId(nonListedId), []);
+        }
+
+        // Listed target receives upsert event on pubsub.
+        const eventFiber = yield* service
+          .subscribeThreadStates()
+          .pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
+        yield* Effect.yieldNow;
+
+        const first = yield* service.inheritThreadWorkspaces({
+          sourceThreadId: sourceId,
+          targetThreadId: targetListedId,
+        });
+        assert.deepStrictEqual(
+          first.map((entry) => entry.workspaceId),
+          [work.workspace.id],
+        );
+
+        const events = Array.from(yield* Fiber.join(eventFiber));
+        assert.strictEqual(events[1]?.kind, "upsert");
+        if (events[1]?.kind === "upsert") {
+          assert.deepStrictEqual(
+            events[1].entries.map((entry) => entry.threadId),
+            [targetListedId],
+          );
+        }
+
+        // User moves targetListedId to Side and settles it; retry must NOT clobber or resurrect Work.
+        yield* service.setThreadVisibility({
+          threadId: targetListedId,
+          workspaceId: side.workspace.id,
+          visible: true,
+        });
+        yield* service.setThreadVisibility({
+          threadId: targetListedId,
+          workspaceId: work.workspace.id,
+          visible: false,
+        });
+        yield* service.dispatchCommand(
+          {
+            type: "thread.settle",
+            commandId: CommandId.make("cmd-settle-retry-target"),
+            threadId: targetListedId,
+            workspaceProfileId: side.workspace.id,
+          },
+          () => Effect.succeed({ sequence: 10, replayed: false }),
+        );
+
+        const replayed = yield* service.inheritThreadWorkspaces({
+          sourceThreadId: sourceId,
+          targetThreadId: targetListedId,
+        });
+        assert.deepStrictEqual(
+          replayed.map((entry) => entry.workspaceId),
+          [side.workspace.id],
+        );
+        assert.isNotNull(replayed[0]?.settledAt);
+
+        // dispatchCommand thread.fork while viewing Everything inherits source workspaces (Work).
+        yield* service.dispatchCommand(
+          {
+            type: "thread.fork",
+            commandId: CommandId.make("cmd-fork-everything"),
+            createdBy: "user",
+            creationSource: "web",
+            sourceThreadId: sourceId,
+            targetThreadId: forkEverythingId,
+            sourcePoint: { type: "latest_stable" },
+            workspaceProfileId: EVERYTHING_WORKSPACE_PROFILE_ID,
+          },
+          () => Effect.succeed({ sequence: 11, replayed: false }),
+        );
+        assert.deepStrictEqual(
+          (yield* store.listByThreadId(forkEverythingId)).map((row) => row.workspaceId),
+          [work.workspace.id],
+        );
+
+        // dispatchCommand thread.fork while viewing concrete workspace Side records in Side.
+        yield* service.dispatchCommand(
+          {
+            type: "thread.fork",
+            commandId: CommandId.make("cmd-fork-concrete"),
+            createdBy: "user",
+            creationSource: "web",
+            sourceThreadId: sourceId,
+            targetThreadId: forkConcreteId,
+            sourcePoint: { type: "latest_stable" },
+            workspaceProfileId: side.workspace.id,
+          },
+          () => Effect.succeed({ sequence: 12, replayed: false }),
+        );
+        assert.deepStrictEqual(
+          (yield* store.listByThreadId(forkConcreteId)).map((row) => row.workspaceId),
+          [side.workspace.id],
+        );
+
+        // dispatchCommand thread.fork with sideChat: true writes 0 workspace rows.
+        yield* service.dispatchCommand(
+          {
+            type: "thread.fork",
+            commandId: CommandId.make("cmd-fork-sidechat"),
+            createdBy: "user",
+            creationSource: "web",
+            sourceThreadId: sourceId,
+            targetThreadId: forkSideChatId,
+            sourcePoint: { type: "latest_stable" },
+            sideChat: true,
+            workspaceProfileId: EVERYTHING_WORKSPACE_PROFILE_ID,
+          },
+          () => Effect.succeed({ sequence: 13, replayed: false }),
+        );
+        assert.deepStrictEqual(yield* store.listByThreadId(forkSideChatId), []);
+      }).pipe(Effect.provide(makeTestLayer())),
+  );
 });

@@ -78,6 +78,7 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -147,6 +148,10 @@ export interface ThreadLaunchInput {
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
   /** Attach this thread as a server-managed subagent under a parent thread. */
   readonly subagentParent?: { readonly parentThreadId: ThreadId; readonly rootThreadId: ThreadId };
+  /** Spawning thread whose workspace affinity this top-level thread inherits. */
+  readonly callerThreadId?: ThreadId | undefined;
+  /** Caller records explicit workspace ownership itself (e.g. WS launchThread). */
+  readonly skipWorkspaceAffinity?: boolean | undefined;
 }
 
 type PreparationInput = Pick<
@@ -369,6 +374,9 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const workspaceProfiles = Option.getOrUndefined(
+    yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
+  );
   // A project-folder launch that names no branch records the folder's checkout, as the composer does.
   const launchBranch = (strategy: ThreadLaunchWorkspaceStrategy, workspaceRoot: string) =>
     strategy.type === "root" && strategy.branch === undefined
@@ -1770,6 +1778,33 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(verificationError));
       if (committedThread?.projectId !== input.projectId) {
         return yield* verificationError("Project identity changed.");
+      }
+      if (
+        workspaceProfiles !== undefined &&
+        input.reuseExistingThread !== true &&
+        input.skipWorkspaceAffinity !== true &&
+        input.subagentParent === undefined &&
+        input.workflowRun === undefined &&
+        input.delegatedFrom === undefined
+      ) {
+        const sourceThreadId = input.callerThreadId ?? input.initialMessage?.senderThreadId ?? null;
+        yield* workspaceProfiles
+          .inheritThreadWorkspaces({
+            sourceThreadId,
+            targetThreadId: threadId,
+            group: input.group ?? null,
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Failed to inherit workspace affinity onto launched thread", {
+                    sourceThreadId,
+                    targetThreadId: threadId,
+                    cause,
+                  }),
+            ),
+          );
       }
       let runId: RunId | null = null;
       let messageSequence: number | undefined;

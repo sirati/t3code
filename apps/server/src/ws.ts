@@ -4707,6 +4707,8 @@ const layerWsRpc = (
                             }),
                         createdBy: "user",
                         creationSource: input.creationSource ?? "web",
+                        // ws.ts records the user's explicit or session workspace below.
+                        skipWorkspaceAffinity: true,
                       });
                       if (Option.isSome(workspaceProfilesOption)) {
                         const fallbackWorkspaceProfileId =

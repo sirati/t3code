@@ -49,15 +49,6 @@ export function resolveComposerSendOptionIcon(
   }
 }
 
-export function shouldAdvanceMobileMailboxOnSend(input: {
-  readonly draftMode: boolean;
-  readonly isMailboxMode: boolean;
-  readonly connected: boolean;
-  readonly stayInThread?: boolean | undefined;
-}): boolean {
-  return !input.draftMode && input.isMailboxMode && input.connected && input.stayInThread !== true;
-}
-
 export function resolveComposerSendPresentation(
   input: {
     readonly editingQueuedMessage: boolean;

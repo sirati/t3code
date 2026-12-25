@@ -5,12 +5,12 @@ import {
   IsoDateTime,
   WorkspaceProfileError,
   createWorkspaceProfileId,
-  normalizeMailboxQueueDeferrals,
-  normalizeThreadViews,
-  normalizeWorkspaceProfile,
   getConcreteWorkspaceProfiles,
   isEverythingWorkspaceId,
   isListedThreadLineage,
+  normalizeMailboxQueueDeferrals,
+  normalizeThreadViews,
+  normalizeWorkspaceProfile,
   normalizeWorkspaceProfiles,
   resolveDefaultConcreteWorkspaceId,
   resolveWorkspaceProfile,
@@ -68,9 +68,65 @@ function toWorkspaceProfileError(operation: string, cause: unknown, fallbackMess
   });
 }
 
+const mapProfileError = (operation: string, fallbackMessage: string) =>
+  Effect.mapError((cause: unknown) => toWorkspaceProfileError(operation, cause, fallbackMessage));
+
 function scopedKey(environmentId: EnvironmentId | undefined, threadId: ThreadId): string | null {
   return environmentId === undefined ? null : `${environmentId}:${threadId}`;
 }
+
+function baselineToLegacyEntry(
+  baseline: WorkspaceProfileStore.ThreadBaselineSnapshot,
+  workspaceId: T3WorkspaceProfileId,
+): ThreadWorkspaceStateEntry {
+  return {
+    threadId: baseline.threadId,
+    workspaceId,
+    seenAt: baseline.createdAt,
+    lastSentAt: baseline.createdAt,
+    sentFromWorkspaceId: null,
+    settledAt:
+      baseline.settledOverride === "settled" ? (baseline.settledAt ?? baseline.createdAt) : null,
+    archivedAt: baseline.archivedAt,
+    pinnedAt: baseline.pinnedAt,
+    group: baseline.group,
+  };
+}
+
+type WorkspaceStateEntryPatch = Partial<
+  Pick<
+    ThreadWorkspaceStateEntry,
+    "lastSentAt" | "sentFromWorkspaceId" | "settledAt" | "archivedAt" | "pinnedAt" | "group"
+  >
+>;
+
+function makeEntry(
+  existing: ThreadWorkspaceStateEntry | undefined,
+  threadId: ThreadId,
+  workspaceId: T3WorkspaceProfileId,
+  now: IsoDateTime,
+  patch: WorkspaceStateEntryPatch,
+): ThreadWorkspaceStateEntry {
+  return {
+    threadId,
+    workspaceId,
+    seenAt: existing?.seenAt ?? now,
+    lastSentAt: patch.lastSentAt !== undefined ? patch.lastSentAt : (existing?.lastSentAt ?? null),
+    sentFromWorkspaceId:
+      patch.sentFromWorkspaceId !== undefined
+        ? patch.sentFromWorkspaceId
+        : (existing?.sentFromWorkspaceId ?? null),
+    settledAt: patch.settledAt !== undefined ? patch.settledAt : (existing?.settledAt ?? null),
+    archivedAt: patch.archivedAt !== undefined ? patch.archivedAt : (existing?.archivedAt ?? null),
+    pinnedAt: patch.pinnedAt !== undefined ? patch.pinnedAt : (existing?.pinnedAt ?? null),
+    group: patch.group !== undefined ? patch.group : (existing?.group ?? null),
+  };
+}
+
+type DefaultViewPinOrGroupChange =
+  | { readonly kind: "pin" }
+  | { readonly kind: "unpin" }
+  | { readonly kind: "group"; readonly group: ThreadGroup | null };
 
 export class WorkspaceProfileService extends Context.Service<
   WorkspaceProfileService,
@@ -106,21 +162,9 @@ export class WorkspaceProfileService extends Context.Service<
       WorkspaceProfileError
     >;
 
-    readonly listThreadStatesForThreads: (
-      threadIds: ReadonlyArray<ThreadId>,
-    ) => Effect.Effect<
-      ReadonlyMap<ThreadId, ReadonlyArray<ThreadWorkspaceStateEntry>>,
-      WorkspaceProfileError
-    >;
-
     readonly listArchivedThreadIdsForWorkspace: (
       workspaceProfileId?: T3WorkspaceProfileId | null,
     ) => Effect.Effect<ReadonlyArray<ThreadId>, WorkspaceProfileError>;
-
-    readonly listArchivedThreadIdsForDefaultWorkspace: () => Effect.Effect<
-      ReadonlyArray<ThreadId>,
-      WorkspaceProfileError
-    >;
 
     readonly subscribeThreadStates: () => Stream.Stream<
       WorkspaceThreadStateStreamEvent,
@@ -214,19 +258,38 @@ const make = Effect.gen(function* () {
   const publish = (event: WorkspaceThreadStateStreamEvent) =>
     PubSub.publish(pubsub, event).pipe(Effect.asVoid);
 
+  const loadNormalizedWorkspaces = Effect.fn("WorkspaceProfileService.loadNormalizedWorkspaces")(
+    function* (operation: string) {
+      const settings = yield* serverSettings.getSettings.pipe(
+        mapProfileError(operation, "Failed to read settings."),
+      );
+      const normalized = normalizeWorkspaceProfiles(
+        settings.workspaces,
+        settings.defaultWorkspaceId,
+      );
+      const concreteWorkspaces = getConcreteWorkspaceProfiles(normalized.workspaces);
+      const activeConcreteIds = new Set(concreteWorkspaces.map((ws) => ws.id));
+      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
+        normalized.workspaces,
+        normalized.defaultWorkspaceId,
+      );
+      return {
+        settings,
+        normalized,
+        concreteWorkspaces,
+        activeConcreteIds,
+        defaultConcreteWorkspaceId,
+      };
+    },
+  );
+
   const materializeLegacyThreadRows = Effect.fn(
     "WorkspaceProfileService.materializeLegacyThreadRows",
   )(function* (threadId: ThreadId, defaultConcreteWorkspaceId: T3WorkspaceProfileId) {
     const existing = yield* store
       .listByThreadId(threadId)
       .pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "materializeLegacyThreadRows",
-            cause,
-            "Failed to read workspace thread state.",
-          ),
-        ),
+        mapProfileError("materializeLegacyThreadRows", "Failed to read workspace thread state."),
       );
     const concreteExisting = existing.filter(
       (entry) => !isEverythingWorkspaceId(entry.workspaceId),
@@ -234,40 +297,15 @@ const make = Effect.gen(function* () {
     if (concreteExisting.length > 0) return concreteExisting;
     const baseline = yield* store
       .getThreadBaseline(threadId)
-      .pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "materializeLegacyThreadRows",
-            cause,
-            "Failed to read thread state.",
-          ),
-        ),
-      );
+      .pipe(mapProfileError("materializeLegacyThreadRows", "Failed to read thread state."));
     if (baseline === null || !baseline.isListed) {
       return [] as ReadonlyArray<ThreadWorkspaceStateEntry>;
     }
-    const legacyRow: ThreadWorkspaceStateEntry = {
-      threadId,
-      workspaceId: defaultConcreteWorkspaceId,
-      seenAt: baseline.createdAt,
-      lastSentAt: baseline.createdAt,
-      sentFromWorkspaceId: null,
-      settledAt:
-        baseline.settledOverride === "settled" ? (baseline.settledAt ?? baseline.createdAt) : null,
-      archivedAt: baseline.archivedAt,
-      pinnedAt: baseline.pinnedAt,
-      group: baseline.group,
-    };
+    const legacyRow = baselineToLegacyEntry(baseline, defaultConcreteWorkspaceId);
     yield* store
       .upsert(legacyRow)
       .pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "materializeLegacyThreadRows",
-            cause,
-            "Failed to persist legacy thread state.",
-          ),
-        ),
+        mapProfileError("materializeLegacyThreadRows", "Failed to persist legacy thread state."),
       );
     return [legacyRow] as ReadonlyArray<ThreadWorkspaceStateEntry>;
   });
@@ -277,26 +315,12 @@ const make = Effect.gen(function* () {
   )(function* (defaultConcreteWorkspaceId: T3WorkspaceProfileId) {
     const baselines = yield* store
       .listExistingNonDeletedThreads()
-      .pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "materializeAllLegacyThreads",
-            cause,
-            "Failed to list existing threads.",
-          ),
-        ),
-      );
+      .pipe(mapProfileError("materializeAllLegacyThreads", "Failed to list existing threads."));
     if (baselines.length === 0) return baselines;
     const existingByThread = yield* store
       .listByThreadIds(baselines.map((b) => b.threadId))
       .pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "materializeAllLegacyThreads",
-            cause,
-            "Failed to read existing thread states.",
-          ),
-        ),
+        mapProfileError("materializeAllLegacyThreads", "Failed to read existing thread states."),
       );
     const toInsert: ThreadWorkspaceStateEntry[] = [];
     for (const baseline of baselines) {
@@ -304,31 +328,15 @@ const make = Effect.gen(function* () {
         (entry) => !isEverythingWorkspaceId(entry.workspaceId),
       );
       if (concreteExisting.length > 0) continue;
-      toInsert.push({
-        threadId: baseline.threadId,
-        workspaceId: defaultConcreteWorkspaceId,
-        seenAt: baseline.createdAt,
-        lastSentAt: baseline.createdAt,
-        sentFromWorkspaceId: null,
-        settledAt:
-          baseline.settledOverride === "settled"
-            ? (baseline.settledAt ?? baseline.createdAt)
-            : null,
-        archivedAt: baseline.archivedAt,
-        pinnedAt: baseline.pinnedAt,
-        group: baseline.group,
-      });
+      toInsert.push(baselineToLegacyEntry(baseline, defaultConcreteWorkspaceId));
     }
     if (toInsert.length > 0) {
       yield* store
         .upsertMany(toInsert)
         .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "materializeAllLegacyThreads",
-              cause,
-              "Failed to materialize legacy thread ownership.",
-            ),
+          mapProfileError(
+            "materializeAllLegacyThreads",
+            "Failed to materialize legacy thread ownership.",
           ),
         );
     }
@@ -340,19 +348,11 @@ const make = Effect.gen(function* () {
   )(function* (
     workspaceId: T3WorkspaceProfileId,
     threadId: ThreadId,
-    change:
-      | { readonly kind: "pin" }
-      | { readonly kind: "unpin" }
-      | { readonly kind: "group"; readonly group: ThreadGroup | null },
+    change: DefaultViewPinOrGroupChange,
   ) {
     const key = scopedKey(environmentId, threadId);
     if (key === null) return;
-    const settings = yield* serverSettings.getSettings.pipe(
-      Effect.mapError((cause) =>
-        toWorkspaceProfileError("updateWorkspaceDefaultView", cause, "Failed to read settings."),
-      ),
-    );
-    const normalized = normalizeWorkspaceProfiles(settings.workspaces, settings.defaultWorkspaceId);
+    const { settings, normalized } = yield* loadNormalizedWorkspaces("updateWorkspaceDefaultView");
     const target = normalized.workspaces.find((ws) => ws.id === workspaceId);
     if (!target) return;
 
@@ -398,12 +398,9 @@ const make = Effect.gen(function* () {
         workspacesUpdatedAt: stampedUpdatedAt,
       })
       .pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "updateWorkspaceDefaultView",
-            cause,
-            "Failed to persist workspace default view overrides.",
-          ),
+        mapProfileError(
+          "updateWorkspaceDefaultView",
+          "Failed to persist workspace default view overrides.",
         ),
       );
   });
@@ -442,22 +439,10 @@ const make = Effect.gen(function* () {
   };
 
   const listThreadStates = Effect.fn("WorkspaceProfileService.listThreadStates")(function* () {
-    const settings = yield* serverSettings.getSettings.pipe(
-      Effect.mapError((cause) =>
-        toWorkspaceProfileError("listThreadStates", cause, "Failed to read settings."),
-      ),
-    );
-    const normalized = normalizeWorkspaceProfiles(settings.workspaces, settings.defaultWorkspaceId);
-    const activeConcreteIds = new Set(
-      getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
-    );
+    const { normalized, activeConcreteIds } = yield* loadNormalizedWorkspaces("listThreadStates");
     const rows = yield* store
       .listAll()
-      .pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError("listThreadStates", cause, "Failed to read thread states."),
-        ),
-      );
+      .pipe(mapProfileError("listThreadStates", "Failed to read thread states."));
     return {
       states: rows.filter((row) => activeConcreteIds.has(row.workspaceId)),
       defaultWorkspaceId: normalized.defaultWorkspaceId,
@@ -477,57 +462,26 @@ const make = Effect.gen(function* () {
       if (baseline !== null && !baseline.isListed) {
         return;
       }
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError("recordThreadCreated", cause, "Failed to read settings."),
-        ),
-      );
-      const normalized = normalizeWorkspaceProfiles(
-        settings.workspaces,
-        settings.defaultWorkspaceId,
-      );
-      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
-        normalized.workspaces,
-        normalized.defaultWorkspaceId,
-      );
+      const { normalized, defaultConcreteWorkspaceId } =
+        yield* loadNormalizedWorkspaces("recordThreadCreated");
       const effectiveWorkspaceId = resolveConcreteWorkspaceId(normalized, input.workspaceProfileId);
       const existingRows = input.reuseExistingThread
         ? yield* materializeLegacyThreadRows(input.threadId, defaultConcreteWorkspaceId)
         : yield* store
             .listByThreadId(input.threadId)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "recordThreadCreated",
-                  cause,
-                  "Failed to read thread workspace state.",
-                ),
-              ),
-            );
+            .pipe(mapProfileError("recordThreadCreated", "Failed to read thread workspace state."));
       const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
       const now = yield* nowIso();
-      const nextEntry: ThreadWorkspaceStateEntry = {
-        threadId: input.threadId,
-        workspaceId: effectiveWorkspaceId,
-        seenAt: existing?.seenAt ?? now,
+      const nextEntry = makeEntry(existing, input.threadId, effectiveWorkspaceId, now, {
         lastSentAt: now,
         sentFromWorkspaceId: null,
         settledAt: null,
         archivedAt: null,
-        pinnedAt: existing?.pinnedAt ?? null,
-        group: input.group !== undefined ? input.group : (existing?.group ?? null),
-      };
+        ...(input.group !== undefined ? { group: input.group } : {}),
+      });
       yield* store
         .upsert(nextEntry)
-        .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "recordThreadCreated",
-              cause,
-              "Failed to record workspace ownership.",
-            ),
-          ),
-        );
+        .pipe(mapProfileError("recordThreadCreated", "Failed to record workspace ownership."));
       if (input.group !== undefined && input.group !== null) {
         yield* updateWorkspaceDefaultViewPinOrGroup(effectiveWorkspaceId, input.threadId, {
           kind: "group",
@@ -611,12 +565,9 @@ const make = Effect.gen(function* () {
       const fetched = yield* store
         .getThreadLineagesByIds(batchIds)
         .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "resolveVanillaOwnersForShells",
-              cause,
-              "Failed to read ancestor thread lineages.",
-            ),
+          mapProfileError(
+            "resolveVanillaOwnersForShells",
+            "Failed to read ancestor thread lineages.",
           ),
         );
       for (const id of batchIds) {
@@ -709,15 +660,7 @@ const make = Effect.gen(function* () {
     readonly sourceThreadId: ThreadId | null | undefined;
     readonly fallbackWorkspaceProfileId?: T3WorkspaceProfileId | null | undefined;
   }) {
-    const settings = yield* serverSettings.getSettings.pipe(
-      Effect.mapError((cause) =>
-        toWorkspaceProfileError(input.operation, cause, "Failed to read settings."),
-      ),
-    );
-    const normalized = normalizeWorkspaceProfiles(settings.workspaces, settings.defaultWorkspaceId);
-    const activeConcreteIds = new Set(
-      getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
-    );
+    const { normalized, activeConcreteIds } = yield* loadNormalizedWorkspaces(input.operation);
     const fallbackConcreteWorkspaceId = resolveConcreteWorkspaceId(
       normalized,
       input.fallbackWorkspaceProfileId,
@@ -731,13 +674,7 @@ const make = Effect.gen(function* () {
       const sourceRows = (yield* store
         .listByThreadId(ownerThreadId)
         .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              input.operation,
-              cause,
-              "Failed to read source thread workspace state.",
-            ),
-          ),
+          mapProfileError(input.operation, "Failed to read source thread workspace state."),
         )).filter((row) => activeConcreteIds.has(row.workspaceId) && row.archivedAt === null);
 
       const seenWorkspaces = new Set<T3WorkspaceProfileId>();
@@ -760,6 +697,46 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const persistInheritedEntries = Effect.fn("WorkspaceProfileService.persistInheritedEntries")(
+    function* (input: {
+      readonly operation: string;
+      readonly threadId: ThreadId;
+      readonly entries: ReadonlyArray<ThreadWorkspaceStateEntry>;
+      readonly replaceExisting: boolean;
+      readonly group?: ThreadGroup | null | undefined;
+    }) {
+      if (input.replaceExisting) {
+        yield* store
+          .replaceByThreadId(input.threadId, input.entries)
+          .pipe(
+            mapProfileError(
+              input.operation,
+              "Failed to replace workspace ownership for promoted thread.",
+            ),
+          );
+        yield* publish({
+          kind: "thread.states.replaced",
+          threadId: input.threadId,
+          entries: input.entries,
+        });
+        return;
+      }
+      if (input.entries.length === 0) return;
+      yield* store
+        .upsertMany(input.entries)
+        .pipe(mapProfileError(input.operation, "Failed to persist workspace ownership."));
+      if (input.group !== undefined && input.group !== null) {
+        for (const entry of input.entries) {
+          yield* updateWorkspaceDefaultViewPinOrGroup(entry.workspaceId, input.threadId, {
+            kind: "group",
+            group: input.group,
+          });
+        }
+      }
+      yield* publish({ kind: "upsert", entries: input.entries });
+    },
+  );
+
   const copyThreadWorkspacesOnPromote = Effect.fn(
     "WorkspaceProfileService.copyThreadWorkspacesOnPromote",
   )(function* (input: { readonly sourceThreadId: ThreadId; readonly promotedThreadId: ThreadId }) {
@@ -767,7 +744,6 @@ const make = Effect.gen(function* () {
       operation: "copyThreadWorkspacesOnPromote",
       sourceThreadId: input.sourceThreadId,
     });
-
     const promotedBaseline = yield* store
       .getThreadBaseline(input.promotedThreadId)
       .pipe(Effect.orElseSucceed(() => null));
@@ -777,60 +753,27 @@ const make = Effect.gen(function* () {
         ? (promotedBaseline.settledAt ?? now)
         : null;
 
-    const entries: ThreadWorkspaceStateEntry[] = targetWorkspaceIds.map((workspaceId) => ({
-      threadId: input.promotedThreadId,
-      workspaceId,
-      seenAt: now,
-      lastSentAt: sourceRowByWorkspace.get(workspaceId)?.lastSentAt ?? null,
-      sentFromWorkspaceId: null,
-      settledAt: promotedSettledAt,
-      archivedAt: null,
-      pinnedAt: null,
-      group: null,
-    }));
+    const entries: ThreadWorkspaceStateEntry[] = targetWorkspaceIds.map((workspaceId) =>
+      makeEntry(undefined, input.promotedThreadId, workspaceId, now, {
+        lastSentAt: sourceRowByWorkspace.get(workspaceId)?.lastSentAt ?? null,
+        settledAt: promotedSettledAt,
+      }),
+    );
 
     const existingPromotedRows = yield* store
       .listByThreadId(input.promotedThreadId)
       .pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "copyThreadWorkspacesOnPromote",
-            cause,
-            "Failed to read promoted thread workspace state.",
-          ),
+        mapProfileError(
+          "copyThreadWorkspacesOnPromote",
+          "Failed to read promoted thread workspace state.",
         ),
       );
-    if (existingPromotedRows.length > 0) {
-      yield* store
-        .replaceByThreadId(input.promotedThreadId, entries)
-        .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "copyThreadWorkspacesOnPromote",
-              cause,
-              "Failed to replace workspace ownership for promoted thread.",
-            ),
-          ),
-        );
-      yield* publish({
-        kind: "thread.states.replaced",
-        threadId: input.promotedThreadId,
-        entries,
-      });
-    } else if (entries.length > 0) {
-      yield* store
-        .upsertMany(entries)
-        .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "copyThreadWorkspacesOnPromote",
-              cause,
-              "Failed to persist workspace ownership for promoted thread.",
-            ),
-          ),
-        );
-      yield* publish({ kind: "upsert", entries });
-    }
+    yield* persistInheritedEntries({
+      operation: "copyThreadWorkspacesOnPromote",
+      threadId: input.promotedThreadId,
+      entries,
+      replaceExisting: existingPromotedRows.length > 0,
+    });
     return entries;
   });
 
@@ -857,12 +800,9 @@ const make = Effect.gen(function* () {
       const existingRows = yield* store
         .listByThreadId(input.targetThreadId)
         .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "inheritThreadWorkspaces",
-              cause,
-              "Failed to read target thread workspace state.",
-            ),
+          mapProfileError(
+            "inheritThreadWorkspaces",
+            "Failed to read target thread workspace state.",
           ),
         );
       const existingConcreteRows = existingRows.filter((row) =>
@@ -871,47 +811,25 @@ const make = Effect.gen(function* () {
       if (existingConcreteRows.length > 0) {
         return existingConcreteRows;
       }
-
       if (targetWorkspaceIds.length === 0) {
         return [] as ReadonlyArray<ThreadWorkspaceStateEntry>;
       }
 
       const now = yield* nowIso();
       const group = input.group ?? null;
-      const entries: ThreadWorkspaceStateEntry[] = targetWorkspaceIds.map((workspaceId) => ({
+      const entries: ThreadWorkspaceStateEntry[] = targetWorkspaceIds.map((workspaceId) =>
+        makeEntry(undefined, input.targetThreadId, workspaceId, now, {
+          lastSentAt: now,
+          group,
+        }),
+      );
+      yield* persistInheritedEntries({
+        operation: "inheritThreadWorkspaces",
         threadId: input.targetThreadId,
-        workspaceId,
-        seenAt: now,
-        lastSentAt: now,
-        sentFromWorkspaceId: null,
-        settledAt: null,
-        archivedAt: null,
-        pinnedAt: null,
+        entries,
+        replaceExisting: false,
         group,
-      }));
-
-      yield* store
-        .upsertMany(entries)
-        .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "inheritThreadWorkspaces",
-              cause,
-              "Failed to persist inherited workspace ownership.",
-            ),
-          ),
-        );
-
-      if (group !== null) {
-        for (const workspaceId of targetWorkspaceIds) {
-          yield* updateWorkspaceDefaultViewPinOrGroup(workspaceId, input.targetThreadId, {
-            kind: "group",
-            group,
-          });
-        }
-      }
-
-      yield* publish({ kind: "upsert", entries });
+      });
       return entries;
     },
   );
@@ -922,24 +840,18 @@ const make = Effect.gen(function* () {
     const existing = yield* store
       .listByThreadId(threadId)
       .pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "clearSubthreadWorkspaceStates",
-            cause,
-            "Failed to read subthread workspace state.",
-          ),
+        mapProfileError(
+          "clearSubthreadWorkspaceStates",
+          "Failed to read subthread workspace state.",
         ),
       );
     if (existing.length === 0) return;
     yield* store
       .deleteByThreadId(threadId)
       .pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "clearSubthreadWorkspaceStates",
-            cause,
-            "Failed to clear subthread workspace state.",
-          ),
+        mapProfileError(
+          "clearSubthreadWorkspaceStates",
+          "Failed to clear subthread workspace state.",
         ),
       );
     yield* publish({
@@ -997,6 +909,46 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const projectShellsForVanilla = Effect.fn("WorkspaceProfileService.projectShellsForVanilla")(
+    function* (
+      shells: ReadonlyArray<OrchestrationV2ThreadShell>,
+      workspaceProfileId?: T3WorkspaceProfileId | null,
+    ) {
+      if (shells.length === 0) return shells;
+      const { normalized, activeConcreteIds, defaultConcreteWorkspaceId } =
+        yield* loadNormalizedWorkspaces("projectShellsForVanilla");
+      const ownerByThreadId = yield* resolveVanillaOwnersForShells(shells);
+      const ownerIds = Array.from(
+        new Set(shells.map((shell) => ownerByThreadId.get(shell.id)?.ownerThreadId ?? shell.id)),
+      );
+      const statesByThread = yield* store
+        .listByThreadIds(ownerIds)
+        .pipe(
+          mapProfileError("projectShellsForVanilla", "Failed to read thread workspace states."),
+        );
+      const targetWorkspaceProfile = resolveWorkspaceProfile(
+        normalized.workspaces,
+        workspaceProfileId,
+        normalized.defaultWorkspaceId,
+      );
+      return shells.map((shell) => {
+        const ownerInfo = ownerByThreadId.get(shell.id);
+        const ownerThreadId = ownerInfo?.ownerThreadId ?? shell.id;
+        return projectThreadShellForVanillaWorkspace(shell, {
+          defaultWorkspaceId: normalized.defaultWorkspaceId,
+          defaultConcreteWorkspaceId,
+          targetWorkspaceId: targetWorkspaceProfile.id,
+          targetWorkspaceProfile,
+          environmentId,
+          statesForThread: (statesByThread.get(ownerThreadId) ?? []).filter((row) =>
+            activeConcreteIds.has(row.workspaceId),
+          ),
+          ownerArchivedAt: ownerInfo?.ownerArchivedAt ?? null,
+        });
+      });
+    },
+  );
+
   return {
     createWorkspace: Effect.fn("WorkspaceProfileService.createWorkspace")(function* (
       input: WorkspaceProfileCreateInput,
@@ -1008,15 +960,8 @@ const make = Effect.gen(function* () {
           message: "Workspace name cannot be empty.",
         });
       }
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError("createWorkspace", cause, "Failed to read settings."),
-        ),
-      );
-      const normalized = normalizeWorkspaceProfiles(
-        settings.workspaces,
-        settings.defaultWorkspaceId,
-      );
+      const { settings, normalized, concreteWorkspaces, defaultConcreteWorkspaceId } =
+        yield* loadNormalizedWorkspaces("createWorkspace");
       if (
         input.id === EVERYTHING_WORKSPACE_PROFILE_ID ||
         cleanName.toLocaleLowerCase() === EVERYTHING_WORKSPACE_PROFILE_NAME.toLocaleLowerCase()
@@ -1037,10 +982,6 @@ const make = Effect.gen(function* () {
         });
       }
 
-      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
-        normalized.workspaces,
-        normalized.defaultWorkspaceId,
-      );
       const sourceWorkspace = resolveWorkspaceProfile(
         normalized.workspaces,
         input.sourceWorkspaceId,
@@ -1106,7 +1047,7 @@ const make = Effect.gen(function* () {
       });
       const nextWorkspaces = normalizeWorkspaceProfiles(
         [
-          ...getConcreteWorkspaceProfiles(normalized.workspaces),
+          ...concreteWorkspaces,
           newWorkspace,
           ...normalized.workspaces.filter((ws) => isEverythingWorkspaceId(ws.id)),
         ],
@@ -1117,48 +1058,23 @@ const make = Effect.gen(function* () {
         const entries: ThreadWorkspaceStateEntry[] = [];
         if (isEverythingWorkspaceId(sourceWorkspace.id)) {
           for (const baseline of baselines) {
-            entries.push({
-              threadId: baseline.threadId,
-              workspaceId: newWorkspaceId,
-              seenAt: baseline.createdAt,
-              lastSentAt: baseline.createdAt,
-              sentFromWorkspaceId: null,
-              settledAt:
-                baseline.settledOverride === "settled"
-                  ? (baseline.settledAt ?? baseline.createdAt)
-                  : null,
-              archivedAt: baseline.archivedAt,
-              pinnedAt: baseline.pinnedAt,
-              group: baseline.group,
-            });
+            entries.push(baselineToLegacyEntry(baseline, newWorkspaceId));
           }
         } else {
           const activeThreadIds = new Set(baselines.map((baseline) => baseline.threadId));
           const sourceRows = yield* store
             .listByWorkspaceId(sourceWorkspace.id)
             .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "createWorkspace",
-                  cause,
-                  "Failed to read source workspace thread states.",
-                ),
-              ),
+              mapProfileError("createWorkspace", "Failed to read source workspace thread states."),
             );
           const copiedThreadIds = new Set<ThreadId>();
           for (const row of sourceRows) {
             if (!activeThreadIds.has(row.threadId)) continue;
             copiedThreadIds.add(row.threadId);
             entries.push({
-              threadId: row.threadId,
+              ...row,
               workspaceId: newWorkspaceId,
-              seenAt: row.seenAt,
-              lastSentAt: row.lastSentAt,
               sentFromWorkspaceId: null,
-              settledAt: row.settledAt,
-              archivedAt: row.archivedAt,
-              pinnedAt: row.pinnedAt,
-              group: row.group,
             });
           }
           if (sourceWorkspace.id === defaultConcreteWorkspaceId) {
@@ -1169,33 +1085,14 @@ const make = Effect.gen(function* () {
               const existingByThread = yield* store
                 .listByThreadIds(remainingBaselines.map((baseline) => baseline.threadId))
                 .pipe(
-                  Effect.mapError((cause) =>
-                    toWorkspaceProfileError(
-                      "createWorkspace",
-                      cause,
-                      "Failed to check fallback thread states.",
-                    ),
-                  ),
+                  mapProfileError("createWorkspace", "Failed to check fallback thread states."),
                 );
               for (const baseline of remainingBaselines) {
                 const hasConcreteRow = (existingByThread.get(baseline.threadId) ?? []).some(
                   (row) => !isEverythingWorkspaceId(row.workspaceId),
                 );
                 if (hasConcreteRow) continue;
-                entries.push({
-                  threadId: baseline.threadId,
-                  workspaceId: newWorkspaceId,
-                  seenAt: baseline.createdAt,
-                  lastSentAt: baseline.createdAt,
-                  sentFromWorkspaceId: null,
-                  settledAt:
-                    baseline.settledOverride === "settled"
-                      ? (baseline.settledAt ?? baseline.createdAt)
-                      : null,
-                  archivedAt: baseline.archivedAt,
-                  pinnedAt: baseline.pinnedAt,
-                  group: baseline.group,
-                });
+                entries.push(baselineToLegacyEntry(baseline, newWorkspaceId));
               }
             }
           }
@@ -1204,12 +1101,9 @@ const make = Effect.gen(function* () {
           yield* store
             .upsertMany(entries)
             .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "createWorkspace",
-                  cause,
-                  "Failed to copy existing thread states for new workspace.",
-                ),
+              mapProfileError(
+                "createWorkspace",
+                "Failed to copy existing thread states for new workspace.",
               ),
             );
         }
@@ -1221,11 +1115,7 @@ const make = Effect.gen(function* () {
           defaultWorkspaceId: normalized.defaultWorkspaceId,
           workspacesUpdatedAt: stampedUpdatedAt,
         })
-        .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError("createWorkspace", cause, "Failed to save new workspace."),
-          ),
-        );
+        .pipe(mapProfileError("createWorkspace", "Failed to save new workspace."));
 
       const snapshot = yield* listThreadStates();
       yield* publish({
@@ -1268,15 +1158,7 @@ const make = Effect.gen(function* () {
           message: `"${EVERYTHING_WORKSPACE_PROFILE_NAME}" is a built-in workspace name.`,
         });
       }
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError("renameWorkspace", cause, "Failed to read settings."),
-        ),
-      );
-      const normalized = normalizeWorkspaceProfiles(
-        settings.workspaces,
-        settings.defaultWorkspaceId,
-      );
+      const { settings, normalized } = yield* loadNormalizedWorkspaces("renameWorkspace");
       if (!normalized.workspaces.some((ws) => ws.id === input.workspaceId)) {
         return yield* new WorkspaceProfileError({
           operation: "renameWorkspace",
@@ -1305,11 +1187,7 @@ const make = Effect.gen(function* () {
           workspaces: nextWorkspaces,
           workspacesUpdatedAt: stampedUpdatedAt,
         })
-        .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError("renameWorkspace", cause, "Failed to rename workspace."),
-          ),
-        );
+        .pipe(mapProfileError("renameWorkspace", "Failed to rename workspace."));
       const finalNormalized = normalizeWorkspaceProfiles(
         updated.workspaces,
         updated.defaultWorkspaceId,
@@ -1332,16 +1210,8 @@ const make = Effect.gen(function* () {
           message: `Cannot delete the built-in "${EVERYTHING_WORKSPACE_PROFILE_NAME}" workspace.`,
         });
       }
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError("deleteWorkspace", cause, "Failed to read settings."),
-        ),
-      );
-      const normalized = normalizeWorkspaceProfiles(
-        settings.workspaces,
-        settings.defaultWorkspaceId,
-      );
-      const concreteWorkspaces = getConcreteWorkspaceProfiles(normalized.workspaces);
+      const { settings, normalized, concreteWorkspaces } =
+        yield* loadNormalizedWorkspaces("deleteWorkspace");
       if (concreteWorkspaces.length <= 1) {
         return yield* new WorkspaceProfileError({
           operation: "deleteWorkspace",
@@ -1372,25 +1242,16 @@ const make = Effect.gen(function* () {
         const unsettledRows = yield* store
           .listUnsettledByWorkspaceId(input.workspaceId)
           .pipe(
-            Effect.mapError((cause) =>
-              toWorkspaceProfileError(
-                "deleteWorkspace",
-                cause,
-                "Failed to list unsettled threads for deleted workspace.",
-              ),
+            mapProfileError(
+              "deleteWorkspace",
+              "Failed to list unsettled threads for deleted workspace.",
             ),
           );
         if (unsettledRows.length > 0) {
           const existingByThread = yield* store
             .listByThreadIds(unsettledRows.map((row) => row.threadId))
             .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "deleteWorkspace",
-                  cause,
-                  "Failed to read target workspace thread states.",
-                ),
-              ),
+              mapProfileError("deleteWorkspace", "Failed to read target workspace thread states."),
             );
           movedEntries = [];
           for (const sourceRow of unsettledRows) {
@@ -1416,12 +1277,9 @@ const make = Effect.gen(function* () {
             yield* store
               .upsertMany(movedEntries)
               .pipe(
-                Effect.mapError((cause) =>
-                  toWorkspaceProfileError(
-                    "deleteWorkspace",
-                    cause,
-                    "Failed to move unsettled threads to target workspace.",
-                  ),
+                mapProfileError(
+                  "deleteWorkspace",
+                  "Failed to move unsettled threads to target workspace.",
                 ),
               );
           }
@@ -1437,15 +1295,7 @@ const make = Effect.gen(function* () {
 
       const affectedThreadIds = yield* store
         .deleteByWorkspaceId(input.workspaceId)
-        .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "deleteWorkspace",
-              cause,
-              "Failed to remove workspace thread state.",
-            ),
-          ),
-        );
+        .pipe(mapProfileError("deleteWorkspace", "Failed to remove workspace thread state."));
 
       const now = yield* nowIso();
       const stampedUpdatedAt = nextWorkspacesUpdatedAt(settings.workspacesUpdatedAt, now);
@@ -1455,22 +1305,15 @@ const make = Effect.gen(function* () {
           defaultWorkspaceId: nextDefaultId,
           workspacesUpdatedAt: stampedUpdatedAt,
         })
-        .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError("deleteWorkspace", cause, "Failed to delete workspace."),
-          ),
-        );
+        .pipe(mapProfileError("deleteWorkspace", "Failed to delete workspace."));
 
       if (reconcileGlobal && affectedThreadIds.length > 0) {
         const remainingByThread = yield* store
           .listByThreadIds(affectedThreadIds)
           .pipe(
-            Effect.mapError((cause) =>
-              toWorkspaceProfileError(
-                "deleteWorkspace",
-                cause,
-                "Failed to reconcile thread consensus after workspace deletion.",
-              ),
+            mapProfileError(
+              "deleteWorkspace",
+              "Failed to reconcile thread consensus after workspace deletion.",
             ),
           );
         const activeConcreteIds = new Set(nextConcreteWorkspaces.map((ws) => ws.id));
@@ -1517,40 +1360,21 @@ const make = Effect.gen(function* () {
     setDefaultWorkspace: Effect.fn("WorkspaceProfileService.setDefaultWorkspace")(function* (
       input: WorkspaceProfileSetDefaultInput,
     ) {
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError("setDefaultWorkspace", cause, "Failed to read settings."),
-        ),
-      );
-      const normalized = normalizeWorkspaceProfiles(
-        settings.workspaces,
-        settings.defaultWorkspaceId,
-      );
+      const { normalized, defaultConcreteWorkspaceId } =
+        yield* loadNormalizedWorkspaces("setDefaultWorkspace");
       if (!normalized.workspaces.some((ws) => ws.id === input.workspaceId)) {
         return yield* new WorkspaceProfileError({
           operation: "setDefaultWorkspace",
           message: `Workspace "${input.workspaceId}" does not exist.`,
         });
       }
-      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
-        normalized.workspaces,
-        normalized.defaultWorkspaceId,
-      );
       yield* materializeAllLegacyThreads(defaultConcreteWorkspaceId);
       const updated = yield* serverSettings
         .updateSettings({
           workspaces: normalized.workspaces,
           defaultWorkspaceId: input.workspaceId,
         })
-        .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "setDefaultWorkspace",
-              cause,
-              "Failed to update default workspace.",
-            ),
-          ),
-        );
+        .pipe(mapProfileError("setDefaultWorkspace", "Failed to update default workspace."));
       const snapshot = yield* listThreadStates();
       yield* publish({
         kind: "snapshot",
@@ -1579,28 +1403,14 @@ const make = Effect.gen(function* () {
           message: `Cannot change thread membership for the built-in "${EVERYTHING_WORKSPACE_PROFILE_NAME}" workspace.`,
         });
       }
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError("setThreadVisibility", cause, "Failed to read settings."),
-        ),
-      );
-      const normalized = normalizeWorkspaceProfiles(
-        settings.workspaces,
-        settings.defaultWorkspaceId,
-      );
-      const activeConcreteWorkspaceIds = new Set(
-        getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
-      );
-      if (!activeConcreteWorkspaceIds.has(input.workspaceId)) {
+      const { activeConcreteIds, defaultConcreteWorkspaceId } =
+        yield* loadNormalizedWorkspaces("setThreadVisibility");
+      if (!activeConcreteIds.has(input.workspaceId)) {
         return yield* new WorkspaceProfileError({
           operation: "setThreadVisibility",
           message: `Workspace "${input.workspaceId}" does not exist.`,
         });
       }
-      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
-        normalized.workspaces,
-        normalized.defaultWorkspaceId,
-      );
       const baseline = yield* store
         .getThreadBaseline(input.threadId)
         .pipe(Effect.orElseSucceed(() => null));
@@ -1615,7 +1425,7 @@ const make = Effect.gen(function* () {
       const existingRows = (yield* materializeLegacyThreadRows(
         input.threadId,
         defaultConcreteWorkspaceId,
-      )).filter((row) => activeConcreteWorkspaceIds.has(row.workspaceId));
+      )).filter((row) => activeConcreteIds.has(row.workspaceId));
       const existing = existingRows.find((row) => row.workspaceId === input.workspaceId);
       const now = yield* nowIso();
 
@@ -1625,31 +1435,17 @@ const make = Effect.gen(function* () {
           rawSentFrom !== null &&
           !isEverythingWorkspaceId(rawSentFrom) &&
           rawSentFrom !== input.workspaceId &&
-          activeConcreteWorkspaceIds.has(rawSentFrom)
+          activeConcreteIds.has(rawSentFrom)
             ? rawSentFrom
             : null;
-        const nextEntry: ThreadWorkspaceStateEntry = {
-          threadId: input.threadId,
-          workspaceId: input.workspaceId,
-          seenAt: existing?.seenAt ?? now,
-          lastSentAt: existing?.lastSentAt ?? null,
+        const nextEntry = makeEntry(existing, input.threadId, input.workspaceId, now, {
           sentFromWorkspaceId,
           settledAt: null,
           archivedAt: null,
-          pinnedAt: existing?.pinnedAt ?? null,
-          group: existing?.group ?? null,
-        };
+        });
         yield* store
           .upsert(nextEntry)
-          .pipe(
-            Effect.mapError((cause) =>
-              toWorkspaceProfileError(
-                "setThreadVisibility",
-                cause,
-                "Failed to add thread to workspace.",
-              ),
-            ),
-          );
+          .pipe(mapProfileError("setThreadVisibility", "Failed to add thread to workspace."));
         if (reconcileGlobal && baseline) {
           const commands: OrchestrationV2Command[] = [];
           if (baseline.archivedAt !== null) {
@@ -1681,13 +1477,7 @@ const make = Effect.gen(function* () {
           yield* store
             .deleteByThreadAndWorkspace(input.threadId, input.workspaceId)
             .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "setThreadVisibility",
-                  cause,
-                  "Failed to remove thread from workspace.",
-                ),
-              ),
+              mapProfileError("setThreadVisibility", "Failed to remove thread from workspace."),
             );
           if (reconcileGlobal) {
             const commands = yield* buildConsensusCommands(
@@ -1700,28 +1490,14 @@ const make = Effect.gen(function* () {
             }
           }
         } else {
-          const archivedEntry: ThreadWorkspaceStateEntry = {
-            threadId: input.threadId,
-            workspaceId: input.workspaceId,
-            seenAt: existing?.seenAt ?? now,
-            lastSentAt: existing?.lastSentAt ?? null,
+          const archivedEntry = makeEntry(existing, input.threadId, input.workspaceId, now, {
             sentFromWorkspaceId: null,
-            settledAt: existing?.settledAt ?? null,
             archivedAt: now,
             pinnedAt: null,
-            group: existing?.group ?? null,
-          };
+          });
           yield* store
             .upsert(archivedEntry)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "setThreadVisibility",
-                  cause,
-                  "Failed to archive thread in workspace.",
-                ),
-              ),
-            );
+            .pipe(mapProfileError("setThreadVisibility", "Failed to archive thread in workspace."));
           if (reconcileGlobal && baseline && baseline.archivedAt === null) {
             yield* reconcileGlobal([
               {
@@ -1739,14 +1515,8 @@ const make = Effect.gen(function* () {
       const nextRows = (yield* store
         .listByThreadId(input.threadId)
         .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "setThreadVisibility",
-              cause,
-              "Failed to read updated thread workspace states.",
-            ),
-          ),
-        )).filter((row) => activeConcreteWorkspaceIds.has(row.workspaceId));
+          mapProfileError("setThreadVisibility", "Failed to read updated thread workspace states."),
+        )).filter((row) => activeConcreteIds.has(row.workspaceId));
       yield* publish({
         kind: "thread.states.replaced",
         threadId: input.threadId,
@@ -1762,37 +1532,11 @@ const make = Effect.gen(function* () {
 
     listThreadStates,
 
-    listThreadStatesForThreads: Effect.fn("WorkspaceProfileService.listThreadStatesForThreads")(
-      function* (threadIds: ReadonlyArray<ThreadId>) {
-        return yield* store
-          .listByThreadIds(threadIds)
-          .pipe(
-            Effect.mapError((cause) =>
-              toWorkspaceProfileError(
-                "listThreadStatesForThreads",
-                cause,
-                "Failed to read thread workspace states.",
-              ),
-            ),
-          );
-      },
-    ),
-
     listArchivedThreadIdsForWorkspace: Effect.fn(
       "WorkspaceProfileService.listArchivedThreadIdsForWorkspace",
     )(function* (workspaceProfileId?: T3WorkspaceProfileId | null) {
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "listArchivedThreadIdsForWorkspace",
-            cause,
-            "Failed to read settings.",
-          ),
-        ),
-      );
-      const normalized = normalizeWorkspaceProfiles(
-        settings.workspaces,
-        settings.defaultWorkspaceId,
+      const { normalized, concreteWorkspaces } = yield* loadNormalizedWorkspaces(
+        "listArchivedThreadIdsForWorkspace",
       );
       const targetWorkspace = resolveWorkspaceProfile(
         normalized.workspaces,
@@ -1805,50 +1549,12 @@ const make = Effect.gen(function* () {
       return yield* store
         .listArchivedOrHiddenThreadIdsForWorkspace(
           targetWorkspace.id,
-          getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
+          concreteWorkspaces.map((ws) => ws.id),
         )
         .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "listArchivedThreadIdsForWorkspace",
-              cause,
-              "Failed to list archived threads for workspace.",
-            ),
-          ),
-        );
-    }),
-
-    listArchivedThreadIdsForDefaultWorkspace: Effect.fn(
-      "WorkspaceProfileService.listArchivedThreadIdsForDefaultWorkspace",
-    )(function* () {
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError(
-            "listArchivedThreadIdsForDefaultWorkspace",
-            cause,
-            "Failed to read settings.",
-          ),
-        ),
-      );
-      const normalized = normalizeWorkspaceProfiles(
-        settings.workspaces,
-        settings.defaultWorkspaceId,
-      );
-      if (isEverythingWorkspaceId(normalized.defaultWorkspaceId)) {
-        return [] as ReadonlyArray<ThreadId>;
-      }
-      return yield* store
-        .listArchivedOrHiddenThreadIdsForWorkspace(
-          normalized.defaultWorkspaceId,
-          getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
-        )
-        .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "listArchivedThreadIdsForDefaultWorkspace",
-              cause,
-              "Failed to list archived threads for default workspace.",
-            ),
+          mapProfileError(
+            "listArchivedThreadIdsForWorkspace",
+            "Failed to list archived threads for workspace.",
           ),
         );
     }),
@@ -1885,22 +1591,8 @@ const make = Effect.gen(function* () {
       ) => Effect.Effect<WorkspaceProfileCommandDispatchResult, E, R>,
       fallbackWorkspaceProfileId?: T3WorkspaceProfileId | null,
     ) {
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError("dispatchCommand", cause, "Failed to read settings."),
-        ),
-      );
-      const normalized = normalizeWorkspaceProfiles(
-        settings.workspaces,
-        settings.defaultWorkspaceId,
-      );
-      const activeConcreteIds = new Set(
-        getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
-      );
-      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
-        normalized.workspaces,
-        normalized.defaultWorkspaceId,
-      );
+      const { normalized, activeConcreteIds, defaultConcreteWorkspaceId } =
+        yield* loadNormalizedWorkspaces("dispatchCommand");
       const requestedWorkspaceId =
         ("workspaceProfileId" in command ? command.workspaceProfileId : undefined) ??
         fallbackWorkspaceProfileId ??
@@ -1913,6 +1605,84 @@ const make = Effect.gen(function* () {
           Effect.map((baseline) => baseline !== null && !baseline.isListed),
           Effect.orElseSucceed(() => false),
         );
+
+      const localOnlyResult = () =>
+        latestSequence().pipe(Effect.map((sequence) => ({ sequence, replayed: false }) as const));
+
+      const mutatePerWorkspaceEntry = function* (args: {
+        readonly threadId: ThreadId;
+        readonly operation: string;
+        readonly errorMessage: string;
+        readonly buildPatch: (
+          existing: ThreadWorkspaceStateEntry | undefined,
+          now: IsoDateTime,
+        ) => WorkspaceStateEntryPatch;
+        readonly defaultViewChange?: DefaultViewPinOrGroupChange | undefined;
+        readonly dispatch: Effect.Effect<
+          WorkspaceProfileCommandDispatchResult,
+          E | WorkspaceProfileError,
+          R
+        >;
+      }) {
+        const existingRows = yield* materializeLegacyThreadRows(
+          args.threadId,
+          defaultConcreteWorkspaceId,
+        );
+        const now = yield* nowIso();
+        const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
+        const nextEntry = makeEntry(
+          existing,
+          args.threadId,
+          effectiveWorkspaceId,
+          now,
+          args.buildPatch(existing, now),
+        );
+        yield* store.upsert(nextEntry).pipe(mapProfileError(args.operation, args.errorMessage));
+        if (args.defaultViewChange !== undefined) {
+          yield* updateWorkspaceDefaultViewPinOrGroup(
+            effectiveWorkspaceId,
+            args.threadId,
+            args.defaultViewChange,
+          );
+        }
+        const result = yield* args.dispatch;
+        yield* publish({ kind: "upsert", entries: [nextEntry] });
+        return result;
+      };
+
+      const mutateAllConcreteRows = function* (args: {
+        readonly threadId: ThreadId;
+        readonly operation: string;
+        readonly errorMessage: string;
+        readonly fallbackWorkspaceId: T3WorkspaceProfileId;
+        readonly buildPatch: (now: IsoDateTime) => WorkspaceStateEntryPatch;
+        readonly afterUpsert?:
+          | ((
+              entries: ReadonlyArray<ThreadWorkspaceStateEntry>,
+            ) => Effect.Effect<void, WorkspaceProfileError>)
+          | undefined;
+      }) {
+        const existingRows = yield* materializeLegacyThreadRows(
+          args.threadId,
+          defaultConcreteWorkspaceId,
+        );
+        const now = yield* nowIso();
+        const patch = args.buildPatch(now);
+        const concreteRows = existingRows.filter((row) => activeConcreteIds.has(row.workspaceId));
+        const entries =
+          concreteRows.length > 0
+            ? concreteRows.map((entry) =>
+                makeEntry(entry, args.threadId, entry.workspaceId, now, patch),
+              )
+            : [makeEntry(undefined, args.threadId, args.fallbackWorkspaceId, now, patch)];
+        yield* store.upsertMany(entries).pipe(mapProfileError(args.operation, args.errorMessage));
+        if (args.afterUpsert !== undefined) {
+          yield* args.afterUpsert(entries);
+        }
+        const result = yield* dispatchGlobal(command);
+        yield* publish({ kind: "upsert", entries });
+        return result;
+      };
 
       switch (command.type) {
         case "thread.create": {
@@ -1949,15 +1719,7 @@ const make = Effect.gen(function* () {
           const result = yield* dispatchGlobal(command);
           yield* store
             .deleteByThreadId(command.threadId)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "thread.delete",
-                  cause,
-                  "Failed to clean up workspace thread state.",
-                ),
-              ),
-            );
+            .pipe(mapProfileError("thread.delete", "Failed to clean up workspace thread state."));
           yield* publish({ kind: "thread.deleted", threadId: command.threadId });
           return result;
         }
@@ -1969,15 +1731,7 @@ const make = Effect.gen(function* () {
           }
           const existingRows = yield* store
             .listByThreadId(command.threadId)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "thread.visit",
-                  cause,
-                  "Failed to read thread workspace state.",
-                ),
-              ),
-            );
+            .pipe(mapProfileError("thread.visit", "Failed to read thread workspace state."));
           const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
           if (existing && existing.sentFromWorkspaceId !== null) {
             const nextEntry: ThreadWorkspaceStateEntry = {
@@ -1986,15 +1740,7 @@ const make = Effect.gen(function* () {
             };
             yield* store
               .upsert(nextEntry)
-              .pipe(
-                Effect.mapError((cause) =>
-                  toWorkspaceProfileError(
-                    "thread.visit",
-                    cause,
-                    "Failed to clear workspace sent-from status.",
-                  ),
-                ),
-              );
+              .pipe(mapProfileError("thread.visit", "Failed to clear workspace sent-from status."));
             yield* publish({ kind: "upsert", entries: [nextEntry] });
           }
           return result;
@@ -2014,73 +1760,39 @@ const make = Effect.gen(function* () {
             const concreteRows = existingRows.filter((entry) =>
               activeConcreteIds.has(entry.workspaceId),
             );
-            if (concreteRows.length > 0) {
-              const unsettled = concreteRows
-                .filter((entry) => entry.archivedAt === null && entry.settledAt !== null)
-                .map((entry) => ({ ...entry, settledAt: null }));
-              if (unsettled.length > 0) {
-                yield* store
-                  .upsertMany(unsettled)
-                  .pipe(
-                    Effect.mapError((cause) =>
-                      toWorkspaceProfileError(
-                        "message.dispatch",
-                        cause,
-                        "Failed to record workspace message activity.",
-                      ),
-                    ),
-                  );
-                yield* publish({ kind: "upsert", entries: unsettled });
-              }
-            } else {
-              const fallbackEntry: ThreadWorkspaceStateEntry = {
-                threadId: command.threadId,
-                workspaceId: defaultConcreteWorkspaceId,
-                seenAt: now,
-                lastSentAt: now,
-                sentFromWorkspaceId: null,
-                settledAt: null,
-                archivedAt: null,
-                pinnedAt: null,
-                group: null,
-              };
+            const entries =
+              concreteRows.length > 0
+                ? concreteRows
+                    .filter((entry) => entry.archivedAt === null && entry.settledAt !== null)
+                    .map((entry) => ({ ...entry, settledAt: null }))
+                : [
+                    makeEntry(undefined, command.threadId, defaultConcreteWorkspaceId, now, {
+                      lastSentAt: now,
+                    }),
+                  ];
+            if (entries.length > 0) {
               yield* store
-                .upsert(fallbackEntry)
+                .upsertMany(entries)
                 .pipe(
-                  Effect.mapError((cause) =>
-                    toWorkspaceProfileError(
-                      "message.dispatch",
-                      cause,
-                      "Failed to record workspace message activity.",
-                    ),
+                  mapProfileError(
+                    "message.dispatch",
+                    "Failed to record workspace message activity.",
                   ),
                 );
-              yield* publish({ kind: "upsert", entries: [fallbackEntry] });
+              yield* publish({ kind: "upsert", entries });
             }
             return result;
           }
           const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
-          const nextEntry: ThreadWorkspaceStateEntry = {
-            threadId: command.threadId,
-            workspaceId: effectiveWorkspaceId,
-            seenAt: existing?.seenAt ?? now,
+          const nextEntry = makeEntry(existing, command.threadId, effectiveWorkspaceId, now, {
             lastSentAt: now,
             sentFromWorkspaceId: null,
             settledAt: null,
-            archivedAt: existing?.archivedAt ?? null,
-            pinnedAt: existing?.pinnedAt ?? null,
-            group: existing?.group ?? null,
-          };
+          });
           yield* store
             .upsert(nextEntry)
             .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "message.dispatch",
-                  cause,
-                  "Failed to record workspace message activity.",
-                ),
-              ),
+              mapProfileError("message.dispatch", "Failed to record workspace message activity."),
             );
           yield* publish({ kind: "upsert", entries: [nextEntry] });
           return result;
@@ -2090,180 +1802,78 @@ const make = Effect.gen(function* () {
           if (yield* isNonListedThread(command.threadId)) {
             return yield* dispatchGlobal(command);
           }
-          const existingRows = yield* materializeLegacyThreadRows(
-            command.threadId,
-            defaultConcreteWorkspaceId,
-          );
-          const now = yield* nowIso();
-          const settledAt = command.settledAt
-            ? IsoDateTime.make(DateTime.formatIso(command.settledAt))
-            : now;
+          const resolveSettledAt = (now: IsoDateTime) =>
+            command.settledAt ? IsoDateTime.make(DateTime.formatIso(command.settledAt)) : now;
           if (isEverything) {
-            const concreteRows = existingRows.filter((row) =>
-              activeConcreteIds.has(row.workspaceId),
-            );
-            const targetRows =
-              concreteRows.length > 0
-                ? concreteRows
-                : [
-                    {
-                      threadId: command.threadId,
-                      workspaceId: defaultConcreteWorkspaceId,
-                      seenAt: now,
-                      lastSentAt: null,
-                      sentFromWorkspaceId: null,
-                      settledAt,
-                      archivedAt: null,
-                      pinnedAt: null,
-                      group: null,
-                    } satisfies ThreadWorkspaceStateEntry,
-                  ];
-            const settledEntries = targetRows.map((entry) => ({
-              ...entry,
-              sentFromWorkspaceId: null,
-              settledAt,
-              pinnedAt: null,
-            }));
-            yield* store
-              .upsertMany(settledEntries)
-              .pipe(
-                Effect.mapError((cause) =>
-                  toWorkspaceProfileError(
-                    "thread.settle",
-                    cause,
-                    "Failed to persist global workspace settle.",
-                  ),
-                ),
-              );
-            for (const entry of settledEntries) {
-              yield* updateWorkspaceDefaultViewPinOrGroup(entry.workspaceId, command.threadId, {
-                kind: "unpin",
-              });
-            }
-            yield* updateWorkspaceDefaultViewPinOrGroup(
-              EVERYTHING_WORKSPACE_PROFILE_ID,
-              command.threadId,
-              { kind: "unpin" },
-            );
-            const result = yield* dispatchGlobal(command);
-            yield* publish({ kind: "upsert", entries: settledEntries });
-            return result;
+            return yield* mutateAllConcreteRows({
+              threadId: command.threadId,
+              operation: "thread.settle",
+              errorMessage: "Failed to persist global workspace settle.",
+              fallbackWorkspaceId: defaultConcreteWorkspaceId,
+              buildPatch: (now) => ({
+                sentFromWorkspaceId: null,
+                settledAt: resolveSettledAt(now),
+                pinnedAt: null,
+              }),
+              afterUpsert: Effect.fn("WorkspaceProfileService.unpinGlobalSettle")(function* (
+                entries: ReadonlyArray<ThreadWorkspaceStateEntry>,
+              ) {
+                for (const entry of entries) {
+                  yield* updateWorkspaceDefaultViewPinOrGroup(entry.workspaceId, command.threadId, {
+                    kind: "unpin",
+                  });
+                }
+                yield* updateWorkspaceDefaultViewPinOrGroup(
+                  EVERYTHING_WORKSPACE_PROFILE_ID,
+                  command.threadId,
+                  { kind: "unpin" },
+                );
+              }),
+            });
           }
-          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
-          const nextEntry: ThreadWorkspaceStateEntry = {
+          return yield* mutatePerWorkspaceEntry({
             threadId: command.threadId,
-            workspaceId: effectiveWorkspaceId,
-            seenAt: existing?.seenAt ?? now,
-            lastSentAt: existing?.lastSentAt ?? null,
-            sentFromWorkspaceId: null,
-            settledAt,
-            archivedAt: existing?.archivedAt ?? null,
-            pinnedAt: null,
-            group: existing?.group ?? null,
-          };
-          yield* store
-            .upsert(nextEntry)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "thread.settle",
-                  cause,
-                  "Failed to persist per-workspace settle.",
-                ),
-              ),
-            );
-          yield* updateWorkspaceDefaultViewPinOrGroup(effectiveWorkspaceId, command.threadId, {
-            kind: "unpin",
+            operation: "thread.settle",
+            errorMessage: "Failed to persist per-workspace settle.",
+            buildPatch: (_existing, now) => ({
+              sentFromWorkspaceId: null,
+              settledAt: resolveSettledAt(now),
+              pinnedAt: null,
+            }),
+            defaultViewChange: { kind: "unpin" },
+            dispatch: Effect.gen(function* () {
+              const allRows = (yield* store
+                .listByThreadId(command.threadId)
+                .pipe(mapProfileError("thread.settle", "Failed to read consensus rows."))).filter(
+                (row) => activeConcreteIds.has(row.workspaceId) && row.archivedAt === null,
+              );
+              const allSettled =
+                allRows.length > 0 && allRows.every((row) => row.settledAt !== null);
+              return allSettled ? yield* dispatchGlobal(command) : yield* localOnlyResult();
+            }),
           });
-          const allRows = (yield* store
-            .listByThreadId(command.threadId)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError("thread.settle", cause, "Failed to read consensus rows."),
-              ),
-            )).filter((row) => activeConcreteIds.has(row.workspaceId) && row.archivedAt === null);
-          const allSettled = allRows.length > 0 && allRows.every((row) => row.settledAt !== null);
-          const result = allSettled
-            ? yield* dispatchGlobal(command)
-            : ({ sequence: yield* latestSequence(), replayed: false } as const);
-          yield* publish({ kind: "upsert", entries: [nextEntry] });
-          return result;
         }
 
         case "thread.unsettle": {
           if (yield* isNonListedThread(command.threadId)) {
             return yield* dispatchGlobal(command);
           }
-          const existingRows = yield* materializeLegacyThreadRows(
-            command.threadId,
-            defaultConcreteWorkspaceId,
-          );
-          const now = yield* nowIso();
           if (isEverything) {
-            const concreteRows = existingRows.filter((row) =>
-              activeConcreteIds.has(row.workspaceId),
-            );
-            const targetRows =
-              concreteRows.length > 0
-                ? concreteRows
-                : [
-                    {
-                      threadId: command.threadId,
-                      workspaceId: defaultConcreteWorkspaceId,
-                      seenAt: now,
-                      lastSentAt: null,
-                      sentFromWorkspaceId: null,
-                      settledAt: null,
-                      archivedAt: null,
-                      pinnedAt: null,
-                      group: null,
-                    } satisfies ThreadWorkspaceStateEntry,
-                  ];
-            const unsettledEntries = targetRows.map((entry) => ({
-              ...entry,
-              settledAt: null,
-            }));
-            yield* store
-              .upsertMany(unsettledEntries)
-              .pipe(
-                Effect.mapError((cause) =>
-                  toWorkspaceProfileError(
-                    "thread.unsettle",
-                    cause,
-                    "Failed to persist global workspace unsettle.",
-                  ),
-                ),
-              );
-            const result = yield* dispatchGlobal(command);
-            yield* publish({ kind: "upsert", entries: unsettledEntries });
-            return result;
+            return yield* mutateAllConcreteRows({
+              threadId: command.threadId,
+              operation: "thread.unsettle",
+              errorMessage: "Failed to persist global workspace unsettle.",
+              fallbackWorkspaceId: defaultConcreteWorkspaceId,
+              buildPatch: () => ({ settledAt: null }),
+            });
           }
-          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
-          const nextEntry: ThreadWorkspaceStateEntry = {
+          return yield* mutatePerWorkspaceEntry({
             threadId: command.threadId,
-            workspaceId: effectiveWorkspaceId,
-            seenAt: existing?.seenAt ?? now,
-            lastSentAt: existing?.lastSentAt ?? null,
-            sentFromWorkspaceId: null,
-            settledAt: null,
-            archivedAt: existing?.archivedAt ?? null,
-            pinnedAt: existing?.pinnedAt ?? null,
-            group: existing?.group ?? null,
-          };
-          yield* store
-            .upsert(nextEntry)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "thread.unsettle",
-                  cause,
-                  "Failed to persist per-workspace unsettle.",
-                ),
-              ),
-            );
-          const result = yield* dispatchGlobal(command);
-          yield* publish({ kind: "upsert", entries: [nextEntry] });
-          return result;
+            operation: "thread.unsettle",
+            errorMessage: "Failed to persist per-workspace unsettle.",
+            buildPatch: () => ({ sentFromWorkspaceId: null, settledAt: null }),
+            dispatch: dispatchGlobal(command),
+          });
         }
 
         case "thread.auto-settle": {
@@ -2273,15 +1883,7 @@ const make = Effect.gen(function* () {
           }
           const existingRows = yield* store
             .listByThreadId(command.threadId)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "thread.auto-settle",
-                  cause,
-                  "Failed to read workspace thread states.",
-                ),
-              ),
-            );
+            .pipe(mapProfileError("thread.auto-settle", "Failed to read workspace thread states."));
           if (existingRows.length > 0) {
             const now = yield* nowIso();
             const settledAt = command.settledAt
@@ -2294,12 +1896,9 @@ const make = Effect.gen(function* () {
               yield* store
                 .upsertMany(updates)
                 .pipe(
-                  Effect.mapError((cause) =>
-                    toWorkspaceProfileError(
-                      "thread.auto-settle",
-                      cause,
-                      "Failed to update workspace auto-settle state.",
-                    ),
+                  mapProfileError(
+                    "thread.auto-settle",
+                    "Failed to update workspace auto-settle state.",
                   ),
                 );
               yield* publish({ kind: "upsert", entries: updates });
@@ -2313,302 +1912,104 @@ const make = Effect.gen(function* () {
             return yield* dispatchGlobal(command);
           }
           // Archiving always applies globally across all workspaces.
-          const existingRows = yield* materializeLegacyThreadRows(
-            command.threadId,
-            defaultConcreteWorkspaceId,
-          );
-          const now = yield* nowIso();
-          const concreteRows = existingRows.filter((row) => activeConcreteIds.has(row.workspaceId));
-          const archivedEntries: ThreadWorkspaceStateEntry[] =
-            concreteRows.length > 0
-              ? concreteRows.map((entry) => ({
-                  ...entry,
-                  sentFromWorkspaceId: null,
-                  archivedAt: now,
-                  pinnedAt: null,
-                }))
-              : [
-                  {
-                    threadId: command.threadId,
-                    workspaceId: isEverything ? defaultConcreteWorkspaceId : effectiveWorkspaceId,
-                    seenAt: now,
-                    lastSentAt: null,
-                    sentFromWorkspaceId: null,
-                    settledAt: null,
-                    archivedAt: now,
-                    pinnedAt: null,
-                    group: null,
-                  },
-                ];
-          yield* store
-            .upsertMany(archivedEntries)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "thread.archive",
-                  cause,
-                  "Failed to persist global workspace archive.",
-                ),
-              ),
-            );
-          const result = yield* dispatchGlobal(command);
-          yield* publish({ kind: "upsert", entries: archivedEntries });
-          return result;
+          return yield* mutateAllConcreteRows({
+            threadId: command.threadId,
+            operation: "thread.archive",
+            errorMessage: "Failed to persist global workspace archive.",
+            fallbackWorkspaceId: isEverything ? defaultConcreteWorkspaceId : effectiveWorkspaceId,
+            buildPatch: (now) => ({
+              sentFromWorkspaceId: null,
+              archivedAt: now,
+              pinnedAt: null,
+            }),
+          });
         }
 
         case "thread.unarchive": {
           if (yield* isNonListedThread(command.threadId)) {
             return yield* dispatchGlobal(command);
           }
-          const existingRows = yield* materializeLegacyThreadRows(
-            command.threadId,
-            defaultConcreteWorkspaceId,
-          );
-          const now = yield* nowIso();
           if (isEverything) {
-            const concreteRows = existingRows.filter((row) =>
-              activeConcreteIds.has(row.workspaceId),
-            );
-            const targetRows =
-              concreteRows.length > 0
-                ? concreteRows
-                : [
-                    {
-                      threadId: command.threadId,
-                      workspaceId: defaultConcreteWorkspaceId,
-                      seenAt: now,
-                      lastSentAt: null,
-                      sentFromWorkspaceId: null,
-                      settledAt: null,
-                      archivedAt: null,
-                      pinnedAt: null,
-                      group: null,
-                    } satisfies ThreadWorkspaceStateEntry,
-                  ];
-            const unarchivedEntries = targetRows.map((entry) => ({
-              ...entry,
-              sentFromWorkspaceId: null,
-              archivedAt: null,
-            }));
-            yield* store
-              .upsertMany(unarchivedEntries)
-              .pipe(
-                Effect.mapError((cause) =>
-                  toWorkspaceProfileError(
-                    "thread.unarchive",
-                    cause,
-                    "Failed to persist global workspace unarchive.",
-                  ),
-                ),
-              );
-            const result = yield* dispatchGlobal(command);
-            yield* publish({ kind: "upsert", entries: unarchivedEntries });
-            return result;
+            return yield* mutateAllConcreteRows({
+              threadId: command.threadId,
+              operation: "thread.unarchive",
+              errorMessage: "Failed to persist global workspace unarchive.",
+              fallbackWorkspaceId: defaultConcreteWorkspaceId,
+              buildPatch: () => ({ sentFromWorkspaceId: null, archivedAt: null }),
+            });
           }
-          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
-          const nextEntry: ThreadWorkspaceStateEntry = {
+          return yield* mutatePerWorkspaceEntry({
             threadId: command.threadId,
-            workspaceId: effectiveWorkspaceId,
-            seenAt: existing?.seenAt ?? now,
-            lastSentAt: existing?.lastSentAt ?? null,
-            sentFromWorkspaceId: null,
-            settledAt: existing?.settledAt ?? null,
-            archivedAt: null,
-            pinnedAt: existing?.pinnedAt ?? null,
-            group: existing?.group ?? null,
-          };
-          yield* store
-            .upsert(nextEntry)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "thread.unarchive",
-                  cause,
-                  "Failed to persist per-workspace unarchive.",
-                ),
-              ),
-            );
-          const baseline = yield* store
-            .getThreadBaseline(command.threadId)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError("thread.unarchive", cause, "Failed to read thread state."),
-              ),
-            );
-          const result =
-            baseline === null || baseline.archivedAt !== null
-              ? yield* dispatchGlobal(command)
-              : ({ sequence: yield* latestSequence(), replayed: false } as const);
-          yield* publish({ kind: "upsert", entries: [nextEntry] });
-          return result;
-        }
-
-        case "thread.pin": {
-          if (yield* isNonListedThread(command.threadId)) {
-            return yield* dispatchGlobal(command);
-          }
-          if (isEverything) {
-            yield* updateWorkspaceDefaultViewPinOrGroup(
-              EVERYTHING_WORKSPACE_PROFILE_ID,
-              command.threadId,
-              { kind: "pin" },
-            );
-            return yield* dispatchGlobal(command);
-          }
-          const existingRows = yield* materializeLegacyThreadRows(
-            command.threadId,
-            defaultConcreteWorkspaceId,
-          );
-          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
-          const now = yield* nowIso();
-          const nextEntry: ThreadWorkspaceStateEntry = {
-            threadId: command.threadId,
-            workspaceId: effectiveWorkspaceId,
-            seenAt: existing?.seenAt ?? now,
-            lastSentAt: existing?.lastSentAt ?? null,
-            sentFromWorkspaceId: existing?.sentFromWorkspaceId ?? null,
-            settledAt: null,
-            archivedAt: existing?.archivedAt ?? null,
-            pinnedAt: existing?.pinnedAt ?? now,
-            group: existing?.group ?? null,
-          };
-          yield* store
-            .upsert(nextEntry)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "thread.pin",
-                  cause,
-                  "Failed to persist per-workspace pin.",
-                ),
-              ),
-            );
-          yield* updateWorkspaceDefaultViewPinOrGroup(effectiveWorkspaceId, command.threadId, {
-            kind: "pin",
+            operation: "thread.unarchive",
+            errorMessage: "Failed to persist per-workspace unarchive.",
+            buildPatch: () => ({ sentFromWorkspaceId: null, archivedAt: null }),
+            dispatch: Effect.gen(function* () {
+              const baseline = yield* store
+                .getThreadBaseline(command.threadId)
+                .pipe(mapProfileError("thread.unarchive", "Failed to read thread state."));
+              return baseline === null || baseline.archivedAt !== null
+                ? yield* dispatchGlobal(command)
+                : yield* localOnlyResult();
+            }),
           });
-          let result: WorkspaceProfileCommandDispatchResult;
-          if (effectiveWorkspaceId === defaultConcreteWorkspaceId) {
-            result = yield* dispatchGlobal(command);
-          } else {
-            const baseline = yield* store
-              .getThreadBaseline(command.threadId)
-              .pipe(Effect.orElseSucceed(() => null));
-            if (baseline?.settledOverride === "settled") {
-              result = yield* dispatchGlobal({
-                type: "thread.unsettle",
-                commandId: CommandId.make(`${command.commandId}:unsettle`),
-                threadId: command.threadId,
-                reason: "user",
-              });
-            } else {
-              result = { sequence: yield* latestSequence(), replayed: false };
-            }
-          }
-          yield* publish({ kind: "upsert", entries: [nextEntry] });
-          return result;
         }
 
-        case "thread.unpin": {
-          if (yield* isNonListedThread(command.threadId)) {
-            return yield* dispatchGlobal(command);
-          }
-          if (isEverything) {
-            yield* updateWorkspaceDefaultViewPinOrGroup(
-              EVERYTHING_WORKSPACE_PROFILE_ID,
-              command.threadId,
-              { kind: "unpin" },
-            );
-            return yield* dispatchGlobal(command);
-          }
-          const existingRows = yield* materializeLegacyThreadRows(
-            command.threadId,
-            defaultConcreteWorkspaceId,
-          );
-          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
-          const now = yield* nowIso();
-          const nextEntry: ThreadWorkspaceStateEntry = {
-            threadId: command.threadId,
-            workspaceId: effectiveWorkspaceId,
-            seenAt: existing?.seenAt ?? now,
-            lastSentAt: existing?.lastSentAt ?? null,
-            sentFromWorkspaceId: existing?.sentFromWorkspaceId ?? null,
-            settledAt: existing?.settledAt ?? null,
-            archivedAt: existing?.archivedAt ?? null,
-            pinnedAt: null,
-            group: existing?.group ?? null,
-          };
-          yield* store
-            .upsert(nextEntry)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "thread.unpin",
-                  cause,
-                  "Failed to persist per-workspace unpin.",
-                ),
-              ),
-            );
-          yield* updateWorkspaceDefaultViewPinOrGroup(effectiveWorkspaceId, command.threadId, {
-            kind: "unpin",
-          });
-          const result =
-            effectiveWorkspaceId === defaultConcreteWorkspaceId
-              ? yield* dispatchGlobal(command)
-              : ({ sequence: yield* latestSequence(), replayed: false } as const);
-          yield* publish({ kind: "upsert", entries: [nextEntry] });
-          return result;
-        }
-
+        case "thread.pin":
+        case "thread.unpin":
         case "thread.group.set": {
           if (yield* isNonListedThread(command.threadId)) {
             return yield* dispatchGlobal(command);
           }
+          const defaultViewChange: DefaultViewPinOrGroupChange =
+            command.type === "thread.pin"
+              ? { kind: "pin" }
+              : command.type === "thread.unpin"
+                ? { kind: "unpin" }
+                : { kind: "group", group: command.group };
           if (isEverything) {
             yield* updateWorkspaceDefaultViewPinOrGroup(
               EVERYTHING_WORKSPACE_PROFILE_ID,
               command.threadId,
-              { kind: "group", group: command.group },
+              defaultViewChange,
             );
             return yield* dispatchGlobal(command);
           }
-          const existingRows = yield* materializeLegacyThreadRows(
-            command.threadId,
-            defaultConcreteWorkspaceId,
-          );
-          const existing = existingRows.find((entry) => entry.workspaceId === effectiveWorkspaceId);
-          const now = yield* nowIso();
-          const nextEntry: ThreadWorkspaceStateEntry = {
+          return yield* mutatePerWorkspaceEntry({
             threadId: command.threadId,
-            workspaceId: effectiveWorkspaceId,
-            seenAt: existing?.seenAt ?? now,
-            lastSentAt: existing?.lastSentAt ?? null,
-            sentFromWorkspaceId: existing?.sentFromWorkspaceId ?? null,
-            settledAt: existing?.settledAt ?? null,
-            archivedAt: existing?.archivedAt ?? null,
-            pinnedAt: existing?.pinnedAt ?? null,
-            group: command.group,
-          };
-          yield* store
-            .upsert(nextEntry)
-            .pipe(
-              Effect.mapError((cause) =>
-                toWorkspaceProfileError(
-                  "thread.group.set",
-                  cause,
-                  "Failed to persist per-workspace group.",
-                ),
-              ),
-            );
-          yield* updateWorkspaceDefaultViewPinOrGroup(effectiveWorkspaceId, command.threadId, {
-            kind: "group",
-            group: command.group,
+            operation: command.type,
+            errorMessage:
+              command.type === "thread.pin"
+                ? "Failed to persist per-workspace pin."
+                : command.type === "thread.unpin"
+                  ? "Failed to persist per-workspace unpin."
+                  : "Failed to persist per-workspace group.",
+            buildPatch: (existing, now) =>
+              command.type === "thread.pin"
+                ? { settledAt: null, pinnedAt: existing?.pinnedAt ?? now }
+                : command.type === "thread.unpin"
+                  ? { pinnedAt: null }
+                  : { group: command.group },
+            defaultViewChange,
+            dispatch: Effect.gen(function* () {
+              if (effectiveWorkspaceId === defaultConcreteWorkspaceId) {
+                return yield* dispatchGlobal(command);
+              }
+              if (command.type === "thread.pin") {
+                const baseline = yield* store
+                  .getThreadBaseline(command.threadId)
+                  .pipe(Effect.orElseSucceed(() => null));
+                if (baseline?.settledOverride === "settled") {
+                  return yield* dispatchGlobal({
+                    type: "thread.unsettle",
+                    commandId: CommandId.make(`${command.commandId}:unsettle`),
+                    threadId: command.threadId,
+                    reason: "user",
+                  });
+                }
+              }
+              return yield* localOnlyResult();
+            }),
           });
-          const result =
-            effectiveWorkspaceId === defaultConcreteWorkspaceId
-              ? yield* dispatchGlobal(command)
-              : ({ sequence: yield* latestSequence(), replayed: false } as const);
-          yield* publish({ kind: "upsert", entries: [nextEntry] });
-          return result;
         }
 
         default:
@@ -2620,112 +2021,11 @@ const make = Effect.gen(function* () {
       shell: OrchestrationV2ThreadShell,
       workspaceProfileId?: T3WorkspaceProfileId | null,
     ) {
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError((cause) =>
-          toWorkspaceProfileError("projectShellForVanilla", cause, "Failed to read settings."),
-        ),
-      );
-      const normalized = normalizeWorkspaceProfiles(
-        settings.workspaces,
-        settings.defaultWorkspaceId,
-      );
-      const activeConcreteIds = new Set(
-        getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
-      );
-      const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
-        normalized.workspaces,
-        normalized.defaultWorkspaceId,
-      );
-      const ownerInfo = (yield* resolveVanillaOwnersForShells([shell])).get(shell.id) ?? {
-        ownerThreadId: shell.id,
-        ownerArchivedAt: null,
-      };
-      const states = (yield* store
-        .listByThreadId(ownerInfo.ownerThreadId)
-        .pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError(
-              "projectShellForVanilla",
-              cause,
-              "Failed to read thread workspace state.",
-            ),
-          ),
-        )).filter((row) => activeConcreteIds.has(row.workspaceId));
-      const targetWorkspaceProfile = resolveWorkspaceProfile(
-        normalized.workspaces,
-        workspaceProfileId,
-        normalized.defaultWorkspaceId,
-      );
-      return projectThreadShellForVanillaWorkspace(shell, {
-        defaultWorkspaceId: normalized.defaultWorkspaceId,
-        defaultConcreteWorkspaceId,
-        targetWorkspaceId: targetWorkspaceProfile.id,
-        targetWorkspaceProfile,
-        environmentId,
-        statesForThread: states,
-        ownerArchivedAt: ownerInfo.ownerArchivedAt,
-      });
+      const [projected] = yield* projectShellsForVanilla([shell], workspaceProfileId);
+      return projected ?? shell;
     }),
 
-    projectShellsForVanilla: Effect.fn("WorkspaceProfileService.projectShellsForVanilla")(
-      function* (
-        shells: ReadonlyArray<OrchestrationV2ThreadShell>,
-        workspaceProfileId?: T3WorkspaceProfileId | null,
-      ) {
-        if (shells.length === 0) return shells;
-        const settings = yield* serverSettings.getSettings.pipe(
-          Effect.mapError((cause) =>
-            toWorkspaceProfileError("projectShellsForVanilla", cause, "Failed to read settings."),
-          ),
-        );
-        const normalized = normalizeWorkspaceProfiles(
-          settings.workspaces,
-          settings.defaultWorkspaceId,
-        );
-        const activeConcreteIds = new Set(
-          getConcreteWorkspaceProfiles(normalized.workspaces).map((ws) => ws.id),
-        );
-        const defaultConcreteWorkspaceId = resolveDefaultConcreteWorkspaceId(
-          normalized.workspaces,
-          normalized.defaultWorkspaceId,
-        );
-        const ownerByThreadId = yield* resolveVanillaOwnersForShells(shells);
-        const ownerIds = Array.from(
-          new Set(shells.map((shell) => ownerByThreadId.get(shell.id)?.ownerThreadId ?? shell.id)),
-        );
-        const statesByThread = yield* store
-          .listByThreadIds(ownerIds)
-          .pipe(
-            Effect.mapError((cause) =>
-              toWorkspaceProfileError(
-                "projectShellsForVanilla",
-                cause,
-                "Failed to read thread workspace states.",
-              ),
-            ),
-          );
-        const targetWorkspaceProfile = resolveWorkspaceProfile(
-          normalized.workspaces,
-          workspaceProfileId,
-          normalized.defaultWorkspaceId,
-        );
-        return shells.map((shell) => {
-          const ownerInfo = ownerByThreadId.get(shell.id);
-          const ownerThreadId = ownerInfo?.ownerThreadId ?? shell.id;
-          return projectThreadShellForVanillaWorkspace(shell, {
-            defaultWorkspaceId: normalized.defaultWorkspaceId,
-            defaultConcreteWorkspaceId,
-            targetWorkspaceId: targetWorkspaceProfile.id,
-            targetWorkspaceProfile,
-            environmentId,
-            statesForThread: (statesByThread.get(ownerThreadId) ?? []).filter((row) =>
-              activeConcreteIds.has(row.workspaceId),
-            ),
-            ownerArchivedAt: ownerInfo?.ownerArchivedAt ?? null,
-          });
-        });
-      },
-    ),
+    projectShellsForVanilla,
   };
 });
 

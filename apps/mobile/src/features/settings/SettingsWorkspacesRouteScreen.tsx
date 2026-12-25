@@ -1,6 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  CLIENT_WORKSPACE_FALLBACK_MENU_ID,
   buildClientWorkspaceAssignmentTargets,
+  canDeleteWorkspaceProfile,
+  collectDefaultWorkspaceIds,
+  resolveClientWorkspaceMenuSelection,
+  resolveClientWorkspaceSelection,
+  resolveWorkspaceRenameSubmission,
+  workspaceNameValidationMessage,
   type ClientWorkspaceAssignmentTarget,
 } from "@t3tools/client-runtime/state/workspace-profiles";
 import {
@@ -48,14 +55,7 @@ import { SettingsRow } from "./components/SettingsRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import {
-  CLIENT_WORKSPACE_FALLBACK_MENU_ID,
   clientDeviceSymbol,
-  collectDefaultWorkspaceIds,
-  isWorkspaceProfileDeletable,
-  resolveClientWorkspaceMenuSelection,
-  resolveClientWorkspaceSelection,
-  resolveWorkspaceRenameSubmission,
-  workspaceNameValidationMessage,
   type ConnectedEnvironmentWorkspaceDefault,
 } from "./settings-workspaces.logic";
 
@@ -284,7 +284,7 @@ export function SettingsWorkspacesRouteScreen() {
       !canMutate ||
       busy ||
       isEverythingWorkspaceId(workspace.id) ||
-      !isWorkspaceProfileDeletable({
+      !canDeleteWorkspaceProfile({
         workspaceId: workspace.id,
         workspaces,
         defaultWorkspaceIds,
@@ -628,7 +628,7 @@ export function SettingsWorkspacesRouteScreen() {
             const canDelete =
               canMutate &&
               !isBuiltIn &&
-              isWorkspaceProfileDeletable({
+              canDeleteWorkspaceProfile({
                 workspaceId: workspace.id,
                 workspaces,
                 defaultWorkspaceIds,

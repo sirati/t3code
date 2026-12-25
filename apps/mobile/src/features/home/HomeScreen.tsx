@@ -1,27 +1,4 @@
-import { createListedThreadGroupsCache } from "@t3tools/client-runtime/state/thread-groups";
-import {
-  buildThreadViewHideEntries,
-  isThreadHiddenInView,
-  isThreadPinnedInView,
-  isViewGroupingEnabled,
-  isViewPinningEnabled,
-  planBulkThreadViewHideToggle,
-  projectThreadsForViewGroups,
-  resolveEffectiveGroupMode,
-  resolveEffectivePinMode,
-  resolveEffectiveWorkingVisibility,
-  threadGroupHeadingPermissions,
-  threadViewHiddenKeysSet,
-  threadViewPinnedKeysSet,
-  threadViewProjectKeysSet,
-  threadViewUnpinnedKeysSet,
-  usesDefaultViewGroups,
-  usesDefaultViewPins,
-} from "@t3tools/client-runtime/state/thread-list";
-import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
-import { useMobileThreadViews } from "../../state/threadViews";
-import { useMobileMailboxAdvanceRegistration } from "../threads/useMobileMailboxAdvance";
-import { useStableCallback } from "../../lib/useStableCallback";
+import { threadGroupHeadingPermissions } from "@t3tools/client-runtime/state/thread-list";
 import { useGT, useMessages } from "gt-react-native";
 
 import { useContentTopInset } from "../../components/ui/useBarInset";
@@ -41,18 +18,13 @@ import {
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import type { ThreadSelectionState } from "@t3tools/client-runtime/state/thread-selection";
-import {
-  EnvironmentId,
-  ProjectId,
-  type SidebarProjectGroupingMode,
-  type T3WorkspaceProfileId,
-} from "@t3tools/contracts";
-import * as Dialog from "../../components/ui/Dialog";
-import {
-  planBulkThreadWorkspaceVisibilityChange,
-  resolveExplicitSendSourceWorkspaceId,
-} from "@t3tools/client-runtime/state/workspace-profiles";
+import { EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import { useMobileWorkspaces } from "../../state/workspaceProfiles";
+import {
+  appendOlderSettledShowMoreItem,
+  useMobileThreadListViewController,
+  type OlderSettledShowMoreItem,
+} from "../threads/useMobileThreadListViewController";
 import { useAtomValue } from "@effect/atom-react";
 import {
   use,
@@ -234,15 +206,7 @@ interface HomeScreenProps {
 
 const ESTIMATED_THREAD_LIST_ROW_HEIGHT = 72;
 
-type HomeListItem =
-  | ThreadListRowItem
-  | ThreadListShelfSpacerItem
-  | {
-      readonly type: "list-show-more";
-      readonly key: string;
-      readonly hiddenCount: number;
-      readonly state?: "loading" | "failed";
-    };
+type HomeListItem = ThreadListRowItem | ThreadListShelfSpacerItem | OlderSettledShowMoreItem;
 // Rows away from the viewport skip their swipe actions (see
 // swipe-row-activation), so render further ahead: a fast fling then reaches
 // rows that are already built instead of rows still being rebuilt.
@@ -489,19 +453,8 @@ export function HomeScreen(props: HomeScreenProps) {
   const handleUnsettleThread = props.onUnsettleThread;
   const [noticeClearance, setNoticeClearance] = useState(0);
   const [settledVisibleCount, setSettledVisibleCount] = useState(THREAD_LIST_SETTLED_INITIAL_COUNT);
-  const {
-    workspaces: mobileWorkspaces,
-    activeWorkspace: activeMobileWorkspace,
-    statesByEnvironment: workspaceStatesByEnvironment,
-    isThreadInOtherWorkspaces,
-    shouldArchiveEverywhere,
-    projectThreadForActiveWorkspace,
-    getVisibleWorkspaceIds,
-    getThreadWorkspaceEntries,
-    getBulkThreadWorkspaceEntries,
-    getRowSentFromLabel,
-    setThreadVisibility,
-  } = useMobileWorkspaces();
+  const mobileWorkspacesState = useMobileWorkspaces();
+  const { activeWorkspace: activeMobileWorkspace } = mobileWorkspacesState;
   const settledResetKey = `${activeMobileWorkspace.id}:${props.selectedEnvironmentId ?? "all"}:${projectScopeKey ?? "all"}:${props.searchQuery.trim()}`;
   const [lastSettledResetKey, setLastSettledResetKey] = useState(settledResetKey);
   if (lastSettledResetKey !== settledResetKey) {
@@ -531,128 +484,29 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleOtherWorkspacesShelf,
     toggleProjectFolder,
   } = useThreadListShelfPreferences();
-  const {
-    views: threadViews,
-    activeView: activeThreadView,
-    isDefaultView: isDefaultThreadView,
-    isMailboxMode: isMailboxViewMode,
-    mailboxQueueDeferrals,
-    setThreadHidden: setThreadHiddenInView,
-    setThreadsHidden: setThreadsHiddenInView,
-    setThreadPinned: setThreadPinnedInView,
-    setThreadsPinned: setThreadsPinnedInView,
-  } = useMobileThreadViews();
-  const { otherWorkspaceThreadKeys, sentFromThreadKeys } = useMemo(() => {
-    const other = new Set<string>();
-    const sentFrom = new Set<string>();
-    for (const thread of props.threads) {
-      const key = scopedThreadKey(thread.environmentId, thread.id);
-      if (isThreadInOtherWorkspaces(thread)) {
-        other.add(key);
-      } else if (getRowSentFromLabel(thread, m) !== null) {
-        sentFrom.add(key);
-      }
-    }
-    return { otherWorkspaceThreadKeys: other, sentFromThreadKeys: sentFrom };
-  }, [props.threads, isThreadInOtherWorkspaces, getRowSentFromLabel, m]);
-  const handleSetThreadWorkspaceVisibility = useStableCallback(
-    (targetThread: EnvironmentThreadShell, workspaceId: T3WorkspaceProfileId, visible: boolean) => {
-      const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
-        activeWorkspaceId: activeMobileWorkspace.id,
-        targetWorkspaceId: workspaceId,
-        visible,
-      });
-      void setThreadVisibility({
-        threadRef: { environmentId: targetThread.environmentId, threadId: targetThread.id },
-        workspaceId,
-        visible,
-        ...(sentFromWorkspaceId !== null ? { sentFromWorkspaceId } : {}),
-      }).then((succeeded) => {
-        if (!succeeded) {
-          Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);
-        }
-      });
-    },
-  );
-  const handleBulkToggleWorkspaceVisibility = useStableCallback(
-    (workspaceId: T3WorkspaceProfileId, targets: ReadonlyArray<EnvironmentThreadShell>) => {
-      const plan = planBulkThreadWorkspaceVisibilityChange({
-        workspaceId,
-        items: targets.map((thread) => ({
-          item: thread,
-          visibleWorkspaceIds: getVisibleWorkspaceIds(thread),
-        })),
-      });
-      if (plan.targets.length === 0) return;
-      const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
-        activeWorkspaceId: activeMobileWorkspace.id,
-        targetWorkspaceId: workspaceId,
-        visible: plan.visible,
-      });
-      void Promise.all(
-        plan.targets.map((thread) =>
-          setThreadVisibility({
-            threadRef: { environmentId: thread.environmentId, threadId: thread.id },
-            workspaceId,
-            visible: plan.visible,
-            ...(sentFromWorkspaceId !== null ? { sentFromWorkspaceId } : {}),
-          }),
-        ),
-      ).then((results) => {
-        if (results.some((ok) => !ok)) {
-          Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);
-        }
-      });
-    },
-  );
-  const activeViewPinMode = resolveEffectivePinMode(activeThreadView);
-  const activeViewPinningEnabled = isViewPinningEnabled(activeThreadView);
-  const activeViewUsesDefaultPins = usesDefaultViewPins(activeThreadView);
-  const activeViewGroupMode = resolveEffectiveGroupMode(activeThreadView);
-  const activeViewGroupingEnabled = isViewGroupingEnabled(activeThreadView);
-  const activeViewUsesDefaultGroups = usesDefaultViewGroups(activeThreadView);
-  const pinnedThreadKeys = useMemo(
-    () => threadViewPinnedKeysSet(activeThreadView),
-    [activeThreadView],
-  );
-  const unpinnedThreadKeys = useMemo(
-    () => threadViewUnpinnedKeysSet(activeThreadView),
-    [activeThreadView],
-  );
-  const effectiveWorkingVisibility = resolveEffectiveWorkingVisibility(
-    activeThreadView,
+  // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
+  // props object, which is new on every render of Home's parent.
+  const { onSelectThread, onNewThreadInProject, onClearSearch } = props;
+  const now = useThreadListNow(props.threads);
+  const viewController = useMobileThreadListViewController({
+    workspaces: mobileWorkspacesState,
+    threads: props.threads,
+    environmentId: props.selectedEnvironmentId,
+    fallbackProjectRefs: scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs,
+    queuedThreadKeys,
+    selectedThreadKey,
+    now,
     globalWorkingShelfEnabled,
-  );
-  const workingShelfEnabled = isMailboxViewMode || effectiveWorkingVisibility !== "inline";
-  const hideWorkingShelf = effectiveWorkingVisibility === "hidden";
-  const hiddenThreadKeys = useMemo(
-    () => threadViewHiddenKeysSet(activeThreadView),
-    [activeThreadView],
-  );
-  const viewProjectRefs = useMemo(() => {
-    const keys = !isDefaultThreadView ? threadViewProjectKeysSet(activeThreadView) : null;
-    if (keys === null) return null;
-    return [...keys].flatMap((entry) => {
-      const separator = entry.indexOf(":");
-      if (separator <= 0 || separator >= entry.length - 1) return [];
-      return [
-        {
-          environmentId: EnvironmentId.make(entry.slice(0, separator)),
-          projectId: ProjectId.make(entry.slice(separator + 1)),
-        },
-      ];
-    });
-  }, [activeThreadView, isDefaultThreadView]);
-  const effectiveProjectRefs =
-    viewProjectRefs ?? (scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs);
-  const [readListedThreadGroups] = useState(createListedThreadGroupsCache);
-  const viewProjectedThreads = useMemo(
-    () => projectThreadsForViewGroups(props.threads, activeThreadView),
-    [props.threads, activeThreadView],
-  );
-  const listedThreadGroups = activeViewGroupingEnabled
-    ? readListedThreadGroups(viewProjectedThreads)
-    : [];
+    bulkActions: props.bulkActions,
+    onSettleThread: handleSettleThread,
+    onSnoozeThread: handleSnoozeThread,
+    onUnsnoozeThread: handleUnsnoozeThread,
+    onUnsettleThread: handleUnsettleThread,
+    onPinThread: handlePinThread,
+    onUnpinThread: handleUnpinThread,
+    onSelectThread,
+    onClearSearch,
+  });
   const {
     projectFolders,
     scopeByKey: folderScopeByKey,
@@ -660,14 +514,13 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleShowAll: toggleProjectFolderShowAll,
     resolveNewThreadProject,
   } = useThreadListProjectFolders({
-    enabled: boringSidebarEnabled && !isMailboxViewMode,
+    enabled: boringSidebarEnabled && !viewController.isMailboxViewMode,
     projectScopes,
     threads: props.threads,
     filterScope: scopedProjectGroup,
     collapsedKeys: collapsedProjectFolderKeys,
     selectedThreadKey,
   });
-  const now = useThreadListNow(props.threads);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const {
     providersByEnvironmentId,
@@ -699,7 +552,6 @@ export function HomeScreen(props: HomeScreenProps) {
     threads: props.threads,
     pendingTasks: props.pendingTasks,
     environmentId: props.selectedEnvironmentId,
-    projectRefs: effectiveProjectRefs,
     searchQuery: props.searchQuery,
     searchMatches: threadSearchMatchByKey,
     projectTitleByKey: searchProjectTitleByKey,
@@ -714,24 +566,7 @@ export function HomeScreen(props: HomeScreenProps) {
     now,
     pendingOrder,
     shelfPreferencesLoaded,
-    workingShelfEnabled,
     workingShelfExpanded,
-    hideWorkingShelf,
-    mailboxMode: isMailboxViewMode,
-    hiddenThreadKeys,
-    activeWorkspaceId: activeMobileWorkspace.id,
-    otherWorkspaceThreadKeys,
-    sentFromThreadKeys,
-    mailboxQueueDeferrals,
-    mailboxSnoozes: activeThreadView.mailboxSnoozes,
-    pinnedBehavior: activeThreadView.pinnedBehavior,
-    pinMode: activeViewPinMode,
-    pinnedThreadKeys,
-    unpinnedThreadKeys,
-    pinnedThreadOrder: activeThreadView.pinnedThreadKeys,
-    groupMode: activeViewGroupMode,
-    viewThreadGroups: activeThreadView.threadGroups,
-    ungroupedThreadKeys: activeThreadView.ungroupedThreadKeys,
     notSettledShelfExpanded,
     hiddenShelfExpanded,
     otherWorkspacesShelfExpanded,
@@ -740,50 +575,8 @@ export function HomeScreen(props: HomeScreenProps) {
     settledShelfExpanded,
     selectedThreadKey,
     toggledGroupKeys,
+    ...viewController.threadListViewArgs,
   });
-  // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
-  // props object, which is new on every render of Home's parent.
-  const { onSelectThread, onNewThreadInProject, onClearSearch } = props;
-  const planMobileMailboxAdvanceStable = useMobileMailboxAdvanceRegistration({
-    fallbackThreads: props.threads,
-    environmentId: props.selectedEnvironmentId,
-    fallbackProjectRefs: scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs,
-    queuedThreadKeys,
-    projectThreadForActiveWorkspace,
-    isThreadInOtherWorkspaces,
-    getRowSentFromLabel,
-    resolveMessages: m,
-    onClearSearch,
-    onSelectThread,
-  });
-  const viewSettleThread = useStableCallback(async (thread: EnvironmentThreadShell) => {
-    const key = scopedThreadKey(thread.environmentId, thread.id);
-    const advance =
-      isMailboxViewMode && key === selectedThreadKey
-        ? planMobileMailboxAdvanceStable({
-            environmentId: thread.environmentId,
-            threadId: thread.id,
-          })
-        : null;
-    const succeeded = await handleSettleThread(thread);
-    if (succeeded) advance?.();
-    return succeeded;
-  });
-  const viewSnoozeThread = useStableCallback(
-    async (thread: EnvironmentThreadShell, snoozedUntil: string) => {
-      const key = scopedThreadKey(thread.environmentId, thread.id);
-      const advance =
-        isMailboxViewMode && key === selectedThreadKey
-          ? planMobileMailboxAdvanceStable({
-              environmentId: thread.environmentId,
-              threadId: thread.id,
-            })
-          : null;
-      const succeeded = await handleSnoozeThread(thread, snoozedUntil);
-      if (succeeded) advance?.();
-      return succeeded;
-    },
-  );
   // A row listed for a message match opens the thread at that message, by
   // tap or by shortcut.
   const selectThread = (thread: EnvironmentThreadShell) => {
@@ -805,118 +598,6 @@ export function HomeScreen(props: HomeScreenProps) {
   useEffect(() => {
     onHasSelectableThreadsChange?.(hasVisibleThreads);
   }, [hasVisibleThreads, onHasSelectableThreadsChange]);
-  const viewPinThread = useStableCallback(async (thread: EnvironmentThreadShell) => {
-    if (!activeViewPinningEnabled) return false;
-    if (!activeViewUsesDefaultPins) {
-      if (thread.settledOverride === "settled") {
-        void handleUnsettleThread(thread);
-      } else if (effectiveSnoozed(thread, { now })) {
-        void handleUnsnoozeThread(thread);
-      }
-      setThreadPinnedInView(
-        activeThreadView.id,
-        scopedThreadKey(thread.environmentId, thread.id),
-        true,
-      );
-      return true;
-    }
-    return handlePinThread(thread);
-  });
-  const viewUnpinThread = useStableCallback(async (thread: EnvironmentThreadShell) => {
-    if (!activeViewPinningEnabled) return false;
-    if (!activeViewUsesDefaultPins) {
-      setThreadPinnedInView(
-        activeThreadView.id,
-        scopedThreadKey(thread.environmentId, thread.id),
-        false,
-      );
-      return true;
-    }
-    return handleUnpinThread(thread);
-  });
-  const viewBulkActions = useMemo(() => {
-    const planBatchMailboxAdvance = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
-      if (!isMailboxViewMode || selectedThreadKey === null) return null;
-      const selectedTarget = targets.find(
-        (thread) => scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey,
-      );
-      if (!selectedTarget) return null;
-      const excludeKeys = new Set(
-        targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
-      );
-      return planMobileMailboxAdvanceStable(
-        { environmentId: selectedTarget.environmentId, threadId: selectedTarget.id },
-        excludeKeys,
-      );
-    };
-    const mailboxActions = isMailboxViewMode
-      ? {
-          settleThreads: async (targets: ReadonlyArray<EnvironmentThreadShell>) => {
-            const advance = planBatchMailboxAdvance(targets);
-            const settledCount = await props.bulkActions.settleThreads(targets);
-            if (settledCount > 0) advance?.();
-            return settledCount;
-          },
-          snoozeThreads: async (
-            targets: ReadonlyArray<EnvironmentThreadShell>,
-            snoozedUntil: string,
-          ) => {
-            const advance = planBatchMailboxAdvance(targets);
-            const snoozedCount = await props.bulkActions.snoozeThreads(targets, snoozedUntil);
-            if (snoozedCount > 0) advance?.();
-            return snoozedCount;
-          },
-        }
-      : {};
-    if (activeViewUsesDefaultPins && !isMailboxViewMode) {
-      return props.bulkActions;
-    }
-    return {
-      ...props.bulkActions,
-      ...mailboxActions,
-      ...(activeViewUsesDefaultPins
-        ? {}
-        : {
-            pinThreads: async (targets: ReadonlyArray<EnvironmentThreadShell>) => {
-              if (!activeViewPinningEnabled || targets.length === 0) return 0;
-              for (const thread of targets) {
-                if (thread.settledOverride === "settled") {
-                  void handleUnsettleThread(thread);
-                } else if (effectiveSnoozed(thread, { now })) {
-                  void handleUnsnoozeThread(thread);
-                }
-              }
-              setThreadsPinnedInView(
-                activeThreadView.id,
-                targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
-                true,
-              );
-              return targets.length;
-            },
-            unpinThreads: async (targets: ReadonlyArray<EnvironmentThreadShell>) => {
-              if (!activeViewPinningEnabled || targets.length === 0) return 0;
-              setThreadsPinnedInView(
-                activeThreadView.id,
-                targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
-                false,
-              );
-              return targets.length;
-            },
-          }),
-    };
-  }, [
-    activeViewPinningEnabled,
-    activeViewUsesDefaultPins,
-    activeThreadView.id,
-    handleUnsnoozeThread,
-    handleUnsettleThread,
-    isMailboxViewMode,
-    now,
-    planMobileMailboxAdvanceStable,
-    props.bulkActions,
-    selectedThreadKey,
-    setThreadsPinnedInView,
-  ]);
   const {
     selectionMode,
     selectedThreadKeys,
@@ -934,86 +615,16 @@ export function HomeScreen(props: HomeScreenProps) {
     rowPermissionsByEnvironmentId,
     resolvedSnoozePresets,
     queuedThreadKeys,
-    actions: viewBulkActions,
-    pinningEnabled: activeViewPinningEnabled,
-    useViewLocalPins: !activeViewUsesDefaultPins,
-    isThreadPinned: (thread) =>
-      isThreadPinnedInView(
-        activeThreadView,
-        scopedThreadKey(thread.environmentId, thread.id),
-        thread.pinnedAt,
-      ),
-    isThreadHidden: (thread) =>
-      isThreadHiddenInView(activeThreadView, scopedThreadKey(thread.environmentId, thread.id)),
-    onHideThreads: (targets) => {
-      const hideKeys = targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id));
-      const selectedTarget =
-        isMailboxViewMode && selectedThreadKey !== null
-          ? targets.find(
-              (thread) => scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey,
-            )
-          : undefined;
-      const advance = selectedTarget
-        ? planMobileMailboxAdvanceStable(
-            { environmentId: selectedTarget.environmentId, threadId: selectedTarget.id },
-            new Set(hideKeys),
-          )
-        : null;
-      setThreadsHiddenInView(activeThreadView.id, hideKeys, true);
-      advance?.();
-    },
-    onUnhideThreads: (targets) => {
-      setThreadsHiddenInView(
-        activeThreadView.id,
-        targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
-        false,
-      );
-    },
-    getHideInViewEntries: (targets) =>
-      buildThreadViewHideEntries({
-        views: threadViews,
-        threadKeys: targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
-      }),
-    onToggleHideInView: (viewId, targets) => {
-      const targetView = threadViews.find((view) => view.id === viewId);
-      if (!targetView) return;
-      const plan = planBulkThreadViewHideToggle({
-        view: targetView,
-        threadKeys: targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
-      });
-      if (plan.targetKeys.length > 0) {
-        setThreadsHiddenInView(targetView.id, plan.targetKeys, plan.hidden);
-      }
-    },
-    getWorkspaceEntries: getBulkThreadWorkspaceEntries,
-    onToggleWorkspaceVisibility: handleBulkToggleWorkspaceVisibility,
+    ...viewController.selectionViewProps,
     onBeforeEnterSelection: () => openSwipeableRef.current?.close(),
   });
-  const homeBaseListItems: readonly Exclude<HomeListItem, ThreadListShelfSpacerItem>[] = (() => {
-    if (!settledShelfExpanded || threadListLayout.hiddenSettledCount <= 0) {
-      return threadListItems;
-    }
-    const showMoreItem: Exclude<HomeListItem, ThreadListShelfSpacerItem> = {
-      type: "list-show-more",
-      key: "list-show-more",
-      hiddenCount: threadListLayout.hiddenSettledCount,
-      ...(olderSettledShelf.loading
-        ? { state: "loading" as const }
-        : olderSettledFailed
-          ? { state: "failed" as const }
-          : {}),
-    };
-    const insertIndex = threadListItems.findIndex(
-      (entry) => entry.type === "list-other-workspaces-shelf" || entry.type === "list-hidden-shelf",
-    );
-    return insertIndex < 0
-      ? [...threadListItems, showMoreItem]
-      : [
-          ...threadListItems.slice(0, insertIndex),
-          showMoreItem,
-          ...threadListItems.slice(insertIndex),
-        ];
-  })();
+  const homeBaseListItems = appendOlderSettledShowMoreItem({
+    items: threadListItems,
+    settledShelfExpanded,
+    hiddenSettledCount: threadListLayout.hiddenSettledCount,
+    olderSettledLoading: olderSettledShelf.loading,
+    olderSettledFailed,
+  });
   const hasAnyThreads =
     props.threads.some((thread) => thread.archivedAt === null) ||
     props.pendingTasks.length > 0 ||
@@ -1032,7 +643,7 @@ export function HomeScreen(props: HomeScreenProps) {
         : Math.max(insets.bottom, 16, (fabTop ?? 0) + 12),
   );
   const listMounted = hasAnyThreads && (Platform.OS !== "android" || threadListItems.length > 0);
-  const shelfResetKey = `${activeMobileWorkspace.id}:${activeThreadView.id}:${props.selectedEnvironmentId ?? "all"}:${projectScopeKey ?? "all"}:${hasSearchQuery ? "search" : "browse"}`;
+  const shelfResetKey = `${activeMobileWorkspace.id}:${viewController.activeThreadView.id}:${props.selectedEnvironmentId ?? "all"}:${projectScopeKey ?? "all"}:${hasSearchQuery ? "search" : "browse"}`;
   const shelfAnchor = useThreadListShelfAnchor({
     items: homeBaseListItems,
     searching: hasSearchQuery,
@@ -1172,15 +783,9 @@ export function HomeScreen(props: HomeScreenProps) {
           heading={item.heading}
           sharedWakeLabelText={item.sharedWakeLabelText}
           {...headingPermissions}
-          canEdit={activeViewUsesDefaultGroups ? headingPermissions.canEdit : true}
-          showPin={activeViewPinningEnabled}
-          canPin={
-            activeViewPinningEnabled &&
-            (activeViewUsesDefaultPins ? headingPermissions.canPin : true)
-          }
+          {...viewController.getGroupHeaderViewProps(headingPermissions)}
           snoozePresets={resolvedSnoozePresets.get(item.heading.environmentIds[0]!)}
           snoozePresetSettings={snoozePresetsByEnvironmentId.get(item.heading.environmentIds[0]!)}
-          actions={viewBulkActions}
           onToggle={toggleThreadGroup}
           pane={sidebarSurface ? "sidebar" : "screen"}
         />
@@ -1300,15 +905,9 @@ export function HomeScreen(props: HomeScreenProps) {
         outline={item.item.outline}
         groupEnd={item.item.groupEnd}
         groupActive={item.item.groupActive}
-        canGroupThreads={
-          activeViewGroupingEnabled &&
-          (activeViewUsesDefaultGroups ? rowPermissions.canGroupThreads : true)
-        }
-        threadGroups={listedThreadGroups}
         hasQueuedMessages={item.hasQueuedMessages}
         snoozed={item.item.snoozed}
         pinned={item.item.pinned}
-        isPinnedInView={isThreadPinnedInView(activeThreadView, threadKey, thread.pinnedAt)}
         wokeAt={item.item.wokeAt}
         snoozePresetMinute={snoozePresetMinute}
         resolvedSnoozePresets={resolvedSnoozePresets.get(thread.environmentId)}
@@ -1342,7 +941,6 @@ export function HomeScreen(props: HomeScreenProps) {
         onOpenThreadPullRequests={handleOpenThreadPullRequests}
         onDeleteThread={handleDeleteThread}
         onArchiveThread={props.onArchiveThread}
-        archiveEverywhere={shouldArchiveEverywhere(thread)}
         onRenameThread={handleRenameThread}
         onRegenerateThreadTitle={handleRegenerateThreadTitle}
         titleRegenerationSupported={titleRegenerationEnvironmentIds.has(thread.environmentId)}
@@ -1351,49 +949,15 @@ export function HomeScreen(props: HomeScreenProps) {
         canShareWithGuest={rowPermissions.canShareWithGuest}
         canMoveThreads={rowPermissions.canMoveThreads}
         settlementSupported={settlementEnvironmentIds.has(thread.environmentId)}
-        onSettleThread={viewSettleThread}
         snoozeSupported={snoozeEnvironmentIds.has(thread.environmentId)}
         snoozePresets={snoozePresetsByEnvironmentId.get(thread.environmentId)}
-        pinningSupported={
-          activeViewPinningEnabled &&
-          (activeViewUsesDefaultPins ? pinningEnvironmentIds.has(thread.environmentId) : true)
-        }
         autoSettleOptOutSupported={autoSettleOptOutEnvironmentIds.has(thread.environmentId)}
         reorderSupported={item.reorderSupported}
         canMoveUp={item.canMoveUp}
         canMoveDown={item.canMoveDown}
-        onSnoozeThread={viewSnoozeThread}
         onUnsnoozeThread={handleUnsnoozeThread}
         onUnsettleThread={handleUnsettleThread}
-        onPinThread={viewPinThread}
-        onUnpinThread={viewUnpinThread}
-        isHiddenInView={isThreadHiddenInView(activeThreadView, threadKey)}
-        onToggleHideFromView={(targetThread, hidden) => {
-          const targetKey = scopedThreadKey(targetThread.environmentId, targetThread.id);
-          const advance =
-            hidden && isMailboxViewMode && targetKey === selectedThreadKey
-              ? planMobileMailboxAdvanceStable({
-                  environmentId: targetThread.environmentId,
-                  threadId: targetThread.id,
-                })
-              : null;
-          setThreadHiddenInView(activeThreadView.id, targetKey, hidden);
-          advance?.();
-        }}
-        hideInViewEntries={buildThreadViewHideEntries({
-          views: threadViews,
-          threadKeys: [threadKey],
-        })}
-        onToggleHideInView={(targetThread, viewId, hidden) => {
-          setThreadHiddenInView(
-            viewId,
-            scopedThreadKey(targetThread.environmentId, targetThread.id),
-            hidden,
-          );
-        }}
-        workspaceEntries={getThreadWorkspaceEntries(thread)}
-        onSetThreadWorkspaceVisibility={handleSetThreadWorkspaceVisibility}
-        sentFromLabel={getRowSentFromLabel(thread, m)}
+        {...viewController.getRowViewProps(thread, rowPermissions, pinningEnvironmentIds)}
         onSetThreadAutoSettle={handleSetThreadAutoSettle}
         onMoveThread={handleMoveThread}
         onSwipeableClose={handleSwipeableClose}
@@ -1407,11 +971,7 @@ export function HomeScreen(props: HomeScreenProps) {
 
   // extraData changes invalidate every visible row; keep reorder support on items and the snooze minute in rows to limit updates.
   const extraData = {
-    activeThreadView,
-    mobileWorkspaces,
-    activeMobileWorkspace,
-    workspaceStatesByEnvironment,
-    listedThreadGroups,
+    ...viewController.extraData,
     snoozeMenuLocale,
     activeNewTask,
     projectByKey,

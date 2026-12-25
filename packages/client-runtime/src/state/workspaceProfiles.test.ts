@@ -43,7 +43,6 @@ import {
   createWorkspaceProfileEnvironmentAtoms,
   createWorkspaceProfilesConvergenceController,
   formatSentFromWorkspaceLabel,
-  isStaleSettledThread,
   isSubthreadWithoutWorkspaceAffinity,
   isThreadSeenByWorkspace,
   isThreadVisibleInWorkspace,
@@ -61,7 +60,6 @@ import {
   resolveThreadVisibleWorkspaceIds,
   resolveThreadWorkspacePlacement,
   resolveWorkspaceAffinityOwner,
-  resolveWorkspaceAffinityThreadId,
   shouldLabelArchiveEverywhere,
   updateWorkspaceProfileInSettings,
   validateWorkspaceProfileName,
@@ -373,45 +371,6 @@ describe("workspaceProfiles client-runtime state", () => {
     );
     expect(activeWork.id).toBe("work");
     expect(activeWork.threadViews.map((v) => v.id)).toEqual(["view-work", "view-work-2"]);
-  });
-
-  it("identifies stale settled threads older than 1 week since last interaction", () => {
-    const nowMs = Date.parse("2026-04-20T00:00:00.000Z");
-    const eightDaysAgo = "2026-04-12T00:00:00.000Z";
-    const threeDaysAgo = "2026-04-17T00:00:00.000Z";
-
-    expect(
-      isStaleSettledThread(
-        {
-          settledOverride: "settled",
-          latestRun: { completedAt: eightDaysAgo },
-          updatedAt: threeDaysAgo,
-        },
-        nowMs,
-      ),
-    ).toBe(true);
-
-    expect(
-      isStaleSettledThread(
-        {
-          settledOverride: "settled",
-          latestRun: { completedAt: threeDaysAgo },
-          updatedAt: eightDaysAgo,
-        },
-        nowMs,
-      ),
-    ).toBe(false);
-
-    expect(
-      isStaleSettledThread(
-        {
-          settledOverride: null,
-          latestRun: { completedAt: eightDaysAgo },
-          updatedAt: eightDaysAgo,
-        },
-        nowMs,
-      ),
-    ).toBe(false);
   });
 
   it("applies workspace thread state stream events including snapshot, upsert, thread.states.replaced, and deletions", () => {
@@ -1389,7 +1348,6 @@ describe("workspaceProfiles client-runtime state", () => {
         },
       ],
     ]);
-    const lookup = (id: ThreadId) => nodes.get(id);
     const findThread = ({ threadId }: { readonly threadId: ThreadId }) => nodes.get(threadId);
 
     // Top-level and normal user forks own their own workspace affinity.
@@ -1426,18 +1384,26 @@ describe("workspaceProfiles client-runtime state", () => {
     });
 
     // Subagent of a user fork inherits the user fork (nearest listed ancestor), NOT grandparent root.
-    expect(resolveWorkspaceAffinityThreadId(nodes.get(FORK_SUB)!, lookup)).toBe(USER_FORK);
+    expect(resolveWorkspaceAffinityOwner(nodes.get(FORK_SUB)!, { findThread }).threadId).toBe(
+      USER_FORK,
+    );
 
     // Deep link with unloaded intermediate subagent falls back to rootThreadId.
-    const withoutIntermediate = (id: ThreadId) => (id === SUB_1 ? undefined : nodes.get(id));
-    expect(resolveWorkspaceAffinityThreadId(nodes.get(SUB_2)!, withoutIntermediate)).toBe(ROOT);
+    const withoutIntermediate = ({ threadId }: { readonly threadId: ThreadId }) =>
+      threadId === SUB_1 ? undefined : nodes.get(threadId);
+    expect(
+      resolveWorkspaceAffinityOwner(nodes.get(SUB_2)!, { findThread: withoutIntermediate })
+        .threadId,
+    ).toBe(ROOT);
 
     // Unloaded listed user fork that has workspace state rows keeps fork affinity instead of jumping to root.
-    const withoutFork = (id: ThreadId) => (id === USER_FORK ? undefined : nodes.get(id));
+    const withoutFork = ({ threadId }: { readonly threadId: ThreadId }) =>
+      threadId === USER_FORK ? undefined : nodes.get(threadId);
     expect(
-      resolveWorkspaceAffinityThreadId(nodes.get(FORK_SUB)!, withoutFork, {
-        hasStatesForThread: (id) => id === USER_FORK,
-      }),
+      resolveWorkspaceAffinityOwner(nodes.get(FORK_SUB)!, {
+        findThread: withoutFork,
+        hasStatesForThread: ({ threadId }) => threadId === USER_FORK,
+      }).threadId,
     ).toBe(USER_FORK);
 
     // Cycle guard terminates safely without hanging.

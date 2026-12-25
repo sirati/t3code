@@ -3,6 +3,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   postboxDeliveryModeLabel,
   postboxStatusLabel,
+  resolvePostboxDisplayParts,
 } from "@t3tools/client-runtime/state/postbox";
 import {
   type EnvironmentId,
@@ -39,9 +40,6 @@ import { Button } from "../ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty";
 import { ScrollArea } from "../ui/scroll-area";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-
-const selectShellTitle = (shell: { readonly title: string } | null) =>
-  shell === null ? null : shell.title.trim();
 
 function statusBadgeClassName(status: PostboxMessageStatus): string {
   switch (status) {
@@ -91,8 +89,12 @@ function PostboxFeedItemCard({
   const [detailsExpanded, setDetailsExpanded] = useState(false);
   const senderRef =
     item.fromThreadId === null ? null : scopeThreadRef(environmentId, item.fromThreadId);
-  const senderShellTitle = useQuietThreadShellSelector(senderRef, selectShellTitle);
-  const senderLabel = senderShellTitle || item.senderTitle;
+  const senderShellTitle = useQuietThreadShellSelector(senderRef, (shell) => shell?.title ?? null);
+  const { senderLabel, sentToAgentText } = resolvePostboxDisplayParts({
+    senderShellTitle,
+    fallbackSenderLabel: item.senderTitle,
+    item,
+  });
 
   return (
     <article
@@ -238,18 +240,18 @@ function PostboxFeedItemCard({
               ) : null}
             </div>
 
-            {item.forwardedBody || item.compactSummary || item.replyToSenderText ? (
+            {sentToAgentText || item.replyToSenderText ? (
               <div className="flex flex-col gap-1.5">
-                {item.forwardedBody || item.compactSummary ? (
+                {sentToAgentText ? (
                   <div>
                     <span className="text-2xs font-semibold uppercase tracking-wide text-muted-foreground">
                       <T>Sent to agent</T>
                     </span>
                     <p
                       className="mt-0.5 whitespace-pre-wrap break-words rounded-md border border-border/60 bg-background/80 p-2 text-xs text-foreground/90"
-                      dir={markdownProseDirection(item.forwardedBody ?? item.compactSummary ?? "")}
+                      dir={markdownProseDirection(sentToAgentText)}
                     >
-                      {item.forwardedBody ?? item.compactSummary}
+                      {sentToAgentText}
                     </p>
                   </div>
                 ) : null}

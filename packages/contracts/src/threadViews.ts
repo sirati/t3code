@@ -47,12 +47,7 @@ export const ThreadViewWorkingVisibility = Schema.Literals([
 ]);
 export type ThreadViewWorkingVisibility = typeof ThreadViewWorkingVisibility.Type;
 
-/**
- * How pinned threads behave when a view separates or hides working threads:
- * - "top": pinned threads always stay in the Pinned section even while working (vanilla behavior).
- * - "follow-working": pinned threads move with working threads while running and return to Pinned once done / waiting for user.
- * - "ignore": ignore pins in this view so the mailbox queue / ordering stays strictly ordered by status.
- */
+/** Pin placement when working threads are separated: `"top"`, `"follow-working"`, or `"ignore"`. */
 export const ThreadViewPinnedBehavior = Schema.Literals(["top", "follow-working", "ignore"]);
 export type ThreadViewPinnedBehavior = typeof ThreadViewPinnedBehavior.Type;
 
@@ -148,11 +143,7 @@ export type ThreadView = typeof ThreadView.Type;
 export const ThreadViews = Schema.Array(ThreadView).check(Schema.isMaxLength(MAX_THREAD_VIEWS));
 export type ThreadViews = typeof ThreadViews.Type;
 
-/**
- * Global mailbox queue deferral created by pressing Enter on an empty composer in mailbox mode.
- * When `requeuedWhileWorking` is true, it also keeps a working thread in the unread mail queue
- * with an anchor to the last user message until cleared on send or explicit mark-read.
- */
+/** Mailbox deferral from empty-Enter (`requeuedWhileWorking` keeps a working thread queued with an anchor). */
 export const MailboxQueueDeferral = Schema.Struct({
   /** Canonical `${environmentId}:${threadId}` key. */
   threadKey: ScopedKeyEntry,
@@ -197,10 +188,6 @@ export const DEFAULT_THREAD_VIEW: ThreadView = {
   mailboxSnoozes: [],
 };
 
-export function isDefaultThreadViewId(id: string | null | undefined): boolean {
-  return id === undefined || id === null || id === DEFAULT_THREAD_VIEW_ID;
-}
-
 function dedupeStrings(values: ReadonlyArray<string>, max: number): ReadonlyArray<string> {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -244,11 +231,7 @@ function dedupeThreadViewMailboxSnoozes(
   return values.length > max ? values.slice(-max) : values;
 }
 
-/**
- * Normalizes persisted thread views: deduplicates ids/keys, keeps the Default view vanilla except
- * for optional `hiddenThreadKeys` (omitting the default entry when it has no hidden threads), and
- * enforces list bounds and mutual consistency between overrides and sticky exclusions.
- */
+/** Deduplicates views/keys, strips non-hidden overrides on Default, and enforces caps/consistency. */
 export function normalizeThreadViews(views: ReadonlyArray<ThreadView>): ReadonlyArray<ThreadView> {
   const seen = new Set<string>();
   const out: ThreadView[] = [];

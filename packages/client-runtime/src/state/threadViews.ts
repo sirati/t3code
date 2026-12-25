@@ -1,12 +1,14 @@
 import {
   DEFAULT_THREAD_VIEW,
   DEFAULT_THREAD_VIEW_ID,
+  EnvironmentId,
   isListedThreadLineage,
   isThreadUrgentInMailbox,
   MAILBOX_REMINDER_SNIPPET_MAX_LENGTH,
   MAILBOX_VIEW_SNOOZE_DURATION_MS,
   MAX_THREAD_VIEWS,
   prioritizeUrgentMailboxThreads,
+  ProjectId,
   THREAD_VIEW_NAME_MAX_LENGTH,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
@@ -29,6 +31,7 @@ import { mSource, msg, type M } from "gt-i18n";
 
 import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
+import { subjectEnvironmentIdsFromThreadKeys } from "./optimisticSyncedSettings.ts";
 import type { InboxThreadInput } from "./threadInbox.ts";
 import { hasUnseenRunFailure, threadWokeAt } from "./threadSettled.ts";
 import { toSortableTimestamp } from "./threadSort.ts";
@@ -178,11 +181,7 @@ export function usesDefaultViewPins(view: ThreadView): boolean {
   return resolveEffectivePinMode(view) === "same_as_default";
 }
 
-/**
- * Returns `null` when a view uses global Default view pins (`DEFAULT_THREAD_VIEW_ID` or
- * `pinMode: "same_as_default"`), an empty set when `pinMode: "disabled"`, or the view's own
- * `pinnedThreadKeys` set for `separate` / `inherit` views.
- */
+/** Returns null for default pins, empty set when disabled, or the view's `pinnedThreadKeys`. */
 export function threadViewPinnedKeysSet(view: ThreadView): ReadonlySet<string> | null {
   const mode = resolveEffectivePinMode(view);
   if (mode === "same_as_default") return null;
@@ -750,11 +749,7 @@ interface MailboxUserMessageRecordLike {
   readonly senderThreadId?: unknown;
 }
 
-/**
- * Resolves the last user message on a thread for anchoring a working-requeue reminder.
- * Prefers user-authored messages (`senderThreadId === undefined`) over delegated/system turns,
- * checking optimistic sends first so requeuing right after sending still captures it.
- */
+/** Resolves the last user message to anchor a working-requeue reminder (optimistic sends first). */
 export function findLastUserMessageAnchor(input: {
   readonly optimisticUserMessages?:
     | ReadonlyArray<Pick<MailboxUserMessageRecordLike, "id" | "text">>
@@ -852,13 +847,7 @@ export function findMailboxWorkingRequeueReminder(
   return entry?.requeuedWhileWorking === true ? entry : null;
 }
 
-/**
- * Whether a non-working, non-snoozed, non-settled, non-hidden thread belongs in the unread /
- * waiting-for-user mail queue of a mailbox view.
- *
- * A thread explicitly requeued while working (`deferral.requeuedWhileWorking`) always belongs
- * in the mail queue until the user sends a new message or explicitly marks it read.
- */
+/** Whether a thread belongs in the mailbox unread/waiting queue (`requeuedWhileWorking` forces inclusion). */
 export function isThreadInMailQueue(
   thread: MailQueueThread,
   options: {
@@ -909,11 +898,7 @@ function hasMailboxTopPriorityRequest(thread: MailboxQueueSortableThread): boole
   );
 }
 
-/**
- * A deferral remains active until a newer completion, attention request, or snooze wake occurs
- * after the thread was deferred. A working-requeue deferral (`requeuedWhileWorking: true`) stays
- * active across the in-flight run's completion until cleared on send or explicit mark-read.
- */
+/** Active until a newer completion, request, or snooze wake (`requeuedWhileWorking` persists until cleared). */
 export function isMailboxDeferralActive(
   thread: Pick<
     MailQueueThread,
@@ -1134,11 +1119,7 @@ export type MailboxQueueSortableThread = InboxThreadInput &
     readonly updatedAt?: string | undefined;
   };
 
-/**
- * Resolves the FIFO queue-entry timestamp (epoch ms) for a thread in a mailbox queue.
- * Uses the event that brought the thread into the queue (completion, failure, attention request,
- * snooze wake, unsettle) or its active deferral timestamp (`deferredAt`) when requeued via empty Enter.
- */
+/** FIFO queue-entry timestamp (epoch ms) from the triggering completion, request, wake, or deferral. */
 export function resolveMailboxQueueEntryTimestampMs<T extends MailboxQueueSortableThread>(
   thread: T,
   options: {
@@ -1259,12 +1240,7 @@ export function resolveMailboxQueueEntryTimestampMs<T extends MailboxQueueSortab
   return entryMs;
 }
 
-/**
- * Orders mailbox queue threads with pending secret, user input, and approval threads at the top
- * (FIFO within that priority tier; explicitly deferred threads drop out of the top tier to the
- * back via `deferredAt`), followed by done/unread/requeued threads in strict FIFO order, and with
- * urgent user-message threads prioritized strictly above everything else.
- */
+/** Orders mailbox threads: urgent first, then un-deferred secret/input/approval FIFO, then unread FIFO. */
 export function sortMailboxQueueThreads<T extends MailboxQueueSortableThread>(
   threads: readonly T[],
   deferrals: ReadonlyArray<MailboxQueueDeferral> | undefined,
@@ -1350,11 +1326,7 @@ export function collectMailboxQueueThreads<T extends MailQueueThread>(input: {
   return queue;
 }
 
-/**
- * Collects mailbox auto-advance candidates starting from the top (index 0) of the queue,
- * excluding `currentThreadKey` and `excludeKeys`, followed by `mailboxSnoozedThreads` that
- * auto-return when the active queue empties.
- */
+/** Collects auto-advance candidates from queue top, excluding current/`excludeKeys`, then snoozed fallbacks. */
 export function collectMailboxAdvanceCandidates<T extends MailQueueThread>(input: {
   readonly pinnedThreads: ReadonlyArray<T>;
   readonly activeThreads: ReadonlyArray<T>;
@@ -1411,4 +1383,217 @@ export function resolveNextMailboxThread<
     return thread;
   }
   return null;
+}
+
+export interface ThreadViewsPatch {
+  readonly threadViews?: ReadonlyArray<ThreadView> | undefined;
+  readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+}
+
+/** Shared Web and Mobile action bundle returned by `useThreadViews` / `useMobileThreadViews`. */
+export function createThreadViewActions(input: {
+  readonly persistedViews: ReadonlyArray<ThreadView>;
+  readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
+  readonly activeThreadViewId: string | null | undefined;
+  readonly persistPatch: (
+    patch: ThreadViewsPatch,
+    options?: { readonly subjectEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined },
+  ) => boolean;
+  readonly onSelectView: (viewId: string) => void;
+  readonly onRemoveActiveView?: ((applied: boolean) => void) | undefined;
+}) {
+  const { persistedViews, mailboxQueueDeferrals, persistPatch } = input;
+  const views = resolveThreadViews(persistedViews);
+  const activeView = resolveActiveThreadView(persistedViews, input.activeThreadViewId);
+
+  const persistViews = (
+    nextViews: ReadonlyArray<ThreadView>,
+    subjectEnvironmentIds?: ReadonlyArray<EnvironmentId>,
+  ): boolean =>
+    persistPatch(
+      { threadViews: nextViews },
+      subjectEnvironmentIds && subjectEnvironmentIds.length > 0
+        ? { subjectEnvironmentIds }
+        : undefined,
+    );
+
+  return {
+    views,
+    activeView,
+    activeViewId: activeView.id,
+    isDefaultView: activeView.id === DEFAULT_THREAD_VIEW_ID,
+    isMailboxMode: activeView.mode === "mailbox",
+    mailboxQueueDeferrals,
+    selectView: (viewId: string) => {
+      input.onSelectView(viewId);
+    },
+    saveView: (view: ThreadView) => persistViews(upsertThreadView(persistedViews, view)),
+    removeView: (viewId: string) => {
+      if (viewId === DEFAULT_THREAD_VIEW_ID) return false;
+      const applied = persistViews(deleteThreadView(persistedViews, viewId));
+      if (activeView.id === viewId) {
+        if (input.onRemoveActiveView) {
+          input.onRemoveActiveView(applied);
+        } else {
+          input.onSelectView(DEFAULT_THREAD_VIEW_ID);
+        }
+      }
+      return applied;
+    },
+    setThreadHidden: (viewId: string, threadKey: string, hidden: boolean) => {
+      const next = setThreadHiddenInView(persistedViews, viewId, threadKey, hidden);
+      if (next === persistedViews) return false;
+      return persistViews(next, subjectEnvironmentIdsFromThreadKeys([threadKey]));
+    },
+    setThreadsHidden: (viewId: string, threadKeys: ReadonlyArray<string>, hidden: boolean) => {
+      const next = setThreadsHiddenInView(persistedViews, viewId, threadKeys, hidden);
+      if (next === persistedViews) return false;
+      return persistViews(next, subjectEnvironmentIdsFromThreadKeys(threadKeys));
+    },
+    setThreadPinned: (viewId: string, threadKey: string, pinned: boolean) => {
+      const next = setThreadPinnedInView(persistedViews, viewId, threadKey, pinned);
+      if (next === persistedViews) return false;
+      return persistViews(next, subjectEnvironmentIdsFromThreadKeys([threadKey]));
+    },
+    setThreadsPinned: (viewId: string, threadKeys: ReadonlyArray<string>, pinned: boolean) => {
+      const next = setThreadsPinnedInView(persistedViews, viewId, threadKeys, pinned);
+      if (next === persistedViews) return false;
+      return persistViews(next, subjectEnvironmentIdsFromThreadKeys(threadKeys));
+    },
+    reorderViewPinnedThreads: (viewId: string, orderedPinnedKeys: ReadonlyArray<string>) => {
+      const next = reorderPinnedThreadsInView(persistedViews, viewId, orderedPinnedKeys);
+      if (next === persistedViews) return false;
+      return persistViews(next, subjectEnvironmentIdsFromThreadKeys(orderedPinnedKeys));
+    },
+    setThreadGroups: (viewId: string, changes: ReadonlyArray<ThreadViewGroupChange>) => {
+      const next = setThreadGroupsInView(persistedViews, viewId, changes);
+      if (next === persistedViews) return false;
+      return persistViews(
+        next,
+        subjectEnvironmentIdsFromThreadKeys(changes.map((change) => change.threadKey)),
+      );
+    },
+    editThreadGroup: (
+      viewId: string,
+      groupId: string,
+      nextGroup: ThreadGroup | null,
+      loadedThreads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">>,
+    ) => {
+      const next = editThreadGroupInView(persistedViews, viewId, groupId, nextGroup, loadedThreads);
+      if (next === persistedViews) return false;
+      return persistViews(next);
+    },
+    deferThreadInMailbox: (
+      thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
+      deferredAt?: string,
+      options?: DeferMailboxThreadOptions,
+    ) => {
+      const nextDeferrals = deferMailboxThread(
+        mailboxQueueDeferrals,
+        thread,
+        deferredAt ?? DateTime.formatIso(DateTime.nowUnsafe()),
+        options,
+      );
+      const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
+      return persistPatch(
+        {
+          mailboxQueueDeferrals: nextDeferrals,
+          ...(nextViews !== persistedViews ? { threadViews: nextViews } : {}),
+        },
+        { subjectEnvironmentIds: [thread.environmentId] },
+      );
+    },
+    snoozeThreadInMailbox: (
+      viewId: string,
+      thread: Pick<MailQueueThread, "environmentId" | "id" | "latestRun">,
+      snoozedAt?: string,
+      durationMs?: number,
+    ) => {
+      const next = snoozeThreadInMailboxView(
+        persistedViews,
+        viewId,
+        thread,
+        snoozedAt ?? DateTime.formatIso(DateTime.nowUnsafe()),
+        durationMs,
+      );
+      if (next === persistedViews) return false;
+      return persistViews(next, [thread.environmentId]);
+    },
+    clearThreadDeferral: (threadKey: string) => {
+      const nextDeferrals = clearMailboxDeferral(mailboxQueueDeferrals, threadKey);
+      const nextViews = clearMailboxViewSnooze(persistedViews, threadKey);
+      if (nextDeferrals === mailboxQueueDeferrals && nextViews === persistedViews) return false;
+      return persistPatch(
+        {
+          ...(nextDeferrals !== mailboxQueueDeferrals
+            ? { mailboxQueueDeferrals: nextDeferrals }
+            : {}),
+          ...(nextViews !== persistedViews ? { threadViews: nextViews } : {}),
+        },
+        { subjectEnvironmentIds: subjectEnvironmentIdsFromThreadKeys([threadKey]) },
+      );
+    },
+  };
+}
+
+export interface ThreadViewListCapabilities {
+  readonly pinMode: ThreadViewPinMode;
+  readonly pinningEnabled: boolean;
+  readonly usesDefaultPins: boolean;
+  readonly groupMode: ThreadViewGroupMode;
+  readonly groupingEnabled: boolean;
+  readonly usesDefaultGroups: boolean;
+  readonly pinnedThreadKeys: ReadonlySet<string> | null;
+  readonly unpinnedThreadKeys: ReadonlySet<string>;
+  readonly hiddenThreadKeys: ReadonlySet<string>;
+  readonly effectiveWorkingVisibility: "shelf" | "inline" | "hidden";
+  readonly workingShelfEnabled: boolean;
+  readonly hideWorkingShelf: boolean;
+  readonly viewProjectRefs: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+  }> | null;
+}
+
+/** Pure derivation of view-scoped pin/group/working-shelf/project-filter flags for thread lists. */
+export function deriveThreadViewListCapabilities(
+  activeView: ThreadView,
+  globalWorkingShelfEnabled: boolean,
+): ThreadViewListCapabilities {
+  const isDefaultView = activeView.id === DEFAULT_THREAD_VIEW_ID;
+  const isMailboxMode = activeView.mode === "mailbox";
+  const effectiveWorkingVisibility = resolveEffectiveWorkingVisibility(
+    activeView,
+    globalWorkingShelfEnabled,
+  );
+  const projectKeys = !isDefaultView ? threadViewProjectKeysSet(activeView) : null;
+  const viewProjectRefs =
+    projectKeys === null
+      ? null
+      : [...projectKeys].flatMap((entry) => {
+          const separator = entry.indexOf(":");
+          if (separator <= 0 || separator >= entry.length - 1) return [];
+          return [
+            {
+              environmentId: EnvironmentId.make(entry.slice(0, separator)),
+              projectId: ProjectId.make(entry.slice(separator + 1)),
+            },
+          ];
+        });
+  return {
+    pinMode: resolveEffectivePinMode(activeView),
+    pinningEnabled: isViewPinningEnabled(activeView),
+    usesDefaultPins: usesDefaultViewPins(activeView),
+    groupMode: resolveEffectiveGroupMode(activeView),
+    groupingEnabled: isViewGroupingEnabled(activeView),
+    usesDefaultGroups: usesDefaultViewGroups(activeView),
+    pinnedThreadKeys: threadViewPinnedKeysSet(activeView),
+    unpinnedThreadKeys: threadViewUnpinnedKeysSet(activeView),
+    hiddenThreadKeys: threadViewHiddenKeysSet(activeView),
+    effectiveWorkingVisibility,
+    workingShelfEnabled: isMailboxMode || effectiveWorkingVisibility !== "inline",
+    hideWorkingShelf: effectiveWorkingVisibility === "hidden",
+    viewProjectRefs,
+  };
 }

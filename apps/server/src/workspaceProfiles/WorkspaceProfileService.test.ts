@@ -619,7 +619,7 @@ describe("WorkspaceProfileService (SQLite)", () => {
         assert.isNull(projWork.group);
 
         // Vanilla archive list includes Work's active thread so vanilla archive and search still find it.
-        const vanillaArchivedIds = yield* service.listArchivedThreadIdsForDefaultWorkspace();
+        const vanillaArchivedIds = yield* service.listArchivedThreadIdsForWorkspace();
         assert.include(vanillaArchivedIds, tWork);
         assert.notInclude(vanillaArchivedIds, tDefault);
 
@@ -1121,7 +1121,7 @@ describe("WorkspaceProfileService (SQLite)", () => {
         ]);
         assert.isNull(vanillaProjected.find((t) => t.id === tDefault)?.archivedAt);
         assert.isNull(vanillaProjected.find((t) => t.id === tWork)?.archivedAt);
-        assert.deepStrictEqual(yield* service.listArchivedThreadIdsForDefaultWorkspace(), []);
+        assert.deepStrictEqual(yield* service.listArchivedThreadIdsForWorkspace(), []);
 
         // Settling from Everything settles across ALL workspaces globally.
         const settledCommands: OrchestrationV2Command[] = [];
@@ -1487,7 +1487,8 @@ describe("WorkspaceProfileService (SQLite)", () => {
         yield* service.recordThreadCreated({ threadId: t1, workspaceProfileId: "default" });
 
         // Normal creation does not set sentFromWorkspaceId.
-        const initialRows = (yield* service.listThreadStatesForThreads([t1])).get(t1) ?? [];
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+        const initialRows = yield* store.listByThreadId(t1);
         assert.isNull(initialRows[0]?.sentFromWorkspaceId);
 
         // Activating without sentFromWorkspaceId or self-sending never stamps sentFromWorkspaceId.
@@ -1537,7 +1538,7 @@ describe("WorkspaceProfileService (SQLite)", () => {
           },
           () => Effect.succeed({ sequence: 2, replayed: false }),
         );
-        const afterOtherVisits = (yield* service.listThreadStatesForThreads([t1])).get(t1) ?? [];
+        const afterOtherVisits = yield* store.listByThreadId(t1);
         assert.strictEqual(
           afterOtherVisits.find((entry) => entry.workspaceId === work.workspace.id)
             ?.sentFromWorkspaceId,
@@ -1556,7 +1557,7 @@ describe("WorkspaceProfileService (SQLite)", () => {
           },
           () => Effect.succeed({ sequence: 3, replayed: false }),
         );
-        const afterRecipientVisit = (yield* service.listThreadStatesForThreads([t1])).get(t1) ?? [];
+        const afterRecipientVisit = yield* store.listByThreadId(t1);
         assert.isNull(
           afterRecipientVisit.find((entry) => entry.workspaceId === work.workspace.id)
             ?.sentFromWorkspaceId,

@@ -7,18 +7,18 @@ import {
   IsoDateTime,
   type T3WorkspaceProfile,
 } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
-
 import {
   CLIENT_WORKSPACE_FALLBACK_MENU_ID,
-  clientDeviceSymbol,
+  canDeleteWorkspaceProfile,
   collectDefaultWorkspaceIds,
-  isWorkspaceProfileDeletable,
   resolveClientWorkspaceMenuSelection,
   resolveClientWorkspaceSelection,
   resolveWorkspaceRenameSubmission,
   workspaceNameValidationMessage,
-} from "./settings-workspaces.logic";
+} from "@t3tools/client-runtime/state/workspace-profiles";
+import { describe, expect, it } from "vite-plus/test";
+
+import { clientDeviceSymbol } from "./settings-workspaces.logic";
 
 const SETTINGS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const MOBILE_SRC_DIR = NodePath.resolve(SETTINGS_DIR, "../..");
@@ -92,7 +92,7 @@ describe("settings-workspaces.logic", () => {
       { defaultWorkspaceId: "default" },
     ]);
     expect(
-      isWorkspaceProfileDeletable({
+      canDeleteWorkspaceProfile({
         workspaceId: "default",
         workspaces: [DEFAULT_WORKSPACE_PROFILE],
         defaultWorkspaceIds: defaultIdsSingle,
@@ -113,21 +113,21 @@ describe("settings-workspaces.logic", () => {
     const allWorkspaces = [DEFAULT_WORKSPACE_PROFILE, WORK_PROFILE, PERSONAL_PROFILE];
 
     expect(
-      isWorkspaceProfileDeletable({
+      canDeleteWorkspaceProfile({
         workspaceId: "default",
         workspaces: allWorkspaces,
         defaultWorkspaceIds: protectedDefaults,
       }),
     ).toBe(false);
     expect(
-      isWorkspaceProfileDeletable({
+      canDeleteWorkspaceProfile({
         workspaceId: "work",
         workspaces: allWorkspaces,
         defaultWorkspaceIds: protectedDefaults,
       }),
     ).toBe(false);
     expect(
-      isWorkspaceProfileDeletable({
+      canDeleteWorkspaceProfile({
         workspaceId: "personal",
         workspaces: allWorkspaces,
         defaultWorkspaceIds: protectedDefaults,

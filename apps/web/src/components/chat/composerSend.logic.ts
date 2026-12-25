@@ -1,4 +1,5 @@
 import type { EnvironmentId, ThreadContextRecord } from "@t3tools/contracts";
+import { shouldAdvanceMailboxOnSend } from "@t3tools/client-runtime/state/composer-dispatch";
 import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
 import { collectInlineContextIds } from "@t3tools/client-runtime/composer-editor/inline-context-references";
@@ -148,5 +149,9 @@ export function shouldAdvanceWebMailboxOnSend(input: {
   readonly isMailboxMode: boolean;
   readonly stayInThread?: boolean | undefined;
 }): boolean {
-  return !input.isLocalDraftThread && input.isMailboxMode && input.stayInThread !== true;
+  return shouldAdvanceMailboxOnSend({
+    draftMode: input.isLocalDraftThread,
+    isMailboxMode: input.isMailboxMode,
+    stayInThread: input.stayInThread,
+  });
 }

@@ -1,16 +1,11 @@
-import {
-  createOptimisticSyncedSettingsOverlay,
-  resolveOptimisticSyncedValue,
-} from "@t3tools/client-runtime/state/optimistic-synced-settings";
 import { parseSyncedSettingTimestampMs } from "@t3tools/client-runtime/state/synced-setting-convergence";
 import {
-  createThreadViewsSyncController,
-  createThreadViewsSyncEnvironmentsAtom,
+  createThreadViewsSyncRuntime,
   EMPTY_MAILBOX_QUEUE_DEFERRALS,
   EMPTY_THREAD_VIEWS,
-  resolveConvergedThreadViewsState,
   sameData,
   type ThreadViewsSyncLocalFallback,
+  type ThreadViewsSyncLocalSlices,
 } from "@t3tools/client-runtime/state/thread-views-sync";
 import type {
   EnvironmentId,
@@ -102,31 +97,11 @@ export function createMobileThreadViewsSyncRuntime(input: {
   ) => Promise<boolean> | void;
   readonly shouldSuspendConvergence?: () => boolean;
 }) {
-  const { registry, preferencesAtom, savePreferences, sendUpdateSettings } = input;
-  const controller = createThreadViewsSyncController();
-  const viewsOverlay = createOptimisticSyncedSettingsOverlay<ReadonlyArray<ThreadView>>({
-    registry,
-    connectionStateAtom: input.connectionStateAtom,
-    label: "mobile:thread-views:optimistic-views",
-  });
-  const deferralsOverlay = createOptimisticSyncedSettingsOverlay<
-    ReadonlyArray<MailboxQueueDeferral>
-  >({
-    registry,
-    connectionStateAtom: input.connectionStateAtom,
-    label: "mobile:thread-views:optimistic-deferrals",
-  });
+  const { registry, preferencesAtom, savePreferences } = input;
   const optimisticLocalAtom = Atom.make<OptimisticLocalSlices | null>(null).pipe(
     Atom.keepAlive,
     Atom.withLabel("mobile:thread-views:optimistic-local"),
   );
-
-  const syncEnvironmentsAtom = createThreadViewsSyncEnvironmentsAtom({
-    serverConfigsAtom: input.serverConfigsAtom,
-    connectionStateAtom: input.connectionStateAtom,
-    canWriteSettingsAtom: input.canWriteSettingsAtom,
-    label: "mobile:thread-views:sync-environments",
-  });
 
   const localFallbackAtom = Atom.make((get): ThreadViewsSyncLocalFallback => {
     const preferencesResult = get(preferencesAtom);
@@ -134,48 +109,16 @@ export function createMobileThreadViewsSyncRuntime(input: {
     return mergeLocalSnapshots(extractLocalFromPreferences(preferences), get(optimisticLocalAtom));
   }).pipe(Atom.withEquality(sameData), Atom.withLabel("mobile:thread-views:local-fallback"));
 
-  const convergedStateAtom = Atom.make((get) => {
-    const base = resolveConvergedThreadViewsState(
-      get(syncEnvironmentsAtom),
-      get(localFallbackAtom),
-    );
-    const effectiveViews = resolveOptimisticSyncedValue(
-      get(viewsOverlay.entriesAtom),
-      base.threadViews,
-      base.threadViewsUpdatedAt,
-    );
-    const effectiveDeferrals = resolveOptimisticSyncedValue(
-      get(deferralsOverlay.entriesAtom),
-      base.mailboxQueueDeferrals,
-      base.mailboxQueueDeferralsUpdatedAt,
-    );
-    if (!effectiveViews.optimistic && !effectiveDeferrals.optimistic) {
-      return base;
-    }
-    return {
-      ...base,
-      threadViews: effectiveViews.value,
-      threadViewsUpdatedAt: effectiveViews.updatedAt,
-      mailboxQueueDeferrals: effectiveDeferrals.value,
-      mailboxQueueDeferralsUpdatedAt: effectiveDeferrals.updatedAt,
-    };
-  }).pipe(Atom.withEquality(sameData), Atom.withLabel("mobile:thread-views:converged"));
-
-  const persistLocalPreferences = (
+  const writeLocalFallback = (
     nextLocal: ThreadViewsSyncLocalFallback,
-    slices: { readonly views: boolean; readonly deferrals: boolean },
+    slices: ThreadViewsSyncLocalSlices,
   ): void => {
     if (!slices.views && !slices.deferrals) return;
     const current = registry.get(optimisticLocalAtom);
     registry.set(optimisticLocalAtom, {
       ...current,
       ...(slices.views
-        ? {
-            views: {
-              value: nextLocal.threadViews,
-              updatedAt: nextLocal.threadViewsUpdatedAt,
-            },
-          }
+        ? { views: { value: nextLocal.threadViews, updatedAt: nextLocal.threadViewsUpdatedAt } }
         : {}),
       ...(slices.deferrals
         ? {
@@ -202,197 +145,31 @@ export function createMobileThreadViewsSyncRuntime(input: {
     });
   };
 
-  const persistPatch = (
-    patch: {
-      readonly threadViews?: ReadonlyArray<ThreadView> | undefined;
-      readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
-    },
-    options?: { readonly subjectEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined },
-  ): boolean => {
-    const environments = registry.get(syncEnvironmentsAtom);
-    if (environments.length === 0) {
-      const plan = controller.planMutation({
-        environments,
-        local: registry.get(localFallbackAtom),
-        threadViews: patch.threadViews,
-        mailboxQueueDeferrals: patch.mailboxQueueDeferrals,
-      });
-      persistLocalPreferences(plan.nextLocal, {
-        views: patch.threadViews !== undefined,
-        deferrals: patch.mailboxQueueDeferrals !== undefined,
-      });
-      return true;
-    }
-    const candidateTargetIds = environments
-      .filter((environment) => environment.generation !== null && environment.canWriteSettings)
-      .map((environment) => environment.environmentId);
-    const targetPlan = viewsOverlay.planTargets({
-      targetEnvironmentIds: candidateTargetIds,
-      subjectEnvironmentIds: options?.subjectEnvironmentIds,
-    });
-    if (targetPlan === null) {
-      return false;
-    }
-    const plan = controller.planMutation({
-      environments,
-      local: registry.get(localFallbackAtom),
-      threadViews: patch.threadViews,
-      mailboxQueueDeferrals: patch.mailboxQueueDeferrals,
-    });
-
-    const viewsEntryId =
-      patch.threadViews !== undefined && plan.threadViewsUpdatedAt !== null
-        ? viewsOverlay.begin({
-            value: plan.nextLocal.threadViews,
-            revisionAt: plan.threadViewsUpdatedAt,
-            plan: targetPlan,
-            onConfirmed: (confirmedViews, revisionAt) => {
-              const currentLocal = registry.get(localFallbackAtom);
-              const currentMs = parseSyncedSettingTimestampMs(currentLocal.threadViewsUpdatedAt);
-              const nextMs = parseSyncedSettingTimestampMs(revisionAt);
-              if (currentMs !== null && nextMs !== null && currentMs > nextMs) return;
-              persistLocalPreferences(
-                {
-                  ...currentLocal,
-                  threadViews: confirmedViews,
-                  threadViewsUpdatedAt: revisionAt,
-                },
-                { views: true, deferrals: false },
-              );
-            },
-          })
-        : null;
-    const deferralsEntryId =
-      patch.mailboxQueueDeferrals !== undefined && plan.mailboxQueueDeferralsUpdatedAt !== null
-        ? deferralsOverlay.begin({
-            value: plan.nextLocal.mailboxQueueDeferrals,
-            revisionAt: plan.mailboxQueueDeferralsUpdatedAt,
-            plan: targetPlan,
-            onConfirmed: (confirmedDeferrals, revisionAt) => {
-              const currentLocal = registry.get(localFallbackAtom);
-              const currentMs = parseSyncedSettingTimestampMs(
-                currentLocal.mailboxQueueDeferralsUpdatedAt,
-              );
-              const nextMs = parseSyncedSettingTimestampMs(revisionAt);
-              if (currentMs !== null && nextMs !== null && currentMs > nextMs) return;
-              persistLocalPreferences(
-                {
-                  ...currentLocal,
-                  mailboxQueueDeferrals: confirmedDeferrals,
-                  mailboxQueueDeferralsUpdatedAt: revisionAt,
-                },
-                { views: false, deferrals: true },
-              );
-            },
-          })
-        : null;
-
-    for (const write of plan.writes) {
-      if (!targetPlan.targets.has(write.environmentId)) continue;
-      const result = sendUpdateSettings(write.environmentId, write.patch, "update thread views");
-      if (result && typeof result.then === "function") {
-        void result.then(
-          (succeeded) => {
-            if (viewsEntryId !== null) {
-              viewsOverlay.settleTarget(viewsEntryId, write.environmentId, succeeded);
-            }
-            if (deferralsEntryId !== null) {
-              deferralsOverlay.settleTarget(deferralsEntryId, write.environmentId, succeeded);
-            }
-          },
-          () => {
-            if (viewsEntryId !== null) {
-              viewsOverlay.settleTarget(viewsEntryId, write.environmentId, false);
-            }
-            if (deferralsEntryId !== null) {
-              deferralsOverlay.settleTarget(deferralsEntryId, write.environmentId, false);
-            }
-          },
-        );
-      }
-    }
-    return true;
-  };
-
-  let lastMirroredLocal: ThreadViewsSyncLocalFallback | null = null;
-
-  const syncAcrossEnvironments = (): void => {
-    const environments = registry.get(syncEnvironmentsAtom);
-    const local = registry.get(localFallbackAtom);
-    const confirmed = resolveConvergedThreadViewsState(environments, local);
-    viewsOverlay.pruneConfirmed(confirmed.threadViews, confirmed.threadViewsUpdatedAt);
-    deferralsOverlay.pruneConfirmed(
-      confirmed.mailboxQueueDeferrals,
-      confirmed.mailboxQueueDeferralsUpdatedAt,
-    );
-    if (input.shouldSuspendConvergence?.()) return;
-    const preferencesResult = registry.get(preferencesAtom);
-    if (!AsyncResult.isSuccess(preferencesResult)) return;
-    const plan = controller.planConvergence({
-      environments,
-      local,
-    });
-    if (plan.nextLocal !== null && !sameData(lastMirroredLocal, plan.nextLocal)) {
-      const writeViews =
-        plan.nextLocal.threadViewsUpdatedAt !== local.threadViewsUpdatedAt ||
-        !sameData(plan.nextLocal.threadViews, local.threadViews);
-      const writeDeferrals =
-        plan.nextLocal.mailboxQueueDeferralsUpdatedAt !== local.mailboxQueueDeferralsUpdatedAt ||
-        !sameData(plan.nextLocal.mailboxQueueDeferrals, local.mailboxQueueDeferrals);
-      lastMirroredLocal = plan.nextLocal;
-      persistLocalPreferences(plan.nextLocal, {
-        views: writeViews,
-        deferrals: writeDeferrals,
-      });
-    }
-    for (const write of plan.writes) {
-      void sendUpdateSettings(write.environmentId, write.patch, "sync thread views");
-    }
-  };
-
-  const install = (): (() => void) => {
-    let running = false;
-    let rerun = false;
-    const run = () => {
-      if (running) {
-        rerun = true;
-        return;
-      }
-      running = true;
-      try {
-        do {
-          rerun = false;
-          syncAcrossEnvironments();
-        } while (rerun);
-      } finally {
-        running = false;
-      }
-    };
-    const unsubscribes = [
-      registry.subscribe(syncEnvironmentsAtom, run),
+  const runtime = createThreadViewsSyncRuntime({
+    labelPrefix: "mobile:thread-views",
+    registry,
+    serverConfigsAtom: input.serverConfigsAtom,
+    connectionStateAtom: input.connectionStateAtom,
+    canWriteSettingsAtom: input.canWriteSettingsAtom,
+    localFallbackAtom,
+    writeLocalFallback,
+    subscribeExtraSources: (run) => [
       registry.subscribe(preferencesAtom, run),
       registry.subscribe(optimisticLocalAtom, run),
-    ];
-    run();
-    return () => {
-      for (const unsubscribe of unsubscribes) unsubscribe();
-    };
-  };
-
-  const resetForTests = (): void => {
-    viewsOverlay.reset();
-    deferralsOverlay.reset();
-    controller.reset();
-    lastMirroredLocal = null;
-    registry.set(optimisticLocalAtom, null);
-  };
+    ],
+    canConverge: () => AsyncResult.isSuccess(registry.get(preferencesAtom)),
+    sendUpdateSettings: input.sendUpdateSettings,
+    shouldSuspendConvergence: input.shouldSuspendConvergence,
+    onReset: () => {
+      registry.set(optimisticLocalAtom, null);
+    },
+  });
 
   return {
-    syncEnvironmentsAtom,
-    convergedStateAtom,
-    persistPatch,
-    syncAcrossEnvironments,
-    install,
-    resetForTests,
+    syncEnvironmentsAtom: runtime.syncEnvironmentsAtom,
+    convergedStateAtom: runtime.convergedStateAtom,
+    persistPatch: runtime.persistPatch,
+    syncAcrossEnvironments: runtime.syncAcrossEnvironments,
+    install: runtime.start,
   };
 }

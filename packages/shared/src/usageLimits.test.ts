@@ -6,6 +6,7 @@ import {
   type ServerProvider,
   UsageLimitSourceId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -1098,7 +1099,7 @@ describe("pooled account columns", () => {
         windowDurationMins: 10_080,
       },
     ];
-    const [pool] = collectLimitPools(
+    const pools = collectLimitPools(
       [
         {
           key: "antigravity:a@example.com",
@@ -1115,12 +1116,36 @@ describe("pooled account columns", () => {
       ],
       now,
     );
-    expect(pool?.windows.map((row) => row.id)).toEqual([
-      `${firstId}-5h`,
-      `${firstId}-weekly`,
-      `${secondId}-5h`,
-      `${secondId}-weekly`,
-    ]);
+    if (unnamed) {
+      expect(pools.map((pool) => ({ id: pool.id, bucket: pool.bucket }))).toEqual([
+        { id: "antigravity:other", bucket: undefined },
+      ]);
+      expect(pools[0]?.windows.map((row) => row.id)).toEqual([
+        `${firstId}-5h`,
+        `${firstId}-weekly`,
+        `${secondId}-5h`,
+        `${secondId}-weekly`,
+      ]);
+    } else {
+      expect(
+        pools.map((pool) => ({
+          id: pool.id,
+          bucket: pool.bucket,
+          windows: pool.windows.map((row) => row.id),
+        })),
+      ).toEqual([
+        {
+          id: "antigravity:gemini",
+          bucket: "gemini",
+          windows: [`${firstId}-5h`, `${firstId}-weekly`],
+        },
+        {
+          id: "antigravity:claude",
+          bucket: "claude",
+          windows: [`${secondId}-5h`, `${secondId}-weekly`],
+        },
+      ]);
+    }
 
     const agyInstance = provider({
       driver: antigravity,
@@ -1134,6 +1159,366 @@ describe("pooled account columns", () => {
       `${secondId}-5h`,
       `${secondId}-weekly`,
     ]);
+  });
+
+  const inDuration = (days: number, hours = 0, minutes = 0) =>
+    DateTime.formatIso(DateTime.makeUnsafe(now + ((days * 24 + hours) * 60 + minutes) * 60_000));
+
+  it("orders pooled accounts by main weekly next reset even when session resets are reversed", () => {
+    const accounts = [
+      account("d5", [
+        { ...window, resetsAt: inDuration(0, 0, 30) },
+        { ...weekly, resetsAt: inDuration(5) },
+      ]),
+      account("d1-16h", [
+        { ...window, resetsAt: inDuration(0, 3) },
+        { ...weekly, resetsAt: inDuration(1, 16) },
+      ]),
+      account("d4", [
+        { ...window, resetsAt: inDuration(0, 1) },
+        { ...weekly, resetsAt: inDuration(4) },
+      ]),
+      account("d1-7h", [
+        { ...window, resetsAt: inDuration(0, 4) },
+        { ...weekly, resetsAt: inDuration(1, 7) },
+      ]),
+      account("d3", [
+        { ...window, resetsAt: inDuration(0, 2) },
+        { ...weekly, resetsAt: inDuration(3) },
+      ]),
+    ];
+    const [pool] = collectLimitPools(accounts, now);
+    const expected = ["d1-7h", "d1-16h", "d3", "d4", "d5"];
+    expect(pool?.accounts.map((entry) => entry.key)).toEqual(expected);
+    for (const row of pool?.windows ?? []) {
+      expect(row.columns.map((column) => column.account.key)).toEqual(expected);
+    }
+  });
+
+  it("prioritizes Claude seven_day over model-scoped weekly windows and falls back when absent", () => {
+    const accounts = [
+      account("main-late", [
+        { ...weekly, id: "seven_day", resetsAt: inDuration(4) },
+        { ...weekly, id: "seven_day_sonnet", label: "Sonnet", resetsAt: inDuration(0, 6) },
+      ]),
+      account("main-early", [
+        { ...weekly, id: "seven_day", resetsAt: inDuration(2) },
+        { ...weekly, id: "seven_day_opus", label: "Opus", resetsAt: inDuration(6) },
+      ]),
+      account("scoped-only", [
+        { ...weekly, id: "seven_day_fable", label: "Fable", resetsAt: inDuration(3) },
+      ]),
+    ];
+    const [pool] = collectLimitPools(accounts, now);
+    expect(pool?.accounts.map((entry) => entry.key)).toEqual([
+      "main-early",
+      "scoped-only",
+      "main-late",
+    ]);
+  });
+
+  it("orders monthly-only accounts after weekly accounts and orders elapsed/untimed resets after upcoming", () => {
+    const codex = ProviderDriverKind.make("codex");
+    const codexAccount = (
+      key: string,
+      windows: LimitAccount["limits"]["windows"],
+      checkedAt = "2026-09-03T11:00:00.000Z",
+    ): LimitAccount => ({
+      ...account(key, windows),
+      driver: codex,
+      limits: { checkedAt, windows },
+    });
+    const accounts = [
+      codexAccount("monthly-soon", [
+        {
+          id: "primary",
+          kind: "monthly",
+          label: "Monthly",
+          usedPercent: 20,
+          resetsAt: inDuration(0, 4),
+        },
+        {
+          id: "individual",
+          kind: "monthly",
+          label: "Monthly credit limit",
+          usedPercent: 10,
+          resetsAt: inDuration(10),
+        },
+      ]),
+      codexAccount("session-only", [{ ...window, id: "primary", resetsAt: inDuration(0, 1) }]),
+      codexAccount("weekly-untouched", [
+        { ...weekly, id: "secondary", usedPercent: 0, resetsAt: undefined },
+      ]),
+      codexAccount("weekly-elapsed", [
+        {
+          ...weekly,
+          id: "secondary",
+          resetsAt: "2026-09-03T10:30:00.000Z",
+        },
+      ]),
+      codexAccount("monthly-later", [
+        {
+          id: "primary",
+          kind: "monthly",
+          label: "Monthly",
+          usedPercent: 30,
+          resetsAt: inDuration(2),
+        },
+        {
+          id: "individual",
+          kind: "monthly",
+          label: "Monthly credit limit",
+          usedPercent: 10,
+          resetsAt: inDuration(0, 1),
+        },
+      ]),
+      codexAccount("weekly-upcoming", [{ ...weekly, id: "secondary", resetsAt: inDuration(5) }]),
+    ];
+    const expected = [
+      "weekly-upcoming",
+      "weekly-elapsed",
+      "weekly-untouched",
+      "monthly-soon",
+      "monthly-later",
+      "session-only",
+    ];
+    expect(collectLimitPools(accounts, now)[0]?.accounts.map((entry) => entry.key)).toEqual(
+      expected,
+    );
+    // Widget snapshots call collectLimitPools with now = 0 and rely on checkedAt as the cutoff.
+    expect(collectLimitPools(accounts, 0)[0]?.accounts.map((entry) => entry.key)).toEqual(expected);
+
+    const cursor = ProviderDriverKind.make("cursor");
+    const cursorPools = collectLimitPools(
+      [
+        {
+          ...account("cursor-late", [
+            {
+              id: "totalPercentUsed",
+              kind: "monthly",
+              label: "Overall",
+              usedPercent: 10,
+              resetsAt: inDuration(6),
+            },
+            {
+              id: "apiPercentUsed",
+              kind: "monthly",
+              label: "Other Models",
+              usedPercent: 10,
+              resetsAt: inDuration(1),
+            },
+          ]),
+          driver: cursor,
+        },
+        {
+          ...account("cursor-early", [
+            {
+              id: "autoPercentUsed",
+              kind: "monthly",
+              label: "Cursor Models",
+              usedPercent: 20,
+              resetsAt: inDuration(3),
+            },
+          ]),
+          driver: cursor,
+        },
+      ],
+      now,
+    );
+    expect(cursorPools[0]?.accounts.map((entry) => entry.key)).toEqual([
+      "cursor-early",
+      "cursor-late",
+    ]);
+  });
+
+  it("splits Antigravity into independently ordered Gemini and Claude pools", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const agyAccount = (key: string, windows: LimitAccount["limits"]["windows"]): LimitAccount => ({
+      ...account(key, windows),
+      driver: antigravity,
+    });
+    const pools = collectLimitPools(
+      [
+        agyAccount("alpha", [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini · 5-hour",
+            usedPercent: 10,
+            resetsAt: inDuration(0, 1),
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini · Weekly",
+            usedPercent: 20,
+            resetsAt: inDuration(5),
+          },
+          {
+            id: "gemini-argon-weekly",
+            kind: "weekly",
+            label: "Gemini Argon · Weekly",
+            usedPercent: 15,
+            resetsAt: inDuration(0, 6),
+          },
+          {
+            id: "3p-5h",
+            kind: "session",
+            label: "Claude & GPT (shared) · 5-hour",
+            usedPercent: 30,
+            resetsAt: inDuration(0, 4),
+          },
+          {
+            id: "3p-weekly",
+            kind: "weekly",
+            label: "Claude & GPT (shared) · Weekly",
+            usedPercent: 40,
+            resetsAt: inDuration(1),
+          },
+        ]),
+        agyAccount("beta", [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini · 5-hour",
+            usedPercent: 10,
+            resetsAt: inDuration(0, 4),
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini · Weekly",
+            usedPercent: 20,
+            resetsAt: inDuration(2),
+          },
+          {
+            id: "gemini-argon-weekly",
+            kind: "weekly",
+            label: "Gemini Argon · Weekly",
+            usedPercent: 15,
+            resetsAt: inDuration(6),
+          },
+          {
+            id: "3p-5h",
+            kind: "session",
+            label: "Claude & GPT (shared) · 5-hour",
+            usedPercent: 30,
+            resetsAt: inDuration(0, 1),
+          },
+          {
+            id: "3p-weekly",
+            kind: "weekly",
+            label: "Claude & GPT (shared) · Weekly",
+            usedPercent: 40,
+            resetsAt: inDuration(4),
+          },
+        ]),
+        agyAccount("gemini-only", [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini · 5-hour",
+            usedPercent: 5,
+            resetsAt: inDuration(0, 3),
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini · Weekly",
+            usedPercent: 5,
+            resetsAt: inDuration(3),
+          },
+        ]),
+      ],
+      now,
+    );
+    expect(
+      pools.map((pool) => ({
+        id: pool.id,
+        bucket: pool.bucket,
+        accounts: pool.accounts.map((entry) => entry.key),
+        windows: pool.windows.map((row) => row.id),
+      })),
+    ).toEqual([
+      {
+        id: "antigravity:gemini",
+        bucket: "gemini",
+        accounts: ["beta", "gemini-only", "alpha"],
+        windows: ["gemini-5h", "gemini-weekly", "gemini-argon-weekly"],
+      },
+      {
+        id: "antigravity:claude",
+        bucket: "claude",
+        accounts: ["alpha", "beta"],
+        windows: ["3p-5h", "3p-weekly"],
+      },
+    ]);
+  });
+
+  it("orders HTTP quota accounts by main weekly next reset with monthly after weekly", () => {
+    const input = new Map([
+      [
+        EnvironmentId.make("env-a"),
+        {
+          entry: { target: { label: "Laptop" } },
+          serverConfig: {
+            providers: [],
+            usageLimitSources: [
+              {
+                id: UsageLimitSourceId.make("gateway"),
+                kind: "http" as const,
+                label: "Gateway",
+                checkedAt: "2026-09-03T11:00:00.000Z",
+                accounts: [],
+                quotaAccounts: [
+                  {
+                    id: "monthly",
+                    label: "Monthly",
+                    windows: [
+                      {
+                        id: "m",
+                        kind: "monthly" as const,
+                        label: "Monthly",
+                        usedPercent: 10,
+                        resetsAt: inDuration(0, 5),
+                      },
+                    ],
+                  },
+                  {
+                    id: "late",
+                    label: "Late",
+                    windows: [
+                      {
+                        id: "w",
+                        kind: "weekly" as const,
+                        label: "Weekly",
+                        usedPercent: 20,
+                        resetsAt: inDuration(4),
+                      },
+                    ],
+                  },
+                  {
+                    id: "early",
+                    label: "Early",
+                    windows: [
+                      {
+                        id: "w",
+                        kind: "weekly" as const,
+                        label: "Weekly",
+                        usedPercent: 20,
+                        resetsAt: inDuration(1),
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    ]);
+    const [source] = collectHttpQuotaSources(input, now);
+    expect(source?.quotaAccounts?.map((entry) => entry.id)).toEqual(["early", "late", "monthly"]);
   });
 });
 
@@ -1250,6 +1635,157 @@ describe("/usage-limits", () => {
         now,
       ),
     ).toBeNull();
+  });
+
+  it("orders /usage-limits accounts by main weekly next reset, monthly after weekly, and Antigravity model bucket", () => {
+    const at = (days: number, hours = 0) =>
+      DateTime.formatIso(DateTime.makeUnsafe(now + (days * 24 + hours) * 60 * 60_000));
+    const codexHub = [
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy" as const,
+        label: "Accounts",
+        origin: "http://hub:8317",
+        checkedAt: limits.checkedAt,
+        accounts: [
+          {
+            id: "monthly-soon",
+            driver: selected.driver,
+            usageLimits: {
+              checkedAt: limits.checkedAt,
+              windows: [
+                {
+                  id: "primary",
+                  kind: "monthly" as const,
+                  label: "Monthly",
+                  usedPercent: 10,
+                  resetsAt: at(0, 6),
+                },
+              ],
+            },
+          },
+          {
+            id: "weekly-late",
+            driver: selected.driver,
+            usageLimits: {
+              checkedAt: limits.checkedAt,
+              windows: [
+                { ...window, id: "primary", resetsAt: at(0, 1) },
+                {
+                  id: "secondary",
+                  kind: "weekly" as const,
+                  label: "Weekly",
+                  usedPercent: 40,
+                  resetsAt: at(4),
+                },
+              ],
+            },
+          },
+          {
+            id: "weekly-early",
+            driver: selected.driver,
+            usageLimits: {
+              checkedAt: limits.checkedAt,
+              windows: [
+                { ...window, id: "primary", resetsAt: at(0, 4) },
+                {
+                  id: "secondary",
+                  kind: "weekly" as const,
+                  label: "Weekly",
+                  usedPercent: 40,
+                  resetsAt: at(1, 7),
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    expect(
+      collectProviderUsageLimits(selected.instanceId, [provider({})], codexHub, now)?.accounts.map(
+        (account) => account.id,
+      ),
+    ).toEqual(["hub:weekly-early", "hub:weekly-late", "hub:monthly-soon"]);
+
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const agySelected = provider({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      driver: antigravity,
+    });
+    const agyHub = [
+      {
+        id: UsageLimitSourceId.make("agy-hub"),
+        kind: "cliproxy" as const,
+        label: "AGY",
+        checkedAt: limits.checkedAt,
+        accounts: [
+          {
+            id: "a",
+            driver: antigravity,
+            usageLimits: {
+              checkedAt: limits.checkedAt,
+              windows: [
+                {
+                  id: "gemini-weekly",
+                  kind: "weekly" as const,
+                  label: "Gemini · Weekly",
+                  usedPercent: 20,
+                  resetsAt: at(5),
+                },
+                {
+                  id: "3p-weekly",
+                  kind: "weekly" as const,
+                  label: "Claude & GPT (shared) · Weekly",
+                  usedPercent: 20,
+                  resetsAt: at(1),
+                },
+              ],
+            },
+          },
+          {
+            id: "b",
+            driver: antigravity,
+            usageLimits: {
+              checkedAt: limits.checkedAt,
+              windows: [
+                {
+                  id: "gemini-weekly",
+                  kind: "weekly" as const,
+                  label: "Gemini · Weekly",
+                  usedPercent: 20,
+                  resetsAt: at(2),
+                },
+                {
+                  id: "3p-weekly",
+                  kind: "weekly" as const,
+                  label: "Claude & GPT (shared) · Weekly",
+                  usedPercent: 20,
+                  resetsAt: at(4),
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    expect(
+      collectProviderUsageLimits(
+        agySelected.instanceId,
+        [agySelected],
+        agyHub,
+        now,
+        "gemini-4-pro",
+      )?.accounts.map((account) => account.id),
+    ).toEqual(["agy-hub:b", "agy-hub:a"]);
+    expect(
+      collectProviderUsageLimits(
+        agySelected.instanceId,
+        [agySelected],
+        agyHub,
+        now,
+        "claude-opus-5-5",
+      )?.accounts.map((account) => account.id),
+    ).toEqual(["agy-hub:a", "agy-hub:b"]);
   });
 
   it("advertises global and workspace commands only for providers present in Limits", () => {

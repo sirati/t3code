@@ -734,11 +734,23 @@ export const OrchestratorMcpThreadReadResult = Schema.Struct({
 });
 export type OrchestratorMcpThreadReadResult = typeof OrchestratorMcpThreadReadResult.Type;
 
+export const FORK_SEND_THREAD_ID_PREFIX = "fork-send:";
+
+export function isForkSendThreadId(threadId: string): boolean {
+  return threadId.toLowerCase().startsWith(FORK_SEND_THREAD_ID_PREFIX);
+}
+
+const FORK_LOOP_THREAD_ID_PREFIX = "agent-city:fork-loop:";
+
+export function isForkLoopThreadId(threadId: string): boolean {
+  return threadId.toLowerCase().startsWith(FORK_LOOP_THREAD_ID_PREFIX);
+}
+
 export const OrchestratorMcpThreadSendInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   threadId: ThreadId,
   message: OrchestratorMcpPrompt,
-  mode: Schema.optional(Schema.Literals(["auto", "queue", "steer", "restart"])),
+  mode: Schema.optional(Schema.Literals(["auto", "queue", "steer", "restart", "fork"])),
   freshContext: Schema.optional(
     Schema.Boolean.annotate({
       description:
@@ -758,11 +770,13 @@ export type OrchestratorMcpThreadSendInput = typeof OrchestratorMcpThreadSendInp
 export const OrchestratorMcpThreadSendResult = Schema.Struct({
   threadId: ThreadId,
   link: Schema.optional(Schema.String),
+  forkThreadId: Schema.optional(ThreadId),
+  forkLink: Schema.optional(Schema.String),
   messageId: MessageId,
   runId: RunId,
   taskId: Schema.optional(NodeId),
   status: OrchestrationV2RunStatus,
-  delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
+  delivery: Schema.Literals(["started", "queued", "steered", "restarted", "forked"]),
   /** With `steered`: whether the provider has read the message yet. */
   read: Schema.optional(Schema.Boolean),
 });

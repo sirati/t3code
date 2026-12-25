@@ -21,6 +21,7 @@ import {
   type OrchestrationV2ContextSourcePoint,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2CreationSource,
+  type OrchestrationV2LinkedSender,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
@@ -40,10 +41,12 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import type * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Hex from "effect/encoding/Hex";
 
 import { canForkBusySourceNatively, isActiveRun } from "../orchestration-v2/CommandPolicy.ts";
+import { BypassSideChatCacheFork } from "../orchestration-v2/SideChatCacheForkService.ts";
 import { isForkableSourceRunStatus } from "../orchestration-v2/ThreadForkService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
@@ -432,14 +435,34 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
+export interface CachePreservingForkInitialMessage {
+  readonly commandId?: CommandId | undefined;
+  readonly messageId?: MessageId | undefined;
+  readonly text: string;
+  readonly senderThreadId?: ThreadId | undefined;
+  readonly linkedSender?: OrchestrationV2LinkedSender | undefined;
+  readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
+  readonly createdBy?: OrchestrationV2Actor | undefined;
+  readonly creationSource?: OrchestrationV2CreationSource | undefined;
+}
+
+export type CachePreservingForkRequest = CachePreservingForkInput & {
+  readonly forkCommandId?: CommandId | undefined;
+  readonly initialMessage?: CachePreservingForkInitialMessage | undefined;
+};
+
+export type CachePreservingForkOutcome = CachePreservingForkResult & {
+  readonly initialRunStatus?: OrchestrationV2Run["status"] | undefined;
+};
+
 export interface CachePreservingForkServiceShape {
   /**
    * Forks a thread with soft CLIProxy account affinity and configurable busy-thread policy
    * (`"auto"`, `"yield_current_turn"`, or `"last_completed_turn"`).
    */
   readonly forkPreservingCache: (
-    input: CachePreservingForkInput,
-  ) => Effect.Effect<CachePreservingForkResult, CachePreservingForkError>;
+    input: CachePreservingForkRequest,
+  ) => Effect.Effect<CachePreservingForkOutcome, CachePreservingForkError>;
 }
 
 export class CachePreservingForkService extends Context.Service<
@@ -516,7 +539,7 @@ const make = Effect.gen(function* () {
   const executeForkAndOptionalStart = Effect.fn(
     "CachePreservingForkService.executeForkAndOptionalStart",
   )(function* (params: {
-    readonly input: CachePreservingForkInput;
+    readonly input: CachePreservingForkRequest;
     readonly sourceThread: OrchestrationV2AppThread;
     readonly targetThreadId: ThreadId;
     readonly forkKind: ForkKind;
@@ -527,7 +550,8 @@ const make = Effect.gen(function* () {
     readonly canonicalSourcePoint: OrchestrationV2ContextSourcePoint | null;
   }) {
     const { input, sourceThread, targetThreadId, preferredAccount } = params;
-    const forkCommandId = CommandId.make(yield* nextToken("cache-fork:fork"));
+    const forkCommandId =
+      input.forkCommandId ?? CommandId.make(yield* nextToken("cache-fork:fork"));
     const createdBy: OrchestrationV2Actor = input.createdBy ?? "system";
     const creationSource: OrchestrationV2CreationSource = input.creationSource ?? "server";
 
@@ -627,22 +651,41 @@ const make = Effect.gen(function* () {
     }
 
     let initialRunId: RunId | null = null;
-    if (input.initialPrompt !== undefined && input.initialPrompt.trim().length > 0) {
-      const promptCommandId = CommandId.make(yield* nextToken("cache-fork:start"));
-      const promptMessageId = MessageId.make(yield* nextToken("cache-fork:start-msg"));
+    let initialRunStatus: OrchestrationV2Run["status"] | undefined;
+    const initialMsg: CachePreservingForkInitialMessage | undefined =
+      input.initialMessage !== undefined
+        ? input.initialMessage
+        : input.initialPrompt !== undefined && input.initialPrompt.trim().length > 0
+          ? { text: input.initialPrompt }
+          : undefined;
+    if (initialMsg !== undefined && initialMsg.text.trim().length > 0) {
+      const promptCommandId =
+        initialMsg.commandId ?? CommandId.make(yield* nextToken("cache-fork:start"));
+      const promptMessageId =
+        initialMsg.messageId ?? MessageId.make(yield* nextToken("cache-fork:start-msg"));
       const sent = yield* threads
         .sendToThread({
           projectId: sourceThread.projectId,
           commandId: promptCommandId,
           threadId: targetThreadId,
           messageId: promptMessageId,
-          text: input.initialPrompt,
+          ...(initialMsg.senderThreadId === undefined
+            ? {}
+            : { senderThreadId: initialMsg.senderThreadId }),
+          ...(initialMsg.linkedSender === undefined
+            ? {}
+            : { linkedSender: initialMsg.linkedSender }),
+          text: initialMsg.text,
           attachments: [],
           mode: "queue",
-          createdBy,
-          creationSource,
+          ...(initialMsg.outputSchema === undefined
+            ? {}
+            : { outputSchema: initialMsg.outputSchema }),
+          createdBy: initialMsg.createdBy ?? createdBy,
+          creationSource: initialMsg.creationSource ?? creationSource,
         })
         .pipe(
+          Effect.provideService(BypassSideChatCacheFork, true),
           Effect.mapError(
             (cause) =>
               new CachePreservingForkError({
@@ -655,11 +698,13 @@ const make = Effect.gen(function* () {
           ),
         );
       initialRunId = sent.run.id;
+      initialRunStatus = sent.run.status;
     }
 
     return {
       transferId,
       initialRunId,
+      initialRunStatus,
     };
   });
 
@@ -740,13 +785,13 @@ const make = Effect.gen(function* () {
 
   const forkBusyThreadViaYield = Effect.fn("CachePreservingForkService.forkBusyThreadViaYield")(
     function* (params: {
-      readonly input: CachePreservingForkInput;
+      readonly input: CachePreservingForkRequest;
       readonly targetThreadId: ThreadId;
       readonly forkKind: ForkKind;
       readonly driver: ProviderDriverKind | null;
       readonly initialActiveRun: OrchestrationV2Run;
       readonly initialRecords: Awaited<Effect.Success<ReturnType<typeof loadSourceState>>>;
-    }): Effect.fn.Return<CachePreservingForkResult, CachePreservingForkError> {
+    }): Effect.fn.Return<CachePreservingForkOutcome, CachePreservingForkError> {
       const { input, targetThreadId, forkKind, driver } = params;
       const driverLabel = driver ?? "thread";
       const yieldTimeoutMs = input.yieldTimeoutMs ?? DEFAULT_BUSY_YIELD_TIMEOUT_MS;
@@ -818,6 +863,9 @@ const make = Effect.gen(function* () {
           resumedMainThread: false,
           continueSkippedReason: "not_yielded",
           initialRunId: forkResult.initialRunId,
+          ...(forkResult.initialRunStatus === undefined
+            ? {}
+            : { initialRunStatus: forkResult.initialRunStatus }),
         };
       }
 
@@ -900,6 +948,9 @@ const make = Effect.gen(function* () {
             resumedMainThread: false,
             continueSkippedReason: "not_yielded",
             initialRunId: forkResult.initialRunId,
+            ...(forkResult.initialRunStatus === undefined
+              ? {}
+              : { initialRunStatus: forkResult.initialRunStatus }),
           };
         }
 
@@ -986,6 +1037,9 @@ const make = Effect.gen(function* () {
             resumedMainThread: false,
             continueSkippedReason: "yield_not_completed",
             initialRunId: forkResult.initialRunId,
+            ...(forkResult.initialRunStatus === undefined
+              ? {}
+              : { initialRunStatus: forkResult.initialRunStatus }),
           };
         }
 
@@ -1090,6 +1144,9 @@ const make = Effect.gen(function* () {
           resumedMainThread: resumeResult.resumedMainThread,
           continueSkippedReason: resumeResult.continueSkippedReason,
           initialRunId: forkResult.initialRunId,
+          ...(forkResult.initialRunStatus === undefined
+            ? {}
+            : { initialRunStatus: forkResult.initialRunStatus }),
         };
       }).pipe(Effect.ensuring(ensureResumeIfStillNeeded));
     },
@@ -1164,6 +1221,9 @@ const make = Effect.gen(function* () {
             resumedMainThread: false,
             continueSkippedReason: "not_yielded" as const,
             initialRunId: forkResult.initialRunId,
+            ...(forkResult.initialRunStatus === undefined
+              ? {}
+              : { initialRunStatus: forkResult.initialRunStatus }),
           };
         }
 
@@ -1244,6 +1304,9 @@ const make = Effect.gen(function* () {
           resumedMainThread: false,
           continueSkippedReason: "not_yielded" as const,
           initialRunId: forkResult.initialRunId,
+          ...(forkResult.initialRunStatus === undefined
+            ? {}
+            : { initialRunStatus: forkResult.initialRunStatus }),
         };
       }),
     );

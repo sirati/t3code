@@ -272,6 +272,21 @@ describe("ThreadCompactService", () => {
       // Crucial invariant: zero messages were ever dispatched to baseThread!
       expect(harness.sent.filter((s) => s.threadId === baseThread)).toHaveLength(0);
       expect(harness.sent.filter((s) => s.threadId === result.forkThreadId)).toHaveLength(2);
+      // Hidden sideChat fork is created, then settled and archived after completion.
+      expect(
+        harness.dispatched.find((entry) => entry.type === "thread.fork")?.payload,
+      ).toMatchObject({
+        sourceThreadId: baseThread,
+        targetThreadId: result.forkThreadId,
+        sideChat: true,
+      });
+      expect(
+        harness.dispatched.filter(
+          (entry) =>
+            (entry.type === "thread.settle" || entry.type === "thread.archive") &&
+            entry.payload.threadId === result.forkThreadId,
+        ),
+      ).toHaveLength(2);
     }),
   );
 
@@ -304,6 +319,13 @@ describe("ThreadCompactService", () => {
         const baseMessages = harness.sent.filter((s) => s.threadId === baseThread);
         expect(baseMessages).toHaveLength(1);
         expect(baseMessages[0]?.text).toContain("X-Tenant-Id");
+        expect(
+          harness.dispatched.filter(
+            (entry) =>
+              (entry.type === "thread.settle" || entry.type === "thread.archive") &&
+              entry.payload.threadId === result.forkThreadId,
+          ),
+        ).toHaveLength(2);
       }),
   );
 
@@ -349,6 +371,7 @@ describe("ThreadCompactService", () => {
         expect(harness.cacheForkCalls[1]).toMatchObject({
           threadId: sourceThread,
           forkKind: "compact_loop",
+          sideChat: true,
           busyForkStrategy: "last_completed_turn",
           busyForkPolicy: { maxActiveTurnAgeMsForDirectFork: 600_000 },
         });

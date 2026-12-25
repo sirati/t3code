@@ -2,6 +2,7 @@ import { graphemePrefix } from "@t3tools/shared/graphemes";
 
 import {
   CommandId,
+  FORK_SEND_THREAD_ID_PREFIX,
   ProviderDriverKind,
   type ProviderInstanceId,
   type RunId,
@@ -76,6 +77,7 @@ import {
   type ServerProviderModel,
   type ServerSettings as ServerSettingsValue,
   ThreadId,
+  TrimmedNonEmptyString,
   isListedThreadLineage,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
@@ -84,6 +86,7 @@ import {
   liveQuestionRequestIds,
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@t3tools/contracts";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -101,6 +104,7 @@ import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -113,9 +117,25 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import {
+  buildForkSendPrompt,
+  DEFAULT_FORK_SEND_REFLECTION_PROMPT,
+} from "../agentCity/AgentCityPresets.ts";
 import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
+import * as CachePreservingForkService from "../agentCity/CachePreservingForkService.ts";
+import {
+  buildDurableTaskNoteMessage,
+  FORK_REFLECTION_WAIT_TIMEOUT_MS,
+  FORK_TURN_WAIT_TIMEOUT_MS,
+  parseForkLoopReflection,
+  REFLECTION_OUTPUT_JSON_SCHEMA,
+  settleAndArchiveEphemeralFork,
+} from "../agentCity/ThreadCompactService.ts";
+import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
+import { withoutParentSpan } from "../serverActivation.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -1034,6 +1054,15 @@ function stableOperationMessageId(input: {
   );
 }
 
+function stableForkSendThreadId(input: {
+  readonly scope: McpInvocationScope;
+  readonly requestKey: string;
+}): ThreadId {
+  return ThreadId.make(
+    `${FORK_SEND_THREAD_ID_PREFIX}${stablePart(input.scope.requestNamespace)}:${stablePart(input.requestKey)}`,
+  );
+}
+
 function threadTitle(input: {
   readonly parentTitle: string;
   readonly prompt: string | undefined;
@@ -1717,9 +1746,15 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const serviceScope = yield* Scope.Scope;
+  const forkSendLocks = yield* KeyedLock.make<ThreadId>();
   const agentCityStore = Option.getOrUndefined(
     yield* Effect.serviceOption(AgentCityStore.AgentCityStore),
   );
+  const cachePreservingFork = Option.getOrUndefined(
+    yield* Effect.serviceOption(CachePreservingForkService.CachePreservingForkService),
+  );
+  const pinStore = Option.getOrUndefined(yield* Effect.serviceOption(CliproxyAccountPinStore));
   const workspaceProfiles = Option.getOrUndefined(
     yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
   );
@@ -2908,6 +2943,419 @@ const make = Effect.gen(function* () {
     }
     yield* requireScheduledTaskWithinLimits(task, limits);
     return task;
+  });
+
+  const readForkRunReply = Effect.fn("OrchestratorMcpService.readForkRunReply")(function* (
+    threadId: ThreadId,
+    run: Pick<OrchestrationV2Run, "id" | "activeAttemptId">,
+  ) {
+    const records = yield* threadManagement
+      .getThreadRecords(threadId, ["messages", "turnItems", "providerTurns"], {
+        messageRoles: ["assistant"],
+        messageRunIds: [run.id],
+        turnItemRunId: run.id,
+        turnItemTypes: SUBAGENT_RESULT_TURN_ITEM_TYPES,
+        providerTurnAttemptIds: run.activeAttemptId === null ? [] : [run.activeAttemptId],
+      })
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (records === undefined) return "";
+    return subagentResultForRun(records, run as never).text;
+  });
+
+  const runForkSendRejoinLifecycle = Effect.fn("OrchestratorMcpService.runForkSendRejoinLifecycle")(
+    function* (params: {
+      readonly projectId: ProjectId;
+      readonly targetThreadId: ThreadId;
+      readonly forkThreadId: ThreadId;
+      readonly initialRunId: RunId;
+      readonly cleanupPrefix: string;
+    }) {
+      let shouldStopOnCleanup = true;
+      yield* Effect.gen(function* () {
+        // 1. Wait for the forked turn (and any delegated child work it spawns) to finish.
+        const taskWaited = yield* threadManagement.waitForThread({
+          projectId: params.projectId,
+          threadId: params.forkThreadId,
+          runId: params.initialRunId,
+          timeoutMs: FORK_TURN_WAIT_TIMEOUT_MS,
+          untilDelegatedWorkSettled: true,
+        });
+        const taskRun = taskWaited.run;
+        if (taskWaited.timedOut || taskRun === null || taskRun.status !== "completed") {
+          shouldStopOnCleanup =
+            taskWaited.timedOut ||
+            (taskRun !== null && !ThreadManagementService.isTerminalRunStatus(taskRun.status));
+          yield* Effect.logWarning("orchestrator-mcp.fork-send.task-did-not-complete", {
+            targetThreadId: params.targetThreadId,
+            forkThreadId: params.forkThreadId,
+            runId: params.initialRunId,
+            timedOut: taskWaited.timedOut,
+            status: taskRun?.status ?? null,
+          });
+          return;
+        }
+
+        // 2. Ask the hidden fork whether genuinely durable state changed for the main thread.
+        const reflectionSent = yield* threadManagement.sendToThread({
+          projectId: params.projectId,
+          commandId: CommandId.make(`${params.cleanupPrefix}:reflect`),
+          threadId: params.forkThreadId,
+          messageId: MessageId.make(`${params.cleanupPrefix}:reflect-msg`),
+          text: DEFAULT_FORK_SEND_REFLECTION_PROMPT,
+          attachments: [],
+          mode: "queue",
+          outputSchema: REFLECTION_OUTPUT_JSON_SCHEMA,
+          createdBy: "system",
+          creationSource: "server",
+        });
+        const reflectionWaited = yield* threadManagement.waitForThread({
+          projectId: params.projectId,
+          threadId: params.forkThreadId,
+          runId: reflectionSent.run.id,
+          timeoutMs: FORK_REFLECTION_WAIT_TIMEOUT_MS,
+        });
+        const reflectionRun = reflectionWaited.run ?? reflectionSent.run;
+        shouldStopOnCleanup =
+          reflectionWaited.timedOut ||
+          !ThreadManagementService.isTerminalRunStatus(reflectionRun.status);
+        if (reflectionWaited.timedOut || reflectionRun.status !== "completed") {
+          yield* Effect.logWarning("orchestrator-mcp.fork-send.reflection-did-not-complete", {
+            targetThreadId: params.targetThreadId,
+            forkThreadId: params.forkThreadId,
+            runId: reflectionRun.id,
+            timedOut: reflectionWaited.timedOut,
+            status: reflectionRun.status,
+          });
+          return;
+        }
+
+        const reflectionReply = yield* readForkRunReply(params.forkThreadId, reflectionRun);
+        const { hasNewInfo, appendedNote } = parseForkLoopReflection(
+          reflectionRun.output?.value,
+          reflectionReply,
+        );
+
+        // 3. Rejoin the target thread ONLY when genuinely durable state changed; otherwise
+        //    leave the target thread completely untouched (idle/settled, zero mailbox wake).
+        if (hasNewInfo && appendedNote !== null) {
+          const latestTarget = yield* threadManagement
+            .getThreadShell(params.targetThreadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (
+            latestTarget !== null &&
+            latestTarget.deletedAt === null &&
+            latestTarget.archivedAt === null
+          ) {
+            yield* threadManagement.sendToThread({
+              projectId: latestTarget.projectId,
+              commandId: CommandId.make(`${params.cleanupPrefix}:rejoin`),
+              threadId: params.targetThreadId,
+              messageId: MessageId.make(`${params.cleanupPrefix}:rejoin-msg`),
+              text: buildDurableTaskNoteMessage(appendedNote),
+              attachments: [],
+              mode: "queue",
+              createdBy: "system",
+              creationSource: "server",
+            });
+          }
+        }
+      }).pipe(
+        Effect.ensuring(
+          Effect.uninterruptible(
+            Effect.suspend(() =>
+              settleAndArchiveEphemeralFork({
+                threads: threadManagement,
+                pinStore,
+                forkThreadId: params.forkThreadId,
+                commandPrefix: params.cleanupPrefix,
+                stopIfActive: shouldStopOnCleanup,
+                stopReason: "Fork-and-rejoin task ended.",
+              }),
+            ),
+          ),
+        ),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : Effect.logWarning("orchestrator-mcp.fork-send.background-failed", {
+                targetThreadId: params.targetThreadId,
+                forkThreadId: params.forkThreadId,
+                cause,
+              }),
+        ),
+      );
+    },
+  );
+
+  const sendToThreadFork = Effect.fn("OrchestratorMcpService.sendToThreadFork")(function* (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpThreadSendInput,
+    parent: Pick<OrchestrationV2ThreadProjection, "thread"> | undefined,
+    target: Pick<OrchestrationV2ThreadProjection, "thread">,
+  ): Effect.fn.Return<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure> {
+    if (target.thread.lineage.sideChat === true) {
+      return yield* failure(
+        "thread_not_sendable",
+        `Thread ${input.threadId} is a side chat and cannot receive messages with mode: "fork".`,
+      );
+    }
+    if (target.thread.archivedAt !== null) {
+      return yield* failure(
+        "thread_not_sendable",
+        `Thread ${input.threadId} is archived and cannot receive messages.`,
+      );
+    }
+    if (input.freshContext === true) {
+      return yield* failure(
+        "invalid_request",
+        'mode: "fork" preserves the target thread\'s context and cannot be combined with freshContext: true.',
+      );
+    }
+
+    const key = yield* requestKey(input.clientRequestId);
+    const forkThreadId = stableForkSendThreadId({ scope, requestKey: key });
+    const forkCommandId = stableCommandId({
+      scope,
+      requestKey: key,
+      operation: "thread-send-fork",
+    });
+    const messageCommandId = stableCommandId({
+      scope,
+      requestKey: key,
+      operation: "thread-send",
+    });
+    const messageId = stableOperationMessageId({
+      scope,
+      requestKey: key,
+      operation: "thread-send",
+    });
+    const targetLink = threadLinkFor(scope, input.threadId, target.thread.title);
+    const senderLink =
+      parent !== undefined
+        ? threadLinkFor(scope, parent.thread.id, parent.thread.title)
+        : scope.client?.senderThread !== undefined
+          ? formatThreadLink(
+              {
+                environmentId: scope.client.senderThread.environmentId,
+                threadId: scope.client.senderThread.threadId,
+              },
+              scope.client.senderThread.title,
+            )
+          : undefined;
+    const framedMessage = buildForkSendPrompt({
+      targetThreadLink: targetLink,
+      senderLink,
+      message: input.message,
+    });
+    const forkTitle = `[Fork] ${target.thread.title}`.trim();
+
+    return yield* forkSendLocks.withLock(
+      forkThreadId,
+      Effect.gen(function* () {
+        // Idempotent replay when `clientRequestId` matches an existing fork-send.
+        const existingFork = yield* threadManagement
+          .getThreadShell(forkThreadId)
+          .pipe(Effect.mapError(threadManagementFailure));
+        if (existingFork !== null && existingFork.deletedAt === null) {
+          if (existingFork.lineage.parentThreadId !== input.threadId) {
+            return yield* failure(
+              "invalid_request",
+              `clientRequestId ${input.clientRequestId} was already used for a different thread, so this message was not sent. Use a new clientRequestId.`,
+            );
+          }
+          const existingRecords = yield* threadManagement
+            .getThreadRecords(forkThreadId, ["messages", "runs"], {
+              messageIds: [messageId],
+              runForMessageId: messageId,
+            })
+            .pipe(Effect.mapError(threadManagementFailure));
+          const existingMessage = existingRecords.messages.find((msg) => msg.id === messageId);
+          if (existingMessage !== undefined && existingMessage.text !== framedMessage) {
+            return yield* failure(
+              "invalid_request",
+              `clientRequestId ${input.clientRequestId} was already used for a different message, so this message was not sent. Use a new clientRequestId.`,
+            );
+          }
+          const existingRun =
+            existingMessage?.runId == null
+              ? existingRecords.runs[0]
+              : existingRecords.runs.find((run) => run.id === existingMessage.runId);
+          if (existingRun !== undefined) {
+            return {
+              threadId: input.threadId,
+              link: targetLink,
+              forkThreadId,
+              forkLink: threadLinkFor(scope, forkThreadId, existingFork.title),
+              messageId,
+              runId: existingRun.id,
+              status: existingRun.status,
+              delivery: "forked" as const,
+            } satisfies OrchestratorMcpThreadSendResult;
+          }
+        }
+
+        const targetShell = yield* threadManagement
+          .getThreadShell(input.threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        const hasPendingRequest = targetShell?.pendingRuntimeRequest != null;
+        const initialMessage = {
+          commandId: messageCommandId,
+          messageId,
+          text: framedMessage,
+          ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
+          // A linked environment's agent has no thread here; the link names it.
+          ...(parent === undefined && scope.client?.senderThread !== undefined
+            ? { linkedSender: scope.client.senderThread }
+            : {}),
+          ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
+          createdBy: "agent" as const,
+          creationSource: "mcp" as const,
+        };
+
+        let initialRunId: RunId | null = null;
+        let initialRunStatus: OrchestrationV2Run["status"] | undefined;
+        let forkCreated = false;
+
+        if (cachePreservingFork !== undefined) {
+          const forkOutcome = yield* cachePreservingFork
+            .forkPreservingCache({
+              threadId: input.threadId,
+              targetThreadId: forkThreadId,
+              forkCommandId,
+              forkKind: "compact_loop",
+              title: TrimmedNonEmptyString.make(forkTitle),
+              sideChat: true,
+              createdBy: "system",
+              creationSource: "server",
+              fallbackOnYieldTimeout: true,
+              ...(hasPendingRequest
+                ? { busyForkStrategy: "last_completed_turn" as const, allowPortableFallback: true }
+                : {}),
+              initialMessage,
+            })
+            .pipe(
+              Effect.tapError(() =>
+                threadManagement.getThreadShell(forkThreadId).pipe(
+                  Effect.flatMap((shell) =>
+                    shell !== null && shell.deletedAt === null
+                      ? settleAndArchiveEphemeralFork({
+                          threads: threadManagement,
+                          pinStore,
+                          forkThreadId,
+                          commandPrefix: `${forkCommandId}:rollback`,
+                        })
+                      : Effect.void,
+                  ),
+                  Effect.ignore,
+                ),
+              ),
+              Effect.mapError((error) =>
+                failure(
+                  error.code === "not_found" || error.code === "source_deleted"
+                    ? "thread_not_found"
+                    : "orchestration_error",
+                  `Unable to fork thread ${input.threadId}: ${error.message}`,
+                ),
+              ),
+            );
+          forkCreated = true;
+          initialRunId = forkOutcome.initialRunId;
+          initialRunStatus = forkOutcome.initialRunStatus;
+        } else {
+          yield* threadManagement
+            .dispatch({
+              type: "thread.fork",
+              commandId: forkCommandId,
+              sourceThreadId: input.threadId,
+              targetThreadId: forkThreadId,
+              sourcePoint: { type: "latest_stable" },
+              title: forkTitle,
+              sideChat: true,
+              createdBy: "system",
+              creationSource: "server",
+            })
+            .pipe(
+              Effect.mapError((error) =>
+                isThreadManagementError(error)
+                  ? threadManagementFailure(error)
+                  : failure(
+                      "orchestration_error",
+                      `Unable to fork thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                    ),
+              ),
+            );
+          forkCreated = true;
+        }
+
+        if (initialRunId === null || initialRunStatus === undefined) {
+          const sent = yield* threadManagement
+            .sendToThread({
+              projectId: target.thread.projectId,
+              commandId: initialMessage.commandId,
+              threadId: forkThreadId,
+              ...(initialMessage.senderThreadId === undefined
+                ? {}
+                : { senderThreadId: initialMessage.senderThreadId }),
+              ...(initialMessage.linkedSender === undefined
+                ? {}
+                : { linkedSender: initialMessage.linkedSender }),
+              messageId: initialMessage.messageId,
+              text: initialMessage.text,
+              attachments: [],
+              mode: "queue",
+              ...(initialMessage.outputSchema === undefined
+                ? {}
+                : { outputSchema: initialMessage.outputSchema }),
+              createdBy: initialMessage.createdBy,
+              creationSource: initialMessage.creationSource,
+            })
+            .pipe(
+              Effect.tapError(() =>
+                forkCreated
+                  ? settleAndArchiveEphemeralFork({
+                      threads: threadManagement,
+                      pinStore,
+                      forkThreadId,
+                      commandPrefix: `${forkCommandId}:rollback`,
+                    })
+                  : Effect.void,
+              ),
+              Effect.mapError((error) =>
+                isThreadManagementError(error)
+                  ? threadManagementFailure(error)
+                  : failure(
+                      "orchestration_error",
+                      `Unable to send message to forked thread ${forkThreadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                    ),
+              ),
+            );
+          initialRunId = sent.run.id;
+          initialRunStatus = sent.run.status;
+        }
+
+        // Run wait -> reflect -> conditional rejoin -> settle/archive in the service scope.
+        yield* withoutParentSpan(
+          runForkSendRejoinLifecycle({
+            projectId: target.thread.projectId,
+            targetThreadId: input.threadId,
+            forkThreadId,
+            initialRunId,
+            cleanupPrefix: forkCommandId,
+          }),
+        ).pipe(Effect.forkIn(serviceScope));
+
+        return {
+          threadId: input.threadId,
+          link: targetLink,
+          forkThreadId,
+          forkLink: threadLinkFor(scope, forkThreadId, forkTitle),
+          messageId,
+          runId: initialRunId,
+          status: initialRunStatus,
+          delivery: "forked" as const,
+        } satisfies OrchestratorMcpThreadSendResult;
+      }),
+    );
   });
 
   return OrchestratorMcpService.of({
@@ -4899,6 +5347,9 @@ const make = Effect.gen(function* () {
       yield* assertSendableThread(target.thread, parent?.thread.id, agentCityStore);
 
       const mode = input.mode ?? "auto";
+      if (mode === "fork") {
+        return yield* sendToThreadFork(scope, input, parent, target);
+      }
       const key = yield* requestKey(input.clientRequestId);
       const messageId = stableOperationMessageId({
         scope,

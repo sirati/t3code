@@ -40,6 +40,8 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  TurnItemId,
+  withMessageSenderNote,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
@@ -62,6 +64,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -5524,6 +5527,557 @@ describe("OrchestratorMcpService thread stop", () => {
             const projection = yield* orchestrator.getThreadProjection(guardedId);
             assert.deepEqual(projection.messages, []);
           }
+        }).pipe(Effect.provide(layerTest));
+      }),
+  );
+
+  it.effect(
+    "t3_thread_send mode:fork returns immediately, keeps hidden sideChat out of thread_workspace_state, leaves settled target untouched on no-op, rejoins on durable change, and rejects guarded targets",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("mcp-thread-send-fork-mode");
+        const cityStoreLayer = AgentCityStore.layer.pipe(
+          Layer.provide(NodeSqliteClient.layer({ filename: ":memory:" })),
+        );
+
+        const startedTurns = yield* Queue.unbounded<{
+          readonly turn: ProviderAdapter.ProviderAdapterTurnInput;
+          readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterEvent>;
+        }>();
+
+        const forkAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+          instanceId,
+          driver,
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: (input) =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+              return {
+                instanceId,
+                driver,
+                providerSessionId: input.providerSessionId,
+                providerSession: {
+                  id: input.providerSessionId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  status: "ready",
+                  cwd,
+                  model: modelSelection.model,
+                  capabilities: CodexProviderCapabilities,
+                  createdAt: now,
+                  updatedAt: now,
+                  lastError: null,
+                },
+                events: Stream.fromQueue(events),
+                ensureThread: ({ threadId: appThreadId }) =>
+                  Effect.succeed({
+                    id: ProviderThreadId.make(`provider-thread:${appThreadId}`),
+                    driver,
+                    providerInstanceId: instanceId,
+                    providerSessionId: input.providerSessionId,
+                    appThreadId,
+                    ownerNodeId: null,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: `native:${appThreadId}`,
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "idle",
+                    firstRunOrdinal: null,
+                    lastRunOrdinal: null,
+                    handoffIds: [],
+                    forkedFrom: null,
+                    createdAt: now,
+                    updatedAt: now,
+                  }),
+                resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+                forkThread: ({ targetThreadId }) =>
+                  Effect.succeed({
+                    id: ProviderThreadId.make(`provider-thread:${targetThreadId}`),
+                    driver,
+                    providerInstanceId: instanceId,
+                    providerSessionId: input.providerSessionId,
+                    appThreadId: targetThreadId,
+                    ownerNodeId: null,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: `native:${targetThreadId}`,
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "idle",
+                    firstRunOrdinal: null,
+                    lastRunOrdinal: null,
+                    handoffIds: [],
+                    forkedFrom: null,
+                    createdAt: now,
+                    updatedAt: now,
+                  }),
+                startTurn: (turn) =>
+                  Effect.gen(function* () {
+                    yield* Queue.offer(events, {
+                      type: "provider_turn.updated",
+                      driver,
+                      providerTurn: {
+                        id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+                        providerThreadId: turn.providerThread.id,
+                        nodeId: turn.rootNodeId,
+                        runAttemptId: turn.attemptId,
+                        nativeTurnRef: {
+                          driver,
+                          nativeId: `native-turn:${turn.attemptId}`,
+                          strength: "strong",
+                        },
+                        ordinal: turn.providerTurnOrdinal,
+                        status: "running",
+                        startedAt: now,
+                        completedAt: null,
+                      },
+                    });
+                    yield* Queue.offer(startedTurns, { turn, events });
+                  }),
+                steerTurn: () => Effect.die("unused"),
+                interruptTurn: () => Effect.void,
+                respondToRuntimeRequest: () => Effect.die("unused"),
+                readThreadSnapshot: () => Effect.die("unused"),
+                rollbackThread: () => Effect.die("unused"),
+              };
+            }),
+        };
+
+        const isolatedBase = McpToolkitSupport.makeMcpTestBaseLayer({
+          prefix: "t3-mcp-thread-send-fork-mode-",
+          name: "mcp-thread-send-fork-mode",
+          runEffectWorker: false,
+          adapterRegistry: ProviderAdapterRegistry.layerSingle(forkAdapter),
+          environmentDescriptor: defaultEnvDescriptor,
+        });
+        const layerTest = OrchestratorMcpService.layer.pipe(
+          Layer.provideMerge(Layer.merge(isolatedBase, cityStoreLayer)),
+        );
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const sql = yield* SqlClient.SqlClient;
+
+          // Deterministically drain the effect worker whenever runs or turns transition (turn start, checkpoint capture, background rejoin).
+          yield* Effect.forkScoped(
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "run.created" ||
+                  event.type === "run.updated" ||
+                  event.type === "provider-turn.updated",
+              ),
+              Stream.runForEach(() => worker.drain()),
+            ),
+            { startImmediately: true },
+          );
+
+          const projectId = ProjectId.make("project:mcp-fork-send");
+          const senderThreadId = ThreadId.make("thread:trash-agent");
+          const targetThreadId = ThreadId.make("thread:worker-target");
+          const postboxBaseId = ThreadId.make("postbox-base:fork-guard");
+          const nativeSubagentId = ThreadId.make("thread:native-subagent-fork-guard");
+          const sideChatId = ThreadId.make("thread:existing-sidechat");
+          const archivedTargetId = ThreadId.make("thread:archived-fork-guard");
+
+          const completeTurn = (
+            started: {
+              readonly turn: ProviderAdapter.ProviderAdapterTurnInput;
+              readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterEvent>;
+            },
+            replyText: string,
+            structuredOutput?: Schema.Json,
+          ) =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              if (structuredOutput !== undefined) {
+                yield* orchestrator.dispatch({
+                  type: "run.output.submit",
+                  commandId: CommandId.make(`submit-output:${started.turn.runId}`),
+                  threadId: started.turn.threadId,
+                  runId: started.turn.runId,
+                  value: structuredOutput,
+                });
+              }
+              const msgId = MessageId.make(`assistant:${started.turn.attemptId}`);
+              yield* Queue.offer(started.events, {
+                type: "turn_item.updated",
+                driver,
+                turnItem: {
+                  id: TurnItemId.make(`item:${started.turn.attemptId}`),
+                  threadId: started.turn.threadId,
+                  runId: started.turn.runId,
+                  nodeId: started.turn.rootNodeId,
+                  providerThreadId: started.turn.providerThread.id,
+                  providerTurnId: ProviderTurnId.make(`provider-turn:${started.turn.attemptId}`),
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: started.turn.providerTurnOrdinal * 10 + 1,
+                  type: "assistant_message",
+                  messageId: msgId,
+                  text: replyText,
+                  streaming: false,
+                  status: "completed",
+                  title: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              });
+              const providerTurnId = ProviderTurnId.make(`provider-turn:${started.turn.attemptId}`);
+              yield* Queue.offer(started.events, {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: {
+                  id: providerTurnId,
+                  providerThreadId: started.turn.providerThread.id,
+                  nodeId: started.turn.rootNodeId,
+                  runAttemptId: started.turn.attemptId,
+                  nativeTurnRef: {
+                    driver,
+                    nativeId: `native-turn:${started.turn.attemptId}`,
+                    strength: "strong",
+                  },
+                  ordinal: started.turn.providerTurnOrdinal,
+                  status: "completed",
+                  startedAt: now,
+                  completedAt: now,
+                },
+              });
+              yield* Queue.offer(started.events, {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: started.turn.providerThread.id,
+                providerTurnId,
+                runOrdinal: started.turn.runOrdinal,
+                status: "completed",
+                failure: null,
+                threadDisposition: "reusable",
+              });
+            });
+
+          // Create target thread with 1 completed run, then settle it (idle in user mailbox).
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:target"),
+            threadId: targetThreadId,
+            projectId,
+            title: "Worker Target",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("seed:target:1"),
+            threadId: targetThreadId,
+            messageId: MessageId.make("msg:target:1"),
+            text: "Initial setup",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const targetRun1Done = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.threadId === targetThreadId &&
+                event.type === "run.updated" &&
+                event.payload.status === "completed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+          const seedTurn = yield* Queue.take(startedTurns);
+          yield* completeTurn(seedTurn, "Ready.");
+          yield* Fiber.join(targetRun1Done);
+          yield* orchestrator.dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("settle:target"),
+            threadId: targetThreadId,
+          });
+          const targetBeforeFork = yield* orchestrator.getThreadProjection(targetThreadId);
+
+          // Create an active caller thread (Trash agent) so senderThreadId attribution is exercised.
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:sender"),
+            threadId: senderThreadId,
+            projectId,
+            title: "Trash",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("seed:sender:1"),
+            threadId: senderThreadId,
+            messageId: MessageId.make("msg:sender:1"),
+            text: "Collect trash across idle workers",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          // Drain sender's running turn from queue (sender stays active while calling MCP tools).
+          yield* Queue.take(startedTurns);
+
+          const senderScope: McpInvocationScope = {
+            environmentId: defaultEnvDescriptor.environmentId,
+            requestNamespace: `session:${senderThreadId}`,
+            thread: {
+              threadId: senderThreadId,
+              providerSessionId: `session:${senderThreadId}`,
+              providerInstanceId: instanceId,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          };
+
+          const noopArchived = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "thread.archived" && event.threadId.startsWith("fork-send:"),
+            ),
+            Stream.take(1),
+            Stream.runHead,
+            Effect.forkScoped,
+          );
+
+          const noopSent = yield* service.sendToThread(senderScope, {
+            threadId: targetThreadId,
+            message: "Clean up stale build artifacts in your worktree.",
+            mode: "fork",
+            clientRequestId: "trash-noop-1",
+          });
+
+          // Returns immediately before the forked turn finishes.
+          assert.equal(noopSent.delivery, "forked");
+          assert.equal(noopSent.threadId, targetThreadId);
+          assert.isDefined(noopSent.forkThreadId);
+          assert.isDefined(noopSent.forkLink);
+          const noopForkId = noopSent.forkThreadId!;
+          assert.isTrue(noopForkId.startsWith("fork-send:"));
+
+          // Replay with identical clientRequestId + message returns the same fork and run.
+          const noopReplay = yield* service.sendToThread(senderScope, {
+            threadId: targetThreadId,
+            message: "Clean up stale build artifacts in your worktree.",
+            mode: "fork",
+            clientRequestId: "trash-noop-1",
+          });
+          assert.equal(noopReplay.forkThreadId, noopForkId);
+          assert.equal(noopReplay.runId, noopSent.runId);
+
+          // Reusing clientRequestId with a different message is rejected.
+          const conflictErr = yield* service
+            .sendToThread(senderScope, {
+              threadId: targetThreadId,
+              message: "Different message",
+              mode: "fork",
+              clientRequestId: "trash-noop-1",
+            })
+            .pipe(Effect.flip);
+          assert.equal(conflictErr.code, "invalid_request");
+
+          // Fork is hidden (sideChat: true) with zero thread_workspace_state rows and excluded from thread list.
+          const noopForkProjection = yield* orchestrator.getThreadProjection(noopForkId);
+          assert.equal(noopForkProjection.thread.lineage.sideChat, true);
+          assert.equal(noopForkProjection.thread.lineage.parentThreadId, targetThreadId);
+          const workspaceStateRows = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) as count FROM thread_workspace_state WHERE thread_id = ${noopForkId}
+          `;
+          assert.equal(workspaceStateRows[0]?.count ?? 0, 0);
+          const listed = yield* service.listThreads(senderScope, { allProjects: true });
+          assert.isFalse(listed.threads.some((item) => item.threadId === noopForkId));
+
+          // Drive Turn 1 (forked task) and verify sender attribution + fork framing (and no side-chat Q&A framing).
+          const noopTaskTurn = yield* Queue.take(startedTurns);
+          assert.equal(noopTaskTurn.turn.threadId, noopForkId);
+          assert.equal(noopTaskTurn.turn.message.senderThreadId, senderThreadId);
+          const renderedPrompt = withMessageSenderNote(
+            noopTaskTurn.turn.message,
+            noopTaskTurn.turn.message.text,
+          );
+          assert.include(
+            renderedPrompt,
+            `[T3 Code: the agent in T3 thread "${senderThreadId}" sent this message, not the user.]`,
+          );
+          assert.include(renderedPrompt, "[Fork-and-Rejoin Request]");
+          assert.include(renderedPrompt, "Clean up stale build artifacts in your worktree.");
+          assert.notInclude(renderedPrompt, "Answer the user's questions");
+          yield* completeTurn(noopTaskTurn, "Removed old dist cache.");
+
+          // Drive Turn 2 (reflection) with hasNewInfo: false.
+          const noopReflectionTurn = yield* Queue.take(startedTurns);
+          assert.equal(noopReflectionTurn.turn.threadId, noopForkId);
+          assert.include(noopReflectionTurn.turn.message.text, "hasNewInfo");
+          yield* completeTurn(noopReflectionTurn, "Nothing durable to note.", {
+            hasNewInfo: false,
+          });
+
+          // Background fiber settles and archives the ephemeral fork.
+          yield* Fiber.join(noopArchived);
+          const settledNoopFork = yield* orchestrator.getThreadProjection(noopForkId);
+          assert.equal(settledNoopFork.thread.settledOverride, "settled");
+          assert.isNotNull(settledNoopFork.thread.archivedAt);
+
+          // Target thread remained 100% untouched: still settled, zero new runs or messages!
+          const untouchedTarget = yield* orchestrator.getThreadProjection(targetThreadId);
+          assert.equal(untouchedTarget.thread.settledOverride, "settled");
+          assert.equal(untouchedTarget.runs.length, targetBeforeFork.runs.length);
+          assert.equal(untouchedTarget.messages.length, targetBeforeFork.messages.length);
+
+          // Hidden fork is still discoverable via target's childForks on t3_thread_read.
+          const targetRead = yield* service.readThread(senderScope, { threadId: targetThreadId });
+          assert.isTrue(targetRead.childForks?.some((fork) => fork.threadId === noopForkId));
+
+          const rejoinForkArchived = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "thread.archived" &&
+                event.threadId.startsWith("fork-send:") &&
+                event.threadId !== noopForkId,
+            ),
+            Stream.take(1),
+            Stream.runHead,
+            Effect.forkScoped,
+          );
+
+          const rejoinSent = yield* service.sendToThread(senderScope, {
+            threadId: targetThreadId,
+            message: "Clean up caches and report if workspace setup broke.",
+            mode: "fork",
+            clientRequestId: "trash-rejoin-1",
+          });
+          assert.equal(rejoinSent.delivery, "forked");
+          const rejoinForkId = rejoinSent.forkThreadId!;
+
+          const rejoinTaskTurn = yield* Queue.take(startedTurns);
+          assert.equal(rejoinTaskTurn.turn.threadId, rejoinForkId);
+          yield* completeTurn(rejoinTaskTurn, "Removed stale venv; recreate before running tests.");
+
+          const rejoinReflectionTurn = yield* Queue.take(startedTurns);
+          assert.equal(rejoinReflectionTurn.turn.threadId, rejoinForkId);
+          yield* completeTurn(rejoinReflectionTurn, "Durable note recorded.", {
+            hasNewInfo: true,
+            note: "Removed stale .venv during cleanup; run uv sync before tests.",
+          });
+
+          yield* Fiber.join(rejoinForkArchived);
+          const archivedRejoinFork = yield* orchestrator.getThreadProjection(rejoinForkId);
+          assert.equal(archivedRejoinFork.thread.settledOverride, "settled");
+          assert.isNotNull(archivedRejoinFork.thread.archivedAt);
+
+          const targetAfterRejoin = yield* orchestrator.getThreadProjection(targetThreadId);
+          assert.equal(targetAfterRejoin.runs.length, 2);
+          const rejoinMessage = targetAfterRejoin.messages.find((msg) =>
+            msg.text.includes("[Durable Task Note:"),
+          );
+          assert.isDefined(rejoinMessage);
+          assert.include(
+            rejoinMessage!.text,
+            "Removed stale .venv during cleanup; run uv sync before tests.",
+          );
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:postbox-base"),
+            threadId: postboxBaseId,
+            projectId,
+            title: "[Postbox] Guard",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:native-sub"),
+            threadId: nativeSubagentId,
+            projectId,
+            title: "Native Subagent",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            subagentParent: { parentThreadId: targetThreadId, rootThreadId: targetThreadId },
+            createdBy: "agent",
+            creationSource: "provider",
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make("create:sidechat"),
+            sourceThreadId: targetThreadId,
+            targetThreadId: sideChatId,
+            sourcePoint: { type: "latest_stable" },
+            title: "Side chat",
+            sideChat: true,
+            createdBy: "system",
+            creationSource: "server",
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:archived"),
+            threadId: archivedTargetId,
+            projectId,
+            title: "Archived",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("archive:archived"),
+            threadId: archivedTargetId,
+          });
+
+          for (const blockedId of [postboxBaseId, nativeSubagentId, sideChatId, archivedTargetId]) {
+            const err = yield* service
+              .sendToThread(senderScope, {
+                threadId: blockedId,
+                message: "Should be blocked",
+                mode: "fork",
+              })
+              .pipe(Effect.flip);
+            assert.equal(err.code, "thread_not_sendable");
+          }
+
+          const freshErr = yield* service
+            .sendToThread(senderScope, {
+              threadId: targetThreadId,
+              message: "Invalid combo",
+              mode: "fork",
+              freshContext: true,
+            })
+            .pipe(Effect.flip);
+          assert.equal(freshErr.code, "invalid_request");
         }).pipe(Effect.provide(layerTest));
       }),
   );

@@ -92,6 +92,14 @@ export class SideChatCacheForkConfigOverride extends Context.Reference<
   defaultValue: () => undefined,
 }) {}
 
+/** Set by callers (e.g. CachePreservingForkService) that already handled busy-fork policy. */
+export class BypassSideChatCacheFork extends Context.Reference<boolean>(
+  "t3/orchestration-v2/BypassSideChatCacheFork",
+  {
+    defaultValue: () => false,
+  },
+) {}
+
 export type SideChatCacheForkSkipReason =
   | "verifier_thread"
   | "not_side_chat"
@@ -1310,12 +1318,14 @@ const make = Effect.gen(function* () {
       command: SideChatMessageDispatchCommand,
       dispatchInner: () => Effect.Effect<Orchestrator.OrchestratorV2DispatchResult, E, R>,
     ): Effect.fn.Return<SideChatCacheForkDispatchOutcome, E, R> {
-      // Fast-path non-side-chat and verifier messages with a single thread-row lookup.
-      if (command.threadId.startsWith("t3-verifier:")) {
+      // Fast-path non-side-chat, verifier, and already-handled cache-preserving fork messages.
+      if (command.threadId.startsWith("t3-verifier:") || (yield* BypassSideChatCacheFork)) {
         return {
           dispatch: yield* dispatchInner(),
           strategy: "passthrough" as const,
-          skipReason: "verifier_thread" as const,
+          skipReason: command.threadId.startsWith("t3-verifier:")
+            ? ("verifier_thread" as const)
+            : ("already_started" as const),
           sourceThreadId: null,
           preferredAccount: null,
           reanchoredSourceRunId: null,

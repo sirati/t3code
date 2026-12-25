@@ -8,6 +8,7 @@ import {
   IDLE_COMPACTION_TEXT,
   MessageId,
   type ModelSelection,
+  type ProjectId,
   type ProviderDriverKind,
   type ProviderInstanceId,
   type RunAttemptId,
@@ -34,6 +35,10 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Hex from "effect/encoding/Hex";
 
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  CliproxyAccountPinStore,
+  type CliproxyAccountPinStoreShape,
+} from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import {
   buildForkHandoffPrelude,
@@ -42,10 +47,10 @@ import {
 } from "./AgentCityPresets.ts";
 import * as CachePreservingForkService from "./CachePreservingForkService.ts";
 
-const TURN_WAIT_TIMEOUT_MS = Duration.toMillis(Duration.minutes(15));
-const COMPACT_WAIT_TIMEOUT_MS = Duration.toMillis(Duration.minutes(10));
+export const FORK_TURN_WAIT_TIMEOUT_MS = Duration.toMillis(Duration.minutes(15));
+export const FORK_REFLECTION_WAIT_TIMEOUT_MS = Duration.toMillis(Duration.minutes(10));
 
-const REFLECTION_OUTPUT_JSON_SCHEMA: Readonly<Record<string, Schema.Json>> = {
+export const REFLECTION_OUTPUT_JSON_SCHEMA: Readonly<Record<string, Schema.Json>> = {
   type: "object",
   additionalProperties: false,
   required: ["hasNewInfo"],
@@ -64,6 +69,75 @@ const REFLECTION_OUTPUT_JSON_SCHEMA: Readonly<Record<string, Schema.Json>> = {
 };
 
 const decodeReflection = Schema.decodeUnknownOption(ForkLoopReflectionOutput);
+
+export function parseForkLoopReflection(
+  output: unknown,
+  reply: string,
+): { readonly hasNewInfo: boolean; readonly appendedNote: string | null } {
+  const parsedStructured = decodeReflection(output);
+  if (parsedStructured._tag === "Some") {
+    const candidate = parsedStructured.value.note?.trim() ?? "";
+    if (parsedStructured.value.hasNewInfo && candidate.length > 0) {
+      return { hasNewInfo: true, appendedNote: candidate };
+    }
+    return { hasNewInfo: false, appendedNote: null };
+  }
+
+  // Fallback if the provider answered in plain text instead of calling t3_submit_output.
+  const trimmed = reply.trim();
+  const looksNegative =
+    trimmed.length === 0 || /^(?:no\b|nothing new\b|none\b|no new information\b)/i.test(trimmed);
+  if (!looksNegative) {
+    return { hasNewInfo: true, appendedNote: trimmed };
+  }
+  return { hasNewInfo: false, appendedNote: null };
+}
+
+export function buildDurableTaskNoteMessage(note: string): string {
+  return ["[Durable Task Note: added after a forked run; reply only with OK]", note].join("\n");
+}
+
+export const settleAndArchiveEphemeralFork = Effect.fn(
+  "ThreadCompactService.settleAndArchiveEphemeralFork",
+)(function* (input: {
+  readonly threads: Pick<ThreadManagement.ThreadManagementService["Service"], "dispatch">;
+  readonly pinStore?:
+    | Pick<CliproxyAccountPinStoreShape, "clearPinnedAccount" | "forgetThread">
+    | undefined;
+  readonly forkThreadId: ThreadId;
+  readonly commandPrefix: string;
+  readonly stopIfActive?: boolean | undefined;
+  readonly stopReason?: string | undefined;
+}) {
+  if (input.pinStore !== undefined) {
+    input.pinStore.clearPinnedAccount(input.forkThreadId);
+    input.pinStore.forgetThread(input.forkThreadId);
+  }
+  if (input.stopIfActive === true) {
+    yield* input.threads
+      .dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make(`${input.commandPrefix}:stop`),
+        threadId: input.forkThreadId,
+        reason: input.stopReason ?? "Ephemeral fork run ended.",
+      })
+      .pipe(Effect.ignore);
+  }
+  yield* input.threads
+    .dispatch({
+      type: "thread.settle",
+      commandId: CommandId.make(`${input.commandPrefix}:settle`),
+      threadId: input.forkThreadId,
+    })
+    .pipe(Effect.ignore);
+  yield* input.threads
+    .dispatch({
+      type: "thread.archive",
+      commandId: CommandId.make(`${input.commandPrefix}:archive`),
+      threadId: input.forkThreadId,
+    })
+    .pipe(Effect.ignore);
+});
 
 /** Drivers whose `startTurn` parses `/compact <instructions>` natively. */
 export function supportsNativeCompactInstructions(driver: ProviderDriverKind | null): boolean {
@@ -106,6 +180,7 @@ const make = Effect.gen(function* () {
   const cachePreservingFork = yield* Effect.serviceOption(
     CachePreservingForkService.CachePreservingForkService,
   );
+  const pinStore = Option.getOrUndefined(yield* Effect.serviceOption(CliproxyAccountPinStore));
 
   const nextToken = (prefix: string) =>
     random.randomBytes(8).pipe(Effect.map((bytes) => `${prefix}:${Hex.encode(bytes)}`));
@@ -176,7 +251,7 @@ const make = Effect.gen(function* () {
         projectId: shell.projectId,
         threadId: input.threadId,
         runId: sent.run.id,
-        timeoutMs: input.timeoutMs ?? TURN_WAIT_TIMEOUT_MS,
+        timeoutMs: input.timeoutMs ?? FORK_TURN_WAIT_TIMEOUT_MS,
       })
       .pipe(Effect.mapError(mapError("internal", "Failed while waiting for thread turn")));
     const finalRun = waited.run ?? sent.run;
@@ -186,6 +261,32 @@ const make = Effect.gen(function* () {
       run: finalRun,
       reply,
       output: finalRun.output?.value,
+    };
+  });
+
+  const waitForRun = Effect.fn("ThreadCompactService.waitForRun")(function* (input: {
+    readonly projectId: ProjectId;
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly timeoutMs?: number | undefined;
+  }) {
+    const waited = yield* threads
+      .waitForThread({
+        projectId: input.projectId,
+        threadId: input.threadId,
+        runId: input.runId,
+        timeoutMs: input.timeoutMs ?? FORK_TURN_WAIT_TIMEOUT_MS,
+      })
+      .pipe(Effect.mapError(mapError("internal", "Failed while waiting for thread turn")));
+    const finalRun = waited.run;
+    const reply =
+      finalRun !== null && finalRun.status === "completed"
+        ? yield* readRunReply(input.threadId, finalRun)
+        : "";
+    return {
+      run: finalRun,
+      reply,
+      output: finalRun?.output?.value,
     };
   });
 
@@ -210,7 +311,7 @@ const make = Effect.gen(function* () {
       const result = yield* sendAndWait({
         threadId: input.threadId,
         text: IDLE_COMPACTION_TEXT,
-        timeoutMs: COMPACT_WAIT_TIMEOUT_MS,
+        timeoutMs: FORK_REFLECTION_WAIT_TIMEOUT_MS,
         waitForCompletion,
       });
       return {
@@ -225,7 +326,7 @@ const make = Effect.gen(function* () {
       const result = yield* sendAndWait({
         threadId: input.threadId,
         text: `${IDLE_COMPACTION_TEXT} ${instructions}`,
-        timeoutMs: COMPACT_WAIT_TIMEOUT_MS,
+        timeoutMs: FORK_REFLECTION_WAIT_TIMEOUT_MS,
         waitForCompletion,
       });
       return {
@@ -248,14 +349,14 @@ const make = Effect.gen(function* () {
     yield* sendAndWait({
       threadId: input.threadId,
       text: focusPrompt,
-      timeoutMs: COMPACT_WAIT_TIMEOUT_MS,
+      timeoutMs: FORK_REFLECTION_WAIT_TIMEOUT_MS,
       waitForCompletion: true,
     });
 
     const compactResult = yield* sendAndWait({
       threadId: input.threadId,
       text: IDLE_COMPACTION_TEXT,
-      timeoutMs: COMPACT_WAIT_TIMEOUT_MS,
+      timeoutMs: FORK_REFLECTION_WAIT_TIMEOUT_MS,
       waitForCompletion,
     });
 
@@ -313,7 +414,7 @@ const make = Effect.gen(function* () {
       const preserveTurn = yield* sendAndWait({
         threadId: input.sourceThreadId,
         text: askPrompt,
-        timeoutMs: COMPACT_WAIT_TIMEOUT_MS,
+        timeoutMs: FORK_REFLECTION_WAIT_TIMEOUT_MS,
         waitForCompletion: true,
       });
       if (preserveTurn.reply.trim().length > 0) {
@@ -438,20 +539,27 @@ const make = Effect.gen(function* () {
       });
     }
 
-    // 1. Fork the base thread so execution history never pollutes the base context.
+    // 1. Fork the base thread as a hidden sideChat so execution history never pollutes
+    //    the base context or appears in the sidebar/mailbox.
     const forkCommandId = CommandId.make(yield* nextToken("agent-city:fork-loop"));
     const forkThreadId = ThreadId.make(`${forkCommandId}:fork`);
     const loopTitle = input.title ?? `${baseShell.title} (run)`;
     const trimmedLoopTitle = loopTitle.trim();
+    let initialRunId: RunId | null = null;
+    let modelConfiguredByFork = false;
     if (Option.isSome(cachePreservingFork)) {
-      yield* cachePreservingFork.value
+      const forkResult = yield* cachePreservingFork.value
         .forkPreservingCache({
           threadId: input.baseThreadId,
           targetThreadId: forkThreadId,
+          forkCommandId,
           forkKind: "compact_loop",
+          sideChat: true,
           ...(trimmedLoopTitle.length > 0
             ? { title: TrimmedNonEmptyString.make(trimmedLoopTitle) }
             : {}),
+          ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+          initialPrompt: input.taskPrompt,
           ...(input.busyForkStrategy === undefined
             ? {}
             : { busyForkStrategy: input.busyForkStrategy }),
@@ -460,6 +568,8 @@ const make = Effect.gen(function* () {
           creationSource: "server",
         })
         .pipe(Effect.mapError(mapError("fork_failed", "Could not fork base thread for loop run")));
+      initialRunId = forkResult.initialRunId;
+      modelConfiguredByFork = input.modelSelection !== undefined;
     } else {
       yield* threads
         .dispatch({
@@ -469,75 +579,93 @@ const make = Effect.gen(function* () {
           targetThreadId: forkThreadId,
           sourcePoint: { type: "latest_stable" },
           title: loopTitle,
+          sideChat: true,
           createdBy: "system",
           creationSource: "server",
         })
         .pipe(Effect.mapError(mapError("fork_failed", "Could not fork base thread for loop run")));
     }
 
-    yield* maybeConfigureModel(forkThreadId, baseShell.providerInstanceId, input.modelSelection);
-
-    // 2. Run the actual task on the ephemeral worker fork.
-    const taskTurn = yield* sendAndWait({
-      threadId: forkThreadId,
-      text: input.taskPrompt,
-      timeoutMs: TURN_WAIT_TIMEOUT_MS,
-      waitForCompletion: true,
-    });
-
-    // 3. Ask the worker fork if any genuinely new durable information must be preserved.
-    const reflectionPrompt = input.reflectionPrompt?.trim() || DEFAULT_FORK_LOOP_REFLECTION_PROMPT;
-    const reflectionTurn = yield* sendAndWait({
-      threadId: forkThreadId,
-      text: reflectionPrompt,
-      outputSchema: REFLECTION_OUTPUT_JSON_SCHEMA,
-      timeoutMs: COMPACT_WAIT_TIMEOUT_MS,
-      waitForCompletion: true,
-    });
-
-    let hasNewInfo = false;
-    let appendedNote: string | null = null;
-    const parsedStructured = decodeReflection(reflectionTurn.output);
-    if (parsedStructured._tag === "Some") {
-      const candidate = parsedStructured.value.note?.trim() ?? "";
-      if (parsedStructured.value.hasNewInfo && candidate.length > 0) {
-        hasNewInfo = true;
-        appendedNote = candidate;
+    let shouldStopOnCleanup = true;
+    return yield* Effect.gen(function* () {
+      if (!modelConfiguredByFork) {
+        yield* maybeConfigureModel(
+          forkThreadId,
+          baseShell.providerInstanceId,
+          input.modelSelection,
+        );
       }
-    } else {
-      // Fallback if the provider answered in plain text instead of calling t3_submit_output.
-      const trimmed = reflectionTurn.reply.trim();
-      const looksNegative =
-        trimmed.length === 0 ||
-        /^(?:no\b|nothing new\b|none\b|no new information\b)/i.test(trimmed);
-      if (!looksNegative) {
-        hasNewInfo = true;
-        appendedNote = trimmed;
-      }
-    }
 
-    // 4. Append ONLY when genuinely new durable info was found; otherwise leave base untouched
-    //    so prompt cache stays warm and "no action" runs never poison future iterations.
-    if (hasNewInfo && appendedNote !== null) {
-      const noteMessage = [
-        "[Durable Task Note: added after a forked run; reply only with OK]",
-        appendedNote,
-      ].join("\n");
-      yield* sendAndWait({
-        threadId: input.baseThreadId,
-        text: noteMessage,
-        timeoutMs: COMPACT_WAIT_TIMEOUT_MS,
+      // 2. Run (or await) the actual task on the ephemeral hidden worker fork.
+      const taskTurn =
+        initialRunId !== null
+          ? yield* waitForRun({
+              projectId: baseShell.projectId,
+              threadId: forkThreadId,
+              runId: initialRunId,
+              timeoutMs: FORK_TURN_WAIT_TIMEOUT_MS,
+            })
+          : yield* sendAndWait({
+              threadId: forkThreadId,
+              text: input.taskPrompt,
+              timeoutMs: FORK_TURN_WAIT_TIMEOUT_MS,
+              waitForCompletion: true,
+            });
+
+      // 3. Ask the worker fork if any genuinely new durable information must be preserved.
+      const reflectionPrompt =
+        input.reflectionPrompt?.trim() || DEFAULT_FORK_LOOP_REFLECTION_PROMPT;
+      const reflectionTurn = yield* sendAndWait({
+        threadId: forkThreadId,
+        text: reflectionPrompt,
+        outputSchema: REFLECTION_OUTPUT_JSON_SCHEMA,
+        timeoutMs: FORK_REFLECTION_WAIT_TIMEOUT_MS,
         waitForCompletion: true,
       });
-    }
 
-    return {
-      baseThreadId: input.baseThreadId,
-      forkThreadId,
-      taskReply: taskTurn.reply,
-      hasNewInfo,
-      appendedNote,
-    };
+      shouldStopOnCleanup =
+        (taskTurn.run !== null && !ThreadManagement.isTerminalRunStatus(taskTurn.run.status)) ||
+        !ThreadManagement.isTerminalRunStatus(reflectionTurn.run.status);
+
+      const { hasNewInfo, appendedNote } = parseForkLoopReflection(
+        reflectionTurn.output,
+        reflectionTurn.reply,
+      );
+
+      // 4. Append ONLY when genuinely new durable info was found; otherwise leave base untouched
+      //    so prompt cache stays warm and "no action" runs never poison future iterations.
+      if (hasNewInfo && appendedNote !== null) {
+        yield* sendAndWait({
+          threadId: input.baseThreadId,
+          text: buildDurableTaskNoteMessage(appendedNote),
+          timeoutMs: FORK_REFLECTION_WAIT_TIMEOUT_MS,
+          waitForCompletion: true,
+        });
+      }
+
+      return {
+        baseThreadId: input.baseThreadId,
+        forkThreadId,
+        taskReply: taskTurn.reply,
+        hasNewInfo,
+        appendedNote,
+      };
+    }).pipe(
+      Effect.ensuring(
+        Effect.uninterruptible(
+          Effect.suspend(() =>
+            settleAndArchiveEphemeralFork({
+              threads,
+              pinStore,
+              forkThreadId,
+              commandPrefix: forkCommandId,
+              stopIfActive: shouldStopOnCleanup,
+              stopReason: "Fork-loop run ended.",
+            }),
+          ),
+        ),
+      ),
+    );
   });
 
   return ThreadCompactService.of({

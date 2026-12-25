@@ -36,6 +36,33 @@ export const DEFAULT_FORK_LOOP_REFLECTION_PROMPT = [
   "If everything is working out and nothing new needs to be noted down, set `hasNewInfo` to `false` and omit `note`.",
 ].join("\n");
 
+export const DEFAULT_FORK_SEND_REFLECTION_PROMPT = [
+  "Forked request complete.",
+  "Decide strictly using structured output (`hasNewInfo` and optional `note`) whether any genuinely durable state changed that the main thread must know about.",
+  "Set `hasNewInfo` to `false` and omit `note` for routine cleanup, trash collection, read-only checks, status inspections, or replies already sent back to the sender.",
+  "Only set `hasNewInfo` to `true` with an ultra-brief factual `note` if durable repository, environment, or task state changed in a way that affects the main thread's ongoing work.",
+  "Never write a diary, action log, or confirmation message.",
+].join("\n");
+
+export function buildForkSendPrompt(input: {
+  readonly targetThreadLink: string;
+  readonly senderLink?: string | undefined;
+  readonly message: string;
+}): string {
+  const replyHint =
+    input.senderLink !== undefined
+      ? `Reply to the sender (${input.senderLink}) if requested or appropriate.`
+      : "Reply to the sender if requested or appropriate.";
+  return [
+    "[Fork-and-Rejoin Request]",
+    `You are running in an isolated hidden fork of ${input.targetThreadLink} so this request does not pollute the main thread's context or wake the user's mailbox.`,
+    `Handle the request below here. ${replyHint}`,
+    "After your turn finishes, you will be asked whether any genuinely durable state changed that the main thread must know; routine cleanup, read-only checks, or replies already sent to the sender do not rejoin the main thread.",
+    "",
+    input.message,
+  ].join("\n");
+}
+
 export const DEFAULT_FORK_COMPACT_INSTRUCTIONS = [
   "Compact this planning conversation for the implementation agent that is about to continue from this fork.",
   "Preserve concrete environment facts, exact file paths, architecture decisions, constraints, edge cases, and verification commands so the implementation agent can reorient immediately without re-searching the codebase.",

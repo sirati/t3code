@@ -230,6 +230,18 @@ export function buildAntigravitySessionSystemPromptAppend(input?: {
     : PULL_REQUEST_LINKING_INSTRUCTIONS;
 }
 
+function formatAntigravityFirstForkPromptNotice(input: {
+  readonly appDataDir: string;
+  readonly forkSessionId: string;
+  readonly path: Pick<Path.Path, "join">;
+}): string | undefined {
+  const forkSessionId = input.forkSessionId.trim();
+  const appDataDir = input.appDataDir.trim();
+  if (forkSessionId.length === 0 || appDataDir.length === 0) return undefined;
+  const artifactDirectoryPath = input.path.join(appDataDir, "brain", forkSessionId);
+  return `[Fork session info: your real Conversation ID is \`${forkSessionId}\` and your Artifact Directory Path is \`${artifactDirectoryPath}\` (use this path for artifacts, scratch files, and transcripts instead of the parent ID in \`<user_information>\`).]`;
+}
+
 interface AntigravityFlavorServices {
   readonly random: SecureRandom.SecureRandom["Service"];
   readonly fileSystem: FileSystem.FileSystem;
@@ -939,6 +951,15 @@ export function makeAntigravityAcpAdapterFlavor(
               Effect.provideService(Path.Path, options.path),
               Effect.asVoid,
             ),
+          formatFirstForkPromptNotice: (nativeSessionId) =>
+            formatAntigravityFirstForkPromptNotice({
+              appDataDir: options.path.join(
+                options.path.resolve(profileDirectory),
+                "antigravity-acp",
+              ),
+              forkSessionId: nativeSessionId,
+              path: options.path,
+            }),
         }),
   };
 }

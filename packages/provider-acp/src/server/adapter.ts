@@ -1073,6 +1073,11 @@ export interface AcpAdapterFlavor {
     ) => NonNullable<EffectAcpSchema.ForkSessionRequest["_meta"]>;
   };
   /**
+   * Optional notice appended once to the first `session/prompt` sent to a native session
+   * freshly created by `session/fork` (without mutating the persisted user message).
+   */
+  readonly formatFirstForkPromptNotice?: (nativeSessionId: string) => string | undefined;
+  /**
    * Compacts with the agent's own request, for agents that answer a `/compact` prompt as chat.
    * Compaction is refused when `supported` rejects the running agent's `initialize` result.
    */
@@ -3475,6 +3480,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const activeSessionId = yield* Ref.make<string | null>(null);
         // Tracks a session reopened via `session/resume` until its first non-continuation prompt.
         const resumedSessionAwaitingFirstPrompt = yield* Ref.make<string | null>(null);
+        // Native session IDs created via `session/fork` that have not sent their first prompt yet.
+        const pendingForkNoticeSessionIds = yield* Ref.make(new Set<string>());
         // Reported through hasPendingBackgroundWorkForThread so the run keeps ingesting their replies.
         const trailingTranscriptDrains = new Set<ActiveAcpSubagent>();
         // Outliving subagents (e.g. swarm workers) that parked at idle and may wake in a later turn.
@@ -13654,16 +13661,29 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             !isNativeSlashCommand &&
             (compactionMarker !== undefined ||
               (yield* Ref.get(promptRuntimeInstructions)).get(sessionId) !== runtimeInstructions);
-          const promptText = flavor.buildAttachmentPrompt ? trimMessageText(text) : text;
-          const prompt: Array<EffectAcpSchema.ContentBlock> =
-            promptText.length > 0 ? [{ type: "text", text: promptText }] : [];
-          prompt.push(...attachmentBlocks);
-          if (prompt.length === 0) {
+          const basePromptText = flavor.buildAttachmentPrompt ? trimMessageText(text) : text;
+          if (basePromptText.length === 0 && attachmentBlocks.length === 0) {
             return yield* new ProviderAdapter.ProviderAdapterProtocolError({
               driver,
               detail: "ACP turn requires non-empty text or attachments",
             });
           }
+          const hasPendingForkNotice =
+            !isNativeSlashCommand &&
+            flavor.formatFirstForkPromptNotice !== undefined &&
+            (yield* Ref.get(pendingForkNoticeSessionIds)).has(sessionId);
+          const forkNotice = hasPendingForkNotice
+            ? flavor.formatFirstForkPromptNotice?.(sessionId)?.trim()
+            : undefined;
+          const promptText =
+            forkNotice !== undefined && forkNotice.length > 0
+              ? basePromptText.length > 0
+                ? `${basePromptText}\n\n${forkNotice}`
+                : forkNotice
+              : basePromptText;
+          const prompt: Array<EffectAcpSchema.ContentBlock> =
+            promptText.length > 0 ? [{ type: "text", text: promptText }] : [];
+          prompt.push(...attachmentBlocks);
           if (appContextEntries.length > 0) {
             prompt.unshift(
               ...appContextEntries.map((entry) => ({
@@ -13681,6 +13701,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
             appContextEntries,
             compactionMarker,
+            consumedForkNotice: hasPendingForkNotice,
           };
         });
 
@@ -14766,6 +14787,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     sequence: ++context.appContextSequence,
                   }
                 : undefined;
+            if (compactSession === undefined && promptParts?.consumedForkNotice === true) {
+              yield* Ref.update(pendingForkNoticeSessionIds, (current) => {
+                if (!current.has(requestedSessionId)) return current;
+                const next = new Set(current);
+                next.delete(requestedSessionId);
+                return next;
+              });
+            }
             yield* followPrompt(
               context,
               (superseded) =>
@@ -16300,6 +16329,17 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     acpMcpActivation(mcpContext),
                     forkMeta,
                   );
+                  if (
+                    flavor.formatFirstForkPromptNotice !== undefined &&
+                    forked.sessionId.trim().length > 0 &&
+                    forked.sessionId !== sourceSessionId
+                  ) {
+                    yield* Ref.update(pendingForkNoticeSessionIds, (current) => {
+                      const next = new Set(current);
+                      next.add(forked.sessionId);
+                      return next;
+                    });
+                  }
                   rememberTerminalEnvironment(
                     forked.sessionId,
                     yield* readSessionTerminalEnvironment(forkInput.targetThreadId),

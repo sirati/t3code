@@ -951,4 +951,143 @@ describe("makeAcpAdapter background wait & deferred finalize regressions", () =>
         assert.isFalse(yield* h.session.hasPendingBackgroundWork!);
       }).pipe(Effect.provide(acpAdapterTestLayer)),
   );
+
+  it.effect(
+    "appends formatFirstForkPromptNotice only to the first prompt on a newly forked native session",
+    () =>
+      Effect.gen(function* () {
+        const seenPrompts: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>> = [];
+        const extractFirstText = (blocks: ReadonlyArray<EffectAcpSchema.ContentBlock>) =>
+          blocks.find((block): block is { readonly type: "text"; readonly text: string } => {
+            return block.type === "text";
+          })?.text ?? "";
+
+        const forkInitializeResult: EffectAcpSchema.InitializeResponse = {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { resume: {}, fork: {} },
+            promptCapabilities: { image: true, audio: false, embeddedContext: true },
+          },
+        };
+        const h = yield* openAcpTestSession({
+          sessionId: "parent-session-1",
+          flavor: {
+            formatFirstForkPromptNotice: (nativeSessionId) =>
+              `[Fork session info: your real Conversation ID is \`${nativeSessionId}\` and your Artifact Directory Path is \`/tmp/antigravity-acp/brain/${nativeSessionId}\` (use this path for artifacts, scratch files, and transcripts instead of the parent ID in \`<user_information>\`).]`,
+          },
+          runtime: {
+            initializeResult: forkInitializeResult,
+            onForkSession: (sourceId) => {
+              const nextSessionId = sourceId === "parent-session-1" ? "fork-session-2" : sourceId;
+              return Effect.succeed({
+                sessionId: nextSessionId,
+                initializeResult: forkInitializeResult,
+                sessionSetupResult: {
+                  sessionId: nextSessionId,
+                  configOptions: [],
+                  models: null,
+                  modes: null,
+                },
+                modelConfigId: undefined,
+              });
+            },
+            onPrompt: (payload, _opts, ctrl) =>
+              Effect.gen(function* () {
+                seenPrompts.push(payload.prompt);
+                yield* ctrl.emitSessionUpdate(textChunk("ok"));
+                yield* ctrl.emitSessionUpdate(USAGE_UPDATE);
+                return END_TURN;
+              }),
+          },
+        });
+
+        // 1. Non-forked session never appends the fork notice.
+        yield* h.startTurn("hello parent");
+        assert.equal((yield* h.waitForTerminals(1))?.status, "completed");
+        expect(extractFirstText(seenPrompts[0]!)).not.toContain("[Fork session info:");
+
+        // 2. First turn on a newly forked session appends the notice after "\n\n".
+        const forked = yield* h.session.forkThread({
+          sourceProviderThread: h.providerThread,
+          targetThreadId: ThreadId.make("thread-acp-fork-target"),
+        });
+        yield* h.startTurn("hello fork step 1", { providerThread: forked });
+        assert.equal((yield* h.waitForTerminals(2))?.status, "completed");
+        const expectedNotice =
+          "[Fork session info: your real Conversation ID is `fork-session-2` and your Artifact Directory Path is `/tmp/antigravity-acp/brain/fork-session-2` (use this path for artifacts, scratch files, and transcripts instead of the parent ID in `<user_information>`).]";
+        expect(extractFirstText(seenPrompts[1]!)).toContain(`\n\n${expectedNotice}`);
+
+        // 3. Second turn on the same forked session does not re-append the notice.
+        yield* h.startTurn("hello fork step 2", { providerThread: forked });
+        assert.equal((yield* h.waitForTerminals(3))?.status, "completed");
+        expect(extractFirstText(seenPrompts[2]!)).not.toContain("[Fork session info:");
+
+        // 4. Fork returning the same session ID as its parent does not append the notice.
+        const sameIdFork = yield* h.session.forkThread({
+          sourceProviderThread: forked,
+          targetThreadId: ThreadId.make("thread-acp-fork-same-id"),
+        });
+        yield* h.startTurn("hello same id", { providerThread: sameIdFork });
+        assert.equal((yield* h.waitForTerminals(4))?.status, "completed");
+        expect(extractFirstText(seenPrompts[3]!)).not.toContain("[Fork session info:");
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
+
+  it.effect(
+    "generic ACP adapters without formatFirstForkPromptNotice never append a fork notice",
+    () =>
+      Effect.gen(function* () {
+        const seenPrompts: Array<string> = [];
+        const forkInitializeResult: EffectAcpSchema.InitializeResponse = {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { resume: {}, fork: {} },
+            promptCapabilities: { image: true, audio: false, embeddedContext: true },
+          },
+        };
+        const h = yield* openAcpTestSession({
+          sessionId: "generic-parent-1",
+          flavor: {
+            driver: ProviderDriverKind.make("opencode"),
+          },
+          runtime: {
+            initializeResult: forkInitializeResult,
+            onForkSession: () =>
+              Effect.succeed({
+                sessionId: "generic-fork-2",
+                initializeResult: forkInitializeResult,
+                sessionSetupResult: {
+                  sessionId: "generic-fork-2",
+                  configOptions: [],
+                  models: null,
+                  modes: null,
+                },
+                modelConfigId: undefined,
+              }),
+            onPrompt: (payload, _opts, ctrl) =>
+              Effect.gen(function* () {
+                seenPrompts.push(
+                  payload.prompt
+                    .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                    .join("\n"),
+                );
+                yield* ctrl.emitSessionUpdate(textChunk("ok"));
+                yield* ctrl.emitSessionUpdate(USAGE_UPDATE);
+                return END_TURN;
+              }),
+          },
+        });
+
+        const forked = yield* h.session.forkThread({
+          sourceProviderThread: h.providerThread,
+          targetThreadId: ThreadId.make("thread-generic-fork-target"),
+        });
+        yield* h.startTurn("hello generic fork", { providerThread: forked });
+        assert.equal((yield* h.waitForTerminals(1))?.status, "completed");
+        expect(seenPrompts).toHaveLength(1);
+        expect(seenPrompts[0]).not.toContain("[Fork session info:");
+      }).pipe(Effect.provide(acpAdapterTestLayer)),
+  );
 });

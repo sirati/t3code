@@ -4915,5 +4915,71 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
           assertError(openErr);
         }).pipe(Effect.provide(layerSession)),
     );
+
+    it.effect(
+      "appends the fork Conversation ID and Artifact Directory Path notice only on Step 1 after native session/fork",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const profile = yield* makeAgyProfile("t3-agy-fork-step1-notice-");
+          const forkSessionId = "11111111-2222-4333-8444-555555555555";
+          const seenFirstTextBlocks: Array<string> = [];
+
+          const agy = yield* openAgyHarness({
+            profileDirectory: profile.dir,
+            runtime: {
+              initializeResult: agyInit(undefined, {
+                agentCapabilities: {
+                  loadSession: true,
+                  sessionCapabilities: { resume: {}, fork: {} },
+                  promptCapabilities: { image: true, audio: false, embeddedContext: true },
+                },
+              }),
+              onForkSession: () => Effect.succeed(agyStartResult(forkSessionId)),
+              onPrompt: (payload, _opts, ctrl) =>
+                Effect.gen(function* () {
+                  const firstText =
+                    payload.prompt.find(
+                      (block): block is { readonly type: "text"; readonly text: string } =>
+                        block.type === "text",
+                    )?.text ?? "";
+                  seenFirstTextBlocks.push(firstText);
+                  yield* ctrl.emitSessionUpdate(u.msg("ok"));
+                  yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                  return END_TURN;
+                }),
+            },
+          });
+
+          // Non-forked parent turn never gets the fork notice.
+          assert.equal((yield* agy.thread.turn("parent turn")).terminal.status, "completed");
+          assert.notInclude(seenFirstTextBlocks[0]!, "[Fork session info:");
+
+          // Native session/fork followed by Step 1 appends the exact notice with resolved appDataDir.
+          const targetThreadId = ThreadId.make("thread-agy-fork-step1-target");
+          const forkedProviderThread = yield* agy.thread.fork({
+            targetThreadId,
+          });
+          const forkedThread = yield* agy.harness.ensureThread({
+            threadId: targetThreadId,
+            existingProviderThread: forkedProviderThread,
+          });
+          assert.equal((yield* forkedThread.turn("fork step 1")).terminal.status, "completed");
+
+          const expectedArtifactDir = path.join(
+            path.resolve(profile.dir),
+            "antigravity-acp",
+            "brain",
+            forkSessionId,
+          );
+          const expectedNotice = `[Fork session info: your real Conversation ID is \`${forkSessionId}\` and your Artifact Directory Path is \`${expectedArtifactDir}\` (use this path for artifacts, scratch files, and transcripts instead of the parent ID in \`<user_information>\`).]`;
+          assert.include(seenFirstTextBlocks[1]!, `\n\n${expectedNotice}`);
+          assert.isTrue(seenFirstTextBlocks[1]!.endsWith(`\n\n${expectedNotice}`));
+
+          // Step 2 on the same forked session does not re-append the notice.
+          assert.equal((yield* forkedThread.turn("fork step 2")).terminal.status, "completed");
+          assert.notInclude(seenFirstTextBlocks[2]!, "[Fork session info:");
+        }).pipe(Effect.provide(layerSession)),
+    );
   });
 });

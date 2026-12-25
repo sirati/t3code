@@ -64,15 +64,14 @@ import { encodeThreadSnapshotBody } from "./threadSnapshotBody.ts";
 import { boundedSnapshotResponseFields } from "./ThreadStream.ts";
 import { compactHistoryPageForWire, projectThreadProjectionForWire } from "./WireProjection.ts";
 import {
-  collectSameEnvSenderThreadIdsFromTurnItems,
-  decorateHistoryPageForVanillaAgentSenders,
-  decorateProjectionForVanillaAgentSenders,
+  decorateHistoryPageForVanillaAgentSenderIfNeeded,
+  decorateProjectionForVanillaAgentSenderIfNeeded,
   requestDeclaresClickableAgentSender,
-  resolveSenderTitlesForVanilla,
 } from "./VanillaAgentSenderWire.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import * as PostboxVanillaProjection from "../agentCity/PostboxVanillaProjection.ts";
+import { loadPostboxBaseThreadsMap } from "../workspaceProfiles/vanillaWsProjection.ts";
 import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 
 const isInvalidThreadHistoryCursorError = Schema.is(InvalidThreadHistoryCursorError);
@@ -127,20 +126,26 @@ export const layer = HttpApiBuilder.group(
     const agentCityOption = yield* Effect.serviceOption(AgentCityService.AgentCityService);
     const serverAuthOption = yield* Effect.serviceOption(EnvironmentAuth.EnvironmentAuth);
 
-    const loadPostboxBaseThreads = () =>
-      Option.isSome(agentCityOption)
-        ? agentCityOption.value
-            .listPostboxBaseThreadMap()
-            .pipe(
-              Effect.orElseSucceed(
-                () =>
-                  new Map<
-                    Parameters<typeof threadManagement.getThreadShell>[0],
-                    Parameters<typeof threadManagement.getThreadShell>[0]
-                  >(),
-              ),
-            )
-        : Effect.succeed(new Map());
+    const loadPostboxBaseThreads = () => loadPostboxBaseThreadsMap(agentCityOption, true);
+
+    const projectSnapshotForWire = Effect.fn("http.orchestration.projectSnapshotForWire")(
+      function* <
+        T extends { readonly projection: Parameters<typeof projectThreadProjectionForWire>[0] },
+      >(snapshot: T, decorateVanillaAgentSender: boolean) {
+        const projection = yield* decorateProjectionForVanillaAgentSenderIfNeeded(
+          snapshot.projection,
+          {
+            enabled: decorateVanillaAgentSender,
+            hostEnvironmentId: yield* environment.getEnvironmentId,
+            getThreadShell: threadManagement.getThreadShell,
+          },
+        );
+        return {
+          ...snapshot,
+          projection: projectThreadProjectionForWire(projection),
+        };
+      },
+    );
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
       (projects: ReadonlyArray<OrchestrationProjectShell>) =>
@@ -246,26 +251,7 @@ export const layer = HttpApiBuilder.group(
       decorateVanillaAgentSender = false,
     ) {
       return yield* threadManagement.getThreadSnapshot(threadId).pipe(
-        Effect.flatMap((snapshot) =>
-          Effect.gen(function* () {
-            const projection = decorateVanillaAgentSender
-              ? decorateProjectionForVanillaAgentSenders(snapshot.projection, {
-                  hostEnvironmentId: yield* environment.getEnvironmentId,
-                  senderTitles: yield* resolveSenderTitlesForVanilla(
-                    collectSameEnvSenderThreadIdsFromTurnItems([
-                      ...snapshot.projection.turnItems,
-                      ...snapshot.projection.visibleTurnItems.map((row) => row.item),
-                    ]),
-                    threadManagement.getThreadShell,
-                  ),
-                })
-              : snapshot.projection;
-            return {
-              ...snapshot,
-              projection: projectThreadProjectionForWire(projection),
-            };
-          }),
-        ),
+        Effect.flatMap((snapshot) => projectSnapshotForWire(snapshot, decorateVanillaAgentSender)),
         Effect.catch(
           Effect.fnUntraced(function* (error) {
             if (isThreadNotFound(error)) {
@@ -306,24 +292,7 @@ export const layer = HttpApiBuilder.group(
           })
           .pipe(
             Effect.flatMap((snapshot) =>
-              Effect.gen(function* () {
-                const projection = decorateVanillaAgentSender
-                  ? decorateProjectionForVanillaAgentSenders(snapshot.projection, {
-                      hostEnvironmentId: yield* environment.getEnvironmentId,
-                      senderTitles: yield* resolveSenderTitlesForVanilla(
-                        collectSameEnvSenderThreadIdsFromTurnItems([
-                          ...snapshot.projection.turnItems,
-                          ...snapshot.projection.visibleTurnItems.map((row) => row.item),
-                        ]),
-                        threadManagement.getThreadShell,
-                      ),
-                    })
-                  : snapshot.projection;
-                return {
-                  ...snapshot,
-                  projection: projectThreadProjectionForWire(projection),
-                };
-              }),
+              projectSnapshotForWire(snapshot, decorateVanillaAgentSender),
             ),
             Effect.catch(
               Effect.fnUntraced(function* (error) {
@@ -675,17 +644,11 @@ export const layer = HttpApiBuilder.group(
             .pipe(
               Effect.flatMap((page) =>
                 Effect.gen(function* () {
-                  const decorated = decorateVanillaAgentSender
-                    ? decorateHistoryPageForVanillaAgentSenders(page, {
-                        hostEnvironmentId: yield* environment.getEnvironmentId,
-                        senderTitles: yield* resolveSenderTitlesForVanilla(
-                          collectSameEnvSenderThreadIdsFromTurnItems(
-                            page.items.map((row) => row.item),
-                          ),
-                          threadManagement.getThreadShell,
-                        ),
-                      })
-                    : page;
+                  const decorated = yield* decorateHistoryPageForVanillaAgentSenderIfNeeded(page, {
+                    enabled: decorateVanillaAgentSender,
+                    hostEnvironmentId: yield* environment.getEnvironmentId,
+                    getThreadShell: threadManagement.getThreadShell,
+                  });
                   const compacted =
                     args.query.compactItemBodies === "1"
                       ? compactHistoryPageForWire(decorated)

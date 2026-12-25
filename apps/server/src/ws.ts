@@ -25,13 +25,10 @@ import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 
-import type * as Arr from "effect/Array";
-import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Base64 from "effect/encoding/Base64";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -69,12 +66,6 @@ import {
   type EditorId,
   type ExecutionEnvironmentCapabilities,
   type FileManagerRevealKind,
-  IsoDateTime,
-  normalizeMailboxQueueDeferrals,
-  normalizeThreadViews,
-  normalizeWorkspaceProfiles,
-  resolveWorkspaceProfile,
-  type ServerSettingsPatch,
   type T3WorkspaceProfileId,
   type OrchestrationV2Command,
   type GitActionProgressEvent,
@@ -92,14 +83,11 @@ import {
   type OrchestrationV2ThreadProjection,
   OrchestrationGetTurnDiffError,
   ORCHESTRATION_V2_WS_METHODS,
-  ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   CLICKABLE_AGENT_SENDER_CAPABILITY,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
   POSTBOX_UI_CAPABILITY,
-  PROXY_LIMIT_RECOVERY_CAPABILITY,
-  QUIC_RPC_STREAM_PATH,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -156,13 +144,8 @@ import {
   RpcClientId,
   EnvironmentAuthorizationError,
   ThreadId,
-  WorkspaceProfileError,
-  getConcreteWorkspaceProfiles,
-  isEverythingWorkspaceId,
-  resolveDefaultConcreteWorkspaceId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
-  AgentCityError,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
@@ -197,7 +180,30 @@ import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
 import * as AgentCityService from "./agentCity/AgentCityService.ts";
 import * as PostboxVanillaProjection from "./agentCity/PostboxVanillaProjection.ts";
-import * as ThreadCompactService from "./agentCity/ThreadCompactService.ts";
+import { AGENT_CITY_WS_RPC_TAGS, layerAgentCityWsRpc } from "./agentCity/wsRpc.ts";
+import { makeQuicRpcPostRoute } from "./quic/quicRpcRoute.ts";
+import {
+  CurrentClientLinkProfile,
+  makeThreadSnapshotLoader,
+  resolveHostEnvironmentId,
+  withCompactThreadSnapshotPolicy,
+  withReparentSnapshotReplacement,
+} from "./wsLinkProfile.ts";
+import {
+  loadPostboxBaseThreadsMap,
+  makeSessionWorkspaceSettingsUpdates,
+  makeVanillaWorkspaceShellRefreshes,
+  projectArchivedShellsForVanilla,
+  projectLiveShellItemForVanilla,
+  projectShellThreadsForVanilla,
+  resolveOlderSettledWorkspaceFilter,
+  resolveSessionWorkspaceProfileId,
+  rewriteVanillaSettingsPatch,
+} from "./workspaceProfiles/vanillaWsProjection.ts";
+import {
+  layerWorkspaceProfilesWsRpc,
+  WORKSPACE_PROFILES_WS_RPC_TAGS,
+} from "./workspaceProfiles/wsRpc.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -212,7 +218,6 @@ import {
   loadShellSnapshotParts,
   guardShellChains,
   shellStreamItemFromEnrichmentRefresh,
-  shellStreamItemFromThreadShell,
   shellStreamItemsFromInitialSnapshot,
   loadSubscriberShellSnapshot,
   planShellResume,
@@ -234,7 +239,6 @@ import {
   coalesceThreadLiveStream,
 } from "./orchestration-v2/ThreadLiveEventCoalescer.ts";
 import {
-  buildBoundedThreadStreamSnapshot,
   decideThreadResume,
   isThreadReplayRawPayloadSafe,
   threadReplayEncodedBytes,
@@ -243,9 +247,6 @@ import {
 } from "./orchestration-v2/ThreadStream.ts";
 import {
   buildBoundedThreadProjection,
-  REMOTE_THREAD_HISTORY_PAGE_POLICY,
-  REMOTE_THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
-  THREAD_HISTORY_PAGE_POLICY,
   THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
   type ThreadHistoryPagePolicy,
 } from "./orchestration-v2/threadHistoryPaging.ts";
@@ -258,12 +259,9 @@ import {
   threadStreamEventItem,
 } from "./orchestration-v2/WireProjection.ts";
 import {
-  collectSameEnvSenderThreadIdsFromTurnItems,
-  decorateProjectionForVanillaAgentSenders,
-  decorateThreadStreamItemForVanillaAgentSenders,
-  resolveSenderTitlesForVanilla,
+  decorateProjectionForVanillaAgentSenderIfNeeded,
+  withVanillaAgentSenderStream,
 } from "./orchestration-v2/VanillaAgentSenderWire.ts";
-import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
@@ -1343,6 +1341,8 @@ const EXTRACTED_WS_RPC_TAGS = new Set<string>([
   ...ORCHESTRATION_DISPATCH_WS_RPC_TAGS,
   ...VCS_STATUS_AND_WORKSPACE_WS_RPC_TAGS,
   ...TERMINAL_WS_RPC_TAGS,
+  ...WORKSPACE_PROFILES_WS_RPC_TAGS,
+  ...AGENT_CITY_WS_RPC_TAGS,
 ]);
 type ExtractedWsRpcTag =
   | (typeof SERVER_CONFIG_WS_RPC_TAGS)[number]
@@ -1351,7 +1351,9 @@ type ExtractedWsRpcTag =
   | (typeof ORCHESTRATION_READ_WS_RPC_TAGS)[number]
   | (typeof ORCHESTRATION_DISPATCH_WS_RPC_TAGS)[number]
   | (typeof VCS_STATUS_AND_WORKSPACE_WS_RPC_TAGS)[number]
-  | (typeof TERMINAL_WS_RPC_TAGS)[number];
+  | (typeof TERMINAL_WS_RPC_TAGS)[number]
+  | (typeof WORKSPACE_PROFILES_WS_RPC_TAGS)[number]
+  | (typeof AGENT_CITY_WS_RPC_TAGS)[number];
 type RemainingWsRpc = Exclude<ServerWsRpc, { readonly _tag: ExtractedWsRpcTag }>;
 
 // RpcGroup.toLayer derives each handler's requirements by scanning every RPC in
@@ -1439,31 +1441,6 @@ function hasCompatibleOrchestrationProtocol(url: URL): boolean {
   );
 }
 
-function resolveSessionWorkspaceProfileId(
-  serverAuthOption: Option.Option<EnvironmentAuth.EnvironmentAuth["Service"]>,
-  sessionId: AuthSessionId | undefined,
-): Effect.Effect<T3WorkspaceProfileId | null> {
-  if (
-    sessionId === undefined ||
-    Option.isNone(serverAuthOption) ||
-    serverAuthOption.value.getSessionWorkspaceProfileId === undefined
-  ) {
-    return Effect.succeed(null);
-  }
-  return serverAuthOption.value
-    .getSessionWorkspaceProfileId(sessionId)
-    .pipe(Effect.orElseSucceed(() => null));
-}
-
-function nextWorkspaceSettingsTimestamp(current: string, now: IsoDateTime): IsoDateTime {
-  if (current === "" || now > current) return now;
-  const parsed = Date.parse(current);
-  if (Number.isFinite(parsed)) {
-    return IsoDateTime.make(DateTime.formatIso(DateTime.makeUnsafe(parsed + 1)));
-  }
-  return now;
-}
-
 function readSettingsClient(url: URL) {
   const capabilities = url.searchParams.get(CLIENT_CAPABILITIES_QUERY_PARAM)?.split(",") ?? [];
   return {
@@ -1473,13 +1450,6 @@ function readSettingsClient(url: URL) {
     clickableAgentSender: capabilities.includes(CLICKABLE_AGENT_SENDER_CAPABILITY),
     postboxUi: capabilities.includes(POSTBOX_UI_CAPABILITY),
   };
-}
-
-function shouldUseBoundedThreadSnapshot(input: {
-  readonly acceptBoundedSnapshot?: boolean;
-  readonly acceptDeferredWork?: boolean;
-}): boolean {
-  return input.acceptBoundedSnapshot === true;
 }
 
 // Keep telemetry per socket; several client types can connect simultaneously.
@@ -1600,60 +1570,20 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     preloadAdapter?: ProviderRegistry.ProviderRegistry["Service"]["preloadAdapter"],
   ) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
-    const serverEnvOption = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
-    const serverEnvIdentityOption = yield* Effect.serviceOption(
-      ServerEnvironment.ServerEnvironmentIdentity,
-    );
-    const hostEnvironmentId = Option.isSome(serverEnvOption)
-      ? yield* serverEnvOption.value.getEnvironmentId
-      : Option.isSome(serverEnvIdentityOption)
-        ? yield* serverEnvIdentityOption.value.getEnvironmentId
-        : null;
+    const hostEnvironmentId = yield* resolveHostEnvironmentId();
     const decorateVanillaAgentSender = input.decorateVanillaAgentSender === true;
     const agentCityOption = yield* Effect.serviceOption(AgentCityService.AgentCityService);
-    const projectPostboxVanilla = input.postboxUi !== true;
-    const loadPostboxBaseThreads = () =>
-      projectPostboxVanilla && Option.isSome(agentCityOption)
-        ? agentCityOption.value
-            .listPostboxBaseThreadMap()
-            .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()))
-        : Effect.succeed(new Map<ThreadId, ThreadId>());
     const dedupeBodies = input.acceptDedupedBodies === true;
     const textDeltas = input.acceptTextDeltas === true;
     const compactItemBodies = input.acceptCompactItemBodies === true;
-    const pruneOffWindowMessages =
-      input.acceptBoundedSnapshot === true && input.acceptPrunedOffWindowMessages === true;
-    const withVanillaAgentSender = <E, R>(
-      stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>,
-    ) =>
-      decorateVanillaAgentSender
-        ? stream.pipe(
-            Stream.mapEffect((streamItem) => {
-              if (
-                streamItem.kind !== "event" ||
-                streamItem.event.type !== "turn-item.updated" ||
-                streamItem.event.payload.type !== "user_message"
-              ) {
-                return Effect.succeed(streamItem);
-              }
-              const senderIds = collectSameEnvSenderThreadIdsFromTurnItems([
-                streamItem.event.payload,
-              ]);
-              return resolveSenderTitlesForVanilla(senderIds, threadManagement.getThreadShell).pipe(
-                Effect.map((senderTitles) =>
-                  decorateThreadStreamItemForVanillaAgentSenders(streamItem, {
-                    hostEnvironmentId,
-                    senderTitles,
-                  }),
-                ),
-              );
-            }),
-          )
-        : stream;
     // Replay, snapshot, and live tail share one encoder and deduper: each must see every delivered record.
     // Compact after delta encoding: a settling item's final chunk must match its full streamed text.
     const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) => {
-      const decorated = withVanillaAgentSender(stream);
+      const decorated = withVanillaAgentSenderStream(stream, {
+        enabled: decorateVanillaAgentSender,
+        hostEnvironmentId,
+        getThreadShell: threadManagement.getThreadShell,
+      });
       const withDeltas = textDeltas ? withLiveTextDeltas(decorated) : decorated;
       const compacted = compactItemBodies
         ? Stream.map(withDeltas, compactThreadStreamItemForWire)
@@ -1678,82 +1608,13 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       ),
     );
 
-    const loadThreadSnapshotItem = Effect.fn("ws.orchestrationV2.loadThreadSnapshotItem")(
-      function* () {
-        const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
-        const snapshotPolicy = input.snapshotPolicy ?? THREAD_HISTORY_PAGE_POLICY;
-        const snapshotRowLimit = input.snapshotRowLimit ?? THREAD_HISTORY_SNAPSHOT_ROW_LIMIT;
-        const snapshot = yield* (
-          useBoundedSnapshot
-            ? threadManagement.getThreadSnapshotWindow(input.threadId, {
-                rowLimit: snapshotRowLimit,
-                deferWork:
-                  input.acceptDeferredWork === true
-                    ? input.acceptDeferredTurns === true
-                      ? "turn"
-                      : true
-                    : false,
-                pruneOffWindowMessages,
-                detachPrompt: input.acceptHistoryGap === true,
-                userTurnLimit: snapshotPolicy.maxUserTurns,
-              })
-            : threadManagement.getThreadSnapshot(input.threadId)
-        ).pipe(
-          Effect.mapError(
-            (cause) =>
-              new OrchestrationV2GetThreadProjectionError({
-                threadId: input.threadId,
-                message: `Failed to load orchestration V2 thread ${input.threadId}`,
-                cause,
-              }),
-          ),
-        );
-        if (preloadAdapter)
-          yield* preloadAdapter(snapshot.projection.thread.modelSelection.instanceId);
-        const decoratedProjection = decorateVanillaAgentSender
-          ? decorateProjectionForVanillaAgentSenders(snapshot.projection, {
-              hostEnvironmentId,
-              senderTitles: yield* resolveSenderTitlesForVanilla(
-                collectSameEnvSenderThreadIdsFromTurnItems([
-                  ...snapshot.projection.turnItems,
-                  ...snapshot.projection.visibleTurnItems.map((row) => row.item),
-                ]),
-                threadManagement.getThreadShell,
-              ),
-            })
-          : snapshot.projection;
-        const baseThreads = projectPostboxVanilla ? yield* loadPostboxBaseThreads() : undefined;
-        const normalizedProjection = projectPostboxVanilla
-          ? PostboxVanillaProjection.projectThreadProjectionForVanillaPostbox(
-              decoratedProjection,
-              baseThreads,
-            )
-          : decoratedProjection;
-        const { snapshotSequence } = snapshot;
-        const snapshotItem: OrchestrationV2ThreadStreamItem = useBoundedSnapshot
-          ? buildBoundedThreadStreamSnapshot({
-              ...snapshot,
-              projection: normalizedProjection,
-              compactTurnItems: input.acceptCompactTurnItems === true,
-              dedupeBodies,
-              compactIds: input.acceptCompactIds === true,
-              compactItemBodies,
-              pruneOffWindowMessages,
-              policy: snapshotPolicy,
-            })
-          : (() => {
-              const projection = projectThreadProjectionForWire(normalizedProjection, {
-                compactItemBodies,
-              });
-              return {
-                kind: "snapshot" as const,
-                snapshotSequence,
-                projection: dedupeBodies ? dedupeSnapshotBodies(projection) : projection,
-              };
-            })();
-        return { snapshotSequence, snapshotItem };
-      },
-    );
+    const loadThreadSnapshotItem = makeThreadSnapshotLoader({
+      threadManagement,
+      agentCityOption,
+      hostEnvironmentId,
+      input,
+      ...(preloadAdapter === undefined ? {} : { preloadAdapter }),
+    });
 
     const eventStreamFrom = (afterSequence: number) =>
       threadManagement
@@ -1772,40 +1633,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
                 cause,
               }),
           ),
-          // Subagent reparenting removes/inserts parent records that have no incremental delete
-          // wire event; emit a standard snapshot so vanilla clients replace the projection cleanly.
-          // Preserve chunk boundaries so downstream text-delta coalescing keeps chunking intact.
-          Stream.mapArrayEffect(
-            (
-              items,
-            ): Effect.Effect<
-              Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem>,
-              OrchestrationV2GetThreadProjectionError
-            > =>
-              items.some(
-                (item) => item.kind === "event" && item.event.type === "subagent.reparented",
-              )
-                ? Effect.forEach(
-                    items,
-                    (
-                      item,
-                    ): Effect.Effect<
-                      OrchestrationV2ThreadStreamItem,
-                      OrchestrationV2GetThreadProjectionError
-                    > =>
-                      item.kind === "event" && item.event.type === "subagent.reparented"
-                        ? loadThreadSnapshotItem().pipe(
-                            Effect.map(({ snapshotItem }) => snapshotItem),
-                          )
-                        : Effect.succeed(item),
-                  ).pipe(
-                    Effect.map(
-                      (mapped) =>
-                        mapped as Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem>,
-                    ),
-                  )
-                : Effect.succeed(items),
-          ),
+          withReparentSnapshotReplacement(loadThreadSnapshotItem),
         );
 
     const loadReplayThrough = (afterSequence: number, throughSequence: number) =>
@@ -2006,12 +1834,6 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     const projectVanilla =
       input.workspaceProfiles !== true && Option.isSome(workspaceProfilesOption);
     const projectPostboxVanilla = input.postboxUi !== true;
-    const loadPostboxBaseThreads = () =>
-      projectPostboxVanilla && Option.isSome(agentCityOption)
-        ? agentCityOption.value
-            .listPostboxBaseThreadMap()
-            .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()))
-        : Effect.succeed(new Map<ThreadId, ThreadId>());
     const currentSessionWorkspaceId = () =>
       resolveSessionWorkspaceProfileId(serverAuthOption, input.currentSessionId);
     let subagentThreadIds = new Set<string>();
@@ -2052,21 +1874,16 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       });
       subagentThreadIds = forSubscriber.subagentThreadIds;
       const sessionWorkspaceId = projectVanilla ? yield* currentSessionWorkspaceId() : null;
-      const workspaceProjectedThreads = projectVanilla
-        ? (yield* workspaceProfilesOption.value.projectShellsForVanilla(
-            forSubscriber.snapshot.threads,
-            sessionWorkspaceId,
-          )).filter((thread) => thread.archivedAt === null)
-        : forSubscriber.snapshot.threads;
-      const projectedThreads = projectPostboxVanilla
-        ? PostboxVanillaProjection.projectShellsForVanillaPostbox({
-            shells: workspaceProjectedThreads,
-            baseThreads: yield* loadPostboxBaseThreads(),
-            subagentOwnerThreadIds: new Set(
-              Array.from(subagentThreadIds, (id) => ThreadId.make(id)),
-            ),
-          })
-        : workspaceProjectedThreads;
+      const projectedThreads = yield* projectShellThreadsForVanilla({
+        shells: forSubscriber.snapshot.threads,
+        workspaceProfilesOption,
+        agentCityOption,
+        projectWorkspaceVanilla: projectVanilla,
+        filterActiveWorkspaceOnly: true,
+        projectPostboxVanilla,
+        sessionWorkspaceId,
+        subagentOwnerThreadIds: new Set(Array.from(subagentThreadIds, (id) => ThreadId.make(id))),
+      });
       const enriched = yield* enrichProjectShells(forSubscriber.snapshot.projects);
       return {
         snapshot: {
@@ -2160,7 +1977,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       }
       const sessionWorkspaceId = projectVanilla ? yield* currentSessionWorkspaceId() : null;
       const postboxBaseThreads = projectPostboxVanilla
-        ? yield* loadPostboxBaseThreads()
+        ? yield* loadPostboxBaseThreadsMap(agentCityOption, true)
         : undefined;
       const rawItems = yield* Effect.forEach(
         coalesced,
@@ -2170,39 +1987,17 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
               return yield* projectItem(stored);
             }
             const shell = yield* shellReads.get(stored.event)!;
-            const workspaceProjected =
-              projectVanilla && shell !== null
-                ? yield* workspaceProfilesOption.value.projectShellForVanilla(
-                    shell,
-                    sessionWorkspaceId,
-                  )
-                : shell;
-            if (projectPostboxVanilla && workspaceProjected !== null) {
-              const ownerId =
-                postboxBaseThreads?.get(workspaceProjected.id) ??
-                workspaceProjected.lineage.parentThreadId;
-              const ownerIsSubagent =
-                ownerId !== null &&
-                (subagentThreadIds.has(ownerId) ||
-                  (PostboxVanillaProjection.isPostboxBaseThreadId(
-                    workspaceProjected.id,
-                    postboxBaseThreads,
-                  ) &&
-                    (yield* threadManagement.getThreadShell(ownerId).pipe(
-                      Effect.map((s) => s?.lineage.relationshipToParent === "subagent"),
-                      Effect.orElseSucceed(() => false),
-                    ))));
-              const postboxProjected = PostboxVanillaProjection.projectSingleShellForVanillaPostbox(
-                {
-                  shell: workspaceProjected,
-                  baseThreads: postboxBaseThreads,
-                  ownerIsSubagent,
-                },
-              );
-              if (!postboxProjected.visible) return null;
-              return shellStreamItemFromThreadShell({ stored, shell: postboxProjected.shell });
-            }
-            return shellStreamItemFromThreadShell({ stored, shell: workspaceProjected });
+            return yield* projectLiveShellItemForVanilla({
+              stored,
+              shell,
+              projectVanilla,
+              workspaceProfilesOption,
+              sessionWorkspaceId,
+              projectPostboxVanilla,
+              postboxBaseThreads,
+              subagentThreadIds,
+              threadManagement,
+            });
           }),
         { concurrency: 8 },
       );
@@ -2415,129 +2210,22 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
             ),
           )
         : stream;
-    const vanillaWorkspaceStateRefreshes: Stream.Stream<OrchestrationV2ShellStreamItem> =
-      projectVanilla
-        ? Stream.unwrap(
-            workspaceProfilesOption.value.subscribeRawEvents.pipe(
-              Effect.map((events) =>
-                events.pipe(
-                  Stream.mapEffect((event) =>
-                    Effect.gen(function* () {
-                      const sequence = yield* applicationEvents.latestApplicationSequence;
-                      if (event.kind === "upsert" || event.kind === "thread.states.replaced") {
-                        const ids =
-                          event.kind === "upsert"
-                            ? [...new Set(event.entries.map((entry) => entry.threadId))]
-                            : [event.threadId];
-                        if (ids.length === 0) {
-                          return [] as ReadonlyArray<OrchestrationV2ShellStreamItem>;
-                        }
-                        const batch = yield* threadManagement.getShellSnapshot({ threadIds: ids });
-                        const sessionWorkspaceId = yield* currentSessionWorkspaceId();
-                        const projected =
-                          yield* workspaceProfilesOption.value.projectShellsForVanilla(
-                            [...batch.threads, ...batch.archivedThreads],
-                            sessionWorkspaceId,
-                          );
-                        return projected.map((thread): OrchestrationV2ShellStreamItem =>
-                          thread.archivedAt === null
-                            ? {
-                                kind: "thread.updated",
-                                sequence,
-                                location: "active",
-                                thread,
-                              }
-                            : {
-                                kind: "thread.removed",
-                                sequence,
-                                location: "active",
-                                threadId: thread.id,
-                              },
-                        );
-                      }
-                      if (event.kind === "snapshot" || event.kind === "workspace.deleted") {
-                        const loaded = yield* loadSnapshot().pipe(
-                          Effect.provideService(
-                            ProjectEnrichmentService.ProjectEnrichmentService,
-                            projectEnrichment,
-                          ),
-                        );
-                        return shellStreamItemsFromInitialSnapshot({
-                          snapshot: loaded.snapshot,
-                          resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
-                        });
-                      }
-                      return [] as ReadonlyArray<OrchestrationV2ShellStreamItem>;
-                    }).pipe(
-                      Effect.orElseSucceed(
-                        () => [] as ReadonlyArray<OrchestrationV2ShellStreamItem>,
-                      ),
-                    ),
-                  ),
-                  Stream.flatMap(Stream.fromIterable),
-                ),
-              ),
-            ),
-          )
-        : Stream.empty;
-
-    const vanillaSessionWorkspaceRefreshes: Stream.Stream<OrchestrationV2ShellStreamItem> =
-      projectVanilla &&
-      input.currentSessionId !== undefined &&
-      Option.isSome(serverAuthOption) &&
-      serverAuthOption.value.subscribeChanges !== undefined
-        ? Stream.unwrap(
-            Effect.gen(function* () {
-              const sessionChanges = yield* serverAuthOption.value.subscribeChanges!;
-              const lastWorkspaceRef = yield* Ref.make(yield* currentSessionWorkspaceId());
-              return sessionChanges.pipe(
-                Stream.filter(
-                  (change) =>
-                    change.type === "clientUpserted" &&
-                    change.clientSession.sessionId === input.currentSessionId,
-                ),
-                Stream.mapEffect((change) =>
-                  Effect.gen(function* () {
-                    if (change.type !== "clientUpserted") {
-                      return [] as ReadonlyArray<OrchestrationV2ShellStreamItem>;
-                    }
-                    const nextWorkspaceId = change.clientSession.workspaceProfileId ?? null;
-                    const changed = yield* Ref.modify(lastWorkspaceRef, (prev) => [
-                      prev !== nextWorkspaceId,
-                      nextWorkspaceId,
-                    ]);
-                    if (!changed) {
-                      return [] as ReadonlyArray<OrchestrationV2ShellStreamItem>;
-                    }
-                    const loaded = yield* loadSnapshot().pipe(
-                      Effect.provideService(
-                        ProjectEnrichmentService.ProjectEnrichmentService,
-                        projectEnrichment,
-                      ),
-                    );
-                    return shellStreamItemsFromInitialSnapshot({
-                      snapshot: loaded.snapshot,
-                      resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
-                    });
-                  }).pipe(
-                    Effect.orElseSucceed(() => [] as ReadonlyArray<OrchestrationV2ShellStreamItem>),
-                  ),
-                ),
-                Stream.flatMap(Stream.fromIterable),
-              );
-            }),
-          )
-        : Stream.empty;
+    const vanillaRefreshes = makeVanillaWorkspaceShellRefreshes({
+      projectVanilla,
+      workspaceProfilesOption,
+      serverAuthOption,
+      currentSessionId: input.currentSessionId,
+      applicationEvents,
+      threadManagement,
+      projectEnrichment,
+      currentSessionWorkspaceId,
+      loadSnapshot,
+    });
 
     const deduped = (
       input.acceptShellDeltas === true ? guarded : skipUnchangedThreadShells(guarded)
     ).pipe(dedupeShellEnrichment, (items) =>
-      projectVanilla
-        ? Stream.merge(
-            items,
-            Stream.merge(vanillaWorkspaceStateRefreshes, vanillaSessionWorkspaceRefreshes),
-          )
-        : items,
+      projectVanilla ? Stream.merge(items, vanillaRefreshes) : items,
     );
     return applyShellStreamWireOptions(deduped, {
       compactShell: input.compactShell === true,
@@ -2695,64 +2383,6 @@ export const layerServerConfigWsRpc = (options: {
           ...settingsClient,
           workspaceProfileId,
         });
-      const rewriteVanillaSettingsPatch = Effect.fn("ws.rewriteVanillaSettingsPatch")(function* (
-        patch: ServerSettingsPatch,
-        sessionWorkspaceId: T3WorkspaceProfileId | null,
-      ) {
-        if (
-          !isVanillaSettingsClient ||
-          patch.workspaces !== undefined ||
-          (patch.threadViews === undefined && patch.mailboxQueueDeferrals === undefined)
-        ) {
-          return patch;
-        }
-        const current = yield* serverSettings.getSettings;
-        const normalized = normalizeWorkspaceProfiles(
-          current.workspaces,
-          current.defaultWorkspaceId,
-        );
-        const targetWorkspace = resolveWorkspaceProfile(
-          normalized.workspaces,
-          sessionWorkspaceId,
-          normalized.defaultWorkspaceId,
-        );
-        const now = IsoDateTime.make(DateTime.formatIso(yield* DateTime.now));
-        const stampedUpdatedAt = nextWorkspaceSettingsTimestamp(current.workspacesUpdatedAt, now);
-        const updatedTarget = {
-          ...targetWorkspace,
-          ...(patch.threadViews !== undefined
-            ? { threadViews: normalizeThreadViews(patch.threadViews) }
-            : {}),
-          ...(patch.mailboxQueueDeferrals !== undefined
-            ? {
-                mailboxQueueDeferrals: normalizeMailboxQueueDeferrals(patch.mailboxQueueDeferrals),
-              }
-            : {}),
-          updatedAt: stampedUpdatedAt,
-        };
-        const nextWorkspaces = normalized.workspaces.map((ws) =>
-          ws.id === targetWorkspace.id ? updatedTarget : ws,
-        );
-        if (targetWorkspace.id !== normalized.defaultWorkspaceId) {
-          const {
-            threadViews: _tv,
-            threadViewsUpdatedAt: _tvu,
-            mailboxQueueDeferrals: _mqd,
-            mailboxQueueDeferralsUpdatedAt: _mqdu,
-            ...restPatch
-          } = patch;
-          return {
-            ...restPatch,
-            workspaces: nextWorkspaces,
-            workspacesUpdatedAt: stampedUpdatedAt,
-          } satisfies ServerSettingsPatch;
-        }
-        return {
-          ...patch,
-          workspaces: nextWorkspaces,
-          workspacesUpdatedAt: stampedUpdatedAt,
-        } satisfies ServerSettingsPatch;
-      });
       const withMcpFailures = (
         providers: ReadonlyArray<ServerProvider>,
         failures: Effect.Success<typeof mcpSessions.startupFailures>,
@@ -2948,10 +2578,12 @@ export const layerServerConfigWsRpc = (options: {
                   Effect.provide(deviceHostContext),
                 )
               : undefined;
-            const scopedPatch = yield* rewriteVanillaSettingsPatch(
-              { ...patch, ...(deviceHosts ? { deviceHosts } : {}) },
+            const scopedPatch = yield* rewriteVanillaSettingsPatch({
+              isVanillaSettingsClient,
+              serverSettings,
+              patch: { ...patch, ...(deviceHosts ? { deviceHosts } : {}) },
               sessionWorkspaceId,
-            );
+            });
             const settings = yield* providerInstanceMutation === undefined
               ? serverSettings.updateSettings(scopedPatch)
               : serverSettings.updateProviderInstance(providerInstanceMutation, scopedPatch);
@@ -3252,47 +2884,14 @@ export const layerServerConfigWsRpc = (options: {
                   payload: { settings },
                 })),
               );
-              const sessionWorkspaceSettingsUpdates =
-                isVanillaSettingsClient && serverAuth.subscribeChanges !== undefined
-                  ? Stream.unwrap(
-                      Effect.gen(function* () {
-                        const sessionChanges = yield* serverAuth.subscribeChanges!;
-                        const lastWorkspaceRef = yield* Ref.make(
-                          yield* resolveConfigSessionWorkspaceId(),
-                        );
-                        return sessionChanges.pipe(
-                          Stream.filter(
-                            (change) =>
-                              change.type === "clientUpserted" &&
-                              change.clientSession.sessionId === currentSession.sessionId,
-                          ),
-                          Stream.mapEffect((change) =>
-                            Effect.gen(function* () {
-                              if (change.type !== "clientUpserted") return Option.none();
-                              const nextWorkspaceId =
-                                change.clientSession.workspaceProfileId ?? null;
-                              const changed = yield* Ref.modify(lastWorkspaceRef, (prev) => [
-                                prev !== nextWorkspaceId,
-                                nextWorkspaceId,
-                              ]);
-                              if (!changed) return Option.none();
-                              const current = yield* serverSettings.getSettings;
-                              return Option.some({
-                                version: 1 as const,
-                                type: "settingsUpdated" as const,
-                                payload: {
-                                  settings: redactSettingsForSession(current, nextWorkspaceId),
-                                },
-                              });
-                            }).pipe(Effect.orElseSucceed(() => Option.none())),
-                          ),
-                          Stream.flatMap((entry) =>
-                            Option.isSome(entry) ? Stream.make(entry.value) : Stream.empty,
-                          ),
-                        );
-                      }),
-                    )
-                  : Stream.empty;
+              const sessionWorkspaceSettingsUpdates = makeSessionWorkspaceSettingsUpdates({
+                isVanillaSettingsClient,
+                serverAuth,
+                serverSettings,
+                currentSessionId: currentSession.sessionId,
+                resolveConfigSessionWorkspaceId,
+                redactSettingsForSession,
+              });
 
               const liveUpdates = Stream.merge(
                 keybindingsUpdates,
@@ -3516,12 +3115,7 @@ export const layerAuthAccessWsRpc = (currentSessionId: AuthSessionId) =>
     }),
   );
 
-class CurrentClientLinkProfile extends Context.Reference<ClientLinkProfile | undefined>(
-  "t3/ws/CurrentClientLinkProfile",
-  { defaultValue: () => undefined },
-) {}
-
-export const layerOrchestrationReadWsRpcForClient = (
+const layerOrchestrationReadWsRpcForClient = (
   settingsClient: ServerSettings.SettingsClient = {
     secretReferences: false,
     clickableAgentSender: true,
@@ -3535,15 +3129,7 @@ export const layerOrchestrationReadWsRpcForClient = (
       const postboxUi = settingsClient.postboxUi === true;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
-      const serverEnvOption = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
-      const serverEnvIdentityOption = yield* Effect.serviceOption(
-        ServerEnvironment.ServerEnvironmentIdentity,
-      );
-      const hostEnvironmentId = Option.isSome(serverEnvOption)
-        ? yield* serverEnvOption.value.getEnvironmentId
-        : Option.isSome(serverEnvIdentityOption)
-          ? yield* serverEnvIdentityOption.value.getEnvironmentId
-          : null;
+      const hostEnvironmentId = yield* resolveHostEnvironmentId();
       const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
       const threadViewers = yield* ThreadViewers.ThreadViewers;
       const providers = yield* ProviderRegistry.ProviderRegistry;
@@ -3553,12 +3139,6 @@ export const layerOrchestrationReadWsRpcForClient = (
       );
       const agentCityOption = yield* Effect.serviceOption(AgentCityService.AgentCityService);
       const serverAuthOption = yield* Effect.serviceOption(EnvironmentAuth.EnvironmentAuth);
-      const loadPostboxBaseThreads = () =>
-        !postboxUi && Option.isSome(agentCityOption)
-          ? agentCityOption.value
-              .listPostboxBaseThreadMap()
-              .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()))
-          : Effect.succeed(new Map<ThreadId, ThreadId>());
       // Rows the shell can omit, read with the same snapshot sequence the shell uses.
       const readOmittableShellRows = Effect.fn("ws.orchestrationV2.readOmittableShellRows")(
         function* (
@@ -3571,24 +3151,18 @@ export const layerOrchestrationReadWsRpcForClient = (
             listProjects: Effect.succeed([]),
             latestSequence: applicationEvents.latestApplicationSequence,
           });
-          const raw = [...threads.threads, ...threads.archivedThreads];
           const sessionWorkspaceId = !workspaceProfiles
             ? yield* resolveSessionWorkspaceProfileId(serverAuthOption, currentSessionId)
             : null;
-          const workspaceProjected =
-            !workspaceProfiles && Option.isSome(workspaceProfilesOption)
-              ? yield* workspaceProfilesOption.value.projectShellsForVanilla(
-                  raw,
-                  sessionWorkspaceId,
-                )
-              : raw;
-          const projected = !postboxUi
-            ? PostboxVanillaProjection.projectShellsForVanillaPostbox({
-                shells: workspaceProjected,
-                requestedFamilyThreadId: options.familyOf,
-                baseThreads: yield* loadPostboxBaseThreads(),
-              })
-            : workspaceProjected;
+          const projected = yield* projectShellThreadsForVanilla({
+            shells: [...threads.threads, ...threads.archivedThreads],
+            workspaceProfilesOption,
+            agentCityOption,
+            projectWorkspaceVanilla: !workspaceProfiles,
+            projectPostboxVanilla: !postboxUi,
+            sessionWorkspaceId,
+            requestedFamilyThreadId: options.familyOf,
+          });
           return { snapshotSequence, threads: projected };
         },
         (effect, _options, message) =>
@@ -3681,7 +3255,7 @@ export const layerOrchestrationReadWsRpcForClient = (
                           }
                           const sliced = sliceProjection(records);
                           const baseThreads = !postboxUi
-                            ? yield* loadPostboxBaseThreads()
+                            ? yield* loadPostboxBaseThreadsMap(agentCityOption, true)
                             : undefined;
                           const normalized = postboxUi
                             ? sliced
@@ -3706,20 +3280,16 @@ export const layerOrchestrationReadWsRpcForClient = (
                     .pipe(
                       Effect.flatMap((snapshot) =>
                         Effect.gen(function* () {
-                          const decorated = decorateVanillaAgentSender
-                            ? decorateProjectionForVanillaAgentSenders(snapshot.projection, {
-                                hostEnvironmentId,
-                                senderTitles: yield* resolveSenderTitlesForVanilla(
-                                  collectSameEnvSenderThreadIdsFromTurnItems([
-                                    ...snapshot.projection.turnItems,
-                                    ...snapshot.projection.visibleTurnItems.map((row) => row.item),
-                                  ]),
-                                  threadManagement.getThreadShell,
-                                ),
-                              })
-                            : snapshot.projection;
+                          const decorated = yield* decorateProjectionForVanillaAgentSenderIfNeeded(
+                            snapshot.projection,
+                            {
+                              enabled: decorateVanillaAgentSender,
+                              hostEnvironmentId,
+                              getThreadShell: threadManagement.getThreadShell,
+                            },
+                          );
                           const baseThreads = !postboxUi
-                            ? yield* loadPostboxBaseThreads()
+                            ? yield* loadPostboxBaseThreadsMap(agentCityOption, true)
                             : undefined;
                           const normalized = postboxUi
                             ? decorated
@@ -3768,15 +3338,11 @@ export const layerOrchestrationReadWsRpcForClient = (
               yield* threadViewers.view(input.threadId);
               const linkProfile = yield* CurrentClientLinkProfile;
               return yield* subscribeOrchestrationV2Thread(
-                linkProfile?.shouldUseCompactSnapshots()
-                  ? {
-                      ...input,
-                      decorateVanillaAgentSender,
-                      postboxUi,
-                      snapshotPolicy: REMOTE_THREAD_HISTORY_PAGE_POLICY,
-                      snapshotRowLimit: REMOTE_THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
-                    }
-                  : { ...input, decorateVanillaAgentSender, postboxUi },
+                withCompactThreadSnapshotPolicy(input, {
+                  linkProfile,
+                  decorateVanillaAgentSender,
+                  postboxUi,
+                }),
                 providers.preloadAdapter,
               );
             }),
@@ -4025,6 +3591,8 @@ const layerWsRpc = (
     }),
     layerVcsStatusAndWorkspaceWsRpc,
     layerTerminalWsRpc,
+    layerWorkspaceProfilesWsRpc,
+    layerAgentCityWsRpc,
     Layer.effectContext(
       Effect.gen(function* () {
         const currentSessionId = currentSession.sessionId;
@@ -4059,35 +3627,6 @@ const layerWsRpc = (
         const workflows = yield* Workflows.Workflows;
         const workflowDefinitions = yield* WorkflowRuntime.WorkflowDefinitions;
         const agentCityServiceOpt = yield* Effect.serviceOption(AgentCityService.AgentCityService);
-        const threadCompactServiceOpt = yield* Effect.serviceOption(
-          ThreadCompactService.ThreadCompactService,
-        );
-        const agentCityService = Option.getOrUndefined(agentCityServiceOpt);
-        const threadCompactService = Option.getOrUndefined(threadCompactServiceOpt);
-        const requireAgentCity = (): Effect.Effect<
-          AgentCityService.AgentCityServiceShape,
-          AgentCityError
-        > =>
-          agentCityService !== undefined
-            ? Effect.succeed(agentCityService)
-            : Effect.fail(
-                new AgentCityError({
-                  code: "internal",
-                  message: "Agent City service is not available on this server.",
-                }),
-              );
-        const requireThreadCompact = (): Effect.Effect<
-          ThreadCompactService.ThreadCompactServiceShape,
-          AgentCityError
-        > =>
-          threadCompactService !== undefined
-            ? Effect.succeed(threadCompactService)
-            : Effect.fail(
-                new AgentCityError({
-                  code: "internal",
-                  message: "Thread compaction service is not available on this server.",
-                }),
-              );
         // The service's messages are built from its own attributes, so they are safe to send.
         const toWorkflowRequestError = (error: Workflows.WorkflowError) =>
           new WorkflowRequestError({ message: error.message });
@@ -4152,17 +3691,6 @@ const layerWsRpc = (
         const workspaceProfilesOption = yield* Effect.serviceOption(
           WorkspaceProfileService.WorkspaceProfileService,
         );
-        const requireWorkspaceProfiles = Effect.fn("ws.requireWorkspaceProfiles")(function* (
-          operation: string,
-        ) {
-          if (Option.isSome(workspaceProfilesOption)) {
-            return workspaceProfilesOption.value;
-          }
-          return yield* new WorkspaceProfileError({
-            operation,
-            message: "Workspace profiles service is unavailable.",
-          });
-        });
         const isVanillaClient = settingsClient.workspaceProfiles !== true;
         const peerLinks = yield* PeerLinks.PeerLinks;
         const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
@@ -4317,41 +3845,16 @@ const layerWsRpc = (
               listProjects: projectStore.listShells(),
               latestSequence: applicationEvents.latestApplicationSequence,
             });
-            let archivedThreads = threads.archivedThreads;
-            if (isVanillaClient && Option.isSome(workspaceProfilesOption)) {
-              const sessionWorkspaceId =
-                serverAuth.getSessionWorkspaceProfileId !== undefined
-                  ? yield* serverAuth
-                      .getSessionWorkspaceProfileId(currentSessionId)
-                      .pipe(Effect.orElseSucceed(() => null))
-                  : null;
-              const workspaceArchivedIds =
-                yield* workspaceProfilesOption.value.listArchivedThreadIdsForWorkspace(
-                  sessionWorkspaceId,
-                );
-              const existingIds = new Set(archivedThreads.map((thread) => thread.id));
-              const extraIds = workspaceArchivedIds.filter((id) => !existingIds.has(id));
-              const extraBatch =
-                extraIds.length > 0
-                  ? yield* threadManagement.getShellSnapshot({ threadIds: extraIds })
-                  : null;
-              const combined = extraBatch
-                ? [...archivedThreads, ...extraBatch.threads, ...extraBatch.archivedThreads]
-                : archivedThreads;
-              archivedThreads = (yield* workspaceProfilesOption.value.projectShellsForVanilla(
-                combined,
-                sessionWorkspaceId,
-              )).filter((thread) => thread.archivedAt !== null);
-            }
-            if (settingsClient.postboxUi !== true && Option.isSome(agentCityServiceOpt)) {
-              const postboxBaseToOwner = yield* agentCityServiceOpt.value
-                .listPostboxBaseThreadMap()
-                .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()));
-              archivedThreads = PostboxVanillaProjection.projectShellsForVanillaPostbox({
-                shells: archivedThreads,
-                baseThreads: postboxBaseToOwner,
-              });
-            }
+            const archivedThreads = yield* projectArchivedShellsForVanilla({
+              archivedThreads: threads.archivedThreads,
+              isVanillaClient,
+              postboxUi: settingsClient.postboxUi === true,
+              workspaceProfilesOption,
+              agentCityOption: agentCityServiceOpt,
+              serverAuth,
+              currentSessionId,
+              threadManagement,
+            });
             const enriched = yield* enrichProjectShells(projects);
             return {
               schemaVersion: threads.schemaVersion,
@@ -4377,53 +3880,7 @@ const layerWsRpc = (
           return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
         });
 
-        const dispatchReconcileCommands = (commands: ReadonlyArray<OrchestrationV2Command>) =>
-          Effect.forEach(
-            commands,
-            (command) =>
-              ThreadMessageIntake.dispatchCommand(command, { managesProviders: false }).pipe(
-                Effect.provide(intakeContext),
-                Effect.provideService(CanRememberProjectApproval, false),
-                Effect.ignore,
-              ),
-            { discard: true },
-          );
-
         const handlers = RemainingWsRpcGroup.of({
-          [WS_METHODS.workspaceProfilesCreate]: (input) =>
-            requireWorkspaceProfiles("createWorkspace").pipe(
-              Effect.flatMap((service) => service.createWorkspace(input)),
-            ),
-          [WS_METHODS.workspaceProfilesRename]: (input) =>
-            requireWorkspaceProfiles("renameWorkspace").pipe(
-              Effect.flatMap((service) => service.renameWorkspace(input)),
-            ),
-          [WS_METHODS.workspaceProfilesDelete]: (input) =>
-            requireWorkspaceProfiles("deleteWorkspace").pipe(
-              Effect.flatMap((service) =>
-                service.deleteWorkspace(input, dispatchReconcileCommands),
-              ),
-            ),
-          [WS_METHODS.workspaceProfilesSetDefault]: (input) =>
-            requireWorkspaceProfiles("setDefaultWorkspace").pipe(
-              Effect.flatMap((service) => service.setDefaultWorkspace(input)),
-            ),
-          [WS_METHODS.workspaceProfilesSetThreadVisibility]: (input) =>
-            requireWorkspaceProfiles("setThreadVisibility").pipe(
-              Effect.flatMap((service) =>
-                service.setThreadVisibility(input, dispatchReconcileCommands),
-              ),
-            ),
-          [WS_METHODS.workspaceProfilesListThreadStates]: () =>
-            requireWorkspaceProfiles("listThreadStates").pipe(
-              Effect.flatMap((service) => service.listThreadStates()),
-            ),
-          [WS_METHODS.workspaceProfilesSubscribeThreadStates]: () =>
-            Stream.unwrap(
-              requireWorkspaceProfiles("subscribeThreadStates").pipe(
-                Effect.map((service) => service.subscribeThreadStates()),
-              ),
-            ),
           [WS_METHODS.issuesList]: (input) => issues.list(input),
           [WS_METHODS.issuesSummaries]: (input) => issues.summaries(input),
           [WS_METHODS.issuesDetail]: (input) => issues.detail(input),
@@ -4505,28 +3962,17 @@ const layerWsRpc = (
               if (!result.threads) {
                 return result;
               }
-              let threads = result.threads;
-              if (isVanillaClient && Option.isSome(workspaceProfilesOption)) {
-                const sessionWorkspaceId =
-                  serverAuth.getSessionWorkspaceProfileId !== undefined
-                    ? yield* serverAuth
-                        .getSessionWorkspaceProfileId(currentSessionId)
-                        .pipe(Effect.orElseSucceed(() => null))
-                    : null;
-                threads = yield* workspaceProfilesOption.value.projectShellsForVanilla(
-                  threads,
-                  sessionWorkspaceId,
-                );
-              }
-              if (settingsClient.postboxUi !== true && Option.isSome(agentCityServiceOpt)) {
-                const postboxBaseToOwner = yield* agentCityServiceOpt.value
-                  .listPostboxBaseThreadMap()
-                  .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()));
-                threads = PostboxVanillaProjection.projectShellsForVanillaPostbox({
-                  shells: threads,
-                  baseThreads: postboxBaseToOwner,
-                });
-              }
+              const sessionWorkspaceId = isVanillaClient
+                ? yield* resolveSessionWorkspaceProfileId(Option.some(serverAuth), currentSessionId)
+                : null;
+              const threads = yield* projectShellThreadsForVanilla({
+                shells: result.threads,
+                workspaceProfilesOption,
+                agentCityOption: agentCityServiceOpt,
+                projectWorkspaceVanilla: isVanillaClient,
+                projectPostboxVanilla: settingsClient.postboxUi !== true,
+                sessionWorkspaceId,
+              });
               return { ...result, threads };
             },
             Effect.mapError(
@@ -4577,31 +4023,11 @@ const layerWsRpc = (
             "ws.orchestrationV2.getOlderSettledThreads",
           )(
             function* (input) {
-              const workspaceFilter =
-                input.workspaceId !== undefined &&
-                !isEverythingWorkspaceId(input.workspaceId) &&
-                Option.isSome(workspaceProfilesOption)
-                  ? yield* serverSettings.getSettings.pipe(
-                      Effect.map((settings) => {
-                        const normalized = normalizeWorkspaceProfiles(
-                          settings.workspaces,
-                          settings.defaultWorkspaceId,
-                        );
-                        const concreteIds = getConcreteWorkspaceProfiles(normalized.workspaces).map(
-                          (ws) => ws.id,
-                        );
-                        const defaultConcreteId = resolveDefaultConcreteWorkspaceId(
-                          normalized.workspaces,
-                          normalized.defaultWorkspaceId,
-                        );
-                        return {
-                          workspaceId: input.workspaceId!,
-                          isDefaultConcreteWorkspace: input.workspaceId === defaultConcreteId,
-                          activeConcreteWorkspaceIds: concreteIds,
-                        };
-                      }),
-                    )
-                  : undefined;
+              const workspaceFilter = yield* resolveOlderSettledWorkspaceFilter({
+                workspaceId: input.workspaceId,
+                workspaceProfilesOption,
+                serverSettings,
+              });
               const page = yield* loadOlderSettledThreadsPage({
                 sql,
                 listThreads: threadManagement.listOlderSettledThreads({
@@ -4612,21 +4038,18 @@ const layerWsRpc = (
                   threadManagement.readShellSnapshot({ location: "active", threadIds }),
                 latestSequence: applicationEvents.latestApplicationSequence,
               });
-              const sessionWorkspaceId =
-                isVanillaClient &&
-                Option.isSome(workspaceProfilesOption) &&
-                serverAuth.getSessionWorkspaceProfileId !== undefined
-                  ? yield* serverAuth
-                      .getSessionWorkspaceProfileId(currentSessionId)
-                      .pipe(Effect.orElseSucceed(() => null))
-                  : null;
-              const projectedThreads =
-                isVanillaClient && Option.isSome(workspaceProfilesOption)
-                  ? (yield* workspaceProfilesOption.value.projectShellsForVanilla(
-                      page.threads,
-                      sessionWorkspaceId,
-                    )).filter((thread) => thread.archivedAt === null)
-                  : page.threads;
+              const sessionWorkspaceId = isVanillaClient
+                ? yield* resolveSessionWorkspaceProfileId(Option.some(serverAuth), currentSessionId)
+                : null;
+              const projectedThreads = yield* projectShellThreadsForVanilla({
+                shells: page.threads,
+                workspaceProfilesOption,
+                agentCityOption: agentCityServiceOpt,
+                projectWorkspaceVanilla: isVanillaClient,
+                filterActiveWorkspaceOnly: true,
+                projectPostboxVanilla: false,
+                sessionWorkspaceId,
+              });
               return {
                 ...page,
                 threads: projectedThreads,
@@ -4881,48 +4304,6 @@ const layerWsRpc = (
           [WS_METHODS.workflowsSaveDefinition]: (input) =>
             workflowDefinitions.save(input.name, input.source),
           [WS_METHODS.workflowsDeleteDefinition]: (input) => workflowDefinitions.remove(input.name),
-          [WS_METHODS.agentCityList]: (input) =>
-            requireAgentCity().pipe(
-              Effect.flatMap((service) => service.listCities(input.projectId)),
-              Effect.map((cities) => ({ cities })),
-            ),
-          [WS_METHODS.agentCityGet]: (input) =>
-            requireAgentCity().pipe(
-              Effect.flatMap((service) => service.getCity(input)),
-              Effect.map((city) => ({ city })),
-            ),
-          [WS_METHODS.agentCityCreate]: (input) =>
-            requireAgentCity().pipe(Effect.flatMap((service) => service.createCity(input))),
-          [WS_METHODS.agentCityRouteMessage]: (input) =>
-            requireAgentCity().pipe(Effect.flatMap((service) => service.routeUserMessage(input))),
-          [WS_METHODS.agentCityCompactThread]: (input) =>
-            requireThreadCompact().pipe(Effect.flatMap((service) => service.compactThread(input))),
-          [WS_METHODS.agentCityForkHandoff]: (input) =>
-            requireThreadCompact().pipe(
-              Effect.flatMap((service) => service.forkWithHandoff(input)),
-            ),
-          [WS_METHODS.agentCityMailboxSend]: (input) =>
-            requireAgentCity().pipe(Effect.flatMap((service) => service.sendThroughPostbox(input))),
-          [WS_METHODS.agentCityMailboxRead]: (input) =>
-            requireAgentCity().pipe(
-              Effect.flatMap((service) => service.readMailboxMessage(input.messageId)),
-              Effect.map((message) => ({ message })),
-            ),
-          [WS_METHODS.agentCityMailboxList]: (input) =>
-            requireAgentCity().pipe(
-              Effect.flatMap((service) => service.listMailboxMessages(input)),
-              Effect.map((messages) => ({ messages })),
-            ),
-          [WS_METHODS.agentCityForkLoopRun]: (input) =>
-            requireThreadCompact().pipe(Effect.flatMap((service) => service.runForkLoop(input))),
-          [WS_METHODS.agentCityPostboxGetState]: (input) =>
-            requireAgentCity().pipe(Effect.flatMap((service) => service.getPostboxState(input))),
-          [WS_METHODS.agentCityPostboxSubscribe]: (input) =>
-            Stream.unwrap(
-              requireAgentCity().pipe(
-                Effect.map((service) => service.subscribePostboxState(input)),
-              ),
-            ),
           [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
             scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
           [WS_METHODS.scheduledTasksUpsert]: (input) => scheduledTasks.upsert(input),
@@ -6017,32 +5398,6 @@ export interface WsConnectionContext {
   readonly middleware: Layer.Layer<RpcScopeAuthorization | RpcInstrumentation.RpcInstrumentation>;
 }
 
-const QUIC_RPC_SESSION_IDLE_TTL_MS = 60_000;
-
-interface CachedQuicRpcSession {
-  readonly key: string;
-  readonly sessionId: AuthSessionId;
-  readonly scope: Scope.Closeable;
-  readonly httpEffect: Effect.Effect<
-    HttpServerResponse.HttpServerResponse,
-    never,
-    Scope.Scope | HttpServerRequest.HttpServerRequest
-  >;
-  activeStreams: number;
-  idleEvictFiber: Fiber.Fiber<void, never> | undefined;
-  closed: boolean;
-}
-
-function hasCompatibleRpcHttpProtocol(
-  url: URL,
-  request: HttpServerRequest.HttpServerRequest,
-): boolean {
-  return (
-    hasCompatibleOrchestrationProtocol(url) ||
-    request.headers[ORCHESTRATION_PROTOCOL_HEADER] === String(ORCHESTRATION_PROTOCOL_VERSION)
-  );
-}
-
 export const makeWsRoute = <E, R>(
   startRpcServer: (
     connection: WsConnectionContext,
@@ -6212,198 +5567,16 @@ export const makeWsRoute = <E, R>(
     ),
   );
 
-  // Per-session cached NDJSON HTTP RPC endpoint for multi-stream QUIC (`STREAM_KIND_RPC_STREAM`).
-  // One cached `RpcServer` per session serves unlimited concurrent streams with independent cancellation.
-  const quicRpcPostRoute = Layer.unwrap(
-    Effect.gen(function* () {
-      const cachedSessions = new Map<string, CachedQuicRpcSession>();
-      const pendingSessions = new Map<string, Deferred.Deferred<CachedQuicRpcSession, E>>();
-
-      const evictAndClose = Effect.fn("Ws.quicRpc.evictAndClose")(function* (
-        key: string,
-        expected?: CachedQuicRpcSession,
-      ) {
-        const entry = cachedSessions.get(key);
-        if (entry === undefined || (expected !== undefined && entry !== expected)) {
-          return;
-        }
-        cachedSessions.delete(key);
-        const idleFiber = entry.idleEvictFiber;
-        entry.idleEvictFiber = undefined;
-        if (idleFiber !== undefined) {
-          yield* Fiber.interrupt(idleFiber);
-        }
-        if (entry.closed) return;
-        entry.closed = true;
-        yield* Scope.close(entry.scope, Exit.void).pipe(Effect.ignore);
-      });
-
-      yield* Effect.addFinalizer(() =>
-        Effect.forEach(Array.from(cachedSessions.keys()), (key) => evictAndClose(key), {
-          concurrency: "unbounded",
-          discard: true,
-        }),
-      );
-
-      return HttpRouter.add(
-        "POST",
-        QUIC_RPC_STREAM_PATH,
-        Effect.gen(function* () {
-          const request = yield* HttpServerRequest.HttpServerRequest;
-          const url = requestUrl(request);
-          if (Option.isNone(url) || !hasCompatibleRpcHttpProtocol(url.value, request)) {
-            return HttpServerResponse.jsonUnsafe(
-              {
-                code: "orchestration_protocol_incompatible",
-                message: `Update this client to one that supports orchestration protocol ${ORCHESTRATION_PROTOCOL_VERSION}.`,
-                orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
-              },
-              { status: 426 },
-            );
-          }
-          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
-          const sessions = yield* SessionStore.SessionStore;
-          const analytics = yield* AnalyticsService.AnalyticsService;
-          const authResult = yield* serverAuth.authenticateHttpRequest(request).pipe(
-            Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
-              failEnvironmentAuthInvalid(
-                EnvironmentAuth.serverAuthCredentialReason(error),
-                EnvironmentAuth.serverAuthDpopFailureReason(error),
-                EnvironmentAuth.serverAuthCredentialFailureReason(error),
-              ),
-            ),
-            Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
-              failEnvironmentInternal("internal_error", error),
-            ),
-            Effect.result,
-          );
-          if (authResult._tag === "Failure") {
-            return yield* HttpServerRespondable.toResponse(authResult.failure);
-          }
-          const session = authResult.success;
-
-          const settingsClient = readSettingsClient(url.value);
-          const settingsClientKey = `${settingsClient.secretReferences ? 1 : 0}:${settingsClient.httpUsageLimitSources ? 1 : 0}:${settingsClient.workspaceProfiles ? 1 : 0}:${settingsClient.clickableAgentSender ? 1 : 0}:${settingsClient.postboxUi ? 1 : 0}`;
-          const proxyLimitRecovery =
-            url.value.searchParams
-              .getAll(CLIENT_CAPABILITIES_QUERY_PARAM)
-              .some((raw) => raw.split(",").includes(PROXY_LIMIT_RECOVERY_CAPABILITY)) === true;
-          const directKey = isDirectRouteRequest(request)
-            ? isTailscalePeerRequest(request)
-              ? "ts"
-              : "dir"
-            : "none";
-          const cacheKey = `${session.sessionId}\0${settingsClientKey}\0${session.proofKeyThumbprint ?? ""}\0${proxyLimitRecovery ? "1" : "0"}\0${directKey}`;
-
-          const getOrCreateSession = Effect.fn("Ws.quicRpc.getOrCreateSession")(function* () {
-            const existing = cachedSessions.get(cacheKey);
-            if (existing !== undefined && !existing.closed) {
-              return existing;
-            }
-            const inflight = pendingSessions.get(cacheKey);
-            if (inflight !== undefined) {
-              return yield* Deferred.await(inflight);
-            }
-            const deferred = yield* Deferred.make<CachedQuicRpcSession, E>();
-            pendingSessions.set(cacheKey, deferred);
-            return yield* Effect.gen(function* () {
-              yield* analytics.recordOwners(readClientOwners(request), "client");
-              const { connection, linkState } = buildConnectionContext(
-                request,
-                url.value,
-                session,
-                analytics,
-              );
-              const sessionScope = yield* Scope.make();
-              const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffect({
-                streamBufferSize: 64,
-              }).pipe(
-                Effect.provide(RpcSerialization.layerNdjson),
-                Effect.provideService(Scope.Scope, sessionScope),
-              );
-              yield* startRpcServer(connection).pipe(
-                Effect.provideService(
-                  RpcServer.Protocol,
-                  PostboxVanillaProjection.forClientUrl(
-                    url.value,
-                    ProxyLimitRecoveryWire.forClientUrl(url.value, protocol),
-                  ),
-                ),
-                Effect.provideService(CurrentClientLinkProfile, linkState.profile),
-                Effect.provide(RpcSerialization.layerNdjson),
-                Effect.forkIn(sessionScope, { startImmediately: true }),
-              );
-              const entry: CachedQuicRpcSession = {
-                key: cacheKey,
-                sessionId: session.sessionId,
-                scope: sessionScope,
-                httpEffect,
-                activeStreams: 0,
-                idleEvictFiber: undefined,
-                closed: false,
-              };
-              cachedSessions.set(cacheKey, entry);
-              yield* sessions
-                .awaitInvalidation(session.sessionId, session.proofKeyThumbprint)
-                .pipe(
-                  Effect.ignore,
-                  Effect.andThen(evictAndClose(cacheKey, entry)),
-                  Effect.forkIn(sessionScope),
-                );
-              return entry;
-            }).pipe(
-              Effect.tap((entry) => Deferred.succeed(deferred, entry)),
-              Effect.onError((cause) => Deferred.failCause(deferred, cause)),
-              Effect.ensuring(Effect.sync(() => pendingSessions.delete(cacheKey))),
-            );
-          });
-
-          let cached = yield* getOrCreateSession();
-          if (cached.closed) {
-            cached = yield* getOrCreateSession();
-          }
-
-          const existingIdleFiber = cached.idleEvictFiber;
-          if (existingIdleFiber !== undefined) {
-            cached.idleEvictFiber = undefined;
-            yield* Fiber.interrupt(existingIdleFiber);
-          }
-          const wasIdle = cached.activeStreams === 0;
-          cached.activeStreams += 1;
-          if (wasIdle) {
-            yield* sessions.markConnected(session.sessionId);
-          }
-
-          yield* Effect.addFinalizer(() =>
-            Effect.gen(function* () {
-              cached.activeStreams = Math.max(0, cached.activeStreams - 1);
-              if (cached.activeStreams > 0) {
-                return;
-              }
-              if (!cached.closed && cached.idleEvictFiber === undefined) {
-                cached.idleEvictFiber = yield* Effect.sleep(
-                  Duration.millis(QUIC_RPC_SESSION_IDLE_TTL_MS),
-                ).pipe(
-                  Effect.andThen(
-                    Effect.suspend(() => {
-                      cached.idleEvictFiber = undefined;
-                      return cached.activeStreams === 0 && !cached.closed
-                        ? evictAndClose(cached.key, cached)
-                        : Effect.void;
-                    }),
-                  ),
-                  Effect.forkIn(cached.scope),
-                );
-              }
-              yield* sessions.markDisconnected(session.sessionId);
-            }),
-          );
-
-          return yield* cached.httpEffect;
-        }),
-      );
-    }),
-  );
+  const quicRpcPostRoute = makeQuicRpcPostRoute({
+    startRpcServer,
+    buildConnectionContext,
+    hasCompatibleOrchestrationProtocol,
+    requestUrl,
+    readSettingsClient,
+    readClientOwners,
+    isDirectRouteRequest,
+    isTailscalePeerRequest,
+  });
 
   return Layer.merge(wsGetRoute, quicRpcPostRoute);
 };

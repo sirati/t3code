@@ -50,8 +50,6 @@ import {
   type CodexRateLimitSnapshot,
 } from "../../provider/codexUsageLimits.ts";
 import {
-  buildCliproxyPinHeaders,
-  CLIPROXY_PROVIDER_HEADER,
   type AgentFeedbackMode,
   type CustomModelSetting,
   type ServerSettings as ServerSettingsContract,
@@ -233,16 +231,16 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 
-import {
-  CliproxyAccountPinStore,
-  sanitizeAntigravityRelayPinAccount,
-} from "../../provider/antigravityAuthSupport.ts";
+import { CliproxyAccountPinStore } from "../../provider/antigravityAuthSupport.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import {
-  CliproxySessionAffinityFetch,
-  CliproxySessionAffinityLookup,
+  buildCliproxyPinHeaders,
+  CLIPROXY_PROVIDER_HEADER,
+  sanitizeCliproxyPinAccount,
+} from "../../usage/cliproxyAccountAffinity.ts";
+import {
   isConfiguredCliproxyEndpoint,
-  lookupCliproxySessionAffinityFromSettings,
+  makeCliproxyAffinityLookup,
 } from "../../usage/cliproxyApi.ts";
 import {
   CODEX_DRIVER_KIND,
@@ -2885,8 +2883,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const secretResolver = Option.getOrUndefined(
     yield* Effect.serviceOption(SecretResolver.SecretResolver),
   );
-  const capturedCliproxyLookup = yield* CliproxySessionAffinityLookup;
-  const capturedCliproxyFetch = yield* CliproxySessionAffinityFetch;
+  const cliproxyAffinity = yield* makeCliproxyAffinityLookup({
+    getSettings: serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined)),
+    secretResolver,
+  });
   const forkParentNativeThreadByNativeThread = new Map<string, string>();
   const readUsageLimitSources = Effect.fn("CodexAdapter.readUsageLimitSources")(function* () {
     return yield* serverSettings.getSettings.pipe(
@@ -2898,22 +2898,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     nativeThreadId: string,
     proxyBaseUrl: string,
   ) {
-    const currentLookup = (yield* CliproxySessionAffinityLookup) ?? capturedCliproxyLookup;
-    const currentFetch = yield* CliproxySessionAffinityFetch;
-    const fetchFn = currentFetch === globalThis.fetch ? capturedCliproxyFetch : currentFetch;
-    return yield* lookupCliproxySessionAffinityFromSettings({
-      getSettings: serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined)),
-      secretResolver,
-      input: {
-        sessionId: nativeThreadId,
-        provider: "codex",
-        endpointUrl: proxyBaseUrl,
-      },
-      fetchFn,
-    }).pipe(
-      Effect.provideService(CliproxySessionAffinityLookup, currentLookup),
-      Effect.map(sanitizeAntigravityRelayPinAccount),
-    );
+    return yield* cliproxyAffinity.lookup({
+      sessionId: nativeThreadId,
+      provider: "codex",
+      endpointUrl: proxyBaseUrl,
+    });
   });
   // The elicitation handler shows T3 Code's own requests and passes on the person's answer to each.
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
@@ -12212,7 +12201,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     : yield* pinStore
                         .resolveBoundAccount(sourceAppThreadId)
                         .pipe(Effect.orElseSucceed(() => undefined))) ??
-                  sanitizeAntigravityRelayPinAccount(
+                  sanitizeCliproxyPinAccount(
                     threadInput.sourceProviderThread.nativeMetadata?.cliproxyServingAccountId,
                   ) ??
                   (sourceAppThreadId === null

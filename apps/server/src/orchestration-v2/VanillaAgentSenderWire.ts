@@ -13,6 +13,7 @@ import {
 import { isAttachmentOnlyBootstrapPrompt } from "@t3tools/shared/composerContextReferences";
 import { formatThreadLink, hasThreadLinks, threadLinkRefs } from "@t3tools/shared/threadLinks";
 import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
 
 const LEADING_COMMAND = /^\s*(?:\/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])/u;
 const FALLBACK_LINK_ENVIRONMENT_ID = EnvironmentId.make("environment:local");
@@ -228,3 +229,85 @@ export function decorateThreadStreamItemForVanillaAgentSenders(
     },
   };
 }
+
+export const decorateProjectionForVanillaAgentSenderIfNeeded = Effect.fn(
+  "VanillaAgentSenderWire.decorateProjectionIfNeeded",
+)(function* <E>(
+  projection: OrchestrationV2ThreadProjection,
+  input: {
+    readonly enabled: boolean;
+    readonly hostEnvironmentId: EnvironmentId | null;
+    readonly getThreadShell: (
+      threadId: ThreadId,
+    ) => Effect.Effect<{ readonly title: string } | null, E>;
+  },
+) {
+  if (!input.enabled) return projection;
+  const senderTitles = yield* resolveSenderTitlesForVanilla(
+    collectSameEnvSenderThreadIdsFromTurnItems([
+      ...projection.turnItems,
+      ...projection.visibleTurnItems.map((row) => row.item),
+    ]),
+    input.getThreadShell,
+  );
+  return decorateProjectionForVanillaAgentSenders(projection, {
+    hostEnvironmentId: input.hostEnvironmentId,
+    senderTitles,
+  });
+});
+
+export const decorateHistoryPageForVanillaAgentSenderIfNeeded = Effect.fn(
+  "VanillaAgentSenderWire.decorateHistoryPageIfNeeded",
+)(function* <T extends { readonly items: ReadonlyArray<OrchestrationV2ProjectedTurnItem> }, E>(
+  page: T,
+  input: {
+    readonly enabled: boolean;
+    readonly hostEnvironmentId: EnvironmentId | null;
+    readonly getThreadShell: (
+      threadId: ThreadId,
+    ) => Effect.Effect<{ readonly title: string } | null, E>;
+  },
+) {
+  if (!input.enabled) return page;
+  const senderTitles = yield* resolveSenderTitlesForVanilla(
+    collectSameEnvSenderThreadIdsFromTurnItems(page.items.map((row) => row.item)),
+    input.getThreadShell,
+  );
+  return decorateHistoryPageForVanillaAgentSenders(page, {
+    hostEnvironmentId: input.hostEnvironmentId,
+    senderTitles,
+  });
+});
+
+export const withVanillaAgentSenderStream = <E, R, ShellError>(
+  stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>,
+  input: {
+    readonly enabled: boolean;
+    readonly hostEnvironmentId: EnvironmentId | null;
+    readonly getThreadShell: (
+      threadId: ThreadId,
+    ) => Effect.Effect<{ readonly title: string } | null, ShellError>;
+  },
+): Stream.Stream<OrchestrationV2ThreadStreamItem, E, R> =>
+  input.enabled
+    ? stream.pipe(
+        Stream.mapEffect((streamItem) => {
+          if (
+            streamItem.kind !== "event" ||
+            streamItem.event.type !== "turn-item.updated" ||
+            streamItem.event.payload.type !== "user_message"
+          ) {
+            return Effect.succeed(streamItem);
+          }
+          const senderIds = collectSameEnvSenderThreadIdsFromTurnItems([streamItem.event.payload]);
+          return resolveSenderTitlesForVanilla(senderIds, input.getThreadShell).pipe(
+            Effect.map((senderTitles) =>
+              decorateThreadStreamItemForVanillaAgentSenders(streamItem, {
+                hostEnvironmentId: input.hostEnvironmentId,
+                senderTitles,
+              }),
+            ),
+          );
+        }),
+      )
+    : stream;

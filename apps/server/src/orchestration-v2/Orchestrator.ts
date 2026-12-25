@@ -11,12 +11,10 @@ import type {
   ThreadGroup,
 } from "@t3tools/contracts";
 import {
-  buildUsageLimitInfo,
   latestExecutedRun,
   latestRootProviderFailure,
   orchestrationV2WorktreePending,
   runRanAfter,
-  sameUsageLimitInfo,
   usageLimitBlockedRun,
   usageLimitContinuationChain,
   usageLimitRecoveryResetAt,
@@ -52,13 +50,10 @@ import {
   MessageId,
   type NodeId,
   type ModelSelection,
-  type OrchestrationV2Actor,
-  type OrchestrationV2CreationSource,
   OrchestrationV2Command,
   type OrchestrationV2InternalCommand,
   type OrchestrationV2LimitRecoveryUpdate,
   type OrchestrationV2Notification,
-  type OrchestrationV2PlanArtifact,
   type OrchestrationV2PlanStep,
   type OrchestrationV2ServerCommand,
   type ThreadPullRequestLink,
@@ -110,7 +105,6 @@ import {
   RUN_STOPPED_BY_USER_REASON,
   RuntimeMode,
   RuntimeRequestId,
-  sanitizeCliproxyPinAccount,
   ThreadLinkedPullRequest,
   ThreadId,
   TurnItemId,
@@ -138,6 +132,7 @@ import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as SessionKeeper from "../provider/SessionKeeper.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
+import { sanitizeCliproxyPinAccount } from "../usage/cliproxyAccountAffinity.ts";
 import { withoutParentSpan } from "../serverActivation.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -235,8 +230,6 @@ import {
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
-import { compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
-import { resolveT3McpToolDefinition } from "@t3tools/shared/t3McpToolPresentation";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
@@ -268,15 +261,19 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
+import { emitEphemeralForkCompactionEvents } from "./ephemeralForkRetention.ts";
 import {
-  compactForkPrefixHandoff,
-  compactForkPrefixHandoffTurnItem,
-  forkParentThreadId,
-  forkSourceRunId,
-  isEphemeralForkThread,
-  isForkedThread,
-  isRedundantForkPrefixHandoff,
-} from "./ephemeralForkRetention.ts";
+  makeReparentDelegatedTask,
+  type OrchestratorReparentDelegatedTaskInput,
+  type OrchestratorReparentDelegatedTaskResult,
+} from "./OrchestratorSubagentReparent.ts";
+import { makeUpdateThreadTaskList } from "./OrchestratorTaskList.ts";
+import {
+  hasConfiguredCliproxySources,
+  makeUsageLimitSubagentHelpers,
+  retractSupersededDelegatedCompletionEvents,
+} from "./OrchestratorUsageLimitSubagents.ts";
+import { collectProjectMoveMigrationEffects } from "./ThreadProjectChange.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -307,11 +304,7 @@ import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
-import {
-  limitRecoveryCommand,
-  MAX_OVERDUE_ARM_MS,
-  recoveryMatchesLatestRun,
-} from "./usageLimitRecovery.ts";
+import { limitRecoveryCommand, recoveryMatchesLatestRun } from "./usageLimitRecovery.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -542,24 +535,6 @@ export interface OrchestratorV2DispatchResult {
   readonly sequence: number;
   readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
   /** The command id was already accepted; analytics skip it. */
-  readonly replayed?: true;
-}
-
-export interface OrchestratorReparentDelegatedTaskInput {
-  readonly commandId: CommandId;
-  readonly childThreadId?: ThreadId;
-  readonly targetParentThreadId: ThreadId | null;
-  readonly expectedPreviousParentThreadId?: ThreadId;
-  readonly createdBy: OrchestrationV2Actor;
-  readonly creationSource: OrchestrationV2CreationSource;
-}
-
-export interface OrchestratorReparentDelegatedTaskResult {
-  readonly taskId: NodeId | null;
-  readonly previousTaskIds: ReadonlyArray<NodeId>;
-  readonly childThreadId: ThreadId;
-  readonly previousParentThreadId: ThreadId;
-  readonly targetParentThreadId: ThreadId | null;
   readonly replayed?: true;
 }
 
@@ -2486,6 +2461,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const withIds = yield* Effect.forEach(events, (event) => makeSystemEvent(event));
       yield* eventSink.writeWithEffects({ events: withIds, effects, ...options });
     });
+
+  const usageLimitSubagents = makeUsageLimitSubagentHelpers({
+    projectionStore,
+    serverSettings,
+    threadDispatch,
+    commandReceipts,
+    idAllocator,
+    writeSystemEvents: (events) => writeSystemEvents(events),
+    mapDispatchError,
+    dispatchWithReceiptEffect: (command) => dispatchWithReceiptEffect(command),
+    delegatedTaskTerminalStatus,
+  });
 
   const completionDeliveryRun = (
     projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">,
@@ -7123,70 +7110,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (command.type === "thread.archive" || command.type === "thread.settle") {
       yield* closePendingLinkRequests({ command, events, threadId: command.threadId, now });
-      if (isForkedThread(updatedThread)) {
-        const compactionRecords = yield* projectionStore
-          .getThreadRecords(
-            command.threadId,
-            ["runs", "messages", "contextHandoffs", "turnItems"],
-            {
-              messageRoles: ["user"],
-              turnItemTypes: ["handoff"],
-            },
-          )
-          .pipe(Effect.orElseSucceed(() => null));
-        if (compactionRecords !== null) {
-          const hasScheduledTask = compactionRecords.messages.some(
-            (message) => message.scheduledTaskId !== undefined,
-          );
-          const hasRemainingActiveRun = compactionRecords.runs.some(
-            (run) =>
-              run.status === "starting" ||
-              run.status === "running" ||
-              run.status === "waiting" ||
-              (command.type !== "thread.archive" &&
-                (run.status === "queued" || run.status === "preparing")),
-          );
-          if (isEphemeralForkThread(updatedThread, hasScheduledTask) && !hasRemainingActiveRun) {
-            const sourceThreadId = forkParentThreadId(updatedThread);
-            const sourceRunId = forkSourceRunId(updatedThread);
-            const emitCompactionEvent = emit(events, command);
-            for (const handoff of compactionRecords.contextHandoffs) {
-              if (!isRedundantForkPrefixHandoff(handoff)) continue;
-              const compacted = compactForkPrefixHandoff(handoff, {
-                sourceThreadId,
-                sourceRunId,
-                updatedAt: now,
-              });
-              yield* emitCompactionEvent({
-                type: "context-handoff.updated",
-                threadId: command.threadId,
-                runId: handoff.targetRunId,
-                providerInstanceId: updatedThread.providerInstanceId,
-                occurredAt: now,
-                cleanup: true,
-                payload: compacted,
-              });
-              for (const item of compactionRecords.turnItems) {
-                if (item.type !== "handoff" || item.contextHandoffId !== handoff.id) continue;
-                yield* emitCompactionEvent({
-                  type: "turn-item.updated",
-                  threadId: command.threadId,
-                  ...(item.runId === null ? {} : { runId: item.runId }),
-                  ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
-                  providerInstanceId: updatedThread.providerInstanceId,
-                  occurredAt: now,
-                  cleanup: true,
-                  payload: compactForkPrefixHandoffTurnItem(item, {
-                    sourceThreadId,
-                    sourceRunId,
-                    updatedAt: now,
-                  }),
-                });
-              }
-            }
-          }
-        }
-      }
+      yield* emitEphemeralForkCompactionEvents({
+        projectionStore,
+        commandType: command.type,
+        updatedThread,
+        now,
+        emitEvent: emit(events, command),
+      });
     }
 
     if (liveSessions.length > 0) {
@@ -7259,42 +7189,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     if (workspaceSessionsDetach) {
-      const oldProject = yield* projects
-        .get(thread.projectId)
-        .pipe(Effect.orElseSucceed(() => Option.none()));
-      const newProject =
-        updatedThread.projectId === thread.projectId
-          ? oldProject
-          : yield* projects
-              .get(updatedThread.projectId)
-              .pipe(Effect.orElseSucceed(() => Option.none()));
-      const toCwd = updatedThread.worktreePath ?? Option.getOrUndefined(newProject)?.workspaceRoot;
-      let fromCwd = thread.worktreePath ?? Option.getOrUndefined(oldProject)?.workspaceRoot;
-      // Project directory repair updates the project root before moving threads; recover the old cwd from the session.
-      if ((fromCwd === undefined || fromCwd === toCwd) && toCwd !== undefined) {
-        const previousSessionCwd = (providerContext?.providerSessions ?? []).findLast(
-          (session) =>
-            !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
-            session.cwd !== toCwd,
-        )?.cwd;
-        if (previousSessionCwd !== undefined) {
-          fromCwd = previousSessionCwd;
-        }
-      }
-      if (fromCwd !== undefined && toCwd !== undefined && fromCwd !== toCwd) {
-        const { providerThreads } = yield* projectionStore
-          .getThreadRecords(command.threadId, ["providerThreads"])
-          .pipe(Effect.orElseSucceed(() => ({ providerThreads: [] })));
-        const migrationEffects = EffectOutbox.makeWorkspaceMigrationEffects({
-          commandId: command.commandId,
-          threadId: command.threadId,
-          providerThreads,
-          fromCwd,
-          toCwd,
-        });
-        if (migrationEffects.length > 0) {
-          yield* Ref.update(effects, (existing) => [...existing, ...migrationEffects]);
-        }
+      const migrationEffects = yield* collectProjectMoveMigrationEffects({
+        commandId: command.commandId,
+        previousThread: thread,
+        updatedThread,
+        providerSessions: providerContext?.providerSessions,
+        projects,
+        projectionStore,
+      });
+      if (migrationEffects.length > 0) {
+        yield* Ref.update(effects, (existing) => [...existing, ...migrationEffects]);
       }
     }
 
@@ -9474,129 +9378,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "Delegated completion delivery is no longer dispatchable.",
         });
       }
-      // Guard against delivering a stale [failed] wake for a child whose usage-limit failure
-      // was superseded by an armed auto-resume or a newer auto-resume run.
-      const activeTaskIds: Array<NodeId> = [];
-      const supersededTasks: Array<{
-        readonly task: OrchestrationV2Subagent;
-        readonly nextStatus: "running" | "usage_limited";
-        readonly usageLimit: OrchestrationV2UsageLimitInfo | null;
-      }> = [];
-      for (const taskId of delivery.taskIds) {
-        const task = projection.subagents.find((candidate) => candidate.id === taskId);
-        if (task?.origin === "app_owned" && task.childThreadId !== null) {
-          if (task.status === "usage_limited") {
-            supersededTasks.push({
-              task,
-              nextStatus: "usage_limited",
-              usageLimit: task.usageLimit ?? null,
-            });
-            continue;
-          }
-          if (task.status === "failed") {
-            const child = yield* projectionStore
-              .getThreadRecords(task.childThreadId, ["runs", "turnItems"], {
-                turnItemTypes: ["error"],
-                turnItemStatuses: ["failed"],
-              })
-              .pipe(Effect.option);
-            if (Option.isSome(child)) {
-              const childRuns =
-                child.value.thread.forkedFrom?.type === "node" &&
-                child.value.thread.forkedFrom.nodeId === task.id
-                  ? child.value.runs
-                  : child.value.runs.filter(
-                      (run) =>
-                        run.delegatedTaskId === task.id ||
-                        (run.usageLimitContinuationOfRunId !== undefined &&
-                          child.value.runs.some(
-                            (prev) =>
-                              prev.id === run.usageLimitContinuationOfRunId &&
-                              prev.delegatedTaskId === task.id,
-                          )),
-                    );
-              const latestChildRun = childRuns.toSorted((a, b) => b.ordinal - a.ordinal)[0];
-              const hasActiveOrResumedRun =
-                latestChildRun !== undefined &&
-                (delegatedTaskTerminalStatus(runOutcome(latestChildRun)) === null ||
-                  latestChildRun.usageLimitContinuationOfRunId !== undefined);
-              const usageLimit =
-                !hasActiveOrResumedRun && latestChildRun?.status === "failed"
-                  ? yield* childUsageLimitRecoveryState({
-                      thread: child.value.thread,
-                      runs: child.value.runs,
-                      run: latestChildRun,
-                      turnItems: child.value.turnItems,
-                    }).pipe(Effect.orElseSucceed(() => null))
-                  : null;
-              if (hasActiveOrResumedRun || usageLimit !== null) {
-                supersededTasks.push({
-                  task,
-                  nextStatus: hasActiveOrResumedRun ? "running" : "usage_limited",
-                  usageLimit,
-                });
-                continue;
-              }
-            }
-          }
-        }
-        activeTaskIds.push(taskId);
-      }
-      if (supersededTasks.length > 0) {
-        const now = yield* DateTime.now;
-        for (const { task: superseded, nextStatus, usageLimit } of supersededTasks) {
-          const event = yield* emit(
-            events,
-            command,
-          )({
-            type: "subagent.updated",
-            threadId: command.threadId,
-            ...(superseded.runId === null ? {} : { runId: superseded.runId }),
-            nodeId: superseded.id,
-            driver: superseded.driver,
-            providerInstanceId: superseded.providerInstanceId,
-            occurredAt: now,
-            payload: {
-              ...superseded,
-              status: nextStatus,
-              usageLimit,
-              result: null,
-              completedAt: null,
-              completionDelivery: { state: "pending", observedByRunId: null },
-              updatedAt: now,
-            },
-          });
-          projection = applyToProjection(projection, event);
-        }
-        const nextDelivery =
-          activeTaskIds.length === 0 ? null : { ...delivery, taskIds: activeTaskIds };
-        const runEvent = yield* emit(
-          events,
-          command,
-        )({
-          type: "run.updated",
-          threadId: command.threadId,
-          runId: parentRun.id,
-          ...(parentRun.rootNodeId === null ? {} : { nodeId: parentRun.rootNodeId }),
-          providerInstanceId: parentRun.providerInstanceId,
-          occurredAt: now,
-          payload: {
-            ...parentRun,
-            delegatedCompletion: {
-              ...parentRun.delegatedCompletion,
-              delivery: nextDelivery,
-            },
-          },
-        });
-        projection = applyToProjection(projection, runEvent);
-        if (activeTaskIds.length === 0) {
-          return;
-        }
+      const filteredDelivery = yield* usageLimitSubagents.filterSupersededUsageLimitDeliveryTasks({
+        command,
+        parentRun,
+        delivery,
+        projection,
+        events,
+        emit,
+      });
+      projection = filteredDelivery.projection;
+      if (filteredDelivery.abortDelivery) {
+        return;
       }
       delegatedCompletion = {
         parentRunId: requestedCompletion.parentRunId,
         generation: delivery.generation,
-        taskIds: activeTaskIds,
+        taskIds: filteredDelivery.activeTaskIds,
       };
     }
     // A steer that switches provider needs a new turn. A provider that cannot restart its
@@ -18191,131 +17988,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
-  const isCliproxyRoutableDriver = (driver: string | undefined): boolean =>
-    driver === "claudeAgent" || driver === "codex" || driver === "antigravity";
-
-  const hasConfiguredCliproxySources = (settings: ServerSettingsValue): boolean =>
-    Object.values(settings.usageLimitSources).some(
-      (source) =>
-        source.kind === "cliproxy" &&
-        source.enabled &&
-        (typeof source.managementKey === "string"
-          ? source.managementKey.trim() !== ""
-          : Boolean(source.managementKey)),
-    );
-
-  const childUsageLimitRecoveryState = Effect.fn("Orchestrator.childUsageLimitRecoveryState")(
-    function* (input: {
-      readonly thread: OrchestrationV2AppThread;
-      readonly runs: ReadonlyArray<OrchestrationV2Run>;
-      readonly run: OrchestrationV2Run;
-      readonly turnItems?: ReadonlyArray<OrchestrationV2TurnItem>;
-    }): Effect.fn.Return<OrchestrationV2UsageLimitInfo | null, OrchestratorProjectionError> {
-      const { thread, runs, run } = input;
-      if (
-        run.status !== "failed" ||
-        thread.archivedAt !== null ||
-        thread.deletedAt !== null ||
-        thread.settledOverride === "settled" ||
-        thread.providerInstanceId !== run.providerInstanceId
-      ) {
-        return null;
-      }
-      const chainRunIds = usageLimitContinuationChain(run, runs).map((candidate) => candidate.id);
-      const errorTurnItems =
-        input.turnItems !== undefined &&
-        chainRunIds.length === 1 &&
-        input.turnItems.some((item) => item.type === "error" && item.runId === run.id)
-          ? input.turnItems
-          : (yield* projectionStore
-              .getThreadRecords(thread.id, ["turnItems"], {
-                turnItemTypes: ["error"],
-                turnItemStatuses: ["failed"],
-                turnItemRunIds: chainRunIds,
-              })
-              .pipe(
-                Effect.mapError(
-                  (cause) => new OrchestratorProjectionError({ threadId: thread.id, cause }),
-                ),
-              )).turnItems;
-      const failure = latestRootProviderFailure(run, errorTurnItems);
-      if (failure?.class !== "usage_limit") return null;
-      const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-      const now = yield* DateTime.now;
-      const nowMs = DateTime.toEpochMillis(now);
-      const completedMs = DateTime.toEpochMillis(run.completedAt ?? run.requestedAt);
-      const driver =
-        settings.providerInstances[thread.providerInstanceId]?.driver ??
-        (isCliproxyRoutableDriver(thread.providerInstanceId)
-          ? ProviderDriverKind.make(thread.providerInstanceId)
-          : undefined);
-      const recovery = thread.limitRecovery;
-      const recoveryForRun = recovery?.runId === run.id ? recovery : null;
-      if (recoveryForRun !== null) {
-        if (!recoveryForRun.autoResume) return null;
-        return buildUsageLimitInfo({
-          runId: run.id,
-          resetAt:
-            failure.proxyRecoveryId !== undefined
-              ? (failure.resetAt ?? null)
-              : (usageLimitRecoveryResetAt(run, runs, errorTurnItems) ?? failure.resetAt ?? null),
-          stoppedAtMs: completedMs,
-          recovery: recoveryForRun,
-          snoozedUntilMs:
-            thread.snoozedUntil != null ? DateTime.toEpochMillis(thread.snoozedUntil) : null,
-          nowMs,
-          autoResumeEnabled: true,
-          reason: failure.message,
-          providerInstanceId: thread.providerInstanceId,
-          model: run.modelSelection.model ?? thread.modelSelection.model,
-          driver,
-          proxyRecoveryId: failure.proxyRecoveryId ?? null,
-        });
-      }
-      // Run failure lands before UsageLimitRecoveryWorker ticks; keep the task usage_limited if arming will succeed.
-      const resumes =
-        settings.autoResumeLimitedThreads ||
-        (recovery?.autoResume === true && recovery.runId === run.usageLimitContinuationOfRunId);
-      if (!resumes) return null;
-      const stopped = yield* projectionStore
-        .hasRunInterruptRequest(thread.id, run.id)
-        .pipe(
-          Effect.mapError(
-            (cause) => new OrchestratorProjectionError({ threadId: thread.id, cause }),
-          ),
-        );
-      if (stopped) return null;
-      const resetAt =
-        failure.proxyRecoveryId !== undefined
-          ? (failure.resetAt ?? null)
-          : usageLimitRecoveryResetAt(run, runs, errorTurnItems);
-      const resetMs = resetAt !== null ? Date.parse(resetAt) : Number.NaN;
-      const hasFutureReset =
-        Number.isFinite(resetMs) && resetMs > completedMs && nowMs - resetMs <= MAX_OVERDUE_ARM_MS;
-      const hasProxyTarget =
-        failure.proxyRecoveryId !== undefined ||
-        (hasConfiguredCliproxySources(settings) &&
-          isCliproxyRoutableDriver(driver) &&
-          nowMs - completedMs <= MAX_OVERDUE_ARM_MS);
-      if (!hasFutureReset && !hasProxyTarget) return null;
-      return buildUsageLimitInfo({
-        runId: run.id,
-        resetAt,
-        stoppedAtMs: completedMs,
-        recovery: null,
-        snoozedUntilMs:
-          thread.snoozedUntil != null ? DateTime.toEpochMillis(thread.snoozedUntil) : null,
-        nowMs,
-        autoResumeEnabled: true,
-        reason: failure.message,
-        providerInstanceId: thread.providerInstanceId,
-        model: run.modelSelection.model ?? thread.modelSelection.model,
-        driver,
-        proxyRecoveryId: failure.proxyRecoveryId ?? null,
-      });
-    },
-  );
-
   /**
    * Callers must hold the parent thread's dispatch lock: wake-policy updates the same
    * subagent row with full-row payloads, so unserialized writers clobber policy or terminal status.
@@ -18402,33 +18074,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const item = parent.turnItems.find(
           (row) => row.type === "subagent" && row.subagentId === task.id,
         );
-        const retractEvents: Array<Omit<OrchestrationV2DomainEvent, "id">> = [];
-        if (needsRetract && task.runId !== null) {
-          const parentRun = parent.runs.find((row) => row.id === task.runId);
-          const delivery = parentRun?.delegatedCompletion?.delivery;
-          if (
-            parentRun?.delegatedCompletion !== undefined &&
-            delivery != null &&
-            delivery.taskIds.includes(task.id)
-          ) {
-            const remaining = delivery.taskIds.filter((id) => id !== task.id);
-            retractEvents.push({
-              type: "run.updated",
-              threadId: parentThreadId,
-              runId: parentRun.id,
-              ...(parentRun.rootNodeId === null ? {} : { nodeId: parentRun.rootNodeId }),
-              providerInstanceId: parentRun.providerInstanceId,
-              occurredAt: now,
-              payload: {
-                ...parentRun,
-                delegatedCompletion: {
-                  ...parentRun.delegatedCompletion,
-                  delivery: remaining.length === 0 ? null : { ...delivery, taskIds: remaining },
-                },
-              },
-            });
-          }
-        }
+        const retractEvents = needsRetract
+          ? retractSupersededDelegatedCompletionEvents({
+              parentThreadId,
+              parentRuns: parent.runs,
+              task,
+              now,
+            })
+          : [];
         yield* writeSystemEvents([
           {
             ...scope,
@@ -18578,87 +18231,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         outcome = terminalStatus = "interrupted";
       if (cancelled && task.status === "usage_limited" && terminalStatus === "failed")
         outcome = terminalStatus = "cancelled";
-      if (!cancelled && !stopped && terminalStatus === "failed") {
-        const usageLimit = yield* childUsageLimitRecoveryState({
-          thread: childControls.thread,
-          runs: childControls.runs,
-          run: childRun,
-          turnItems: childResult.turnItems,
-        }).pipe(Effect.orElseSucceed(() => null));
-        if (usageLimit !== null) {
-          if (
-            task.status === "usage_limited" &&
-            sameUsageLimitInfo(task.usageLimit, usageLimit) &&
-            task.result === null &&
-            task.completedAt === null
-          ) {
-            return;
-          }
-          const now = yield* DateTime.now;
-          const parentNode = parentTask.nodes.find((candidate) => candidate.id === task.id);
-          const parentTurnItem = parentTask.turnItems.find(
-            (candidate) => candidate.type === "subagent" && candidate.subagentId === task.id,
-          );
-          const usageLimitedEvents: ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">> = [
-            {
-              type: "subagent.updated",
-              threadId: parentThreadId,
-              ...(task.runId === null ? {} : { runId: task.runId }),
-              nodeId: task.id,
-              driver: task.driver,
-              occurredAt: now,
-              payload: {
-                ...task,
-                providerThreadId: childRun.providerThreadId,
-                status: "usage_limited",
-                usageLimit,
-                result: null,
-                completedAt: null,
-                updatedAt: now,
-              },
-            },
-            ...(parentNode === undefined
-              ? []
-              : [
-                  {
-                    type: "node.updated" as const,
-                    threadId: parentThreadId,
-                    ...(parentNode.runId === null ? {} : { runId: parentNode.runId }),
-                    nodeId: parentNode.id,
-                    driver: task.driver,
-                    occurredAt: now,
-                    payload: {
-                      ...parentNode,
-                      status: "usage_limited" as const,
-                      providerThreadId: childRun.providerThreadId,
-                      completedAt: null,
-                    },
-                  },
-                ]),
-            ...(parentTurnItem === undefined
-              ? []
-              : [
-                  {
-                    type: "turn-item.updated" as const,
-                    threadId: parentThreadId,
-                    ...(parentTurnItem.runId === null ? {} : { runId: parentTurnItem.runId }),
-                    ...(parentTurnItem.nodeId === null ? {} : { nodeId: parentTurnItem.nodeId }),
-                    driver: task.driver,
-                    occurredAt: now,
-                    payload: {
-                      ...parentTurnItem,
-                      status: "usage_limited" as const,
-                      usageLimit,
-                      result: null,
-                      completedAt: null,
-                      updatedAt: now,
-                    },
-                  },
-                ]),
-          ];
-          yield* writeSystemEvents(usageLimitedEvents);
-          return;
-        }
+      if (
+        !cancelled &&
+        !stopped &&
+        terminalStatus === "failed" &&
+        (yield* usageLimitSubagents.maybeWriteChildUsageLimitUpdate({
+          childControls,
+          childRun,
+          childTurnItems: childResult.turnItems,
+          parentThreadId,
+          parentTask,
+          task,
+        }))
+      ) {
+        return;
       }
       // Every result the child sent is among its own transfers, far fewer than the parent's.
       const childTransfers = yield* projectionStore.getThreadRecords(childThreadId, [
@@ -21273,8 +20859,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return true;
         if (
           run.status === "failed" &&
-          (yield* childUsageLimitRecoveryState({ thread: child.thread, runs: child.runs, run })) !==
-            null
+          (yield* usageLimitSubagents.childUsageLimitRecoveryState({
+            thread: child.thread,
+            runs: child.runs,
+            run,
+          })) !== null
         ) {
           return true;
         }
@@ -21285,7 +20874,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (progress.resultRun === undefined) return false;
       if (
         progress.resultRun.status === "failed" &&
-        (yield* childUsageLimitRecoveryState({
+        (yield* usageLimitSubagents.childUsageLimitRecoveryState({
           thread: child.thread,
           runs: child.runs,
           run: progress.resultRun,
@@ -21309,36 +20898,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
   );
 
-  const delegatedTaskUsageLimit = Effect.fn("Orchestrator.delegatedTaskUsageLimit")(
-    function* (childThreadId: ThreadId, taskId?: NodeId) {
-      const child = yield* projectionStore.getThreadRecords(
-        childThreadId,
-        ["runs", "messages", "subagents", "providerThreads", "turnItems"],
-        {
-          messageRoles: ["user"],
-          turnItemTypes: ["error"],
-          turnItemStatuses: ["failed"],
-        },
-      );
-      const run =
-        taskId !== undefined
-          ? delegatedTaskResultRun(delegatedTaskRuns(child, taskId))
-          : delegatedTaskProgress(child).resultRun;
-      if (run?.status !== "failed") return null;
-      return yield* childUsageLimitRecoveryState({
-        thread: child.thread,
-        runs: child.runs,
-        run,
-        turnItems: child.turnItems,
-      });
-    },
-    (effect, childThreadId) =>
-      effect.pipe(
-        Effect.mapError(
-          (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
-        ),
-      ),
-  );
+  const delegatedTaskUsageLimit = usageLimitSubagents.delegatedTaskUsageLimit;
 
   const recoverDelegatedTask = Effect.fn("Orchestrator.recoverDelegatedTask")(
     function* (
@@ -21467,903 +21027,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
-  const reparentDelegatedTask: OrchestratorV2Shape["reparentDelegatedTask"] = Effect.fn(
-    "Orchestrator.reparentDelegatedTask",
-  )(function* (input) {
-    const commandType = "delegated_task.reparent";
-    const mapError = <A, E>(effect: Effect.Effect<A, E>) =>
-      effect.pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: input.commandId,
-              commandType,
-              cause,
-            }),
-        ),
-      );
-    const reject = (reason: string) =>
-      new OrchestratorCommandRejectedError({
-        commandId: input.commandId,
-        commandType,
-        cause: reason,
-      });
-    const replayExistingReceipt = Effect.fnUntraced(function* () {
-      const existingReceipt = yield* mapError(commandReceipts.getByCommandId(input.commandId));
-      if (Option.isNone(existingReceipt)) return null;
-      const receipt = existingReceipt.value;
-      if (receipt.status === "rejected") {
-        return yield* new OrchestratorCommandPreviouslyRejectedError({
-          commandId: input.commandId,
-          commandType,
-          detail: receipt.error ?? "Previously rejected.",
-        });
-      }
-      if (input.childThreadId !== undefined && receipt.threadId !== input.childThreadId) {
-        return yield* new OrchestratorCommandIdConflictError({
-          commandId: input.commandId,
-          commandType,
-          receiptThreadId: receipt.threadId,
-          commandThreadId: input.childThreadId,
-        });
-      }
-      const storedEvents = yield* mapError(
-        eventSink.readByCommandId({ commandId: input.commandId }).pipe(
-          Stream.runCollect,
-          Effect.map((events): ReadonlyArray<OrchestrationV2StoredEvent> => Array.from(events)),
-        ),
-      );
-      const isReparentEvent = (
-        stored: OrchestrationV2StoredEvent,
-      ): stored is OrchestrationV2StoredEvent & {
-        readonly event: Extract<
-          OrchestrationV2DomainEvent,
-          { readonly type: "subagent.reparented" }
-        >;
-      } => stored.event.type === "subagent.reparented";
-      const reparented =
-        storedEvents.find(
-          (stored) => isReparentEvent(stored) && stored.event.payload.role === "target_parent",
-        ) ??
-        storedEvents.find(
-          (stored) => isReparentEvent(stored) && stored.event.payload.role === "source_parent",
-        );
-      if (reparented === undefined || !isReparentEvent(reparented)) {
-        return yield* new OrchestratorDispatchError({
-          commandId: input.commandId,
-          commandType,
-          cause: `Accepted reparent command ${input.commandId} did not record a reparent event.`,
-        });
-      }
-      return {
-        taskId: reparented.event.payload.newTaskId,
-        previousTaskIds: reparented.event.payload.previousTaskIds,
-        childThreadId: reparented.event.payload.childThreadId,
-        previousParentThreadId: reparented.event.payload.previousParentThreadId,
-        targetParentThreadId: reparented.event.payload.targetParentThreadId,
-        replayed: true as const,
-      } satisfies OrchestratorReparentDelegatedTaskResult;
+  const reparentDelegatedTask: OrchestratorV2Shape["reparentDelegatedTask"] =
+    makeReparentDelegatedTask({
+      commandReceipts,
+      eventSink,
+      idAllocator,
+      projectionStore,
+      threadDispatch,
+      runtimeModeCeiling,
+      nextTurnItemOrdinal,
+      providerTurnForRun,
+      syncDelegatedParentTask,
     });
-
-    const earlyReplay = yield* replayExistingReceipt();
-    if (earlyReplay !== null) return earlyReplay;
-    if (input.childThreadId === undefined) {
-      return yield* reject("Subagent thread id is required.");
-    }
-    const childThreadId = input.childThreadId;
-
-    const getThreadOrNull = Effect.fnUntraced(function* (threadId: ThreadId) {
-      return yield* projectionStore.getThread(threadId).pipe(
-        Effect.catchTags({
-          ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
-        }),
-        mapError,
-      );
-    });
-
-    const ancestorChain = Effect.fnUntraced(function* (startThreadId: ThreadId) {
-      const seen = new Set<ThreadId>();
-      const ancestors: Array<ThreadId> = [];
-      let current: ThreadId | null = startThreadId;
-      while (current !== null && !seen.has(current)) {
-        seen.add(current);
-        const thread: OrchestrationV2AppThread | null = yield* getThreadOrNull(current);
-        if (thread === null) break;
-        const parent: ThreadId | null = thread.lineage.parentThreadId;
-        if (parent !== null && !seen.has(parent)) {
-          ancestors.push(parent);
-        }
-        current = parent;
-      }
-      return ancestors;
-    });
-
-    const subtreeDescendantIds = Effect.fnUntraced(function* (rootId: ThreadId) {
-      const edges = yield* mapError(projectionStore.listLiveFamilyEdges(rootId));
-      const visited = new Set<ThreadId>([rootId]);
-      const queue: Array<ThreadId> = [rootId];
-      for (let index = 0; index < queue.length; index += 1) {
-        const parentId = queue[index]!;
-        for (const edge of edges) {
-          if (edge.parentThreadId !== parentId || visited.has(edge.threadId)) continue;
-          visited.add(edge.threadId);
-          queue.push(edge.threadId);
-        }
-      }
-      return queue.slice(1);
-    });
-
-    const callerLimit = narrowToCeiling(yield* DispatchModeLimit, runtimeModeCeiling);
-    const checkCallerModeLimit = Effect.fnUntraced(function* (
-      thread: Pick<OrchestrationV2AppThread, "id" | "runtimeMode" | "interactionMode">,
-    ) {
-      if (callerLimit === undefined) return;
-      const exceeded = exceededDispatchModeLimit(callerLimit, thread);
-      if (exceeded === undefined) return;
-      if (callerLimit.refused !== undefined) {
-        yield* Ref.set(callerLimit.refused, {
-          threadId: thread.id,
-          mode: exceeded,
-          runtimeMode: thread.runtimeMode,
-          interactionMode: thread.interactionMode,
-        });
-      }
-      return yield* reject(
-        `Thread ${thread.id} runs in ${thread.runtimeMode}/${thread.interactionMode}, above the caller's ${callerLimit.runtimeMode}/${callerLimit.interactionMode} limit.`,
-      );
-    });
-
-    const committedOutcome: {
-      readonly result: OrchestratorReparentDelegatedTaskResult;
-      readonly shouldDeliverToTarget: boolean;
-    } = yield* threadDispatch.withDeletionLock(
-      Effect.gen(function* () {
-        const replayed = yield* replayExistingReceipt();
-        if (replayed !== null) {
-          return { result: replayed, shouldDeliverToTarget: false };
-        }
-
-        const initialChild = yield* getThreadOrNull(childThreadId);
-        if (initialChild === null || initialChild.deletedAt !== null) {
-          return yield* reject(`Subagent thread ${childThreadId} was not found.`);
-        }
-        if (initialChild.archivedAt !== null) {
-          return yield* reject(`Subagent thread ${childThreadId} is archived.`);
-        }
-        if (
-          initialChild.lineage.relationshipToParent !== "subagent" ||
-          initialChild.lineage.parentThreadId === null ||
-          initialChild.forkedFrom?.type !== "node" ||
-          isProviderNativeSubagentThread(initialChild)
-        ) {
-          return yield* reject(
-            `Thread ${childThreadId} is not a local delegated subagent and cannot be reparented.`,
-          );
-        }
-        const previousParentThreadId = initialChild.lineage.parentThreadId;
-        if (
-          input.expectedPreviousParentThreadId !== undefined &&
-          previousParentThreadId !== input.expectedPreviousParentThreadId
-        ) {
-          return yield* reject(
-            `Subagent ${childThreadId} is now owned by ${previousParentThreadId}, not ${input.expectedPreviousParentThreadId}.`,
-          );
-        }
-        const targetParentThreadId = input.targetParentThreadId;
-        if (targetParentThreadId === childThreadId) {
-          return yield* reject("Cannot reparent a subagent under itself.");
-        }
-        if (targetParentThreadId === previousParentThreadId) {
-          return yield* reject(
-            `Subagent ${childThreadId} is already owned by ${targetParentThreadId}.`,
-          );
-        }
-
-        const descendantIds = yield* subtreeDescendantIds(childThreadId);
-        let parentLockOrder: ReadonlyArray<ThreadId> = [previousParentThreadId];
-        if (targetParentThreadId !== null) {
-          const initialTarget = yield* getThreadOrNull(targetParentThreadId);
-          if (initialTarget === null || initialTarget.deletedAt !== null) {
-            return yield* reject(`Target parent thread ${targetParentThreadId} was not found.`);
-          }
-          if (initialTarget.archivedAt !== null) {
-            return yield* reject(`Target parent thread ${targetParentThreadId} is archived.`);
-          }
-          if (
-            initialTarget.handoff?.state === "departing" ||
-            initialTarget.handoff?.state === "departed"
-          ) {
-            return yield* reject(
-              `Target parent thread ${targetParentThreadId} is moving to another environment.`,
-            );
-          }
-          if (
-            initialTarget.lineage.sideChat === true ||
-            initialTarget.lineage.workflowStep === true ||
-            isProviderNativeSubagentThread(initialTarget)
-          ) {
-            return yield* reject(
-              `Target thread ${targetParentThreadId} cannot own delegated subagents.`,
-            );
-          }
-          if (descendantIds.includes(targetParentThreadId)) {
-            return yield* reject("Cannot reparent a subagent under one of its own descendants.");
-          }
-          const targetAncestors = yield* ancestorChain(targetParentThreadId);
-          if (targetAncestors.includes(childThreadId)) {
-            return yield* reject("Cannot reparent a subagent under one of its own descendants.");
-          }
-          const previousParentAncestors = yield* ancestorChain(previousParentThreadId);
-
-          // Order locks ancestors-first so this never inverts withSubagentParentLock or thread.delete.
-          parentLockOrder = targetAncestors.includes(previousParentThreadId)
-            ? [previousParentThreadId, targetParentThreadId]
-            : previousParentAncestors.includes(targetParentThreadId)
-              ? [targetParentThreadId, previousParentThreadId]
-              : [previousParentThreadId, targetParentThreadId].toSorted();
-        }
-
-        const lockIds: Array<ThreadId> = [];
-        for (const id of [...parentLockOrder, childThreadId, ...descendantIds]) {
-          if (!lockIds.includes(id)) lockIds.push(id);
-        }
-
-        const lockedWork = Effect.gen(function* () {
-          const lockedReplay = yield* replayExistingReceipt();
-          if (lockedReplay !== null) {
-            return { result: lockedReplay, shouldDeliverToTarget: false };
-          }
-
-          const previousParent = yield* mapError(
-            projectionStore.getThreadRecords(previousParentThreadId, [
-              "runs",
-              "subagents",
-              "nodes",
-              "turnItems",
-              "messages",
-              "providerThreads",
-            ]),
-          );
-          const targetParent =
-            targetParentThreadId === null
-              ? null
-              : yield* mapError(
-                  projectionStore.getThreadRecords(targetParentThreadId, [
-                    "runs",
-                    "subagents",
-                    "providerThreads",
-                  ]),
-                );
-          const child = yield* mapError(
-            projectionStore.getThreadRecords(childThreadId, [
-              "runs",
-              "subagents",
-              "providerThreads",
-              "contextTransfers",
-              "messages",
-            ]),
-          );
-          const descendants = yield* Effect.forEach(descendantIds, (id) =>
-            getThreadOrNull(id),
-          ).pipe(
-            Effect.map((threads) =>
-              threads.filter((thread): thread is OrchestrationV2AppThread => thread !== null),
-            ),
-          );
-
-          if (
-            previousParent.thread.deletedAt !== null ||
-            (targetParent !== null &&
-              (targetParent.thread.deletedAt !== null ||
-                targetParent.thread.archivedAt !== null)) ||
-            child.thread.deletedAt !== null ||
-            child.thread.archivedAt !== null
-          ) {
-            return yield* reject("One of the threads involved in reparenting is no longer active.");
-          }
-          if (
-            targetParent !== null &&
-            (targetParent.thread.handoff?.state === "departing" ||
-              targetParent.thread.handoff?.state === "departed")
-          ) {
-            return yield* reject(
-              `Target parent thread ${targetParentThreadId} is moving to another environment.`,
-            );
-          }
-          if (
-            child.thread.lineage.relationshipToParent !== "subagent" ||
-            child.thread.lineage.parentThreadId !== previousParentThreadId ||
-            child.thread.forkedFrom?.type !== "node" ||
-            isProviderNativeSubagentThread(child.thread)
-          ) {
-            return yield* reject(
-              `Subagent ${childThreadId} changed ownership before reparenting could commit.`,
-            );
-          }
-
-          yield* checkCallerModeLimit(previousParent.thread);
-          if (targetParent !== null) {
-            yield* checkCallerModeLimit(targetParent.thread);
-          }
-          yield* checkCallerModeLimit(child.thread);
-          for (const descendant of descendants) {
-            yield* checkCallerModeLimit(descendant);
-          }
-          // Ensure targetParent's modes cover child and its subtree so targetParent can control them.
-          if (targetParent !== null) {
-            for (const member of [child.thread, ...descendants]) {
-              const exceededTarget = exceededDispatchModeLimit(targetParent.thread, member);
-              if (exceededTarget !== undefined) {
-                return yield* reject(
-                  `Target parent thread ${targetParentThreadId} runs in ${targetParent.thread.runtimeMode}/${targetParent.thread.interactionMode}, narrower than subagent ${member.id} (${member.runtimeMode}/${member.interactionMode}).`,
-                );
-              }
-            }
-          }
-
-          const previousTasks = previousParent.subagents.filter(
-            (task) => task.origin === "app_owned" && task.childThreadId === childThreadId,
-          );
-          if (previousTasks.length === 0) {
-            return yield* reject(
-              `No app-owned subagent record for ${childThreadId} exists on ${previousParentThreadId}.`,
-            );
-          }
-          if (previousTasks.some((task) => task.remoteChild !== undefined)) {
-            return yield* reject("Remote delegated tasks cannot be reparented.");
-          }
-
-          const targetOwnerRun =
-            targetParent === null
-              ? null
-              : (followUpOwnerRun(targetParent.runs) ??
-                targetParent.runs
-                  .filter((run) => run.status !== "rolled_back" && run.rootNodeId !== null)
-                  .toSorted((a, b) => b.ordinal - a.ordinal)[0] ??
-                null);
-          if (
-            targetParent !== null &&
-            (targetOwnerRun === null || targetOwnerRun.rootNodeId === null)
-          ) {
-            return yield* reject(
-              `Target parent thread ${targetParentThreadId} has no run yet; start a turn on it before reparenting a subagent to it.`,
-            );
-          }
-          const targetOwnerRecords =
-            targetParent !== null && targetOwnerRun !== null && targetOwnerRun.rootNodeId !== null
-              ? yield* mapError(
-                  projectionStore.getRunProviderRecords(
-                    targetParentThreadId!,
-                    targetOwnerRun.id,
-                    targetOwnerRun.rootNodeId,
-                  ),
-                )
-              : null;
-
-          const latestTask =
-            previousTasks.find(
-              (task) => isOrchestrationV2WorkActive(task.status) || task.result === null,
-            ) ??
-            previousTasks.toSorted((left, right) => {
-              const leftMs = left.startedAt === null ? 0 : DateTime.toEpochMillis(left.startedAt);
-              const rightMs =
-                right.startedAt === null ? 0 : DateTime.toEpochMillis(right.startedAt);
-              return rightMs - leftMs;
-            })[0]!;
-
-          const isTaskActive =
-            isOrchestrationV2WorkActive(latestTask.status) || latestTask.result === null;
-          const hasLiveChildRun = child.runs.some(
-            (run) =>
-              run.status === "preparing" ||
-              run.status === "starting" ||
-              run.status === "running" ||
-              run.status === "waiting" ||
-              (run.status === "queued" && run.queueHeld !== true),
-          );
-          const isUndelivered =
-            latestTask.completionDelivery?.state === "pending" ||
-            latestTask.completionDelivery?.state === "claimed";
-          const shouldDeliverToTarget =
-            targetParent !== null && (isTaskActive || hasLiveChildRun || isUndelivered);
-
-          const now = yield* DateTime.now;
-          const newTaskId =
-            targetParent === null
-              ? null
-              : idAllocator.derive.delegatedTaskNode({ commandId: input.commandId });
-          const newTurnItemId =
-            targetParent === null
-              ? null
-              : idAllocator.derive.delegatedTaskTurnItem({
-                  commandId: input.commandId,
-                });
-          const newRootThreadId =
-            targetParent === null ? childThreadId : targetParent.thread.lineage.rootThreadId;
-          const previousTaskIds = previousTasks.map((task) => task.id);
-          const previousTaskIdSet = new Set<NodeId>(previousTaskIds);
-          const removedNodeIds = previousParent.nodes
-            .filter((node) => previousTaskIdSet.has(node.id))
-            .map((node) => node.id);
-
-          const removedTurnItemIdSet = new Set<TurnItemId>();
-          for (const item of previousParent.turnItems) {
-            if (
-              item.type === "subagent" &&
-              (previousTaskIdSet.has(item.subagentId) || item.childThreadId === childThreadId)
-            ) {
-              removedTurnItemIdSet.add(item.id);
-              continue;
-            }
-            if (
-              item.type === "dynamic_tool" &&
-              resolveT3McpToolDefinition(item.toolName)?.summaryAction === "delegate"
-            ) {
-              const output = compactDynamicToolOutput(item.output);
-              if (output?.taskId !== undefined && previousTaskIdSet.has(output.taskId as NodeId)) {
-                removedTurnItemIdSet.add(item.id);
-              }
-              continue;
-            }
-            if (
-              item.type === "notification" &&
-              item.source.kind === "delegated_task" &&
-              (item.source.childThreadId === childThreadId ||
-                (item.source.taskIds.length > 0 &&
-                  item.source.taskIds.every((id) => previousTaskIdSet.has(id))))
-            ) {
-              removedTurnItemIdSet.add(item.id);
-            }
-          }
-          const removedTurnItemIds = Array.from(removedTurnItemIdSet);
-
-          const pendingEvents: Array<OrchestrationV2DomainEvent> = [];
-          const pushEvent = Effect.fnUntraced(function* <Event extends OrchestrationV2DomainEvent>(
-            event: Omit<Event, "id">,
-          ) {
-            const id = yield* mapError(
-              idAllocator.allocate.event({
-                threadId: event.threadId,
-                commandId: input.commandId,
-              }),
-            );
-            pendingEvents.push({ ...event, id } as Event);
-          });
-
-          // 1. Clean previous parent's completion cohorts, queued wakes, background tasks, and records.
-          for (const run of previousParent.runs) {
-            const delivery = run.delegatedCompletion?.delivery;
-            if (
-              run.delegatedCompletion !== undefined &&
-              delivery != null &&
-              delivery.taskIds.some((id) => previousTaskIdSet.has(id))
-            ) {
-              const remaining = delivery.taskIds.filter((id) => !previousTaskIdSet.has(id));
-              yield* pushEvent({
-                type: "run.updated",
-                threadId: previousParentThreadId,
-                runId: run.id,
-                ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
-                providerInstanceId: run.providerInstanceId,
-                occurredAt: now,
-                payload: {
-                  ...run,
-                  delegatedCompletion: {
-                    ...run.delegatedCompletion,
-                    delivery: remaining.length === 0 ? null : { ...delivery, taskIds: remaining },
-                  },
-                },
-              });
-            }
-            if (run.status === "queued" && run.userMessageId !== null) {
-              const userMessage = previousParent.messages.find(
-                (message) => message.id === run.userMessageId,
-              );
-              const staleCompletionWake =
-                userMessage?.delegatedCompletion !== undefined &&
-                userMessage.delegatedCompletion.taskIds.length > 0 &&
-                userMessage.delegatedCompletion.taskIds.every((id) => previousTaskIdSet.has(id));
-              const staleQuestionWake =
-                userMessage?.notification?.source.kind === "delegated_task" &&
-                (userMessage.notification.source.childThreadId === childThreadId ||
-                  (userMessage.notification.source.taskIds.length > 0 &&
-                    userMessage.notification.source.taskIds.every((id) =>
-                      previousTaskIdSet.has(id),
-                    )));
-              if (staleCompletionWake || staleQuestionWake) {
-                yield* pushEvent({
-                  type: "run.updated",
-                  threadId: previousParentThreadId,
-                  runId: run.id,
-                  ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
-                  providerInstanceId: run.providerInstanceId,
-                  occurredAt: now,
-                  payload: {
-                    ...run,
-                    status: "cancelled",
-                    queuePosition: null,
-                    completedAt: now,
-                  },
-                });
-              }
-            }
-          }
-          for (const providerThread of previousParent.providerThreads) {
-            const pendingTasks = providerThread.pendingBackgroundTasks;
-            if (
-              pendingTasks !== undefined &&
-              pendingTasks.some(
-                (task) =>
-                  previousTaskIdSet.has(task.taskId as NodeId) ||
-                  (task.kind === "subagent" && task.childThreadId === childThreadId),
-              )
-            ) {
-              yield* pushEvent({
-                type: "provider-thread.updated",
-                threadId: previousParentThreadId,
-                providerInstanceId: providerThread.providerInstanceId,
-                occurredAt: now,
-                payload: {
-                  ...providerThread,
-                  pendingBackgroundTasks: pendingTasks.filter(
-                    (task) =>
-                      !previousTaskIdSet.has(task.taskId as NodeId) &&
-                      !(task.kind === "subagent" && task.childThreadId === childThreadId),
-                  ),
-                  updatedAt: now,
-                },
-              });
-            }
-          }
-          yield* pushEvent({
-            type: "subagent.reparented",
-            threadId: previousParentThreadId,
-            providerInstanceId: previousParent.thread.providerInstanceId,
-            occurredAt: now,
-            payload: {
-              role: "source_parent",
-              childThreadId,
-              previousParentThreadId,
-              targetParentThreadId,
-              previousTaskIds,
-              newTaskId,
-              removedNodeIds,
-              removedTurnItemIds,
-              updatedAt: now,
-            },
-          });
-
-          // 2. Insert the reparented subagent record, node, and turn item on target parent (when not promoting to top-level).
-          if (
-            targetParent !== null &&
-            targetParentThreadId !== null &&
-            targetOwnerRun !== null &&
-            targetOwnerRun.rootNodeId !== null &&
-            targetOwnerRecords !== null &&
-            newTaskId !== null &&
-            newTurnItemId !== null
-          ) {
-            if (
-              shouldDeliverToTarget &&
-              targetOwnerRun.delegatedCompletion !== undefined &&
-              targetOwnerRun.delegatedCompletion.disposition !== "open"
-            ) {
-              yield* pushEvent({
-                type: "run.updated",
-                threadId: targetParentThreadId,
-                runId: targetOwnerRun.id,
-                nodeId: targetOwnerRun.rootNodeId,
-                providerInstanceId: targetOwnerRun.providerInstanceId,
-                occurredAt: now,
-                payload: {
-                  ...targetOwnerRun,
-                  delegatedCompletion: {
-                    ...targetOwnerRun.delegatedCompletion,
-                    disposition: "open",
-                    reopenedAfterStop: true,
-                  },
-                },
-              });
-            }
-
-            const newTaskStatus: OrchestrationV2Subagent["status"] = shouldDeliverToTarget
-              ? isOrchestrationV2WorkActive(latestTask.status)
-                ? latestTask.status
-                : "running"
-              : latestTask.status;
-            const newTask: OrchestrationV2Subagent = {
-              ...latestTask,
-              id: newTaskId,
-              threadId: targetParentThreadId,
-              runId: targetOwnerRun.id,
-              parentNodeId: targetOwnerRun.rootNodeId,
-              origin: "app_owned",
-              createdBy: input.createdBy,
-              childThreadId,
-              title: child.thread.title,
-              completionWake: "always",
-              completionDelivery: shouldDeliverToTarget
-                ? { state: "pending", observedByRunId: null }
-                : latestTask.completionDelivery,
-              cancelledRunId: undefined,
-              status: newTaskStatus,
-              result: shouldDeliverToTarget ? null : latestTask.result,
-              completedAt: shouldDeliverToTarget ? null : latestTask.completedAt,
-              updatedAt: now,
-            };
-            const newNode: OrchestrationV2ExecutionNode = {
-              id: newTaskId,
-              threadId: targetParentThreadId,
-              runId: targetOwnerRun.id,
-              parentNodeId: targetOwnerRun.rootNodeId,
-              rootNodeId: targetOwnerRun.rootNodeId,
-              kind: "subagent",
-              status: newTask.status,
-              countsForRun: false,
-              providerThreadId: newTask.providerThreadId,
-              providerTurnId: null,
-              nativeItemRef: null,
-              runtimeRequestId: null,
-              checkpointScopeId: null,
-              startedAt: newTask.startedAt,
-              completedAt: newTask.completedAt,
-            };
-            const newTurnItem: OrchestrationV2TurnItem = {
-              id: newTurnItemId,
-              threadId: targetParentThreadId,
-              runId: targetOwnerRun.id,
-              nodeId: newTaskId,
-              providerThreadId: targetOwnerRun.providerThreadId,
-              providerTurnId: providerTurnForRun(targetOwnerRecords, targetOwnerRun)?.id ?? null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: yield* nextTurnItemOrdinal(targetParent),
-              status: newTask.status,
-              title: child.thread.title,
-              startedAt: newTask.startedAt ?? now,
-              completedAt: newTask.completedAt,
-              updatedAt: now,
-              type: "subagent",
-              subagentId: newTaskId,
-              origin: "app_owned",
-              driver: newTask.driver,
-              providerInstanceId: newTask.providerInstanceId,
-              childThreadId,
-              prompt: newTask.prompt,
-              result: newTask.result,
-            };
-
-            yield* pushEvent({
-              type: "node.updated",
-              threadId: targetParentThreadId,
-              runId: targetOwnerRun.id,
-              nodeId: newTaskId,
-              driver: newTask.driver,
-              providerInstanceId: newTask.providerInstanceId,
-              occurredAt: now,
-              payload: newNode,
-            });
-            yield* pushEvent({
-              type: "subagent.updated",
-              threadId: targetParentThreadId,
-              runId: targetOwnerRun.id,
-              nodeId: newTaskId,
-              driver: newTask.driver,
-              providerInstanceId: newTask.providerInstanceId,
-              occurredAt: now,
-              payload: newTask,
-            });
-            yield* pushEvent({
-              type: "turn-item.updated",
-              threadId: targetParentThreadId,
-              runId: targetOwnerRun.id,
-              nodeId: newTaskId,
-              driver: newTask.driver,
-              providerInstanceId: newTask.providerInstanceId,
-              occurredAt: now,
-              payload: newTurnItem,
-            });
-            yield* pushEvent({
-              type: "subagent.reparented",
-              threadId: targetParentThreadId,
-              providerInstanceId: targetParent.thread.providerInstanceId,
-              occurredAt: now,
-              payload: {
-                role: "target_parent",
-                childThreadId,
-                previousParentThreadId,
-                targetParentThreadId,
-                previousTaskIds,
-                newTaskId,
-                removedNodeIds: [],
-                removedTurnItemIds: [],
-                updatedAt: now,
-              },
-            });
-          }
-
-          // 3. Update child lineage, fork origin, latest task runs, transfers, and subtree rootThreadId.
-          if (targetParentThreadId === null || newTaskId === null) {
-            const {
-              sideChat: _sideChat,
-              workflowStep: _workflowStep,
-              ...promotedLineage
-            } = child.thread.lineage;
-            yield* pushEvent({
-              type: "thread.metadata-updated",
-              threadId: childThreadId,
-              providerInstanceId: child.thread.providerInstanceId,
-              occurredAt: now,
-              payload: {
-                ...child.thread,
-                lineage: {
-                  ...promotedLineage,
-                  parentThreadId: null,
-                  relationshipToParent: null,
-                  rootThreadId: childThreadId,
-                },
-                forkedFrom: null,
-                updatedAt: now,
-              },
-            });
-            for (const childRun of child.runs) {
-              if (childRun.delegatedTaskId !== undefined) {
-                const { delegatedTaskId: _delegatedTaskId, ...detachedRun } = childRun;
-                yield* pushEvent({
-                  type: "run.updated",
-                  threadId: childThreadId,
-                  runId: childRun.id,
-                  ...(childRun.rootNodeId === null ? {} : { nodeId: childRun.rootNodeId }),
-                  providerInstanceId: childRun.providerInstanceId,
-                  occurredAt: now,
-                  payload: detachedRun,
-                });
-              }
-            }
-          } else {
-            yield* pushEvent({
-              type: "thread.metadata-updated",
-              threadId: childThreadId,
-              providerInstanceId: child.thread.providerInstanceId,
-              occurredAt: now,
-              payload: {
-                ...child.thread,
-                lineage: {
-                  ...child.thread.lineage,
-                  parentThreadId: targetParentThreadId,
-                  rootThreadId: newRootThreadId,
-                },
-                forkedFrom: { type: "node", nodeId: newTaskId },
-                updatedAt: now,
-              },
-            });
-            for (const childRun of child.runs) {
-              if (childRun.delegatedTaskId === latestTask.id) {
-                yield* pushEvent({
-                  type: "run.updated",
-                  threadId: childThreadId,
-                  runId: childRun.id,
-                  ...(childRun.rootNodeId === null ? {} : { nodeId: childRun.rootNodeId }),
-                  providerInstanceId: childRun.providerInstanceId,
-                  occurredAt: now,
-                  payload: { ...childRun, delegatedTaskId: newTaskId },
-                });
-              }
-            }
-            for (const transfer of child.contextTransfers) {
-              if (
-                transfer.type === "subagent_spawn" &&
-                transfer.sourceThreadId === previousParentThreadId &&
-                transfer.targetThreadId === childThreadId &&
-                newTurnItemId !== null
-              ) {
-                yield* pushEvent({
-                  type: "context-transfer.updated",
-                  threadId: childThreadId,
-                  ...(transfer.targetRunId === null ? {} : { runId: transfer.targetRunId }),
-                  providerInstanceId: child.thread.providerInstanceId,
-                  occurredAt: now,
-                  payload: {
-                    ...transfer,
-                    sourceThreadId: targetParentThreadId,
-                    sourcePoint: {
-                      ...transfer.sourcePoint,
-                      threadId: targetParentThreadId,
-                      turnItemId: newTurnItemId,
-                    },
-                    updatedAt: now,
-                  },
-                });
-              } else if (
-                !shouldDeliverToTarget &&
-                transfer.type === "subagent_result" &&
-                transfer.sourceThreadId === childThreadId &&
-                transfer.targetThreadId === previousParentThreadId &&
-                targetParent !== null &&
-                targetOwnerRun !== null
-              ) {
-                yield* pushEvent({
-                  type: "context-transfer.updated",
-                  threadId: targetParentThreadId,
-                  runId: targetOwnerRun.id,
-                  providerInstanceId: targetParent.thread.providerInstanceId,
-                  occurredAt: now,
-                  payload: {
-                    ...transfer,
-                    targetThreadId: targetParentThreadId,
-                    targetRunId: targetOwnerRun.id,
-                    updatedAt: now,
-                  },
-                });
-              }
-            }
-          }
-          for (const descendant of descendants) {
-            if (descendant.lineage.rootThreadId !== newRootThreadId) {
-              yield* pushEvent({
-                type: "thread.metadata-updated",
-                threadId: descendant.id,
-                providerInstanceId: descendant.providerInstanceId,
-                occurredAt: now,
-                payload: {
-                  ...descendant,
-                  lineage: {
-                    ...descendant.lineage,
-                    rootThreadId: newRootThreadId,
-                  },
-                  updatedAt: now,
-                },
-              });
-            }
-          }
-
-          yield* mapError(
-            eventSink.commitCommand({
-              commandId: input.commandId,
-              commandType,
-              threadId: childThreadId,
-              acceptedAt: now,
-              events: pendingEvents,
-              effects: [],
-            }),
-          );
-
-          return {
-            result: {
-              taskId: newTaskId,
-              previousTaskIds,
-              childThreadId,
-              previousParentThreadId,
-              targetParentThreadId,
-            } satisfies OrchestratorReparentDelegatedTaskResult,
-            shouldDeliverToTarget,
-          };
-        });
-
-        return yield* lockIds.reduceRight(
-          (inner, lockId) => threadDispatch.withLock(lockId, inner),
-          lockedWork,
-        );
-      }),
-    );
-
-    if (committedOutcome.shouldDeliverToTarget && committedOutcome.result.replayed !== true) {
-      yield* syncDelegatedParentTask(childThreadId, {
-        syncRunId: undefined,
-        retry: false,
-      }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Failed to sync reparented subagent with target parent", {
-            childThreadId,
-            targetParentThreadId: input.targetParentThreadId,
-            cause,
-          }),
-        ),
-      );
-    }
-
-    return committedOutcome.result;
-  });
 
   const shellProjectionError = (cause: unknown) =>
     new OrchestratorProjectionError({ threadId: ThreadId.make("thread:shell"), cause });
@@ -22458,76 +21133,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }),
-    updateLimitRecoveryEta: Effect.fn("OrchestratorV2.updateLimitRecoveryEta")(function (input) {
-      return threadDispatch.withLock(
-        input.threadId,
-        Effect.gen(function* () {
-          const thread = yield* projectionStore
-            .getThread(input.threadId)
-            .pipe(
-              Effect.mapError(
-                (cause) => new OrchestratorProjectionError({ threadId: input.threadId, cause }),
-              ),
-            );
-          const existing = thread.limitRecovery;
-          if (existing?.runId !== input.runId || !existing.autoResume) return;
-          if (
-            existing.resetAt === input.resetAt &&
-            existing.source === input.source &&
-            (input.budgetBucket === undefined ||
-              (existing.budgetBucket ?? null) === input.budgetBucket)
-          ) {
-            return;
-          }
-          const now = yield* DateTime.now;
-          const nowMs = DateTime.toEpochMillis(now);
-          const keepsManualSnooze =
-            thread.snoozedUntil != null &&
-            input.resetAt !== null &&
-            DateTime.toEpochMillis(thread.snoozedUntil) > Date.parse(input.resetAt) &&
-            !(
-              existing.snooze === true &&
-              existing.resetAt !== null &&
-              DateTime.toEpochMillis(thread.snoozedUntil) === Date.parse(existing.resetAt)
-            );
-          const snooze =
-            !keepsManualSnooze &&
-            existing.snooze === true &&
-            input.resetAt !== null &&
-            Date.parse(input.resetAt) > nowMs;
-          let command: Extract<OrchestrationV2ServerCommand, { type: "thread.metadata.update" }> = {
-            type: "thread.metadata.update",
-            commandId: input.commandId,
-            threadId: input.threadId,
-            limitRecovery: {
-              runId: input.runId,
-              resetAt: input.resetAt,
-              source: input.source,
-              ...(existing.proxyRecoveryId ? { proxyRecoveryId: existing.proxyRecoveryId } : {}),
-              ...(input.budgetBucket !== undefined
-                ? { budgetBucket: input.budgetBucket }
-                : existing.budgetBucket !== undefined
-                  ? { budgetBucket: existing.budgetBucket }
-                  : {}),
-              autoResume: true,
-              snooze,
-            },
-          };
-          const receipt = yield* commandReceipts
-            .getByCommandId(command.commandId)
-            .pipe(mapDispatchError(command));
-          if (Option.isSome(receipt)) {
-            command = {
-              ...command,
-              commandId: yield* idAllocator.allocate
-                .command({ fixtureName: "usage-limit-recovery", commandName: "eta-update" })
-                .pipe(mapDispatchError(command)),
-            };
-          }
-          yield* dispatchWithReceiptEffect(command);
-        }),
-      );
-    }),
+    updateLimitRecoveryEta: usageLimitSubagents.updateLimitRecoveryEta,
     settleThreadIfUnchanged: Effect.fn("OrchestratorV2.settleThreadIfUnchanged")(function (input) {
       return threadDispatch.withLock(
         input.threadId,
@@ -22582,131 +21188,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }),
-    updateThreadTaskList: Effect.fn("OrchestratorV2.updateThreadTaskList")(function (input) {
-      return threadDispatch.withLock(
-        input.threadId,
-        Effect.gen(function* () {
-          const mapError = (cause: unknown) =>
-            new OrchestratorProjectionError({ threadId: input.threadId, cause });
-          const records = yield* projectionStore
-            .getThreadRecords(input.threadId, ["runs", "plans", "providerThreads"])
-            .pipe(Effect.mapError(mapError));
-          if (records.thread.deletedAt !== null) {
-            return yield* new OrchestratorDispatchError({
-              commandId: CommandId.make(`system:task-list:${input.threadId}`),
-              commandType: "thread.task_list.update",
-              cause: `Thread ${input.threadId} was deleted.`,
-            });
-          }
-          const nonRolledBack = records.runs.filter((run) => run.status !== "rolled_back");
-          const latestRun = latestExecutedRun(nonRolledBack) ?? nonRolledBack.at(-1) ?? null;
-          if (latestRun === null) {
-            return yield* new OrchestratorDispatchError({
-              commandId: CommandId.make(`system:task-list:${input.threadId}`),
-              commandType: "thread.task_list.update",
-              cause: `Thread ${input.threadId} has no run to attach a task list to.`,
-            });
-          }
-          const usedStepIds = new Set<string>();
-          const normalizedSteps: Array<OrchestrationV2PlanStep> = [];
-          for (let index = 0; index < input.steps.length; index += 1) {
-            const rawStep = input.steps[index]!;
-            const text = rawStep.text.trim();
-            if (text.length === 0) continue;
-            let stepId = rawStep.id?.trim() || `step-${index + 1}`;
-            while (usedStepIds.has(stepId)) {
-              stepId = `${stepId}-${index + 1}`;
-            }
-            usedStepIds.add(stepId);
-            normalizedSteps.push({
-              id: stepId,
-              text,
-              status: rawStep.status,
-            });
-          }
-          if (normalizedSteps.length === 0) {
-            return yield* new OrchestratorDispatchError({
-              commandId: CommandId.make(`system:task-list:${input.threadId}`),
-              commandType: "thread.task_list.update",
-              cause: "Task list requires at least one non-empty step.",
-            });
-          }
-          const activeTodoLists = records.plans.filter(
-            (plan): plan is Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }> =>
-              plan.kind === "todo_list" && plan.status !== "superseded",
-          );
-          const existingForRun = activeTodoLists.findLast((plan) => plan.runId === latestRun.id);
-          const nodeId = existingForRun?.nodeId ?? latestRun.rootNodeId;
-          if (nodeId === null) {
-            return yield* new OrchestratorDispatchError({
-              commandId: CommandId.make(`system:task-list:${input.threadId}`),
-              commandType: "thread.task_list.update",
-              cause: `Thread ${input.threadId} run ${latestRun.id} has no root node to attach a task list to.`,
-            });
-          }
-          const driver =
-            records.providerThreads.find((pt) => pt.id === latestRun.providerThreadId)?.driver ??
-            records.providerThreads.at(-1)?.driver ??
-            (yield* providerAdapters.get(latestRun.providerInstanceId).pipe(
-              Effect.map((adapter) => adapter.driver),
-              Effect.orElseSucceed(() => ProviderDriverKind.make("codex")),
-            ));
-          const planId =
-            existingForRun?.id ??
-            (yield* idAllocator.allocate
-              .plan({
-                threadId: input.threadId,
-                runId: latestRun.id,
-                driver,
-              })
-              .pipe(Effect.mapError(mapError)));
-          const now = yield* DateTime.now;
-          const nextStatus: "active" | "completed" = normalizedSteps.every(
-            (step) => step.status === "completed",
-          )
-            ? "completed"
-            : "active";
-          const nextPlan: Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }> = {
-            id: planId,
-            threadId: input.threadId,
-            runId: latestRun.id,
-            nodeId,
-            kind: "todo_list",
-            status: nextStatus,
-            steps: normalizedSteps,
-            ...(input.explanation === undefined ? {} : { explanation: input.explanation }),
-            reportedByRunId: latestRun.id,
-          };
-          const eventsToWrite: Array<Omit<OrchestrationV2DomainEvent, "id">> = [];
-          for (const previous of activeTodoLists) {
-            if (previous.id === planId) continue;
-            eventsToWrite.push({
-              type: "plan.updated",
-              threadId: input.threadId,
-              ...(previous.runId === null ? {} : { runId: previous.runId }),
-              nodeId: previous.nodeId,
-              providerInstanceId: latestRun.providerInstanceId,
-              occurredAt: now,
-              payload: { ...previous, status: "superseded" },
-            });
-          }
-          eventsToWrite.push({
-            type: "plan.updated",
-            threadId: input.threadId,
-            runId: latestRun.id,
-            nodeId: nextPlan.nodeId,
-            providerInstanceId: latestRun.providerInstanceId,
-            occurredAt: now,
-            payload: nextPlan,
-          });
-          yield* writeSystemEvents(eventsToWrite).pipe(Effect.mapError(mapError));
-          return {
-            planId,
-            steps: normalizedSteps,
-            status: nextStatus,
-          };
-        }),
-      );
+    updateThreadTaskList: makeUpdateThreadTaskList({
+      threadDispatch,
+      projectionStore,
+      providerAdapters,
+      idAllocator,
+      writeSystemEvents: (events) => writeSystemEvents(events),
     }),
     searchThreadStream: (input) =>
       projectionStore

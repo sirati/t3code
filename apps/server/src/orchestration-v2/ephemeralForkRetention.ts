@@ -3,16 +3,19 @@ import {
   isForkSendThreadId,
   type OrchestrationV2AppThread,
   type OrchestrationV2ContextHandoff,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2TurnItem,
   type OrchestratorMcpChildForkKind,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
 import type * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 
 import { isSideChatContextHandoff } from "./ContextHandoffService.ts";
+import type { ProjectionStoreV2 } from "./ProjectionStore.ts";
 
-export interface CompactedForkPrefixPointerStub {
+interface CompactedForkPrefixPointerStub {
   readonly compactedPrefixPointer: true;
   readonly sourceThreadId: ThreadId | null;
   readonly sourceRunId: RunId | null;
@@ -110,7 +113,7 @@ export function isRedundantForkPrefixHandoff(handoff: OrchestrationV2ContextHand
   return handoff.strategy === "full_thread_summary" || isSideChatContextHandoff(handoff);
 }
 
-export function makeCompactedPrefixPointerStub(
+function makeCompactedPrefixPointerStub(
   sourceThreadId: ThreadId | null,
   sourceRunId: RunId | null,
 ): CompactedForkPrefixPointerStub {
@@ -156,3 +159,72 @@ export function compactForkPrefixHandoffTurnItem(
     updatedAt: input.updatedAt,
   };
 }
+
+// Runs inside dispatchThreadMetadataCommand's span when settling or archiving an ephemeral fork.
+export const emitEphemeralForkCompactionEvents = Effect.fnUntraced(function* <E>(input: {
+  readonly projectionStore: ProjectionStoreV2["Service"];
+  readonly commandType: "thread.archive" | "thread.settle";
+  readonly updatedThread: OrchestrationV2AppThread;
+  readonly now: DateTime.Utc;
+  readonly emitEvent: <Event extends OrchestrationV2DomainEvent>(
+    event: Omit<Event, "id">,
+  ) => Effect.Effect<Event, E>;
+}) {
+  const { updatedThread, now } = input;
+  if (!isForkedThread(updatedThread)) return;
+  const compactionRecords = yield* input.projectionStore
+    .getThreadRecords(updatedThread.id, ["runs", "messages", "contextHandoffs", "turnItems"], {
+      messageRoles: ["user"],
+      turnItemTypes: ["handoff"],
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (compactionRecords === null) return;
+  const hasScheduledTask = compactionRecords.messages.some(
+    (message) => message.scheduledTaskId !== undefined,
+  );
+  const hasRemainingActiveRun = compactionRecords.runs.some(
+    (run) =>
+      run.status === "starting" ||
+      run.status === "running" ||
+      run.status === "waiting" ||
+      (input.commandType !== "thread.archive" &&
+        (run.status === "queued" || run.status === "preparing")),
+  );
+  if (!isEphemeralForkThread(updatedThread, hasScheduledTask) || hasRemainingActiveRun) return;
+  const sourceThreadId = forkParentThreadId(updatedThread);
+  const sourceRunId = forkSourceRunId(updatedThread);
+  for (const handoff of compactionRecords.contextHandoffs) {
+    if (!isRedundantForkPrefixHandoff(handoff)) continue;
+    const compacted = compactForkPrefixHandoff(handoff, {
+      sourceThreadId,
+      sourceRunId,
+      updatedAt: now,
+    });
+    yield* input.emitEvent({
+      type: "context-handoff.updated",
+      threadId: updatedThread.id,
+      runId: handoff.targetRunId,
+      providerInstanceId: updatedThread.providerInstanceId,
+      occurredAt: now,
+      cleanup: true,
+      payload: compacted,
+    });
+    for (const item of compactionRecords.turnItems) {
+      if (item.type !== "handoff" || item.contextHandoffId !== handoff.id) continue;
+      yield* input.emitEvent({
+        type: "turn-item.updated",
+        threadId: updatedThread.id,
+        ...(item.runId === null ? {} : { runId: item.runId }),
+        ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+        providerInstanceId: updatedThread.providerInstanceId,
+        occurredAt: now,
+        cleanup: true,
+        payload: compactForkPrefixHandoffTurnItem(item, {
+          sourceThreadId,
+          sourceRunId,
+          updatedAt: now,
+        }),
+      });
+    }
+  }
+});

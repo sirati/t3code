@@ -88,10 +88,8 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import {
   CliproxyProviderModelsFetch,
   CliproxyProviderModelsLookup,
-  CliproxySessionAffinityFetch,
-  CliproxySessionAffinityLookup,
   fetchCliproxyProviderModelsFromSettings,
-  lookupCliproxySessionAffinityFromSettings,
+  makeCliproxyAffinityLookup,
 } from "../../usage/cliproxyApi.ts";
 import type { AntigravityAcpRuntimeInput } from "../acp/AntigravityAcpSupport.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -448,8 +446,10 @@ export const AntigravityDriver: ProviderDriver<
     const secretResolver = Option.getOrUndefined(
       yield* Effect.serviceOption(SecretResolver.SecretResolver),
     );
-    const capturedCliproxyLookup = yield* CliproxySessionAffinityLookup;
-    const capturedCliproxyFetch = yield* CliproxySessionAffinityFetch;
+    const cliproxyAffinity = yield* makeCliproxyAffinityLookup({
+      getSettings: host.settings.get.pipe(Effect.orElseSucceed(() => undefined)),
+      secretResolver,
+    });
     const capturedCliproxyModelsLookup = yield* CliproxyProviderModelsLookup;
     const capturedCliproxyModelsFetch = yield* CliproxyProviderModelsFetch;
     const settings = { ...config, enabled } satisfies AntigravitySettings;
@@ -1408,11 +1408,7 @@ export const AntigravityDriver: ProviderDriver<
                 ? processEnvironment
                 : { ...processEnvironment, ...lookup.processEnvironment };
             return Effect.gen(function* () {
-              const currentLookup =
-                (yield* CliproxySessionAffinityLookup) ?? capturedCliproxyLookup;
-              const currentFetch = yield* CliproxySessionAffinityFetch;
-              const fetchFn =
-                currentFetch === globalThis.fetch ? capturedCliproxyFetch : currentFetch;
+              const fetchFn = yield* cliproxyAffinity.resolveFetch();
               return yield* probeAntigravityRelayStatusAccount({
                 env: mergedEnv,
                 profileDirectory,
@@ -1422,12 +1418,7 @@ export const AntigravityDriver: ProviderDriver<
                 userHome,
                 fetchFn,
                 lookupSessionAffinity: ({ sessionId, endpointUrl }) =>
-                  lookupCliproxySessionAffinityFromSettings({
-                    getSettings: host.settings.get.pipe(Effect.orElseSucceed(() => undefined)),
-                    secretResolver,
-                    input: { sessionId, provider: "antigravity", endpointUrl },
-                    fetchFn,
-                  }).pipe(Effect.provideService(CliproxySessionAffinityLookup, currentLookup)),
+                  cliproxyAffinity.lookup({ sessionId, provider: "antigravity", endpointUrl }),
               }).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
                 Effect.provideService(Path.Path, path),

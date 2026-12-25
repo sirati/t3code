@@ -1,5 +1,4 @@
 export const CLIPROXY_PREFERRED_ACCOUNT_HEADER = "X-CLIProxy-Preferred-Account";
-export const CLIPROXY_PIN_ACCOUNT_HEADER = "X-CLIProxy-Pin-Account";
 export const CLIPROXY_PARENT_SESSION_ID_HEADER = "X-CLIProxy-Parent-Session-ID";
 export const CLIPROXY_PROVIDER_HEADER = "X-CLIProxy-Provider";
 export const CLIPROXY_AUTH_ID_HEADER = "X-CLIProxy-Auth-ID";

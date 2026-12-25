@@ -1,8 +1,5 @@
 import {
   ProviderDriverKind,
-  sanitizeCliproxyPinAccount,
-  sanitizeCliproxyProvider,
-  sanitizeCliproxySessionId,
   settingsSecretLiteral,
   UsageLimitSourceConfig,
   UsageLimitSourceError,
@@ -11,6 +8,7 @@ import {
   type ServerSettings,
   type UsageLimitSourceAccount,
 } from "@t3tools/contracts";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import type * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -41,6 +39,11 @@ import {
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
 import { AntigravityHubQuota, antigravityHubLimits } from "./antigravityHubLimits.ts";
+import {
+  sanitizeCliproxyPinAccount,
+  sanitizeCliproxyProvider,
+  sanitizeCliproxySessionId,
+} from "./cliproxyAccountAffinity.ts";
 
 /** A hub with its management key already read from wherever the setting keeps it. */
 export interface CliproxyHub {
@@ -182,11 +185,6 @@ function cliproxyBaseUrl(hubUrl: string): URL | undefined {
   return base;
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
-}
-
 function effectiveUrlPort(url: URL): string {
   return url.port || (url.protocol === "https:" ? "443" : "80");
 }
@@ -206,7 +204,8 @@ export function cliproxyEndpointMatchesSource(endpointUrl: string, sourceUrl: st
   const endpointHost = endpoint.hostname.toLowerCase().replace(/\.+$/, "");
   const sourceHost = source.hostname.toLowerCase().replace(/\.+$/, "");
   const hostsMatch =
-    endpointHost === sourceHost || (isLoopbackHost(endpointHost) && isLoopbackHost(sourceHost));
+    endpointHost === sourceHost ||
+    (isLocalLoopbackHost(endpointHost) && isLocalLoopbackHost(sourceHost));
   if (!hostsMatch) return false;
   const prefix = source.pathname.replace(/\/+$/, "");
   if (!prefix) return true;
@@ -232,6 +231,14 @@ export function cliproxyManagementEndpointUrl(hubUrl: string, path: string): str
   const base = cliproxyBaseUrl(hubUrl);
   if (base === undefined) return undefined;
   return URL.parse(path, base.toString())?.toString();
+}
+
+export function cliproxyManagementKeyOf(config: UsageLimitSourceConfig): string {
+  return typeof config.managementKey === "string" ? config.managementKey.trim() : "";
+}
+
+export function isEnabledCliproxySource(source: UsageLimitSourceConfig): boolean {
+  return source.kind === "cliproxy" && source.enabled && cliproxyManagementKeyOf(source) !== "";
 }
 
 function normalizeCliproxyProviderModelsResponse(
@@ -484,7 +491,7 @@ export const fetchCliproxyProviderModelsFromSettings = Effect.fn(
   return mergeCliproxyProviderModelCatalogs(valid);
 });
 
-export function extractCliproxySessionAffinityAccount(body: unknown): string | undefined {
+function extractCliproxySessionAffinityAccount(body: unknown): string | undefined {
   const decoded = Option.getOrUndefined(decodeSessionAffinityResponse(body));
   if (decoded?.bound !== true) return undefined;
   return (
@@ -581,6 +588,45 @@ export const lookupCliproxySessionAffinityFromSettings = Effect.fn(
   }
   return undefined;
 });
+
+export const makeCliproxyAffinityLookup = Effect.fn("CliproxyApi.makeAffinityLookup")(
+  function* (options: {
+    readonly getSettings: Effect.Effect<Pick<ServerSettings, "usageLimitSources"> | undefined>;
+    readonly secretResolver?: SecretResolver.SecretResolver["Service"] | undefined;
+  }) {
+    const capturedLookup = yield* CliproxySessionAffinityLookup;
+    const capturedFetch = yield* CliproxySessionAffinityFetch;
+
+    // Runs inside caller spans to pick up request-scoped test overrides over captured defaults.
+    const resolveOverrides = Effect.fnUntraced(function* () {
+      const currentLookup = (yield* CliproxySessionAffinityLookup) ?? capturedLookup;
+      const currentFetch = yield* CliproxySessionAffinityFetch;
+      const fetchFn = currentFetch === globalThis.fetch ? capturedFetch : currentFetch;
+      return { currentLookup, fetchFn };
+    });
+
+    const lookup = Effect.fn("CliproxyApi.lookupAffinity")(function* (
+      input: CliproxySessionAffinityLookupInput,
+    ): Effect.fn.Return<string | undefined> {
+      const { currentLookup, fetchFn } = yield* resolveOverrides();
+      return yield* lookupCliproxySessionAffinityFromSettings({
+        getSettings: options.getSettings,
+        secretResolver: options.secretResolver,
+        input,
+        fetchFn,
+      }).pipe(
+        Effect.provideService(CliproxySessionAffinityLookup, currentLookup),
+        Effect.map(sanitizeCliproxyPinAccount),
+      );
+    });
+
+    const resolveFetch = Effect.fnUntraced(function* () {
+      return (yield* resolveOverrides()).fetchFn;
+    });
+
+    return { lookup, resolveFetch };
+  },
+);
 
 const AuthFile = Schema.Struct({
   id: Schema.String,

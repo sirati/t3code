@@ -557,24 +557,32 @@ function classifyAcpLifecycleFailure(
   return text === undefined ? undefined : classifyUsageLimitText(text, { now });
 }
 
-function classifyAcpSessionActivationUnusable(
-  cause: unknown,
-  flavor: AcpAdapterFlavor,
+const isProviderAdapterResumeThreadError = Schema.is(
+  ProviderAdapter.ProviderAdapterResumeThreadError,
+);
+const isProviderAdapterTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
+
+export function classifyAcpNativeSessionUnusableError(
+  error: unknown,
   options?: { readonly requireLoadOrResumeMethod?: boolean },
 ): ProviderAdapter.ProviderAdapterNativeSessionUnusableReason | undefined {
-  if (isAcpSignInError(cause, flavor)) return undefined;
-  const classified = classifyAcpLifecycleFailure(cause, flavor);
-  if (classified !== undefined) return undefined;
   const seen = new Set<unknown>();
-  for (let depth = 0; depth < 8 && cause != null && !seen.has(cause); depth++) {
-    seen.add(cause);
-    if (Cause.isCause(cause)) {
-      cause = Cause.squash(cause);
+  let current: unknown = error;
+  for (let depth = 0; depth < 16 && current != null && !seen.has(current); depth++) {
+    seen.add(current);
+    if (Cause.isCause(current)) {
+      current = Cause.squash(current);
       continue;
     }
-    if (isAcpTransportError(cause)) {
-      const detail = cause.detail ?? "";
-      const causeMessage = cause.cause instanceof Error ? cause.cause.message : "";
+    if (
+      (isProviderAdapterResumeThreadError(current) || isProviderAdapterTurnStartError(current)) &&
+      current.nativeSessionUnusable !== undefined
+    ) {
+      return current.nativeSessionUnusable;
+    }
+    if (isAcpTransportError(current)) {
+      const detail = current.detail ?? "";
+      const causeMessage = current.cause instanceof Error ? current.cause.message : "";
       if (
         ACP_PROTOCOL_LINE_TOO_LARGE_PATTERN.test(detail) ||
         ACP_PROTOCOL_LINE_TOO_LARGE_PATTERN.test(causeMessage)
@@ -583,29 +591,43 @@ function classifyAcpSessionActivationUnusable(
       }
       return undefined;
     }
-    if (isAcpRequestError(cause)) {
+    if (isAcpRequestError(current)) {
       if (options?.requireLoadOrResumeMethod === true) {
-        if (!ACP_SESSION_LOAD_METHODS.has(cause.method)) return undefined;
-      } else if (ACP_NON_ACTIVATION_METHODS.has(cause.method)) {
+        if (!ACP_SESSION_LOAD_METHODS.has(current.method)) {
+          current = current.cause;
+          continue;
+        }
+      } else if (ACP_NON_ACTIVATION_METHODS.has(current.method)) {
         return undefined;
       }
-      if (cause.code === -32000) return undefined;
-      if (cause.code === -32002) return "missing";
-      if (cause.code === -32601) return "unsupported";
-      if (cause.code === -32602) return "incompatible";
-      if (ACP_SESSION_TRANSIENT_OR_AUTH_PATTERN.test(cause.errorMessage)) return undefined;
-      if (ACP_SESSION_INCOMPATIBLE_PATTERN.test(cause.errorMessage)) return "incompatible";
-      if (ACP_SESSION_CORRUPTED_PATTERN.test(cause.errorMessage)) return "corrupted";
-      if (ACP_SESSION_MISSING_PATTERN.test(cause.errorMessage)) return "missing";
+      if (current.code === -32000) return undefined;
+      if (current.code === -32002) return "missing";
+      if (current.code === -32601) return "unsupported";
+      if (current.code === -32602) return "incompatible";
+      if (ACP_SESSION_TRANSIENT_OR_AUTH_PATTERN.test(current.errorMessage)) return undefined;
+      if (ACP_SESSION_INCOMPATIBLE_PATTERN.test(current.errorMessage)) return "incompatible";
+      if (ACP_SESSION_CORRUPTED_PATTERN.test(current.errorMessage)) return "corrupted";
+      if (ACP_SESSION_MISSING_PATTERN.test(current.errorMessage)) return "missing";
       return undefined;
     }
-    if (typeof cause === "object" && "cause" in cause) {
-      cause = (cause as Record<string, unknown>).cause;
+    if (typeof current === "object" && "cause" in current) {
+      current = (current as Record<string, unknown>).cause;
     } else {
       break;
     }
   }
   return undefined;
+}
+
+function classifyAcpSessionActivationUnusable(
+  cause: unknown,
+  flavor: AcpAdapterFlavor,
+  options?: { readonly requireLoadOrResumeMethod?: boolean },
+): ProviderAdapter.ProviderAdapterNativeSessionUnusableReason | undefined {
+  if (isAcpSignInError(cause, flavor)) return undefined;
+  const classified = classifyAcpLifecycleFailure(cause, flavor);
+  if (classified !== undefined) return undefined;
+  return classifyAcpNativeSessionUnusableError(cause, options);
 }
 
 function isAcpRuntimeBrokenError(cause: unknown): boolean {

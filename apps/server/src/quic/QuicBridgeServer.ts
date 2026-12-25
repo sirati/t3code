@@ -44,7 +44,11 @@ interface ServerReadyMessage {
   readonly bulkSidecar?: boolean;
   readonly bulkPipelineDepth?: number;
   readonly quicRpcStreams?: boolean;
+  readonly binaryHash?: string;
+  readonly pid?: number;
+  readonly protocolVersion?: number;
   readonly reattached?: boolean;
+  readonly replaced?: boolean;
 }
 
 function binaryName(platform: NodeJS.Platform): string {
@@ -352,7 +356,7 @@ const make = Effect.gen(function* () {
           proc.off("error", onStop);
           proc.off("exit", onStop);
         });
-      }).pipe(Effect.timeoutOption("5 seconds"));
+      }).pipe(Effect.timeoutOption("10 seconds"));
 
     let activeChild: NodeChildProcess.ChildProcess | undefined;
     yield* Effect.addFinalizer(() =>
@@ -383,6 +387,25 @@ const make = Effect.gen(function* () {
           stdio: ["pipe", "pipe", "pipe"],
           detached: platform !== "win32",
           windowsHide: true,
+        });
+        let stderrBuffer = "";
+        spawned.stderr?.setEncoding("utf8");
+        spawned.stderr?.on("data", (chunk: string) => {
+          stderrBuffer += chunk;
+          let newlineIdx = stderrBuffer.indexOf("\n");
+          while (newlineIdx !== -1) {
+            const line = stderrBuffer.slice(0, newlineIdx).trim();
+            stderrBuffer = stderrBuffer.slice(newlineIdx + 1);
+            if (line.length > 0) {
+              const isWarning = line.includes("error:") || line.includes("Refusing to");
+              runFork(
+                isWarning
+                  ? Effect.logWarning("QUIC bridge", { message: line })
+                  : Effect.logInfo("QUIC bridge", { message: line }),
+              );
+            }
+            newlineIdx = stderrBuffer.indexOf("\n");
+          }
         });
         activeChild = spawned;
         return spawned;
@@ -430,12 +453,19 @@ const make = Effect.gen(function* () {
     yield* Effect.logInfo(
       ready.reattached
         ? "Reattached to surviving QUIC flaky-link bridge after handover"
-        : "QUIC flaky-link bridge listening",
+        : ready.replaced
+          ? "Replaced older QUIC flaky-link bridge daemon for upgrade"
+          : "QUIC flaky-link bridge listening",
       {
         listenAddr: ready.listenAddr,
         port: ready.port,
         alpn: ready.alpn,
         adaptiveRedundancy: ready.adaptiveRedundancy,
+        quicRpcStreams: ready.quicRpcStreams === true,
+        ...(typeof ready.binaryHash === "string" && ready.binaryHash.length > 0
+          ? { binaryHash: ready.binaryHash.slice(0, 12) }
+          : {}),
+        ...(typeof ready.pid === "number" ? { pid: ready.pid } : {}),
         scoped,
       },
     );

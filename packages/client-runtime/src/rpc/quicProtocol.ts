@@ -69,7 +69,7 @@ export interface MakeProtocolQuicStreamsOptions {
   readonly onRequestSent?: () => void;
 }
 
-export function buildQuicRpcEndpointUrl(connection: PreparedConnection): URL {
+function buildQuicRpcEndpointUrl(connection: PreparedConnection): URL {
   const rpcUrl = new URL(
     QUIC_RPC_STREAM_PATH,
     connection.quicRpc?.httpBaseUrl ?? connection.httpBaseUrl,

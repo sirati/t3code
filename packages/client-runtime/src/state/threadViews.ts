@@ -320,7 +320,7 @@ export function createThreadViewGroupLookup(input: {
   return { mode, groupByThreadKey, ungroupedKeys };
 }
 
-export function resolveThreadGroupWithLookup(
+function resolveThreadGroupWithLookup(
   lookup: ThreadViewGroupLookup,
   threadKey: string,
   defaultGroup: ThreadGroup | null | undefined,
@@ -1120,7 +1120,7 @@ export type MailboxQueueSortableThread = InboxThreadInput &
   };
 
 /** FIFO queue-entry timestamp (epoch ms) from the triggering completion, request, wake, or deferral. */
-export function resolveMailboxQueueEntryTimestampMs<T extends MailboxQueueSortableThread>(
+function resolveMailboxQueueEntryTimestampMs<T extends MailboxQueueSortableThread>(
   thread: T,
   options: {
     readonly now: string;

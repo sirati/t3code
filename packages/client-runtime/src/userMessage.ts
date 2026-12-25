@@ -56,7 +56,7 @@ const FORK_CONTINUE_MESSAGE_ID_PREFIXES = [
   "side-chat-fork:continue-msg:",
 ] as const;
 
-export const FORK_DISRUPTION_LABELS = {
+const FORK_DISRUPTION_LABELS = {
   yieldActive: msg("Disrupting thread to fork…"),
   yieldSettled: msg("Disrupted thread to fork"),
   yieldContinued: msg("Disrupted thread to fork · Continued"),

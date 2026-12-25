@@ -61,7 +61,7 @@ export function canonicalQuicPinKey(httpBaseUrl: string): string {
   return `${parsed.origin.toLowerCase()}${normalizedPath}`;
 }
 
-export function sameQuicPin(a: QuicTransportCapability, b: QuicTransportCapability): boolean {
+function sameQuicPin(a: QuicTransportCapability, b: QuicTransportCapability): boolean {
   return (
     a.port === b.port &&
     a.fingerprintSha256 === b.fingerprintSha256 &&

@@ -22,7 +22,7 @@ import type {
 } from "./model.ts";
 import { connectionRouteId, connectionRoutes, credentialConnectionId } from "./routes.ts";
 
-export const QUIC_PIN_HEAD_START_MS = 100;
+const QUIC_PIN_HEAD_START_MS = 100;
 const QUIC_PREFERENCE_GRACE_MS = 300;
 // High-RTT WAN links (e.g. 300ms+ RTT with packet loss) need >1 RTT beyond a warm HTTPS probe
 // for a fresh QUIC handshake to finish without silently falling back to direct HTTPS/WSS.
@@ -40,7 +40,7 @@ export type PinnedQuicHttpRaceResult<Q, H> =
   | { readonly _tag: "QuicFirst"; readonly quic: Q; readonly httpFiber: Fiber.Fiber<H> }
   | { readonly _tag: "HttpFirst"; readonly http: H; readonly quicFiber: Fiber.Fiber<Q> };
 
-export const racePinnedQuicAndHttp = Effect.fn("clientRuntime.connection.racePinnedQuicAndHttp")(
+const racePinnedQuicAndHttp = Effect.fn("clientRuntime.connection.racePinnedQuicAndHttp")(
   function* <Q, H, R = never>(input: {
     readonly quic: Effect.Effect<Q, never, R>;
     readonly http: () => Effect.Effect<H, never, R>;

@@ -1,6 +1,6 @@
 import type { DesktopQuicTelemetrySample, DesktopQuicTunnelStatus } from "@t3tools/contracts";
 
-export const LEGACY_ALPN = "t3-quic/1" as const;
+const LEGACY_ALPN = "t3-quic/1" as const;
 
 // Wire class order of `classBytesPerSec` (see DesktopQuicTelemetrySample).
 export const CLASS_IDX_CONTROL = 0;
@@ -147,7 +147,7 @@ export function xForTime(domain: TimeDomain, tsMs: number, viewport: ChartViewpo
   return viewport.padLeft + ratio * plotW;
 }
 
-export function yForValue(value: number, maxVal: number, viewport: ChartViewport): number {
+function yForValue(value: number, maxVal: number, viewport: ChartViewport): number {
   const plotH = viewport.height - viewport.padTop - viewport.padBottom;
   const scaleMax = Math.max(maxVal, 1e-6);
   const clamped = Math.max(0, Math.min(value, scaleMax));

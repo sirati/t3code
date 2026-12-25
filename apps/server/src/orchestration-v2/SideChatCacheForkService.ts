@@ -678,6 +678,8 @@ export type CachePreservingForkRequest = CachePreservingForkInput & {
 
 export type CachePreservingForkOutcome = CachePreservingForkResult & {
   readonly initialRunStatus?: OrchestrationV2Run["status"] | undefined;
+  readonly waitedForNativeBind?: boolean | undefined;
+  readonly nativeBindTimedOut?: boolean | undefined;
 };
 
 function latestExecutedNonRolledBackRun(
@@ -1071,16 +1073,20 @@ const make = Effect.gen(function* () {
   const loadSourceStateOrNull = Effect.fn("SideChatCacheForkService.loadSourceStateOrNull")(
     function* (sourceThreadId: ThreadId) {
       return yield* orchestrator
-        .getThreadRecords(sourceThreadId, [
-          "runs",
-          "attempts",
-          "providerThreads",
-          "providerTurns",
-          "providerSessions",
-          "messages",
-          "turnItems",
-          "runtimeRequests",
-        ])
+        .getThreadRecords(
+          sourceThreadId,
+          [
+            "runs",
+            "attempts",
+            "providerThreads",
+            "providerTurns",
+            "providerSessions",
+            "messages",
+            "turnItems",
+            "runtimeRequests",
+          ],
+          { includeDetachedProviderSessions: true },
+        )
         .pipe(Effect.orElseSucceed(() => null));
     },
   );
@@ -1088,16 +1094,20 @@ const make = Effect.gen(function* () {
   const loadSourceStateOrFail = Effect.fn("SideChatCacheForkService.loadSourceStateOrFail")(
     function* (sourceThreadId: ThreadId) {
       const records = yield* orchestrator
-        .getThreadRecords(sourceThreadId, [
-          "runs",
-          "attempts",
-          "providerThreads",
-          "providerTurns",
-          "providerSessions",
-          "messages",
-          "turnItems",
-          "runtimeRequests",
-        ])
+        .getThreadRecords(
+          sourceThreadId,
+          [
+            "runs",
+            "attempts",
+            "providerThreads",
+            "providerTurns",
+            "providerSessions",
+            "messages",
+            "turnItems",
+            "runtimeRequests",
+          ],
+          { includeDetachedProviderSessions: true },
+        )
         .pipe(
           Effect.mapError(
             (cause) =>
@@ -1245,117 +1255,137 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const waitForSideChatNativeForkBind = Effect.fn(
-    "SideChatCacheForkService.waitForSideChatNativeForkBind",
-  )(function* (input: {
-    readonly targetThreadId: ThreadId;
-    readonly runId: RunId;
-    readonly afterSequence: number;
-    readonly timeoutMs: number;
-  }): Effect.fn.Return<{
-    readonly bound: boolean;
-    readonly timedOut: boolean;
-  }> {
-    const isRunPastStarting = (status: OrchestrationV2Run["status"]) =>
-      status !== "preparing" && status !== "queued" && status !== "starting";
-
-    const isAlreadyBound = () =>
-      orchestrator
-        .getThreadRecords(input.targetThreadId, ["runs", "providerThreads", "contextTransfers"])
-        .pipe(
-          Effect.map((records) => {
-            if (records.thread.deletedAt !== null) return true;
-            const run = records.runs.find((candidate) => candidate.id === input.runId);
-            if (run !== undefined && isRunPastStarting(run.status)) return true;
-            const providerThread =
-              run?.providerThreadId == null
-                ? undefined
-                : records.providerThreads.find((pt) => pt.id === run.providerThreadId);
-            if (providerThread?.nativeThreadRef != null) return true;
-            const transfer = records.contextTransfers.find(
-              (candidate) =>
-                candidate.type === "fork" &&
-                candidate.targetThreadId === input.targetThreadId &&
-                (candidate.targetRunId === input.runId || candidate.targetRunId === null),
-            );
-            if (transfer !== undefined && transfer.status !== "pending") return true;
-            return false;
-          }),
-          Effect.orElseSucceed(() => false),
-        );
-
-    if (yield* isAlreadyBound()) {
-      return { bound: true, timedOut: false };
+  const plannedNativeForkRunId = (
+    dispatchResult: Orchestrator.OrchestratorV2DispatchResult,
+  ): RunId | null => {
+    if (dispatchResult.replayed === true) return null;
+    const transferUpdate = dispatchResult.storedEvents.find(
+      (stored) =>
+        stored.event.type === "context-transfer.updated" && stored.event.payload.type === "fork",
+    );
+    if (
+      transferUpdate?.event.type === "context-transfer.updated" &&
+      transferUpdate.event.payload.status !== "pending"
+    ) {
+      return null;
     }
-
-    const eventStream = Stream.mergeAll(
-      (
-        [
-          "provider-thread.updated",
-          "context-transfer.updated",
-          "run.updated",
-          "thread.deleted",
-        ] as const
-      ).map((eventType) =>
-        orchestrator.streamStoredEventsFrom({
-          threadId: input.targetThreadId,
-          afterSequence: input.afterSequence,
-          eventType,
-        }),
-      ),
-      { concurrency: "unbounded" },
-    ).pipe(
-      Stream.filter(({ event }) => {
-        switch (event.type) {
-          case "thread.deleted":
-            return true;
-          case "provider-thread.updated":
-            return (
-              event.payload.appThreadId === input.targetThreadId &&
-              event.payload.nativeThreadRef !== null
-            );
-          case "context-transfer.updated":
-            return (
-              event.payload.type === "fork" &&
-              event.payload.targetThreadId === input.targetThreadId &&
-              event.payload.status !== "pending"
-            );
-          case "run.updated":
-            return event.payload.id === input.runId && isRunPastStarting(event.payload.status);
-          default:
-            return false;
-        }
-      }),
-      Stream.runHead,
+    const createdRun = dispatchResult.storedEvents.find(
+      (stored) => stored.event.type === "run.created",
     );
+    return createdRun?.event.type === "run.created" ? createdRun.event.payload.id : null;
+  };
 
-    const awaitedExit = yield* Effect.exit(
-      eventStream.pipe(Effect.timeoutOption(Duration.millis(Math.max(1, input.timeoutMs)))),
-    );
-    if (Exit.isFailure(awaitedExit)) {
-      if (Cause.hasInterruptsOnly(awaitedExit.cause)) {
-        return yield* Effect.interrupt;
+  const waitForNativeForkBind = Effect.fn("SideChatCacheForkService.waitForNativeForkBind")(
+    function* (input: {
+      readonly targetThreadId: ThreadId;
+      readonly runId: RunId;
+      readonly afterSequence: number;
+      readonly timeoutMs: number;
+    }): Effect.fn.Return<{
+      readonly bound: boolean;
+      readonly timedOut: boolean;
+    }> {
+      const isRunPastStarting = (status: OrchestrationV2Run["status"]) =>
+        status !== "preparing" && status !== "queued" && status !== "starting";
+
+      const isAlreadyBound = () =>
+        orchestrator
+          .getThreadRecords(input.targetThreadId, ["runs", "providerThreads", "contextTransfers"])
+          .pipe(
+            Effect.map((records) => {
+              if (records.thread.deletedAt !== null) return true;
+              const run = records.runs.find((candidate) => candidate.id === input.runId);
+              if (run !== undefined && isRunPastStarting(run.status)) return true;
+              const providerThread =
+                run?.providerThreadId == null
+                  ? undefined
+                  : records.providerThreads.find((pt) => pt.id === run.providerThreadId);
+              if (providerThread?.nativeThreadRef != null) return true;
+              const transfer = records.contextTransfers.find(
+                (candidate) =>
+                  candidate.type === "fork" &&
+                  candidate.targetThreadId === input.targetThreadId &&
+                  (candidate.targetRunId === input.runId || candidate.targetRunId === null),
+              );
+              if (transfer !== undefined && transfer.status !== "pending") return true;
+              return false;
+            }),
+            Effect.orElseSucceed(() => false),
+          );
+
+      if (yield* isAlreadyBound()) {
+        return { bound: true, timedOut: false };
       }
-      yield* Effect.logWarning(
-        "SideChatCacheForkService native bind wait stream failed; proceeding to resume parent",
-        {
-          targetThreadId: input.targetThreadId,
-          runId: input.runId,
-          cause: awaitedExit.cause,
-        },
+
+      const eventStream = Stream.mergeAll(
+        (
+          [
+            "provider-thread.updated",
+            "context-transfer.updated",
+            "run.updated",
+            "thread.deleted",
+          ] as const
+        ).map((eventType) =>
+          orchestrator.streamStoredEventsFrom({
+            threadId: input.targetThreadId,
+            afterSequence: input.afterSequence,
+            eventType,
+          }),
+        ),
+        { concurrency: "unbounded" },
+      ).pipe(
+        Stream.filter(({ event }) => {
+          switch (event.type) {
+            case "thread.deleted":
+              return true;
+            case "provider-thread.updated":
+              return (
+                event.payload.appThreadId === input.targetThreadId &&
+                event.payload.nativeThreadRef !== null
+              );
+            case "context-transfer.updated":
+              return (
+                event.payload.type === "fork" &&
+                event.payload.targetThreadId === input.targetThreadId &&
+                event.payload.status !== "pending"
+              );
+            case "run.updated":
+              return event.payload.id === input.runId && isRunPastStarting(event.payload.status);
+            default:
+              return false;
+          }
+        }),
+        Stream.runHead,
       );
-      const bound = yield* isAlreadyBound();
-      return { bound, timedOut: !bound };
-    }
 
-    const awaited = awaitedExit.value;
-    if (Option.isNone(awaited) || Option.isNone(awaited.value)) {
-      const bound = yield* isAlreadyBound();
-      return { bound, timedOut: !bound };
-    }
+      const awaitedExit = yield* Effect.exit(
+        eventStream.pipe(Effect.timeoutOption(Duration.millis(Math.max(1, input.timeoutMs)))),
+      );
+      if (Exit.isFailure(awaitedExit)) {
+        if (Cause.hasInterruptsOnly(awaitedExit.cause)) {
+          return yield* Effect.interrupt;
+        }
+        yield* Effect.logWarning(
+          "SideChatCacheForkService native bind wait stream failed; proceeding to resume parent",
+          {
+            targetThreadId: input.targetThreadId,
+            runId: input.runId,
+            cause: awaitedExit.cause,
+          },
+        );
+        const bound = yield* isAlreadyBound();
+        return { bound, timedOut: !bound };
+      }
 
-    return { bound: true, timedOut: false };
-  });
+      const awaited = awaitedExit.value;
+      if (Option.isNone(awaited) || Option.isNone(awaited.value)) {
+        const bound = yield* isAlreadyBound();
+        return { bound, timedOut: !bound };
+      }
+
+      return { bound: true, timedOut: false };
+    },
+  );
 
   const ensurePendingYieldsTable = Effect.fn("SideChatCacheForkService.ensurePendingYieldsTable")(
     function* (sql: SqlClient.SqlClient) {
@@ -2171,6 +2201,8 @@ const make = Effect.gen(function* () {
 
     let initialRunId: RunId | null = null;
     let initialRunStatus: OrchestrationV2Run["status"] | undefined;
+    let plannedNativeRunId: RunId | null = null;
+    let sequenceBeforeStart = 0;
     const initialMsg: CachePreservingForkInitialMessage | undefined =
       input.initialMessage !== undefined
         ? input.initialMessage
@@ -2182,6 +2214,9 @@ const make = Effect.gen(function* () {
         initialMsg.commandId ?? CommandId.make(yield* nextToken("cache-fork:start"));
       const promptMessageId =
         initialMsg.messageId ?? MessageId.make(yield* nextToken("cache-fork:start-msg"));
+      sequenceBeforeStart = yield* orchestrator
+        .getThreadEventSequence(targetThreadId)
+        .pipe(Effect.orElseSucceed(() => 0));
       // Dispatch directly to OrchestratorV2 so this never re-enters side-chat interception.
       const sent = yield* orchestrator
         .dispatch({
@@ -2217,6 +2252,7 @@ const make = Effect.gen(function* () {
               }),
           ),
         );
+      plannedNativeRunId = plannedNativeForkRunId(sent);
       const createdRun = sent.storedEvents.find((stored) => stored.event.type === "run.created");
       if (createdRun?.event.type === "run.created") {
         initialRunId = createdRun.event.payload.id;
@@ -2242,6 +2278,8 @@ const make = Effect.gen(function* () {
       transferId,
       initialRunId,
       initialRunStatus,
+      plannedNativeRunId,
+      sequenceBeforeStart,
     };
   });
 
@@ -2537,6 +2575,32 @@ const make = Effect.gen(function* () {
                   canonicalSourcePoint: { threadId: input.threadId, runId: settledRun.id },
                 });
 
+                // Wait for native session/fork bind before resuming parent so `sourceBusy` stays false.
+                let waitedForNativeBind = false;
+                let nativeBindTimedOut = false;
+                if (forkResult.plannedNativeRunId !== null) {
+                  waitedForNativeBind = true;
+                  const bindResult = yield* waitForNativeForkBind({
+                    targetThreadId,
+                    runId: forkResult.plannedNativeRunId,
+                    afterSequence: forkResult.sequenceBeforeStart,
+                    timeoutMs: config.nativeBindTimeoutMs,
+                  });
+                  nativeBindTimedOut = bindResult.timedOut;
+                  if (nativeBindTimedOut) {
+                    yield* Effect.logWarning(
+                      "Timed out waiting for native session/fork bind before resuming parent",
+                      {
+                        sourceThreadId: input.threadId,
+                        targetThreadId,
+                        forkRunId: forkResult.plannedNativeRunId,
+                        forkKind,
+                        nativeBindTimeoutMs: config.nativeBindTimeoutMs,
+                      },
+                    );
+                  }
+                }
+
                 yield* resumer.ensureResumeIfStillNeeded;
                 const resumeResult = resumer.getResumeResult();
 
@@ -2553,6 +2617,8 @@ const make = Effect.gen(function* () {
                   sourceWasBusy: true,
                   preferredAccount,
                   yieldedRunId: settledRun.id,
+                  waitedForNativeBind,
+                  nativeBindTimedOut,
                   resumedMainThread: resumeResult.resumedMainThread,
                   continueSkippedReason: resumeResult.continueSkippedReason,
                   initialRunId: forkResult.initialRunId,
@@ -2790,26 +2856,6 @@ const make = Effect.gen(function* () {
       sequenceBeforeDispatch,
     };
   });
-
-  const plannedNativeForkRunId = (
-    dispatchResult: Orchestrator.OrchestratorV2DispatchResult,
-  ): RunId | null => {
-    if (dispatchResult.replayed === true) return null;
-    const transferUpdate = dispatchResult.storedEvents.find(
-      (stored) =>
-        stored.event.type === "context-transfer.updated" && stored.event.payload.type === "fork",
-    );
-    if (
-      transferUpdate?.event.type === "context-transfer.updated" &&
-      transferUpdate.event.payload.status !== "pending"
-    ) {
-      return null;
-    }
-    const createdRun = dispatchResult.storedEvents.find(
-      (stored) => stored.event.type === "run.created",
-    );
-    return createdRun?.event.type === "run.created" ? createdRun.event.payload.id : null;
-  };
 
   const evaluateForCommand = Effect.fn("SideChatCacheForkService.evaluateForCommand")(function* (
     command: SideChatMessageDispatchCommand,
@@ -3158,7 +3204,7 @@ const make = Effect.gen(function* () {
                   let nativeBindTimedOut = false;
                   if (nativeRunId !== null) {
                     waitedForNativeBind = true;
-                    const bindResult = yield* waitForSideChatNativeForkBind({
+                    const bindResult = yield* waitForNativeForkBind({
                       targetThreadId: command.threadId,
                       runId: nativeRunId,
                       afterSequence: applied.sequenceBeforeDispatch,

@@ -566,7 +566,7 @@ describe("ForkCacheMonitor pure classification and usage extraction", () => {
     expect(switchoverMiss.missCause).toBe("account_switchover");
     expect(switchoverMiss.accountSwitched).toBe(true);
 
-    // 7. Drastically low cache ratio (e.g. 5% < 35%) on portable_context fallback
+    // 7. Portable context fallback is ALWAYS classified as portable_context_fallback even with high multi-step cache ratio
     const portableMiss = ForkCacheMonitor.evaluateForkCacheTelemetry({
       usage: {
         inputTokens: 20_000,
@@ -581,6 +581,21 @@ describe("ForkCacheMonitor pure classification and usage extraction", () => {
     });
     expect(portableMiss.outcome).toBe("cache_miss");
     expect(portableMiss.missCause).toBe("portable_context_fallback");
+
+    const portableMultiStepSelfHit = ForkCacheMonitor.evaluateForkCacheTelemetry({
+      usage: {
+        inputTokens: 200_000,
+        cachedInputTokens: 190_000,
+        cacheCreationTokens: 0,
+        localCommand: false,
+        usageAvailable: true,
+        usageSource: "turnTokenUsage",
+      },
+      parentContextTokens: 100_000,
+      resolutionStrategy: "portable_context",
+    });
+    expect(portableMultiStepSelfHit.outcome).toBe("cache_miss");
+    expect(portableMultiStepSelfHit.missCause).toBe("portable_context_fallback");
 
     // 8. Local command skipped
     const localSkip = ForkCacheMonitor.evaluateForkCacheTelemetry({
@@ -1071,6 +1086,259 @@ describe("ForkCacheMonitor service integration", () => {
         expect(stats.totalEvaluated).toBe(1);
         expect(stats.skipped).toBe(0);
         expect(stats.misses).toBe(1);
+      }),
+  );
+
+  it.effect(
+    "ignores non-fork delegated subagents while still evaluating asSubagent forks with fork transfers",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeMonitorHarness();
+        const parentThreadId = ThreadId.make("thread:parent-delegator");
+        const delegatedSubagentId = ThreadId.make("thread:delegated-task:sub-1");
+        const delegatedRunId = RunId.make("run:delegated-sub-1");
+
+        const delegatedThread = makeThread(delegatedSubagentId, {
+          title: "Ordinary delegated subagent",
+          lineage: {
+            parentThreadId,
+            relationshipToParent: "subagent",
+            rootThreadId: parentThreadId,
+          },
+          forkedFrom: null,
+        });
+        const delegatedRun = makeRun(delegatedSubagentId, delegatedRunId);
+        const delegatedTurn = makeProviderTurn(delegatedSubagentId, delegatedRunId, {
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 40_000,
+            cachedInputTokens: 0,
+            outputTokens: 200,
+          },
+        });
+        harness.threadStates.set(delegatedSubagentId, {
+          thread: delegatedThread,
+          runs: [delegatedRun],
+          attempts: [makeAttempt(delegatedRunId, delegatedSubagentId)],
+          providerThreads: [makeProviderThread(delegatedSubagentId)],
+          providerTurns: [delegatedTurn],
+          contextTransfers: [],
+          messages: [],
+        });
+
+        const { directRecord, diagnostics, stats } = yield* Effect.flatMap(
+          ForkCacheMonitor.ForkCacheMonitor,
+          (monitor) =>
+            Effect.gen(function* () {
+              // Even without a prior thread.created event (e.g. post-restart), run.updated must skip non-fork subagents.
+              yield* monitor.handleEvent({
+                id: EventId.make("evt:delegated-run-done"),
+                type: "run.updated",
+                threadId: delegatedSubagentId,
+                runId: delegatedRunId,
+                providerInstanceId: AGY_INSTANCE,
+                occurredAt: NOW,
+                payload: delegatedRun,
+              } as OrchestrationV2DomainEvent);
+
+              const directRecord = yield* monitor.evaluateForkRun({
+                forkThreadId: delegatedSubagentId,
+                forkRunId: delegatedRunId,
+              });
+
+              return {
+                directRecord,
+                diagnostics: yield* monitor.getDiagnostics(),
+                stats: yield* monitor.getStats(),
+              };
+            }),
+        ).pipe(Effect.provide(harness.layer));
+
+        expect(directRecord).toBeNull();
+        expect(diagnostics).toHaveLength(0);
+        expect(harness.notified).toHaveLength(0);
+        expect(stats.totalEvaluated).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "evaluates multi-step Step-1 cold misses as cache_miss instead of masking them with Steps 2..N self-hits",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeMonitorHarness();
+        const parentThreadId = ThreadId.make("thread:parent-multistep");
+        const parentRunId = RunId.make("run:parent-multistep-1");
+
+        // 1. Live multi-step stream (Claude/Codex): Step 1 = 0/450k, Step 2 = 450k/455k, Turn total = 2.1M/2.8M (75%)
+        const liveForkId = ThreadId.make("thread:fork-live-multistep");
+        const liveRunId = RunId.make("run:fork-live-multistep-1");
+        const liveThread = makeForkThread(liveForkId, parentThreadId, parentRunId, {
+          providerInstanceId: CLAUDE_INSTANCE,
+          modelSelection: { instanceId: CLAUDE_INSTANCE, model: "claude-opus-4-6" },
+        });
+        const liveRun = makeRun(liveForkId, liveRunId, {
+          providerInstanceId: CLAUDE_INSTANCE,
+          modelSelection: { instanceId: CLAUDE_INSTANCE, model: "claude-opus-4-6" },
+        });
+        const liveStep1Turn = makeProviderTurn(liveForkId, liveRunId, {
+          status: "running",
+          completedAt: null,
+          tokenUsage: {
+            usedTokens: 451_000,
+            maxTokens: 1_000_000,
+            inputTokens: 450_000,
+            cachedInputTokens: 0,
+            outputTokens: 1_000,
+            updatedAt: "2026-12-23T10:15:01.000Z",
+          },
+        });
+        const liveStep2Turn = makeProviderTurn(liveForkId, liveRunId, {
+          status: "running",
+          completedAt: null,
+          tokenUsage: {
+            usedTokens: 456_000,
+            maxTokens: 1_000_000,
+            inputTokens: 455_000,
+            cachedInputTokens: 450_000,
+            outputTokens: 1_000,
+            updatedAt: "2026-12-23T10:15:02.000Z",
+          },
+        });
+        const liveCompletedTurn = makeProviderTurn(liveForkId, liveRunId, {
+          status: "completed",
+          tokenUsage: liveStep2Turn.tokenUsage,
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 2_800_000,
+            cachedInputTokens: 2_100_000,
+            outputTokens: 5_000,
+          },
+        });
+        harness.threadStates.set(liveForkId, {
+          thread: liveThread,
+          runs: [liveRun],
+          attempts: [makeAttempt(liveRunId, liveForkId, CLAUDE_INSTANCE)],
+          providerThreads: [makeProviderThread(liveForkId, CLAUDE_DRIVER, CLAUDE_INSTANCE)],
+          providerTurns: [liveCompletedTurn],
+          contextTransfers: [
+            makeForkTransfer(parentThreadId, liveForkId, parentRunId, liveRunId, {
+              sourceProviderInstanceId: CLAUDE_INSTANCE,
+              targetProviderInstanceId: CLAUDE_INSTANCE,
+              sourceTokenUsage: {
+                usedTokens: 450_000,
+                maxTokens: 1_000_000,
+                inputTokens: 448_000,
+                cachedInputTokens: 440_000,
+                outputTokens: 2_000,
+                updatedAt: "2026-12-23T10:14:00.000Z",
+              },
+            }),
+          ],
+          messages: [],
+        });
+
+        // 2. Antigravity turnTokenUsage carrying persisted Step-1 breakdown (0/454,822) alongside 75% cumulative sum
+        const agyForkId = ThreadId.make("thread:fork-agy-multistep");
+        const agyRunId = RunId.make("run:fork-agy-multistep-1");
+        const agyThread = makeForkThread(agyForkId, parentThreadId, parentRunId);
+        const agyRun = makeRun(agyForkId, agyRunId);
+        const agyCompletedTurn = makeProviderTurn(agyForkId, agyRunId, {
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 2_800_000,
+            cachedInputTokens: 2_100_000,
+            firstStepInputTokens: 454_822,
+            firstStepCachedInputTokens: 0,
+            outputTokens: 4_000,
+          },
+        });
+        harness.threadStates.set(agyForkId, {
+          thread: agyThread,
+          runs: [agyRun],
+          attempts: [makeAttempt(agyRunId, agyForkId)],
+          providerThreads: [makeProviderThread(agyForkId)],
+          providerTurns: [agyCompletedTurn],
+          contextTransfers: [
+            makeForkTransfer(parentThreadId, agyForkId, parentRunId, agyRunId, {
+              sourceTokenUsage: {
+                usedTokens: 455_000,
+                maxTokens: 1_000_000,
+                inputTokens: 454_000,
+                cachedInputTokens: 450_000,
+                outputTokens: 1_000,
+                updatedAt: "2026-12-23T10:14:00.000Z",
+              },
+            }),
+          ],
+          messages: [],
+        });
+
+        const diagnostics = yield* Effect.flatMap(ForkCacheMonitor.ForkCacheMonitor, (monitor) =>
+          Effect.gen(function* () {
+            yield* monitor.handleEvent({
+              id: EventId.make("evt:ms-step1"),
+              type: "provider-turn.updated",
+              threadId: liveForkId,
+              runId: liveRunId,
+              driver: CLAUDE_DRIVER,
+              providerInstanceId: CLAUDE_INSTANCE,
+              occurredAt: NOW,
+              payload: liveStep1Turn,
+            } as OrchestrationV2DomainEvent);
+            yield* monitor.handleEvent({
+              id: EventId.make("evt:ms-step2"),
+              type: "provider-turn.updated",
+              threadId: liveForkId,
+              runId: liveRunId,
+              driver: CLAUDE_DRIVER,
+              providerInstanceId: CLAUDE_INSTANCE,
+              occurredAt: NOW,
+              payload: liveStep2Turn,
+            } as OrchestrationV2DomainEvent);
+            yield* monitor.handleEvent({
+              id: EventId.make("evt:ms-done"),
+              type: "provider-turn.updated",
+              threadId: liveForkId,
+              runId: liveRunId,
+              driver: CLAUDE_DRIVER,
+              providerInstanceId: CLAUDE_INSTANCE,
+              occurredAt: NOW,
+              payload: liveCompletedTurn,
+            } as OrchestrationV2DomainEvent);
+
+            yield* monitor.handleEvent({
+              id: EventId.make("evt:agy-ms-done"),
+              type: "provider-turn.updated",
+              threadId: agyForkId,
+              runId: agyRunId,
+              driver: AGY_DRIVER,
+              providerInstanceId: AGY_INSTANCE,
+              occurredAt: NOW,
+              payload: agyCompletedTurn,
+            } as OrchestrationV2DomainEvent);
+
+            return yield* monitor.getDiagnostics();
+          }),
+        ).pipe(Effect.provide(harness.layer));
+
+        expect(diagnostics).toHaveLength(2);
+        const liveDiag = diagnostics.find((record) => record.forkThreadId === liveForkId);
+        expect(liveDiag?.outcome).toBe("cache_miss");
+        expect(liveDiag?.inputTokens).toBe(450_000);
+        expect(liveDiag?.cachedInputTokens).toBe(0);
+        expect(liveDiag?.cacheHitRatio).toBe(0);
+
+        const agyDiag = diagnostics.find((record) => record.forkThreadId === agyForkId);
+        expect(agyDiag?.outcome).toBe("cache_miss");
+        expect(agyDiag?.inputTokens).toBe(454_822);
+        expect(agyDiag?.cachedInputTokens).toBe(0);
+        expect(agyDiag?.cacheHitRatio).toBe(0);
       }),
   );
 });

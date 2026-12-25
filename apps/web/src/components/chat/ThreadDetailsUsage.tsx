@@ -8,7 +8,9 @@ import {
   type UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
 import {
+  displayLimitWindows,
   type LimitPace,
+  type LimitPoolBucket,
   type LimitPoolMember,
   type LimitPoolWindow,
   paceOf,
@@ -16,7 +18,7 @@ import {
   remainingPercent,
   usageLimitDisplayPercent,
 } from "@t3tools/shared/usageLimits";
-import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
+import { formatDuration, limitPoolHeading, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
 import { groupBy } from "effect/Array";
 import * as Schema from "effect/Schema";
@@ -107,24 +109,43 @@ export function ThreadDetailsUsage({
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
   const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
-  const quotas = resolveThreadHttpQuotas(providerInstanceId, sources);
+  const quotas = resolveThreadHttpQuotas(providerInstanceId, sources, now);
 
   const provider = providers.find((entry) => entry.instanceId === providerInstanceId);
   const limits = resolved?.kind === "instance" ? resolved.limits : undefined;
   const notice = limits && limitsNotice(limits, m);
-  const windows =
-    resolved?.kind === "pool" ? resolved.windows : notice ? [] : (limits?.windows ?? []);
+  const poolRows =
+    resolved?.kind === "pool"
+      ? resolved.pools.flatMap((pool) =>
+          displayLimitWindows(pool).map((window) => ({
+            key: `${pool.id}:${window.kind}:${window.id}`,
+            window: window as ServerProviderUsageWindow | LimitPoolWindow,
+            accountLabel: undefined as string | undefined,
+            driver: pool.driver as ServerProvider["driver"] | undefined,
+            poolBucket: pool.bucket as LimitPoolBucket | undefined,
+          })),
+        )
+      : (notice ? [] : (limits?.windows ?? [])).map((window) => ({
+          key: `${window.kind}:${window.id}`,
+          window: window as ServerProviderUsageWindow | LimitPoolWindow,
+          accountLabel: undefined as string | undefined,
+          driver: provider?.driver,
+          poolBucket: undefined as LimitPoolBucket | undefined,
+        }));
   const rows = [
-    ...windows.map((window) => ({
-      key: `${window.kind}:${window.id}`,
-      window,
-      accountLabel: undefined,
-      driver: "members" in window ? window.members[0]?.account.driver : provider?.driver,
+    ...poolRows,
+    ...quotas.map((quota) => ({
+      ...quota,
+      driver: provider?.driver,
+      poolBucket: undefined as LimitPoolBucket | undefined,
     })),
-    ...quotas.map((quota) => ({ ...quota, driver: provider?.driver })),
   ];
   const groups = Object.entries(
-    groupBy(rows, ({ driver, accountLabel }) => JSON.stringify([driver, accountLabel])),
+    groupBy(rows, ({ driver, accountLabel, poolBucket }) =>
+      poolBucket !== undefined
+        ? JSON.stringify([driver, accountLabel, poolBucket])
+        : JSON.stringify([driver, accountLabel]),
+    ),
   ).map(([key, group]) => {
     const limits = group.map(({ key, window }) => ({
       key,
@@ -188,11 +209,12 @@ export function ThreadDetailsUsage({
           />
         ) : null}
         {groups.map(({ key, group, limits, weeklyLimits }) => {
-          const { driver, accountLabel, window: first } = group[0];
+          const { driver, accountLabel, poolBucket, window: first } = group[0];
           const pool = "members" in first ? first : null;
-          const label =
+          const baseLabel =
             (driver === provider?.driver && !pool && provider?.displayName?.trim()) ||
             (driver ? (providerClients.get(driver)?.label ?? driver) : gt`Usage limits`);
+          const label = limitPoolHeading({ bucket: poolBucket }, baseLabel);
           const count = pool?.columns.length ?? 1;
           const [weekly] = weeklyLimits;
           const summary = weekly ? [weekly] : limits.length > 3 ? limits.slice(0, 2) : limits;
@@ -273,12 +295,12 @@ export function ThreadDetailsUsage({
               <CollapsiblePanel>
                 <div className="mx-px flex flex-wrap gap-x-3 gap-y-1 px-2.5 pt-0.5">
                   {limits.flatMap(({ key, reading }) => {
-                    const { weeklyMembers } = reading;
+                    const { memberRows } = reading;
                     const props = { anchor: limitsRef, now, showUsed, accountLabel };
-                    if (!weeklyMembers) {
+                    if (!memberRows) {
                       return <LimitRow key={key} {...props} reading={reading} />;
                     }
-                    return weeklyMembers.map((member) => (
+                    return memberRows.map((member) => (
                       <LimitRow
                         key={JSON.stringify([key, member.account.key])}
                         {...props}
@@ -425,15 +447,18 @@ function limitReading(
   showUsed: boolean,
 ) {
   const pool = "members" in window ? window : null;
-  const weeklyMembers =
-    pool?.kind === "weekly" && pool.columns.length > 1
+  const memberRows =
+    pool &&
+    pool.columns.length > 1 &&
+    (pool.kind === "weekly" ||
+      (pool.kind === "monthly" && pool.id !== "monthly_spend" && pool.id !== "monthly:individual"))
       ? pool.columns.filter((column) => column.window !== null)
       : null;
   let left = pool ? pool.remainingPercent : remainingPercent(window);
-  if (weeklyMembers) {
+  if (memberRows) {
     // The Usage page weights some plans by capacity. Here each reporting account counts once.
-    const used = weeklyMembers.reduce((sum, member) => sum + member.window.usedPercent, 0);
-    left = Math.round(100 - used / weeklyMembers.length);
+    const used = memberRows.reduce((sum, member) => sum + member.window.usedPercent, 0);
+    left = Math.round(100 - used / memberRows.length);
   }
   const displayed = usageLimitDisplayPercent(left, showUsed);
   const pace = pool ? pool.pace : paceOf(window, now);
@@ -444,7 +469,7 @@ function limitReading(
   const ahead =
     pace === "ahead" && left > 0 && untilReset !== null && left < untilReset && untilReset < 100;
   const tone = limitTone(left, ahead);
-  return { window, pool, weeklyMembers, left, displayed, pace, timeLeft, next, ahead, tone };
+  return { window, pool, memberRows, left, displayed, pace, timeLeft, next, ahead, tone };
 }
 
 function limitValueColor(tone: UsageTone) {

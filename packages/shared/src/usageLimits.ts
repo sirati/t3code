@@ -401,7 +401,32 @@ export interface LimitAccount {
   readonly limits: ServerProviderUsageLimits;
 }
 
-export function collectHttpQuotaSources(presentations: Parameters<typeof collectLimitAccounts>[0]) {
+export function sortHttpQuotaAccounts<
+  T extends {
+    readonly id: string;
+    readonly label: string;
+    readonly windows: ReadonlyArray<
+      Pick<ServerProviderUsageWindow, "id" | "kind" | "label" | "resetsAt">
+    >;
+  },
+>(accounts: readonly T[], checkedAt: string | undefined, now = 0): readonly T[] {
+  if (accounts.length < 2) return accounts;
+  const cutoff = resetCutoff(checkedAt, now);
+  return [...accounts].sort(
+    (left, right) =>
+      compareAccountResetOrderKeys(
+        accountResetOrderKey(undefined, left.windows, cutoff),
+        accountResetOrderKey(undefined, right.windows, cutoff),
+      ) ||
+      left.label.toLowerCase().localeCompare(right.label.toLowerCase()) ||
+      left.id.localeCompare(right.id),
+  );
+}
+
+export function collectHttpQuotaSources(
+  presentations: Parameters<typeof collectLimitAccounts>[0],
+  now = 0,
+) {
   const sources = new Map<
     string,
     { source: UsageLimitSourceSnapshot; environmentLabels: Set<string> }
@@ -422,6 +447,9 @@ export function collectHttpQuotaSources(presentations: Parameters<typeof collect
   }
   return [...sources].map(([key, { source, environmentLabels }]) => ({
     ...source,
+    ...(source.quotaAccounts
+      ? { quotaAccounts: sortHttpQuotaAccounts(source.quotaAccounts, source.checkedAt, now) }
+      : {}),
     key,
     label:
       presentations.size > 1 && environmentLabels.size === 1
@@ -624,8 +652,12 @@ export interface LimitPoolWindow {
   }>;
 }
 
+export type LimitPoolBucket = "gemini" | "claude";
+
 export interface LimitPool {
+  readonly id: string;
   readonly driver: ServerProvider["driver"];
+  readonly bucket?: LimitPoolBucket | undefined;
   readonly accounts: readonly LimitAccount[];
   readonly windows: readonly LimitPoolWindow[];
 }
@@ -678,7 +710,7 @@ const WINDOW_KIND_ORDER: Record<ServerProviderUsageWindow["kind"], number> = {
 };
 
 function antigravityWindowGroup(window: Pick<ServerProviderUsageWindow, "id" | "label">): {
-  readonly rank: number;
+  readonly rank: 0 | 1 | 2;
   readonly key: string;
 } {
   // Older servers separate the family with a dot. The primary family now omits its name.
@@ -688,6 +720,20 @@ function antigravityWindowGroup(window: Pick<ServerProviderUsageWindow, "id" | "
   const key =
     idPrefix ?? (labelGroup !== "antigravity" ? labelGroup : null) ?? window.id.toLowerCase();
   if (
+    idPrefix === "3p" ||
+    idPrefix?.startsWith("3p-") ||
+    idPrefix === "claude" ||
+    idPrefix?.startsWith("claude-") ||
+    idPrefix === "gpt" ||
+    idPrefix?.startsWith("gpt-") ||
+    label.startsWith("claude and gpt ") ||
+    label.startsWith("claude & gpt ") ||
+    labelGroup?.includes("claude") ||
+    labelGroup?.includes("gpt")
+  ) {
+    return { rank: 1, key: idPrefix ?? "3p" };
+  }
+  if (
     idPrefix === "gemini" ||
     idPrefix?.startsWith("gemini-") ||
     label === "session" ||
@@ -696,15 +742,6 @@ function antigravityWindowGroup(window: Pick<ServerProviderUsageWindow, "id" | "
     labelGroup?.startsWith("gemini")
   ) {
     return { rank: 0, key: idPrefix ?? "gemini" };
-  }
-  if (
-    idPrefix === "3p" ||
-    idPrefix?.startsWith("3p-") ||
-    label.startsWith("claude and gpt ") ||
-    labelGroup?.includes("claude") ||
-    labelGroup?.includes("gpt")
-  ) {
-    return { rank: 1, key: idPrefix ?? "3p" };
   }
   return { rank: 2, key };
 }
@@ -742,6 +779,190 @@ function withOrderedWindows(
   return windows === limits.windows ? limits : { ...limits, windows };
 }
 
+interface ResetTimingKey {
+  readonly subTier: 0 | 1 | 2;
+  readonly at: number;
+}
+
+interface AccountResetOrderKey {
+  readonly tier: 0 | 1 | 2 | 3;
+  readonly subTier: 0 | 1 | 2;
+  readonly at: number;
+}
+
+function resetCutoff(checkedAt: string | undefined, now: number): number {
+  const parsed = checkedAt ? Date.parse(checkedAt) : Number.NaN;
+  return Number.isFinite(parsed) ? Math.max(now, parsed) : now;
+}
+
+function resetTimingKey(
+  window: Pick<ServerProviderUsageWindow, "resetsAt">,
+  cutoff: number,
+): ResetTimingKey {
+  const at = resetMillis(window);
+  if (at === null) return { subTier: 2, at: Number.POSITIVE_INFINITY };
+  return { subTier: at > cutoff ? 0 : 1, at };
+}
+
+function compareResetTiming(left: ResetTimingKey, right: ResetTimingKey): number {
+  return left.subTier - right.subTier || left.at - right.at;
+}
+
+function bestResetTiming(
+  windows: readonly Pick<ServerProviderUsageWindow, "resetsAt">[],
+  cutoff: number,
+): ResetTimingKey {
+  let best: ResetTimingKey | null = null;
+  for (const window of windows) {
+    const timing = resetTimingKey(window, cutoff);
+    if (best === null || compareResetTiming(timing, best) < 0) {
+      best = timing;
+    }
+  }
+  return best ?? { subTier: 2, at: Number.POSITIVE_INFINITY };
+}
+
+function primaryWeeklyWindows<
+  T extends Pick<ServerProviderUsageWindow, "id" | "kind" | "label" | "resetsAt">,
+>(driver: ServerProvider["driver"] | undefined, weeklyWindows: readonly T[]): readonly T[] {
+  if (weeklyWindows.length <= 1) return weeklyWindows;
+  switch (driver) {
+    case "claudeAgent": {
+      const main = weeklyWindows.filter((window) => window.id === "seven_day");
+      return main.length > 0 ? main : weeklyWindows;
+    }
+    case "codex": {
+      const main = weeklyWindows.filter((window) => window.id !== "individual");
+      return main.length > 0 ? main : weeklyWindows;
+    }
+    case "antigravity": {
+      const exactGemini = weeklyWindows.filter((window) => window.id === "gemini-weekly");
+      if (exactGemini.length > 0) return exactGemini;
+      const nonModelGemini = weeklyWindows.filter((window) => {
+        if (antigravityWindowGroup(window).rank !== 0) return false;
+        const id = window.id.toLowerCase();
+        const label = window.label.toLowerCase();
+        return (
+          !id.includes("argon") &&
+          !id.includes("carbon") &&
+          !label.includes("argon") &&
+          !label.includes("carbon")
+        );
+      });
+      if (nonModelGemini.length > 0) return nonModelGemini;
+      const exactClaude = weeklyWindows.filter((window) => window.id === "3p-weekly");
+      if (exactClaude.length > 0) return exactClaude;
+      return weeklyWindows;
+    }
+    default:
+      return weeklyWindows;
+  }
+}
+
+function primaryMonthlyTiming<
+  T extends Pick<ServerProviderUsageWindow, "id" | "kind" | "label" | "resetsAt">,
+>(
+  driver: ServerProvider["driver"] | undefined,
+  monthlyWindows: readonly T[],
+  cutoff: number,
+): ResetTimingKey {
+  if (driver === "codex") {
+    const main = monthlyWindows.filter((window) => window.id !== "individual");
+    return bestResetTiming(main.length > 0 ? main : monthlyWindows, cutoff);
+  }
+  if (driver === "cursor") {
+    let best: { readonly timing: ResetTimingKey; readonly rank: number } | null = null;
+    for (const window of monthlyWindows) {
+      const timing = resetTimingKey(window, cutoff);
+      const rank = cursorUsageWindowRank(window.id);
+      if (
+        best === null ||
+        timing.subTier < best.timing.subTier ||
+        (timing.subTier === best.timing.subTier &&
+          (rank < best.rank || (rank === best.rank && timing.at < best.timing.at)))
+      ) {
+        best = { timing, rank };
+      }
+    }
+    return best?.timing ?? { subTier: 2, at: Number.POSITIVE_INFINITY };
+  }
+  return bestResetTiming(monthlyWindows, cutoff);
+}
+
+function accountResetOrderKey(
+  driver: ServerProvider["driver"] | undefined,
+  windows: readonly Pick<ServerProviderUsageWindow, "id" | "kind" | "label" | "resetsAt">[],
+  cutoff: number,
+): AccountResetOrderKey {
+  const weeklyWindows = windows.filter((window) => window.kind === "weekly");
+  if (weeklyWindows.length > 0) {
+    return { tier: 0, ...bestResetTiming(primaryWeeklyWindows(driver, weeklyWindows), cutoff) };
+  }
+  const monthlyWindows = windows.filter((window) => window.kind === "monthly");
+  if (monthlyWindows.length > 0) {
+    return { tier: 1, ...primaryMonthlyTiming(driver, monthlyWindows, cutoff) };
+  }
+  const sessionWindows = windows.filter((window) => window.kind === "session");
+  if (sessionWindows.length > 0) {
+    return { tier: 2, ...bestResetTiming(sessionWindows, cutoff) };
+  }
+  const otherWindows = windows.filter((window) => window.kind === "other");
+  if (otherWindows.length > 0) {
+    return { tier: 2, ...bestResetTiming(otherWindows, cutoff) };
+  }
+  return { tier: 3, subTier: 2, at: Number.POSITIVE_INFINITY };
+}
+
+function compareAccountResetOrderKeys(
+  left: AccountResetOrderKey,
+  right: AccountResetOrderKey,
+): number {
+  return left.tier - right.tier || compareResetTiming(left, right);
+}
+
+const ANTIGRAVITY_POOL_BUCKETS: ReadonlyArray<{
+  readonly rank: 0 | 1 | 2;
+  readonly id: string;
+  readonly bucket?: LimitPoolBucket;
+}> = [
+  { rank: 0, id: "antigravity:gemini", bucket: "gemini" },
+  { rank: 1, id: "antigravity:claude", bucket: "claude" },
+  { rank: 2, id: "antigravity:other" },
+];
+
+function buildLimitPool(
+  id: string,
+  driver: ServerProvider["driver"],
+  members: readonly LimitAccount[],
+  now: number,
+  bucket?: LimitPoolBucket,
+): LimitPool {
+  const keys = new Map(
+    members.map((account) => {
+      const effectiveWindows = account.limits.windows.map(
+        (window) => poolMember(account, window, now).window,
+      );
+      return [
+        account,
+        accountResetOrderKey(driver, effectiveWindows, resetCutoff(account.limits.checkedAt, now)),
+      ];
+    }),
+  );
+  const sorted = [...members].sort(
+    (left, right) =>
+      compareAccountResetOrderKeys(keys.get(left)!, keys.get(right)!) ||
+      accountSortName(left).localeCompare(accountSortName(right)) ||
+      left.key.localeCompare(right.key),
+  );
+  return {
+    id,
+    driver,
+    ...(bucket ? { bucket } : {}),
+    accounts: sorted,
+    windows: poolWindows(sorted, now),
+  };
+}
+
 export function collectLimitPools(
   accounts: readonly LimitAccount[],
   now: number,
@@ -752,27 +973,26 @@ export function collectLimitPools(
     if (list) list.push(account);
     else byDriver.set(account.driver, [account]);
   }
-  return [...byDriver].map(([driver, members]) => {
-    const orderWindow = members
-      .flatMap((account) => account.limits.windows)
-      .sort((left, right) => compareUsageWindows(driver, left, right))[0];
-    const orderReset = (account: LimitAccount) => {
-      const window = account.limits.windows.find(
-        (window) => orderWindow && poolKey(driver, window) === poolKey(driver, orderWindow),
-      );
-      return (
-        (window ? resetMillis(poolMember(account, window, now).window) : null) ??
-        Number.POSITIVE_INFINITY
-      );
-    };
-    const sorted = [...members].sort(
-      (left, right) =>
-        orderReset(left) - orderReset(right) ||
-        accountSortName(left).localeCompare(accountSortName(right)) ||
-        left.key.localeCompare(right.key),
-    );
-    return { driver, accounts: sorted, windows: poolWindows(sorted, now) };
-  });
+  const pools: LimitPool[] = [];
+  for (const [driver, members] of byDriver) {
+    if (driver === "antigravity") {
+      // Antigravity meters Gemini and Claude/GPT separately, so each bucket orders its accounts independently.
+      for (const { rank, id, bucket } of ANTIGRAVITY_POOL_BUCKETS) {
+        const bucketMembers = members.flatMap((account) => {
+          const windows = account.limits.windows.filter(
+            (window) => antigravityWindowGroup(window).rank === rank,
+          );
+          return windows.length > 0 ? [{ ...account, limits: { ...account.limits, windows } }] : [];
+        });
+        if (bucketMembers.length > 0) {
+          pools.push(buildLimitPool(id, driver, bucketMembers, now, bucket));
+        }
+      }
+      continue;
+    }
+    pools.push(buildLimitPool(String(driver), driver, members, now));
+  }
+  return pools;
 }
 
 function accountSortName(account: LimitAccount): string {
@@ -820,7 +1040,7 @@ function poolMember(account: LimitAccount, reported: ServerProviderUsageWindow, 
 
   const weeklyReset = resetMillis(spentWeekly);
   const sessionReset = resetMillis(reported);
-  const cutoff = Math.max(now, Date.parse(account.limits.checkedAt));
+  const cutoff = resetCutoff(account.limits.checkedAt, now);
   let resetsAt: string | undefined;
   let refillPercent = 0;
   // A stale or missing clock cannot tell us when blocked quota becomes usable.
@@ -959,7 +1179,7 @@ export function usageLimitDisplayPercent(remaining: number, showUsed: boolean): 
   return showUsed ? 100 - remaining : remaining;
 }
 
-function resetMillis(window: ServerProviderUsageWindow): number | null {
+function resetMillis(window: Pick<ServerProviderUsageWindow, "resetsAt">): number | null {
   if (window.resetsAt === undefined) return null;
   const at = Date.parse(window.resetsAt);
   return Number.isFinite(at) ? at : null;
@@ -1317,5 +1537,23 @@ export function collectProviderUsageLimits(
       notices.push(`${source.label}: ${source.error}`);
     }
   }
+  const resolvedModel =
+    model === null
+      ? null
+      : (selected.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model);
+  const sortKey = (account: UsageLimitsReport["accounts"][number]) =>
+    accountResetOrderKey(
+      account.driver,
+      account.driver === "antigravity" && resolvedModel !== null
+        ? account.limits.windows.filter((window) =>
+            antigravityWindowLimitsModel(window, resolvedModel),
+          )
+        : account.limits.windows,
+      resetCutoff(account.limits.checkedAt, now),
+    );
+  const sortKeys = new Map(accounts.map((account) => [account, sortKey(account)]));
+  accounts.sort((left, right) =>
+    compareAccountResetOrderKeys(sortKeys.get(left)!, sortKeys.get(right)!),
+  );
   return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
 }

@@ -179,4 +179,71 @@ describe("subscription widget snapshots", () => {
       tenMinutesLaterMs + 15 * 60_000,
     ]);
   });
+
+  it("orders widget account segments by main weekly next reset with monthly after weekly", () => {
+    const at = (days: number, hours = 0) =>
+      new Date(now + (days * 24 + hours) * 60 * 60_000).toISOString();
+    const snapshot = buildSubscriptionUsageSnapshot(
+      presentations([
+        provider({
+          instanceId: ProviderInstanceId.make("codex-monthly"),
+          displayName: "Monthly",
+          auth: { status: "authenticated", email: "monthly@example.com" },
+          usageLimits: {
+            checkedAt,
+            windows: [
+              {
+                id: "primary",
+                kind: "monthly",
+                label: "Monthly",
+                usedPercent: 10,
+                resetsAt: at(0, 4),
+              },
+            ],
+          },
+        }),
+        provider({
+          instanceId: ProviderInstanceId.make("codex-late"),
+          displayName: "Late",
+          auth: { status: "authenticated", email: "late@example.com" },
+          usageLimits: {
+            checkedAt,
+            windows: [
+              { ...window, id: "primary", resetsAt: at(0, 1) },
+              {
+                id: "secondary",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 30,
+                resetsAt: at(4),
+              },
+            ],
+          },
+        }),
+        provider({
+          instanceId: ProviderInstanceId.make("codex-early"),
+          displayName: "Early",
+          auth: { status: "authenticated", email: "early@example.com" },
+          usageLimits: {
+            checkedAt,
+            windows: [
+              { ...window, id: "primary", resetsAt: at(0, 3) },
+              {
+                id: "secondary",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 20,
+                resetsAt: at(1, 7),
+              },
+            ],
+          },
+        }),
+      ]),
+      deepLink,
+    );
+    const weekly = snapshot.providers[0]?.windows.find((entry) => entry.kind === "weekly");
+    const session = snapshot.providers[0]?.windows.find((entry) => entry.kind === "session");
+    expect(weekly?.accounts?.map((account) => account.name)).toEqual(["Early", "Late", "Monthly"]);
+    expect(session?.accounts?.map((account) => account.name)).toEqual(["Early", "Late", "Monthly"]);
+  });
 });

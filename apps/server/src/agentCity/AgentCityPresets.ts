@@ -28,14 +28,6 @@ export const DEFAULT_CITY_ROLES: ReadonlyArray<AgentCityRole> = [
   "postbox",
 ];
 
-export const DEFAULT_FORK_LOOP_REFLECTION_PROMPT = [
-  "Task iteration complete.",
-  "Answer this question strictly and concisely using structured output (`hasNewInfo` and optional `note`):",
-  '"Is there anything new in information that is required for doing the task better? Write it down now, as brief as possible. Do not add any new rules, new hard rules, or targets that are not in your original description."',
-  "Explicit rule: note-taking about previous actions, what you checked, or a diary is strictly forbidden.",
-  "If everything is working out and nothing new needs to be noted down, set `hasNewInfo` to `false` and omit `note`.",
-].join("\n");
-
 export const DEFAULT_FORK_SEND_REFLECTION_PROMPT = [
   "Forked request complete.",
   "Decide strictly using structured output (`hasNewInfo` and optional `note`) whether any genuinely durable state changed that the main thread must know about.",

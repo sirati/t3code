@@ -10,6 +10,7 @@ import {
   type AgentCityWorker,
   type AgentMailbox,
   type BusyForkPolicy,
+  type BusyForkPolicyPatch,
   type BusyForkStrategy,
   CommandId,
   type EnvironmentId,
@@ -22,7 +23,6 @@ import {
   type MailboxMessage,
   MailboxMessageId,
   type MailboxReAuditItemResult,
-  type MailboxReceiveResult,
   type MailboxSearchInput,
   type MailboxSearchResult,
   type MailboxSendInput,
@@ -77,7 +77,10 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Stream from "effect/Stream";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { clearThreadAccountPin, isThreadBusy } from "../orchestration-v2/forkHelpers.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as SideChatCacheForkService from "../orchestration-v2/SideChatCacheForkService.ts";
+import { ForkAttachParentOverride } from "../orchestration-v2/ThreadForkService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked, withoutParentSpan } from "../serverActivation.ts";
@@ -100,14 +103,12 @@ import {
   DEFAULT_CITY_ROLES,
   resolveLightweightModelSelection,
 } from "./AgentCityPresets.ts";
-import { VANILLA_POSTBOX_TITLE } from "./PostboxVanillaProjection.ts";
-import * as AgentCityStore from "./AgentCityStore.ts";
-import { isThreadBusy, MailboxBusyThreadForkHook } from "./MailboxForkHook.ts";
 import {
-  MailboxInboxConfigOverride,
-  makeMailboxInboxBroker,
-  type ReceiveDeliveriesInput,
-} from "./MailboxInboxBroker.ts";
+  POSTBOX_TRIAGE_THREAD_ID_PREFIX,
+  VANILLA_POSTBOX_TITLE,
+} from "./PostboxVanillaProjection.ts";
+import * as AgentCityStore from "./AgentCityStore.ts";
+import { MailboxInboxConfigOverride, makeMailboxInboxBroker } from "./MailboxInboxBroker.ts";
 import {
   fallbackEntryToModelSelection,
   isUsageLimitErrorMessage,
@@ -123,12 +124,6 @@ import {
 } from "./MailboxSummaryValidation.ts";
 import * as ThreadCompactService from "./ThreadCompactService.ts";
 
-export { MailboxBusyThreadForkHook } from "./MailboxForkHook.ts";
-export type {
-  BusyThreadForkInput,
-  BusyThreadForkResult,
-  MailboxBusyThreadForkFn,
-} from "./MailboxForkHook.ts";
 export { MailboxInboxConfigOverride } from "./MailboxInboxBroker.ts";
 
 const POSTBOX_TURN_WAIT_TIMEOUT_MS = Duration.toMillis(Duration.minutes(10));
@@ -469,9 +464,14 @@ export interface AgentCityServiceShape {
     input: MailboxSearchInput,
     options?: { readonly environmentId?: EnvironmentId | undefined },
   ) => Effect.Effect<MailboxSearchResult, AgentCityError>;
-  readonly receiveMailboxMessages: (
-    input: ReceiveDeliveriesInput,
-  ) => Effect.Effect<MailboxReceiveResult, AgentCityError>;
+  readonly getActiveTriageSession: (forkThreadId: ThreadId) => Effect.Effect<
+    | {
+        readonly forkThreadId: ThreadId;
+        readonly messageId: MailboxMessageId;
+        readonly ownerThreadId: ThreadId;
+      }
+    | undefined
+  >;
   readonly routeUserMessage: (
     input: AgentCityRouteMessageInput,
   ) => Effect.Effect<AgentCityRouteDecision, AgentCityError>;
@@ -506,7 +506,9 @@ const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const random = yield* SecureRandom.SecureRandom;
   const pinStore = yield* CliproxyAccountPinStore;
-  const defaultBusyForkHook = yield* MailboxBusyThreadForkHook;
+  const cachePreservingFork = yield* Effect.serviceOption(
+    SideChatCacheForkService.SideChatCacheForkService,
+  );
   const inboxConfigOverride = yield* MailboxInboxConfigOverride;
   const serverEnvironmentOpt = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
   const orchestratorOpt = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
@@ -1548,9 +1550,14 @@ const make = Effect.gen(function* () {
       }
 
       const ownerBusy = isThreadBusy(ownerShell);
-      const busyForkHook = (yield* MailboxBusyThreadForkHook) ?? defaultBusyForkHook;
       const escalationTitle = `[Postbox Escalation] ${message.id.slice(0, 8)}`;
       const candidateForkId = ThreadId.make(`postbox-escalation:${yield* newUuid}`);
+      const escalationBaseThreadId =
+        session?.mailbox.baseThreadId ??
+        (yield* store
+          .getMailboxByOwnerThreadId(ownerThreadId)
+          .pipe(Effect.orElseSucceed(() => null)))?.baseThreadId ??
+        null;
       const pinnedAccount = yield* pinStore
         .resolveBoundAccount(ownerThreadId)
         .pipe(Effect.orElseSucceed(() => undefined));
@@ -1563,29 +1570,71 @@ const make = Effect.gen(function* () {
 
       const escalationBusyForkStrategy = input.busyForkStrategy ?? session?.busyForkStrategy;
       const escalationBusyForkPolicy = input.busyForkPolicy ?? session?.busyForkPolicy;
-      if (ownerBusy && busyForkHook !== undefined) {
-        const hookResult = yield* busyForkHook({
-          sourceThreadId: ownerThreadId,
-          targetThreadId: candidateForkId,
-          title: escalationTitle,
-          sideChat: true,
-          purpose: "mailbox_escalation",
-          pinnedAccount,
-          ...(escalationBusyForkStrategy === undefined
-            ? {}
-            : { busyForkStrategy: escalationBusyForkStrategy }),
-          ...(escalationBusyForkPolicy === undefined
-            ? {}
-            : { busyForkPolicy: escalationBusyForkPolicy }),
-        });
-        escalationThreadId = hookResult.targetThreadId;
-        usedCachePreservingFork = hookResult.usedCachePreservingFork;
+      if (ownerBusy && Option.isSome(cachePreservingFork)) {
+        const busyForkPolicy: BusyForkPolicyPatch | undefined =
+          escalationBusyForkPolicy === undefined
+            ? undefined
+            : {
+                ...(escalationBusyForkPolicy.defaultStrategy === undefined
+                  ? {}
+                  : { defaultStrategy: escalationBusyForkPolicy.defaultStrategy }),
+                ...(escalationBusyForkPolicy.maxNewTokensForDirectFork === undefined
+                  ? {}
+                  : {
+                      maxNewTokensForDirectFork: escalationBusyForkPolicy.maxNewTokensForDirectFork,
+                    }),
+                ...(escalationBusyForkPolicy.maxActiveTurnAgeMsForDirectFork === undefined
+                  ? {}
+                  : {
+                      maxActiveTurnAgeMsForDirectFork:
+                        escalationBusyForkPolicy.maxActiveTurnAgeMsForDirectFork,
+                    }),
+              };
+        const forkResult = yield* cachePreservingFork.value
+          .forkPreservingCache({
+            threadId: ownerThreadId,
+            targetThreadId: candidateForkId,
+            forkKind: "escalate",
+            title: TrimmedNonEmptyString.make(escalationTitle),
+            asSubagent: true,
+            ...(escalationBaseThreadId === null
+              ? {}
+              : { attachParentThreadId: escalationBaseThreadId }),
+            ...(escalationBusyForkStrategy === undefined
+              ? {}
+              : { busyForkStrategy: escalationBusyForkStrategy }),
+            ...(busyForkPolicy === undefined || Object.keys(busyForkPolicy).length === 0
+              ? {}
+              : { busyForkPolicy }),
+            createdBy: "system",
+            creationSource: "server",
+            fallbackOnYieldTimeout: true,
+          })
+          .pipe(
+            Effect.tapError(() =>
+              Effect.sync(() => {
+                clearThreadAccountPin(pinStore, candidateForkId);
+              }),
+            ),
+            Effect.mapError(
+              (error) =>
+                new AgentCityError({
+                  code: "fork_failed",
+                  message: `Could not fork busy thread ${ownerThreadId} for mailbox escalation: ${error.message}`,
+                }),
+            ),
+          );
+        escalationThreadId = forkResult.targetThreadId;
+        usedCachePreservingFork =
+          forkResult.strategy !== "antigravity_yield_timeout_fallback" &&
+          forkResult.strategy !== "yield_timeout_fallback" &&
+          forkResult.strategy !== "busy_portable_fallback";
         if (pinnedAccount !== undefined && escalationThreadId !== candidateForkId) {
           pinStore.clearPinnedAccount(candidateForkId);
           pinStore.pinThreadAccount(escalationThreadId, pinnedAccount);
         }
       } else {
-        yield* threads
+        const dispatchFork = threads
           .dispatch({
             type: "thread.fork",
             commandId: CommandId.make(`postbox:escalate-fork:${yield* newUuid}`),
@@ -1593,19 +1642,23 @@ const make = Effect.gen(function* () {
             targetThreadId: escalationThreadId,
             sourcePoint: { type: "latest_stable" },
             title: TrimmedNonEmptyString.make(escalationTitle),
-            sideChat: true,
+            asSubagent: true,
             createdBy: "system",
             creationSource: "server",
           })
           .pipe(
             Effect.tapError(() =>
               Effect.sync(() => {
-                pinStore.clearPinnedAccount(candidateForkId);
-                pinStore.forgetThread(candidateForkId);
+                clearThreadAccountPin(pinStore, candidateForkId);
               }),
             ),
             Effect.mapError(mapError("fork_failed", "Could not fork main thread for escalation")),
           );
+        yield* escalationBaseThreadId === null
+          ? dispatchFork
+          : dispatchFork.pipe(
+              Effect.provideService(ForkAttachParentOverride, escalationBaseThreadId),
+            );
       }
 
       const ownerThreadLink = yield* buildClickableThreadLink(
@@ -1613,12 +1666,6 @@ const make = Effect.gen(function* () {
         ownerShell.title,
         envId,
       );
-      const escalationBaseThreadId =
-        session?.mailbox.baseThreadId ??
-        (yield* store
-          .getMailboxByOwnerThreadId(ownerThreadId)
-          .pipe(Effect.orElseSucceed(() => null)))?.baseThreadId ??
-        null;
       const escalationPrompt = buildPostboxEscalationPrompt({
         messageId: message.id,
         ownerThreadId,
@@ -2000,8 +2047,7 @@ const make = Effect.gen(function* () {
               .pipe(
                 Effect.tapError(() =>
                   Effect.sync(() => {
-                    pinStore.clearPinnedAccount(forkThreadId);
-                    pinStore.forgetThread(forkThreadId);
+                    clearThreadAccountPin(pinStore, forkThreadId);
                   }),
                 ),
                 Effect.mapError(mapError("fork_failed", "Could not fork base postbox thread")),
@@ -2173,8 +2219,7 @@ const make = Effect.gen(function* () {
               if (activeTriageSessionsByMessage.get(input.message.id) === session) {
                 activeTriageSessionsByMessage.delete(input.message.id);
               }
-              pinStore.clearPinnedAccount(forkThreadId);
-              pinStore.forgetThread(forkThreadId);
+              clearThreadAccountPin(pinStore, forkThreadId);
             }),
           ),
         );
@@ -3228,10 +3273,29 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const receiveMailboxMessages: AgentCityServiceShape["receiveMailboxMessages"] = Effect.fn(
-    "AgentCityService.receiveMailboxMessages",
-  )(function* (input) {
-    return yield* inboxBroker.receive(input);
+  const getActiveTriageSession: AgentCityServiceShape["getActiveTriageSession"] = Effect.fn(
+    "AgentCityService.getActiveTriageSession",
+  )(function* (forkThreadId) {
+    const session = activeTriageSessionsByFork.get(forkThreadId);
+    if (session !== undefined) {
+      return {
+        forkThreadId: session.forkThreadId,
+        messageId: session.messageId,
+        ownerThreadId: session.ownerThreadId,
+      };
+    }
+    if (!forkThreadId.startsWith(POSTBOX_TRIAGE_THREAD_ID_PREFIX)) {
+      return undefined;
+    }
+    const persisted = yield* store
+      .findActiveTriageMessageByFork(forkThreadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (persisted === null) return undefined;
+    return {
+      forkThreadId,
+      messageId: persisted.id,
+      ownerThreadId: persisted.toThreadId,
+    };
   });
 
   const routeUserMessage = Effect.fn("AgentCityService.routeUserMessage")(function* (
@@ -3697,7 +3761,7 @@ const make = Effect.gen(function* () {
     listMailboxMessages,
     browseMailboxMessages,
     searchMailboxMessages,
-    receiveMailboxMessages,
+    getActiveTriageSession,
     routeUserMessage,
     getPostboxState,
     subscribePostboxState,

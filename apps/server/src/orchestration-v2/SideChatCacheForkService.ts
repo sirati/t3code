@@ -1,18 +1,29 @@
 import {
   type BusyForkPolicy,
   type BusyForkStrategy,
+  CachePreservingForkError,
   CommandId,
+  ContextTransferId,
   DEFAULT_BUSY_FORK_POLICY,
+  DEFAULT_BUSY_YIELD_TIMEOUT_MS,
   latestProviderTurnForAttempt,
   MessageId,
+  orchestrationV2RunWorkStartedAt,
   RESUME_AFTER_FORK_PROMPT,
   YIELD_TO_FORK_PROMPT,
   type CachePreservingForkContinueSkipReason,
+  type CachePreservingForkInput,
+  type CachePreservingForkResult,
+  type CachePreservingForkStrategy,
+  type ForkKind,
   type ModelSelection,
+  type OrchestrationV2Actor,
   type OrchestrationV2AppThread,
   type OrchestrationV2ContextSourcePoint,
   type OrchestrationV2ContextTransfer,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2CreationSource,
+  type OrchestrationV2LinkedSender,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
@@ -21,15 +32,17 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ServerCommand,
+  type OrchestrationV2ThreadForkSourcePoint,
   type OrchestrationV2TurnItem,
   type ProviderDriverKind,
   type ProviderInstanceId,
   type RunId,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { modelSelectionCommandType } from "@t3tools/shared/model";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -38,38 +51,45 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import type * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Hex from "effect/encoding/Hex";
 
-import {
-  computeActiveTurnAgeMs,
-  decideBusyForkExecutionRoute,
-  detectMainThreadOverride,
-  estimateActiveTurnNewTokens,
-  resolveBusyForkPolicy,
-  resolveCanForkWhileSourceRunning,
-} from "../agentCity/CachePreservingForkService.ts";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { isActiveRun, isNativeMaintenanceCommand } from "./CommandPolicy.ts";
+import { parseEnvPositiveInt } from "../util/boundedCollection.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
+import {
+  canForkBusySourceNatively,
+  isActiveRun,
+  isNativeMaintenanceCommand,
+} from "./CommandPolicy.ts";
 import * as EventSink from "./EventSink.ts";
+import {
+  clearThreadAccountPin,
+  latestForkableRun,
+  parentContextTokensFromTurn,
+  providerThreadForRun,
+  providerTurnForRun,
+  resolveDriverKind,
+} from "./forkHelpers.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { isForkableSourceRunStatus } from "./ThreadForkService.ts";
+import { ForkAttachParentOverride, isForkableSourceRunStatus } from "./ThreadForkService.ts";
 
 const ANTIGRAVITY_DRIVER = "antigravity";
+const BUSY_NATIVE_FORK_DRIVERS: ReadonlySet<string> = new Set(["codex", "claudeAgent"]);
 
-export const DEFAULT_SIDE_CHAT_YIELD_TIMEOUT_MS = 25_000;
-export const DEFAULT_SIDE_CHAT_NATIVE_BIND_TIMEOUT_MS = 15_000;
-export const DEFAULT_SIDE_CHAT_STEER_RETRY_DELAY_MS = 250;
-export const DEFAULT_SIDE_CHAT_MAX_STEER_START_RETRIES = 4;
+const DEFAULT_SIDE_CHAT_YIELD_TIMEOUT_MS = 25_000;
+const DEFAULT_SIDE_CHAT_NATIVE_BIND_TIMEOUT_MS = 15_000;
+const DEFAULT_SIDE_CHAT_STEER_RETRY_DELAY_MS = 250;
+const DEFAULT_SIDE_CHAT_MAX_STEER_START_RETRIES = 4;
 
-export const SIDE_CHAT_CACHE_FORK_YIELD_TIMEOUT_MS_ENV = "T3CODE_SIDE_CHAT_YIELD_TIMEOUT_MS";
-export const SIDE_CHAT_CACHE_FORK_NATIVE_BIND_TIMEOUT_MS_ENV =
-  "T3CODE_SIDE_CHAT_NATIVE_BIND_TIMEOUT_MS";
+const SIDE_CHAT_CACHE_FORK_YIELD_TIMEOUT_MS_ENV = "T3CODE_SIDE_CHAT_YIELD_TIMEOUT_MS";
+const SIDE_CHAT_CACHE_FORK_NATIVE_BIND_TIMEOUT_MS_ENV = "T3CODE_SIDE_CHAT_NATIVE_BIND_TIMEOUT_MS";
 
 export interface SideChatCacheForkConfig {
   readonly yieldTimeoutMs: number;
@@ -79,7 +99,7 @@ export interface SideChatCacheForkConfig {
   readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
 }
 
-export const DEFAULT_SIDE_CHAT_CACHE_FORK_CONFIG: SideChatCacheForkConfig = {
+const DEFAULT_SIDE_CHAT_CACHE_FORK_CONFIG: SideChatCacheForkConfig = {
   yieldTimeoutMs: DEFAULT_SIDE_CHAT_YIELD_TIMEOUT_MS,
   nativeBindTimeoutMs: DEFAULT_SIDE_CHAT_NATIVE_BIND_TIMEOUT_MS,
   steerRetryDelayMs: DEFAULT_SIDE_CHAT_STEER_RETRY_DELAY_MS,
@@ -92,13 +112,345 @@ export class SideChatCacheForkConfigOverride extends Context.Reference<
   defaultValue: () => undefined,
 }) {}
 
-/** Set by callers (e.g. CachePreservingForkService) that already handled busy-fork policy. */
-export class BypassSideChatCacheFork extends Context.Reference<boolean>(
-  "t3/orchestration-v2/BypassSideChatCacheFork",
-  {
-    defaultValue: () => false,
-  },
-) {}
+export interface BusyForkDecisionInput {
+  readonly providerDriver: ProviderDriverKind | string | null;
+  readonly canForkWhileSourceRunning: boolean;
+  readonly sourceBusy: boolean;
+  readonly strategy?: BusyForkStrategy | undefined;
+  readonly policy?: Partial<BusyForkPolicy> | undefined;
+  readonly activeTurnAgeMs?: number | undefined;
+  readonly estimatedNewTokens?: number | undefined;
+  readonly allowPortableFallback?: boolean | undefined;
+}
+
+export type BusyForkExecutionRoute =
+  | "direct_idle"
+  | "direct_busy"
+  | "yield_then_fork"
+  | "direct_busy_portable_fallback";
+
+export interface ActiveTurnTokenEstimateProjection {
+  readonly runs: ReadonlyArray<
+    Pick<OrchestrationV2Run, "id" | "ordinal" | "status" | "activeAttemptId">
+  >;
+  readonly providerTurns: ReadonlyArray<
+    Pick<OrchestrationV2ProviderTurn, "runAttemptId" | "ordinal" | "tokenUsage" | "turnTokenUsage">
+  >;
+  readonly messages?:
+    | ReadonlyArray<
+        Pick<OrchestrationV2ConversationMessage, "id" | "text"> & {
+          readonly runId?: RunId | null | undefined;
+        }
+      >
+    | undefined;
+  readonly turnItems?: ReadonlyArray<OrchestrationV2TurnItem> | undefined;
+}
+
+function resolveBusyForkPolicy(
+  base?: Partial<BusyForkPolicy> | undefined,
+  override?: Partial<BusyForkPolicy> | undefined,
+): BusyForkPolicy {
+  return {
+    defaultStrategy:
+      override?.defaultStrategy ??
+      base?.defaultStrategy ??
+      DEFAULT_BUSY_FORK_POLICY.defaultStrategy,
+    maxNewTokensForDirectFork:
+      override?.maxNewTokensForDirectFork ??
+      base?.maxNewTokensForDirectFork ??
+      DEFAULT_BUSY_FORK_POLICY.maxNewTokensForDirectFork,
+    maxActiveTurnAgeMsForDirectFork:
+      override?.maxActiveTurnAgeMsForDirectFork ??
+      base?.maxActiveTurnAgeMsForDirectFork ??
+      DEFAULT_BUSY_FORK_POLICY.maxActiveTurnAgeMsForDirectFork,
+  };
+}
+
+function computeActiveTurnAgeMs(
+  activeRun: Pick<OrchestrationV2Run, "workStartedAt" | "startedAt" | "requestedAt">,
+  nowMs: number,
+): number {
+  const startedMs = DateTime.toEpochMillis(orchestrationV2RunWorkStartedAt(activeRun));
+  return Math.max(0, nowMs - startedMs);
+}
+
+function cumulativeTokensFromUsage(
+  usage: OrchestrationV2ProviderTurn["tokenUsage"],
+): number | null {
+  if (usage === undefined) return null;
+  if (usage.usedTokens > 0) return usage.usedTokens;
+  const sum =
+    (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) + (usage.reasoningOutputTokens ?? 0);
+  return sum > 0 ? sum : 0;
+}
+
+function cumulativeTokensFromTurnUsage(
+  usage: OrchestrationV2ProviderTurn["turnTokenUsage"],
+): number | null {
+  if (usage === undefined) return null;
+  const sum = (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
+  return sum > 0 ? sum : null;
+}
+
+function serializedCharLength(value: unknown): number {
+  if (value === null || value === undefined) return 0;
+  if (typeof value === "string") return value.length;
+  try {
+    return JSON.stringify(value)?.length ?? 0;
+  } catch {
+    return String(value).length;
+  }
+}
+
+function turnItemCharLength(item: OrchestrationV2TurnItem, seenMessageIds: Set<string>): number {
+  switch (item.type) {
+    case "user_message":
+    case "assistant_message":
+      if (item.text.length > 0) {
+        seenMessageIds.add(item.messageId);
+      }
+      return item.text.length;
+    case "reasoning":
+      return item.text.length;
+    case "proposed_plan":
+      return item.markdown.length;
+    case "todo_list": {
+      let chars = item.explanation?.length ?? 0;
+      for (const step of item.steps) {
+        chars += step.text.length;
+      }
+      return chars;
+    }
+    case "file_change":
+      return (
+        item.fileName.length +
+        (item.diffStr?.length ?? 0) +
+        (item.oldStr?.length ?? 0) +
+        (item.newStr?.length ?? 0)
+      );
+    case "command_execution":
+      return item.input.length + (item.description?.length ?? 0) + (item.output?.length ?? 0);
+    case "file_search": {
+      let chars = item.pattern?.length ?? 0;
+      for (const result of item.results ?? []) {
+        chars += result.fileName.length + (result.preview?.length ?? 0);
+      }
+      return chars;
+    }
+    case "web_search": {
+      let chars = 0;
+      for (const pattern of item.patterns ?? []) {
+        chars += pattern.length;
+      }
+      for (const result of item.results ?? []) {
+        chars +=
+          (result.title?.length ?? 0) + (result.url?.length ?? 0) + (result.snippet?.length ?? 0);
+      }
+      return chars;
+    }
+    case "dynamic_tool":
+      return (
+        (item.toolName?.length ?? 0) +
+        serializedCharLength(item.input) +
+        serializedCharLength(item.output)
+      );
+    case "subagent":
+      return item.prompt.length + (item.progress?.length ?? 0) + (item.result?.length ?? 0);
+    case "compaction":
+    case "handoff":
+      return item.summary?.length ?? 0;
+    case "error":
+      return item.failure.message.length;
+    case "system_notice":
+      return item.message.length;
+    case "notification":
+      return item.summary.length + (item.detail?.length ?? 0);
+    default:
+      return 0;
+  }
+}
+
+export function estimateActiveTurnNewTokens(
+  projection: ActiveTurnTokenEstimateProjection,
+  activeRun: Pick<OrchestrationV2Run, "id" | "ordinal" | "activeAttemptId">,
+): number {
+  const activeTurn = latestProviderTurnForAttempt(
+    projection.providerTurns,
+    activeRun.activeAttemptId,
+  );
+  const activeTokens = cumulativeTokensFromUsage(activeTurn?.tokenUsage);
+  if (activeTokens !== null) {
+    const priorCompletedRun = projection.runs
+      .filter(
+        (run) =>
+          run.id !== activeRun.id &&
+          run.ordinal < activeRun.ordinal &&
+          isForkableSourceRunStatus(run.status),
+      )
+      .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+
+    if (priorCompletedRun === undefined) {
+      return activeTokens;
+    }
+
+    const priorTurn = latestProviderTurnForAttempt(
+      projection.providerTurns,
+      priorCompletedRun.activeAttemptId,
+    );
+    const priorTokens =
+      cumulativeTokensFromUsage(priorTurn?.tokenUsage) ??
+      cumulativeTokensFromTurnUsage(priorTurn?.turnTokenUsage);
+    if (priorTokens !== null && activeTokens >= priorTokens) {
+      return activeTokens - priorTokens;
+    }
+  }
+
+  const seenMessageIds = new Set<string>();
+  let totalChars = 0;
+
+  for (const item of projection.turnItems ?? []) {
+    if (item.runId !== activeRun.id) continue;
+    totalChars += turnItemCharLength(item, seenMessageIds);
+  }
+
+  for (const message of projection.messages ?? []) {
+    if (message.runId !== activeRun.id) continue;
+    if (seenMessageIds.has(message.id)) continue;
+    totalChars += message.text.length;
+  }
+
+  return totalChars <= 0 ? 0 : Math.ceil(totalChars / 4);
+}
+
+export function resolveCanForkWhileSourceRunning(input: {
+  readonly driver: ProviderDriverKind | string | null;
+  readonly capabilities?: OrchestrationV2ProviderCapabilities | undefined;
+  readonly hasNativeTurnBoundary: boolean;
+  readonly hasForkableSourceRun: boolean;
+}): boolean {
+  if (!input.hasForkableSourceRun) {
+    return false;
+  }
+  if (input.capabilities !== undefined) {
+    return (
+      input.capabilities.threads.canForkThread &&
+      canForkBusySourceNatively(input.capabilities, input.hasNativeTurnBoundary)
+    );
+  }
+  return input.driver !== null && BUSY_NATIVE_FORK_DRIVERS.has(input.driver);
+}
+
+export function decideBusyForkExecutionRoute(input: BusyForkDecisionInput): BusyForkExecutionRoute {
+  if (!input.sourceBusy) {
+    return "direct_idle";
+  }
+
+  const effectivePolicy = resolveBusyForkPolicy(input.policy);
+  const strategy: BusyForkStrategy = input.strategy ?? effectivePolicy.defaultStrategy;
+
+  if (strategy === "yield_current_turn") {
+    return "yield_then_fork";
+  }
+
+  if (strategy === "last_completed_turn") {
+    if (input.canForkWhileSourceRunning) {
+      return "direct_busy";
+    }
+    return input.allowPortableFallback === true
+      ? "direct_busy_portable_fallback"
+      : "yield_then_fork";
+  }
+
+  if (!input.canForkWhileSourceRunning) {
+    return "yield_then_fork";
+  }
+
+  const estimatedNewTokens = Math.max(0, input.estimatedNewTokens ?? 0);
+  const activeTurnAgeMs = Math.max(0, input.activeTurnAgeMs ?? 0);
+  if (
+    estimatedNewTokens < effectivePolicy.maxNewTokensForDirectFork &&
+    activeTurnAgeMs < effectivePolicy.maxActiveTurnAgeMsForDirectFork
+  ) {
+    return "direct_busy";
+  }
+
+  return "yield_then_fork";
+}
+
+function yieldResultStrategy(
+  driver: ProviderDriverKind | string | null,
+  outcome: "continue" | "override" | "timeout_fallback",
+): CachePreservingForkStrategy {
+  if (driver === ANTIGRAVITY_DRIVER) {
+    if (outcome === "continue") return "antigravity_yield_fork_continue";
+    if (outcome === "override") return "antigravity_yield_fork_override_detected";
+    return "antigravity_yield_timeout_fallback";
+  }
+  if (outcome === "continue") return "yield_fork_continue";
+  if (outcome === "override") return "yield_fork_override_detected";
+  return "yield_timeout_fallback";
+}
+
+function sideChatYieldStrategy(
+  driver: ProviderDriverKind | string | null,
+  outcome: "continue" | "override" | "fallback",
+): SideChatCacheForkStrategy {
+  if (driver === ANTIGRAVITY_DRIVER) {
+    if (outcome === "continue") return "antigravity_yield_fork_continue";
+    if (outcome === "override") return "antigravity_yield_fork_override_detected";
+    return "antigravity_yield_fallback";
+  }
+  if (outcome === "continue") return "yield_fork_continue";
+  if (outcome === "override") return "yield_fork_override_detected";
+  return "yield_fallback";
+}
+
+function isCancelledBeforeStart(run: OrchestrationV2Run): boolean {
+  return run.status === "cancelled" && run.startedAt === null;
+}
+
+function detectMainThreadOverride(input: {
+  readonly thread: Pick<
+    OrchestrationV2AppThread,
+    "deletedAt" | "archivedAt" | "settledAt" | "settledOverride"
+  >;
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly messages: ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "id" | "role">>;
+  readonly yieldedRun: Pick<OrchestrationV2Run, "id" | "ordinal">;
+  readonly yieldMessageId: MessageId;
+  readonly baselineUserMessageIds: ReadonlySet<string>;
+}): CachePreservingForkContinueSkipReason | null {
+  if (
+    input.thread.deletedAt !== null ||
+    input.thread.archivedAt !== null ||
+    input.thread.settledAt !== null ||
+    input.thread.settledOverride === "settled"
+  ) {
+    return "source_thread_closed";
+  }
+
+  const hasOverridingRun = input.runs.some(
+    (run) =>
+      run.id !== input.yieldedRun.id &&
+      !isCancelledBeforeStart(run) &&
+      (run.status === "queued" || run.ordinal > input.yieldedRun.ordinal),
+  );
+  if (hasOverridingRun) {
+    return "override_message_queued";
+  }
+
+  const hasOverridingUserMessage = input.messages.some(
+    (message) =>
+      message.role === "user" &&
+      message.id !== input.yieldMessageId &&
+      !input.baselineUserMessageIds.has(message.id),
+  );
+  if (hasOverridingUserMessage) {
+    return "override_steer_received";
+  }
+
+  return null;
+}
 
 export type SideChatCacheForkSkipReason =
   | "verifier_thread"
@@ -202,20 +554,6 @@ export type SideChatCacheForkStrategy =
   | "antigravity_yield_fork_override_detected"
   | "antigravity_yield_fallback";
 
-function sideChatYieldStrategy(
-  driver: ProviderDriverKind | string | null,
-  outcome: "continue" | "override" | "fallback",
-): SideChatCacheForkStrategy {
-  if (driver === ANTIGRAVITY_DRIVER) {
-    if (outcome === "continue") return "antigravity_yield_fork_continue";
-    if (outcome === "override") return "antigravity_yield_fork_override_detected";
-    return "antigravity_yield_fallback";
-  }
-  if (outcome === "continue") return "yield_fork_continue";
-  if (outcome === "override") return "yield_fork_override_detected";
-  return "yield_fallback";
-}
-
 export interface SideChatCacheForkDispatchOutcome {
   readonly dispatch: Orchestrator.OrchestratorV2DispatchResult;
   readonly strategy: SideChatCacheForkStrategy;
@@ -235,58 +573,27 @@ export type SideChatMessageDispatchCommand = Extract<
   { readonly type: "message.dispatch" }
 >;
 
-function parseEnvPositiveInt(value: string | undefined, min = 1): number | undefined {
-  if (value === undefined) return undefined;
-  const parsed = Number.parseInt(value.trim(), 10);
-  return Number.isSafeInteger(parsed) && parsed >= min ? parsed : undefined;
+export interface CachePreservingForkInitialMessage {
+  readonly commandId?: CommandId | undefined;
+  readonly messageId?: MessageId | undefined;
+  readonly text: string;
+  readonly senderThreadId?: ThreadId | undefined;
+  readonly linkedSender?: OrchestrationV2LinkedSender | undefined;
+  readonly outputSchema?: Readonly<Record<string, Schema.Json>> | undefined;
+  readonly createdBy?: OrchestrationV2Actor | undefined;
+  readonly creationSource?: OrchestrationV2CreationSource | undefined;
 }
 
-function providerThreadForRun(
-  records: {
-    readonly providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>;
-    readonly attempts: ReadonlyArray<OrchestrationV2RunAttempt>;
-  },
-  run: OrchestrationV2Run,
-): OrchestrationV2ProviderThread | undefined {
-  if (run.providerThreadId !== null) {
-    const direct = records.providerThreads.find((pt) => pt.id === run.providerThreadId);
-    if (direct !== undefined) return direct;
-  }
-  const attempt =
-    run.activeAttemptId === null
-      ? undefined
-      : records.attempts.find((candidate) => candidate.id === run.activeAttemptId);
-  if (attempt?.providerThreadId != null) {
-    return records.providerThreads.find((pt) => pt.id === attempt.providerThreadId);
-  }
-  return undefined;
-}
+export type CachePreservingForkRequest = CachePreservingForkInput & {
+  readonly forkCommandId?: CommandId | undefined;
+  readonly asSubagent?: boolean | undefined;
+  readonly attachParentThreadId?: ThreadId | undefined;
+  readonly initialMessage?: CachePreservingForkInitialMessage | undefined;
+};
 
-function providerTurnForRun(
-  records: {
-    readonly providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
-    readonly attempts: ReadonlyArray<OrchestrationV2RunAttempt>;
-  },
-  run: OrchestrationV2Run,
-): OrchestrationV2ProviderTurn | undefined {
-  if (run.activeAttemptId === null) return undefined;
-  const latest = latestProviderTurnForAttempt(records.providerTurns, run.activeAttemptId);
-  if (latest !== undefined) return latest;
-  const namedTurnId = records.attempts.find(
-    (candidate) => candidate.id === run.activeAttemptId,
-  )?.providerTurnId;
-  return namedTurnId === undefined || namedTurnId === null
-    ? undefined
-    : records.providerTurns.find((turn) => turn.id === namedTurnId);
-}
-
-function latestForkableRun(
-  runs: ReadonlyArray<OrchestrationV2Run>,
-): OrchestrationV2Run | undefined {
-  return runs
-    .filter((run) => isForkableSourceRunStatus(run.status))
-    .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-}
+export type CachePreservingForkOutcome = CachePreservingForkResult & {
+  readonly initialRunStatus?: OrchestrationV2Run["status"] | undefined;
+};
 
 function latestExecutedNonRolledBackRun(
   runs: ReadonlyArray<OrchestrationV2Run>,
@@ -315,17 +622,6 @@ function latestSteerableRun(records: {
         ),
     )
     .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-}
-
-function parentContextTokensFromTurn(turn: OrchestrationV2ProviderTurn | undefined): number | null {
-  if (turn === undefined) return null;
-  if (turn.turnTokenUsage !== undefined && turn.turnTokenUsage.inputTokens !== undefined) {
-    return turn.turnTokenUsage.inputTokens;
-  }
-  if (turn.tokenUsage !== undefined) {
-    return turn.tokenUsage.inputTokens ?? turn.tokenUsage.usedTokens;
-  }
-  return null;
 }
 
 function findPendingForkTransfer(
@@ -360,12 +656,19 @@ function isReanchorableIdleRun(input: {
   return pt?.nativeThreadRef?.strength === "strong";
 }
 
-/**
- * Pure decision function for a side chat's `message.dispatch`:
- * determines whether to pass straight through (non-side-chat, Turn 2+, verifier, Claude/Codex),
- * propagate soft CLIProxy account affinity only (idle Antigravity or mid-turn-capable Antigravity),
- * wait for a settling `waiting` parent run, or yield a busy Antigravity parent before native fork.
- */
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    typeof (error as { readonly message?: unknown }).message === "string"
+  ) {
+    return (error as { readonly message: string }).message;
+  }
+  return String(error);
+}
+
 export function evaluateSideChatCacheForkNeed(
   input: SideChatCacheForkEvaluationInput,
 ): SideChatCacheForkNeed {
@@ -570,9 +873,17 @@ export function evaluateSideChatCacheForkNeed(
 
 export interface SideChatCacheForkServiceShape {
   /**
+   * Cache-preserving fork helper shared by postbox triage/escalation, `mode: "fork"`,
+   * handoffs, reminders, and side-chats. Propagates CLIProxy account affinity and
+   * coordinates busy-thread yield-fork-continue when required by policy or driver.
+   */
+  readonly forkPreservingCache: (
+    input: CachePreservingForkRequest,
+  ) => Effect.Effect<CachePreservingForkOutcome, CachePreservingForkError>;
+
+  /**
    * Drop-in wrapper for `message.dispatch` in `ThreadManagementService.dispatch`.
-   * Intercepts only the first turn of a side chat on Antigravity; never fails `/side`
-   * if yield, re-anchor, or bind waiting encounters a timeout or error.
+   * Intercepts first-turn side chats to preserve prompt cache without failing `/side`.
    */
   readonly dispatchMessage: <E, R>(
     command: SideChatMessageDispatchCommand,
@@ -602,6 +913,9 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const forkCacheMonitor = yield* Effect.serviceOption(ForkCacheMonitor.ForkCacheMonitor);
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const workspaceProfiles = Option.getOrUndefined(
+    yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
+  );
   const yieldLocks = yield* KeyedLock.make<ThreadId>();
   let fallbackTokenSequence = 0;
 
@@ -642,17 +956,19 @@ const make = Effect.gen(function* () {
     } satisfies SideChatCacheForkConfig;
   });
 
-  const resolveDriverKind = Effect.fn("SideChatCacheForkService.resolveDriverKind")(function* (
-    providerInstanceId: ProviderInstanceId,
-    fallbackDriver: ProviderDriverKind | undefined,
-  ) {
-    if (fallbackDriver !== undefined) return fallbackDriver;
-    if (Option.isSome(providerRegistry)) {
-      const list = yield* providerRegistry.value.getProviders.pipe(Effect.orElseSucceed(() => []));
-      const found = list.find((provider) => provider.instanceId === providerInstanceId);
-      if (found !== undefined) return found.driver;
-    }
-    return null;
+  const resolveEffectiveBusyForkPolicy = Effect.fn(
+    "SideChatCacheForkService.resolveEffectiveBusyForkPolicy",
+  )(function* (overridePolicy?: Partial<BusyForkPolicy> | undefined) {
+    const settingsPolicy = Option.isSome(serverSettings)
+      ? yield* serverSettings.value.getSettings.pipe(
+          Effect.map((current) => current.busyForkPolicy),
+          Effect.orElseSucceed(() => DEFAULT_BUSY_FORK_POLICY),
+        )
+      : DEFAULT_BUSY_FORK_POLICY;
+    return resolveBusyForkPolicy(
+      resolveBusyForkPolicy(settingsPolicy, configOverride?.busyForkPolicy),
+      overridePolicy,
+    );
   });
 
   const resolvePreferredAccount = Effect.fn("SideChatCacheForkService.resolvePreferredAccount")(
@@ -664,177 +980,74 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const loadSourceState = Effect.fn("SideChatCacheForkService.loadSourceState")(function* (
-    sourceThreadId: ThreadId,
-  ) {
-    return yield* orchestrator
-      .getThreadRecords(sourceThreadId, [
-        "runs",
-        "attempts",
-        "providerThreads",
-        "providerTurns",
-        "providerSessions",
-        "messages",
-        "turnItems",
-        "runtimeRequests",
-      ])
-      .pipe(Effect.orElseSucceed(() => null));
-  });
-
-  const reanchorPendingSideChatFork = Effect.fn(
-    "SideChatCacheForkService.reanchorPendingSideChatFork",
-  )(function* (input: {
-    readonly targetThreadId: ThreadId;
-    readonly sourceThreadId: ThreadId;
-    readonly sourceRunId: RunId;
-  }) {
-    return yield* threadDispatch.withLock(
-      input.targetThreadId,
-      Effect.gen(function* () {
-        const targetRecords = yield* orchestrator.getThreadRecords(input.targetThreadId, [
-          "runs",
-          "contextTransfers",
-        ]);
-        if (
-          targetRecords.thread.deletedAt !== null ||
-          targetRecords.thread.lineage.sideChat !== true ||
-          targetRecords.runs.length > 0
-        ) {
-          return null;
-        }
-        const pendingTransfer = findPendingForkTransfer(
-          input.targetThreadId,
-          targetRecords.contextTransfers,
-        );
-        if (
-          pendingTransfer === undefined ||
-          pendingTransfer.sourceThreadId !== input.sourceThreadId
-        ) {
-          return null;
-        }
-
-        const sourceRecords = yield* orchestrator.getThreadRecords(input.sourceThreadId, [
+  const loadSourceStateOrNull = Effect.fn("SideChatCacheForkService.loadSourceStateOrNull")(
+    function* (sourceThreadId: ThreadId) {
+      return yield* orchestrator
+        .getThreadRecords(sourceThreadId, [
           "runs",
           "attempts",
           "providerThreads",
           "providerTurns",
-        ]);
-        if (sourceRecords.thread.deletedAt !== null) {
-          return null;
-        }
-        const sourceRun = sourceRecords.runs.find(
-          (candidate) => candidate.id === input.sourceRunId,
+          "providerSessions",
+          "messages",
+          "turnItems",
+          "runtimeRequests",
+        ])
+        .pipe(Effect.orElseSucceed(() => null));
+    },
+  );
+
+  const loadSourceStateOrFail = Effect.fn("SideChatCacheForkService.loadSourceStateOrFail")(
+    function* (sourceThreadId: ThreadId) {
+      const records = yield* orchestrator
+        .getThreadRecords(sourceThreadId, [
+          "runs",
+          "attempts",
+          "providerThreads",
+          "providerTurns",
+          "providerSessions",
+          "messages",
+          "turnItems",
+          "runtimeRequests",
+        ])
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new CachePreservingForkError({
+                code: "not_found",
+                sourceThreadId,
+                message: `Could not read source thread ${sourceThreadId}: ${errorMessage(cause)}`,
+                cause,
+              }),
+          ),
         );
-        if (
-          sourceRun === undefined ||
-          (sourceRun.status !== "completed" && sourceRun.status !== "waiting")
-        ) {
-          return null;
-        }
-        const sourceProviderThread = providerThreadForRun(sourceRecords, sourceRun);
-        if (sourceProviderThread?.nativeThreadRef?.strength !== "strong") {
-          return null;
-        }
-        const sourceProviderTurn = providerTurnForRun(sourceRecords, sourceRun);
-        if (
-          pendingTransfer.sourcePoint.runId === sourceRun.id &&
-          pendingTransfer.sourcePoint.providerThreadRef !== undefined &&
-          targetRecords.thread.forkedFrom?.type === "run" &&
-          targetRecords.thread.forkedFrom.runId === sourceRun.id
-        ) {
-          return {
-            sourceRunId: sourceRun.id,
-            sourcePoint: pendingTransfer.sourcePoint,
-            parentContextTokens: parentContextTokensFromTurn(sourceProviderTurn),
-          };
-        }
-        const nextSourcePoint: OrchestrationV2ContextSourcePoint = {
-          threadId: sourceRecords.thread.id,
-          runId: sourceRun.id,
-          ...(sourceRun.checkpointId === null ? {} : { checkpointId: sourceRun.checkpointId }),
-          providerThreadRef: sourceProviderThread.nativeThreadRef,
-          ...(sourceProviderTurn?.nativeTurnRef == null
-            ? {}
-            : { providerTurnRef: sourceProviderTurn.nativeTurnRef }),
-        };
-
-        const now = yield* DateTime.now;
-        const { sourceTokenUsage: _previousTokenUsage, ...transferBase } = pendingTransfer;
-        const updatedTransfer: OrchestrationV2ContextTransfer = {
-          ...transferBase,
-          sourcePoint: nextSourcePoint,
-          sourceProviderInstanceId: sourceRun.providerInstanceId,
-          ...(sourceProviderTurn?.tokenUsage === undefined
-            ? {}
-            : { sourceTokenUsage: sourceProviderTurn.tokenUsage }),
-          error: null,
-          updatedAt: now,
-        };
-        const updatedThread: OrchestrationV2AppThread = {
-          ...targetRecords.thread,
-          forkedFrom: {
-            type: "run",
-            threadId: sourceRecords.thread.id,
-            runId: sourceRun.id,
-          },
-          updatedAt: now,
-        };
-        const [transferEventId, threadEventId] = yield* Effect.all([
-          idAllocator.allocate.event({ threadId: input.targetThreadId }),
-          idAllocator.allocate.event({ threadId: input.targetThreadId }),
-        ]);
-        yield* eventSink.write({
-          events: [
-            {
-              id: transferEventId,
-              type: "context-transfer.updated",
-              threadId: input.targetThreadId,
-              providerInstanceId: sourceRun.providerInstanceId,
-              occurredAt: now,
-              payload: updatedTransfer,
-            },
-            {
-              id: threadEventId,
-              type: "thread.metadata-updated",
-              threadId: input.targetThreadId,
-              providerInstanceId: targetRecords.thread.providerInstanceId,
-              occurredAt: now,
-              payload: updatedThread,
-            },
-          ],
+      if (records.thread.deletedAt !== null) {
+        return yield* new CachePreservingForkError({
+          code: "source_deleted",
+          sourceThreadId,
+          message: `Source thread ${sourceThreadId} has been deleted.`,
         });
-        return {
-          sourceRunId: sourceRun.id,
-          sourcePoint: nextSourcePoint,
-          parentContextTokens: parentContextTokensFromTurn(sourceProviderTurn),
-        };
-      }),
-    );
-  });
+      }
+      return records;
+    },
+  );
 
-  const registerSideChatForkWithMonitor = Effect.fn(
-    "SideChatCacheForkService.registerSideChatForkWithMonitor",
-  )(function* (input: {
-    readonly forkThreadId: ThreadId;
-    readonly parentThreadId: ThreadId;
-    readonly preferredAccount: string | null;
-    readonly parentContextTokens: number | null;
-    readonly sourcePoint: OrchestrationV2ContextSourcePoint;
-    readonly driver: ProviderDriverKind | null;
-  }) {
-    if (Option.isNone(forkCacheMonitor)) return;
-    yield* forkCacheMonitor.value
-      .registerFork({
-        forkThreadId: input.forkThreadId,
-        parentThreadId: input.parentThreadId,
-        forkKind: "side_chat",
-        preferredAccount: input.preferredAccount,
-        parentContextTokens: input.parentContextTokens,
-        sourcePoint: input.sourcePoint,
-        driver: input.driver,
-      })
-      .pipe(Effect.ignore);
-  });
+  type SourceRecords = NonNullable<Effect.Success<ReturnType<typeof loadSourceStateOrNull>>>;
+
+  const registerForkWithMonitor = Effect.fn("SideChatCacheForkService.registerForkWithMonitor")(
+    function* (input: {
+      readonly forkThreadId: ThreadId;
+      readonly parentThreadId: ThreadId;
+      readonly forkKind: ForkKind;
+      readonly preferredAccount: string | null;
+      readonly parentContextTokens: number | null;
+      readonly sourcePoint: OrchestrationV2ContextSourcePoint | null;
+      readonly driver: ProviderDriverKind | null;
+    }) {
+      if (Option.isNone(forkCacheMonitor)) return;
+      yield* forkCacheMonitor.value.registerFork(input).pipe(Effect.ignore);
+    },
+  );
 
   const waitForParentRunToSettle = Effect.fn("SideChatCacheForkService.waitForParentRunToSettle")(
     function* (input: {
@@ -1062,6 +1275,7 @@ const make = Effect.gen(function* () {
       readonly yieldedRun: Pick<OrchestrationV2Run, "id" | "ordinal">;
       readonly yieldMessageId: MessageId;
       readonly baselineUserMessageIds: ReadonlySet<string>;
+      readonly tokenPrefix: "cache-fork" | "side-chat-fork";
     }): Effect.fn.Return<{
       readonly resumedMainThread: boolean;
       readonly continueSkippedReason: CachePreservingForkContinueSkipReason | null;
@@ -1086,7 +1300,7 @@ const make = Effect.gen(function* () {
       });
       if (skipReason !== null) {
         yield* Effect.logInfo(
-          "Skipping post-side-chat-fork continue on parent thread due to override/state",
+          "Skipping post-fork continue on parent thread due to override/state",
           {
             sourceThreadId: params.sourceThreadId,
             yieldedRunId: params.yieldedRun.id,
@@ -1099,8 +1313,10 @@ const make = Effect.gen(function* () {
         };
       }
 
-      const continueCommandId = CommandId.make(yield* nextToken("side-chat-fork:continue"));
-      const continueMessageId = MessageId.make(yield* nextToken("side-chat-fork:continue-msg"));
+      const continueCommandId = CommandId.make(yield* nextToken(`${params.tokenPrefix}:continue`));
+      const continueMessageId = MessageId.make(
+        yield* nextToken(`${params.tokenPrefix}:continue-msg`),
+      );
       const sendExit = yield* Effect.exit(
         orchestrator.dispatch({
           type: "message.dispatch",
@@ -1116,14 +1332,11 @@ const make = Effect.gen(function* () {
         }),
       );
       if (Exit.isFailure(sendExit)) {
-        yield* Effect.logWarning(
-          "Failed to send post-side-chat-fork continue to yielded parent thread",
-          {
-            sourceThreadId: params.sourceThreadId,
-            yieldedRunId: params.yieldedRun.id,
-            cause: sendExit.cause,
-          },
-        );
+        yield* Effect.logWarning("Failed to send post-fork continue to yielded parent thread", {
+          sourceThreadId: params.sourceThreadId,
+          yieldedRunId: params.yieldedRun.id,
+          cause: sendExit.cause,
+        });
         return {
           resumedMainThread: false,
           continueSkippedReason: "source_thread_closed",
@@ -1136,6 +1349,904 @@ const make = Effect.gen(function* () {
       };
     },
   );
+
+  // Guarantees a yielded parent is resumed (unless overridden) even on fork error or interruption.
+  const makePostYieldResumer = (params: {
+    readonly sourceThreadId: ThreadId;
+    readonly yieldedRun: Pick<OrchestrationV2Run, "id" | "ordinal">;
+    readonly yieldMessageId: MessageId;
+    readonly baselineUserMessageIds: ReadonlySet<string>;
+    readonly tokenPrefix: "cache-fork" | "side-chat-fork";
+  }) => {
+    let continueHandled = false;
+    let resumeResult: {
+      readonly resumedMainThread: boolean;
+      readonly continueSkippedReason: CachePreservingForkContinueSkipReason | null;
+    } = {
+      resumedMainThread: false,
+      continueSkippedReason: null,
+    };
+
+    const ensureResumeIfStillNeeded = Effect.uninterruptible(
+      Effect.suspend(() => {
+        if (continueHandled) return Effect.void;
+        continueHandled = true;
+        return maybeSendContinueToParent(params).pipe(
+          Effect.tap((outcome) =>
+            Effect.sync(() => {
+              resumeResult = outcome;
+            }),
+          ),
+          Effect.asVoid,
+        );
+      }),
+    );
+
+    return {
+      ensureResumeIfStillNeeded,
+      getResumeResult: () => resumeResult,
+    };
+  };
+
+  type SteerYieldOutcome =
+    | {
+        readonly kind: "waiting_settled";
+        readonly waited: {
+          readonly run: OrchestrationV2Run | null;
+          readonly timedOut: boolean;
+          readonly deleted: boolean;
+        };
+        readonly settledRun: OrchestrationV2Run;
+      }
+    | {
+        readonly kind: "became_idle";
+        readonly records: SourceRecords;
+      }
+    | { readonly kind: "source_deleted" }
+    | {
+        readonly kind: "steer_failed";
+        readonly activeRun: OrchestrationV2Run;
+        readonly cause: Cause.Cause<unknown>;
+      }
+    | {
+        readonly kind: "never_steerable";
+        readonly activeRun: OrchestrationV2Run;
+      }
+    | {
+        readonly kind: "timed_out";
+        readonly activeRun: OrchestrationV2Run;
+      }
+    | {
+        readonly kind: "interrupted";
+        readonly settledRun: OrchestrationV2Run;
+      }
+    | {
+        readonly kind: "failed_status";
+        readonly settledRun: OrchestrationV2Run;
+      }
+    | {
+        readonly kind: "yielded";
+        readonly settledRun: OrchestrationV2Run;
+        readonly yieldMessageId: MessageId;
+        readonly baselineUserMessageIds: ReadonlySet<string>;
+      };
+
+  const steerParentAndWaitForYield = Effect.fn(
+    "SideChatCacheForkService.steerParentAndWaitForYield",
+  )(function* (params: {
+    readonly sourceThreadId: ThreadId;
+    readonly initialRecords: SourceRecords | null;
+    readonly initialActiveRun: OrchestrationV2Run;
+    readonly tokenPrefix: "cache-fork" | "side-chat-fork";
+    readonly yieldTimeoutMs: number;
+    readonly steerRetryDelayMs: number;
+    readonly maxSteerStartRetries: number;
+    readonly acceptWaitingOnYield: boolean;
+  }): Effect.fn.Return<SteerYieldOutcome> {
+    const baselineUserMessageIds = new Set<string>(
+      (params.initialRecords?.messages ?? [])
+        .filter((message) => message.role === "user")
+        .map((message) => message.id),
+    );
+
+    const waitForSettlingRun = Effect.fn("SideChatCacheForkService.waitForSettlingRun")(function* (
+      waitingRun: OrchestrationV2Run,
+    ): Effect.fn.Return<SteerYieldOutcome> {
+      const waitAfterSequence = yield* orchestrator
+        .getThreadEventSequence(params.sourceThreadId)
+        .pipe(Effect.orElseSucceed(() => 0));
+      const waited = yield* waitForParentRunToSettle({
+        sourceThreadId: params.sourceThreadId,
+        runId: waitingRun.id,
+        afterSequence: waitAfterSequence,
+        timeoutMs: params.yieldTimeoutMs,
+        acceptWaiting: false,
+      });
+      return {
+        kind: "waiting_settled" as const,
+        waited,
+        settledRun: waited.run ?? waitingRun,
+      };
+    });
+
+    if (params.initialActiveRun.status === "waiting") {
+      return yield* waitForSettlingRun(params.initialActiveRun);
+    }
+
+    const yieldCommandId = CommandId.make(yield* nextToken(`${params.tokenPrefix}:yield`));
+    const yieldMessageId = MessageId.make(yield* nextToken(`${params.tokenPrefix}:yield-msg`));
+
+    let steerSent = false;
+    let yieldedTargetRun: OrchestrationV2Run = params.initialActiveRun;
+    let yieldAfterSequence = 0;
+
+    for (let attempt = 0; attempt <= params.maxSteerStartRetries; attempt += 1) {
+      const currentSource =
+        attempt === 0 && params.initialRecords !== null
+          ? params.initialRecords
+          : yield* loadSourceStateOrNull(params.sourceThreadId);
+      if (currentSource === null || currentSource.thread.deletedAt !== null) {
+        return { kind: "source_deleted" as const };
+      }
+
+      const currentActive = currentSource.runs.findLast(isActiveRun);
+      if (currentActive === undefined) {
+        return { kind: "became_idle" as const, records: currentSource };
+      }
+      if (currentActive.status === "waiting") {
+        return yield* waitForSettlingRun(currentActive);
+      }
+
+      const steerable = latestSteerableRun(currentSource);
+      if (steerable !== undefined) {
+        const afterSequence = yield* orchestrator
+          .getThreadEventSequence(params.sourceThreadId)
+          .pipe(Effect.orElseSucceed(() => 0));
+        const steerCommandId = CommandId.make(
+          attempt === 0 ? yieldCommandId : `${yieldCommandId}:retry-${attempt}`,
+        );
+        const steerExit = yield* Effect.exit(
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: steerCommandId,
+            threadId: params.sourceThreadId,
+            messageId: yieldMessageId,
+            text: YIELD_TO_FORK_PROMPT,
+            attachments: [],
+            modelSelection: steerable.modelSelection,
+            dispatchMode: {
+              type: "steer_active",
+              targetRunId: steerable.id,
+            },
+            createdBy: "system",
+            creationSource: "server",
+          }),
+        );
+        if (Exit.isSuccess(steerExit)) {
+          const createdYieldRun = steerExit.value.storedEvents.find(
+            (stored) => stored.event.type === "run.created",
+          );
+          yieldedTargetRun =
+            createdYieldRun?.event.type === "run.created"
+              ? createdYieldRun.event.payload
+              : steerable;
+          yieldAfterSequence = afterSequence;
+          steerSent = true;
+          break;
+        }
+        if (Cause.hasInterruptsOnly(steerExit.cause)) {
+          return yield* Effect.interrupt;
+        }
+        const rechecked = yield* loadSourceStateOrNull(params.sourceThreadId);
+        if (rechecked === null || rechecked.thread.deletedAt !== null) {
+          return { kind: "source_deleted" as const };
+        }
+        const recheckedActive = rechecked.runs.findLast(isActiveRun);
+        if (recheckedActive === undefined) {
+          return { kind: "became_idle" as const, records: rechecked };
+        }
+        if (recheckedActive.status === "waiting") {
+          return yield* waitForSettlingRun(recheckedActive);
+        }
+        return {
+          kind: "steer_failed" as const,
+          activeRun: steerable,
+          cause: steerExit.cause,
+        };
+      }
+
+      if (attempt < params.maxSteerStartRetries) {
+        yield* Effect.sleep(Duration.millis(params.steerRetryDelayMs));
+      }
+    }
+
+    if (!steerSent) {
+      return { kind: "never_steerable" as const, activeRun: params.initialActiveRun };
+    }
+
+    const waited = yield* waitForParentRunToSettle({
+      sourceThreadId: params.sourceThreadId,
+      runId: yieldedTargetRun.id,
+      afterSequence: yieldAfterSequence,
+      timeoutMs: params.yieldTimeoutMs,
+      acceptWaiting: params.acceptWaitingOnYield,
+    });
+    if (waited.timedOut) {
+      return { kind: "timed_out" as const, activeRun: yieldedTargetRun };
+    }
+    if (waited.deleted) {
+      return { kind: "source_deleted" as const };
+    }
+
+    const settledRun = waited.run ?? yieldedTargetRun;
+    if (settledRun.status === "interrupted" || settledRun.status === "cancelled") {
+      return { kind: "interrupted" as const, settledRun };
+    }
+    if (settledRun.status !== "completed" && settledRun.status !== "waiting") {
+      return { kind: "failed_status" as const, settledRun };
+    }
+
+    return {
+      kind: "yielded" as const,
+      settledRun,
+      yieldMessageId,
+      baselineUserMessageIds,
+    };
+  });
+
+  const executeForkAndOptionalStart = Effect.fn(
+    "SideChatCacheForkService.executeForkAndOptionalStart",
+  )(function* (params: {
+    readonly input: CachePreservingForkRequest;
+    readonly sourceThread: OrchestrationV2AppThread;
+    readonly targetThreadId: ThreadId;
+    readonly forkKind: ForkKind;
+    readonly driver: ProviderDriverKind | null;
+    readonly preferredAccount: string | null;
+    readonly sourcePoint: OrchestrationV2ThreadForkSourcePoint;
+    readonly parentContextTokens: number | null;
+    readonly canonicalSourcePoint: OrchestrationV2ContextSourcePoint | null;
+  }) {
+    const { input, sourceThread, targetThreadId, preferredAccount } = params;
+    const forkCommandId =
+      input.forkCommandId ?? CommandId.make(yield* nextToken("cache-fork:fork"));
+    const createdBy: OrchestrationV2Actor = input.createdBy ?? "system";
+    const creationSource: OrchestrationV2CreationSource = input.creationSource ?? "server";
+
+    // Propagate soft CLIProxy preferred-account affinity BEFORE dispatching `thread.fork`
+    // and any initial turn so the fork's ACP process starts with the same account hint.
+    if (preferredAccount !== null) {
+      pinStore.pinThreadAccount(targetThreadId, preferredAccount);
+    }
+
+    const rollbackPin = Effect.sync(() => {
+      if (preferredAccount !== null) {
+        clearThreadAccountPin(pinStore, targetThreadId);
+      }
+    });
+
+    const forkDispatchEffect = orchestrator.dispatch({
+      type: "thread.fork",
+      commandId: forkCommandId,
+      sourceThreadId: input.threadId,
+      targetThreadId,
+      sourcePoint: params.sourcePoint,
+      ...(input.title === undefined ? {} : { title: input.title }),
+      ...(input.sideChat === undefined ? {} : { sideChat: input.sideChat }),
+      ...(input.asSubagent === undefined ? {} : { asSubagent: input.asSubagent }),
+      createdBy,
+      creationSource,
+    });
+
+    const forkDispatchExit = yield* Effect.exit(
+      input.attachParentThreadId === undefined
+        ? forkDispatchEffect
+        : forkDispatchEffect.pipe(
+            Effect.provideService(ForkAttachParentOverride, input.attachParentThreadId),
+          ),
+    );
+
+    if (Exit.isFailure(forkDispatchExit)) {
+      yield* rollbackPin;
+      if (Cause.hasInterruptsOnly(forkDispatchExit.cause)) {
+        return yield* Effect.interrupt;
+      }
+      return yield* new CachePreservingForkError({
+        code: "fork_failed",
+        sourceThreadId: input.threadId,
+        targetThreadId,
+        message: `Failed to fork thread ${input.threadId}: ${errorMessage(Cause.squash(forkDispatchExit.cause))}`,
+        cause: forkDispatchExit.cause,
+      });
+    }
+
+    const forkDispatch = forkDispatchExit.value;
+    if (workspaceProfiles !== undefined && input.sideChat !== true && input.asSubagent !== true) {
+      yield* workspaceProfiles
+        .inheritThreadWorkspaces({
+          sourceThreadId: input.threadId,
+          targetThreadId,
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning(
+                  "Failed to inherit workspace affinity onto cache-preserving fork",
+                  {
+                    sourceThreadId: input.threadId,
+                    targetThreadId,
+                    cause,
+                  },
+                ),
+          ),
+        );
+    }
+    const transferEvent = forkDispatch.storedEvents.find(
+      (stored) => stored.event.type === "context-transfer.created",
+    );
+    const transferId =
+      transferEvent?.event.type === "context-transfer.created"
+        ? transferEvent.event.payload.id
+        : ContextTransferId.make(`${forkCommandId}:transfer`);
+    const transferSourcePoint =
+      transferEvent?.event.type === "context-transfer.created"
+        ? transferEvent.event.payload.sourcePoint
+        : params.canonicalSourcePoint;
+
+    yield* registerForkWithMonitor({
+      forkThreadId: targetThreadId,
+      parentThreadId: input.threadId,
+      forkKind: params.forkKind,
+      preferredAccount,
+      parentContextTokens: params.parentContextTokens,
+      sourcePoint: transferSourcePoint,
+      driver: params.driver,
+    });
+
+    if (input.modelSelection !== undefined) {
+      const modelCommandId = CommandId.make(yield* nextToken("cache-fork:model"));
+      const commandType = modelSelectionCommandType(
+        sourceThread.providerInstanceId,
+        input.modelSelection,
+      );
+      yield* orchestrator
+        .dispatch({
+          type: commandType,
+          commandId: modelCommandId,
+          threadId: targetThreadId,
+          modelSelection: input.modelSelection,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new CachePreservingForkError({
+                code: "fork_failed",
+                sourceThreadId: input.threadId,
+                targetThreadId,
+                message: `Could not apply model selection on forked thread ${targetThreadId}: ${errorMessage(cause)}`,
+                cause,
+              }),
+          ),
+        );
+    }
+
+    let initialRunId: RunId | null = null;
+    let initialRunStatus: OrchestrationV2Run["status"] | undefined;
+    const initialMsg: CachePreservingForkInitialMessage | undefined =
+      input.initialMessage !== undefined
+        ? input.initialMessage
+        : input.initialPrompt !== undefined && input.initialPrompt.trim().length > 0
+          ? { text: input.initialPrompt }
+          : undefined;
+    if (initialMsg !== undefined && initialMsg.text.trim().length > 0) {
+      const promptCommandId =
+        initialMsg.commandId ?? CommandId.make(yield* nextToken("cache-fork:start"));
+      const promptMessageId =
+        initialMsg.messageId ?? MessageId.make(yield* nextToken("cache-fork:start-msg"));
+      // Dispatch directly to OrchestratorV2 so this never re-enters side-chat interception.
+      const sent = yield* orchestrator
+        .dispatch({
+          type: "message.dispatch",
+          commandId: promptCommandId,
+          threadId: targetThreadId,
+          messageId: promptMessageId,
+          ...(initialMsg.senderThreadId === undefined
+            ? {}
+            : { senderThreadId: initialMsg.senderThreadId }),
+          ...(initialMsg.linkedSender === undefined
+            ? {}
+            : { linkedSender: initialMsg.linkedSender }),
+          text: initialMsg.text,
+          attachments: [],
+          ...(initialMsg.outputSchema === undefined
+            ? {}
+            : { outputSchema: initialMsg.outputSchema }),
+          dispatchMode: { type: "queue_after_active" },
+          explicitQueue: true,
+          createdBy: initialMsg.createdBy ?? createdBy,
+          creationSource: initialMsg.creationSource ?? creationSource,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new CachePreservingForkError({
+                code: "fork_failed",
+                sourceThreadId: input.threadId,
+                targetThreadId,
+                message: `Could not dispatch initial prompt on forked thread ${targetThreadId}: ${errorMessage(cause)}`,
+                cause,
+              }),
+          ),
+        );
+      const createdRun = sent.storedEvents.find((stored) => stored.event.type === "run.created");
+      if (createdRun?.event.type === "run.created") {
+        initialRunId = createdRun.event.payload.id;
+        initialRunStatus = createdRun.event.payload.status;
+      } else {
+        const targetProjection = yield* orchestrator
+          .getThreadRecords(targetThreadId, ["runs", "messages"], {
+            messageIds: [promptMessageId],
+            runForMessageId: promptMessageId,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        const msg = targetProjection?.messages.find((m) => m.id === promptMessageId);
+        const run =
+          msg?.runId == null
+            ? targetProjection?.runs.at(-1)
+            : targetProjection?.runs.find((candidate) => candidate.id === msg.runId);
+        initialRunId = run?.id ?? null;
+        initialRunStatus = run?.status;
+      }
+    }
+
+    return {
+      transferId,
+      initialRunId,
+      initialRunStatus,
+    };
+  });
+
+  const forkPreservingCache: SideChatCacheForkServiceShape["forkPreservingCache"] = Effect.fn(
+    "SideChatCacheForkService.forkPreservingCache",
+  )(function* (input) {
+    const forkKind: ForkKind = input.forkKind ?? (input.sideChat ? "side_chat" : "fork");
+    const targetThreadId =
+      input.targetThreadId ?? ThreadId.make(yield* nextToken(`fork:${forkKind}`));
+
+    return yield* yieldLocks.withLock(
+      input.threadId,
+      Effect.gen(function* () {
+        const config = yield* resolveConfig();
+        const records = yield* loadSourceStateOrFail(input.threadId);
+        const sourceThread = records.thread;
+        const activeProviderThread =
+          records.providerThreads.find(
+            (candidate) => candidate.id === sourceThread.activeProviderThreadId,
+          ) ?? records.providerThreads.at(-1);
+        const driver = yield* resolveDriverKind(
+          providerRegistry,
+          sourceThread.providerInstanceId,
+          activeProviderThread?.driver,
+        );
+        const activeRun = records.runs.findLast(isActiveRun);
+        const latestDone = latestForkableRun(records.runs);
+        const latestDoneTurn =
+          latestDone === undefined ? undefined : providerTurnForRun(records, latestDone);
+
+        const defaultIdleSourcePoint = (
+          run: OrchestrationV2Run | undefined,
+        ): OrchestrationV2ThreadForkSourcePoint =>
+          input.sourcePoint ??
+          (run !== undefined && run.checkpointId === null
+            ? { type: "run", runId: run.id }
+            : { type: "latest_stable" });
+
+        const finishDirect = Effect.fn("SideChatCacheForkService.finishDirect")(function* (opts: {
+          readonly sourceRecords: SourceRecords;
+          readonly sourcePoint: OrchestrationV2ThreadForkSourcePoint;
+          readonly canonicalRun: OrchestrationV2Run | undefined;
+          readonly strategy: CachePreservingForkStrategy;
+          readonly sourceWasBusy: boolean;
+          readonly continueSkippedReason?: CachePreservingForkContinueSkipReason | undefined;
+        }) {
+          const preferredAccount = yield* resolvePreferredAccount(input.threadId);
+          const canonicalTurn =
+            opts.canonicalRun === undefined
+              ? undefined
+              : providerTurnForRun(opts.sourceRecords, opts.canonicalRun);
+          const forkResult = yield* executeForkAndOptionalStart({
+            input,
+            sourceThread: opts.sourceRecords.thread,
+            targetThreadId,
+            forkKind,
+            driver,
+            preferredAccount,
+            sourcePoint: opts.sourcePoint,
+            parentContextTokens: parentContextTokensFromTurn(canonicalTurn),
+            canonicalSourcePoint:
+              opts.canonicalRun === undefined
+                ? { threadId: input.threadId }
+                : { threadId: input.threadId, runId: opts.canonicalRun.id },
+          });
+          return {
+            sourceThreadId: input.threadId,
+            targetThreadId,
+            transferId: forkResult.transferId,
+            forkKind,
+            driver,
+            strategy: opts.strategy,
+            sourceWasBusy: opts.sourceWasBusy,
+            preferredAccount,
+            yieldedRunId: null,
+            resumedMainThread: false,
+            continueSkippedReason: opts.continueSkippedReason ?? ("not_yielded" as const),
+            initialRunId: forkResult.initialRunId,
+            ...(forkResult.initialRunStatus === undefined
+              ? {}
+              : { initialRunStatus: forkResult.initialRunStatus }),
+          } satisfies CachePreservingForkOutcome;
+        });
+
+        if (activeRun === undefined) {
+          return yield* finishDirect({
+            sourceRecords: records,
+            sourcePoint: defaultIdleSourcePoint(latestDone),
+            canonicalRun: latestDone,
+            strategy: "idle_direct",
+            sourceWasBusy: false,
+          });
+        }
+
+        const effectivePolicy = yield* resolveEffectiveBusyForkPolicy(input.busyForkPolicy);
+        const activeSession = records.providerSessions.find(
+          (session) =>
+            session.id === activeProviderThread?.providerSessionId &&
+            session.providerInstanceId === sourceThread.providerInstanceId,
+        );
+        const canForkWhileSourceRunning = resolveCanForkWhileSourceRunning({
+          driver,
+          capabilities: activeSession?.capabilities,
+          hasNativeTurnBoundary: latestDoneTurn?.nativeTurnRef != null,
+          hasForkableSourceRun: latestDone !== undefined,
+        });
+        const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        const activeTurnAgeMs = computeActiveTurnAgeMs(activeRun, nowMs);
+        const estimatedNewTokens = estimateActiveTurnNewTokens(records, activeRun);
+        const route = decideBusyForkExecutionRoute({
+          providerDriver: driver,
+          canForkWhileSourceRunning,
+          sourceBusy: true,
+          strategy: input.busyForkStrategy ?? effectivePolicy.defaultStrategy,
+          policy: effectivePolicy,
+          activeTurnAgeMs,
+          estimatedNewTokens,
+          allowPortableFallback: input.allowPortableFallback,
+        });
+
+        if (route !== "yield_then_fork") {
+          return yield* finishDirect({
+            sourceRecords: records,
+            sourcePoint:
+              input.sourcePoint ??
+              (latestDone !== undefined
+                ? { type: "run", runId: latestDone.id }
+                : { type: "latest_stable" }),
+            canonicalRun: latestDone,
+            strategy:
+              route === "direct_busy_portable_fallback"
+                ? "busy_portable_fallback"
+                : "busy_native_direct",
+            sourceWasBusy: true,
+          });
+        }
+
+        const driverLabel = driver ?? "thread";
+        const yieldTimeoutMs =
+          input.yieldTimeoutMs ?? configOverride?.yieldTimeoutMs ?? DEFAULT_BUSY_YIELD_TIMEOUT_MS;
+        const yieldOutcome = yield* steerParentAndWaitForYield({
+          sourceThreadId: input.threadId,
+          initialRecords: records,
+          initialActiveRun: activeRun,
+          tokenPrefix: "cache-fork",
+          yieldTimeoutMs,
+          steerRetryDelayMs: config.steerRetryDelayMs,
+          maxSteerStartRetries: config.maxSteerStartRetries,
+          acceptWaitingOnYield: true,
+        });
+
+        switch (yieldOutcome.kind) {
+          case "waiting_settled": {
+            if (yieldOutcome.waited.timedOut) {
+              return yield* new CachePreservingForkError({
+                code: "yield_timeout",
+                sourceThreadId: input.threadId,
+                targetThreadId,
+                message: `Timed out after ${yieldTimeoutMs}ms waiting for ${driverLabel} run ${yieldOutcome.settledRun.id} to settle before fork.`,
+              });
+            }
+            if (yieldOutcome.waited.deleted) {
+              return yield* new CachePreservingForkError({
+                code: "source_deleted",
+                sourceThreadId: input.threadId,
+                targetThreadId,
+                message: `Source thread ${input.threadId} has been deleted.`,
+              });
+            }
+            const settledRecords = yield* loadSourceStateOrFail(input.threadId);
+            return yield* finishDirect({
+              sourceRecords: settledRecords,
+              sourcePoint: input.sourcePoint ?? { type: "run", runId: yieldOutcome.settledRun.id },
+              canonicalRun: yieldOutcome.settledRun,
+              strategy: "idle_direct",
+              sourceWasBusy: false,
+            });
+          }
+          case "became_idle": {
+            const latestAfterIdle = latestForkableRun(yieldOutcome.records.runs);
+            return yield* finishDirect({
+              sourceRecords: yieldOutcome.records,
+              sourcePoint: defaultIdleSourcePoint(latestAfterIdle),
+              canonicalRun: latestAfterIdle,
+              strategy: "idle_direct",
+              sourceWasBusy: false,
+            });
+          }
+          case "source_deleted":
+            return yield* new CachePreservingForkError({
+              code: "source_deleted",
+              sourceThreadId: input.threadId,
+              targetThreadId,
+              message: `Source thread ${input.threadId} has been deleted.`,
+            });
+          case "steer_failed":
+            return yield* new CachePreservingForkError({
+              code: "yield_failed",
+              sourceThreadId: input.threadId,
+              targetThreadId,
+              message: `Could not steer busy ${driverLabel} thread ${input.threadId} to yield: ${errorMessage(Cause.squash(yieldOutcome.cause))}`,
+              cause: yieldOutcome.cause,
+            });
+          case "never_steerable":
+            return yield* new CachePreservingForkError({
+              code: "yield_timeout",
+              sourceThreadId: input.threadId,
+              targetThreadId,
+              message: `Busy ${driverLabel} run ${yieldOutcome.activeRun.id} never became steerable before yield retry limit.`,
+            });
+          case "timed_out": {
+            yield* Effect.logWarning("Timed out waiting for active turn to yield for fork", {
+              sourceThreadId: input.threadId,
+              driver,
+              activeRunId: yieldOutcome.activeRun.id,
+              yieldTimeoutMs,
+              fallbackOnYieldTimeout: input.fallbackOnYieldTimeout === true,
+            });
+            if (input.fallbackOnYieldTimeout === true) {
+              const latestRecords = yield* loadSourceStateOrFail(input.threadId);
+              const fallbackSourceRun = latestForkableRun(latestRecords.runs);
+              return yield* finishDirect({
+                sourceRecords: latestRecords,
+                sourcePoint:
+                  input.sourcePoint ??
+                  (fallbackSourceRun === undefined
+                    ? { type: "latest_stable" }
+                    : { type: "run", runId: fallbackSourceRun.id }),
+                canonicalRun: fallbackSourceRun,
+                strategy: yieldResultStrategy(driver, "timeout_fallback"),
+                sourceWasBusy: true,
+                continueSkippedReason: "yield_not_completed",
+              });
+            }
+            return yield* new CachePreservingForkError({
+              code: "yield_timeout",
+              sourceThreadId: input.threadId,
+              targetThreadId,
+              message: `Timed out after ${yieldTimeoutMs}ms waiting for ${driverLabel} thread ${input.threadId} (run ${yieldOutcome.activeRun.id}) to yield before fork.`,
+            });
+          }
+          case "interrupted":
+            return yield* new CachePreservingForkError({
+              code: "yield_interrupted",
+              sourceThreadId: input.threadId,
+              targetThreadId,
+              message: `${driverLabel} run ${yieldOutcome.settledRun.id} was ${yieldOutcome.settledRun.status} while yielding for fork; aborting fork and skipping continue.`,
+            });
+          case "failed_status":
+            return yield* new CachePreservingForkError({
+              code: "yield_failed",
+              sourceThreadId: input.threadId,
+              targetThreadId,
+              message: `${driverLabel} run ${yieldOutcome.settledRun.id} ended with status "${yieldOutcome.settledRun.status}" while yielding for fork; skipping continue.`,
+            });
+          case "yielded": {
+            const { settledRun, yieldMessageId, baselineUserMessageIds } = yieldOutcome;
+            const resumer = makePostYieldResumer({
+              sourceThreadId: input.threadId,
+              yieldedRun: settledRun,
+              yieldMessageId,
+              baselineUserMessageIds,
+              tokenPrefix: "cache-fork",
+            });
+
+            return yield* Effect.gen(function* () {
+              const preferredAccount = yield* resolvePreferredAccount(input.threadId);
+              const settledRecords = yield* loadSourceStateOrFail(input.threadId);
+              const settledTurn = providerTurnForRun(settledRecords, settledRun);
+
+              // Fork before resuming parent so `sourceBusy` stays false at the idle turn boundary.
+              const forkResult = yield* executeForkAndOptionalStart({
+                input,
+                sourceThread: settledRecords.thread,
+                targetThreadId,
+                forkKind,
+                driver,
+                preferredAccount,
+                sourcePoint: input.sourcePoint ?? { type: "run", runId: settledRun.id },
+                parentContextTokens: parentContextTokensFromTurn(settledTurn),
+                canonicalSourcePoint: { threadId: input.threadId, runId: settledRun.id },
+              });
+
+              yield* resumer.ensureResumeIfStillNeeded;
+              const resumeResult = resumer.getResumeResult();
+
+              return {
+                sourceThreadId: input.threadId,
+                targetThreadId,
+                transferId: forkResult.transferId,
+                forkKind,
+                driver,
+                strategy: yieldResultStrategy(
+                  driver,
+                  resumeResult.resumedMainThread ? "continue" : "override",
+                ),
+                sourceWasBusy: true,
+                preferredAccount,
+                yieldedRunId: settledRun.id,
+                resumedMainThread: resumeResult.resumedMainThread,
+                continueSkippedReason: resumeResult.continueSkippedReason,
+                initialRunId: forkResult.initialRunId,
+                ...(forkResult.initialRunStatus === undefined
+                  ? {}
+                  : { initialRunStatus: forkResult.initialRunStatus }),
+              };
+            }).pipe(Effect.ensuring(resumer.ensureResumeIfStillNeeded));
+          }
+        }
+      }),
+    );
+  });
+
+  const reanchorPendingSideChatFork = Effect.fn(
+    "SideChatCacheForkService.reanchorPendingSideChatFork",
+  )(function* (input: {
+    readonly targetThreadId: ThreadId;
+    readonly sourceThreadId: ThreadId;
+    readonly sourceRunId: RunId;
+  }) {
+    return yield* threadDispatch.withLock(
+      input.targetThreadId,
+      Effect.gen(function* () {
+        const targetRecords = yield* orchestrator.getThreadRecords(input.targetThreadId, [
+          "runs",
+          "contextTransfers",
+        ]);
+        if (
+          targetRecords.thread.deletedAt !== null ||
+          targetRecords.thread.lineage.sideChat !== true ||
+          targetRecords.runs.length > 0
+        ) {
+          return null;
+        }
+        const pendingTransfer = findPendingForkTransfer(
+          input.targetThreadId,
+          targetRecords.contextTransfers,
+        );
+        if (
+          pendingTransfer === undefined ||
+          pendingTransfer.sourceThreadId !== input.sourceThreadId
+        ) {
+          return null;
+        }
+
+        const sourceRecords = yield* orchestrator.getThreadRecords(input.sourceThreadId, [
+          "runs",
+          "attempts",
+          "providerThreads",
+          "providerTurns",
+        ]);
+        if (sourceRecords.thread.deletedAt !== null) {
+          return null;
+        }
+        const sourceRun = sourceRecords.runs.find(
+          (candidate) => candidate.id === input.sourceRunId,
+        );
+        if (
+          sourceRun === undefined ||
+          (sourceRun.status !== "completed" && sourceRun.status !== "waiting")
+        ) {
+          return null;
+        }
+        const sourceProviderThread = providerThreadForRun(sourceRecords, sourceRun);
+        if (sourceProviderThread?.nativeThreadRef?.strength !== "strong") {
+          return null;
+        }
+        const sourceProviderTurn = providerTurnForRun(sourceRecords, sourceRun);
+        if (
+          pendingTransfer.sourcePoint.runId === sourceRun.id &&
+          pendingTransfer.sourcePoint.providerThreadRef !== undefined &&
+          targetRecords.thread.forkedFrom?.type === "run" &&
+          targetRecords.thread.forkedFrom.runId === sourceRun.id
+        ) {
+          return {
+            sourceRunId: sourceRun.id,
+            sourcePoint: pendingTransfer.sourcePoint,
+            parentContextTokens: parentContextTokensFromTurn(sourceProviderTurn),
+          };
+        }
+        const nextSourcePoint: OrchestrationV2ContextSourcePoint = {
+          threadId: sourceRecords.thread.id,
+          runId: sourceRun.id,
+          ...(sourceRun.checkpointId === null ? {} : { checkpointId: sourceRun.checkpointId }),
+          providerThreadRef: sourceProviderThread.nativeThreadRef,
+          ...(sourceProviderTurn?.nativeTurnRef == null
+            ? {}
+            : { providerTurnRef: sourceProviderTurn.nativeTurnRef }),
+        };
+
+        const now = yield* DateTime.now;
+        const { sourceTokenUsage: _previousTokenUsage, ...transferBase } = pendingTransfer;
+        const updatedTransfer: OrchestrationV2ContextTransfer = {
+          ...transferBase,
+          sourcePoint: nextSourcePoint,
+          sourceProviderInstanceId: sourceRun.providerInstanceId,
+          ...(sourceProviderTurn?.tokenUsage === undefined
+            ? {}
+            : { sourceTokenUsage: sourceProviderTurn.tokenUsage }),
+          error: null,
+          updatedAt: now,
+        };
+        const updatedThread: OrchestrationV2AppThread = {
+          ...targetRecords.thread,
+          forkedFrom: {
+            type: "run",
+            threadId: sourceRecords.thread.id,
+            runId: sourceRun.id,
+          },
+          updatedAt: now,
+        };
+        const [transferEventId, threadEventId] = yield* Effect.all([
+          idAllocator.allocate.event({ threadId: input.targetThreadId }),
+          idAllocator.allocate.event({ threadId: input.targetThreadId }),
+        ]);
+        yield* eventSink.write({
+          events: [
+            {
+              id: transferEventId,
+              type: "context-transfer.updated",
+              threadId: input.targetThreadId,
+              providerInstanceId: sourceRun.providerInstanceId,
+              occurredAt: now,
+              payload: updatedTransfer,
+            },
+            {
+              id: threadEventId,
+              type: "thread.metadata-updated",
+              threadId: input.targetThreadId,
+              providerInstanceId: targetRecords.thread.providerInstanceId,
+              occurredAt: now,
+              payload: updatedThread,
+            },
+          ],
+        });
+        return {
+          sourceRunId: sourceRun.id,
+          sourcePoint: nextSourcePoint,
+          parentContextTokens: parentContextTokensFromTurn(sourceProviderTurn),
+        };
+      }),
+    );
+  });
 
   const applySoftAffinityAndDispatch = Effect.fn(
     "SideChatCacheForkService.applySoftAffinityAndDispatch",
@@ -1157,8 +2268,7 @@ const make = Effect.gen(function* () {
 
     const rollbackPin = Effect.sync(() => {
       if (pinnedByUs) {
-        pinStore.clearPinnedAccount(params.targetThreadId);
-        pinStore.forgetThread(params.targetThreadId);
+        clearThreadAccountPin(pinStore, params.targetThreadId);
       }
     });
 
@@ -1196,9 +2306,10 @@ const make = Effect.gen(function* () {
       }
     }
 
-    yield* registerSideChatForkWithMonitor({
+    yield* registerForkWithMonitor({
       forkThreadId: params.targetThreadId,
       parentThreadId: params.sourceThreadId,
+      forkKind: "side_chat",
       preferredAccount,
       parentContextTokens,
       sourcePoint: effectiveSourcePoint,
@@ -1261,7 +2372,9 @@ const make = Effect.gen(function* () {
       targetRecords.contextTransfers,
     );
     const sourceRecords =
-      pendingTransfer === undefined ? null : yield* loadSourceState(pendingTransfer.sourceThreadId);
+      pendingTransfer === undefined
+        ? null
+        : yield* loadSourceStateOrNull(pendingTransfer.sourceThreadId);
     const activeProviderThread =
       sourceRecords === null
         ? undefined
@@ -1272,20 +2385,12 @@ const make = Effect.gen(function* () {
       sourceRecords === null
         ? null
         : yield* resolveDriverKind(
+            providerRegistry,
             sourceRecords.thread.providerInstanceId,
             activeProviderThread?.driver,
           );
 
-    const settingsPolicy = Option.isSome(serverSettings)
-      ? yield* serverSettings.value.getSettings.pipe(
-          Effect.map((current) => current.busyForkPolicy),
-          Effect.orElseSucceed(() => DEFAULT_BUSY_FORK_POLICY),
-        )
-      : DEFAULT_BUSY_FORK_POLICY;
-    const effectiveBusyForkPolicy = resolveBusyForkPolicy(
-      settingsPolicy,
-      configOverride?.busyForkPolicy,
-    );
+    const effectiveBusyForkPolicy = yield* resolveEffectiveBusyForkPolicy();
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
 
     const need = evaluateSideChatCacheForkNeed({
@@ -1313,94 +2418,60 @@ const make = Effect.gen(function* () {
     return { need, sourceRecords };
   });
 
+  const passthroughOutcome = (
+    dispatch: Orchestrator.OrchestratorV2DispatchResult,
+    skipReason: SideChatCacheForkSkipReason,
+    sourceThreadId: ThreadId | null = null,
+  ): SideChatCacheForkDispatchOutcome => ({
+    dispatch,
+    strategy: "passthrough",
+    skipReason,
+    sourceThreadId,
+    preferredAccount: null,
+    reanchoredSourceRunId: null,
+    yieldedRunId: null,
+    waitedForNativeBind: false,
+    nativeBindTimedOut: false,
+    resumedMainThread: false,
+    continueSkippedReason: null,
+  });
+
   const dispatchMessageWithOutcome: SideChatCacheForkServiceShape["dispatchMessageWithOutcome"] =
     Effect.fn("SideChatCacheForkService.dispatchMessageWithOutcome")(function* <E, R>(
       command: SideChatMessageDispatchCommand,
       dispatchInner: () => Effect.Effect<Orchestrator.OrchestratorV2DispatchResult, E, R>,
     ): Effect.fn.Return<SideChatCacheForkDispatchOutcome, E, R> {
-      // Fast-path non-side-chat, verifier, and already-handled cache-preserving fork messages.
-      if (command.threadId.startsWith("t3-verifier:") || (yield* BypassSideChatCacheFork)) {
-        return {
-          dispatch: yield* dispatchInner(),
-          strategy: "passthrough" as const,
-          skipReason: command.threadId.startsWith("t3-verifier:")
-            ? ("verifier_thread" as const)
-            : ("already_started" as const),
-          sourceThreadId: null,
-          preferredAccount: null,
-          reanchoredSourceRunId: null,
-          yieldedRunId: null,
-          waitedForNativeBind: false,
-          nativeBindTimedOut: false,
-          resumedMainThread: false,
-          continueSkippedReason: null,
-        };
+      if (command.threadId.startsWith("t3-verifier:")) {
+        return passthroughOutcome(yield* dispatchInner(), "verifier_thread");
       }
 
       const threadHead = yield* orchestrator
         .getThreadRecords(command.threadId, [])
         .pipe(Effect.orElseSucceed(() => null));
       if (threadHead === null || threadHead.thread.lineage.sideChat !== true) {
-        return {
-          dispatch: yield* dispatchInner(),
-          strategy: "passthrough" as const,
-          skipReason: "not_side_chat" as const,
-          sourceThreadId: null,
-          preferredAccount: null,
-          reanchoredSourceRunId: null,
-          yieldedRunId: null,
-          waitedForNativeBind: false,
-          nativeBindTimedOut: false,
-          resumedMainThread: false,
-          continueSkippedReason: null,
-        };
+        return passthroughOutcome(yield* dispatchInner(), "not_side_chat");
       }
 
       const initialEval = yield* evaluateForCommand(command);
       if (initialEval.need.action === "passthrough") {
-        return {
-          dispatch: yield* dispatchInner(),
-          strategy: "passthrough" as const,
-          skipReason: initialEval.need.reason,
-          sourceThreadId: null,
-          preferredAccount: null,
-          reanchoredSourceRunId: null,
-          yieldedRunId: null,
-          waitedForNativeBind: false,
-          nativeBindTimedOut: false,
-          resumedMainThread: false,
-          continueSkippedReason: null,
-        };
+        return passthroughOutcome(yield* dispatchInner(), initialEval.need.reason);
       }
 
       const sourceThreadId = initialEval.need.sourceThreadId;
       const config = yield* resolveConfig();
 
-      // Serialize concurrent /side first-turn dispatches against the same parent so they never double-yield.
+      // Serialize concurrent /side and programmatic forks against the same parent so they never double-yield.
       return yield* yieldLocks.withLock(
         sourceThreadId,
         Effect.gen(function* () {
-          const freshEval = yield* evaluateForCommand(command);
-          const { need, sourceRecords } = freshEval;
+          const { need, sourceRecords } = yield* evaluateForCommand(command);
 
           if (need.action === "passthrough") {
-            return {
-              dispatch: yield* dispatchInner(),
-              strategy: "passthrough" as const,
-              skipReason: need.reason,
-              sourceThreadId,
-              preferredAccount: null,
-              reanchoredSourceRunId: null,
-              yieldedRunId: null,
-              waitedForNativeBind: false,
-              nativeBindTimedOut: false,
-              resumedMainThread: false,
-              continueSkippedReason: null,
-            };
+            return passthroughOutcome(yield* dispatchInner(), need.reason, sourceThreadId);
           }
 
           const latestParentContextTokens = (
-            records: typeof sourceRecords,
+            records: SourceRecords | null,
             runId: RunId | undefined,
           ) => {
             if (records === null) return null;
@@ -1408,36 +2479,49 @@ const make = Effect.gen(function* () {
               runId === undefined
                 ? latestForkableRun(records.runs)
                 : records.runs.find((candidate) => candidate.id === runId);
-            if (run === undefined) return null;
-            return parentContextTokensFromTurn(providerTurnForRun(records, run));
+            return run === undefined
+              ? null
+              : parentContextTokensFromTurn(providerTurnForRun(records, run));
           };
 
-          if (need.action === "direct_affinity_only") {
-            const applied = yield* applySoftAffinityAndDispatch({
+          const finishDirectAffinity = (
+            reanchorRunId: RunId | null,
+            records: SourceRecords | null,
+            strategy: "direct_affinity_only" | "settling_parent_reanchor",
+          ) =>
+            applySoftAffinityAndDispatch({
               targetThreadId: command.threadId,
               sourceThreadId: need.sourceThreadId,
               pendingForkTransfer: need.pendingForkTransfer,
               driver: need.driver,
-              reanchorRunId: need.reanchorRun?.id ?? null,
+              reanchorRunId,
               parentContextTokensFallback: latestParentContextTokens(
-                sourceRecords,
-                need.reanchorRun?.id ?? need.pendingForkTransfer.sourcePoint.runId,
+                records,
+                reanchorRunId ?? need.pendingForkTransfer.sourcePoint.runId,
               ),
               dispatchInner,
-            });
-            return {
-              dispatch: applied.dispatch,
-              strategy: "direct_affinity_only" as const,
-              skipReason: null,
-              sourceThreadId: need.sourceThreadId,
-              preferredAccount: applied.preferredAccount,
-              reanchoredSourceRunId: applied.reanchoredSourceRunId,
-              yieldedRunId: null,
-              waitedForNativeBind: false,
-              nativeBindTimedOut: false,
-              resumedMainThread: false,
-              continueSkippedReason: "not_yielded" as const,
-            };
+            }).pipe(
+              Effect.map((applied): SideChatCacheForkDispatchOutcome => ({
+                dispatch: applied.dispatch,
+                strategy,
+                skipReason: null,
+                sourceThreadId: need.sourceThreadId,
+                preferredAccount: applied.preferredAccount,
+                reanchoredSourceRunId: applied.reanchoredSourceRunId,
+                yieldedRunId: null,
+                waitedForNativeBind: false,
+                nativeBindTimedOut: false,
+                resumedMainThread: false,
+                continueSkippedReason: "not_yielded",
+              })),
+            );
+
+          if (need.action === "direct_affinity_only") {
+            return yield* finishDirectAffinity(
+              need.reanchorRun?.id ?? null,
+              sourceRecords,
+              "direct_affinity_only",
+            );
           }
 
           if (need.action === "wait_for_settling_parent") {
@@ -1451,69 +2535,37 @@ const make = Effect.gen(function* () {
               timeoutMs: config.yieldTimeoutMs,
               acceptWaiting: false,
             });
-            const settledRecords = yield* loadSourceState(need.sourceThreadId);
+            const settledRecords = yield* loadSourceStateOrNull(need.sourceThreadId);
             const settledRun = waited.run ?? need.activeRun;
             const reanchorRunId =
               !waited.deleted &&
               (settledRun.status === "completed" || settledRun.status === "waiting")
                 ? settledRun.id
                 : null;
-            const applied = yield* applySoftAffinityAndDispatch({
+            return yield* finishDirectAffinity(
+              reanchorRunId,
+              settledRecords,
+              "settling_parent_reanchor",
+            );
+          }
+
+          const finishYieldFallback = (
+            records: SourceRecords | null,
+            continueSkippedReason: CachePreservingForkContinueSkipReason,
+          ) =>
+            applySoftAffinityAndDispatch({
               targetThreadId: command.threadId,
               sourceThreadId: need.sourceThreadId,
               pendingForkTransfer: need.pendingForkTransfer,
               driver: need.driver,
-              reanchorRunId,
+              reanchorRunId: null,
               parentContextTokensFallback: latestParentContextTokens(
-                settledRecords,
-                reanchorRunId ?? need.pendingForkTransfer.sourcePoint.runId,
+                records,
+                need.pendingForkTransfer.sourcePoint.runId,
               ),
               dispatchInner,
-            });
-            return {
-              dispatch: applied.dispatch,
-              strategy: "settling_parent_reanchor" as const,
-              skipReason: null,
-              sourceThreadId: need.sourceThreadId,
-              preferredAccount: applied.preferredAccount,
-              reanchoredSourceRunId: applied.reanchoredSourceRunId,
-              yieldedRunId: null,
-              waitedForNativeBind: false,
-              nativeBindTimedOut: false,
-              resumedMainThread: false,
-              continueSkippedReason: "not_yielded" as const,
-            };
-          }
-
-          // `yield_and_fork`: gently yields the active parent turn so the side chat forks natively at T = now.
-          const baselineUserMessageIds = new Set<string>(
-            (sourceRecords?.messages ?? [])
-              .filter((message) => message.role === "user")
-              .map((message) => message.id),
-          );
-          const yieldCommandId = CommandId.make(yield* nextToken("side-chat-fork:yield"));
-          const yieldMessageId = MessageId.make(yield* nextToken("side-chat-fork:yield-msg"));
-
-          let steerSent = false;
-          let yieldedTargetRun: OrchestrationV2Run = need.activeRun;
-          let yieldAfterSequence = 0;
-
-          for (let attempt = 0; attempt <= config.maxSteerStartRetries; attempt += 1) {
-            const currentSource =
-              attempt === 0 && sourceRecords !== null
-                ? sourceRecords
-                : yield* loadSourceState(need.sourceThreadId);
-            if (currentSource === null || currentSource.thread.deletedAt !== null) {
-              const applied = yield* applySoftAffinityAndDispatch({
-                targetThreadId: command.threadId,
-                sourceThreadId: need.sourceThreadId,
-                pendingForkTransfer: need.pendingForkTransfer,
-                driver: need.driver,
-                reanchorRunId: null,
-                parentContextTokensFallback: null,
-                dispatchInner,
-              });
-              return {
+            }).pipe(
+              Effect.map((applied): SideChatCacheForkDispatchOutcome => ({
                 dispatch: applied.dispatch,
                 strategy: sideChatYieldStrategy(need.driver, "fallback"),
                 skipReason: null,
@@ -1524,375 +2576,149 @@ const make = Effect.gen(function* () {
                 waitedForNativeBind: false,
                 nativeBindTimedOut: false,
                 resumedMainThread: false,
-                continueSkippedReason: "source_thread_closed" as const,
-              };
-            }
+                continueSkippedReason,
+              })),
+            );
 
-            const currentActive = currentSource.runs.findLast(isActiveRun);
-            if (currentActive === undefined) {
-              const latestHead = latestExecutedNonRolledBackRun(currentSource.runs);
+          const yieldOutcome = yield* steerParentAndWaitForYield({
+            sourceThreadId: need.sourceThreadId,
+            initialRecords: sourceRecords,
+            initialActiveRun: need.activeRun,
+            tokenPrefix: "side-chat-fork",
+            yieldTimeoutMs: config.yieldTimeoutMs,
+            steerRetryDelayMs: config.steerRetryDelayMs,
+            maxSteerStartRetries: config.maxSteerStartRetries,
+            acceptWaitingOnYield: true,
+          });
+
+          switch (yieldOutcome.kind) {
+            case "waiting_settled": {
+              const settledRecords = yield* loadSourceStateOrNull(need.sourceThreadId);
+              const reanchorRunId =
+                !yieldOutcome.waited.deleted &&
+                (yieldOutcome.settledRun.status === "completed" ||
+                  yieldOutcome.settledRun.status === "waiting")
+                  ? yieldOutcome.settledRun.id
+                  : null;
+              return yield* finishDirectAffinity(
+                reanchorRunId,
+                settledRecords,
+                "settling_parent_reanchor",
+              );
+            }
+            case "became_idle": {
+              const latestHead = latestExecutedNonRolledBackRun(yieldOutcome.records.runs);
               const targetInstanceId =
                 need.pendingForkTransfer.sourceProviderInstanceId ??
-                (command.modelSelection ?? currentSource.thread.modelSelection).instanceId;
+                (command.modelSelection ?? yieldOutcome.records.thread.modelSelection).instanceId;
               const reanchorRunId =
                 latestHead !== undefined &&
                 isReanchorableIdleRun({
                   run: latestHead,
                   targetInstanceId,
-                  providerThreads: currentSource.providerThreads,
-                  attempts: currentSource.attempts,
+                  providerThreads: yieldOutcome.records.providerThreads,
+                  attempts: yieldOutcome.records.attempts,
                 })
                   ? latestHead.id
                   : null;
-              const applied = yield* applySoftAffinityAndDispatch({
-                targetThreadId: command.threadId,
-                sourceThreadId: need.sourceThreadId,
-                pendingForkTransfer: need.pendingForkTransfer,
-                driver: need.driver,
+              return yield* finishDirectAffinity(
                 reanchorRunId,
-                parentContextTokensFallback: latestParentContextTokens(
-                  currentSource,
-                  reanchorRunId ?? need.pendingForkTransfer.sourcePoint.runId,
-                ),
-                dispatchInner,
-              });
-              return {
-                dispatch: applied.dispatch,
-                strategy: "direct_affinity_only" as const,
-                skipReason: null,
-                sourceThreadId: need.sourceThreadId,
-                preferredAccount: applied.preferredAccount,
-                reanchoredSourceRunId: applied.reanchoredSourceRunId,
-                yieldedRunId: null,
-                waitedForNativeBind: false,
-                nativeBindTimedOut: false,
-                resumedMainThread: false,
-                continueSkippedReason: "not_yielded" as const,
-              };
-            }
-
-            if (currentActive.status === "waiting") {
-              const waitAfterSequence = yield* orchestrator
-                .getThreadEventSequence(need.sourceThreadId)
-                .pipe(Effect.orElseSucceed(() => 0));
-              const waited = yield* waitForParentRunToSettle({
-                sourceThreadId: need.sourceThreadId,
-                runId: currentActive.id,
-                afterSequence: waitAfterSequence,
-                timeoutMs: config.yieldTimeoutMs,
-                acceptWaiting: false,
-              });
-              const settledRecords = yield* loadSourceState(need.sourceThreadId);
-              const settledRun = waited.run ?? currentActive;
-              const reanchorRunId =
-                !waited.deleted &&
-                (settledRun.status === "completed" || settledRun.status === "waiting")
-                  ? settledRun.id
-                  : null;
-              const applied = yield* applySoftAffinityAndDispatch({
-                targetThreadId: command.threadId,
-                sourceThreadId: need.sourceThreadId,
-                pendingForkTransfer: need.pendingForkTransfer,
-                driver: need.driver,
-                reanchorRunId,
-                parentContextTokensFallback: latestParentContextTokens(
-                  settledRecords,
-                  reanchorRunId ?? need.pendingForkTransfer.sourcePoint.runId,
-                ),
-                dispatchInner,
-              });
-              return {
-                dispatch: applied.dispatch,
-                strategy: "settling_parent_reanchor" as const,
-                skipReason: null,
-                sourceThreadId: need.sourceThreadId,
-                preferredAccount: applied.preferredAccount,
-                reanchoredSourceRunId: applied.reanchoredSourceRunId,
-                yieldedRunId: null,
-                waitedForNativeBind: false,
-                nativeBindTimedOut: false,
-                resumedMainThread: false,
-                continueSkippedReason: "not_yielded" as const,
-              };
-            }
-
-            const steerable = latestSteerableRun(currentSource);
-            if (steerable !== undefined) {
-              const afterSequence = yield* orchestrator
-                .getThreadEventSequence(need.sourceThreadId)
-                .pipe(Effect.orElseSucceed(() => 0));
-              const steerCommandId = CommandId.make(
-                attempt === 0 ? yieldCommandId : `${yieldCommandId}:retry-${attempt}`,
+                yieldOutcome.records,
+                "direct_affinity_only",
               );
-              const steerExit = yield* Effect.exit(
-                orchestrator.dispatch({
-                  type: "message.dispatch",
-                  commandId: steerCommandId,
-                  threadId: need.sourceThreadId,
-                  messageId: yieldMessageId,
-                  text: YIELD_TO_FORK_PROMPT,
-                  attachments: [],
-                  modelSelection: steerable.modelSelection,
-                  dispatchMode: {
-                    type: "steer_active",
-                    targetRunId: steerable.id,
-                  },
-                  createdBy: "system",
-                  creationSource: "server",
-                }),
+            }
+            case "source_deleted":
+              return yield* finishYieldFallback(null, "source_thread_closed");
+            case "steer_failed":
+            case "never_steerable":
+            case "timed_out":
+            case "interrupted":
+            case "failed_status": {
+              yield* Effect.logWarning(
+                "Parent turn did not yield cleanly for side chat; falling back to normal dispatch",
+                {
+                  sourceThreadId: need.sourceThreadId,
+                  targetThreadId: command.threadId,
+                  driver: need.driver,
+                  reason: yieldOutcome.kind,
+                },
               );
-              if (Exit.isSuccess(steerExit)) {
-                const createdYieldRun = steerExit.value.storedEvents.find(
-                  (stored) => stored.event.type === "run.created",
-                );
-                yieldedTargetRun =
-                  createdYieldRun?.event.type === "run.created"
-                    ? createdYieldRun.event.payload
-                    : steerable;
-                yieldAfterSequence = afterSequence;
-                steerSent = true;
-                break;
-              }
-              if (Cause.hasInterruptsOnly(steerExit.cause)) {
-                return yield* Effect.interrupt;
-              }
-              const rechecked = yield* loadSourceState(need.sourceThreadId);
-              if (rechecked !== null && rechecked.runs.findLast(isActiveRun) === undefined) {
-                const latestHead = latestExecutedNonRolledBackRun(rechecked.runs);
-                const targetInstanceId =
-                  need.pendingForkTransfer.sourceProviderInstanceId ??
-                  (command.modelSelection ?? rechecked.thread.modelSelection).instanceId;
-                const reanchorRunId =
-                  latestHead !== undefined &&
-                  isReanchorableIdleRun({
-                    run: latestHead,
-                    targetInstanceId,
-                    providerThreads: rechecked.providerThreads,
-                    attempts: rechecked.attempts,
-                  })
-                    ? latestHead.id
-                    : null;
+              const latestSource = yield* loadSourceStateOrNull(need.sourceThreadId);
+              return yield* finishYieldFallback(latestSource, "yield_not_completed");
+            }
+            case "yielded": {
+              const { settledRun, yieldMessageId, baselineUserMessageIds } = yieldOutcome;
+              const resumer = makePostYieldResumer({
+                sourceThreadId: need.sourceThreadId,
+                yieldedRun: settledRun,
+                yieldMessageId,
+                baselineUserMessageIds,
+                tokenPrefix: "side-chat-fork",
+              });
+
+              return yield* Effect.gen(function* () {
+                const settledRecords = yield* loadSourceStateOrNull(need.sourceThreadId);
                 const applied = yield* applySoftAffinityAndDispatch({
                   targetThreadId: command.threadId,
                   sourceThreadId: need.sourceThreadId,
                   pendingForkTransfer: need.pendingForkTransfer,
                   driver: need.driver,
-                  reanchorRunId,
+                  reanchorRunId: settledRun.id,
                   parentContextTokensFallback: latestParentContextTokens(
-                    rechecked,
-                    reanchorRunId ?? need.pendingForkTransfer.sourcePoint.runId,
+                    settledRecords,
+                    settledRun.id,
                   ),
                   dispatchInner,
                 });
+
+                // Wait for native session/fork bind before resuming parent so sourceBusy stays false.
+                const nativeRunId = plannedNativeForkRunId(applied.dispatch);
+                let waitedForNativeBind = false;
+                let nativeBindTimedOut = false;
+                if (nativeRunId !== null) {
+                  waitedForNativeBind = true;
+                  const bindResult = yield* waitForSideChatNativeForkBind({
+                    targetThreadId: command.threadId,
+                    runId: nativeRunId,
+                    afterSequence: applied.sequenceBeforeDispatch,
+                    timeoutMs: config.nativeBindTimeoutMs,
+                  });
+                  nativeBindTimedOut = bindResult.timedOut;
+                  if (nativeBindTimedOut) {
+                    yield* Effect.logWarning(
+                      "Timed out waiting for side chat native session/fork bind before resuming parent",
+                      {
+                        sourceThreadId: need.sourceThreadId,
+                        targetThreadId: command.threadId,
+                        sideChatRunId: nativeRunId,
+                        nativeBindTimeoutMs: config.nativeBindTimeoutMs,
+                      },
+                    );
+                  }
+                }
+
+                yield* resumer.ensureResumeIfStillNeeded;
+                const resumeResult = resumer.getResumeResult();
+
                 return {
                   dispatch: applied.dispatch,
-                  strategy: "direct_affinity_only" as const,
+                  strategy: sideChatYieldStrategy(
+                    need.driver,
+                    resumeResult.resumedMainThread ? "continue" : "override",
+                  ),
                   skipReason: null,
                   sourceThreadId: need.sourceThreadId,
                   preferredAccount: applied.preferredAccount,
                   reanchoredSourceRunId: applied.reanchoredSourceRunId,
-                  yieldedRunId: null,
-                  waitedForNativeBind: false,
-                  nativeBindTimedOut: false,
-                  resumedMainThread: false,
-                  continueSkippedReason: "not_yielded" as const,
+                  yieldedRunId: settledRun.id,
+                  waitedForNativeBind,
+                  nativeBindTimedOut,
+                  resumedMainThread: resumeResult.resumedMainThread,
+                  continueSkippedReason: resumeResult.continueSkippedReason,
                 };
-              }
-              yield* Effect.logWarning(
-                "Could not steer busy parent for side chat fork; falling back to normal dispatch",
-                {
-                  sourceThreadId: need.sourceThreadId,
-                  targetThreadId: command.threadId,
-                  driver: need.driver,
-                  activeRunId: steerable.id,
-                  cause: steerExit.cause,
-                },
-              );
-              break;
-            }
-
-            if (attempt < config.maxSteerStartRetries) {
-              yield* Effect.sleep(Duration.millis(config.steerRetryDelayMs));
+              }).pipe(Effect.ensuring(resumer.ensureResumeIfStillNeeded));
             }
           }
-
-          if (!steerSent) {
-            const latestSource = yield* loadSourceState(need.sourceThreadId);
-            const applied = yield* applySoftAffinityAndDispatch({
-              targetThreadId: command.threadId,
-              sourceThreadId: need.sourceThreadId,
-              pendingForkTransfer: need.pendingForkTransfer,
-              driver: need.driver,
-              reanchorRunId: null,
-              parentContextTokensFallback: latestParentContextTokens(
-                latestSource,
-                need.pendingForkTransfer.sourcePoint.runId,
-              ),
-              dispatchInner,
-            });
-            return {
-              dispatch: applied.dispatch,
-              strategy: sideChatYieldStrategy(need.driver, "fallback"),
-              skipReason: null,
-              sourceThreadId: need.sourceThreadId,
-              preferredAccount: applied.preferredAccount,
-              reanchoredSourceRunId: null,
-              yieldedRunId: null,
-              waitedForNativeBind: false,
-              nativeBindTimedOut: false,
-              resumedMainThread: false,
-              continueSkippedReason: "yield_not_completed" as const,
-            };
-          }
-
-          const waited = yield* waitForParentRunToSettle({
-            sourceThreadId: need.sourceThreadId,
-            runId: yieldedTargetRun.id,
-            afterSequence: yieldAfterSequence,
-            timeoutMs: config.yieldTimeoutMs,
-            acceptWaiting: true,
-          });
-
-          const settledRun = waited.run ?? yieldedTargetRun;
-          const yieldedCleanly =
-            !waited.timedOut &&
-            !waited.deleted &&
-            (settledRun.status === "completed" || settledRun.status === "waiting");
-
-          if (!yieldedCleanly) {
-            yield* Effect.logWarning(
-              "Parent turn did not yield cleanly for side chat; falling back to normal dispatch",
-              {
-                sourceThreadId: need.sourceThreadId,
-                targetThreadId: command.threadId,
-                driver: need.driver,
-                activeRunId: yieldedTargetRun.id,
-                timedOut: waited.timedOut,
-                deleted: waited.deleted,
-                status: settledRun.status,
-              },
-            );
-            const latestSource = yield* loadSourceState(need.sourceThreadId);
-            const applied = yield* applySoftAffinityAndDispatch({
-              targetThreadId: command.threadId,
-              sourceThreadId: need.sourceThreadId,
-              pendingForkTransfer: need.pendingForkTransfer,
-              driver: need.driver,
-              reanchorRunId: null,
-              parentContextTokensFallback: latestParentContextTokens(
-                latestSource,
-                need.pendingForkTransfer.sourcePoint.runId,
-              ),
-              dispatchInner,
-            });
-            return {
-              dispatch: applied.dispatch,
-              strategy: sideChatYieldStrategy(need.driver, "fallback"),
-              skipReason: null,
-              sourceThreadId: need.sourceThreadId,
-              preferredAccount: applied.preferredAccount,
-              reanchoredSourceRunId: null,
-              yieldedRunId: null,
-              waitedForNativeBind: false,
-              nativeBindTimedOut: false,
-              resumedMainThread: false,
-              continueSkippedReason: waited.deleted
-                ? ("source_thread_closed" as const)
-                : ("yield_not_completed" as const),
-            };
-          }
-
-          // Parent yielded at our request; from here on always check overrides and resume it
-          // even if re-anchor, dispatch, bind wait, or fiber interruption fails.
-          let continueHandled = false;
-          let resumeResult: {
-            readonly resumedMainThread: boolean;
-            readonly continueSkippedReason: CachePreservingForkContinueSkipReason | null;
-          } = {
-            resumedMainThread: false,
-            continueSkippedReason: null,
-          };
-
-          const ensureResumeIfStillNeeded = Effect.uninterruptible(
-            Effect.suspend(() => {
-              if (continueHandled) return Effect.void;
-              continueHandled = true;
-              return maybeSendContinueToParent({
-                sourceThreadId: need.sourceThreadId,
-                yieldedRun: settledRun,
-                yieldMessageId,
-                baselineUserMessageIds,
-              }).pipe(
-                Effect.tap((outcome) =>
-                  Effect.sync(() => {
-                    resumeResult = outcome;
-                  }),
-                ),
-                Effect.asVoid,
-              );
-            }),
-          );
-
-          return yield* Effect.gen(function* () {
-            const settledRecords = yield* loadSourceState(need.sourceThreadId);
-            const applied = yield* applySoftAffinityAndDispatch({
-              targetThreadId: command.threadId,
-              sourceThreadId: need.sourceThreadId,
-              pendingForkTransfer: need.pendingForkTransfer,
-              driver: need.driver,
-              reanchorRunId: settledRun.id,
-              parentContextTokensFallback: latestParentContextTokens(settledRecords, settledRun.id),
-              dispatchInner,
-            });
-
-            // Wait for ProviderTurnStartService to finish native session/fork before resuming
-            // the parent; otherwise parent's "continue" flips sourceBusy back to true.
-            const nativeRunId = plannedNativeForkRunId(applied.dispatch);
-            let waitedForNativeBind = false;
-            let nativeBindTimedOut = false;
-            if (nativeRunId !== null) {
-              waitedForNativeBind = true;
-              const bindResult = yield* waitForSideChatNativeForkBind({
-                targetThreadId: command.threadId,
-                runId: nativeRunId,
-                afterSequence: applied.sequenceBeforeDispatch,
-                timeoutMs: config.nativeBindTimeoutMs,
-              });
-              nativeBindTimedOut = bindResult.timedOut;
-              if (nativeBindTimedOut) {
-                yield* Effect.logWarning(
-                  "Timed out waiting for side chat native session/fork bind before resuming parent",
-                  {
-                    sourceThreadId: need.sourceThreadId,
-                    targetThreadId: command.threadId,
-                    sideChatRunId: nativeRunId,
-                    nativeBindTimeoutMs: config.nativeBindTimeoutMs,
-                  },
-                );
-              }
-            }
-
-            yield* ensureResumeIfStillNeeded;
-
-            const strategy = sideChatYieldStrategy(
-              need.driver,
-              resumeResult.resumedMainThread ? "continue" : "override",
-            );
-
-            return {
-              dispatch: applied.dispatch,
-              strategy,
-              skipReason: null,
-              sourceThreadId: need.sourceThreadId,
-              preferredAccount: applied.preferredAccount,
-              reanchoredSourceRunId: applied.reanchoredSourceRunId,
-              yieldedRunId: settledRun.id,
-              waitedForNativeBind,
-              nativeBindTimedOut,
-              resumedMainThread: resumeResult.resumedMainThread,
-              continueSkippedReason: resumeResult.continueSkippedReason,
-            };
-          }).pipe(Effect.ensuring(ensureResumeIfStillNeeded));
         }),
       );
     });
@@ -1906,6 +2732,7 @@ const make = Effect.gen(function* () {
     );
 
   return SideChatCacheForkService.of({
+    forkPreservingCache,
     dispatchMessage,
     dispatchMessageWithOutcome,
   });

@@ -1,16 +1,26 @@
 import {
-  isForkLoopThreadId,
-  isForkSendThreadId,
+  isImplicitJobForkThreadId,
   type OrchestrationV2AppThread,
   type OrchestrationV2ContextHandoff,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
   type OrchestratorMcpChildForkKind,
+  type OrchestratorMcpFailure,
+  type OrchestratorMcpThreadChildFork,
+  type OrchestratorMcpThreadForkPrefix,
+  type OrchestratorMcpThreadListItem,
+  type OrchestratorMcpThreadReadInput,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 
+import { type McpInvocationScope, threadLinkFor } from "../mcp/McpInvocationContext.ts";
 import { isSideChatContextHandoff } from "./ContextHandoffService.ts";
+import type * as ThreadManagementService from "./ThreadManagementService.ts";
+
+const DEFAULT_CHILD_FORKS_LIMIT = 25;
 
 export interface CompactedForkPrefixPointerStub {
   readonly compactedPrefixPointer: true;
@@ -58,6 +68,7 @@ export function classifyChildForkKind(input: {
   }
   if (
     input.hasScheduledTaskMessage ||
+    idLower.startsWith("t3-reminder-fork:") ||
     idLower.startsWith("scheduled-reminder:") ||
     idLower.startsWith("reminder:") ||
     titleLower.includes("[reminder]") ||
@@ -81,19 +92,14 @@ export function isEphemeralForkThread(
 ): boolean {
   if (!isForkedThread(thread)) return false;
   if (thread.lineage.sideChat === true) return true;
+  if (isImplicitJobForkThreadId(thread.id)) return true;
   const kind = classifyChildForkKind({
     threadId: thread.id,
     title: thread.title,
     sideChat: false,
     hasScheduledTaskMessage,
   });
-  if (kind !== "fork") return true;
-  const idLower = thread.id.toLowerCase();
-  return (
-    isForkLoopThreadId(thread.id) ||
-    isForkSendThreadId(thread.id) ||
-    idLower.startsWith("postbox-escalation:")
-  );
+  return kind !== "fork";
 }
 
 export function isSettledOrArchivedThread(
@@ -156,3 +162,130 @@ export function compactForkPrefixHandoffTurnItem(
     updatedAt: input.updatedAt,
   };
 }
+
+function buildForkPrefixInstruction(input: {
+  readonly localItemCount: number;
+  readonly omittedPrefixItemCount: number;
+  readonly parentThreadId: ThreadId;
+  readonly parentDeleted: boolean;
+  readonly forkedFromPosition: number | null;
+}): string {
+  const localLabel = input.localItemCount === 1 ? "local item" : "local items";
+  const prefixLabel =
+    input.omittedPrefixItemCount === 1 ? "shared prefix item" : "shared prefix items";
+  const summary = `Showing only items unique to this fork (${input.localItemCount} ${localLabel}; ${input.omittedPrefixItemCount} ${prefixLabel} omitted).`;
+  if (input.parentDeleted) {
+    return `${summary} Parent thread ${input.parentThreadId} was deleted; pass includeInheritedPrefix=true to read the retained shared prefix.`;
+  }
+  if (input.forkedFromPosition !== null) {
+    return `${summary} To read the shared prefix, call t3_thread_read on ${input.parentThreadId} with beforePosition=${input.forkedFromPosition + 1} to read upwards from the fork boundary message.`;
+  }
+  if (input.omittedPrefixItemCount > 0) {
+    return `${summary} To read the shared prefix, call t3_thread_read on ${input.parentThreadId} or pass includeInheritedPrefix=true.`;
+  }
+  return `${summary} To inspect the parent thread, call t3_thread_read on ${input.parentThreadId}.`;
+}
+
+export const resolveForkReadMetadata = Effect.fn("ephemeralForkRetention.resolveForkReadMetadata")(
+  function* (params: {
+    readonly scope: McpInvocationScope;
+    readonly shell: OrchestrationV2ThreadShell;
+    readonly targetThread: Pick<OrchestrationV2AppThread, "forkedFrom" | "lineage">;
+    readonly deltaOnlyFork: boolean;
+    readonly firstPage: boolean;
+    readonly localItemCount: number;
+    readonly input: Pick<
+      OrchestratorMcpThreadReadInput,
+      "includeForks" | "forksLimit" | "includeArchivedForks"
+    >;
+    readonly threadManagement: Pick<
+      ThreadManagementService.ThreadManagementService["Service"],
+      "getForkPrefixInfo" | "getThreadShell" | "listChildForks"
+    >;
+    readonly threadManagementFailure: (error: unknown) => OrchestratorMcpFailure;
+    readonly threadStatus: (
+      shell: OrchestrationV2ThreadShell,
+    ) => OrchestratorMcpThreadListItem["status"];
+  }) {
+    let forkPrefix: OrchestratorMcpThreadForkPrefix | undefined;
+    if (params.deltaOnlyFork) {
+      let prefixInfo =
+        params.threadManagement.getForkPrefixInfo !== undefined
+          ? yield* params.threadManagement
+              .getForkPrefixInfo(params.shell.id)
+              .pipe(Effect.mapError(params.threadManagementFailure))
+          : null;
+      if (params.threadManagement.getForkPrefixInfo === undefined) {
+        const parentThreadId = forkParentThreadId(params.targetThread);
+        if (parentThreadId !== null) {
+          const parentShell = yield* params.threadManagement
+            .getThreadShell(parentThreadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          prefixInfo = {
+            parentThreadId,
+            parentTitle: parentShell?.title ?? null,
+            parentDeleted: parentShell === null || parentShell.deletedAt !== null,
+            forkedFromRunId: forkSourceRunId(params.targetThread),
+            forkedFromMessageId: null,
+            forkedFromPosition: null,
+            omittedPrefixItemCount: 0,
+          };
+        }
+      }
+      if (prefixInfo !== null) {
+        forkPrefix = {
+          parentThreadId: prefixInfo.parentThreadId,
+          parentLink: threadLinkFor(
+            params.scope,
+            prefixInfo.parentThreadId,
+            prefixInfo.parentTitle ?? undefined,
+          ),
+          forkedFromRunId: prefixInfo.forkedFromRunId,
+          forkedFromMessageId: prefixInfo.forkedFromMessageId,
+          forkedFromPosition: prefixInfo.forkedFromPosition,
+          omittedPrefixItemCount: prefixInfo.omittedPrefixItemCount,
+          instruction: buildForkPrefixInstruction({
+            localItemCount: params.localItemCount,
+            omittedPrefixItemCount: prefixInfo.omittedPrefixItemCount,
+            parentThreadId: prefixInfo.parentThreadId,
+            parentDeleted: prefixInfo.parentDeleted,
+            forkedFromPosition: prefixInfo.forkedFromPosition,
+          }),
+        };
+      }
+    }
+
+    const shouldLoadChildForks =
+      params.input.includeForks === true ||
+      (params.input.includeForks !== false && params.firstPage);
+    const listedForks =
+      shouldLoadChildForks && params.threadManagement.listChildForks !== undefined
+        ? yield* params.threadManagement
+            .listChildForks(params.shell.id, {
+              limit: params.input.forksLimit ?? DEFAULT_CHILD_FORKS_LIMIT,
+              includeArchived: params.input.includeArchivedForks !== false,
+            })
+            .pipe(Effect.mapError(params.threadManagementFailure))
+        : null;
+    const childForksPayload =
+      listedForks !== null && (listedForks.totalCount > 0 || params.input.includeForks === true)
+        ? {
+            childForks: listedForks.forks.map((entry): OrchestratorMcpThreadChildFork => ({
+              threadId: entry.shell.id,
+              link: threadLinkFor(params.scope, entry.shell.id, entry.shell.title),
+              title: entry.shell.title,
+              kind: entry.kind,
+              forkedFromRunId: entry.forkedFromRunId,
+              status: params.threadStatus(entry.shell),
+              archived: entry.shell.archivedAt !== null,
+              localItemCount: entry.localItemCount,
+              createdAt: DateTime.formatIso(entry.shell.createdAt),
+              updatedAt: DateTime.formatIso(entry.shell.updatedAt),
+            })),
+            totalForkCount: listedForks.totalCount,
+          }
+        : {};
+
+    return { forkPrefix, childForksPayload };
+  },
+);

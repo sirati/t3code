@@ -2,10 +2,8 @@ import { graphemePrefix } from "@t3tools/shared/graphemes";
 
 import {
   CommandId,
-  FORK_SEND_THREAD_ID_PREFIX,
   MailboxMessageId,
   ProviderDriverKind,
-  type ProviderInstanceId,
   type RunId,
   idleCompactionOf,
   isProviderAvailable,
@@ -22,7 +20,6 @@ import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestrationV2TurnItem,
-  type OrchestrationV2UsageLimitInfo,
   OrchestratorMcpFailure,
   type OrchestratorMcpCapabilitiesInput,
   type OrchestratorMcpCapabilitiesResult,
@@ -49,8 +46,6 @@ import {
   type OrchestratorMcpListScheduledTasksInput,
   type ProjectId,
   type OrchestratorMcpThreadDetail,
-  type OrchestratorMcpThreadChildFork,
-  type OrchestratorMcpThreadForkPrefix,
   type OrchestratorMcpThreadForceStopInput,
   type OrchestratorMcpThreadInterruptInput,
   type OrchestratorMcpThreadInterruptResult,
@@ -78,8 +73,7 @@ import {
   type ServerProviderModel,
   type ServerSettings as ServerSettingsValue,
   ThreadId,
-  TrimmedNonEmptyString,
-  isListedThreadLineage,
+  isImplicitJobForkThreadId,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   orchestratorMcpThreadReadOnly,
@@ -91,11 +85,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import {
-  buildUsageLimitInfo,
-  latestRootProviderFailure,
-  runRanAfter,
-} from "@t3tools/shared/orchestrationV2ThreadError";
+import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveModelFavoriteSlug } from "@t3tools/shared/serverSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -121,23 +111,11 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
-import {
-  buildForkSendPrompt,
-  DEFAULT_FORK_SEND_REFLECTION_PROMPT,
-} from "../agentCity/AgentCityPresets.ts";
 import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
-import * as CachePreservingForkService from "../agentCity/CachePreservingForkService.ts";
-import {
-  buildDurableTaskNoteMessage,
-  FORK_REFLECTION_WAIT_TIMEOUT_MS,
-  FORK_TURN_WAIT_TIMEOUT_MS,
-  parseForkLoopReflection,
-  REFLECTION_OUTPUT_JSON_SCHEMA,
-  settleAndArchiveEphemeralFork,
-} from "../agentCity/ThreadCompactService.ts";
+import * as ForkSendService from "../agentCity/ForkSendService.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
-import { withoutParentSpan } from "../serverActivation.ts";
+import * as SideChatCacheForkService from "../orchestration-v2/SideChatCacheForkService.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -163,10 +141,11 @@ import {
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import {
-  forkParentThreadId,
-  forkSourceRunId,
   isForkedThread,
+  resolveForkReadMetadata,
 } from "../orchestration-v2/ephemeralForkRetention.ts";
+import { runUsageLimitInfo, shellUsageLimitInfo } from "../usage/threadUsageLimitProjection.ts";
+import { reparentTask } from "./TaskReparentHandler.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -196,7 +175,6 @@ import {
   runtimeModeRank,
   taskPrompt,
 } from "./delegatedTaskModes.ts";
-import { assertSameLink } from "./linkOrigin.ts";
 import {
   assertNotPostboxBaseThread,
   assertSendableThread,
@@ -230,7 +208,6 @@ const MAX_LISTED_TASKS = 10;
 const DEFAULT_THREAD_LIST_LIMIT = 10;
 const DEFAULT_THREAD_READ_LIMIT = 10;
 const DEFAULT_THREAD_RUN_LIMIT = 1;
-const DEFAULT_CHILD_FORKS_LIMIT = 25;
 const DEFAULT_THREAD_ITEM_MAX_CHARS = 500;
 const THREAD_READ_TRUNCATED_NOTE =
   "Some items are cut off (`textTruncated`). For the rest, raise `maxCharsPerItem`, or read again with that `itemId` and `textOffset=nextTextOffset`.";
@@ -241,29 +218,6 @@ const THREAD_RESULT_MAX_BYTES = 30_000;
 
 function promptTitle(prompt: string): string {
   return graphemePrefix(firstLineTitle(prompt) ?? "", 80);
-}
-
-function buildForkPrefixInstruction(input: {
-  readonly localItemCount: number;
-  readonly omittedPrefixItemCount: number;
-  readonly parentThreadId: ThreadId;
-  readonly parentDeleted: boolean;
-  readonly forkedFromPosition: number | null;
-}): string {
-  const localLabel = input.localItemCount === 1 ? "local item" : "local items";
-  const prefixLabel =
-    input.omittedPrefixItemCount === 1 ? "shared prefix item" : "shared prefix items";
-  const summary = `Showing only items unique to this fork (${input.localItemCount} ${localLabel}; ${input.omittedPrefixItemCount} ${prefixLabel} omitted).`;
-  if (input.parentDeleted) {
-    return `${summary} Parent thread ${input.parentThreadId} was deleted; pass includeInheritedPrefix=true to read the retained shared prefix.`;
-  }
-  if (input.forkedFromPosition !== null) {
-    return `${summary} To read the shared prefix, call t3_thread_read on ${input.parentThreadId} with beforePosition=${input.forkedFromPosition + 1} to read upwards from the fork boundary message.`;
-  }
-  if (input.omittedPrefixItemCount > 0) {
-    return `${summary} To read the shared prefix, call t3_thread_read on ${input.parentThreadId} or pass includeInheritedPrefix=true.`;
-  }
-  return `${summary} To inspect the parent thread, call t3_thread_read on ${input.parentThreadId}.`;
 }
 
 interface ResolvedTarget {
@@ -1057,15 +1011,6 @@ function stableOperationMessageId(input: {
   );
 }
 
-function stableForkSendThreadId(input: {
-  readonly scope: McpInvocationScope;
-  readonly requestKey: string;
-}): ThreadId {
-  return ThreadId.make(
-    `${FORK_SEND_THREAD_ID_PREFIX}${stablePart(input.scope.requestNamespace)}:${stablePart(input.requestKey)}`,
-  );
-}
-
 function threadTitle(input: {
   readonly parentTitle: string;
   readonly prompt: string | undefined;
@@ -1175,46 +1120,6 @@ function threadStatus(shell: OrchestrationV2ThreadShell): OrchestratorMcpThreadL
   return backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks ?? [])
     ? "waiting"
     : shell.status;
-}
-
-function resolveProviderDriver(
-  instanceId: ProviderInstanceId,
-  settings: Pick<ServerSettingsValue, "providerInstances">,
-): ProviderDriverKind | undefined {
-  const configured = settings.providerInstances[instanceId]?.driver;
-  if (configured !== undefined) return configured;
-  if (instanceId === "claudeAgent" || instanceId === "codex" || instanceId === "antigravity") {
-    return ProviderDriverKind.make(instanceId);
-  }
-  return undefined;
-}
-
-function shellUsageLimitInfo(
-  shell: OrchestrationV2ThreadShell,
-  nowMs: number,
-  settings: Pick<ServerSettingsValue, "autoResumeLimitedThreads" | "providerInstances">,
-): OrchestrationV2UsageLimitInfo | undefined {
-  if (
-    shell.activityRunStatus != null ||
-    shell.status !== "failed" ||
-    shell.lastErrorClass !== "usage_limit"
-  ) {
-    return undefined;
-  }
-  return buildUsageLimitInfo({
-    runId: shell.latestRunId,
-    resetAt: shell.usageLimitResetAt ?? null,
-    stoppedAtMs: DateTime.toEpochMillis(shell.updatedAt),
-    recovery: shell.limitRecovery ?? null,
-    snoozedUntilMs: shell.snoozedUntil != null ? DateTime.toEpochMillis(shell.snoozedUntil) : null,
-    nowMs,
-    autoResumeEnabled: settings.autoResumeLimitedThreads,
-    reason: shell.lastError,
-    providerInstanceId: shell.modelSelection.instanceId,
-    model: shell.modelSelection.model,
-    driver: resolveProviderDriver(shell.modelSelection.instanceId, settings),
-    proxyRecoveryId: shell.proxyRecoveryId ?? null,
-  });
 }
 
 const LIVE_LISTED_THREAD_STATUSES: ReadonlySet<OrchestratorMcpThreadListItem["status"]> = new Set([
@@ -1385,27 +1290,7 @@ function threadRun(
   settings: Pick<ServerSettingsValue, "autoResumeLimitedThreads" | "providerInstances">,
 ): OrchestratorMcpThreadRun {
   const executedModel = runExecutedModel(projection, run);
-  const failure = run.status === "failed" ? latestRootProviderFailure(run, errorItems) : null;
-  const usageLimit =
-    run.status === "failed" && failure?.class === "usage_limit"
-      ? buildUsageLimitInfo({
-          runId: run.id,
-          resetAt: failure.resetAt ?? null,
-          stoppedAtMs: DateTime.toEpochMillis(run.completedAt ?? run.requestedAt),
-          recovery: projection.thread.limitRecovery ?? null,
-          snoozedUntilMs:
-            projection.thread.snoozedUntil != null
-              ? DateTime.toEpochMillis(projection.thread.snoozedUntil)
-              : null,
-          nowMs,
-          autoResumeEnabled: run.id === latestRunId && settings.autoResumeLimitedThreads,
-          reason: failure.message,
-          providerInstanceId: run.modelSelection.instanceId,
-          model: run.modelSelection.model,
-          driver: resolveProviderDriver(run.modelSelection.instanceId, settings),
-          proxyRecoveryId: failure.proxyRecoveryId ?? null,
-        })
-      : undefined;
+  const usageLimit = runUsageLimitInfo(projection, run, errorItems, latestRunId, nowMs, settings);
   return {
     runId: run.id,
     ordinal: run.ordinal,
@@ -1758,7 +1643,7 @@ const make = Effect.gen(function* () {
     yield* Effect.serviceOption(AgentCityService.AgentCityService),
   );
   const cachePreservingFork = Option.getOrUndefined(
-    yield* Effect.serviceOption(CachePreservingForkService.CachePreservingForkService),
+    yield* Effect.serviceOption(SideChatCacheForkService.SideChatCacheForkService),
   );
   const pinStore = Option.getOrUndefined(yield* Effect.serviceOption(CliproxyAccountPinStore));
   const workspaceProfiles = Option.getOrUndefined(
@@ -2951,419 +2836,6 @@ const make = Effect.gen(function* () {
     return task;
   });
 
-  const readForkRunReply = Effect.fn("OrchestratorMcpService.readForkRunReply")(function* (
-    threadId: ThreadId,
-    run: Pick<OrchestrationV2Run, "id" | "activeAttemptId">,
-  ) {
-    const records = yield* threadManagement
-      .getThreadRecords(threadId, ["messages", "turnItems", "providerTurns"], {
-        messageRoles: ["assistant"],
-        messageRunIds: [run.id],
-        turnItemRunId: run.id,
-        turnItemTypes: SUBAGENT_RESULT_TURN_ITEM_TYPES,
-        providerTurnAttemptIds: run.activeAttemptId === null ? [] : [run.activeAttemptId],
-      })
-      .pipe(Effect.orElseSucceed(() => undefined));
-    if (records === undefined) return "";
-    return subagentResultForRun(records, run as never).text;
-  });
-
-  const runForkSendRejoinLifecycle = Effect.fn("OrchestratorMcpService.runForkSendRejoinLifecycle")(
-    function* (params: {
-      readonly projectId: ProjectId;
-      readonly targetThreadId: ThreadId;
-      readonly forkThreadId: ThreadId;
-      readonly initialRunId: RunId;
-      readonly cleanupPrefix: string;
-    }) {
-      let shouldStopOnCleanup = true;
-      yield* Effect.gen(function* () {
-        // 1. Wait for the forked turn (and any delegated child work it spawns) to finish.
-        const taskWaited = yield* threadManagement.waitForThread({
-          projectId: params.projectId,
-          threadId: params.forkThreadId,
-          runId: params.initialRunId,
-          timeoutMs: FORK_TURN_WAIT_TIMEOUT_MS,
-          untilDelegatedWorkSettled: true,
-        });
-        const taskRun = taskWaited.run;
-        if (taskWaited.timedOut || taskRun === null || taskRun.status !== "completed") {
-          shouldStopOnCleanup =
-            taskWaited.timedOut ||
-            (taskRun !== null && !ThreadManagementService.isTerminalRunStatus(taskRun.status));
-          yield* Effect.logWarning("orchestrator-mcp.fork-send.task-did-not-complete", {
-            targetThreadId: params.targetThreadId,
-            forkThreadId: params.forkThreadId,
-            runId: params.initialRunId,
-            timedOut: taskWaited.timedOut,
-            status: taskRun?.status ?? null,
-          });
-          return;
-        }
-
-        // 2. Ask the hidden fork whether genuinely durable state changed for the main thread.
-        const reflectionSent = yield* threadManagement.sendToThread({
-          projectId: params.projectId,
-          commandId: CommandId.make(`${params.cleanupPrefix}:reflect`),
-          threadId: params.forkThreadId,
-          messageId: MessageId.make(`${params.cleanupPrefix}:reflect-msg`),
-          text: DEFAULT_FORK_SEND_REFLECTION_PROMPT,
-          attachments: [],
-          mode: "queue",
-          outputSchema: REFLECTION_OUTPUT_JSON_SCHEMA,
-          createdBy: "system",
-          creationSource: "server",
-        });
-        const reflectionWaited = yield* threadManagement.waitForThread({
-          projectId: params.projectId,
-          threadId: params.forkThreadId,
-          runId: reflectionSent.run.id,
-          timeoutMs: FORK_REFLECTION_WAIT_TIMEOUT_MS,
-        });
-        const reflectionRun = reflectionWaited.run ?? reflectionSent.run;
-        shouldStopOnCleanup =
-          reflectionWaited.timedOut ||
-          !ThreadManagementService.isTerminalRunStatus(reflectionRun.status);
-        if (reflectionWaited.timedOut || reflectionRun.status !== "completed") {
-          yield* Effect.logWarning("orchestrator-mcp.fork-send.reflection-did-not-complete", {
-            targetThreadId: params.targetThreadId,
-            forkThreadId: params.forkThreadId,
-            runId: reflectionRun.id,
-            timedOut: reflectionWaited.timedOut,
-            status: reflectionRun.status,
-          });
-          return;
-        }
-
-        const reflectionReply = yield* readForkRunReply(params.forkThreadId, reflectionRun);
-        const { hasNewInfo, appendedNote } = parseForkLoopReflection(
-          reflectionRun.output?.value,
-          reflectionReply,
-        );
-
-        // 3. Rejoin the target thread ONLY when genuinely durable state changed; otherwise
-        //    leave the target thread completely untouched (idle/settled, zero mailbox wake).
-        if (hasNewInfo && appendedNote !== null) {
-          const latestTarget = yield* threadManagement
-            .getThreadShell(params.targetThreadId)
-            .pipe(Effect.orElseSucceed(() => null));
-          if (
-            latestTarget !== null &&
-            latestTarget.deletedAt === null &&
-            latestTarget.archivedAt === null
-          ) {
-            yield* threadManagement.sendToThread({
-              projectId: latestTarget.projectId,
-              commandId: CommandId.make(`${params.cleanupPrefix}:rejoin`),
-              threadId: params.targetThreadId,
-              messageId: MessageId.make(`${params.cleanupPrefix}:rejoin-msg`),
-              text: buildDurableTaskNoteMessage(appendedNote),
-              attachments: [],
-              mode: "queue",
-              createdBy: "system",
-              creationSource: "server",
-            });
-          }
-        }
-      }).pipe(
-        Effect.ensuring(
-          Effect.uninterruptible(
-            Effect.suspend(() =>
-              settleAndArchiveEphemeralFork({
-                threads: threadManagement,
-                pinStore,
-                forkThreadId: params.forkThreadId,
-                commandPrefix: params.cleanupPrefix,
-                stopIfActive: shouldStopOnCleanup,
-                stopReason: "Fork-and-rejoin task ended.",
-              }),
-            ),
-          ),
-        ),
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.void
-            : Effect.logWarning("orchestrator-mcp.fork-send.background-failed", {
-                targetThreadId: params.targetThreadId,
-                forkThreadId: params.forkThreadId,
-                cause,
-              }),
-        ),
-      );
-    },
-  );
-
-  const sendToThreadFork = Effect.fn("OrchestratorMcpService.sendToThreadFork")(function* (
-    scope: McpInvocationScope,
-    input: OrchestratorMcpThreadSendInput,
-    parent: Pick<OrchestrationV2ThreadProjection, "thread"> | undefined,
-    target: Pick<OrchestrationV2ThreadProjection, "thread">,
-  ): Effect.fn.Return<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure> {
-    if (target.thread.lineage.sideChat === true) {
-      return yield* failure(
-        "thread_not_sendable",
-        `Thread ${input.threadId} is a side chat and cannot receive messages with mode: "fork".`,
-      );
-    }
-    if (target.thread.archivedAt !== null) {
-      return yield* failure(
-        "thread_not_sendable",
-        `Thread ${input.threadId} is archived and cannot receive messages.`,
-      );
-    }
-    if (input.freshContext === true) {
-      return yield* failure(
-        "invalid_request",
-        'mode: "fork" preserves the target thread\'s context and cannot be combined with freshContext: true.',
-      );
-    }
-
-    const key = yield* requestKey(input.clientRequestId);
-    const forkThreadId = stableForkSendThreadId({ scope, requestKey: key });
-    const forkCommandId = stableCommandId({
-      scope,
-      requestKey: key,
-      operation: "thread-send-fork",
-    });
-    const messageCommandId = stableCommandId({
-      scope,
-      requestKey: key,
-      operation: "thread-send",
-    });
-    const messageId = stableOperationMessageId({
-      scope,
-      requestKey: key,
-      operation: "thread-send",
-    });
-    const targetLink = threadLinkFor(scope, input.threadId, target.thread.title);
-    const senderLink =
-      parent !== undefined
-        ? threadLinkFor(scope, parent.thread.id, parent.thread.title)
-        : scope.client?.senderThread !== undefined
-          ? formatThreadLink(
-              {
-                environmentId: scope.client.senderThread.environmentId,
-                threadId: scope.client.senderThread.threadId,
-              },
-              scope.client.senderThread.title,
-            )
-          : undefined;
-    const framedMessage = buildForkSendPrompt({
-      targetThreadLink: targetLink,
-      senderLink,
-      message: input.message,
-    });
-    const forkTitle = `[Fork] ${target.thread.title}`.trim();
-
-    return yield* forkSendLocks.withLock(
-      forkThreadId,
-      Effect.gen(function* () {
-        // Idempotent replay when `clientRequestId` matches an existing fork-send.
-        const existingFork = yield* threadManagement
-          .getThreadShell(forkThreadId)
-          .pipe(Effect.mapError(threadManagementFailure));
-        if (existingFork !== null && existingFork.deletedAt === null) {
-          if (existingFork.lineage.parentThreadId !== input.threadId) {
-            return yield* failure(
-              "invalid_request",
-              `clientRequestId ${input.clientRequestId} was already used for a different thread, so this message was not sent. Use a new clientRequestId.`,
-            );
-          }
-          const existingRecords = yield* threadManagement
-            .getThreadRecords(forkThreadId, ["messages", "runs"], {
-              messageIds: [messageId],
-              runForMessageId: messageId,
-            })
-            .pipe(Effect.mapError(threadManagementFailure));
-          const existingMessage = existingRecords.messages.find((msg) => msg.id === messageId);
-          if (existingMessage !== undefined && existingMessage.text !== framedMessage) {
-            return yield* failure(
-              "invalid_request",
-              `clientRequestId ${input.clientRequestId} was already used for a different message, so this message was not sent. Use a new clientRequestId.`,
-            );
-          }
-          const existingRun =
-            existingMessage?.runId == null
-              ? existingRecords.runs[0]
-              : existingRecords.runs.find((run) => run.id === existingMessage.runId);
-          if (existingRun !== undefined) {
-            return {
-              threadId: input.threadId,
-              link: targetLink,
-              forkThreadId,
-              forkLink: threadLinkFor(scope, forkThreadId, existingFork.title),
-              messageId,
-              runId: existingRun.id,
-              status: existingRun.status,
-              delivery: "forked" as const,
-            } satisfies OrchestratorMcpThreadSendResult;
-          }
-        }
-
-        const targetShell = yield* threadManagement
-          .getThreadShell(input.threadId)
-          .pipe(Effect.orElseSucceed(() => null));
-        const hasPendingRequest = targetShell?.pendingRuntimeRequest != null;
-        const initialMessage = {
-          commandId: messageCommandId,
-          messageId,
-          text: framedMessage,
-          ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
-          // A linked environment's agent has no thread here; the link names it.
-          ...(parent === undefined && scope.client?.senderThread !== undefined
-            ? { linkedSender: scope.client.senderThread }
-            : {}),
-          ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
-          createdBy: "agent" as const,
-          creationSource: "mcp" as const,
-        };
-
-        let initialRunId: RunId | null = null;
-        let initialRunStatus: OrchestrationV2Run["status"] | undefined;
-        let forkCreated = false;
-
-        if (cachePreservingFork !== undefined) {
-          const forkOutcome = yield* cachePreservingFork
-            .forkPreservingCache({
-              threadId: input.threadId,
-              targetThreadId: forkThreadId,
-              forkCommandId,
-              forkKind: "compact_loop",
-              title: TrimmedNonEmptyString.make(forkTitle),
-              sideChat: true,
-              createdBy: "system",
-              creationSource: "server",
-              fallbackOnYieldTimeout: true,
-              ...(hasPendingRequest
-                ? { busyForkStrategy: "last_completed_turn" as const, allowPortableFallback: true }
-                : {}),
-              initialMessage,
-            })
-            .pipe(
-              Effect.tapError(() =>
-                threadManagement.getThreadShell(forkThreadId).pipe(
-                  Effect.flatMap((shell) =>
-                    shell !== null && shell.deletedAt === null
-                      ? settleAndArchiveEphemeralFork({
-                          threads: threadManagement,
-                          pinStore,
-                          forkThreadId,
-                          commandPrefix: `${forkCommandId}:rollback`,
-                        })
-                      : Effect.void,
-                  ),
-                  Effect.ignore,
-                ),
-              ),
-              Effect.mapError((error) =>
-                failure(
-                  error.code === "not_found" || error.code === "source_deleted"
-                    ? "thread_not_found"
-                    : "orchestration_error",
-                  `Unable to fork thread ${input.threadId}: ${error.message}`,
-                ),
-              ),
-            );
-          forkCreated = true;
-          initialRunId = forkOutcome.initialRunId;
-          initialRunStatus = forkOutcome.initialRunStatus;
-        } else {
-          yield* threadManagement
-            .dispatch({
-              type: "thread.fork",
-              commandId: forkCommandId,
-              sourceThreadId: input.threadId,
-              targetThreadId: forkThreadId,
-              sourcePoint: { type: "latest_stable" },
-              title: forkTitle,
-              sideChat: true,
-              createdBy: "system",
-              creationSource: "server",
-            })
-            .pipe(
-              Effect.mapError((error) =>
-                isThreadManagementError(error)
-                  ? threadManagementFailure(error)
-                  : failure(
-                      "orchestration_error",
-                      `Unable to fork thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                    ),
-              ),
-            );
-          forkCreated = true;
-        }
-
-        if (initialRunId === null || initialRunStatus === undefined) {
-          const sent = yield* threadManagement
-            .sendToThread({
-              projectId: target.thread.projectId,
-              commandId: initialMessage.commandId,
-              threadId: forkThreadId,
-              ...(initialMessage.senderThreadId === undefined
-                ? {}
-                : { senderThreadId: initialMessage.senderThreadId }),
-              ...(initialMessage.linkedSender === undefined
-                ? {}
-                : { linkedSender: initialMessage.linkedSender }),
-              messageId: initialMessage.messageId,
-              text: initialMessage.text,
-              attachments: [],
-              mode: "queue",
-              ...(initialMessage.outputSchema === undefined
-                ? {}
-                : { outputSchema: initialMessage.outputSchema }),
-              createdBy: initialMessage.createdBy,
-              creationSource: initialMessage.creationSource,
-            })
-            .pipe(
-              Effect.tapError(() =>
-                forkCreated
-                  ? settleAndArchiveEphemeralFork({
-                      threads: threadManagement,
-                      pinStore,
-                      forkThreadId,
-                      commandPrefix: `${forkCommandId}:rollback`,
-                    })
-                  : Effect.void,
-              ),
-              Effect.mapError((error) =>
-                isThreadManagementError(error)
-                  ? threadManagementFailure(error)
-                  : failure(
-                      "orchestration_error",
-                      `Unable to send message to forked thread ${forkThreadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                    ),
-              ),
-            );
-          initialRunId = sent.run.id;
-          initialRunStatus = sent.run.status;
-        }
-
-        // Run wait -> reflect -> conditional rejoin -> settle/archive in the service scope.
-        yield* withoutParentSpan(
-          runForkSendRejoinLifecycle({
-            projectId: target.thread.projectId,
-            targetThreadId: input.threadId,
-            forkThreadId,
-            initialRunId,
-            cleanupPrefix: forkCommandId,
-          }),
-        ).pipe(Effect.forkIn(serviceScope));
-
-        return {
-          threadId: input.threadId,
-          link: targetLink,
-          forkThreadId,
-          forkLink: threadLinkFor(scope, forkThreadId, forkTitle),
-          messageId,
-          runId: initialRunId,
-          status: initialRunStatus,
-          delivery: "forked" as const,
-        } satisfies OrchestratorMcpThreadSendResult;
-      }),
-    );
-  });
-
   return OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
@@ -4376,357 +3848,22 @@ const make = Effect.gen(function* () {
       };
     }),
     reparentTask: Effect.fn("OrchestratorMcpService.reparentTask")(function* (callerScope, input) {
-      const scope = yield* requireThreadScope(callerScope, "task_reparent");
-      yield* requireCapability(scope);
-      if (input.taskId === undefined && input.childThreadId === undefined) {
-        return yield* failure(
-          "invalid_request",
-          "Pass either `taskId` or `childThreadId` to identify the subagent to reparent.",
-        );
-      }
-
-      const callerShell = yield* threadManagement
-        .getThreadShell(scope.thread.threadId)
-        .pipe(Effect.mapError(threadManagementFailure));
-      if (callerShell === null || callerShell.deletedAt !== null) {
-        return yield* failure("thread_not_found", "The calling thread was not found.");
-      }
-      if (!isLiveCallerShell(callerShell, scope.thread.providerInstanceId)) {
-        return yield* failure(
-          "parent_not_active",
-          "The calling provider no longer owns an active thread run.",
-        );
-      }
-      const callerLimits = {
-        runtimeMode: callerShell.runtimeMode,
-        interactionMode: callerShell.interactionMode,
-      };
-      const callerLinkContext = { scope, caller: callerShell };
-
-      const getShellOrNull = Effect.fnUntraced(function* (threadId: ThreadId) {
-        return yield* threadManagement
-          .getThreadShell(threadId)
-          .pipe(Effect.mapError(threadManagementFailure));
-      });
-
-      const isStrictAncestor = Effect.fnUntraced(function* (
-        ancestorId: ThreadId,
-        descendantId: ThreadId,
-      ) {
-        const seen = new Set<ThreadId>();
-        let current: ThreadId | null = descendantId;
-        while (current !== null && !seen.has(current)) {
-          seen.add(current);
-          const shell: OrchestrationV2ThreadShell | null = yield* getShellOrNull(current);
-          if (shell === null || shell.deletedAt !== null) return false;
-          const parent: ThreadId | null = shell.lineage.parentThreadId;
-          if (parent === ancestorId) return true;
-          current = parent;
-        }
-        return false;
-      });
-
-      const resolveTopLevelWorkspaceOwnerThreadId = Effect.fnUntraced(function* (
-        startThreadId: ThreadId,
-      ) {
-        const seen = new Set<ThreadId>();
-        let current: ThreadId = startThreadId;
-        while (!seen.has(current)) {
-          seen.add(current);
-          const shell: OrchestrationV2ThreadShell | null = yield* getShellOrNull(current);
-          if (shell === null || shell.deletedAt !== null || isListedThreadLineage(shell.lineage)) {
-            return current;
-          }
-          if (shell.lineage.parentThreadId !== null && !seen.has(shell.lineage.parentThreadId)) {
-            current = shell.lineage.parentThreadId;
-            continue;
-          }
-          if (shell.lineage.rootThreadId !== current && !seen.has(shell.lineage.rootThreadId)) {
-            current = shell.lineage.rootThreadId;
-            continue;
-          }
-          return current;
-        }
-        return startThreadId;
-      });
-
-      const formatResult = Effect.fnUntraced(function* (moved: {
-        readonly taskId: NodeId | null;
-        readonly previousTaskIds: ReadonlyArray<NodeId>;
-        readonly childThreadId: ThreadId;
-        readonly previousParentThreadId: ThreadId;
-        readonly targetParentThreadId: ThreadId | null;
-      }) {
-        if (moved.targetParentThreadId === null || moved.taskId === null) {
-          const childControls = yield* threadManagement
-            .getThreadRecords(
-              moved.childThreadId,
-              [
-                "runs",
-                "messages",
-                "contextTransfers",
-                "subagents",
-                "providerThreads",
-                "providerTurns",
-                "runtimeRequests",
-                "nodes",
-              ],
-              { messageRoles: ["user"], omitSettledLeafNodes: true, omitSettledSubagents: true },
-            )
-            .pipe(Effect.mapError(threadManagementFailure));
-          const progress = delegatedTaskProgress(childControls, { unsettled: true });
-          const latestChildRun = childControls.runs.toSorted((a, b) => b.ordinal - a.ordinal)[0];
-          const runStatus = taskStatusForRun(progress.resultRun ?? latestChildRun);
-          const workState = progress.state;
-          const status =
-            workState === "result_available"
-              ? runStatus
-              : runStatus === "queued" || runStatus === "starting"
-                ? runStatus
-                : "running";
-          return {
-            taskId: null,
-            previousTaskIds: [...moved.previousTaskIds],
-            childThreadId: moved.childThreadId,
-            link: threadLinkFor(scope, childControls.thread.id, childControls.thread.title),
-            previousParentThreadId: moved.previousParentThreadId,
-            targetParentThreadId: null,
-            status,
-            workState,
-          } satisfies OrchestratorMcpTaskReparentResult;
-        }
-        const targetReadScope: McpThreadInvocationScope = {
-          ...scope,
-          thread: { ...scope.thread, threadId: moved.targetParentThreadId },
-        };
-        const taskState = yield* readTask(targetReadScope, moved.taskId, false, false);
-        const targetShell = yield* getShellOrNull(moved.targetParentThreadId);
-        return {
-          taskId: moved.taskId,
-          previousTaskIds: [...moved.previousTaskIds],
-          childThreadId: moved.childThreadId,
-          ...(taskState.link === undefined ? {} : { link: taskState.link }),
-          previousParentThreadId: moved.previousParentThreadId,
-          targetParentThreadId: moved.targetParentThreadId,
-          ...(targetShell === null
-            ? {}
-            : {
-                targetParentLink: threadLinkFor(scope, targetShell.id, targetShell.title),
-              }),
-          status: taskState.status,
-          workState: taskState.workState,
-        } satisfies OrchestratorMcpTaskReparentResult;
-      });
-
-      const key = yield* requestKey(input.clientRequestId);
-      const commandId = stableCommandId({ scope, requestKey: key, operation: "reparent-task" });
-
-      let resolvedChildThreadId: ThreadId;
-      let resolvedPreviousParentThreadId: ThreadId | undefined;
-      if (input.taskId !== undefined) {
-        const ownerThreadId = yield* threadManagement
-          .findAppOwnedTaskThreadId(input.taskId)
-          .pipe(Effect.mapError(threadManagementFailure));
-        if (ownerThreadId === null) {
-          // Idempotent clientRequestId retries may arrive after the old taskId was replaced.
-          if (
-            input.clientRequestId !== undefined &&
-            (yield* threadManagement.hasReceipt(commandId).pipe(Effect.orElseSucceed(() => false)))
-          ) {
-            const replayed = yield* threadManagement
-              .reparentDelegatedTask({
-                commandId,
-                ...(input.childThreadId === undefined
-                  ? {}
-                  : { childThreadId: input.childThreadId }),
-                targetParentThreadId: input.targetParentThreadId,
-                createdBy: "agent",
-                creationSource: "mcp",
-              })
-              .pipe(Effect.option);
-            if (Option.isSome(replayed) && replayed.value.replayed === true) {
-              return yield* formatResult(replayed.value);
-            }
-          }
-          return yield* taskNotFound(scope, input.taskId);
-        }
-        const ownerTasks = yield* loadTasks(ownerThreadId, [input.taskId]);
-        const task = ownerTasks.find(
-          (candidate) => candidate.id === input.taskId && candidate.origin === "app_owned",
-        );
-        if (task === undefined) {
-          return yield* taskNotFound(scope, input.taskId);
-        }
-        if (task.childThreadId === null) {
-          return yield* failure(
-            "invalid_request",
-            "Remote delegated tasks running on linked environments cannot be reparented.",
-          );
-        }
-        if (input.childThreadId !== undefined && input.childThreadId !== task.childThreadId) {
-          return yield* failure(
-            "invalid_request",
-            `Task ${input.taskId} belongs to child thread ${task.childThreadId}, not ${input.childThreadId}.`,
-          );
-        }
-        resolvedChildThreadId = task.childThreadId;
-        resolvedPreviousParentThreadId = ownerThreadId;
-      } else {
-        resolvedChildThreadId = input.childThreadId!;
-      }
-
-      // If this is an idempotent retry where the subagent already moved (or promoted to top-level)
-      // via the same clientRequestId, replay the accepted receipt before checking current lineage/ownership.
-      if (
-        input.clientRequestId !== undefined &&
-        (yield* threadManagement.hasReceipt(commandId).pipe(Effect.orElseSucceed(() => false)))
-      ) {
-        const existingReplay = yield* threadManagement
-          .reparentDelegatedTask({
-            commandId,
-            childThreadId: resolvedChildThreadId,
-            targetParentThreadId: input.targetParentThreadId,
-            createdBy: "agent",
-            creationSource: "mcp",
-          })
-          .pipe(Effect.option);
-        if (Option.isSome(existingReplay) && existingReplay.value.replayed === true) {
-          return yield* formatResult(existingReplay.value);
-        }
-      }
-
-      const childShell = yield* getShellOrNull(resolvedChildThreadId);
-      if (childShell === null || childShell.deletedAt !== null) {
-        return yield* threadNotFound(
+      return yield* reparentTask(
+        {
           threadManagement,
-          scope,
-          resolvedChildThreadId,
-          `Subagent thread ${resolvedChildThreadId} was not found.`,
-        );
-      }
-      if (
-        childShell.lineage.relationshipToParent !== "subagent" ||
-        childShell.lineage.parentThreadId === null ||
-        childShell.forkedFrom?.type !== "node"
-      ) {
-        return yield* failure(
-          "invalid_request",
-          `Thread ${resolvedChildThreadId} is not a local delegated subagent and cannot be reparented.`,
-        );
-      }
-      const previousParentThreadId =
-        resolvedPreviousParentThreadId ?? childShell.lineage.parentThreadId;
-
-      const callerOwnsSubagent =
-        previousParentThreadId === scope.thread.threadId ||
-        (yield* isStrictAncestor(scope.thread.threadId, resolvedChildThreadId));
-      if (!callerOwnsSubagent) {
-        return yield* failure(
-          "capability_denied",
-          `Subagent ${resolvedChildThreadId} is owned by thread ${previousParentThreadId}, not ${scope.thread.threadId}. Only its owning parent or an ancestor thread can reparent it.`,
-        );
-      }
-
-      const previousParentShell = yield* getShellOrNull(previousParentThreadId);
-      if (previousParentShell === null || previousParentShell.deletedAt !== null) {
-        return yield* failure(
-          "thread_not_found",
-          `Current parent thread ${previousParentThreadId} was not found.`,
-        );
-      }
-
-      yield* assertTargetWithinLimits(callerLimits, previousParentShell);
-      yield* assertSameLink(callerLinkContext, previousParentShell);
-      yield* assertTargetWithinLimits(callerLimits, childShell);
-      yield* assertSameLink(callerLinkContext, childShell);
-
-      if (input.targetParentThreadId !== null) {
-        const targetParentShell = yield* getShellOrNull(input.targetParentThreadId);
-        if (targetParentShell === null || targetParentShell.deletedAt !== null) {
-          return yield* threadNotFound(
-            threadManagement,
-            scope,
-            input.targetParentThreadId,
-            `Target parent thread ${input.targetParentThreadId} was not found.`,
-          );
-        }
-
-        yield* assertTargetWithinLimits(callerLimits, targetParentShell);
-        yield* assertSameLink(callerLinkContext, targetParentShell);
-
-        yield* resolveRuntimeMode(targetParentShell.runtimeMode, childShell.runtimeMode).pipe(
-          Effect.andThen(
-            resolveInteractionMode(targetParentShell.interactionMode, childShell.interactionMode),
-          ),
-          Effect.mapError((error) =>
-            failure(
-              error.code,
-              `Target parent thread ${targetParentShell.id} runs in ${targetParentShell.runtimeMode}/${targetParentShell.interactionMode}, narrower than subagent ${childShell.id} (${childShell.runtimeMode}/${childShell.interactionMode}).`,
-            ),
-          ),
-        );
-      }
-
-      // Capture the former top-level workspace owner BEFORE reparenting mutates lineage.
-      const formerWorkspaceOwnerThreadId =
-        yield* resolveTopLevelWorkspaceOwnerThreadId(previousParentThreadId);
-
-      const moved = yield* threadManagement
-        .reparentDelegatedTask({
-          commandId,
-          childThreadId: resolvedChildThreadId,
-          targetParentThreadId: input.targetParentThreadId,
-          expectedPreviousParentThreadId: previousParentThreadId,
-          createdBy: "agent",
-          creationSource: "mcp",
-        })
-        .pipe(
-          Effect.mapError((error) => {
-            if (error._tag === "OrchestratorCommandRejectedError") {
-              return failure(
-                "invalid_request",
-                typeof error.cause === "string" ? error.cause : error.message,
-              );
-            }
-            if (error._tag === "OrchestratorCommandPreviouslyRejectedError") {
-              return failure("invalid_request", error.detail);
-            }
-            return failure(
-              "orchestration_error",
-              `Unable to reparent subagent ${resolvedChildThreadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-            );
-          }),
-        );
-
-      if (workspaceProfiles !== undefined && moved.replayed !== true) {
-        if (moved.targetParentThreadId === null) {
-          yield* workspaceProfiles
-            .copyThreadWorkspacesOnPromote({
-              sourceThreadId: formerWorkspaceOwnerThreadId,
-              promotedThreadId: moved.childThreadId,
-            })
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("Failed to copy workspace affinity onto promoted thread", {
-                  sourceThreadId: formerWorkspaceOwnerThreadId,
-                  promotedThreadId: moved.childThreadId,
-                  cause,
-                }),
-              ),
-            );
-        } else {
-          yield* workspaceProfiles.clearSubthreadWorkspaceStates(moved.childThreadId).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to clear stale workspace state for reparented subagent", {
-                childThreadId: moved.childThreadId,
-                cause,
-              }),
-            ),
-          );
-        }
-      }
-
-      return yield* formatResult(moved);
+          workspaceProfiles,
+          requireCapability,
+          requestKey,
+          stableCommandId,
+          loadTasks,
+          taskNotFound,
+          readTask,
+          taskStatusForRun,
+          threadManagementFailure,
+        },
+        callerScope,
+        input,
+      );
     }),
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
       function* (callerScope, input) {
@@ -5017,6 +4154,7 @@ const make = Effect.gen(function* () {
       const nowMs = yield* Clock.currentTimeMillis;
       const titleContains = input.titleContains?.normalize("NFC").toLocaleLowerCase();
       const candidates = projectThreads
+        .filter((thread) => threadId !== undefined || !isImplicitJobForkThreadId(thread.id))
         .filter(
           (thread) =>
             input.settled === undefined || threadSettlement(thread).settled === input.settled,
@@ -5159,82 +4297,18 @@ const make = Effect.gen(function* () {
         input.afterPosition === undefined &&
         input.itemId === undefined &&
         (input.beforePosition === undefined || input.beforePosition >= timeline.totalItems);
-      let forkPrefix: OrchestratorMcpThreadForkPrefix | undefined;
-      if (deltaOnlyFork) {
-        let prefixInfo =
-          threadManagement.getForkPrefixInfo !== undefined
-            ? yield* threadManagement
-                .getForkPrefixInfo(shell.id)
-                .pipe(Effect.mapError(threadManagementFailure))
-            : null;
-        if (threadManagement.getForkPrefixInfo === undefined) {
-          const parentThreadId = forkParentThreadId(target.thread);
-          if (parentThreadId !== null) {
-            const parentShell = yield* threadManagement
-              .getThreadShell(parentThreadId)
-              .pipe(Effect.orElseSucceed(() => null));
-            prefixInfo = {
-              parentThreadId,
-              parentTitle: parentShell?.title ?? null,
-              parentDeleted: parentShell === null || parentShell.deletedAt !== null,
-              forkedFromRunId: forkSourceRunId(target.thread),
-              forkedFromMessageId: null,
-              forkedFromPosition: null,
-              omittedPrefixItemCount: 0,
-            };
-          }
-        }
-        if (prefixInfo !== null) {
-          forkPrefix = {
-            parentThreadId: prefixInfo.parentThreadId,
-            parentLink: threadLinkFor(
-              scope,
-              prefixInfo.parentThreadId,
-              prefixInfo.parentTitle ?? undefined,
-            ),
-            forkedFromRunId: prefixInfo.forkedFromRunId,
-            forkedFromMessageId: prefixInfo.forkedFromMessageId,
-            forkedFromPosition: prefixInfo.forkedFromPosition,
-            omittedPrefixItemCount: prefixInfo.omittedPrefixItemCount,
-            instruction: buildForkPrefixInstruction({
-              localItemCount: timeline.totalItems,
-              omittedPrefixItemCount: prefixInfo.omittedPrefixItemCount,
-              parentThreadId: prefixInfo.parentThreadId,
-              parentDeleted: prefixInfo.parentDeleted,
-              forkedFromPosition: prefixInfo.forkedFromPosition,
-            }),
-          };
-        }
-      }
-      const shouldLoadChildForks =
-        input.includeForks === true || (input.includeForks !== false && firstPage);
-      const listedForks =
-        shouldLoadChildForks && threadManagement.listChildForks !== undefined
-          ? yield* threadManagement
-              .listChildForks(shell.id, {
-                limit: input.forksLimit ?? DEFAULT_CHILD_FORKS_LIMIT,
-                includeArchived: input.includeArchivedForks !== false,
-              })
-              .pipe(Effect.mapError(threadManagementFailure))
-          : null;
-      const childForksPayload =
-        listedForks !== null && (listedForks.totalCount > 0 || input.includeForks === true)
-          ? {
-              childForks: listedForks.forks.map((entry): OrchestratorMcpThreadChildFork => ({
-                threadId: entry.shell.id,
-                link: threadLinkFor(scope, entry.shell.id, entry.shell.title),
-                title: entry.shell.title,
-                kind: entry.kind,
-                forkedFromRunId: entry.forkedFromRunId,
-                status: threadStatus(entry.shell),
-                archived: entry.shell.archivedAt !== null,
-                localItemCount: entry.localItemCount,
-                createdAt: DateTime.formatIso(entry.shell.createdAt),
-                updatedAt: DateTime.formatIso(entry.shell.updatedAt),
-              })),
-              totalForkCount: listedForks.totalCount,
-            }
-          : {};
+      const { forkPrefix, childForksPayload } = yield* resolveForkReadMetadata({
+        scope,
+        shell,
+        targetThread: target.thread,
+        deltaOnlyFork,
+        firstPage,
+        localItemCount: timeline.totalItems,
+        input,
+        threadManagement,
+        threadManagementFailure,
+        threadStatus,
+      });
       const nowMs = yield* Clock.currentTimeMillis;
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       const thread = threadDetail(
@@ -5375,7 +4449,25 @@ const make = Effect.gen(function* () {
       const mode = input.mode ?? "auto";
       if (mode === "fork") {
         yield* assertSendableThread(target.thread, parent?.thread.id, agentCityStore);
-        return yield* sendToThreadFork(scope, input, parent, target);
+        return yield* ForkSendService.sendToThreadFork(
+          {
+            threadManagement,
+            cachePreservingFork,
+            pinStore,
+            forkSendLocks,
+            serviceScope,
+            requestKey,
+            stablePart,
+            stableCommandId,
+            stableOperationMessageId,
+            isThreadManagementError,
+            threadManagementFailure,
+          },
+          scope,
+          input,
+          parent,
+          target,
+        );
       }
 
       yield* assertSendableThread(target.thread, parent?.thread.id, agentCityStore, {

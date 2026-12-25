@@ -474,6 +474,9 @@ export interface AgentCityStoreShape {
   readonly getMailboxMessage: (
     id: MailboxMessageId,
   ) => Effect.Effect<MailboxMessage | null, AgentCityError>;
+  readonly findActiveTriageMessageByFork: (
+    forkThreadId: ThreadId,
+  ) => Effect.Effect<MailboxMessage | null, AgentCityError>;
   readonly listMailboxMessages: (input: {
     readonly cityId?: AgentCityId | undefined;
     readonly postboxId?: PostboxId | undefined;
@@ -1346,6 +1349,22 @@ const make = Effect.gen(function* () {
     }),
 
     getMailboxMessage,
+
+    findActiveTriageMessageByFork: Effect.fn("AgentCityStore.findActiveTriageMessageByFork")(
+      function* (forkThreadId) {
+        const rows = yield* sql
+          .unsafe<MailboxRow>(
+            `SELECT ${MAILBOX_SELECT_COLUMNS}
+         FROM agent_city_mailbox_messages
+         WHERE triage_fork_thread_id = ? AND status = 'processing'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+            [forkThreadId],
+          )
+          .pipe(Effect.mapError(mapSqlError("Failed to look up active postbox triage fork")));
+        return rows[0] === undefined ? null : mapMailboxRow(rows[0]);
+      },
+    ),
 
     listMailboxMessages: Effect.fn("AgentCityStore.listMailboxMessages")(function* (input) {
       const rows = yield* queryMailboxRows(input);

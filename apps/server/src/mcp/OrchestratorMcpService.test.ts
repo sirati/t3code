@@ -6556,9 +6556,10 @@ describe("OrchestratorMcpService thread stop", () => {
             .pipe(Effect.flip);
           assert.equal(conflictErr.code, "invalid_request");
 
-          // Fork is hidden (sideChat: true) with zero thread_workspace_state rows and excluded from thread list.
+          // Fork attaches as a subagent (never sideChat/fork) with zero thread_workspace_state rows and excluded from thread list.
           const noopForkProjection = yield* orchestrator.getThreadProjection(noopForkId);
-          assert.equal(noopForkProjection.thread.lineage.sideChat, true);
+          assert.equal(noopForkProjection.thread.lineage.relationshipToParent, "subagent");
+          assert.isUndefined(noopForkProjection.thread.lineage.sideChat);
           assert.equal(noopForkProjection.thread.lineage.parentThreadId, targetThreadId);
           const workspaceStateRows = yield* sql<{ readonly count: number }>`
             SELECT COUNT(*) as count FROM thread_workspace_state WHERE thread_id = ${noopForkId}
@@ -6604,9 +6605,13 @@ describe("OrchestratorMcpService thread stop", () => {
           assert.equal(untouchedTarget.runs.length, targetBeforeFork.runs.length);
           assert.equal(untouchedTarget.messages.length, targetBeforeFork.messages.length);
 
-          // Hidden fork is still discoverable via target's childForks on t3_thread_read.
+          // Implicit job forks attach as subagents and are excluded from conversation childForks.
           const targetRead = yield* service.readThread(senderScope, { threadId: targetThreadId });
-          assert.isTrue(targetRead.childForks?.some((fork) => fork.threadId === noopForkId));
+          assert.isFalse(
+            targetRead.childForks?.some((fork) => fork.threadId === noopForkId) ?? false,
+          );
+          const directForkRead = yield* service.readThread(senderScope, { threadId: noopForkId });
+          assert.equal(directForkRead.thread.threadId, noopForkId);
 
           const rejoinForkArchived = yield* orchestrator.streamDomainEvents.pipe(
             Stream.filter(

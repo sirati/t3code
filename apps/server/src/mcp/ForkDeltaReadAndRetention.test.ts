@@ -1472,18 +1472,16 @@ describe("delta-only fork reads, child-fork discovery, and ephemeral fork retent
 
         const scope = makeScope(mailboxBaseId);
 
-        // Reading mailbox base thread lists all 5 child forks newest-first (including archived ephemeral forks).
+        // Reading mailbox base thread lists only genuine conversation/side-chat forks (excluding
+        // implicit job forks such as postbox-triage, verifier, and scheduled-reminder forks).
         const baseRead = yield* mcp.readThread(scope, { threadId: mailboxBaseId });
         yield* encodeThreadRead(baseRead);
-        expect(baseRead.totalForkCount).toBe(5);
+        expect(baseRead.totalForkCount).toBe(2);
         expect(
           baseRead.childForks?.map((f) => [f.threadId, f.kind, f.archived, f.localItemCount]),
         ).toEqual([
           [plainForkId, "fork", false, 0],
           [sideChatForkId, "side_chat", false, 1],
-          [reminderForkId, "scheduled_reminder", false, 2],
-          [verifierForkId, "verifier", true, 3],
-          [triageForkId, "postbox_triage", true, 2],
         ]);
         for (const fork of baseRead.childForks ?? []) {
           expect(fork.link).toContain(fork.threadId);
@@ -1493,17 +1491,17 @@ describe("delta-only fork reads, child-fork discovery, and ephemeral fork retent
         // forksLimit bounds returned entries while keeping accurate totalForkCount.
         const boundedRead = yield* mcp.readThread(scope, {
           threadId: mailboxBaseId,
-          forksLimit: 2,
+          forksLimit: 1,
         });
-        expect(boundedRead.childForks).toHaveLength(2);
-        expect(boundedRead.totalForkCount).toBe(5);
+        expect(boundedRead.childForks).toHaveLength(1);
+        expect(boundedRead.totalForkCount).toBe(2);
 
         // includeArchivedForks: false filters out archived forks.
         const unarchivedOnlyRead = yield* mcp.readThread(scope, {
           threadId: mailboxBaseId,
           includeArchivedForks: false,
         });
-        expect(unarchivedOnlyRead.totalForkCount).toBe(3);
+        expect(unarchivedOnlyRead.totalForkCount).toBe(2);
         expect(unarchivedOnlyRead.childForks?.every((f) => !f.archived)).toBe(true);
 
         // includeForks: false omits childForks and totalForkCount.

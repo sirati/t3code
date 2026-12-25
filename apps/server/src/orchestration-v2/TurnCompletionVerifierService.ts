@@ -56,6 +56,8 @@ import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { parseEnvBoolean, parseEnvInt, rememberBoundedSet } from "../util/boundedCollection.ts";
+import { clearThreadAccountPin, settleAndArchiveEphemeralFork } from "./forkHelpers.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as SelfForkService from "./SelfForkService.ts";
 
@@ -302,20 +304,6 @@ export function evaluateTurnCompletionVerifierTrigger(
   return { eligible: true };
 }
 
-function parseEnvBoolean(value: string | undefined): boolean | undefined {
-  if (value === undefined) return undefined;
-  const normalized = value.trim().toLowerCase();
-  if (normalized === "1" || normalized === "true" || normalized === "on") return true;
-  if (normalized === "0" || normalized === "false" || normalized === "off") return false;
-  return undefined;
-}
-
-function parseEnvInt(value: string | undefined, min: number): number | undefined {
-  if (value === undefined) return undefined;
-  const parsed = Number.parseInt(value.trim(), 10);
-  return Number.isSafeInteger(parsed) && parsed >= min ? parsed : undefined;
-}
-
 function toSessionInfo(session: MutableVerifierSession): TurnCompletionVerifierSessionInfo {
   return {
     verifierThreadId: session.verifierThreadId,
@@ -327,15 +315,6 @@ function toSessionInfo(session: MutableVerifierSession): TurnCompletionVerifierS
     followUpCount: session.followUpCount,
     outcome: session.outcome,
   };
-}
-
-function rememberBoundedSet(set: Set<string>, key: string, maxSize: number): void {
-  set.delete(key);
-  set.add(key);
-  for (const oldest of set) {
-    if (set.size <= maxSize) break;
-    set.delete(oldest);
-  }
 }
 
 export interface TurnCompletionVerifierServiceShape {
@@ -464,35 +443,19 @@ const make = Effect.gen(function* () {
     if (activeVerifierByParent.get(session.parentThreadId) === session.verifierThreadId) {
       activeVerifierByParent.delete(session.parentThreadId);
     }
-    pinStore.clearPinnedAccount(session.verifierThreadId);
-    pinStore.forgetThread(session.verifierThreadId);
-
-    if (options.stopIfActive === true) {
-      yield* orchestrator
-        .dispatch({
-          type: "thread.stop",
-          commandId: CommandId.make(
-            `server:verifier-stop:${session.verifierThreadId}:${session.outcome}`,
-          ),
-          threadId: session.verifierThreadId,
-          reason: "Turn completion verification superseded.",
-        })
-        .pipe(Effect.ignore);
-    }
-    yield* orchestrator
-      .dispatch({
-        type: "thread.settle",
-        commandId: CommandId.make(`server:verifier-settle:${session.verifierThreadId}`),
-        threadId: session.verifierThreadId,
-      })
-      .pipe(Effect.ignore);
-    yield* orchestrator
-      .dispatch({
-        type: "thread.archive",
-        commandId: CommandId.make(`server:verifier-archive:${session.verifierThreadId}`),
-        threadId: session.verifierThreadId,
-      })
-      .pipe(Effect.ignore);
+    yield* settleAndArchiveEphemeralFork({
+      dispatch: orchestrator.dispatch,
+      pinStore,
+      forkThreadId: session.verifierThreadId,
+      commandPrefix: `server:verifier:${session.verifierThreadId}`,
+      stopIfActive: options.stopIfActive,
+      stopReason: "Turn completion verification superseded.",
+      stopCommandId: CommandId.make(
+        `server:verifier-stop:${session.verifierThreadId}:${session.outcome}`,
+      ),
+      settleCommandId: CommandId.make(`server:verifier-settle:${session.verifierThreadId}`),
+      archiveCommandId: CommandId.make(`server:verifier-archive:${session.verifierThreadId}`),
+    });
   });
 
   const handleVerifierRunUpdated = Effect.fn(
@@ -764,8 +727,7 @@ const make = Effect.gen(function* () {
       if (activeVerifierByParent.get(parentThreadId) === verifierThreadId) {
         activeVerifierByParent.delete(parentThreadId);
       }
-      pinStore.clearPinnedAccount(verifierThreadId);
-      pinStore.forgetThread(verifierThreadId);
+      clearThreadAccountPin(pinStore, verifierThreadId);
     });
 
     const forkExit = yield* Effect.exit(
@@ -775,8 +737,8 @@ const make = Effect.gen(function* () {
         sourceThreadId: parentThreadId,
         targetThreadId: verifierThreadId,
         sourcePoint: { type: "run", runId: latestRun.id },
-        title: "Turn completion check",
-        sideChat: true,
+        title: "[Verifier] Turn completion check",
+        asSubagent: true,
         createdBy: "system",
         creationSource: "server",
       }),

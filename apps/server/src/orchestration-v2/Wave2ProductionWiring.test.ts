@@ -50,7 +50,6 @@ import { HttpBody, HttpClient, HttpClientResponse, HttpRouter } from "effect/htt
 
 import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
 import * as AsyncInboxService from "../agentCity/AsyncInboxService.ts";
-import * as CachePreservingForkService from "../agentCity/CachePreservingForkService.ts";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
 import * as AssetSigner from "../assets/AssetSigner.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -547,7 +546,7 @@ it.effect(
       const lifecycleEvents = Context.get(ctx, ServerLifecycleEvents.ServerLifecycleEvents);
       const pinStore = Context.get(ctx, CliproxyAccountPinStore);
 
-      // 1. Verify all 9 Wave 2 services resolve cleanly from layerProduction + shared pin store.
+      // 1. Verify all unified Wave 2 services resolve cleanly from layerProduction + shared pin store.
       const verifier = Context.get(
         ctx,
         TurnCompletionVerifierService.TurnCompletionVerifierService,
@@ -555,10 +554,6 @@ it.effect(
       const selfFork = Context.get(ctx, SelfForkService.SelfForkService);
       const sideChatFork = Context.get(ctx, SideChatCacheForkService.SideChatCacheForkService);
       const forkCacheMonitor = Context.get(ctx, ForkCacheMonitor.ForkCacheMonitor);
-      const cachePreservingFork = Context.get(
-        ctx,
-        CachePreservingForkService.CachePreservingForkService,
-      );
       const scheduledReminderFork = Context.get(
         ctx,
         ScheduledReminderForkService.ScheduledReminderForkService,
@@ -570,8 +565,8 @@ it.effect(
       expect(typeof verifier.start).toBe("function");
       expect(typeof selfFork.start).toBe("function");
       expect(typeof sideChatFork.dispatchMessage).toBe("function");
+      expect(typeof sideChatFork.forkPreservingCache).toBe("function");
       expect(typeof forkCacheMonitor.evaluateForkRun).toBe("function");
-      expect(typeof cachePreservingFork.forkPreservingCache).toBe("function");
       expect(typeof scheduledReminderFork.dispatchForkedReminder).toBe("function");
       expect(typeof asyncInbox.handleWaitRequest).toBe("function");
       expect(typeof userMessage.submitMessage).toBe("function");
@@ -740,30 +735,33 @@ it.effect(
         "t3_message_user_edit",
         "t3_mailbox",
         "t3_city",
-        "t3_mailbox_triage",
         "t3_mailbox_receive",
         "t3_thread_set_project",
       ]) {
         expect(normalToolNames).toContain(expectedCallerTool);
       }
       expect(normalToolNames).not.toContain("t3_mailbox_instruct");
+      expect(normalToolNames).not.toContain("t3_mailbox_triage");
       const mailboxToolSchema = normalTools.find((tool) => tool.name === "t3_mailbox");
       expect(mailboxToolSchema?.inputSchema?.properties?.action?.enum).not.toContain("send");
+      const cityToolSchema = normalTools.find((tool) => tool.name === "t3_city");
+      expect(cityToolSchema?.inputSchema?.properties?.action?.enum).not.toContain("fork_loop");
       for (const hiddenTool of [
         ...TURN_COMPLETION_VERIFIER_TOOL_NAMES,
         ...SCHEDULED_REMINDER_TOOL_NAMES,
+        "t3_mailbox_triage",
       ]) {
         expect(normalToolNames).not.toContain(hiddenTool);
       }
 
-      // Deferred-proxy tool_search must also hide verifier-only and reminder-only tools from normal threads.
+      // Deferred-proxy tool_search must also hide verifier, reminder, and postbox triage tools from normal threads.
       const searchResp = yield* mcpRpc(httpClient, {
         token: normalToken,
         method: "tools/call",
         exposure: "deferred-proxy",
         params: {
           name: "tool_search",
-          arguments: { query: "verifier done reminder notify human" },
+          arguments: { query: "verifier done reminder notify human mailbox triage" },
         },
       });
       expect(searchResp.status).toBe(200);
@@ -777,11 +775,12 @@ it.effect(
       for (const hiddenTool of [
         ...TURN_COMPLETION_VERIFIER_TOOL_NAMES,
         ...SCHEDULED_REMINDER_TOOL_NAMES,
+        "t3_mailbox_triage",
       ]) {
         expect(searchedNames).not.toContain(hiddenTool);
       }
 
-      // Outside OAuth client must NOT see verifier, reminder, or thread-only Wave 2 tools.
+      // Outside OAuth client must NOT see verifier, reminder, triage, or thread-only Wave 2 tools.
       const outsideListResp = yield* mcpRpc(httpClient, {
         token: OUTSIDE_CLIENT_TOKEN,
         method: "tools/list",
@@ -793,6 +792,11 @@ it.effect(
       for (const hiddenFromOutside of [
         ...TURN_COMPLETION_VERIFIER_TOOL_NAMES,
         ...SCHEDULED_REMINDER_TOOL_NAMES,
+        "t3_mailbox_triage",
+        "t3_mailbox",
+        "t3_city",
+        "t3_thread_compact",
+        "t3_thread_fork_handoff",
         "t3_thread_fork_self",
         "t3_message_user",
         "t3_message_user_edit",
@@ -1210,6 +1214,49 @@ it.effect(
       });
       expect(persistedMailboxMessages).toHaveLength(1);
       expect(persistedMailboxMessages[0]?.rawBody).toBe("Production wiring postbox message");
+
+      // Active postbox triage fork threads MUST eagerly see `t3_mailbox_triage` under deferred-proxy
+      // (while still hiding verifier and reminder tools). Use a dedicated row so the async triage
+      // fiber spawned for `sendToPostboxResp` cannot race and flip its status before `tools/list`.
+      const activeTriageForkId = ThreadId.make("postbox-triage:wave2-smoke-active-triage");
+      const activeTriageMessageId = MailboxMessageId.make("mail:wave2-smoke-active-triage");
+      yield* cityStore.insertMailboxMessage({
+        id: activeTriageMessageId,
+        postboxId: smokePostboxId,
+        cityId: null,
+        fromThreadId: senderThreadId,
+        toThreadId: threadId,
+        subject: "Active triage scope check",
+        rawBody: "Verify t3_mailbox_triage visibility for active triage forks.",
+        createdAt: IsoDateTime.make("2026-12-23T12:00:01.000Z"),
+      });
+      yield* cityStore.markMailboxProcessing({
+        id: activeTriageMessageId,
+        triageForkThreadId: activeTriageForkId,
+        now: IsoDateTime.make("2026-12-23T12:00:01.000Z"),
+      });
+      const triageIssued = yield* sessionRegistry.issue({
+        threadId: activeTriageForkId,
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+        capabilities: new Set(["orchestration"]),
+      });
+      const triageToken = triageIssued.config.authorizationHeader.slice("Bearer ".length);
+      const triageListResp = yield* mcpRpc(httpClient, {
+        token: triageToken,
+        method: "tools/list",
+        exposure: "deferred-proxy",
+      });
+      expect(triageListResp.status).toBe(200);
+      const triageToolNames = (
+        (triageListResp.body.result?.tools ?? []) as ReadonlyArray<{ readonly name: string }>
+      ).map((tool) => tool.name);
+      expect(triageToolNames).toContain("t3_mailbox_triage");
+      for (const otherScopedTool of [
+        ...TURN_COMPLETION_VERIFIER_TOOL_NAMES,
+        ...SCHEDULED_REMINDER_TOOL_NAMES,
+      ]) {
+        expect(triageToolNames).not.toContain(otherScopedTool);
+      }
 
       // Confirm orchestrator is healthy before teardown.
       const snapshot = yield* orchestrator.getThreadSnapshot(threadId);

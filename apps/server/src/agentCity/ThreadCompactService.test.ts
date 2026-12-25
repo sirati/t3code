@@ -14,10 +14,10 @@ import {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import * as SideChatCacheForkService from "../orchestration-v2/SideChatCacheForkService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
-import * as CachePreservingForkService from "./CachePreservingForkService.ts";
 import * as ThreadCompactService from "./ThreadCompactService.ts";
 
 interface RecordedSend {
@@ -142,7 +142,7 @@ function makeTestHarness(options: {
   } as unknown as ProviderRegistry.ProviderRegistry["Service"];
 
   const cacheForkLayer = options.useCachePreservingFork
-    ? Layer.succeed(CachePreservingForkService.CachePreservingForkService, {
+    ? Layer.succeed(SideChatCacheForkService.SideChatCacheForkService, {
         forkPreservingCache: (input) =>
           Effect.sync(() => {
             cacheForkCalls.push(input);
@@ -163,6 +163,8 @@ function makeTestHarness(options: {
               initialRunId: null,
             };
           }),
+        dispatchMessage: (_cmd, inner) => inner(),
+        dispatchMessageWithOutcome: () => Effect.die("unused"),
       })
     : Layer.empty;
 
@@ -293,14 +295,17 @@ describe("ThreadCompactService", () => {
       // Crucial invariant: zero messages were ever dispatched to baseThread!
       expect(harness.sent.filter((s) => s.threadId === baseThread)).toHaveLength(0);
       expect(harness.sent.filter((s) => s.threadId === result.forkThreadId)).toHaveLength(2);
-      // Hidden sideChat fork is created, then settled and archived after completion.
+      // Implicit job fork is created as a subagent (never sideChat/fork), then settled and archived.
       expect(
         harness.dispatched.find((entry) => entry.type === "thread.fork")?.payload,
       ).toMatchObject({
         sourceThreadId: baseThread,
         targetThreadId: result.forkThreadId,
-        sideChat: true,
+        asSubagent: true,
       });
+      expect(
+        harness.dispatched.find((entry) => entry.type === "thread.fork")?.payload.sideChat,
+      ).toBeUndefined();
       expect(
         harness.dispatched.filter(
           (entry) =>
@@ -392,10 +397,11 @@ describe("ThreadCompactService", () => {
         expect(harness.cacheForkCalls[1]).toMatchObject({
           threadId: sourceThread,
           forkKind: "compact_loop",
-          sideChat: true,
+          asSubagent: true,
           busyForkStrategy: "last_completed_turn",
           busyForkPolicy: { maxActiveTurnAgeMsForDirectFork: 600_000 },
         });
+        expect(harness.cacheForkCalls[1]?.sideChat).toBeUndefined();
       }),
   );
 

@@ -21,14 +21,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import type * as Types from "effect/Types";
 import { AiError, McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
-import {
-  Headers,
-  HttpBody,
-  HttpEffect,
-  HttpRouter,
-  HttpServerRequest,
-  HttpServerResponse,
-} from "effect/http";
+import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
   AuthSessionId,
   DeviceToolError,
@@ -38,10 +31,8 @@ import {
   ProviderInteractionMode,
   type RunId,
   RuntimeMode,
-  SCHEDULED_REMINDER_TOOL_NAME_SET,
   OrchestrationV2LinkedSender,
   ThreadId,
-  TURN_COMPLETION_VERIFIER_TOOL_NAME_SET,
 } from "@t3tools/contracts";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -55,8 +46,6 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import * as TurnCompletionVerifierService from "../orchestration-v2/TurnCompletionVerifierService.ts";
-import * as ScheduledReminderForkService from "../scheduledTasks/ScheduledReminderForkService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
@@ -70,6 +59,8 @@ import {
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import * as ForkToolkits from "./ForkToolkits.ts";
+import { makeKeptSessionMcpRebinder } from "./KeptSessionMcpRebind.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -109,14 +100,6 @@ import * as AttachmentHandlers from "./toolkits/attachment/handlers.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
-import { AgentCityMailboxToolkit, AgentCityToolkit } from "./toolkits/agentCity/tools.ts";
-import * as AgentCityHandlers from "./toolkits/agentCity/handlers.ts";
-import { ScheduledReminderToolkit } from "./toolkits/scheduledReminder/tools.ts";
-import * as ScheduledReminderHandlers from "./toolkits/scheduledReminder/handlers.ts";
-import { SelfForkToolkit } from "./toolkits/selfFork/tools.ts";
-import * as SelfForkHandlers from "./toolkits/selfFork/handlers.ts";
-import { TurnCompletionVerifierToolkit } from "./toolkits/turnCompletionVerifier/tools.ts";
-import * as TurnCompletionVerifierHandlers from "./toolkits/turnCompletionVerifier/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -147,8 +130,6 @@ import {
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
-import { UserMessageToolkit } from "./toolkits/userMessage/tools.ts";
-import * as UserMessageHandlers from "./toolkits/userMessage/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
@@ -230,73 +211,6 @@ const normalizeMcpHttpResponse = (
 // The first protocol is the fallback for clients that offer an unknown version.
 const mcpProtocols = [McpProtocol.v2025_06_18, McpProtocol.v2026_07_28] as const;
 const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const KEPT_REBIND_PROTOCOL_VERSION = McpProtocol.v2025_06_18.protocolVersion;
-const MAX_REBOUND_KEPT_SESSIONS = 2_048;
-const HOP_BY_HOP_REQUEST_HEADERS = new Set([
-  "connection",
-  "content-length",
-  "host",
-  "keep-alive",
-  "origin",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-]);
-
-const buildSyntheticMcpRequest = (
-  baseRequest: HttpServerRequest.HttpServerRequest,
-  input: {
-    readonly body: string;
-    readonly omitHeaders?: ReadonlySet<string>;
-    readonly setHeaders?: Readonly<Record<string, string>>;
-  },
-): HttpServerRequest.HttpServerRequest => {
-  const url = Option.getOrElse(
-    requestUrl(baseRequest),
-    () => new URL(baseRequest.url, "http://127.0.0.1"),
-  );
-  const headers = new globalThis.Headers();
-  for (const [key, value] of Object.entries(baseRequest.headers)) {
-    const lower = key.toLowerCase();
-    if (HOP_BY_HOP_REQUEST_HEADERS.has(lower) || input.omitHeaders?.has(lower) === true) {
-      continue;
-    }
-    if (value !== undefined) {
-      headers.set(lower, value);
-    }
-  }
-  for (const [key, value] of Object.entries(input.setHeaders ?? {})) {
-    headers.set(key.toLowerCase(), value);
-  }
-  return HttpServerRequest.fromWeb(
-    new Request(url.toString(), {
-      method: "POST",
-      headers,
-      body: input.body,
-    }),
-  );
-};
-
-const rememberBoundedMap = <K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void => {
-  map.delete(key);
-  map.set(key, value);
-  for (const oldest of map.keys()) {
-    if (map.size <= maxSize) break;
-    map.delete(oldest);
-  }
-};
-
-const rememberBoundedSet = <K>(set: Set<K>, key: K, maxSize: number): void => {
-  set.delete(key);
-  set.add(key);
-  for (const oldest of set) {
-    if (set.size <= maxSize) break;
-    set.delete(oldest);
-  }
-};
 
 /**
  * Effect answers 400 to a notification a sessionless protocol does not define, because it requires
@@ -440,12 +354,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
-  const turnCompletionVerifier = yield* Effect.serviceOption(
-    TurnCompletionVerifierService.TurnCompletionVerifierService,
-  );
-  const scheduledReminderFork = yield* Effect.serviceOption(
-    ScheduledReminderForkService.ScheduledReminderForkService,
-  );
+  const resolveForkScope = yield* ForkToolkits.makeForkScopeResolver;
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -572,14 +481,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
-    const verifierSession =
-      limited.thread === undefined || Option.isNone(turnCompletionVerifier)
-        ? undefined
-        : yield* turnCompletionVerifier.value.getVerifierSession(limited.thread.threadId);
-    const reminderForkSession =
-      limited.thread === undefined || Option.isNone(scheduledReminderFork)
-        ? undefined
-        : yield* scheduledReminderFork.value.getForkSession(limited.thread.threadId);
+    const forkScope = yield* resolveForkScope(limited.thread?.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -593,31 +495,11 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       threadGroups,
       origin,
       ...(forge === undefined ? {} : { forge }),
-      ...(verifierSession === undefined
-        ? {}
-        : {
-            turnCompletionVerifier: {
-              parentThreadId: verifierSession.parentThreadId,
-              parentRunId: verifierSession.parentRunId,
-            },
-          }),
-      ...(reminderForkSession === undefined
-        ? {}
-        : {
-            scheduledReminderFork: {
-              parentThreadId: reminderForkSession.parentThreadId,
-              taskId: reminderForkSession.taskId,
-            },
-          }),
+      ...forkScope,
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
-  // Kept provider subprocesses survive a T3 Code restart holding their pre-restart MCP-Session-Id.
-  // Rebind those stale session IDs onto a fresh stateful MCP session on the new server so already-
-  // running bridges and external CLIs (Claude, Codex, Antigravity) never get stuck on HTTP 404.
-  const reboundKeptSessions = new Map<string, string>();
-  const terminatedKeptSessions = new Set<string>();
-  const rebindKeptInFlight = new Map<string, Deferred.Deferred<string | undefined>>();
+  const keptSessionRebinder = makeKeptSessionMcpRebinder(packageJson.version);
 
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
   return Effect.fnUntraced(function* (httpEffect) {
@@ -649,154 +531,14 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
           ? (effect) => effect
           : Effect.provideService(HttpServerRequest.HttpServerRequest, targetRequest),
       );
-    const runSyntheticRequest = Effect.fnUntraced(function* (
-      syntheticRequest: HttpServerRequest.HttpServerRequest,
-    ) {
-      let captured: HttpServerResponse.HttpServerResponse | undefined;
-      // Run inside a child fiber so HttpEffect.toHandled's RequestFrame, Scope, and
-      // uninterruptible entry stay completely isolated from the outer request fiber.
-      const fiber = yield* HttpEffect.toHandled(
-        httpEffect.pipe(Effect.provideService(McpInvocationContext.McpInvocationContext, admitted)),
-        (_req, response) =>
-          Effect.sync(() => {
-            captured = response;
-          }),
-      ).pipe(
-        Effect.provideService(HttpServerRequest.HttpServerRequest, syntheticRequest),
-        Effect.forkChild,
-      );
-      yield* Fiber.await(fiber);
-      return captured;
+    const rebound = yield* keptSessionRebinder.handle({
+      request,
+      admitted,
+      httpEffect,
+      runEffectWithRequest,
+      finalizeResponse,
     });
-    const rebindKeptSession = (rebindKey: string): Effect.Effect<string | undefined> =>
-      Effect.suspend(() => {
-        const existing = reboundKeptSessions.get(rebindKey);
-        if (existing !== undefined) return Effect.succeed(existing);
-        const pending = rebindKeptInFlight.get(rebindKey);
-        if (pending !== undefined) return Deferred.await(pending);
-        return Effect.uninterruptible(
-          Effect.gen(function* () {
-            const deferred = yield* Deferred.make<string | undefined>();
-            rebindKeptInFlight.set(rebindKey, deferred);
-            let reboundSessionId: string | undefined;
-            return yield* Effect.gen(function* () {
-              const initRequest = buildSyntheticMcpRequest(request, {
-                omitHeaders: new Set([
-                  "mcp-session-id",
-                  "mcp-protocol-version",
-                  "mcp-method",
-                  "mcp-name",
-                ]),
-                setHeaders: {
-                  "content-type": "application/json",
-                  accept: "application/json, text/event-stream",
-                },
-                body: encodeJsonText({
-                  jsonrpc: "2.0",
-                  id: "t3-kept-rebind-init",
-                  method: "initialize",
-                  params: {
-                    protocolVersion: KEPT_REBIND_PROTOCOL_VERSION,
-                    capabilities: {},
-                    clientInfo: { name: "t3-code-kept-session", version: packageJson.version },
-                  },
-                }),
-              });
-              const initResponse = yield* runSyntheticRequest(initRequest);
-              const nextSessionId =
-                initResponse?.status === 200 ? initResponse.headers["mcp-session-id"] : undefined;
-              if (nextSessionId === undefined) return undefined;
-              const negotiatedVersion =
-                initResponse?.headers["mcp-protocol-version"] ?? KEPT_REBIND_PROTOCOL_VERSION;
-              const initializedRequest = buildSyntheticMcpRequest(request, {
-                omitHeaders: new Set(["mcp-method", "mcp-name"]),
-                setHeaders: {
-                  "content-type": "application/json",
-                  accept: "application/json, text/event-stream",
-                  "mcp-session-id": nextSessionId,
-                  "mcp-protocol-version": negotiatedVersion,
-                },
-                body: encodeJsonText({
-                  jsonrpc: "2.0",
-                  method: "notifications/initialized",
-                }),
-              });
-              yield* runSyntheticRequest(initializedRequest);
-              rememberBoundedMap(
-                reboundKeptSessions,
-                rebindKey,
-                nextSessionId,
-                MAX_REBOUND_KEPT_SESSIONS,
-              );
-              reboundSessionId = nextSessionId;
-              yield* Effect.logDebug("rebound kept MCP session across restart", {
-                threadId: admitted.thread?.threadId,
-                providerSessionId: admitted.thread?.providerSessionId,
-              });
-              return nextSessionId;
-            }).pipe(
-              Effect.ensuring(
-                Effect.sync(() => {
-                  rebindKeptInFlight.delete(rebindKey);
-                }).pipe(
-                  Effect.andThen(
-                    Effect.suspend(() => Deferred.succeed(deferred, reboundSessionId)).pipe(
-                      Effect.ignore,
-                    ),
-                  ),
-                ),
-              ),
-            );
-          }),
-        );
-      });
-
-    const clientSessionId = request.headers["mcp-session-id"];
-    if (admitted.thread?.keptAcrossRestart === true && clientSessionId !== undefined) {
-      const rebindKey = `${admitted.thread.providerSessionId}\0${clientSessionId}`;
-      if (request.method === "DELETE") {
-        rememberBoundedSet(terminatedKeptSessions, rebindKey, MAX_REBOUND_KEPT_SESSIONS);
-        const mapped = reboundKeptSessions.get(rebindKey);
-        if (mapped !== undefined) {
-          reboundKeptSessions.delete(rebindKey);
-          const deleteRequest = request.modify({
-            headers: Headers.set(request.headers, "mcp-session-id", mapped),
-          });
-          return finalizeResponse(yield* runEffectWithRequest(deleteRequest));
-        }
-        return finalizeResponse(yield* runEffectWithRequest(request));
-      }
-      if (request.method === "POST" && !terminatedKeptSessions.has(rebindKey)) {
-        const mapped = reboundKeptSessions.get(rebindKey);
-        if (mapped !== undefined) {
-          const mappedRequest = request.modify({
-            headers: Headers.set(request.headers, "mcp-session-id", mapped),
-          });
-          const mappedResponse = yield* runEffectWithRequest(mappedRequest);
-          if (mappedResponse.status === 404) {
-            reboundKeptSessions.delete(rebindKey);
-          }
-          return finalizeResponse(mappedResponse);
-        }
-        const firstResponse = yield* runEffectWithRequest(request);
-        if (firstResponse.status !== 404) {
-          return finalizeResponse(firstResponse);
-        }
-        const bodyText = yield* request.text.pipe(Effect.orElseSucceed(() => undefined));
-        if (bodyText === undefined) {
-          return finalizeResponse(firstResponse);
-        }
-        const reboundSessionId = yield* rebindKeptSession(rebindKey);
-        if (reboundSessionId === undefined) {
-          return finalizeResponse(firstResponse);
-        }
-        const retryRequest = buildSyntheticMcpRequest(request, {
-          setHeaders: { "mcp-session-id": reboundSessionId },
-          body: bodyText,
-        });
-        return finalizeResponse(yield* runEffectWithRequest(retryRequest));
-      }
-    }
+    if (rebound !== undefined) return rebound;
 
     return finalizeResponse(yield* runEffectWithRequest(request));
   }) satisfies McpAuthMiddleware;
@@ -1875,6 +1617,8 @@ const servedToolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, R
   handlers: McpToolAccess.HandlersLayer<Tools, EX, RX> & RequirePresentation<Tools>,
 ) => toolkitRegistration(toolkit, handlers);
 
+export type ServedToolkitRegistration = typeof servedToolkitRegistration;
+
 const imageToolRegistration = <Tools extends Record<string, Tool.Any>, A, E, R, EX, RX>(
   register: Effect.Effect<A, E, R>,
   handlers: McpToolAccess.HandlersLayer<Tools, EX, RX> & RequirePresentation<Tools>,
@@ -1912,11 +1656,6 @@ export const layerThreadToolkit = servedToolkitRegistration(ThreadToolkit, Threa
 const layerWorkflowToolkit = servedToolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer);
 
 export const layerMessageToolkit = servedToolkitRegistration(MessageToolkit, MessageHandlers.layer);
-
-export const layerUserMessageToolkit = servedToolkitRegistration(
-  UserMessageToolkit,
-  UserMessageHandlers.layer,
-);
 
 const layerWorktreeToolkitRegistration = servedToolkitRegistration(
   WorktreeToolkit,
@@ -1976,25 +1715,8 @@ export const layerPullRequestsToolkit = servedToolkitRegistration(
 ).pipe(Layer.provide(PullRequestWatchService.layer));
 
 const layerIssuesToolkit = servedToolkitRegistration(IssuesToolkit, IssuesHandlers.layer);
-const layerSelfForkToolkit = servedToolkitRegistration(SelfForkToolkit, SelfForkHandlers.layer);
-
-/** Verifier-only tools; registered outside `layerTools` so normal thread context budgets stay unchanged. */
-export const layerTurnCompletionVerifierToolkit = servedToolkitRegistration(
-  TurnCompletionVerifierToolkit,
-  TurnCompletionVerifierHandlers.layer,
-);
-
-/** Forked scheduled-reminder tools; registered outside `layerTools` so normal thread context budgets stay unchanged. */
-export const layerScheduledReminderToolkit = servedToolkitRegistration(
-  ScheduledReminderToolkit,
-  ScheduledReminderHandlers.layer,
-);
-
-const layerAgentCityToolkit = servedToolkitRegistration(AgentCityToolkit, AgentCityHandlers.layer);
-const layerAgentCityMailboxToolkit = servedToolkitRegistration(
-  AgentCityMailboxToolkit,
-  AgentCityHandlers.layerMailboxTools,
-);
+const forkToolkits = ForkToolkits.makeForkToolkits(servedToolkitRegistration);
+export const { layerTurnCompletionVerifierToolkit, layerScheduledReminderToolkit } = forkToolkits;
 
 const layerDeviceStandardToolkitRegistration = servedToolkitRegistration(
   DeviceStandardToolkit,
@@ -2046,9 +1768,7 @@ export const layerTools = Layer.mergeAll(
   layerOrchestratorToolkit,
   layerThreadToolkit,
   layerWorkflowToolkit,
-  layerAgentCityToolkit,
-  layerAgentCityMailboxToolkit,
-  layerSelfForkToolkit,
+  forkToolkits.layerTools,
   layerAttachmentToolkit,
   layerProjectRegistration,
   layerFeedbackToolkit,
@@ -2062,7 +1782,6 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
-  layerUserMessageToolkit,
 );
 
 const enabledWhenFallbackClient = {
@@ -2265,18 +1984,7 @@ const layerDeferredListing = McpServer.visibility(
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
       const scopeValue = Option.getOrUndefined(scope);
       const providerSessionId = scopeValue?.thread?.providerSessionId;
-      // Verifier subthreads must always see their completion tools eagerly, even under deferred modes.
-      if (
-        scopeValue?.turnCompletionVerifier !== undefined &&
-        TURN_COMPLETION_VERIFIER_TOOL_NAME_SET.has(target)
-      ) {
-        return true;
-      }
-      // Forked scheduled reminder threads must always see their reminder tools eagerly, even under deferred modes.
-      if (
-        scopeValue?.scheduledReminderFork !== undefined &&
-        SCHEDULED_REMINDER_TOOL_NAME_SET.has(target)
-      ) {
+      if (ForkToolkits.isEagerlyListedScopedForkTool(scopeValue, target)) {
         return true;
       }
       if (
@@ -2367,8 +2075,7 @@ export const layerMilestoneEvents = Layer.effectDiscard(
 export const layer = layerMcpTransport(
   Layer.mergeAll(
     layerTools,
-    layerTurnCompletionVerifierToolkit,
-    layerScheduledReminderToolkit,
+    forkToolkits.layerScopedToolkits,
     layerToolSearch,
     layerMilestoneEvents,
   ).pipe(Layer.provide(ToolFailures.layer)),

@@ -3,7 +3,6 @@ import {
   AgentCitySummary,
   BusyForkPolicyPatch,
   BusyForkStrategy,
-  ForkLoopRunResult,
   MailboxBrowseResult,
   MailboxDeliveryId,
   MailboxInboxDelivery,
@@ -29,9 +28,13 @@ import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import * as AgentCityService from "../../../agentCity/AgentCityService.ts";
+import * as AsyncInboxService from "../../../agentCity/AsyncInboxService.ts";
 import * as ThreadCompactService from "../../../agentCity/ThreadCompactService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+
+const POSTBOX_TRIAGE_TOOL_NAMES = ["t3_mailbox_triage"] as const;
+export const POSTBOX_TRIAGE_TOOL_NAME_SET: ReadonlySet<string> = new Set(POSTBOX_TRIAGE_TOOL_NAMES);
 
 const ThreadCompactTool = Tool.make("t3_thread_compact", {
   description:
@@ -52,7 +55,8 @@ const ThreadCompactTool = Tool.make("t3_thread_compact", {
 })
   .annotate(Tool.Title, "Compact thread")
   .annotate(Tool.Strict, true)
-  .annotate(Tool.Destructive, true);
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const ThreadForkHandoffTool = Tool.make("t3_thread_fork_handoff", {
   description:
@@ -83,7 +87,8 @@ const ThreadForkHandoffTool = Tool.make("t3_thread_fork_handoff", {
 })
   .annotate(Tool.Title, "Fork thread with handoff")
   .annotate(Tool.Strict, true)
-  .annotate(Tool.Destructive, true);
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const MailboxTool = Tool.make("t3_mailbox", {
   description:
@@ -120,7 +125,8 @@ const MailboxTool = Tool.make("t3_mailbox", {
 })
   .annotate(Tool.Title, "Agent mailbox")
   .annotate(Tool.Strict, true)
-  .annotate(Tool.Destructive, true);
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const MailboxTriageTool = Tool.make("t3_mailbox_triage", {
   description:
@@ -155,7 +161,7 @@ const MailboxTriageTool = Tool.make("t3_mailbox_triage", {
   .annotate(Tool.Title, "Postbox triage action")
   .annotate(Tool.Strict, true)
   .annotate(Tool.Destructive, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.postboxTriageOnly);
 
 export const AsyncInboxSourceKindSchema = Schema.Literals([
   "mailbox",
@@ -207,11 +213,7 @@ const MailboxReceiveTool = Tool.make("t3_mailbox_receive", {
   success: MailboxReceiveToolResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return" as const,
-  dependencies: [
-    McpInvocationContext.McpInvocationContext,
-    AgentCityService.AgentCityService,
-    ThreadManagementService.ThreadManagementService,
-  ],
+  dependencies: [McpInvocationContext.McpInvocationContext, AsyncInboxService.AsyncInboxService],
 })
   .annotate(Tool.Title, "Receive mailbox messages")
   .annotate(Tool.Readonly, true)
@@ -221,34 +223,22 @@ const MailboxReceiveTool = Tool.make("t3_mailbox_receive", {
 
 const CityTool = Tool.make("t3_city", {
   description:
-    "Agent City control. `status`: inspect the current thread's city workers, roles, threadIds, and postbox routes. `fork_loop`: run `taskPrompt` in a hidden fork of `baseThreadId` and append a durable note only if new info is found.",
+    "Inspect the current thread's Agent City workers, roles, threadIds, and postbox routes.",
   parameters: Schema.Struct({
-    action: Schema.Literals(["status", "fork_loop"]),
+    action: Schema.Literals(["status"]),
     cityId: Schema.optional(AgentCityId),
     threadId: Schema.optional(ThreadId),
-    baseThreadId: Schema.optional(ThreadId),
-    taskPrompt: Schema.optional(TrimmedNonEmptyString),
-    reflectionPrompt: Schema.optional(Schema.String),
-    title: Schema.optional(TrimmedNonEmptyString),
-    busyForkStrategy: Schema.optional(BusyForkStrategy),
-    busyForkPolicy: Schema.optional(BusyForkPolicyPatch),
   }),
-  success: Schema.Union([
-    Schema.Struct({ city: Schema.NullOr(AgentCitySummary) }),
-    ForkLoopRunResult,
-  ]),
+  success: Schema.Struct({ city: Schema.NullOr(AgentCitySummary) }),
   failure: OrchestratorMcpFailure,
   failureMode: "return" as const,
-  dependencies: [
-    McpInvocationContext.McpInvocationContext,
-    AgentCityService.AgentCityService,
-    ThreadCompactService.ThreadCompactService,
-    ThreadManagementService.ThreadManagementService,
-  ],
+  dependencies: [McpInvocationContext.McpInvocationContext, AgentCityService.AgentCityService],
 })
   .annotate(Tool.Title, "Agent city")
+  .annotate(Tool.Readonly, true)
   .annotate(Tool.Strict, true)
-  .annotate(Tool.Destructive, true);
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 export const AgentCityToolkit = Toolkit.make(
   ThreadCompactTool,
@@ -257,7 +247,7 @@ export const AgentCityToolkit = Toolkit.make(
   CityTool,
 );
 
-/**
- * Dedicated forked postbox triage and non-disruptive async receive tools.
- */
-export const AgentCityMailboxToolkit = Toolkit.make(MailboxTriageTool, MailboxReceiveTool);
+export const AgentCityMailboxToolkit = Toolkit.make(MailboxReceiveTool);
+
+/** Scoped exclusively to active postbox triage forks; registered outside `layerTools`. */
+export const PostboxTriageToolkit = Toolkit.make(MailboxTriageTool);

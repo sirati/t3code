@@ -27,8 +27,8 @@ import * as TestClock from "effect/testing/TestClock";
 import * as AgentCityService from "../../../agentCity/AgentCityService.ts";
 import * as AgentCityStore from "../../../agentCity/AgentCityStore.ts";
 import * as AsyncInboxService from "../../../agentCity/AsyncInboxService.ts";
-import * as CachePreservingForkService from "../../../agentCity/CachePreservingForkService.ts";
 import * as ThreadCompactService from "../../../agentCity/ThreadCompactService.ts";
+import * as SideChatCacheForkService from "../../../orchestration-v2/SideChatCacheForkService.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
@@ -41,7 +41,7 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as AgentCityHandlers from "./handlers.ts";
-import { AgentCityMailboxToolkit, AgentCityToolkit } from "./tools.ts";
+import { AgentCityMailboxToolkit, AgentCityToolkit, PostboxTriageToolkit } from "./tools.ts";
 
 const ISSUED_AT_MS = 1_766_487_600_000;
 
@@ -118,7 +118,10 @@ describe("AgentCity MCP toolkit handlers", () => {
           });
         }
 
-        const makeScope = (threadId: ThreadId): McpInvocationContext.McpInvocationScope => ({
+        const makeScope = (
+          threadId: ThreadId,
+          extra?: { readonly postboxTriage?: boolean },
+        ): McpInvocationContext.McpInvocationScope => ({
           environmentId: envId,
           capabilities: new Set(["orchestration"]),
           issuedAt: ISSUED_AT_MS,
@@ -129,6 +132,7 @@ describe("AgentCity MCP toolkit handlers", () => {
             providerInstanceId: instanceId,
           },
           client: undefined,
+          ...(extra?.postboxTriage ? { postboxTriage: { forkThreadId: threadId } } : {}),
         });
 
         let mailboxHandlersRef: {
@@ -171,7 +175,7 @@ describe("AgentCity MCP toolkit handlers", () => {
               // Simulate the forked read-only (`plan`) postbox agent calling `t3_mailbox_triage` via MCP!
               if (input.threadId.startsWith("postbox-triage:") && mailboxHandlersRef !== null) {
                 expect(shell.interactionMode).toBe("plan");
-                const forkScope = makeScope(input.threadId);
+                const forkScope = makeScope(input.threadId, { postboxTriage: true });
                 // First try an invalid summary via MCP and assert it fails with invalid_request.
                 const bad = yield* mailboxHandlersRef.t3_mailbox_triage(
                   {
@@ -311,18 +315,25 @@ describe("AgentCity MCP toolkit handlers", () => {
           } as unknown as ServerSettings.ServerSettingsService["Service"]),
           compactLayer,
           Layer.succeed(CliproxyAccountPinStore, makeCliproxyAccountPinStore()),
+          Layer.succeed(AsyncInboxService.AsyncInboxBaseUrlOverride, "http://127.0.0.1:4567"),
           NodeCrypto.layer,
         );
 
-        const serviceLayer = AgentCityService.layer.pipe(Layer.provideMerge(deps));
+        const asyncInboxLayer = AsyncInboxService.layer.pipe(Layer.provideMerge(deps));
+        const serviceLayer = AgentCityService.layer.pipe(
+          Layer.provide(AsyncInboxService.layerMailboxBrokerBridge),
+          Layer.provideMerge(asyncInboxLayer),
+        );
         const handlersLayer = Layer.mergeAll(
           McpToolAccess.HandlersLayer.layer(AgentCityHandlers.layer),
           McpToolAccess.HandlersLayer.layer(AgentCityHandlers.layerMailboxTools),
+          McpToolAccess.HandlersLayer.layer(AgentCityHandlers.layerPostboxTriage),
         ).pipe(Layer.provideMerge(serviceLayer));
 
         yield* Effect.gen(function* () {
           const cityHandlers = yield* AgentCityToolkit;
           const mailboxHandlers = yield* AgentCityMailboxToolkit;
+          const triageHandlers = yield* PostboxTriageToolkit;
 
           const callCity = <Name extends keyof typeof AgentCityToolkit.tools>(
             name: Name,
@@ -348,11 +359,23 @@ describe("AgentCity MCP toolkit handlers", () => {
               Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
             );
 
+          const callTriage = <Name extends keyof typeof PostboxTriageToolkit.tools>(
+            name: Name,
+            params: Parameters<typeof triageHandlers.handle<Name>>[1],
+            scope: McpInvocationContext.McpInvocationScope,
+          ) =>
+            triageHandlers.handle(name, params).pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.map((parts) => parts.at(-1)!),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            );
+
           const agentCitySvc = yield* AgentCityService.AgentCityService;
           const threadMgmtSvc = yield* ThreadManagement.ThreadManagementService;
           mailboxHandlersRef = {
             t3_mailbox_triage: (input, scope) =>
-              callMailbox("t3_mailbox_triage", input as never, scope).pipe(
+              callTriage("t3_mailbox_triage", input as never, scope).pipe(
                 Effect.provideService(AgentCityService.AgentCityService, agentCitySvc),
                 Effect.provideService(ThreadManagement.ThreadManagementService, threadMgmtSvc),
                 Effect.orDie,
@@ -361,8 +384,11 @@ describe("AgentCity MCP toolkit handlers", () => {
 
           const mainScope = makeScope(mainThread);
 
-          // 0. Verify removed tools/actions are no longer registered in MCP schemas.
+          // 0. Verify removed tools/actions are no longer registered in MCP schemas, and
+          //    t3_mailbox_triage lives exclusively in PostboxTriageToolkit (outside AgentCityMailboxToolkit).
           expect("t3_mailbox_instruct" in AgentCityMailboxToolkit.tools).toBe(false);
+          expect("t3_mailbox_triage" in AgentCityMailboxToolkit.tools).toBe(false);
+          expect("t3_mailbox_triage" in PostboxTriageToolkit.tools).toBe(true);
           const decodeMailboxParams = Schema.decodeUnknownEffect(
             AgentCityToolkit.tools.t3_mailbox.parametersSchema,
           );
@@ -376,10 +402,15 @@ describe("AgentCity MCP toolkit handlers", () => {
           expect(setupRes.isFailure).toBe(false);
           expect((setupRes.result as { created: boolean }).created).toBe(true);
 
-          // 2. Register active async inbox listener via t3_mailbox_receive
-          const pollRes = yield* callMailbox("t3_mailbox_receive", { waitMs: 0 }, mainScope);
+          // 2. Register active async inbox listener via t3_mailbox_receive (non-blocking)
+          const pollRes = yield* callMailbox("t3_mailbox_receive", { action: "listen" }, mainScope);
           expect(pollRes.isFailure).toBe(false);
-          expect((pollRes.result as { listenerActive: boolean }).listenerActive).toBe(true);
+          expect((pollRes.result as { nonBlocking: boolean; listener: unknown }).nonBlocking).toBe(
+            true,
+          );
+          expect(
+            (pollRes.result as { listener: { command: string } | null }).listener?.command,
+          ).toContain("curl -sS --no-buffer");
 
           // 3. Incoming mail routed through Postbox -> triggers forked read-only postbox calling t3_mailbox_triage!
           const sendRes = yield* agentCitySvc.sendThroughPostbox(
@@ -396,10 +427,9 @@ describe("AgentCity MCP toolkit handlers", () => {
           expect(sentMessage.triageForkThreadId).toMatch(/^postbox-triage:/);
           expect(sentMessage.triageForkLink).toContain(sentMessage.triageForkThreadId!);
 
-          // 4. Main pulls queued urgent delivery non-disruptively via t3_mailbox_receive
-          const recvRes = yield* callMailbox("t3_mailbox_receive", { waitMs: 0 }, mainScope);
+          // 4. Main polls non-blockingly via t3_mailbox_receive(poll)
+          const recvRes = yield* callMailbox("t3_mailbox_receive", { action: "poll" }, mainScope);
           expect(recvRes.isFailure).toBe(false);
-          expect((recvRes.result as unknown as { messages: unknown[] }).messages).toHaveLength(1);
 
           // 5. Main browses mail via t3_mailbox(list) -> compact summary ONLY (no rawBody) + triage fork link
           const listRes = yield* callCity("t3_mailbox", { action: "list" }, mainScope);
@@ -507,7 +537,10 @@ describe("AgentCity MCP toolkit handlers", () => {
           });
         }
 
-        const makeScope = (threadId: ThreadId): McpInvocationContext.McpInvocationScope => ({
+        const makeScope = (
+          threadId: ThreadId,
+          extra?: { readonly postboxTriage?: boolean },
+        ): McpInvocationContext.McpInvocationScope => ({
           environmentId: envId,
           capabilities: new Set(["orchestration"]),
           issuedAt: ISSUED_AT_MS,
@@ -518,6 +551,7 @@ describe("AgentCity MCP toolkit handlers", () => {
             providerInstanceId: instanceId,
           },
           client: undefined,
+          ...(extra?.postboxTriage ? { postboxTriage: { forkThreadId: threadId } } : {}),
         });
 
         let triageCaller:
@@ -576,7 +610,7 @@ describe("AgentCity MCP toolkit handlers", () => {
                     compactSummary: "Sender asked main agent to check the background inbox.",
                     steer: true,
                   },
-                  makeScope(input.threadId),
+                  makeScope(input.threadId, { postboxTriage: true }),
                 );
                 expect(ok.isFailure).toBe(false);
               }
@@ -715,11 +749,13 @@ describe("AgentCity MCP toolkit handlers", () => {
         const handlersLayer = Layer.mergeAll(
           McpToolAccess.HandlersLayer.layer(AgentCityHandlers.layer),
           McpToolAccess.HandlersLayer.layer(AgentCityHandlers.layerMailboxTools),
+          McpToolAccess.HandlersLayer.layer(AgentCityHandlers.layerPostboxTriage),
         ).pipe(Layer.provideMerge(serviceLayer));
 
         yield* Effect.gen(function* () {
           const cityHandlers = yield* AgentCityToolkit;
           const mailboxHandlers = yield* AgentCityMailboxToolkit;
+          const triageHandlers = yield* PostboxTriageToolkit;
           const asyncInbox = yield* AsyncInboxService.AsyncInboxService;
 
           const callCity = <Name extends keyof typeof AgentCityToolkit.tools>(
@@ -746,10 +782,22 @@ describe("AgentCity MCP toolkit handlers", () => {
               Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
             );
 
+          const callTriage = <Name extends keyof typeof PostboxTriageToolkit.tools>(
+            name: Name,
+            params: Parameters<typeof triageHandlers.handle<Name>>[1],
+            scope: McpInvocationContext.McpInvocationScope,
+          ) =>
+            triageHandlers.handle(name, params).pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.map((parts) => parts.at(-1)!),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            );
+
           const agentCitySvc = yield* AgentCityService.AgentCityService;
           const threadMgmtSvc = yield* ThreadManagement.ThreadManagementService;
           triageCaller = (input, scope) =>
-            callMailbox("t3_mailbox_triage", input as never, scope).pipe(
+            callTriage("t3_mailbox_triage", input as never, scope).pipe(
               Effect.provideService(AgentCityService.AgentCityService, agentCitySvc),
               Effect.provideService(ThreadManagement.ThreadManagementService, threadMgmtSvc),
               Effect.orDie,
@@ -839,7 +887,7 @@ describe("AgentCity MCP toolkit handlers", () => {
   );
 
   it.effect(
-    "t3_thread_fork_handoff and t3_city fork_loop accept and forward busyForkStrategy and busyForkPolicy",
+    "t3_thread_fork_handoff forwards busyForkStrategy and busyForkPolicy and t3_city no longer exposes duplicate fork_loop",
     () =>
       Effect.gen(function* () {
         const mainThread = ThreadId.make("thread:mcp-busy-fork-main");
@@ -908,7 +956,7 @@ describe("AgentCity MCP toolkit handlers", () => {
         } as unknown as ThreadManagement.ThreadManagementService["Service"];
 
         const cacheFork = {
-          forkPreservingCache: (input: CachePreservingForkInput) =>
+          forkPreservingCache: (input: SideChatCacheForkService.CachePreservingForkRequest) =>
             Effect.sync(() => {
               forkCalls.push(input);
               const targetThreadId = input.targetThreadId ?? ThreadId.make("thread:forked");
@@ -923,16 +971,18 @@ describe("AgentCity MCP toolkit handlers", () => {
                 transferId: ContextTransferId.make(`tr:${targetThreadId}`),
                 forkKind: input.forkKind ?? "fork",
                 driver: ProviderDriverKind.make("claudeAgent"),
-                strategy: "yield_fork_continue" as const,
+                strategy: "busy_native_direct" as const,
                 sourceWasBusy: true,
                 preferredAccount: null,
-                yieldedRunId: RunId.make("run:2"),
-                resumedMainThread: true,
-                continueSkippedReason: null,
+                yieldedRunId: null,
+                resumedMainThread: false,
+                continueSkippedReason: "not_yielded" as const,
                 initialRunId: null,
               };
             }),
-        } satisfies CachePreservingForkService.CachePreservingForkServiceShape;
+          dispatchMessage: (_cmd, inner) => inner(),
+          dispatchMessageWithOutcome: () => Effect.die("unused"),
+        } satisfies SideChatCacheForkService.SideChatCacheForkServiceShape;
 
         const providerRegistry = {
           getProviders: Effect.succeed([
@@ -952,7 +1002,7 @@ describe("AgentCity MCP toolkit handlers", () => {
           providerRegistry,
         );
         const cacheForkLayer = Layer.succeed(
-          CachePreservingForkService.CachePreservingForkService,
+          SideChatCacheForkService.SideChatCacheForkService,
           cacheFork,
         );
         const compactLayer = ThreadCompactService.layer.pipe(
@@ -1013,39 +1063,36 @@ describe("AgentCity MCP toolkit handlers", () => {
               Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
             );
 
+          const decodeCityParams = Schema.decodeUnknownEffect(
+            AgentCityToolkit.tools.t3_city.parametersSchema,
+          );
+          const badForkLoopExit = yield* Effect.exit(
+            decodeCityParams({ action: "fork_loop", taskPrompt: "Inspect CI status." }),
+          );
+          expect(badForkLoopExit._tag).toBe("Failure");
+
+          const statusRes = yield* callCity("t3_city", { action: "status" });
+          expect(statusRes.isFailure).toBe(false);
+
           const handoffRes = yield* callCity("t3_thread_fork_handoff", {
             role: TrimmedNonEmptyString.make("reviewer"),
-            busyForkStrategy: "yield_current_turn",
+            busyForkStrategy: "last_completed_turn",
             busyForkPolicy: { maxNewTokensForDirectFork: 3_000 },
           });
           expect(handoffRes.isFailure).toBe(false);
-
-          const loopRes = yield* callCity("t3_city", {
-            action: "fork_loop",
-            taskPrompt: TrimmedNonEmptyString.make("Inspect CI status."),
-            busyForkStrategy: "last_completed_turn",
-            busyForkPolicy: { maxActiveTurnAgeMsForDirectFork: 300_000 },
-          });
-          expect(loopRes.isFailure).toBe(false);
 
           const autoRes = yield* callCity("t3_thread_fork_handoff", {
             busyForkStrategy: "auto",
           });
           expect(autoRes.isFailure).toBe(false);
 
-          expect(forkCalls).toHaveLength(3);
+          expect(forkCalls).toHaveLength(2);
           expect(forkCalls[0]).toMatchObject({
             threadId: mainThread,
-            busyForkStrategy: "yield_current_turn",
+            busyForkStrategy: "last_completed_turn",
             busyForkPolicy: { maxNewTokensForDirectFork: 3_000 },
           });
           expect(forkCalls[1]).toMatchObject({
-            threadId: mainThread,
-            forkKind: "compact_loop",
-            busyForkStrategy: "last_completed_turn",
-            busyForkPolicy: { maxActiveTurnAgeMsForDirectFork: 300_000 },
-          });
-          expect(forkCalls[2]).toMatchObject({
             threadId: mainThread,
             busyForkStrategy: "auto",
           });

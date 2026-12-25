@@ -1,8 +1,3 @@
-import {
-  AgentCityError,
-  type BusyForkPolicyPatch,
-  TrimmedNonEmptyString,
-} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -79,7 +74,6 @@ import * as AsyncInboxService from "../agentCity/AsyncInboxService.ts";
 import * as ThreadCompactService from "../agentCity/ThreadCompactService.ts";
 import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
-import * as CachePreservingForkService from "../agentCity/CachePreservingForkService.ts";
 import * as UserMessageService from "../userMessage/UserMessageService.ts";
 import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadImportService from "./ThreadImportService.ts";
@@ -335,64 +329,6 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
     ).pipe(Layer.provideMerge(ProjectionStore.layer)),
   ),
 );
-const layerCachePreservingForkProvided = CachePreservingForkService.layer.pipe(
-  Layer.provide(Layer.merge(layerThreadManagementProvided, layerForkCacheMonitorProvided)),
-);
-const layerMailboxBusyThreadForkHook = Layer.effect(
-  AgentCityService.MailboxBusyThreadForkHook,
-  Effect.map(CachePreservingForkService.CachePreservingForkService, (cacheFork) => (input) => {
-    const busyForkPolicy: BusyForkPolicyPatch | undefined =
-      input.busyForkPolicy === undefined
-        ? undefined
-        : {
-            ...(input.busyForkPolicy.defaultStrategy === undefined
-              ? {}
-              : { defaultStrategy: input.busyForkPolicy.defaultStrategy }),
-            ...(input.busyForkPolicy.maxNewTokensForDirectFork === undefined
-              ? {}
-              : { maxNewTokensForDirectFork: input.busyForkPolicy.maxNewTokensForDirectFork }),
-            ...(input.busyForkPolicy.maxActiveTurnAgeMsForDirectFork === undefined
-              ? {}
-              : {
-                  maxActiveTurnAgeMsForDirectFork:
-                    input.busyForkPolicy.maxActiveTurnAgeMsForDirectFork,
-                }),
-          };
-    return cacheFork
-      .forkPreservingCache({
-        threadId: input.sourceThreadId,
-        targetThreadId: input.targetThreadId,
-        forkKind: "escalate",
-        title: TrimmedNonEmptyString.make(input.title),
-        ...(input.sideChat === undefined ? {} : { sideChat: input.sideChat }),
-        ...(input.busyForkStrategy === undefined
-          ? {}
-          : { busyForkStrategy: input.busyForkStrategy }),
-        ...(busyForkPolicy === undefined || Object.keys(busyForkPolicy).length === 0
-          ? {}
-          : { busyForkPolicy }),
-        createdBy: "system",
-        creationSource: "server",
-        fallbackOnYieldTimeout: true,
-      })
-      .pipe(
-        Effect.map((result) => ({
-          targetThreadId: result.targetThreadId,
-          usedCachePreservingFork:
-            result.strategy !== "antigravity_yield_timeout_fallback" &&
-            result.strategy !== "yield_timeout_fallback" &&
-            result.strategy !== "busy_portable_fallback",
-        })),
-        Effect.mapError(
-          (error) =>
-            new AgentCityError({
-              code: "fork_failed",
-              message: `Could not fork busy thread ${input.sourceThreadId} for mailbox escalation: ${error.message}`,
-            }),
-        ),
-      );
-  }),
-).pipe(Layer.provide(layerCachePreservingForkProvided));
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
   Layer.provide(layerProjectService),
   // Whether a thread came from a linked environment, which skips setup.
@@ -417,7 +353,7 @@ const layerThreadImportProvided = ThreadImportService.layer.pipe(
   Layer.provide(Layer.merge(layerEventSink, layerThreadManagementProvided)),
 );
 const layerThreadCompactProvided = ThreadCompactService.layer.pipe(
-  Layer.provide(Layer.merge(layerThreadManagementProvided, layerCachePreservingForkProvided)),
+  Layer.provide(Layer.merge(layerThreadManagementProvided, layerSideChatCacheForkProvided)),
 );
 const layerAsyncInboxProvided = AsyncInboxService.layer.pipe(
   Layer.provide(Layer.mergeAll(layerOrchestratorProvided, layerThreadManagementProvided)),
@@ -452,7 +388,7 @@ const layerAgentCityProvided = AgentCityService.layer.pipe(
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
       layerThreadCompactProvided,
-      layerMailboxBusyThreadForkHook,
+      layerSideChatCacheForkProvided,
       AsyncInboxService.layerMailboxBrokerBridge.pipe(Layer.provide(layerAsyncInboxProvided)),
     ),
   ),
@@ -612,7 +548,6 @@ export const layerProduction = Layer.mergeAll(
   layerThreadLaunchProvided,
   layerThreadImportProvided,
   layerForkCacheMonitorProvided,
-  layerCachePreservingForkProvided,
   layerSideChatCacheForkProvided,
   layerScheduledReminderForkProvided,
   layerScheduledTaskProvided,

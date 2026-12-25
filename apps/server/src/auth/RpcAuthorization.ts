@@ -104,7 +104,6 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverGetStorageCleanupReport]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetDatabaseStorage]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetSettings]: AuthOrchestrationReadScope,
-  [WS_METHODS.workspaceProfilesListThreadStates]: AuthOrchestrationReadScope,
   [WS_METHODS.workspaceProfilesSubscribeThreadStates]: AuthOrchestrationReadScope,
   [WS_METHODS.toolsList]: AuthOrchestrationReadScope,
   // Other agents' configs can name private URLs and commands; only someone who manages agents sees them.
@@ -155,7 +154,6 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.workflowsGetDefinition]: AuthFilesystemReadScope,
   [WS_METHODS.agentCityList]: AuthOrchestrationReadScope,
   [WS_METHODS.agentCityGet]: AuthOrchestrationReadScope,
-  [WS_METHODS.agentCityMailboxRead]: AuthOrchestrationReadScope,
   [WS_METHODS.agentCityMailboxList]: AuthOrchestrationReadScope,
   [WS_METHODS.agentCityPostboxGetState]: AuthOrchestrationReadScope,
   [WS_METHODS.agentCityPostboxSubscribe]: AuthOrchestrationReadScope,

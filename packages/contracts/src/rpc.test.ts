@@ -100,7 +100,7 @@ describe("WebSocket RPC contracts", () => {
     expect(classifyRpcLane("terminal.open")).toBe("rpc-actions");
     expect(classifyRpcLane(WS_METHODS.subscribeServerConfig)).toBe("rpc-config");
     expect(classifyRpcLane("server.getConfig")).toBe("rpc-config");
-    expect(classifyRpcLane("workspaceProfiles.listThreadStates")).toBe("rpc-config");
+    expect(classifyRpcLane("workspaceProfiles.subscribeThreadStates")).toBe("rpc-config");
     expect(classifyRpcLane(ORCHESTRATION_V2_WS_METHODS.subscribeShell)).toBe("rpc-shell");
     expect(classifyRpcLane(ORCHESTRATION_V2_WS_METHODS.subscribeThread)).toBe("rpc-thread");
     expect(classifyRpcLane("agentCity.postboxSubscribe")).toBe("rpc-thread");

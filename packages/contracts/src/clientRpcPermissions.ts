@@ -106,7 +106,6 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentCityCompactThread]: AuthOrchestrationOperateScope,
   [WS_METHODS.agentCityForkHandoff]: AuthOrchestrationOperateScope,
   [WS_METHODS.agentCityMailboxSend]: AuthOrchestrationOperateScope,
-  [WS_METHODS.agentCityForkLoopRun]: AuthOrchestrationOperateScope,
   // Force stop kills agent processes, as Stop on a terminal does.
   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: AuthOrchestrationOperateScope,
   // A guest link hands thread access to someone outside, like a pairing link.

@@ -51,14 +51,6 @@ export const agentCityEnvironment = {
     label: "environment-command:agent-city:mailbox-send",
     tag: WS_METHODS.agentCityMailboxSend,
   }),
-  mailboxRead: createEnvironmentRpcCommand(connectionAtomRuntime, {
-    label: "environment-command:agent-city:mailbox-read",
-    tag: WS_METHODS.agentCityMailboxRead,
-  }),
-  forkLoopRun: createEnvironmentRpcCommand(connectionAtomRuntime, {
-    label: "environment-command:agent-city:fork-loop-run",
-    tag: WS_METHODS.agentCityForkLoopRun,
-  }),
 };
 
 export const postboxEnvironment = createPostboxEnvironmentAtoms(connectionAtomRuntime);

@@ -145,7 +145,6 @@ const RPC_LANE_OVERRIDES: Readonly<Record<string, QuicRpcLane>> = {
   subscribeServerLifecycle: "rpc-config",
   subscribeAuthAccess: "rpc-config",
   "workspaceProfiles.subscribeThreadStates": "rpc-config",
-  "workspaceProfiles.listThreadStates": "rpc-config",
 
   // rpc-shell (Quinn priority 95)
   "orchestration.subscribeShell": "rpc-shell",

@@ -26,7 +26,6 @@ export const WORKSPACE_PROFILES_WS_RPC_TAGS = [
   WS_METHODS.workspaceProfilesDelete,
   WS_METHODS.workspaceProfilesSetDefault,
   WS_METHODS.workspaceProfilesSetThreadVisibility,
-  WS_METHODS.workspaceProfilesListThreadStates,
   WS_METHODS.workspaceProfilesSubscribeThreadStates,
 ] as const;
 
@@ -102,10 +101,6 @@ export const layerWorkspaceProfilesWsRpc = WorkspaceProfilesWsRpcGroup.toLayer(
           Effect.flatMap((service) =>
             service.setThreadVisibility(input, dispatchReconcileCommands),
           ),
-        ),
-      [WS_METHODS.workspaceProfilesListThreadStates]: () =>
-        requireWorkspaceProfiles("listThreadStates").pipe(
-          Effect.flatMap((service) => service.listThreadStates()),
         ),
       [WS_METHODS.workspaceProfilesSubscribeThreadStates]: () =>
         Stream.unwrap(

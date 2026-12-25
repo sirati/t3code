@@ -112,12 +112,8 @@ import {
   AgentCityRouteDecision,
   AgentCityRouteMessageInput,
   AgentCitySummary,
-  ForkLoopRunInput,
-  ForkLoopRunResult,
   MailboxListInput,
   MailboxListResult,
-  MailboxReadInput,
-  MailboxReadResult,
   MailboxSendInput,
   MailboxSendResult,
   PostboxGetStateInput,
@@ -381,7 +377,6 @@ import {
   WorkspaceProfileSetDefaultInput,
   WorkspaceProfileSetThreadVisibilityInput,
   WorkspaceProfileSetThreadVisibilityResult,
-  WorkspaceThreadStateSnapshot,
   WorkspaceThreadStateStreamEvent,
 } from "./workspaceProfiles.ts";
 import {
@@ -720,7 +715,6 @@ export const WS_METHODS = {
   workspaceProfilesDelete: "workspaceProfiles.delete",
   workspaceProfilesSetDefault: "workspaceProfiles.setDefault",
   workspaceProfilesSetThreadVisibility: "workspaceProfiles.setThreadVisibility",
-  workspaceProfilesListThreadStates: "workspaceProfiles.listThreadStates",
   workspaceProfilesSubscribeThreadStates: "workspaceProfiles.subscribeThreadStates",
   serverDiscoverSourceControl: "server.discoverSourceControl",
   serverCheckSecretSource: "server.checkSecretSource",
@@ -767,9 +761,7 @@ export const WS_METHODS = {
   agentCityCompactThread: "agentCity.compactThread",
   agentCityForkHandoff: "agentCity.forkHandoff",
   agentCityMailboxList: "agentCity.mailboxList",
-  agentCityMailboxRead: "agentCity.mailboxRead",
   agentCityMailboxSend: "agentCity.mailboxSend",
-  agentCityForkLoopRun: "agentCity.forkLoopRun",
   agentCityPostboxGetState: "agentCity.postboxGetState",
   agentCityPostboxSubscribe: "agentCity.postboxSubscribe",
 
@@ -1290,15 +1282,6 @@ const WsWorkspaceProfilesSetThreadVisibilityRpc = Rpc.make(
   {
     payload: WorkspaceProfileSetThreadVisibilityInput,
     success: WorkspaceProfileSetThreadVisibilityResult,
-    error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
-  },
-);
-
-const WsWorkspaceProfilesListThreadStatesRpc = Rpc.make(
-  WS_METHODS.workspaceProfilesListThreadStates,
-  {
-    payload: Schema.Struct({}),
-    success: WorkspaceThreadStateSnapshot,
     error: Schema.Union([WorkspaceProfileError, EnvironmentAuthorizationError]),
   },
 );
@@ -2811,21 +2794,9 @@ const WsAgentCityMailboxListRpc = Rpc.make(WS_METHODS.agentCityMailboxList, {
   error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
 });
 
-const WsAgentCityMailboxReadRpc = Rpc.make(WS_METHODS.agentCityMailboxRead, {
-  payload: MailboxReadInput,
-  success: MailboxReadResult,
-  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
-});
-
 const WsAgentCityMailboxSendRpc = Rpc.make(WS_METHODS.agentCityMailboxSend, {
   payload: MailboxSendInput,
   success: MailboxSendResult,
-  error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
-});
-
-const WsAgentCityForkLoopRunRpc = Rpc.make(WS_METHODS.agentCityForkLoopRun, {
-  payload: ForkLoopRunInput,
-  success: ForkLoopRunResult,
   error: Schema.Union([AgentCityError, EnvironmentAuthorizationError]),
 });
 
@@ -3080,7 +3051,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorkspaceProfilesDeleteRpc,
   WsWorkspaceProfilesSetDefaultRpc,
   WsWorkspaceProfilesSetThreadVisibilityRpc,
-  WsWorkspaceProfilesListThreadStatesRpc,
   WsWorkspaceProfilesSubscribeThreadStatesRpc,
   WsCloudGetRelayClientStatusRpc,
   WsCloudInstallRelayClientRpc,
@@ -3256,9 +3226,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsAgentCityCompactThreadRpc,
   WsAgentCityForkHandoffRpc,
   WsAgentCityMailboxListRpc,
-  WsAgentCityMailboxReadRpc,
   WsAgentCityMailboxSendRpc,
-  WsAgentCityForkLoopRunRpc,
   WsAgentCityPostboxGetStateRpc,
   WsAgentCityPostboxSubscribeRpc,
 ).middleware(RpcScopeAuthorization);

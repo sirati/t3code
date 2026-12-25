@@ -471,11 +471,6 @@ export const MailboxSendResult = Schema.Struct({
 });
 export type MailboxSendResult = typeof MailboxSendResult.Type;
 
-export const MailboxReadInput = Schema.Struct({
-  messageId: MailboxMessageId,
-});
-export type MailboxReadInput = typeof MailboxReadInput.Type;
-
 export const MailboxReadResult = Schema.Struct({
   message: Schema.NullOr(MailboxMessage),
 });

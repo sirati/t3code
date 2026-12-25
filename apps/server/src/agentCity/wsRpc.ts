@@ -16,9 +16,7 @@ export const AGENT_CITY_WS_RPC_TAGS = [
   WS_METHODS.agentCityCompactThread,
   WS_METHODS.agentCityForkHandoff,
   WS_METHODS.agentCityMailboxSend,
-  WS_METHODS.agentCityMailboxRead,
   WS_METHODS.agentCityMailboxList,
-  WS_METHODS.agentCityForkLoopRun,
   WS_METHODS.agentCityPostboxGetState,
   WS_METHODS.agentCityPostboxSubscribe,
 ] as const;
@@ -89,18 +87,11 @@ export const layerAgentCityWsRpc = AgentCityWsRpcGroup.toLayer(
         requireThreadCompact().pipe(Effect.flatMap((service) => service.forkWithHandoff(input))),
       [WS_METHODS.agentCityMailboxSend]: (input) =>
         requireAgentCity().pipe(Effect.flatMap((service) => service.sendThroughPostbox(input))),
-      [WS_METHODS.agentCityMailboxRead]: (input) =>
-        requireAgentCity().pipe(
-          Effect.flatMap((service) => service.readMailboxMessage(input.messageId)),
-          Effect.map((message) => ({ message })),
-        ),
       [WS_METHODS.agentCityMailboxList]: (input) =>
         requireAgentCity().pipe(
           Effect.flatMap((service) => service.listMailboxMessages(input)),
           Effect.map((messages) => ({ messages })),
         ),
-      [WS_METHODS.agentCityForkLoopRun]: (input) =>
-        requireThreadCompact().pipe(Effect.flatMap((service) => service.runForkLoop(input))),
       [WS_METHODS.agentCityPostboxGetState]: (input) =>
         requireAgentCity().pipe(Effect.flatMap((service) => service.getPostboxState(input))),
       [WS_METHODS.agentCityPostboxSubscribe]: (input) =>

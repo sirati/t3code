@@ -63,6 +63,7 @@ import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -79,7 +80,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import { forkParked } from "../serverActivation.ts";
+import { forkParked, withoutParentSpan } from "../serverActivation.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -404,6 +405,47 @@ export interface AgentCityServiceShape {
     input: MailboxInstructInput,
     options?: { readonly environmentId?: EnvironmentId | undefined },
   ) => Effect.Effect<MailboxInstructResult, AgentCityError>;
+  readonly enqueueMailboxInstruction: (
+    input: {
+      readonly ownerThreadId: ThreadId;
+      readonly postboxId?: PostboxId | undefined;
+      readonly instructions: string;
+      readonly requestId?: string | undefined;
+    },
+    options?: { readonly environmentId?: EnvironmentId | undefined },
+  ) => Effect.Effect<
+    {
+      readonly postboxId: PostboxId;
+      readonly baseThreadId: ThreadId;
+      readonly ownerThreadId: ThreadId;
+      readonly replayed: boolean;
+    },
+    AgentCityError
+  >;
+  readonly enqueueMailboxMessage: (
+    input: {
+      readonly messageId?: MailboxMessageId | undefined;
+      readonly toThreadId: ThreadId;
+      readonly fromThreadId?: ThreadId | null | undefined;
+      readonly externalSource?: string | null | undefined;
+      readonly postboxId?: PostboxId | undefined;
+      readonly cityId?: AgentCityId | null | undefined;
+      readonly subject?: string | null | undefined;
+      readonly body: string;
+      readonly attemptedSteer?: boolean | undefined;
+      readonly busyForkStrategy?: BusyForkStrategy | undefined;
+      readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
+    },
+    options?: { readonly environmentId?: EnvironmentId | undefined },
+  ) => Effect.Effect<
+    {
+      readonly messageId: MailboxMessageId;
+      readonly postboxId: PostboxId;
+      readonly ownerThreadId: ThreadId;
+      readonly replayed: boolean;
+    },
+    AgentCityError
+  >;
   readonly sendThroughPostbox: (
     input: MailboxSendInput,
     options?: { readonly environmentId?: EnvironmentId | undefined },
@@ -471,6 +513,11 @@ const make = Effect.gen(function* () {
 
   const inboxBroker = makeMailboxInboxBroker(scope, inboxConfigOverride);
   const baseThreadLock = yield* KeyedLock.make<ThreadId>();
+  const messageEnqueueLock = yield* KeyedLock.make<MailboxMessageId>();
+  const instructionRequests = new Map<
+    string,
+    { readonly postboxId: PostboxId; readonly instructions: string }
+  >();
   const activeTriageSessionsByFork = new Map<ThreadId, ActiveTriageSession>();
   const activeTriageSessionsByMessage = new Map<MailboxMessageId, ActiveTriageSession>();
   const postboxStatePubSub = yield* PubSub.unbounded<ThreadId>();
@@ -1566,9 +1613,16 @@ const make = Effect.gen(function* () {
         ownerShell.title,
         envId,
       );
+      const escalationBaseThreadId =
+        session?.mailbox.baseThreadId ??
+        (yield* store
+          .getMailboxByOwnerThreadId(ownerThreadId)
+          .pipe(Effect.orElseSucceed(() => null)))?.baseThreadId ??
+        null;
       const escalationPrompt = buildPostboxEscalationPrompt({
         messageId: message.id,
         ownerThreadId,
+        baseThreadId: escalationBaseThreadId,
         ownerThreadLink,
         ownerTitle: ownerShell.title,
         fromLabel,
@@ -1860,16 +1914,17 @@ const make = Effect.gen(function* () {
       const excludedKeys = new Set<string>();
       let currentMailbox = input.mailbox;
       let switchedModel: ModelSelection | null = null;
-      const ownerThreadLink = yield* buildClickableThreadLink(
-        input.ownerShell.id,
-        input.ownerShell.title,
-        input.environmentId,
-      );
 
       while (true) {
         const prepared = yield* baseThreadLock.withLock(
           currentMailbox.baseThreadId,
           Effect.gen(function* () {
+            yield* Effect.yieldNow;
+            const ownerThreadLink = yield* buildClickableThreadLink(
+              input.ownerShell.id,
+              input.ownerShell.title,
+              input.environmentId,
+            );
             const latestMailbox =
               (yield* store.getMailboxByPostboxId(currentMailbox.postboxId)) ?? currentMailbox;
             let baseShell = yield* threads
@@ -1959,6 +2014,7 @@ const make = Effect.gen(function* () {
               mailbox: mailboxAfterReady,
               baseShell,
               forkThreadId,
+              ownerThreadLink,
               activeSelection: ready.activeSelection,
             };
           }),
@@ -2011,7 +2067,7 @@ const make = Effect.gen(function* () {
 
         const triagePrompt = buildPostboxTriagePrompt({
           messageId: input.message.id,
-          ownerThreadLink,
+          ownerThreadLink: prepared.ownerThreadLink,
           ownerTitle: input.ownerShell.title,
           fromLabel: input.fromLabel,
           fromThreadId: input.message.fromThreadId,
@@ -2455,21 +2511,27 @@ const make = Effect.gen(function* () {
           message: 'Instruction type "additional_instructions" requires non-empty `instructions`.',
         });
       }
-      const baseTurn = yield* baseThreadLock.withLock(
+      const updated = yield* baseThreadLock.withLock(
         currentMailbox.baseThreadId,
-        runBasePostboxTurnWithFallback({
-          mailbox: currentMailbox,
-          text: buildPostboxInstructionUpdateText({ instructions }),
+        Effect.gen(function* () {
+          const latestMailbox =
+            (yield* store.getMailboxByPostboxId(currentMailbox.postboxId)) ?? currentMailbox;
+          const baseTurn = yield* runBasePostboxTurnWithFallback({
+            mailbox: latestMailbox,
+            text: buildPostboxInstructionUpdateText({ instructions }),
+          });
+          const appended = yield* store.appendMailboxInstruction({
+            postboxId: latestMailbox.postboxId,
+            instruction: instructions,
+            baseForkRunId: baseTurn.runId,
+            now: yield* nowIsoEffect,
+          });
+          return { mailbox: appended, baseTurn };
         }),
       );
-      currentMailbox = yield* store.appendMailboxInstruction({
-        postboxId: currentMailbox.postboxId,
-        instruction: instructions,
-        baseForkRunId: baseTurn.runId,
-        now: yield* nowIsoEffect,
-      });
-      newForkRunId = baseTurn.runId;
-      switchedModel = baseTurn.switchedModel;
+      currentMailbox = updated.mailbox;
+      newForkRunId = updated.baseTurn.runId;
+      switchedModel = updated.baseTurn.switchedModel;
       return {
         type: "additional_instructions",
         postboxId: currentMailbox.postboxId,
@@ -2483,22 +2545,29 @@ const make = Effect.gen(function* () {
 
     // type === "re_audit_mail"
     if (input.instructions !== undefined && input.instructions.trim().length > 0) {
-      const baseTurn = yield* baseThreadLock.withLock(
+      const trimmedInstructions = input.instructions.trim();
+      const updated = yield* baseThreadLock.withLock(
         currentMailbox.baseThreadId,
-        runBasePostboxTurnWithFallback({
-          mailbox: currentMailbox,
-          text: buildPostboxInstructionUpdateText({ instructions: input.instructions.trim() }),
+        Effect.gen(function* () {
+          const latestMailbox =
+            (yield* store.getMailboxByPostboxId(currentMailbox.postboxId)) ?? currentMailbox;
+          const baseTurn = yield* runBasePostboxTurnWithFallback({
+            mailbox: latestMailbox,
+            text: buildPostboxInstructionUpdateText({ instructions: trimmedInstructions }),
+          });
+          const appended = yield* store.appendMailboxInstruction({
+            postboxId: latestMailbox.postboxId,
+            instruction: trimmedInstructions,
+            baseForkRunId: baseTurn.runId,
+            now: yield* nowIsoEffect,
+          });
+          return { mailbox: appended, baseTurn };
         }),
       );
-      currentMailbox = yield* store.appendMailboxInstruction({
-        postboxId: currentMailbox.postboxId,
-        instruction: input.instructions.trim(),
-        baseForkRunId: baseTurn.runId,
-        now: yield* nowIsoEffect,
-      });
-      newForkRunId = baseTurn.runId;
-      if (baseTurn.switchedModel !== null) {
-        switchedModel = baseTurn.switchedModel;
+      currentMailbox = updated.mailbox;
+      newForkRunId = updated.baseTurn.runId;
+      if (updated.baseTurn.switchedModel !== null) {
+        switchedModel = updated.baseTurn.switchedModel;
       }
     }
 
@@ -2801,8 +2870,8 @@ const make = Effect.gen(function* () {
         parentId !== null ? yield* store.getMailboxByBaseThreadId(parentId) : null;
       const hint =
         triageMailbox !== null
-          ? ` Pass \`toThreadId: "${triageMailbox.ownerThreadId}"\` (with \`postboxId: "${triageMailbox.postboxId}"\`) to send mail to its owner thread.`
-          : " Pass the owning thread's ID as `toThreadId` instead.";
+          ? ` Send to the owning thread ${triageMailbox.ownerThreadId} with normal \`t3_thread_send\` instead.`
+          : " Send to the owning thread with normal `t3_thread_send` instead.";
       return yield* new AgentCityError({
         code: "invalid_request",
         message: `Cannot send mailbox mail to ephemeral postbox triage fork ${input.toThreadId}.${hint}`,
@@ -2813,8 +2882,8 @@ const make = Effect.gen(function* () {
     if (mailboxByBase !== null || toThreadIdLower.startsWith("postbox-base:")) {
       const hint =
         mailboxByBase !== null
-          ? ` Pass \`toThreadId: "${mailboxByBase.ownerThreadId}"\` (with \`postboxId: "${mailboxByBase.postboxId}"\`) to send mail to its owner thread, or use \`t3_mailbox_instruct\` (\`ownerThreadId: "${mailboxByBase.ownerThreadId}"\`, \`postboxId: "${mailboxByBase.postboxId}"\`) to update postbox instructions.`
-          : " Pass the owning thread's ID as `toThreadId` to send mail, or use `t3_mailbox_instruct` to update postbox instructions.";
+          ? ` Send to owner thread ${mailboxByBase.ownerThreadId} with normal \`t3_thread_send\` instead (or send normal \`t3_thread_send\` from the owner thread to update postbox instructions).`
+          : " Send to the owning thread with normal `t3_thread_send` instead.";
       return yield* new AgentCityError({
         code: "invalid_request",
         message: `Cannot send mailbox mail directly to postbox base thread ${input.toThreadId}.${hint}`,
@@ -3336,6 +3405,283 @@ const make = Effect.gen(function* () {
   const listPostboxBaseThreadMap: AgentCityServiceShape["listPostboxBaseThreadMap"] = () =>
     store.listPostboxBaseThreadMap();
 
+  const enqueueMailboxInstruction: AgentCityServiceShape["enqueueMailboxInstruction"] = Effect.fn(
+    "AgentCityService.enqueueMailboxInstruction",
+  )(function* (input) {
+    const mailbox =
+      input.postboxId !== undefined
+        ? yield* store.getMailboxByPostboxId(input.postboxId)
+        : yield* store.getMailboxByOwnerThreadId(input.ownerThreadId);
+    if (mailbox === null) {
+      return yield* new AgentCityError({
+        code: "not_found",
+        message: `No mailbox is configured for thread ${input.ownerThreadId}. Call \`t3_mailbox\` with \`action: "setup"\` first.`,
+      });
+    }
+
+    const instructions = input.instructions.trim();
+    if (instructions.length === 0) {
+      return yield* new AgentCityError({
+        code: "invalid_request",
+        message: "Postbox instruction update requires non-empty instructions.",
+      });
+    }
+
+    if (input.requestId !== undefined) {
+      const existing = instructionRequests.get(input.requestId);
+      if (existing !== undefined) {
+        if (existing.postboxId !== mailbox.postboxId || existing.instructions !== instructions) {
+          return yield* new AgentCityError({
+            code: "invalid_request",
+            message: "clientRequestId conflict: already used for a different instruction update.",
+          });
+        }
+        return {
+          postboxId: mailbox.postboxId,
+          baseThreadId: mailbox.baseThreadId,
+          ownerThreadId: mailbox.ownerThreadId,
+          replayed: true,
+        };
+      }
+      instructionRequests.set(input.requestId, {
+        postboxId: mailbox.postboxId,
+        instructions,
+      });
+    }
+
+    // Start immediately so this instruction queues on baseThreadLock's FIFO semaphore
+    // before returning, while yielding before the turn executes so callers never block.
+    yield* withoutParentSpan(
+      baseThreadLock
+        .withLock(
+          mailbox.baseThreadId,
+          Effect.yieldNow.pipe(
+            Effect.andThen(
+              Effect.gen(function* () {
+                const latestMailbox =
+                  (yield* store.getMailboxByPostboxId(mailbox.postboxId)) ?? mailbox;
+                const baseTurn = yield* runBasePostboxTurnWithFallback({
+                  mailbox: latestMailbox,
+                  text: buildPostboxInstructionUpdateText({ instructions }),
+                });
+                yield* store.appendMailboxInstruction({
+                  postboxId: latestMailbox.postboxId,
+                  instruction: instructions,
+                  baseForkRunId: baseTurn.runId,
+                  now: yield* nowIsoEffect,
+                });
+                yield* notifyPostboxOwner(latestMailbox.ownerThreadId);
+              }),
+            ),
+          ),
+        )
+        .pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.void
+              : Effect.logWarning("Async postbox instruction update failed", {
+                  postboxId: mailbox.postboxId,
+                  baseThreadId: mailbox.baseThreadId,
+                  ownerThreadId: mailbox.ownerThreadId,
+                  cause,
+                }),
+          ),
+        ),
+    ).pipe(Effect.forkIn(scope, { startImmediately: true }));
+
+    return {
+      postboxId: mailbox.postboxId,
+      baseThreadId: mailbox.baseThreadId,
+      ownerThreadId: mailbox.ownerThreadId,
+      replayed: false,
+    };
+  });
+
+  const enqueueMailboxMessage: AgentCityServiceShape["enqueueMailboxMessage"] = Effect.fn(
+    "AgentCityService.enqueueMailboxMessage",
+  )(function* (input, options) {
+    const toThreadIdLower = input.toThreadId.toLowerCase();
+    if (toThreadIdLower.startsWith("postbox-triage:")) {
+      const targetShell = yield* threads
+        .getThreadShell(input.toThreadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      const parentId = targetShell?.lineage.parentThreadId ?? null;
+      const triageMailbox =
+        parentId !== null ? yield* store.getMailboxByBaseThreadId(parentId) : null;
+      const hint =
+        triageMailbox !== null
+          ? ` Send to the owning thread ${triageMailbox.ownerThreadId} with normal \`t3_thread_send\` instead.`
+          : " Send to the owning thread with normal `t3_thread_send` instead.";
+      return yield* new AgentCityError({
+        code: "invalid_request",
+        message: `Cannot send mailbox mail to ephemeral postbox triage fork ${input.toThreadId}.${hint}`,
+      });
+    }
+
+    const mailboxByBase = yield* store.getMailboxByBaseThreadId(input.toThreadId);
+    if (mailboxByBase === null && toThreadIdLower.startsWith("postbox-base:")) {
+      return yield* new AgentCityError({
+        code: "invalid_request",
+        message: `Postbox base thread ${input.toThreadId} has no registered mailbox. Send to the owning thread with normal \`t3_thread_send\` instead.`,
+      });
+    }
+
+    const resolvedMailbox =
+      mailboxByBase ??
+      (yield* store.getMailboxByOwnerThreadId(input.toThreadId)) ??
+      (input.postboxId !== undefined ? yield* store.getMailboxByPostboxId(input.postboxId) : null);
+
+    if (resolvedMailbox === null || !resolvedMailbox.enabled) {
+      return yield* new AgentCityError({
+        code: "not_found",
+        message: `No enabled postbox is configured for thread ${input.toThreadId}.`,
+      });
+    }
+
+    const ownerThreadId = resolvedMailbox.ownerThreadId;
+    const ownerShell = yield* threads
+      .getThreadShell(ownerThreadId)
+      .pipe(Effect.mapError(mapError("not_found", "Could not read recipient thread")));
+    if (ownerShell === null || ownerShell.deletedAt !== null) {
+      return yield* new AgentCityError({
+        code: "not_found",
+        message: `Recipient thread ${ownerThreadId} was not found.`,
+      });
+    }
+
+    const messageId = input.messageId ?? MailboxMessageId.make(yield* newUuid);
+
+    return yield* messageEnqueueLock.withLock(
+      messageId,
+      Effect.gen(function* () {
+        const existing = yield* store.getMailboxMessage(messageId);
+        if (existing !== null) {
+          if (existing.toThreadId !== ownerThreadId || existing.rawBody !== input.body) {
+            return yield* new AgentCityError({
+              code: "invalid_request",
+              message: "clientRequestId conflict: already used for a different message.",
+            });
+          }
+          return {
+            messageId: existing.id,
+            postboxId: existing.postboxId,
+            ownerThreadId: existing.toThreadId,
+            replayed: true,
+          };
+        }
+
+        const fromShell =
+          input.fromThreadId !== undefined && input.fromThreadId !== null
+            ? yield* threads
+                .getThreadShell(input.fromThreadId)
+                .pipe(Effect.orElseSucceed(() => null))
+            : null;
+        const fromLabel = input.externalSource ?? fromShell?.title ?? input.fromThreadId ?? "agent";
+
+        const route = yield* store.findRouteForRecipient(ownerThreadId, resolvedMailbox.postboxId);
+        const city =
+          input.cityId !== undefined && input.cityId !== null
+            ? yield* store.getCityById(input.cityId)
+            : resolvedMailbox.cityId !== null
+              ? yield* store.getCityById(resolvedMailbox.cityId)
+              : route?.cityId !== undefined && route.cityId !== null
+                ? yield* store.getCityById(route.cityId)
+                : yield* store.getCityByThreadId(ownerThreadId);
+
+        const createdAt = yield* nowIsoEffect;
+        const inserted = yield* store.insertMailboxMessage({
+          id: messageId,
+          postboxId: resolvedMailbox.postboxId,
+          cityId: city?.id ?? null,
+          fromThreadId: input.fromThreadId ?? null,
+          externalSource: input.externalSource ?? null,
+          toThreadId: ownerThreadId,
+          subject: input.subject ?? null,
+          rawBody: input.body,
+          senderTitle: fromLabel,
+          attemptedSteer: input.attemptedSteer === true,
+          compactSummary: null,
+          createdAt,
+        });
+
+        yield* notifyPostboxOwner(ownerThreadId);
+
+        // Start immediately so runForkedPostboxTriage queues onto baseThreadLock behind any
+        // prior instruction update, then yields before forking so callers return immediately.
+        yield* withoutParentSpan(
+          runForkedPostboxTriage({
+            mailbox: resolvedMailbox,
+            message: inserted,
+            ownerShell,
+            fromLabel,
+            environmentId: options?.environmentId,
+            ...(input.busyForkStrategy === undefined
+              ? {}
+              : { busyForkStrategy: input.busyForkStrategy }),
+            ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
+          }).pipe(
+            Effect.asVoid,
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.void
+                : Effect.gen(function* () {
+                    const reason = `Postbox triage failed: ${Cause.pretty(cause).slice(0, 500)}`;
+                    yield* Effect.logWarning("Async postbox triage failed", {
+                      messageId: inserted.id,
+                      postboxId: resolvedMailbox.postboxId,
+                      ownerThreadId,
+                      cause,
+                    });
+                    const latest = yield* store
+                      .getMailboxMessage(inserted.id)
+                      .pipe(Effect.orElseSucceed(() => null));
+                    if (latest !== null && latest.triageAction === null) {
+                      const now = yield* nowIsoEffect;
+                      yield* store
+                        .updateMailboxTriage({
+                          id: inserted.id,
+                          triageAction: "withhold",
+                          triageSummary: "Postbox triage failed; message retained in mailbox.",
+                          triageReason: reason,
+                          deliveredAt: null,
+                          deliveredRunId: null,
+                          compactSummary:
+                            latest.compactSummary ??
+                            "Postbox triage failed and message was held for review.",
+                          steered: false,
+                          deliveryMethod: "withheld",
+                          status: "held",
+                          deliveryMode: "held",
+                          senderTitle: fromLabel,
+                          quotedSpans: [],
+                          actions: [
+                            {
+                              kind: "decision",
+                              label: "Triage failed; held in mailbox",
+                              detail: reason,
+                              status: "failed",
+                            },
+                          ],
+                          updatedAt: now,
+                        })
+                        .pipe(Effect.ignore);
+                      yield* notifyPostboxOwner(ownerThreadId).pipe(Effect.ignore);
+                    }
+                  }),
+            ),
+          ),
+        ).pipe(Effect.forkIn(scope, { startImmediately: true }));
+
+        return {
+          messageId: inserted.id,
+          postboxId: resolvedMailbox.postboxId,
+          ownerThreadId,
+          replayed: false,
+        };
+      }),
+    );
+  });
+
   return AgentCityService.of({
     createCity,
     getCity,
@@ -3343,6 +3689,8 @@ const make = Effect.gen(function* () {
     setupMailbox,
     getMailboxStatus,
     instructMailbox,
+    enqueueMailboxInstruction,
+    enqueueMailboxMessage,
     sendThroughPostbox,
     executeMailboxTriageAction,
     readMailboxMessage,

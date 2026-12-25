@@ -15,10 +15,12 @@ import {
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -45,7 +47,7 @@ const ISSUED_AT_MS = 1_766_487_600_000;
 
 describe("AgentCity MCP toolkit handlers", () => {
   it.effect(
-    "executes t3_mailbox, t3_mailbox_instruct, t3_mailbox_triage (from read-only plan fork), and t3_mailbox_receive end-to-end",
+    "executes t3_mailbox (without send), t3_mailbox_triage (from read-only plan fork), and t3_mailbox_receive end-to-end without t3_mailbox_instruct",
     () =>
       Effect.gen(function* () {
         const shells = new Map<
@@ -358,7 +360,16 @@ describe("AgentCity MCP toolkit handlers", () => {
           };
 
           const mainScope = makeScope(mainThread);
-          const senderScope = makeScope(senderThread);
+
+          // 0. Verify removed tools/actions are no longer registered in MCP schemas.
+          expect("t3_mailbox_instruct" in AgentCityMailboxToolkit.tools).toBe(false);
+          const decodeMailboxParams = Schema.decodeUnknownEffect(
+            AgentCityToolkit.tools.t3_mailbox.parametersSchema,
+          );
+          const badSendExit = yield* Effect.exit(
+            decodeMailboxParams({ action: "send", body: "hello" }),
+          );
+          expect(badSendExit._tag).toBe("Failure");
 
           // 1. Self-setup via t3_mailbox
           const setupRes = yield* callCity("t3_mailbox", { action: "setup" }, mainScope);
@@ -370,28 +381,18 @@ describe("AgentCity MCP toolkit handlers", () => {
           expect(pollRes.isFailure).toBe(false);
           expect((pollRes.result as { listenerActive: boolean }).listenerActive).toBe(true);
 
-          // 3. Sender sends mail via t3_mailbox -> triggers forked read-only postbox calling t3_mailbox_triage!
-          const sendRes = yield* callCity(
-            "t3_mailbox",
+          // 3. Incoming mail routed through Postbox -> triggers forked read-only postbox calling t3_mailbox_triage!
+          const sendRes = yield* agentCitySvc.sendThroughPostbox(
             {
-              action: "send",
+              fromThreadId: senderThread,
               toThreadId: mainThread,
               subject: "Release notes",
               body: "Please inspect special-body-keyword-obsidian in the release notes.",
               attemptedSteer: true,
             },
-            senderScope,
+            { environmentId: envId },
           );
-          expect(sendRes.isFailure).toBe(false);
-          const sentMessage = (
-            sendRes.result as unknown as {
-              message: {
-                id: string;
-                triageForkThreadId?: string | null;
-                triageForkLink?: string | null;
-              };
-            }
-          ).message;
+          const sentMessage = sendRes.message;
           expect(sentMessage.triageForkThreadId).toMatch(/^postbox-triage:/);
           expect(sentMessage.triageForkLink).toContain(sentMessage.triageForkThreadId!);
 
@@ -435,7 +436,7 @@ describe("AgentCity MCP toolkit handlers", () => {
             "t3_mailbox",
             {
               action: "read",
-              messageId: sentMessage.id as never,
+              messageId: sentMessage.id,
             },
             mainScope,
           );
@@ -451,19 +452,12 @@ describe("AgentCity MCP toolkit handlers", () => {
           expect(readMessage?.triageForkThreadId).toBe(sentMessage.triageForkThreadId);
           expect(readMessage?.triageForkLink).toBe(sentMessage.triageForkLink);
 
-          // 7. Main instructs mailbox via t3_mailbox_instruct
-          const instructRes = yield* callMailbox(
-            "t3_mailbox_instruct",
-            {
-              type: "additional_instructions",
-              instructions: TrimmedNonEmptyString.make("Never interrupt for release note reviews."),
-            },
-            mainScope,
-          );
-          expect(instructRes.isFailure).toBe(false);
+          // 7. Main checks mailbox status via t3_mailbox(status)
+          const statusRes = yield* callCity("t3_mailbox", { action: "status" }, mainScope);
+          expect(statusRes.isFailure).toBe(false);
           expect(
-            (instructRes.result as { newForkRunId: string | null }).newForkRunId,
-          ).not.toBeNull();
+            (statusRes.result as { mailbox: { enabled: boolean } | null }).mailbox?.enabled,
+          ).toBe(true);
         }).pipe(Effect.provide(handlersLayer));
       }),
   );
@@ -762,7 +756,12 @@ describe("AgentCity MCP toolkit handlers", () => {
             );
 
           const mainScope = makeScope(mainThread);
-          const senderScope = makeScope(senderThread);
+          const triageDone = yield* Deferred.make<void>();
+          const prevTriageCaller = triageCaller;
+          triageCaller = (input, scope) =>
+            prevTriageCaller!(input, scope).pipe(
+              Effect.tap(() => Deferred.succeed(triageDone, undefined)),
+            );
 
           const setupRes = yield* callCity("t3_mailbox", { action: "setup" }, mainScope);
           expect(setupRes.isFailure ? setupRes.result : null).toBeNull();
@@ -798,19 +797,19 @@ describe("AgentCity MCP toolkit handlers", () => {
           );
           yield* Effect.yieldNow;
 
-          // Postbox mail routes straight into the background terminal listener without disrupting chat!
-          const sendRes = yield* callCity(
-            "t3_mailbox",
+          // Postbox mail routed asynchronously wakes the background terminal listener without disrupting chat!
+          const enqueued = yield* agentCitySvc.enqueueMailboxMessage(
             {
-              action: "send",
+              fromThreadId: senderThread,
               toThreadId: mainThread,
               subject: "Async wake",
               body: "Wake up via background terminal listener.",
               attemptedSteer: true,
             },
-            senderScope,
+            { environmentId: envId },
           );
-          expect(sendRes.isFailure ? sendRes.result : null).toBeNull();
+          expect(enqueued.replayed).toBe(false);
+          yield* Deferred.await(triageDone);
           expect(sentToChat).toHaveLength(0);
 
           const waited = yield* Fiber.join(waitFiber);

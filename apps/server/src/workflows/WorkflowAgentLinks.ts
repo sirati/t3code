@@ -207,6 +207,11 @@ export const make = Effect.gen(function* () {
         ...outputSchema,
         clientRequestId: requestId,
       });
+      if (sent.runId === null) {
+        return yield* new WorkflowAgentError({
+          reason: `Thread ${sent.threadId} queued the message through its postbox without starting a run.`,
+        });
+      }
       return { threadId: sent.threadId, turnId: sent.runId, environment };
     }
     if (input.project === undefined) {

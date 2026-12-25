@@ -27,6 +27,7 @@ import {
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -868,8 +869,10 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
             (s) => s.threadId === escalateRes.message.escalatedThreadId,
           );
           expect(escalationMsg?.text).toContain("decide and execute all three outcomes");
-          expect(escalationMsg?.text).toContain("t3_mailbox_instruct");
-          expect(escalationMsg?.text).toContain("additional_instructions");
+          expect(escalationMsg?.text).toContain("t3_thread_send");
+          expect(escalationMsg?.text).toContain(setup.mailbox.baseThreadId);
+          expect(escalationMsg?.text).not.toContain("t3_mailbox_instruct");
+          expect(escalationMsg?.text).not.toContain('action: "send"');
 
           // 3. Redirect wrapper includes clickable original thread link & does NOT tell target to forward back
           modeToExecute = "redirect";
@@ -1164,7 +1167,7 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
             rootThreadId: ownerThread,
           });
 
-          // `t3_mailbox_instruct` (`additional_instructions` and `re_audit_mail`) continue working.
+          // `instructMailbox` (`additional_instructions` and `re_audit_mail`) continue working internally.
           const instructRes = yield* svc.instructMailbox({
             ownerThreadId: ownerThread,
             type: "additional_instructions",
@@ -1193,8 +1196,8 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
             .pipe(Effect.flip);
           expect(toBaseErr.code).toBe("invalid_request");
           expect(toBaseErr.message).toContain(ownerThread);
-          expect(toBaseErr.message).toContain(setup.mailbox.postboxId);
-          expect(toBaseErr.message).toContain("t3_mailbox_instruct");
+          expect(toBaseErr.message).toContain("t3_thread_send");
+          expect(toBaseErr.message).not.toContain("t3_mailbox_instruct");
 
           const toTriageErr = yield* svc
             .sendThroughPostbox({
@@ -1205,7 +1208,8 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
             .pipe(Effect.flip);
           expect(toTriageErr.code).toBe("invalid_request");
           expect(toTriageErr.message).toContain(ownerThread);
-          expect(toTriageErr.message).toContain(setup.mailbox.postboxId);
+          expect(toTriageErr.message).toContain("t3_thread_send");
+          expect(toTriageErr.message).not.toContain("t3_mailbox");
 
           // Neither rejected call polluted postbox-base or inserted new mailbox messages.
           expect(harness.sent).toHaveLength(sentCountBefore);
@@ -1462,6 +1466,135 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
           expect(
             finalState.items.find((item) => item.id === escalateRes.message.id)?.escalationThreadId,
           ).toBe(escalateRes.message.escalatedThreadId);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "enqueueMailboxMessage and enqueueMailboxInstruction return immediately, sequence on baseThreadLock, and honor messageId idempotency",
+    () =>
+      Effect.gen(function* () {
+        const instructionGate = yield* Deferred.make<void>();
+        const instructionEntered = yield* Deferred.make<void>();
+        const triageGate = yield* Deferred.make<void>();
+        const triageEntered = yield* Deferred.make<void>();
+        const triageCompleted = yield* Deferred.make<void>();
+        const order: string[] = [];
+
+        const harness = makeMailboxTestHarness({
+          onSend: ({ threadId, text, service }) =>
+            Effect.gen(function* () {
+              if (
+                threadId.startsWith("postbox-base:") &&
+                text.includes("[Main Agent Instruction Update]")
+              ) {
+                order.push("instruction:start");
+                yield* Deferred.succeed(instructionEntered, undefined);
+                yield* Deferred.await(instructionGate);
+                order.push("instruction:end");
+                return;
+              }
+              if (threadId.startsWith("postbox-triage:")) {
+                order.push("triage:start");
+                yield* Deferred.succeed(triageEntered, undefined);
+                yield* Deferred.await(triageGate);
+                yield* service().executeMailboxTriageAction({
+                  callerThreadId: threadId,
+                  action: "withhold",
+                  compactSummary: "Routine status update held in mailbox.",
+                  reason: "Updated instructions say to hold routine updates.",
+                });
+                order.push("triage:end");
+                yield* Deferred.succeed(triageCompleted, undefined);
+              }
+            }),
+        });
+
+        const ownerThread = ThreadId.make("thread:async-enqueue-owner");
+        const senderThread = ThreadId.make("thread:async-enqueue-sender");
+        harness.registerThread({ id: ownerThread, title: "Async Owner" });
+        harness.registerThread({ id: senderThread, title: "Async Sender" });
+
+        yield* Effect.gen(function* () {
+          const svc = yield* AgentCityService.AgentCityService;
+          harness.setCapturedService(svc);
+
+          const setup = yield* svc.setupMailbox({ ownerThreadId: ownerThread });
+          const initialForkRunId = setup.mailbox.baseForkRunId;
+
+          // 1. Enqueue an instruction update: returns immediately before the base turn finishes.
+          const instrEnq = yield* svc.enqueueMailboxInstruction({
+            ownerThreadId: ownerThread,
+            postboxId: setup.mailbox.postboxId,
+            instructions: "Hold routine status updates.",
+            requestId: "req-inst-1",
+          });
+          expect(instrEnq.replayed).toBe(false);
+          expect(order).toEqual([]);
+
+          // 2. Immediately enqueue mail (even via postbox-base): returns immediately, inserts DB row,
+          //    and queues behind baseThreadLock until the instruction update finishes!
+          const msgId = MailboxMessageId.make("mbx-idempotent-1");
+          const mailEnq = yield* svc.enqueueMailboxMessage({
+            messageId: msgId,
+            toThreadId: setup.mailbox.baseThreadId,
+            fromThreadId: senderThread,
+            body: "Routine status ping from build bot.",
+          });
+          expect(mailEnq.replayed).toBe(false);
+          expect(mailEnq.messageId).toBe(msgId);
+          expect(mailEnq.ownerThreadId).toBe(ownerThread);
+
+          // Row is already persisted as processing before triage runs, with no triage verdict yet.
+          const pendingRow = yield* svc.readMailboxMessage(msgId);
+          expect(pendingRow?.status).toBe("processing");
+          expect(pendingRow?.triageAction).toBeNull();
+
+          // Replaying the same messageId is idempotent and creates no duplicate rows or forks.
+          const replayEnq = yield* svc.enqueueMailboxMessage({
+            messageId: msgId,
+            toThreadId: ownerThread,
+            fromThreadId: senderThread,
+            body: "Routine status ping from build bot.",
+          });
+          expect(replayEnq.replayed).toBe(true);
+          expect(replayEnq.messageId).toBe(msgId);
+
+          // Conflicting body on same messageId fails cleanly.
+          const conflictErr = yield* svc
+            .enqueueMailboxMessage({
+              messageId: msgId,
+              toThreadId: ownerThread,
+              fromThreadId: senderThread,
+              body: "Different payload for same id.",
+            })
+            .pipe(Effect.flip);
+          expect(conflictErr.code).toBe("invalid_request");
+
+          // Instruction starts first; triage MUST wait until instruction finishes and updates baseForkRunId.
+          yield* Deferred.await(instructionEntered);
+          expect(order).toEqual(["instruction:start"]);
+
+          yield* Deferred.succeed(instructionGate, undefined);
+          yield* Deferred.await(triageEntered);
+          expect(order).toEqual(["instruction:start", "instruction:end", "triage:start"]);
+
+          const afterInstr = yield* svc.getMailboxStatus({ ownerThreadId: ownerThread });
+          expect(afterInstr.mailbox?.baseForkRunId).not.toBe(initialForkRunId);
+          expect(afterInstr.mailbox?.additionalInstructions).toContain(
+            "Hold routine status updates.",
+          );
+
+          // Complete triage and verify DB state.
+          yield* Deferred.succeed(triageGate, undefined);
+          yield* Deferred.await(triageCompleted);
+          const finalRow = yield* svc.readMailboxMessage(msgId);
+          expect(finalRow?.triageAction).toBe("withhold");
+          expect(finalRow?.status).toBe("held");
+          const allMessages = yield* svc.listMailboxMessages({
+            postboxId: setup.mailbox.postboxId,
+          });
+          expect(allMessages).toHaveLength(1);
         }).pipe(Effect.provide(harness.layer));
       }),
   );

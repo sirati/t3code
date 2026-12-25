@@ -773,7 +773,7 @@ export const OrchestratorMcpThreadSendResult = Schema.Struct({
   forkThreadId: Schema.optional(ThreadId),
   forkLink: Schema.optional(Schema.String),
   messageId: MessageId,
-  runId: RunId,
+  runId: Schema.NullOr(RunId),
   taskId: Schema.optional(NodeId),
   status: OrchestrationV2RunStatus,
   delivery: Schema.Literals(["started", "queued", "steered", "restarted", "forked"]),

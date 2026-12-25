@@ -169,77 +169,26 @@ export const layer = McpToolAccess.toLayer(AgentCityToolkit, {
       }),
     ),
     McpToolAccess.writesThreads(
-      (input) => [input.action === "setup" ? input.ownerThreadId : input.toThreadId],
+      (input) => [input.ownerThreadId],
       (input) =>
         Effect.gen(function* () {
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* AgentCityService.AgentCityService;
-
-          if (input.action === "setup") {
-            const ownerThreadId = input.ownerThreadId ?? scope.thread?.threadId;
-            if (ownerThreadId === undefined) return yield* missingField("ownerThreadId");
-            return yield* service
-              .setupMailbox(
-                {
-                  ownerThreadId,
-                  ...(input.title === undefined ? {} : { title: input.title }),
-                  ...(input.modelSelection === undefined
-                    ? {}
-                    : { modelSelection: input.modelSelection }),
-                  ...(input.fallbackChain === undefined
-                    ? {}
-                    : { fallbackChain: input.fallbackChain }),
-                  ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
-                  ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
-                },
-                { environmentId: scope.environmentId },
-              )
-              .pipe(Effect.mapError(mapCityError));
-          }
-
-          if (input.body === undefined) return yield* missingField("body");
-          const fromThreadId = input.fromThreadId ?? scope.thread?.threadId;
-          let cityId = input.cityId;
-          let toThreadId = input.toThreadId;
-          if (cityId === undefined && fromThreadId !== undefined) {
-            const found = yield* service
-              .getCity({ threadId: fromThreadId })
-              .pipe(Effect.mapError(mapCityError));
-            cityId = found?.id;
-            if (toThreadId === undefined && input.toRole !== undefined && found !== null) {
-              toThreadId = found.workers.find((w) => w.role === input.toRole)?.threadId;
-            }
-          }
-          if (toThreadId === undefined && cityId !== undefined && input.toRole !== undefined) {
-            const found = yield* service.getCity({ cityId }).pipe(Effect.mapError(mapCityError));
-            toThreadId = found?.workers.find((w) => w.role === input.toRole)?.threadId;
-          }
-          if (toThreadId === undefined) return yield* missingField("toThreadId");
+          const ownerThreadId = input.ownerThreadId ?? scope.thread?.threadId;
+          if (ownerThreadId === undefined) return yield* missingField("ownerThreadId");
           return yield* service
-            .sendThroughPostbox(
+            .setupMailbox(
               {
-                ...(cityId === undefined ? {} : { cityId }),
-                ...(input.postboxId === undefined ? {} : { postboxId: input.postboxId }),
-                ...(fromThreadId === undefined ? {} : { fromThreadId }),
-                ...(input.externalSource === undefined
+                ownerThreadId,
+                ...(input.title === undefined ? {} : { title: input.title }),
+                ...(input.modelSelection === undefined
                   ? {}
-                  : { externalSource: input.externalSource }),
-                toThreadId,
-                ...(input.subject === undefined ? {} : { subject: input.subject }),
-                body: input.body,
-                ...(input.attemptedSteer === undefined
+                  : { modelSelection: input.modelSelection }),
+                ...(input.fallbackChain === undefined
                   ? {}
-                  : { attemptedSteer: input.attemptedSteer }),
-                ...(input.bypassTriage === undefined ? {} : { bypassTriage: input.bypassTriage }),
-                ...(input.compactSummary === undefined
-                  ? {}
-                  : { compactSummary: input.compactSummary }),
-                ...(input.busyForkStrategy === undefined
-                  ? {}
-                  : { busyForkStrategy: input.busyForkStrategy }),
-                ...(input.busyForkPolicy === undefined
-                  ? {}
-                  : { busyForkPolicy: input.busyForkPolicy }),
+                  : { fallbackChain: input.fallbackChain }),
+                ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
+                ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
               },
               { environmentId: scope.environmentId },
             )
@@ -294,30 +243,6 @@ export const layer = McpToolAccess.toLayer(AgentCityToolkit, {
 });
 
 export const layerMailboxTools = McpToolAccess.toLayer(AgentCityMailboxToolkit, {
-  t3_mailbox_instruct: McpToolAccess.writesThreads(
-    (input) => [input.ownerThreadId],
-    (input) =>
-      Effect.gen(function* () {
-        const scope = yield* McpInvocationContext.McpInvocationContext;
-        const service = yield* AgentCityService.AgentCityService;
-        const ownerThreadId = input.ownerThreadId ?? scope.thread?.threadId;
-        if (ownerThreadId === undefined) return yield* missingField("ownerThreadId");
-        return yield* service
-          .instructMailbox(
-            {
-              ownerThreadId,
-              ...(input.postboxId === undefined ? {} : { postboxId: input.postboxId }),
-              type: input.type,
-              ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
-              ...(input.messageIds === undefined ? {} : { messageIds: input.messageIds }),
-              ...(input.since === undefined ? {} : { since: input.since }),
-              ...(input.limit === undefined ? {} : { limit: NonNegativeInt.make(input.limit) }),
-            },
-            { environmentId: scope.environmentId },
-          )
-          .pipe(Effect.mapError(mapCityError));
-      }),
-  ),
   t3_mailbox_triage: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;

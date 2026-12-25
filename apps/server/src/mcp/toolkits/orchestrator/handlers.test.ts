@@ -2,12 +2,16 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  IsoDateTime,
   MessageId,
+  NonNegativeInt,
+  PostboxId,
   ProjectId,
   ProviderInstanceId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -15,6 +19,8 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as AgentCityService from "../../../agentCity/AgentCityService.ts";
+import * as AgentCityStore from "../../../agentCity/AgentCityStore.ts";
 import * as AsyncInboxService from "../../../agentCity/AsyncInboxService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
@@ -530,7 +536,10 @@ describe("Orchestrator t3_thread_send async inbox routing", () => {
           });
           expect(baseRes.isFailure).toBe(true);
           expect(baseRes.result).toMatchObject({ code: "thread_not_sendable" });
-          expect((baseRes.result as { message: string }).message).toContain("t3_mailbox_instruct");
+          expect((baseRes.result as { message: string }).message).toContain("t3_thread_send");
+          expect((baseRes.result as { message: string }).message).not.toContain(
+            "t3_mailbox_instruct",
+          );
 
           const triageRes = yield* callSend({
             threadId: postboxTriageThread,
@@ -539,7 +548,8 @@ describe("Orchestrator t3_thread_send async inbox routing", () => {
           });
           expect(triageRes.isFailure).toBe(true);
           expect(triageRes.result).toMatchObject({ code: "thread_not_sendable" });
-          expect((triageRes.result as { message: string }).message).toContain("t3_mailbox");
+          expect((triageRes.result as { message: string }).message).toContain("t3_thread_send");
+          expect((triageRes.result as { message: string }).message).not.toContain("t3_mailbox");
 
           expect(setup.directMcpSendCalls).toHaveLength(0);
           expect(setup.fallbackDispatches).toHaveLength(0);
@@ -549,6 +559,82 @@ describe("Orchestrator t3_thread_send async inbox routing", () => {
           yield* Fiber.join(baseWait);
           yield* Fiber.join(triageWait);
         }).pipe(Effect.provide(setup.fullLayer));
+      }),
+  );
+
+  it.effect(
+    "does not bypass an enabled Postbox into asyncInbox when the recipient also has an active verified async inbox listener",
+    () =>
+      Effect.gen(function* () {
+        const setup = makeTestSetup();
+        const postboxBaseThread = ThreadId.make("postbox-base:owner-with-listener");
+        setup.shells.set(postboxBaseThread, makeThreadShell(postboxBaseThread, "[postbox]", null));
+        const cityStoreLayer = AgentCityStore.layer.pipe(
+          Layer.provide(NodeSqliteClient.layer({ filename: ":memory:" })),
+        );
+        const stubCityServiceLayer = Layer.succeed(
+          AgentCityService.AgentCityService,
+          {} as unknown as AgentCityService.AgentCityServiceShape,
+        );
+        const layerWithPostbox = Layer.mergeAll(
+          setup.fullLayer,
+          cityStoreLayer,
+          stubCityServiceLayer,
+        );
+
+        yield* Effect.gen(function* () {
+          const handlers = yield* OrchestratorToolkit;
+          const asyncInbox = yield* AsyncInboxService.AsyncInboxService;
+          const cityStore = yield* AgentCityStore.AgentCityStore;
+
+          yield* cityStore.upsertMailbox({
+            postboxId: PostboxId.make("postbox:owner-with-listener"),
+            ownerThreadId: setup.targetThread,
+            baseThreadId: postboxBaseThread,
+            cityId: null,
+            harness: null,
+            modelSelection: { instanceId: INSTANCE_ID, model: "gemini-4-neon" },
+            fallbackChain: [],
+            activeFallbackIndex: NonNegativeInt.make(0),
+            baseForkRunId: null,
+            additionalInstructions: [],
+            enabled: true,
+            now: IsoDateTime.make("2026-12-25T00:00:00.000Z"),
+          });
+
+          const mint = yield* asyncInbox.mintListener({ threadId: setup.targetThread });
+          const waitFiber = yield* Effect.forkChild(
+            asyncInbox.handleWaitRequest({
+              threadId: setup.targetThread,
+              token: mint!.token,
+              listenerId: mint!.listenerId,
+            }),
+          );
+          yield* Effect.yieldNow;
+
+          const res = yield* handlers
+            .handle("t3_thread_send", {
+              threadId: setup.targetThread,
+              message: "Must go through Postbox triage first",
+              mode: "auto",
+            })
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.map((parts) => parts.at(-1)!),
+              Effect.provideService(
+                McpInvocationContext.McpInvocationContext,
+                makeAgentScope(setup.senderThread),
+              ),
+            );
+          expect(res.isFailure).toBe(false);
+          // Delegated to OrchestratorMcpService.sendToThread (Postbox routing) instead of bypassing into asyncInbox.
+          expect(setup.directMcpSendCalls).toHaveLength(1);
+          expect(setup.directMcpSendCalls[0]?.threadId).toBe(setup.targetThread);
+
+          yield* asyncInbox.unregisterThread(setup.targetThread);
+          yield* Fiber.join(waitFiber);
+        }).pipe(Effect.provide(layerWithPostbox));
       }),
   );
 });

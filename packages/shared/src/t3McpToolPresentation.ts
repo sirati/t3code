@@ -393,10 +393,6 @@ const T3_MCP_TOOL_DEFINITIONS = {
     "thread-fork",
   ),
   t3_mailbox: tool(["Use", "Using", "Used", "Agent City mailbox"], "thread-send"),
-  t3_mailbox_instruct: tool(
-    ["Instruct", "Instructing", "Instructed", "Agent City mailbox"],
-    "thread-send",
-  ),
   t3_mailbox_triage: tool(
     ["Triage", "Triaging", "Triaged", "an Agent City mailbox message"],
     "thread-send",

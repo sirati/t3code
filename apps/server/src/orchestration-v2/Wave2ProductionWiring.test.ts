@@ -10,6 +10,7 @@ import {
   MailboxDeliveryId,
   MailboxMessageId,
   MessageId,
+  NonNegativeInt,
   PositiveInt,
   PostboxId,
   ProjectId,
@@ -47,6 +48,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpBody, HttpClient, HttpClientResponse, HttpRouter } from "effect/http";
 
+import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
 import * as AsyncInboxService from "../agentCity/AsyncInboxService.ts";
 import * as CachePreservingForkService from "../agentCity/CachePreservingForkService.ts";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
@@ -724,9 +726,13 @@ it.effect(
         method: "tools/list",
       });
       expect(normalListResp.status).toBe(200);
-      const normalToolNames = (
-        (normalListResp.body.result?.tools ?? []) as ReadonlyArray<{ readonly name: string }>
-      ).map((tool) => tool.name);
+      const normalTools = (normalListResp.body.result?.tools ?? []) as ReadonlyArray<{
+        readonly name: string;
+        readonly inputSchema?: {
+          readonly properties?: Record<string, { readonly enum?: ReadonlyArray<string> }>;
+        };
+      }>;
+      const normalToolNames = normalTools.map((tool) => tool.name);
 
       for (const expectedCallerTool of [
         "t3_thread_fork_self",
@@ -734,13 +740,15 @@ it.effect(
         "t3_message_user_edit",
         "t3_mailbox",
         "t3_city",
-        "t3_mailbox_instruct",
         "t3_mailbox_triage",
         "t3_mailbox_receive",
         "t3_thread_set_project",
       ]) {
         expect(normalToolNames).toContain(expectedCallerTool);
       }
+      expect(normalToolNames).not.toContain("t3_mailbox_instruct");
+      const mailboxToolSchema = normalTools.find((tool) => tool.name === "t3_mailbox");
+      expect(mailboxToolSchema?.inputSchema?.properties?.action?.enum).not.toContain("send");
       for (const hiddenTool of [
         ...TURN_COMPLETION_VERIFIER_TOOL_NAMES,
         ...SCHEDULED_REMINDER_TOOL_NAMES,
@@ -1094,6 +1102,114 @@ it.effect(
           }),
         ],
       });
+
+      // 5b. Verify production layer wiring gives OrchestratorMcpService live AgentCityService
+      //     (NOT Option.none()): t3_thread_send to a thread with an enabled Postbox returns
+      //     immediately with runId: null, delivery: "queued" and persists a mailbox message row!
+      const cityStore = Context.get(ctx, AgentCityStore.AgentCityStore);
+      const postboxBaseThreadId = ThreadId.make("postbox-base:wave2-smoke");
+      const senderThreadId = ThreadId.make("thread:wave2-smoke-sender");
+      const senderRunId = RunId.make("run:wave2-smoke-sender-active");
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("evt:smoke-postbox-base-created"),
+            type: "thread.created",
+            threadId: postboxBaseThreadId,
+            occurredAt: now,
+            payload: {
+              ...seededThread,
+              id: postboxBaseThreadId,
+              title: "[postbox]",
+              interactionMode: "plan",
+              lineage: {
+                rootThreadId: threadId,
+                parentThreadId: threadId,
+                relationshipToParent: "subagent",
+              },
+            },
+          },
+          {
+            id: EventId.make("evt:smoke-sender-created"),
+            type: "thread.created",
+            threadId: senderThreadId,
+            occurredAt: now,
+            payload: {
+              ...seededThread,
+              id: senderThreadId,
+              title: "Wave 2 Smoke Sender",
+              lineage: {
+                rootThreadId: senderThreadId,
+                parentThreadId: null,
+                relationshipToParent: null,
+              },
+            },
+          },
+          {
+            id: EventId.make("evt:smoke-sender-run-created"),
+            type: "run.created",
+            threadId: senderThreadId,
+            runId: senderRunId,
+            occurredAt: now,
+            payload: {
+              ...activeRun,
+              id: senderRunId,
+              threadId: senderThreadId,
+            },
+          },
+        ],
+      });
+      const smokePostboxId = PostboxId.make("postbox:wave2-smoke-wiring");
+      yield* cityStore.upsertMailbox({
+        postboxId: smokePostboxId,
+        ownerThreadId: threadId,
+        baseThreadId: postboxBaseThreadId,
+        cityId: null,
+        harness: null,
+        modelSelection,
+        fallbackChain: [],
+        activeFallbackIndex: NonNegativeInt.make(0),
+        baseForkRunId: null,
+        additionalInstructions: [],
+        enabled: true,
+        now: IsoDateTime.make("2026-12-23T12:00:00.000Z"),
+      });
+      const senderIssued = yield* sessionRegistry.issue({
+        threadId: senderThreadId,
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+        capabilities: new Set(["orchestration"]),
+      });
+      const senderToken = senderIssued.config.authorizationHeader.slice("Bearer ".length);
+      const sendToPostboxResp = yield* mcpRpc(httpClient, {
+        token: senderToken,
+        method: "tools/call",
+        params: {
+          name: "t3_thread_send",
+          arguments: {
+            threadId,
+            message: "Production wiring postbox message",
+            clientRequestId: "wave2-postbox-wiring-1",
+          },
+        },
+      });
+      expect(sendToPostboxResp.status).toBe(200);
+      expect(sendToPostboxResp.body.result?.isError).not.toBe(true);
+      const sendStructured = sendToPostboxResp.body.result?.structuredContent as {
+        readonly threadId: string;
+        readonly messageId: string;
+        readonly runId: string | null;
+        readonly status: string;
+        readonly delivery: string;
+      };
+      expect(sendStructured.threadId).toBe(threadId);
+      expect(sendStructured.runId).toBeNull();
+      expect(sendStructured.status).toBe("queued");
+      expect(sendStructured.delivery).toBe("queued");
+      const persistedMailboxMessages = yield* cityStore.listMailboxMessages({
+        postboxId: smokePostboxId,
+      });
+      expect(persistedMailboxMessages).toHaveLength(1);
+      expect(persistedMailboxMessages[0]?.rawBody).toBe("Production wiring postbox message");
 
       // Confirm orchestrator is healthy before teardown.
       const snapshot = yield* orchestrator.getThreadSnapshot(threadId);

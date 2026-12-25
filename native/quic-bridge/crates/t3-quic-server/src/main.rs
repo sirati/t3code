@@ -1399,13 +1399,13 @@ mod tests {
         let sock_path = dir.path().join("control.sock");
         let mut child = spawn_stubborn_legacy_child(&sock_path);
 
-        // Require `t3-quic-bridge`, which does NOT match the cargo test runner executable name.
+        // unit2nix names the test runner `t3-quic-bridge`, so require a distinct binary name.
         let action = connect_or_replace_existing(
             &sock_path,
             "127.0.0.1:7891".parse().unwrap(),
             RedundancyMode::Auto,
             &"e".repeat(64),
-            fast_replace_config(EXPECTED_BRIDGE_BINARY_NAME),
+            fast_replace_config("unrelated-expected-binary"),
         )
         .await;
 

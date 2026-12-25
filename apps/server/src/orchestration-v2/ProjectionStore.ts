@@ -618,6 +618,8 @@ const PROMPT_NARROWING_BLOCKING_FILTERS = [
 ] as const satisfies ReadonlyArray<keyof ProjectionRecordFilter>;
 
 export interface ProjectionRecordFilter {
+  /** Also include detached sessions referenced by the thread's provider threads for capability lookups. */
+  readonly includeDetachedProviderSessions?: true;
   readonly providerThreadIds?: ReadonlyArray<ProviderThreadId>;
   /** Only provider threads visible to this thread with pending background tasks. */
   readonly providerThreadsWithPendingBackgroundTasksOnly?: true;
@@ -6282,7 +6284,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           `,
           fields !== undefined && !fields.includes("providerSessions")
             ? Effect.succeed([])
-            : sql<PayloadRow>`
+            : window === undefined && filter?.includeDetachedProviderSessions === true
+              ? sql<PayloadRow>`
+            SELECT sessions.payload_json
+            FROM orchestration_v2_projection_provider_sessions AS sessions
+            WHERE sessions.provider_session_id IN (
+              SELECT bindings.provider_session_id
+              FROM orchestration_v2_projection_provider_session_bindings AS bindings
+              WHERE bindings.thread_id = ${threadId}
+              UNION
+              SELECT threads.provider_session_id
+              FROM orchestration_v2_projection_provider_threads AS threads
+              WHERE threads.thread_id = ${threadId}
+                AND threads.provider_session_id IS NOT NULL
+            )
+            ORDER BY sessions.updated_at ASC, sessions.provider_session_id ASC
+          `
+              : sql<PayloadRow>`
             SELECT sessions.payload_json
             FROM orchestration_v2_projection_provider_sessions AS sessions
             INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings

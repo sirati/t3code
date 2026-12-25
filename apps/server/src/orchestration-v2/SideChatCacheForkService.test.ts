@@ -150,6 +150,8 @@ function makeHarness(options: {
   readonly failContinueSteerDispatch?: boolean;
   readonly autoCompleteYieldStatus?: OrchestrationV2Run["status"] | "never";
   readonly autoBindSideChat?: boolean;
+  readonly pendingForkProviderThread?: boolean;
+  readonly failBindStream?: boolean;
   readonly busyForkPolicySetting?: Partial<BusyForkPolicy>;
   readonly configOverride?: Partial<SideChatCacheForkService.SideChatCacheForkConfig>;
   readonly sqlClient?: SqlClient.SqlClient;
@@ -157,6 +159,12 @@ function makeHarness(options: {
     readonly command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
     readonly sourceRecord: MutableThreadRecord;
     readonly emitEvent: (event: OrchestrationV2DomainEvent) => Effect.Effect<void>;
+  }) => Effect.Effect<void>;
+  readonly onForkMessageDispatched?: (input: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly emitEvent: (event: OrchestrationV2DomainEvent) => Effect.Effect<void>;
+    readonly timeline: Array<string>;
   }) => Effect.Effect<void>;
 }) {
   const driver = ProviderDriverKind.make(options.driver);
@@ -529,6 +537,9 @@ function makeHarness(options: {
         readonly afterSequence?: number;
         readonly eventType?: OrchestrationV2DomainEvent["type"];
       }) => {
+        if (options.failBindStream === true && input?.threadId !== sourceThreadId) {
+          return Stream.fail(new TestDispatchFailure({ message: "Simulated bind stream error" }));
+        }
         const after = input?.afterSequence ?? 0;
         const matches = (stored: OrchestrationV2StoredEvent) =>
           stored.sequence > after &&
@@ -560,12 +571,17 @@ function makeHarness(options: {
             const transferId = ContextTransferId.make(`transfer:${targetId}`);
             const sourcePointRunId =
               command.sourcePoint.type === "run" ? command.sourcePoint.runId : completedRunId;
+            const pendingForkProviderThreadId = ProviderThreadId.make(`pt:pending:${targetId}`);
             recordsByThread.set(targetId, {
               ...sourceRecord,
               thread: {
                 ...sourceRecord.thread,
                 id: targetId,
                 title: command.title ?? "Forked",
+                activeProviderThreadId:
+                  options.pendingForkProviderThread === true
+                    ? pendingForkProviderThreadId
+                    : sourceRecord.thread.activeProviderThreadId,
                 lineage: {
                   parentThreadId: attachParentOverride ?? command.sourceThreadId,
                   relationshipToParent: command.asSubagent ? "subagent" : "fork",
@@ -578,6 +594,19 @@ function makeHarness(options: {
                   runId: sourcePointRunId,
                 },
               },
+              ...(options.pendingForkProviderThread === true
+                ? {
+                    providerThreads: [
+                      {
+                        ...sourceRecord.providerThreads[0]!,
+                        id: pendingForkProviderThreadId,
+                        appThreadId: targetId,
+                        nativeThreadRef: null,
+                        status: "not_loaded",
+                      },
+                    ],
+                  }
+                : {}),
               runs: [],
               messages: [],
               turnItems: [],
@@ -686,6 +715,7 @@ function makeHarness(options: {
             const createdRun: OrchestrationV2Run = {
               ...makeRunRecord(runId, record.runs.length + 1, "starting"),
               threadId: command.threadId,
+              providerThreadId: record.thread.activeProviderThreadId,
               userMessageId: command.messageId,
             };
             record.messages.push({
@@ -712,7 +742,20 @@ function makeHarness(options: {
               payload: createdRun,
             };
             yield* emitEvent(event);
-            return { sequence, storedEvents: [storedEvents.at(-1)!] };
+            const createdStored = storedEvents.at(-1)!;
+            if (
+              command.text !== RESUME_AFTER_FORK_PROMPT &&
+              command.threadId !== sourceThreadId &&
+              options.onForkMessageDispatched !== undefined
+            ) {
+              yield* options.onForkMessageDispatched({
+                threadId: command.threadId,
+                runId,
+                emitEvent,
+                timeline,
+              });
+            }
+            return { sequence, storedEvents: [createdStored] };
           }
           return { sequence, storedEvents: [] };
         }),
@@ -2462,5 +2505,126 @@ describe("SideChatCacheForkService (unified cache-preserving fork)", () => {
         `;
         expect(remainingAfterIdempotent[0]?.count).toBe(0);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "forkPreservingCache awaits native fork bind before sending post-yield 'continue' and still resumes on bind timeout or stream error",
+    () =>
+      Effect.gen(function* () {
+        // 1. Holds 'continue' until the forked thread binds its native session/fork, then resumes in strict order.
+        const forkDispatched = yield* Deferred.make<{
+          readonly threadId: ThreadId;
+          readonly runId: RunId;
+          readonly emitEvent: (event: OrchestrationV2DomainEvent) => Effect.Effect<void>;
+        }>();
+        const waitHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          pendingForkProviderThread: true,
+          configOverride: { nativeBindTimeoutMs: 5_000 },
+          onForkMessageDispatched: ({ threadId, runId, emitEvent }) =>
+            Deferred.succeed(forkDispatched, { threadId, runId, emitEvent }).pipe(Effect.asVoid),
+        });
+        const targetId = ThreadId.make("thread:agy-bind-wait");
+        const fiber = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) =>
+            svc.forkPreservingCache({
+              threadId: waitHarness.sourceThreadId,
+              targetThreadId: targetId,
+              forkKind: "postbox",
+              initialPrompt: "Triage incoming message",
+            }),
+        ).pipe(Effect.provide(waitHarness.layer), Effect.forkChild({ startImmediately: true }));
+
+        const started = yield* Deferred.await(forkDispatched);
+        // Before the fork binds, parent 'continue' MUST NOT have been sent yet.
+        expect(waitHarness.timeline).toEqual([
+          `steer:${waitHarness.sourceThreadId}`,
+          `yield-settled:${waitHarness.activeRunId}:completed`,
+          `fork:${targetId}`,
+          `message:${targetId}`,
+        ]);
+
+        // Emit native fork bind (provider-thread.updated with nativeThreadRef).
+        const pendingPt = waitHarness.recordsByThread.get(targetId)!.providerThreads[0]!;
+        waitHarness.timeline.push(`fork-bound:${targetId}`);
+        yield* started.emitEvent({
+          id: EventId.make("evt:fork-bound-native"),
+          type: "provider-thread.updated",
+          threadId: targetId,
+          runId: started.runId,
+          providerInstanceId: pendingPt.providerInstanceId,
+          occurredAt: NOW,
+          payload: {
+            ...pendingPt,
+            status: "active",
+            nativeThreadRef: {
+              driver: ProviderDriverKind.make("antigravity"),
+              nativeId: "cascade-fork-bound-1",
+              strength: "strong",
+            },
+          },
+        });
+
+        const boundOutcome = yield* Fiber.join(fiber);
+        expect(boundOutcome.waitedForNativeBind).toBe(true);
+        expect(boundOutcome.nativeBindTimedOut).toBe(false);
+        expect(boundOutcome.resumedMainThread).toBe(true);
+        expect(waitHarness.timeline).toEqual([
+          `steer:${waitHarness.sourceThreadId}`,
+          `yield-settled:${waitHarness.activeRunId}:completed`,
+          `fork:${targetId}`,
+          `message:${targetId}`,
+          `fork-bound:${targetId}`,
+          `continue:${waitHarness.sourceThreadId}`,
+        ]);
+
+        // 2. Native bind timeout still sends 'continue' to the parent.
+        const timeoutHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          pendingForkProviderThread: true,
+          configOverride: { nativeBindTimeoutMs: 50 },
+        });
+        const timeoutFiber = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) =>
+            svc.forkPreservingCache({
+              threadId: timeoutHarness.sourceThreadId,
+              targetThreadId: ThreadId.make("thread:agy-bind-timeout"),
+              forkKind: "postbox",
+              initialPrompt: "Triage with bind timeout",
+            }),
+        ).pipe(Effect.provide(timeoutHarness.layer), Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("100 millis");
+        const timeoutOutcome = yield* Fiber.join(timeoutFiber);
+        expect(timeoutOutcome.waitedForNativeBind).toBe(true);
+        expect(timeoutOutcome.nativeBindTimedOut).toBe(true);
+        expect(timeoutOutcome.resumedMainThread).toBe(true);
+        expect(timeoutHarness.timeline).toContain(`continue:${timeoutHarness.sourceThreadId}`);
+
+        // 3. Bind stream failure still sends 'continue' to the parent.
+        const errorHarness = yield* makeHarness({
+          driver: "antigravity",
+          busy: true,
+          pendingForkProviderThread: true,
+          failBindStream: true,
+        });
+        const errorOutcome = yield* Effect.flatMap(
+          SideChatCacheForkService.SideChatCacheForkService,
+          (svc) =>
+            svc.forkPreservingCache({
+              threadId: errorHarness.sourceThreadId,
+              targetThreadId: ThreadId.make("thread:agy-bind-stream-err"),
+              forkKind: "postbox",
+              initialPrompt: "Triage with stream failure",
+            }),
+        ).pipe(Effect.provide(errorHarness.layer));
+        expect(errorOutcome.waitedForNativeBind).toBe(true);
+        expect(errorOutcome.nativeBindTimedOut).toBe(true);
+        expect(errorOutcome.resumedMainThread).toBe(true);
+        expect(errorHarness.timeline).toContain(`continue:${errorHarness.sourceThreadId}`);
+      }),
   );
 });

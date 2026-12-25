@@ -56,7 +56,10 @@ import {
   antigravitySessionBelongsToOtherWorkspace,
   migrateAntigravitySessionWorkspace,
 } from "../../provider/acp/AntigravitySessionFiles.ts";
-import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
+import {
+  readAntigravityFirstStepUsage,
+  watchAntigravityPromptOutcome,
+} from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
   antigravityApprovalOptions,
   antigravityApprovalPresentation,
@@ -923,6 +926,8 @@ export function makeAntigravityAcpAdapterFlavor(
             }),
           executedModel: (sessionId: string) =>
             readAntigravityExecutedModel({ profileDirectory, sessionId }),
+          readFirstStepUsage: (sessionId, turnStart) =>
+            readAntigravityFirstStepUsage(profileDirectory, sessionId, turnStart),
           migrateSessionWorkspace: ({ nativeThreadId, fromCwd, toCwd }) =>
             migrateAntigravitySessionWorkspace({
               profileDirectory,

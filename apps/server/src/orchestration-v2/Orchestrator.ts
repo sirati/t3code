@@ -10678,13 +10678,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       pendingForkTransfer === undefined
         ? null
         : yield* projectionStore
-            .getThreadRecords(pendingForkTransfer.sourceThreadId, [
-              "runs",
-              "attempts",
-              "providerThreads",
-              "providerTurns",
-              "providerSessions",
-            ])
+            .getThreadRecords(
+              pendingForkTransfer.sourceThreadId,
+              ["runs", "attempts", "providerThreads", "providerTurns", "providerSessions"],
+              { includeDetachedProviderSessions: true },
+            )
             .pipe(
               Effect.mapError(
                 (cause) =>

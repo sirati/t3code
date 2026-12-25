@@ -887,13 +887,11 @@ const make = Effect.gen(function* () {
       input.sourceThreadId,
       Effect.gen(function* () {
         const records = yield* orchestrator
-          .getThreadRecords(input.sourceThreadId, [
-            "runs",
-            "attempts",
-            "providerThreads",
-            "providerTurns",
-            "providerSessions",
-          ])
+          .getThreadRecords(
+            input.sourceThreadId,
+            ["runs", "attempts", "providerThreads", "providerTurns", "providerSessions"],
+            { includeDetachedProviderSessions: true },
+          )
           .pipe(
             Effect.mapError((error) => {
               const notFound = isOrchestratorThreadNotFoundError(error);

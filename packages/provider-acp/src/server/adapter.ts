@@ -1153,6 +1153,17 @@ export interface AcpAdapterFlavor {
   readonly hasPendingReply?: (sessionId: string) => Effect.Effect<boolean>;
   /** The model the agent ran the session's latest reply on, when ACP does not report it. */
   readonly executedModel?: (sessionId: string) => Effect.Effect<string | undefined>;
+  /** First model step's input and cached-read counts for this turn when ACP sums multi-step usage. */
+  readonly readFirstStepUsage?: (
+    sessionId: string,
+    turnStart?: AcpPromptOutcomeCheck,
+  ) => Effect.Effect<
+    | {
+        readonly inputTokens: number;
+        readonly cachedInputTokens: number;
+      }
+    | undefined
+  >;
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
   /** Interrupt the local prompt fiber before `session/cancel` (Grok wedged prompts). */
   readonly interruptPromptOnCancel?: boolean;
@@ -12472,18 +12483,37 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               ? undefined
               : yield* flavor.executedModel(context.nativeThreadId);
           const settledTurn = providerTurnPayload(context, settledStatus, now);
-          const turn: OrchestrationV2ProviderTurn =
-            executedModel === undefined
-              ? settledTurn
+          const firstStepUsage =
+            settledTurn.turnTokenUsage !== undefined &&
+            settledTurn.turnTokenUsage.usageStatus !== "unavailable" &&
+            flavor.readFirstStepUsage !== undefined
+              ? yield* flavor
+                  .readFirstStepUsage(context.nativeThreadId, context.turnOutcomeCheck)
+                  .pipe(Effect.orElseSucceed(() => undefined))
+              : undefined;
+          const enrichedTurnTokenUsage =
+            settledTurn.turnTokenUsage === undefined
+              ? undefined
               : {
-                  ...settledTurn,
-                  model: executedModel,
-                  ...(settledTurn.turnTokenUsage === undefined
+                  ...settledTurn.turnTokenUsage,
+                  ...(executedModel === undefined ? {} : { models: [executedModel] }),
+                  ...(firstStepUsage === undefined
                     ? {}
                     : {
-                        turnTokenUsage: { ...settledTurn.turnTokenUsage, models: [executedModel] },
+                        firstStepInputTokens: firstStepUsage.inputTokens,
+                        firstStepCachedInputTokens: Math.min(
+                          firstStepUsage.inputTokens,
+                          firstStepUsage.cachedInputTokens,
+                        ),
                       }),
                 };
+          const turn: OrchestrationV2ProviderTurn = {
+            ...settledTurn,
+            ...(executedModel === undefined ? {} : { model: executedModel }),
+            ...(enrichedTurnTokenUsage === undefined
+              ? {}
+              : { turnTokenUsage: enrichedTurnTokenUsage }),
+          };
           yield* emitProviderEvent({
             type: "provider_turn.updated",
             driver,

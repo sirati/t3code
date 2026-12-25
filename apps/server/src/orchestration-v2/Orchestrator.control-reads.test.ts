@@ -48,6 +48,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+import { AntigravityProviderCapabilities } from "../provider/acp/AntigravityConfig.ts";
 
 declare module "node:sqlite" {
   interface StatementSync {
@@ -3922,5 +3923,249 @@ it.effect.each(["cancels", "settles"] as const)(
       });
       assert.notEqual((yield* runFor(nextMessageId)).status, "queued");
     }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "settled Antigravity thread retains persisted session capabilities so subsequent forks resolve native_fork",
+  () => {
+    const agyInstanceId = ProviderInstanceId.make("antigravity");
+    const agyDriver = ProviderDriverKind.make("antigravity");
+    const agySelection = { instanceId: agyInstanceId, model: "gemini-4-neon" };
+    const agyAdapter = {
+      instanceId: agyInstanceId,
+      driver: agyDriver,
+      // Static ACP capabilities keep canForkThread false until a session negotiates it.
+      getCapabilities: () => Effect.succeed(AntigravityProviderCapabilities),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+      openSession: () => Effect.die("No provider process needed for fork dispatch planning"),
+    } as ProviderAdapter.ProviderAdapter["Service"];
+    const agyLayer = Layer.mergeAll(
+      layerDatabase,
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provide(layerDatabase),
+      ),
+      EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "settled-antigravity-fork" },
+        ProviderAdapterRegistry.layerFromAdapters([agyAdapter]),
+        { databaseLayer: layerDatabase, runEffectWorker: false },
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const sourceThreadId = ThreadId.make("thread:settled-agy-parent");
+      const forkThreadId = ThreadId.make("thread:settled-agy-fork");
+      const sessionId = ProviderSessionId.make("session:settled-agy-parent");
+      const sourceProviderThreadId = ProviderThreadId.make("provider-thread:settled-agy-parent");
+      const sourceRunId = RunId.make("run:settled-agy-parent-1");
+      const sourceNodeId = NodeId.make("node:settled-agy-parent-1");
+      const sourceAttemptId = RunAttemptId.make("attempt:settled-agy-parent-1");
+      const sourceTurnId = ProviderTurnId.make("provider-turn:settled-agy-parent-1");
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:settled-agy-parent"),
+        threadId: sourceThreadId,
+        projectId: ProjectId.make("project:settled-agy"),
+        title: "Settled Antigravity parent",
+        modelSelection: agySelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const negotiatedCapabilities = {
+        ...AntigravityProviderCapabilities,
+        threads: {
+          ...AntigravityProviderCapabilities.threads,
+          canForkThread: true,
+        },
+      };
+      yield* projections.apply({
+        id: EventId.make("settled-agy:session-attached"),
+        type: "provider-session.attached",
+        threadId: sourceThreadId,
+        driver: agyDriver,
+        providerInstanceId: agyInstanceId,
+        occurredAt: now,
+        payload: {
+          id: sessionId,
+          driver: agyDriver,
+          providerInstanceId: agyInstanceId,
+          status: "ready",
+          cwd: "/repo",
+          model: agySelection.model,
+          capabilities: negotiatedCapabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("settled-agy:provider-thread"),
+        type: "provider-thread.updated",
+        threadId: sourceThreadId,
+        driver: agyDriver,
+        providerInstanceId: agyInstanceId,
+        occurredAt: now,
+        payload: {
+          id: sourceProviderThreadId,
+          driver: agyDriver,
+          providerInstanceId: agyInstanceId,
+          providerSessionId: sessionId,
+          appThreadId: sourceThreadId,
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver: agyDriver,
+            nativeId: "cascade-settled-agy-parent",
+            strength: "strong",
+          },
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("settled-agy:run-completed"),
+        type: "run.created",
+        threadId: sourceThreadId,
+        runId: sourceRunId,
+        driver: agyDriver,
+        providerInstanceId: agyInstanceId,
+        occurredAt: now,
+        payload: {
+          id: sourceRunId,
+          threadId: sourceThreadId,
+          ordinal: 1,
+          providerInstanceId: agyInstanceId,
+          modelSelection: agySelection,
+          providerThreadId: sourceProviderThreadId,
+          userMessageId: MessageId.make("msg:settled-agy-parent-1"),
+          rootNodeId: sourceNodeId,
+          activeAttemptId: sourceAttemptId,
+          status: "completed",
+          requestedAt: now,
+          startedAt: now,
+          completedAt: now,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("settled-agy:attempt"),
+        type: "run-attempt.updated",
+        threadId: sourceThreadId,
+        runId: sourceRunId,
+        driver: agyDriver,
+        providerInstanceId: agyInstanceId,
+        occurredAt: now,
+        payload: {
+          id: sourceAttemptId,
+          runId: sourceRunId,
+          attemptOrdinal: 1,
+          rootNodeId: sourceNodeId,
+          providerInstanceId: agyInstanceId,
+          providerThreadId: sourceProviderThreadId,
+          providerTurnId: sourceTurnId,
+          reason: "initial",
+          status: "completed",
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("settled-agy:turn"),
+        type: "provider-turn.updated",
+        threadId: sourceThreadId,
+        runId: sourceRunId,
+        driver: agyDriver,
+        providerInstanceId: agyInstanceId,
+        occurredAt: now,
+        payload: {
+          id: sourceTurnId,
+          providerThreadId: sourceProviderThreadId,
+          nodeId: sourceNodeId,
+          runAttemptId: sourceAttemptId,
+          nativeTurnRef: { driver: agyDriver, nativeId: "turn-1", strength: "strong" },
+          ordinal: 1,
+          status: "completed",
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+
+      // Settle the parent thread: detaches provider_session_bindings while leaving provider_sessions intact.
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("settle:settled-agy-parent"),
+        threadId: sourceThreadId,
+      });
+
+      // Default reads preserve active-binding semantics (detached sessions stay absent).
+      assert.deepEqual(
+        (yield* projections.getThreadProjection(sourceThreadId)).providerSessions,
+        [],
+      );
+      assert.deepEqual(
+        (yield* projections.getThreadProviderContext(sourceThreadId)).providerSessions,
+        [],
+      );
+      // Capability reads include detached sessions referenced by provider_threads.
+      const detachedRead = yield* projections.getThreadRecords(
+        sourceThreadId,
+        ["providerSessions"],
+        { includeDetachedProviderSessions: true },
+      );
+      assert.equal(detachedRead.providerSessions.length, 1);
+      assert.isTrue(detachedRead.providerSessions[0]?.capabilities.threads.canForkThread);
+
+      // Fork the settled thread and dispatch its first turn: must plan native_fork, not portable_context.
+      yield* orchestrator.dispatch({
+        type: "thread.fork",
+        commandId: CommandId.make("fork:settled-agy"),
+        sourceThreadId,
+        targetThreadId: forkThreadId,
+        sourcePoint: { type: "run", runId: sourceRunId },
+        createdBy: "system",
+        creationSource: "server",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send:settled-agy-fork"),
+        threadId: forkThreadId,
+        messageId: MessageId.make("msg:settled-agy-fork-1"),
+        text: "Triage postbox message",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        explicitQueue: true,
+        createdBy: "system",
+        creationSource: "server",
+      });
+
+      const forkProjection = yield* projections.getThreadProjection(forkThreadId);
+      const transfer = forkProjection.contextTransfers.find(
+        (candidate) => candidate.type === "fork",
+      );
+      assert.equal(transfer?.status, "pending");
+      assert.isNull(transfer?.resolution);
+      assert.equal(
+        forkProjection.providerThreads[0]?.forkedFrom?.providerThreadId,
+        sourceProviderThreadId,
+      );
+      assert.isEmpty(forkProjection.contextHandoffs);
+    }).pipe(Effect.provide(agyLayer));
   },
 );

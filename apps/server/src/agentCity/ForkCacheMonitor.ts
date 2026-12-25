@@ -221,12 +221,14 @@ export function extractNormalizedForkTurnUsage(input: {
         usageSource: "turnTokenUsage",
       };
     }
-    const inputTokens = nonNegativeInt(turnTokenUsage.inputTokens);
+    const firstStepInput = nonNegativeInt(turnTokenUsage.firstStepInputTokens);
+    const inputTokens = firstStepInput ?? nonNegativeInt(turnTokenUsage.inputTokens);
     if (turnTokenUsage.usageStatus !== "unavailable" && inputTokens !== undefined) {
-      const cachedInputTokens = Math.min(
-        inputTokens,
-        nonNegativeInt(turnTokenUsage.cachedInputTokens) ?? 0,
-      );
+      const rawCached =
+        firstStepInput !== undefined
+          ? nonNegativeInt(turnTokenUsage.firstStepCachedInputTokens)
+          : nonNegativeInt(turnTokenUsage.cachedInputTokens);
+      const cachedInputTokens = Math.min(inputTokens, rawCached ?? 0);
       return {
         inputTokens,
         cachedInputTokens,
@@ -460,6 +462,27 @@ export function evaluateForkCacheTelemetry(
     };
   }
 
+  // A portable handoff starts a fresh provider session and always misses the parent prefix on Step 1,
+  // even when Steps 2..N self-hit Step 1's newly created cache.
+  if (resolutionStrategy === "portable_context") {
+    return {
+      outcome: "cache_miss",
+      missCause: "portable_context_fallback",
+      skipReason: null,
+      inputTokens,
+      cachedInputTokens,
+      cacheCreationTokens: input.usage.cacheCreationTokens,
+      parentContextTokens,
+      effectiveCacheableTokens,
+      cacheHitRatio,
+      expectedPrefixCacheRatio,
+      preferredAccount,
+      servedAccount,
+      accountSwitched,
+      usageSource: input.usage.usageSource,
+    };
+  }
+
   const ratioForThreshold = expectedPrefixCacheRatio ?? cacheHitRatio;
   if (cachedInputTokens > 0 && ratioForThreshold >= config.minExpectedCacheHitRatio) {
     return {
@@ -480,14 +503,11 @@ export function evaluateForkCacheTelemetry(
     };
   }
 
-  const missCause: ForkCacheMissCause =
-    resolutionStrategy === "portable_context"
-      ? "portable_context_fallback"
-      : accountSwitched
-        ? "account_switchover"
-        : preferredAccount !== null && servedAccount !== null && preferredAccount === servedAccount
-          ? "same_account_miss"
-          : "unexpected_cache_miss";
+  const missCause: ForkCacheMissCause = accountSwitched
+    ? "account_switchover"
+    : preferredAccount !== null && servedAccount !== null && preferredAccount === servedAccount
+      ? "same_account_miss"
+      : "unexpected_cache_miss";
 
   return {
     outcome: "cache_miss",
@@ -634,6 +654,29 @@ function parentThreadIdFromForkedFrom(
   return "threadId" in forkedFrom ? forkedFrom.threadId : null;
 }
 
+function firstStepUsageKey(threadId: ThreadId, runId: RunId): string {
+  return `${threadId}:${runId}`;
+}
+
+function extractFirstStepTokenUsage(
+  tokenUsage: OrchestrationV2ProviderTurnTokenUsage | null | undefined,
+): NormalizedForkTurnUsage | null {
+  if (tokenUsage == null) return null;
+  const inputTokens = nonNegativeInt(tokenUsage.inputTokens);
+  if (inputTokens === undefined || inputTokens <= 0) return null;
+  // Require explicit cachedInputTokens so partial updates without cache counters never lock in 0.
+  const cachedRaw = nonNegativeInt(tokenUsage.cachedInputTokens);
+  if (cachedRaw === undefined) return null;
+  return {
+    inputTokens,
+    cachedInputTokens: Math.min(inputTokens, cachedRaw),
+    cacheCreationTokens: null,
+    localCommand: false,
+    usageAvailable: true,
+    usageSource: "tokenUsage",
+  };
+}
+
 const encodeDiagnosticJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 export interface ForkCacheMonitorShape {
@@ -666,6 +709,7 @@ const make = Effect.gen(function* () {
   const notificationsPubSub = yield* PubSub.unbounded<ForkCacheMissNotificationPayload>();
 
   const pendingForks = new Map<ThreadId, PendingForkMetadata>();
+  const firstStepUsageByRun = new Map<string, NormalizedForkTurnUsage>();
   const evaluatedForkThreads = new Map<ThreadId, ForkCacheEvaluationOutcome>();
   const nonForkThreads = new Set<ThreadId>();
   const ringBuffer: Array<ForkCacheDiagnosticRecord> = [];
@@ -955,7 +999,7 @@ const make = Effect.gen(function* () {
       input.parentThreadId ??
       pending?.parentThreadId ??
       forkTransfer?.sourceThreadId ??
-      thread?.lineage.parentThreadId ??
+      (thread?.lineage.relationshipToParent === "fork" ? thread.lineage.parentThreadId : null) ??
       parentThreadIdFromForkedFrom(thread?.forkedFrom) ??
       null;
 
@@ -1012,8 +1056,11 @@ const make = Effect.gen(function* () {
       input.driver ?? pending?.driver ?? providerThread?.driver ?? null,
     );
 
+    const firstStepKey = firstStepUsageKey(input.forkThreadId, input.forkRunId);
+    const recordedFirstStep = firstStepUsageByRun.get(firstStepKey);
     const normalizedUsage =
       input.usage ??
+      recordedFirstStep ??
       extractNormalizedForkTurnUsage({
         turnTokenUsage: providerTurn?.turnTokenUsage,
         tokenUsage: providerTurn?.tokenUsage,
@@ -1134,6 +1181,7 @@ const make = Effect.gen(function* () {
     );
     if (record.outcome !== "skipped") {
       pendingForks.delete(input.forkThreadId);
+      firstStepUsageByRun.delete(firstStepKey);
     }
 
     yield* recordOutcome(record, config, supersedesSkippedUnavailable);
@@ -1207,16 +1255,31 @@ const make = Effect.gen(function* () {
 
       if (event.type === "provider-turn.updated") {
         const turn = event.payload;
-        if (turn.status !== "completed" || event.runId === undefined) return;
+        if (event.runId === undefined) return;
         if (nonForkThreads.has(event.threadId)) return;
         const already = evaluatedForkThreads.get(event.threadId);
         if (already !== undefined && already !== "skipped") return;
         if (!pendingForks.has(event.threadId) && turn.ordinal > 1) return;
-        const usage = extractNormalizedForkTurnUsage({
-          turnTokenUsage: turn.turnTokenUsage,
-          tokenUsage: turn.tokenUsage,
-          driver: event.driver ?? null,
-        });
+
+        // Capture the first non-zero per-step tokenUsage snapshot while running before Steps 2..N accumulate.
+        const stepKey = firstStepUsageKey(event.threadId, event.runId);
+        if (turn.status !== "completed") {
+          if (!firstStepUsageByRun.has(stepKey)) {
+            const stepUsage = extractFirstStepTokenUsage(turn.tokenUsage);
+            if (stepUsage !== null) {
+              rememberBoundedMap(firstStepUsageByRun, stepKey, stepUsage, MAX_TRACKED_THREADS);
+            }
+          }
+          return;
+        }
+
+        const usage =
+          firstStepUsageByRun.get(stepKey) ??
+          extractNormalizedForkTurnUsage({
+            turnTokenUsage: turn.turnTokenUsage,
+            tokenUsage: turn.tokenUsage,
+            driver: event.driver ?? null,
+          });
         if (!usage.usageAvailable) return;
         yield* evaluateForkRun({
           forkThreadId: event.threadId,

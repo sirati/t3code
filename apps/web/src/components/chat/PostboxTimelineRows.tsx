@@ -2,6 +2,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   postboxDeliveryModeLabel,
   postboxStatusLabel,
+  resolvePostboxDisplayParts,
 } from "@t3tools/client-runtime/state/postbox";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import {
@@ -35,9 +36,6 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
 import { TimelineRowCtx, type TimelineRow } from "./timelineRowContext";
-
-const selectShellTitle = (shell: { readonly title: string } | null) =>
-  shell === null ? null : shell.title.trim();
 
 function deliveryModeChrome(mode: PostboxMessageDeliveryMode): {
   readonly bubbleClassName: string;
@@ -93,23 +91,18 @@ export function PostboxDeliveredMessageRow({
   const senderThreadId = postbox?.senderThreadId ?? row.message.senderThreadId ?? null;
   const senderRef =
     senderThreadId === null ? null : scopeThreadRef(ctx.activeThreadEnvironmentId, senderThreadId);
-  const senderShellTitle = useQuietThreadShellSelector(senderRef, selectShellTitle);
+  const senderShellTitle = useQuietThreadShellSelector(senderRef, (shell) => shell?.title ?? null);
 
   if (postbox === undefined) return null;
 
-  const senderLabel = senderShellTitle || postbox.senderLabel;
+  const { senderLabel, quotedSpans, summaryText } = resolvePostboxDisplayParts({
+    senderShellTitle,
+    fallbackSenderLabel: postbox.senderLabel,
+    postbox,
+  });
   const chrome = deliveryModeChrome(postbox.deliveryMode);
   const ModeIcon = chrome.icon;
   const modeLabel = postboxDeliveryModeLabel(postbox.deliveryMode, m);
-  const quotedSpans = postbox.quotedSpans ?? [];
-  const summaryText =
-    postbox.deliveryMode === "quoted" && quotedSpans.length > 0
-      ? postbox.displayBody
-          .split(/\r?\n/)
-          .filter((line) => !line.trimStart().startsWith(">"))
-          .join("\n")
-          .trim()
-      : postbox.displayBody;
 
   return (
     <div
@@ -247,7 +240,7 @@ export function PostboxDeliveredMessageRow({
   );
 }
 
-export function PostboxEscalationTimelineRow({
+function PostboxEscalationTimelineRow({
   environmentId,
   item,
   onOpenThread,
@@ -260,9 +253,12 @@ export function PostboxEscalationTimelineRow({
   const m = useMessages();
   const senderRef =
     item.fromThreadId === null ? null : scopeThreadRef(environmentId, item.fromThreadId);
-  const senderShellTitle = useQuietThreadShellSelector(senderRef, selectShellTitle);
-  const senderLabel = senderShellTitle || item.senderTitle;
-  const targetThreadId = item.escalationThreadId ?? item.triageForkThreadId;
+  const senderShellTitle = useQuietThreadShellSelector(senderRef, (shell) => shell?.title ?? null);
+  const { senderLabel, escalationTargetThreadId: targetThreadId } = resolvePostboxDisplayParts({
+    senderShellTitle,
+    fallbackSenderLabel: item.senderTitle,
+    item,
+  });
 
   return (
     <div className="flex justify-end pb-3" data-postbox-escalation={item.id}>
@@ -339,7 +335,7 @@ export function PostboxEscalationTimelineRow({
   );
 }
 
-export function PostboxProcessingTimelineRow({
+function PostboxProcessingTimelineRow({
   environmentId,
   item,
   onOpenThread,
@@ -353,8 +349,12 @@ export function PostboxProcessingTimelineRow({
   const [expanded, setExpanded] = useState(false);
   const senderRef =
     item.fromThreadId === null ? null : scopeThreadRef(environmentId, item.fromThreadId);
-  const senderShellTitle = useQuietThreadShellSelector(senderRef, selectShellTitle);
-  const senderLabel = senderShellTitle || item.senderTitle;
+  const senderShellTitle = useQuietThreadShellSelector(senderRef, (shell) => shell?.title ?? null);
+  const { senderLabel } = resolvePostboxDisplayParts({
+    senderShellTitle,
+    fallbackSenderLabel: item.senderTitle,
+    item,
+  });
   const previewText =
     item.livePreview?.summary ?? item.actions.at(-1)?.label ?? gt`Triaging incoming message…`;
 

@@ -3,6 +3,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import {
   COMPOSER_SEND_LONG_PRESS_DURATION_MS,
+  shouldAdvanceMailboxOnSend,
   type ComposerSendOption,
   type ComposerSendPopupOptionBox,
 } from "@t3tools/client-runtime/state/composer-dispatch";
@@ -19,7 +20,6 @@ import {
   resolveComposerRequeueMode,
   resolveComposerSendOptionIcon,
   resolveComposerSendPresentation,
-  shouldAdvanceMobileMailboxOnSend,
 } from "./composerSendPresentation";
 
 const THREADS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
@@ -147,17 +147,17 @@ describe("resolveComposerSendPresentation", () => {
   });
 });
 
-describe("shouldAdvanceMobileMailboxOnSend", () => {
+describe("shouldAdvanceMailboxOnSend", () => {
   it("advances connected non-draft mailbox sends unless stayInThread is true", () => {
     expect(
-      shouldAdvanceMobileMailboxOnSend({
+      shouldAdvanceMailboxOnSend({
         draftMode: false,
         isMailboxMode: true,
         connected: true,
       }),
     ).toBe(true);
     expect(
-      shouldAdvanceMobileMailboxOnSend({
+      shouldAdvanceMailboxOnSend({
         draftMode: false,
         isMailboxMode: true,
         connected: true,
@@ -165,21 +165,21 @@ describe("shouldAdvanceMobileMailboxOnSend", () => {
       }),
     ).toBe(false);
     expect(
-      shouldAdvanceMobileMailboxOnSend({
+      shouldAdvanceMailboxOnSend({
         draftMode: true,
         isMailboxMode: true,
         connected: true,
       }),
     ).toBe(false);
     expect(
-      shouldAdvanceMobileMailboxOnSend({
+      shouldAdvanceMailboxOnSend({
         draftMode: false,
         isMailboxMode: true,
         connected: false,
       }),
     ).toBe(false);
     expect(
-      shouldAdvanceMobileMailboxOnSend({
+      shouldAdvanceMailboxOnSend({
         draftMode: false,
         isMailboxMode: false,
         connected: true,

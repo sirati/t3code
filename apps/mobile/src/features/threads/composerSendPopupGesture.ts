@@ -8,7 +8,7 @@ import {
   type ComposerSendPopupRect,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 
-export const COMPOSER_SEND_LONG_PRESS_ONLY_MIN_DISTANCE = 10_000;
+const COMPOSER_SEND_LONG_PRESS_ONLY_MIN_DISTANCE = 10_000;
 
 export interface ComposerSendGesturePoint {
   readonly x: number;
@@ -91,7 +91,7 @@ export function computeAnchorWindowRectFromGesture(
   };
 }
 
-export interface ComposerSendGestureSessionCallbacks {
+interface ComposerSendGestureSessionCallbacks {
   readonly readAnchorSize: () => { readonly width: number; readonly height: number };
   readonly readOptionBoxes: () => ReadonlyArray<ComposerSendPopupOptionBox>;
   readonly onOpen: (

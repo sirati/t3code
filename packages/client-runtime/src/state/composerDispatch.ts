@@ -61,11 +61,7 @@ export const COMPOSER_SEND_OPTION_SUBTITLE: Record<ComposerSendOptionKind, strin
   queue_stay: msg("Run after turn and stay in this thread"),
 };
 
-/**
- * Resolves secondary Send options shown in the Telegram-style popup above Send.
- * Excludes the primary tap action; ordered top-to-bottom so the most common
- * slide-up target sits at the bottom closest to the Send button.
- */
+/** Resolves secondary Send popup options ordered top-to-bottom (most common target nearest Send). */
 export function resolveComposerSendOptions(
   input: ResolveComposerSendOptionsInput,
 ): ReadonlyArray<ComposerSendOption> {
@@ -334,12 +330,7 @@ export function resolveComposerSendPopupHit(
   return slopMatch?.option ?? null;
 }
 
-/**
- * Resolves the release of a long-press-and-slide gesture on Send:
- * - Over an option -> select and send with that option
- * - Still on the Send button -> keep popup open in click/tap mode
- * - Slid outside both -> dismiss without sending
- */
+/** Resolves long-press-and-slide release: over option selects, over anchor keeps open, else dismisses. */
 export function resolveComposerSendPopupReleaseOutcome(input: {
   readonly point: ComposerSendPopupPoint | null;
   readonly hoveredOption: ComposerSendOption | null;
@@ -373,6 +364,20 @@ export function resolveComposerSendPopupReleaseOutcome(input: {
   }
 
   return { action: "dismiss" };
+}
+
+export function shouldAdvanceMailboxOnSend(input: {
+  readonly draftMode: boolean;
+  readonly isMailboxMode: boolean;
+  readonly connected?: boolean | undefined;
+  readonly stayInThread?: boolean | undefined;
+}): boolean {
+  return (
+    !input.draftMode &&
+    input.isMailboxMode &&
+    input.connected !== false &&
+    input.stayInThread !== true
+  );
 }
 
 export function resolveComposerDispatchMode(input: {

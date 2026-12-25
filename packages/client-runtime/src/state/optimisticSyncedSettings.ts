@@ -27,7 +27,7 @@ export type OptimisticSyncedConnectionAtom = (
   environmentId: EnvironmentId,
 ) => Atom.Atom<AsyncResult.AsyncResult<OptimisticSyncedConnectionState, unknown>>;
 
-export interface OptimisticSyncedSettingsEntry<T> {
+interface OptimisticSyncedSettingsEntry<T> {
   readonly id: number;
   readonly value: T;
   readonly revisionAt: string;
@@ -41,12 +41,12 @@ export interface OptimisticSyncedSettingsEntry<T> {
   readonly confirmedCallbackFired: boolean;
 }
 
-export interface OptimisticSyncedTargetPlan {
+interface OptimisticSyncedTargetPlan {
   readonly targets: ReadonlyMap<EnvironmentId, number>;
   readonly subjects: ReadonlyMap<EnvironmentId, number>;
 }
 
-export function readConnectedEnvironmentGeneration(
+function readConnectedEnvironmentGeneration(
   registry: AtomRegistry.AtomRegistry,
   connectionStateAtom: OptimisticSyncedConnectionAtom,
   environmentId: EnvironmentId,
@@ -64,7 +64,7 @@ export function isEnvironmentConnectionHealthy(
   return readConnectedEnvironmentGeneration(registry, connectionStateAtom, environmentId) !== null;
 }
 
-export function isOptimisticSyncedEntrySuperseded<T>(
+function isOptimisticSyncedEntrySuperseded<T>(
   entry: Pick<OptimisticSyncedSettingsEntry<T>, "value" | "revisionAt" | "ackedTargets">,
   baseValue: T,
   baseUpdatedAt: string | null | undefined,
@@ -132,7 +132,7 @@ function shouldDropEntry<T>(entry: OptimisticSyncedSettingsEntry<T>): boolean {
   return true;
 }
 
-export interface OptimisticSyncedSettingsOverlay<T> {
+interface OptimisticSyncedSettingsOverlay<T> {
   readonly entriesAtom: Atom.Atom<ReadonlyArray<OptimisticSyncedSettingsEntry<T>>>;
   /**
    * Checks whether an optimistic write may proceed right now. Returns `null` when any subject

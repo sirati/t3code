@@ -6,11 +6,13 @@ import {
   type ClientSettings,
   type ThreadView,
 } from "@t3tools/contracts";
+import { createThreadViewActions } from "@t3tools/client-runtime/state/thread-list";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   __resetClientSettingsPersistenceForTests,
   __setClientSettingsForTests,
   ensureClientSettingsHydrated,
+  getClientSettings,
   persistClientSettingsPatch,
 } from "../hooks/useSettings";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -18,17 +20,13 @@ import {
   __resetLocalThreadViewsFallbackForTests,
   activeThreadViewIsMailboxAtom,
   clearMailboxDeferralImperative,
-  deferMailboxThreadImperative,
-  editThreadGroupInViewImperative,
+  effectiveThreadViewsStateAtom,
   isActiveThreadViewMailboxMode,
+  persistThreadViewsPatch,
   readActiveThreadView,
-  readMailboxQueueDeferrals,
-  readResolvedThreadViews,
-  reorderPinnedThreadsInViewImperative,
+  selectActiveThreadView,
   setThreadGroupsInViewImperative,
   setThreadPinnedInViewImperative,
-  setThreadsHiddenInViewImperative,
-  snoozeThreadInMailboxViewImperative,
   writeLocalThreadViewsFallback,
 } from "./threadViews";
 
@@ -62,10 +60,20 @@ describe("web threadViews state helpers", () => {
       activeThreadViewId: DEFAULT_THREAD_VIEW_ID,
     });
 
-    expect(readResolvedThreadViews().map((v) => v.id)).toEqual([
-      DEFAULT_THREAD_VIEW_ID,
-      "view-inbox",
-    ]);
+    const readActions = () => {
+      const effective = appAtomRegistry.get(effectiveThreadViewsStateAtom);
+      return createThreadViewActions({
+        persistedViews: effective.threadViews,
+        mailboxQueueDeferrals: effective.mailboxQueueDeferrals,
+        activeThreadViewId: getClientSettings().activeThreadViewId,
+        persistPatch: persistThreadViewsPatch,
+        onSelectView: (viewId) => {
+          void selectActiveThreadView(viewId);
+        },
+      });
+    };
+
+    expect(readActions().views.map((v) => v.id)).toEqual([DEFAULT_THREAD_VIEW_ID, "view-inbox"]);
     expect(readActiveThreadView().id).toBe(DEFAULT_THREAD_VIEW_ID);
     expect(isActiveThreadViewMailboxMode()).toBe(false);
 
@@ -75,11 +83,11 @@ describe("web threadViews state helpers", () => {
 
     const envId = EnvironmentId.make("env-1");
     const threadId = ThreadId.make("t-1");
-    deferMailboxThreadImperative(
+    readActions().deferThreadInMailbox(
       { environmentId: envId, id: threadId, latestRun: null },
       "2026-04-10T12:00:00.000Z",
     );
-    expect(readMailboxQueueDeferrals()).toEqual([
+    expect(appAtomRegistry.get(effectiveThreadViewsStateAtom).mailboxQueueDeferrals).toEqual([
       {
         threadKey: "env-1:t-1",
         deferredAt: "2026-04-10T12:00:00.000Z",
@@ -90,7 +98,7 @@ describe("web threadViews state helpers", () => {
       },
     ]);
 
-    deferMailboxThreadImperative(
+    readActions().deferThreadInMailbox(
       { environmentId: envId, id: threadId, latestRun: null },
       "2026-04-10T12:05:00.000Z",
       {
@@ -99,7 +107,7 @@ describe("web threadViews state helpers", () => {
         anchorMessageText: "Investigate timeout in worker loop",
       },
     );
-    expect(readMailboxQueueDeferrals()).toEqual([
+    expect(appAtomRegistry.get(effectiveThreadViewsStateAtom).mailboxQueueDeferrals).toEqual([
       {
         threadKey: "env-1:t-1",
         deferredAt: "2026-04-10T12:05:00.000Z",
@@ -111,9 +119,9 @@ describe("web threadViews state helpers", () => {
     ]);
 
     clearMailboxDeferralImperative("env-1:t-1");
-    expect(readMailboxQueueDeferrals()).toEqual([]);
+    expect(appAtomRegistry.get(effectiveThreadViewsStateAtom).mailboxQueueDeferrals).toEqual([]);
 
-    snoozeThreadInMailboxViewImperative(
+    readActions().snoozeThreadInMailbox(
       "view-inbox",
       { environmentId: envId, id: threadId, latestRun: null },
       "2026-04-10T12:00:00.000Z",
@@ -132,18 +140,18 @@ describe("web threadViews state helpers", () => {
 
     setThreadPinnedInViewImperative("view-inbox", "env-1:t-1", true);
     setThreadPinnedInViewImperative("view-inbox", "env-1:t-2", true);
-    reorderPinnedThreadsInViewImperative("view-inbox", ["env-1:t-1", "env-1:t-2"]);
+    readActions().reorderViewPinnedThreads("view-inbox", ["env-1:t-1", "env-1:t-2"]);
     expect(readActiveThreadView().pinnedThreadKeys).toEqual(["env-1:t-1", "env-1:t-2"]);
 
     setThreadGroupsInViewImperative("view-inbox", [
       { threadKey: "env-1:t-1", group: { id: "g1", name: "Alpha" } },
     ]);
-    editThreadGroupInViewImperative("view-inbox", "g1", { id: "g1", name: "Beta" }, []);
+    readActions().editThreadGroup("view-inbox", "g1", { id: "g1", name: "Beta" }, []);
     expect(readActiveThreadView().threadGroups).toEqual([
       { threadKey: "env-1:t-1", group: { id: "g1", name: "Beta" } },
     ]);
 
-    setThreadsHiddenInViewImperative("view-inbox", ["env-1:t-1", "env-1:t-2"], true);
+    readActions().setThreadsHidden("view-inbox", ["env-1:t-1", "env-1:t-2"], true);
     expect(readActiveThreadView().hiddenThreadKeys).toEqual(["env-1:t-1", "env-1:t-2"]);
   });
 

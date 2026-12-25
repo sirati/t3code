@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ThreadShell,
   type PostboxDeliveryMode,
   type PostboxMailItem,
+  type PostboxMessageAttribution,
   type PostboxMessageDeliveryMode,
   type PostboxMessageStatus,
   type PostboxThreadState,
@@ -24,10 +25,10 @@ import {
   createEnvironmentSubscriptionAtomFamily,
 } from "./runtime.ts";
 
-export const POSTBOX_BASE_THREAD_ID_PREFIX = "postbox-base:";
-export const POSTBOX_TRIAGE_THREAD_ID_PREFIX = "postbox-triage:";
+const POSTBOX_BASE_THREAD_ID_PREFIX = "postbox-base:";
+const POSTBOX_TRIAGE_THREAD_ID_PREFIX = "postbox-triage:";
+const POSTBOX_VANILLA_TITLE = "[postbox]";
 export { isPostboxEscalationThreadId };
-export const POSTBOX_VANILLA_TITLE = "[postbox]";
 
 export function isPostboxBaseThreadId(threadId: ThreadId | string | null | undefined): boolean {
   return typeof threadId === "string" && threadId.startsWith(POSTBOX_BASE_THREAD_ID_PREFIX);
@@ -37,11 +38,7 @@ export function isPostboxTriageThreadId(threadId: ThreadId | string | null | und
   return typeof threadId === "string" && threadId.startsWith(POSTBOX_TRIAGE_THREAD_ID_PREFIX);
 }
 
-/**
- * Whether a child thread shell is managed by a Postbox (the `[postbox]` base agent or one of its
- * triage forks) and should therefore be hidden from an owner thread's regular sub-agents UI on
- * supported clients. When viewing a `[postbox]` base thread directly, its triage forks remain visible.
- */
+/** Hides `[postbox]` base and triage forks from owner sub-agent lists (triage forks stay visible inside the base thread). */
 export function isPostboxManagedThreadShell(
   shell: Pick<OrchestrationV2ThreadShell, "id"> & {
     readonly title?: string | undefined;
@@ -146,6 +143,44 @@ export function postboxStatusLabel(status: PostboxMessageStatus, resolve: M = mS
     case "dismissed":
       return resolve(msg({ context: "Postbox mail item status" })`Dismissed`);
   }
+}
+
+export function resolvePostboxDisplayParts(input: {
+  readonly senderShellTitle?: string | null | undefined;
+  readonly fallbackSenderLabel: string;
+  readonly postbox?: PostboxMessageAttribution | undefined;
+  readonly fallbackText?: string | undefined;
+  readonly item?: PostboxMailItem | undefined;
+}) {
+  const senderLabel = input.senderShellTitle?.trim() || input.fallbackSenderLabel;
+  const quotedSpans = input.postbox?.quotedSpans ?? [];
+  const rawDisplayBody = input.postbox?.displayBody ?? "";
+  const displayBody =
+    rawDisplayBody.trim().length > 0 ? rawDisplayBody : (input.fallbackText ?? "");
+  const summaryText =
+    input.postbox?.deliveryMode === "quoted" && quotedSpans.length > 0
+      ? displayBody
+          .split(/\r?\n/)
+          .filter((line) => !line.trimStart().startsWith(">"))
+          .join("\n")
+          .trim()
+      : displayBody;
+  const escalationTargetThreadId =
+    input.item === undefined
+      ? null
+      : (input.item.escalationThreadId ?? input.item.triageForkThreadId);
+  const sentToAgentText =
+    input.item === undefined
+      ? null
+      : (input.item.forwardedBody ?? input.item.compactSummary ?? null);
+  return {
+    senderLabel,
+    displayBody,
+    summaryText,
+    quotedSpans,
+    escalationTargetThreadId,
+    sentToAgentText,
+  };
 }
 
 export interface TimelinePostboxItems {

@@ -3,6 +3,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   postboxDeliveryModeLabel,
   postboxStatusLabel,
+  resolvePostboxDisplayParts,
 } from "@t3tools/client-runtime/state/postbox";
 import type { EnvironmentId, PostboxMailItem, ThreadId } from "@t3tools/contracts";
 import { part, plural, T, useGT, useMessages } from "gt-react-native";
@@ -57,12 +58,15 @@ function PostboxFeedMessageCard(props: {
       ? null
       : scopeThreadRef(props.environmentId, props.item.fromThreadId),
   );
-  const senderName = senderShell?.title.trim() || props.item.senderTitle;
+  const { senderLabel: senderName, sentToAgentText: sentBackText } = resolvePostboxDisplayParts({
+    senderShellTitle: senderShell?.title,
+    fallbackSenderLabel: props.item.senderTitle,
+    item: props.item,
+  });
   const statusLabel = postboxStatusLabel(props.item.status, m);
   const modeLabel =
     props.item.deliveryMode === null ? null : postboxDeliveryModeLabel(props.item.deliveryMode, m);
   const accent = statusAccentColor(props.item.status);
-  const sentBackText = props.item.forwardedBody ?? props.item.compactSummary ?? null;
 
   return (
     <View style={styles.card} testID={`postbox-view-item-${props.item.id}`}>

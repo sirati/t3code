@@ -8,13 +8,13 @@ import {
   type ThreadView,
 } from "@t3tools/contracts";
 import {
+  createThreadViewsSyncRuntime,
   EMPTY_THREAD_VIEWS_LOCAL_FALLBACK,
+  sameData,
   type ThreadViewsSyncLocalFallback,
 } from "@t3tools/client-runtime/state/thread-views-sync";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
-
-import { createWebThreadViewsSyncRuntime, type LocalThreadViewsFallbackInput } from "./threadViews";
 
 const envLaptop = EnvironmentId.make("env-laptop");
 const envPapa = EnvironmentId.make("env-papa");
@@ -89,27 +89,34 @@ function createHarness() {
     return atom;
   };
 
-  const runtime = createWebThreadViewsSyncRuntime({
+  const localFallbackAtom = Atom.make((get) => {
+    const listener = () => get.setSelf(localFallback);
+    localListeners.add(listener);
+    get.addFinalizer(() => {
+      localListeners.delete(listener);
+    });
+    return localFallback;
+  }).pipe(Atom.withEquality(sameData));
+
+  const runtime = createThreadViewsSyncRuntime({
+    labelPrefix: "web-test",
     registry,
     serverConfigsAtom,
     connectionStateAtom: connectionAtomFor,
     canWriteSettingsAtom: writableAtomFor,
     primaryEnvironmentIdAtom,
-    getLocalFallback: () => localFallback,
-    writeLocalFallback: (next: LocalThreadViewsFallbackInput) => {
-      localFallback = {
-        threadViews: next.threadViews,
-        threadViewsUpdatedAt: next.threadViewsUpdatedAt ?? null,
-        mailboxQueueDeferrals: next.mailboxQueueDeferrals,
-        mailboxQueueDeferralsUpdatedAt: next.mailboxQueueDeferralsUpdatedAt ?? null,
-      };
+    localFallbackAtom,
+    writeLocalFallback: (next) => {
+      localFallback = next;
       for (const listener of Array.from(localListeners)) listener();
     },
-    subscribeLocalFallback: (listener) => {
-      localListeners.add(listener);
-      return () => {
-        localListeners.delete(listener);
-      };
+    subscribeExtraSources: (run) => {
+      localListeners.add(run);
+      return [
+        () => {
+          localListeners.delete(run);
+        },
+      ];
     },
     sendUpdateSettings: (environmentId, patch) =>
       new Promise<boolean>((resolve) => {

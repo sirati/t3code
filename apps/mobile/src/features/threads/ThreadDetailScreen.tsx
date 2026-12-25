@@ -2,7 +2,10 @@ import { filterActiveBackgroundTasks } from "@t3tools/shared/asyncInboxListener"
 import { ChildThreadApprovals } from "./ChildThreadApprovals";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { FORK_UNAVAILABLE } from "@t3tools/client-runtime/state/composer-dispatch";
+import {
+  FORK_UNAVAILABLE,
+  shouldAdvanceMailboxOnSend,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import { watchShownPage } from "./threadForkNavigation";
 import { useForkFromRun } from "./useForkFromRun";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
@@ -271,7 +274,6 @@ import {
   ThreadComposer,
   type ThreadComposerProps,
 } from "./ThreadComposer";
-import { shouldAdvanceMobileMailboxOnSend } from "./composerSendPresentation";
 import { ComposerPopoverHost } from "./ComposerPopoverHost";
 import { ThreadFeed, type ThreadFeedHistoryControls } from "./ThreadFeed";
 import { WorkspaceMutationIdProvider } from "./WorkspaceMutationIdProvider";
@@ -1751,7 +1753,7 @@ function ThreadDetailBody(
             );
           }
         : undefined;
-    const mailboxAdvance = shouldAdvanceMobileMailboxOnSend({
+    const mailboxAdvance = shouldAdvanceMailboxOnSend({
       draftMode: Boolean(props.draftMode),
       isMailboxMode,
       connected: props.connectionStateLabel === "connected",

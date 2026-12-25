@@ -2,6 +2,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   postboxDeliveryModeLabel,
   postboxStatusLabel,
+  resolvePostboxDisplayParts,
 } from "@t3tools/client-runtime/state/postbox";
 import {
   type EnvironmentId,
@@ -81,7 +82,10 @@ function SenderThreadLink(props: {
       ? null
       : scopeThreadRef(props.environmentId, props.senderThreadId),
   );
-  const label = shell?.title.trim() || props.fallbackLabel;
+  const { senderLabel: label } = resolvePostboxDisplayParts({
+    senderShellTitle: shell?.title,
+    fallbackSenderLabel: props.fallbackLabel,
+  });
   if (props.senderThreadId === null) {
     return (
       <Text textRole="footnote" className="font-t3-bold text-foreground">
@@ -117,9 +121,11 @@ export function MobilePostboxDeliveredBubble(props: {
   const openLinkedThread = useOpenLinkedThread();
   const appearance = deliveryModeAppearance(props.postbox.deliveryMode);
   const modeLabel = postboxDeliveryModeLabel(props.postbox.deliveryMode, m);
-  const displayBody =
-    props.postbox.displayBody.trim().length > 0 ? props.postbox.displayBody : props.fallbackText;
-  const quotedSpans = props.postbox.quotedSpans ?? [];
+  const { displayBody, quotedSpans } = resolvePostboxDisplayParts({
+    fallbackSenderLabel: props.postbox.senderLabel,
+    postbox: props.postbox,
+    fallbackText: props.fallbackText,
+  });
   const openThread = (threadId: ThreadId) =>
     openLinkedThread({ environmentId: props.environmentId, threadId });
 
@@ -241,7 +247,10 @@ export function MobilePostboxEscalationCard(props: {
 }) {
   const gt = useGT();
   const openLinkedThread = useOpenLinkedThread();
-  const targetThreadId = props.item.escalationThreadId ?? props.item.triageForkThreadId;
+  const { escalationTargetThreadId: targetThreadId } = resolvePostboxDisplayParts({
+    fallbackSenderLabel: props.item.senderTitle,
+    item: props.item,
+  });
   const openThread = (threadId: ThreadId) =>
     openLinkedThread({ environmentId: props.environmentId, threadId });
 

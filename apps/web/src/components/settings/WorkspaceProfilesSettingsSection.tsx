@@ -7,6 +7,8 @@ import {
 import {
   buildClientWorkspaceAssignmentTargets,
   canDeleteWorkspaceProfile,
+  resolveWorkspaceRenameSubmission,
+  workspaceNameValidationMessage,
   type ClientWorkspaceAssignmentTarget,
 } from "@t3tools/client-runtime/state/workspace-profiles";
 import {
@@ -71,24 +73,19 @@ interface CreateWorkspaceDialogProps {
 function CreateWorkspaceDialog(props: CreateWorkspaceDialogProps) {
   const { open, onOpenChange, existingWorkspaces, onCreate } = props;
   const gt = useGT();
+  const m = useMessages();
   const [includeExistingThreads, setIncludeExistingThreads] = useState<boolean>(false);
   const [name, setName] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const sanitized = sanitizeWorkspaceProfileName(name);
-  const duplicate = existingWorkspaces.some(
-    (workspace) => workspace.name.trim().toLocaleLowerCase() === sanitized.toLocaleLowerCase(),
-  );
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (sanitized.length === 0) {
-      setError(gt`Workspace name is required.`);
-      return;
-    }
-    if (duplicate) {
-      setError(gt`A workspace with that name already exists.`);
+    const validationError = workspaceNameValidationMessage(name, existingWorkspaces, null, m);
+    if (validationError !== null) {
+      setError(validationError);
       return;
     }
     setSubmitting(true);
@@ -239,33 +236,31 @@ interface RenameWorkspaceDialogProps {
 function RenameWorkspaceDialog(props: RenameWorkspaceDialogProps) {
   const { workspace, existingWorkspaces, onOpenChange, onRename } = props;
   const gt = useGT();
+  const m = useMessages();
   const [name, setName] = useState(workspace?.name ?? "");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const sanitized = sanitizeWorkspaceProfileName(name);
-  const duplicate =
-    workspace !== null &&
-    existingWorkspaces.some(
-      (candidate) =>
-        candidate.id !== workspace.id &&
-        candidate.name.trim().toLocaleLowerCase() === sanitized.toLocaleLowerCase(),
-    );
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!workspace) return;
-    if (sanitized.length === 0) {
-      setError(gt`Workspace name is required.`);
+    const submission = resolveWorkspaceRenameSubmission(
+      { workspace, nextName: name, existingWorkspaces },
+      m,
+    );
+    if (submission.action === "error") {
+      setError(submission.message);
       return;
     }
-    if (duplicate) {
-      setError(gt`A workspace with that name already exists.`);
+    if (submission.action === "noop") {
+      onOpenChange(false);
       return;
     }
     setSubmitting(true);
     setError(null);
-    const updated = await onRename(workspace.id, sanitized);
+    const updated = await onRename(workspace.id, submission.name);
     setSubmitting(false);
     if (updated) {
       onOpenChange(false);

@@ -11,6 +11,7 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { resolveLatestLocalChildSecretRequestId } from "@t3tools/client-runtime/state/secret-notifications";
 import { resolveThreadAlertKinds } from "@t3tools/client-runtime/state/thread-alert-kinds";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
@@ -111,43 +112,6 @@ interface WatchedEnvironment {
   previous: Map<ThreadId, NotificationState>;
   reconnecting: boolean;
   readonly gate: ReturnType<typeof createThreadNotificationGate<ThreadId>>;
-}
-
-function resolveLocalSubagentSecretRequestId(
-  parentThreadId: ThreadId,
-  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
-): RuntimeRequestId | null {
-  const childrenByParent = new Map<ThreadId, OrchestrationV2ThreadShell[]>();
-  for (const candidate of threads) {
-    const parentId = candidate.lineage.parentThreadId;
-    if (
-      parentId === null ||
-      (candidate.lineage.relationshipToParent !== "subagent" && candidate.lineage.sideChat !== true)
-    ) {
-      continue;
-    }
-    const list = childrenByParent.get(parentId);
-    if (list) list.push(candidate);
-    else childrenByParent.set(parentId, [candidate]);
-  }
-  const seen = new Set<ThreadId>([parentThreadId]);
-  const queue: ThreadId[] = [parentThreadId];
-  let latest: { readonly id: RuntimeRequestId; readonly createdAtMs: number } | null = null;
-  for (const current of queue) {
-    for (const child of childrenByParent.get(current) ?? []) {
-      if (seen.has(child.id)) continue;
-      seen.add(child.id);
-      queue.push(child.id);
-      const pending = child.pendingRuntimeRequest;
-      if (pending?.kind === "user_input" && pending.secret === true) {
-        const createdAtMs = pending.createdAt.epochMilliseconds;
-        if (latest === null || createdAtMs >= latest.createdAtMs) {
-          latest = { id: pending.id, createdAtMs };
-        }
-      }
-    }
-  }
-  return latest?.id ?? null;
 }
 
 /**
@@ -712,7 +676,7 @@ export function startThreadNotifications(
       const backgroundRequest = needsAttention ? resolveBackgroundThreadRequest(thread) : null;
       const requestId =
         backgroundRequest?.requestId ??
-        (status === "secret" ? resolveLocalSubagentSecretRequestId(thread.id, threads) : null);
+        (status === "secret" ? resolveLatestLocalChildSecretRequestId(thread.id, threads) : null);
       // Queued messages become the latest run while a request stays pending, so a request
       // with an id is keyed by that id alone and announces once.
       const attention = !needsAttention

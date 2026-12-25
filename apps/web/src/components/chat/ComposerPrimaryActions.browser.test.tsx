@@ -2,6 +2,7 @@ import "~/index.css";
 
 import { createRef, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 
 vi.mock("~/hooks/useSettings", () => ({
@@ -230,4 +231,219 @@ it("previews the action the held modifier selects after paste resets shortcut st
 
   await act(() => window.dispatchEvent(new KeyboardEvent("keyup", { key })));
   expect(send()).toHaveAccessibleName("Steer message");
+});
+
+it("opens Send & stay on long-press in idle mailbox mode and sends on slide-up release", async () => {
+  const props = setup();
+  const onSubmitOption = vi.fn();
+  await using screen = await render(
+    <div
+      style={{ paddingTop: "240px", display: "flex", justifyContent: "flex-end", width: "400px" }}
+    >
+      <ComposerPrimaryActions
+        {...props}
+        isRunning={false}
+        canInterrupt={false}
+        hasSendableContent
+        isMailboxMode
+        isMailboxAdvanceEligible
+        onSubmitOption={onSubmitOption}
+      />
+    </div>,
+  );
+  using _timers = fakeTimers();
+  const send = screen
+    .getByRole("button", { name: "Submit message" })
+    .element() as HTMLButtonElement;
+  const sendRect = send.getBoundingClientRect();
+
+  await act(() => {
+    send.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        button: 0,
+        pointerId: 1,
+        clientX: sendRect.left + sendRect.width / 2,
+        clientY: sendRect.top + sendRect.height / 2,
+      }),
+    );
+    vi.advanceTimersByTime(250);
+  });
+
+  const item = page.getByRole("menuitem", { name: /Send & stay/ }).element() as HTMLButtonElement;
+  const itemRect = item.getBoundingClientRect();
+  expect(itemRect.bottom).toBeLessThan(sendRect.top);
+
+  await act(() => {
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        pointerId: 1,
+        clientX: itemRect.left + itemRect.width / 2,
+        clientY: itemRect.top + itemRect.height / 2,
+      }),
+    );
+  });
+  expect(item).toHaveAttribute("data-highlighted", "");
+
+  await act(() => {
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        pointerId: 1,
+        clientX: itemRect.left + itemRect.width / 2,
+        clientY: itemRect.top + itemRect.height / 2,
+      }),
+    );
+    send.click();
+  });
+
+  expect(onSubmitOption).toHaveBeenCalledExactlyOnceWith({
+    id: "send-stay",
+    kind: "send_stay",
+    followUp: undefined,
+    stayInThread: true,
+    isAlternateFollowUp: false,
+  });
+  expect(props.onSubmitMessage).not.toHaveBeenCalled();
+  expect(page.getByRole("menu", { name: "Send options" }).query()).toBeNull();
+});
+
+it("opens all 3 running mailbox options on right-click, selects Queue & stay, and closes on Escape", async () => {
+  const props = setup();
+  const onSubmitOption = vi.fn();
+  await using screen = await render(
+    <div
+      style={{ paddingTop: "240px", display: "flex", justifyContent: "flex-end", width: "400px" }}
+    >
+      <ComposerPrimaryActions
+        {...props}
+        isRunning
+        canSteer
+        followUpBehavior="steer"
+        hasSendableContent
+        isMailboxMode
+        isMailboxAdvanceEligible
+        onSubmitOption={onSubmitOption}
+      />
+    </div>,
+  );
+
+  const send = screen.getByRole("button", { name: "Steer message" }).element() as HTMLButtonElement;
+  await act(() => {
+    send.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+  });
+
+  const items = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+  expect(items.map((el) => el.dataset.sendOption)).toEqual(["queue-stay", "queue", "steer-stay"]);
+
+  await act(() => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  expect(page.getByRole("menu", { name: "Send options" }).query()).toBeNull();
+  expect(onSubmitOption).not.toHaveBeenCalled();
+
+  await act(() => {
+    send.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+  });
+  await act(() => {
+    (page.getByRole("menuitem", { name: /Queue & stay/ }).element() as HTMLButtonElement).click();
+  });
+  expect(onSubmitOption).toHaveBeenCalledExactlyOnceWith({
+    id: "queue-stay",
+    kind: "queue_stay",
+    followUp: "queue",
+    stayInThread: true,
+    isAlternateFollowUp: true,
+  });
+  expect(props.onSubmitMessage).not.toHaveBeenCalled();
+});
+
+it("keeps popup open when long-press releases on Send and dismisses when released outside", async () => {
+  const props = setup();
+  const onSubmitOption = vi.fn();
+  await using screen = await render(
+    <div
+      style={{ paddingTop: "240px", display: "flex", justifyContent: "flex-end", width: "400px" }}
+    >
+      <ComposerPrimaryActions
+        {...props}
+        isRunning
+        canSteer
+        followUpBehavior="queue"
+        hasSendableContent
+        isMailboxMode
+        isMailboxAdvanceEligible
+        onSubmitOption={onSubmitOption}
+      />
+    </div>,
+  );
+  using _timers = fakeTimers();
+  const send = screen.getByRole("button", { name: "Queue message" }).element() as HTMLButtonElement;
+  const sendRect = send.getBoundingClientRect();
+
+  // Release directly on Send keeps the popup open in click mode.
+  await act(() => {
+    send.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        button: 0,
+        pointerId: 2,
+        clientX: sendRect.left + sendRect.width / 2,
+        clientY: sendRect.top + sendRect.height / 2,
+      }),
+    );
+    vi.advanceTimersByTime(250);
+  });
+  expect(page.getByRole("menu", { name: "Send options" }).query()).not.toBeNull();
+  await act(() => {
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        pointerId: 2,
+        clientX: sendRect.left + sendRect.width / 2,
+        clientY: sendRect.top + sendRect.height / 2,
+      }),
+    );
+    send.click();
+  });
+  expect(page.getByRole("menu", { name: "Send options" }).query()).not.toBeNull();
+  expect(props.onSubmitMessage).not.toHaveBeenCalled();
+
+  const items = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+  expect(items.map((el) => el.dataset.sendOption)).toEqual(["steer-stay", "steer", "queue-stay"]);
+
+  // Outside pointerdown closes click mode without sending.
+  await act(() => {
+    document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  });
+  expect(page.getByRole("menu", { name: "Send options" }).query()).toBeNull();
+
+  // Long-press and slide far away -> release dismisses cleanly without sending.
+  await act(() => {
+    send.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        button: 0,
+        pointerId: 3,
+        clientX: sendRect.left + sendRect.width / 2,
+        clientY: sendRect.top + sendRect.height / 2,
+      }),
+    );
+    vi.advanceTimersByTime(250);
+  });
+  expect(page.getByRole("menu", { name: "Send options" }).query()).not.toBeNull();
+  await act(() => {
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        pointerId: 3,
+        clientX: 10,
+        clientY: 10,
+      }),
+    );
+  });
+  expect(page.getByRole("menu", { name: "Send options" }).query()).toBeNull();
+  expect(onSubmitOption).not.toHaveBeenCalled();
+  expect(props.onSubmitMessage).not.toHaveBeenCalled();
 });

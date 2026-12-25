@@ -142,3 +142,11 @@ export function approvalRedirectNotice(
   }
   return null;
 }
+
+export function shouldAdvanceWebMailboxOnSend(input: {
+  readonly isLocalDraftThread: boolean;
+  readonly isMailboxMode: boolean;
+  readonly stayInThread?: boolean | undefined;
+}): boolean {
+  return !input.isLocalDraftThread && input.isMailboxMode && input.stayInThread !== true;
+}

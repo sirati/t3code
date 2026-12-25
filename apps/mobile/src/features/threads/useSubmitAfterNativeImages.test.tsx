@@ -17,8 +17,11 @@ function setup() {
       readResetGeneration: () => generation,
       blocked,
       onPasteImages,
-      onSubmit: (action) => {
-        if (!blocked) onSubmit(action);
+      onSubmit: (action, stayInThread) => {
+        if (!blocked) {
+          if (stayInThread) onSubmit(action, true);
+          else onSubmit(action);
+        }
       },
     });
     useLayoutEffect(() => {
@@ -127,4 +130,20 @@ it("sends once when dictation and pastes finish on the original draft", async ()
   state.setBlocked(true);
   state.setBlocked(false);
   expect(state.onSubmit).toHaveBeenCalledOnce();
+});
+
+it("preserves stayInThread across dictation and deferred paste submits", async () => {
+  using state = setup();
+  const release = state.queue.afterDictation("queue", true);
+  const finishContext = state.queue.beginContextPaste();
+  act(release);
+  act(() => finishContext(true));
+  expect(state.onSubmit).toHaveBeenCalledExactlyOnceWith("queue", true);
+  state.onSubmit.mockClear();
+
+  const paste = state.queue.pasteImages(["stay-image"]);
+  expect(state.queue.deferSend("steer", true)).toBe(true);
+  await state.finish(true);
+  await paste;
+  expect(state.onSubmit).toHaveBeenCalledExactlyOnceWith("steer", true);
 });

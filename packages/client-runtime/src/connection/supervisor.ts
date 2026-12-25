@@ -1,5 +1,4 @@
 import { WS_METHODS } from "@t3tools/contracts";
-import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
@@ -52,6 +51,12 @@ import {
   usableRoutes,
   type ReportedEndpoint,
 } from "./routes.ts";
+import {
+  canUpgradeLeaseToQuic,
+  checkQuicUpgrade,
+  isLoopbackHttpBaseUrl,
+  QUIC_UPGRADE_INITIAL_CHECK_DELAY_MS,
+} from "./quicRoutePolicy.ts";
 
 const RETRY_BASE_DELAY_MS = 1_000;
 const LEARNED_ROUTE_SAVE_RETRY_DELAY_MS = 1_000;
@@ -98,7 +103,6 @@ const UNANSWERED_REQUEST_CHECK_NANOS = Duration.toNanosUnsafe("1 second");
 const REMOTE_SILENT_SOCKET_AFTER = "2500 millis";
 const BACKOFF_RESET_AFTER_MS = 30_000;
 const BETTER_ROUTE_CHECK_INTERVAL_MS = 60_000;
-const QUIC_UPGRADE_INITIAL_CHECK_DELAY_MS = 3_000;
 // Each check of a dead route can wait out the full probe timeout, so a route
 // that keeps failing is checked half as often each time, until the network
 // changes and it may answer again.
@@ -663,66 +667,6 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     );
   });
 
-  const isLoopbackUrl = (httpBaseUrl: string): boolean => {
-    const parsed = URL.parse(httpBaseUrl);
-    return parsed !== null && isLocalLoopbackHost(parsed.hostname);
-  };
-
-  const canUpgradeLeaseToQuic = (lease: ConnectedLease): boolean =>
-    lease.prepared.target._tag === "BearerConnectionTarget" &&
-    lease.prepared.descriptor?.capabilities.quicTransport !== undefined &&
-    !isLoopbackUrl(lease.prepared.httpBaseUrl);
-
-  const checkQuicUpgrade = Effect.fnUntraced(function* (
-    lease: ConnectedLease,
-    latest: ConnectionCatalogEntry,
-  ) {
-    if (!canUpgradeLeaseToQuic(lease)) return;
-    const activeId = connectionRouteId(lease.prepared.target);
-    const activeRoute = connectionRoutes(latest).find(
-      (route) => connectionRouteId(route.target) === activeId,
-    );
-    if (
-      activeRoute === undefined ||
-      Option.isNone(activeRoute.profile) ||
-      activeRoute.profile.value._tag !== "BearerConnectionProfile"
-    ) {
-      return;
-    }
-    const upgradeKey = `${activeId}\0quic`;
-    const now = yield* Clock.monotonicTimeNanos;
-    const cooldowns = yield* Ref.get(routeCooldowns);
-    const silent = yield* Ref.get(silentRoutes);
-    if (
-      (cooldowns.get(upgradeKey) ?? 0n) > now ||
-      (silent.routes.get(upgradeKey)?.until ?? 0n) > now
-    ) {
-      return;
-    }
-    const profile = activeRoute.profile.value;
-    const probe =
-      quicGateway.resolvePinned !== undefined
-        ? quicGateway.resolvePinned({
-            httpBaseUrl: profile.httpBaseUrl,
-            wsBaseUrl: profile.wsBaseUrl,
-          })
-        : quicGateway.resolve({
-            httpBaseUrl: profile.httpBaseUrl,
-            wsBaseUrl: profile.wsBaseUrl,
-          });
-    const tunneled = yield* probe;
-    yield* Ref.update(silentRoutes, (previous) => {
-      if (previous.generation !== silent.generation) return previous;
-      const routes = new Map(previous.routes);
-      if (Option.isSome(tunneled)) routes.delete(upgradeKey);
-      else routes.set(upgradeKey, backOffSilentRoute(previous.routes.get(upgradeKey), now));
-      return { generation: previous.generation, routes };
-    });
-    if (Option.isNone(tunneled)) return;
-    if (!(yield* isLiveLease(lease))) return;
-    yield* upgradeTo(lease, activeId, { cooldownKey: upgradeKey, requireQuicLoopback: true });
-  });
-
   const checkBetterRoutes = Effect.fnUntraced(function* (lease: ConnectedLease) {
     const latest = yield* Ref.get(currentEntry);
     const current = yield* routeIndex(lease);
@@ -759,7 +703,17 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         return;
       }
     }
-    yield* checkQuicUpgrade(lease, latest);
+    yield* checkQuicUpgrade({
+      prepared: lease.prepared,
+      latest,
+      quicGateway,
+      routeCooldowns,
+      silentRoutes,
+      backOffSilentRoute,
+      silentUntil: (entry) => entry.until,
+      isLiveLease: isLiveLease(lease),
+      upgradeTo: (routeId, upgradeOptions) => upgradeTo(lease, routeId, upgradeOptions),
+    });
   });
 
   const checkHttpOriginForLease = Effect.fnUntraced(function* (lease: ConnectedLease) {
@@ -837,7 +791,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const requestBetterRouteCheck = (lease: ConnectedLease) =>
     routeIndex(lease).pipe(
       Effect.flatMap((index) =>
-        index > 0 || canUpgradeLeaseToQuic(lease)
+        index > 0 || canUpgradeLeaseToQuic(lease.prepared)
           ? Queue.offer(betterRouteChecks, lease).pipe(Effect.asVoid)
           : Effect.void,
       ),
@@ -1171,7 +1125,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           exit !== undefined &&
           Exit.isSuccess(exit) &&
           (upgradeOptions?.requireQuicLoopback !== true ||
-            isLoopbackUrl(exit.value.lease.prepared.httpBaseUrl));
+            isLoopbackHttpBaseUrl(exit.value.lease.prepared.httpBaseUrl));
         // A resume already replacing this session keeps its own replacement.
         if (live && connected && replacement === undefined) {
           replacement = dial;
@@ -1763,7 +1717,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     if (ledWithLastRoute && active.upgraded !== true) {
       yield* requestBetterRouteCheck(connectedLease);
     }
-    if (canUpgradeLeaseToQuic(connectedLease) && active.upgraded !== true) {
+    if (canUpgradeLeaseToQuic(connectedLease.prepared) && active.upgraded !== true) {
       yield* Effect.sleep(Duration.millis(QUIC_UPGRADE_INITIAL_CHECK_DELAY_MS)).pipe(
         Effect.andThen(requestBetterRouteCheck(connectedLease)),
         Effect.forkScoped({ startImmediately: true }),

@@ -27,14 +27,13 @@ import {
 import {
   canRetainCachedPlatformRegistrationAfterRefreshFailure,
   canReuseCachedPlatformRegistration,
-  canonicalQuicPinKey,
-  createDesktopQuicTunnelGateway,
   isRejectedSecondaryBootstrap,
   nextRejectedSecondaryBootstrap,
   prepareDesktopSshEnvironment,
   provisionDesktopSshEnvironment,
   secondaryRegistrationsToRetainAfterTopologyRead,
 } from "./platform.ts";
+import { canonicalQuicPinKey, createDesktopQuicTunnelGateway } from "./quicPlatform.ts";
 import { APP_VERSION } from "../branding.ts";
 
 const TARGET: DesktopSshEnvironmentTarget = {

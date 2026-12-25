@@ -4,12 +4,7 @@ import * as Schema from "effect/Schema";
 
 import { AssetCreateUrlResult, AttachmentCreateUploadUrlResult } from "./assets.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
-import {
-  classifyRpcLane,
-  QUIC_RPC_LANE_PRIORITIES,
-  QUIC_RPC_LANES,
-  RPC_LANE_BY_METHOD,
-} from "./quicTransport.ts";
+import { classifyRpcLane, QUIC_RPC_LANE_PRIORITIES, QUIC_RPC_LANES } from "./quicTransport.ts";
 import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
 
 describe("WebSocket RPC contracts", () => {
@@ -86,10 +81,9 @@ describe("WebSocket RPC contracts", () => {
     expect(Exit.isFailure(decode({ ...request, path: "/repo/.git/hooks" }))).toBe(true);
   });
 
-  it("explicitly classifies every method in WsRpcGroup onto a logical QUIC RPC lane", () => {
+  it("classifies every method in WsRpcGroup onto a logical QUIC RPC lane", () => {
     const allTags = Array.from(WsRpcGroup.requests.keys());
-    const missing = allTags.filter((tag) => RPC_LANE_BY_METHOD[tag] === undefined);
-    expect(missing).toEqual([]);
+    expect(allTags.length).toBeGreaterThan(0);
 
     for (const tag of allTags) {
       const lane = classifyRpcLane(tag);
@@ -97,19 +91,32 @@ describe("WebSocket RPC contracts", () => {
       expect(QUIC_RPC_LANE_PRIORITIES[lane]).toBeGreaterThan(0);
     }
 
-    // Spot-check critical priority separation invariants.
+    // Spot-check critical priority separation invariants across all 7 lanes.
     expect(classifyRpcLane(ORCHESTRATION_V2_WS_METHODS.dispatchCommand)).toBe("rpc-actions");
     expect(classifyRpcLane(WS_METHODS.serverProbe)).toBe("rpc-actions");
+    expect(classifyRpcLane("issues.create")).toBe("rpc-actions");
+    expect(classifyRpcLane("provider.auth.respond")).toBe("rpc-actions");
+    expect(classifyRpcLane("provider.chatgpt.import-profile")).toBe("rpc-actions");
+    expect(classifyRpcLane("terminal.open")).toBe("rpc-actions");
     expect(classifyRpcLane(WS_METHODS.subscribeServerConfig)).toBe("rpc-config");
+    expect(classifyRpcLane("server.getConfig")).toBe("rpc-config");
+    expect(classifyRpcLane("workspaceProfiles.listThreadStates")).toBe("rpc-config");
     expect(classifyRpcLane(ORCHESTRATION_V2_WS_METHODS.subscribeShell)).toBe("rpc-shell");
     expect(classifyRpcLane(ORCHESTRATION_V2_WS_METHODS.subscribeThread)).toBe("rpc-thread");
+    expect(classifyRpcLane("agentCity.postboxSubscribe")).toBe("rpc-thread");
     expect(classifyRpcLane(WS_METHODS.terminalAttach)).toBe("rpc-terminal");
     expect(classifyRpcLane(WS_METHODS.terminalWrite)).toBe("rpc-terminal");
     expect(classifyRpcLane(ORCHESTRATION_V2_WS_METHODS.getThreadProjection)).toBe("rpc-reads");
+    expect(classifyRpcLane("issues.comments")).toBe("rpc-reads");
+    expect(classifyRpcLane("issues.linkedThreads")).toBe("rpc-reads");
+    expect(classifyRpcLane("sourceControl.starred")).toBe("rpc-reads");
     expect(classifyRpcLane(WS_METHODS.subscribeResourceTelemetry)).toBe("rpc-telemetry");
+    expect(classifyRpcLane("pullRequests.subscribeRefreshes")).toBe("rpc-telemetry");
+    expect(classifyRpcLane("server.getDatabaseStorage")).toBe("rpc-telemetry");
 
     // Fallback classification for future methods.
     expect(classifyRpcLane("future.unknownRead")).toBe("rpc-reads");
+    expect(classifyRpcLane("future.createThing")).toBe("rpc-actions");
     expect(classifyRpcLane("subscribeFutureThing")).toBe("rpc-telemetry");
     expect(classifyRpcLane("future.subscribe")).toBe("rpc-telemetry");
   });

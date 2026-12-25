@@ -35,10 +35,14 @@ export const ensureQuicTunnel = DesktopIpc.makeIpcMethod({
 
 export const getQuicTunnelStatuses = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.QUIC_GET_TUNNEL_STATUSES_CHANNEL,
-  payload: Schema.Void,
+  payload: Schema.UndefinedOr(
+    Schema.Struct({
+      includeHistory: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
   result: Schema.Array(DesktopQuicTunnelStatusSchema),
-  handler: Effect.fn("desktop.ipc.quic.getTunnelStatuses")(function* () {
-    return yield* (yield* DesktopQuicTunnel.DesktopQuicTunnel).getTunnelStatuses;
+  handler: Effect.fn("desktop.ipc.quic.getTunnelStatuses")(function* (options) {
+    return yield* (yield* DesktopQuicTunnel.DesktopQuicTunnel).getTunnelStatuses(options);
   }),
 });
 

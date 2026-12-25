@@ -31,7 +31,7 @@ class T3QuicTunnelModule : Module() {
     }
 
     @JvmStatic external fun nativeEnsureTunnel(requestJson: String): String?
-    @JvmStatic external fun nativeGetTunnelStatuses(): String
+    @JvmStatic external fun nativeGetTunnelStatuses(includeHistory: Boolean): String
     @JvmStatic external fun nativeMigrateTunnels()
     @JvmStatic external fun nativeSetRedundancyMode(mode: String): Boolean
     @JvmStatic external fun nativeSetDisabledClasses(classesJson: String): Boolean
@@ -39,8 +39,6 @@ class T3QuicTunnelModule : Module() {
     @JvmStatic external fun nativeDownloadFileToPath(requestJson: String): String?
     @JvmStatic external fun nativeGetDownloadProgress(destPath: String): String?
     @JvmStatic external fun nativeTakeTransferProfile(transferId: String): String?
-    @JvmStatic external fun nativeUploadFileFromPath(requestJson: String): String?
-    @JvmStatic external fun nativeFetchBulkBatch(requestJson: String): String?
     @JvmStatic external fun nativeSetRpcEventHandler(handler: Any?): Boolean
     @JvmStatic external fun nativeOpenRpcStream(requestJson: String): String?
     @JvmStatic external fun nativeCloseRpcStream(streamId: Long)
@@ -213,8 +211,8 @@ class T3QuicTunnelModule : Module() {
       }
     }
 
-    AsyncFunction("getTunnelStatuses") {
-      if (!nativeLoaded.get()) "[]" else nativeGetTunnelStatuses()
+    AsyncFunction("getTunnelStatuses") { includeHistory: Boolean? ->
+      if (!nativeLoaded.get()) "[]" else nativeGetTunnelStatuses(includeHistory ?: false)
     }
 
     Function("migrateTunnels") {
@@ -241,14 +239,6 @@ class T3QuicTunnelModule : Module() {
 
     AsyncFunction("downloadFileToPath") { requestJson: String ->
       if (!nativeLoaded.get()) null else nativeDownloadFileToPath(requestJson)
-    }
-
-    AsyncFunction("uploadFileFromPath") { requestJson: String ->
-      if (!nativeLoaded.get()) null else nativeUploadFileFromPath(requestJson)
-    }
-
-    AsyncFunction("fetchBulkBatch") { requestJson: String ->
-      if (!nativeLoaded.get()) null else nativeFetchBulkBatch(requestJson)
     }
 
     AsyncFunction("openRpcStream") { requestJson: String ->

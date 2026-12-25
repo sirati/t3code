@@ -1,4 +1,4 @@
-//! Semantic HTTP/1.1, multi-object DAG batch, and direct-to-disk file transfer protocol
+//! Semantic HTTP/1.1 and direct-to-disk file download protocol
 //! over `t3-quic/2` (`quinn-flaky`) + `t3-quic-bulk/1` (`quinn-bulk` + `oxbulk-core`).
 //!
 //! Stream kinds on `t3-quic/2`:
@@ -11,10 +11,8 @@
 //!   `X-T3-Transport-Class` and `X-T3-Bulk-Priority` headers, injecting `X-T3-Quic-Bulk: 1`
 //!   so T3 server skips redundant JS compression, and routing `bulk-snapshot`/`bulk-file`
 //!   transfers immediately onto priority lanes of `quinn-bulk`.
-//! - `STREAM_KIND_BULK_BATCH (0x03)`: Coordinated multi-object `BatchBulkSender` DAG transfer
-//!   (e.g. active thread snapshot + visible images + diff in one paced `oxbulk-core` batch).
-//! - `STREAM_KIND_DIRECT_FILE (0x04)`: Direct-to-disk `FileBulkReceiver` download and
-//!   direct-from-disk `FileBulkSender` upload (zero intermediate loopback HTTP copies).
+//! - `STREAM_KIND_DIRECT_FILE (0x04)`: Direct-to-disk `FileBulkReceiver` download (zero
+//!   intermediate loopback HTTP copies).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -39,8 +37,8 @@ use tokio::net::TcpStream;
 use crate::server::UpstreamConnector;
 
 use crate::bulk::{
-    BULK_SPOOL_RAM_THRESHOLD, BulkPlane, DEFAULT_BULK_THRESHOLD_BYTES,
-    EXPLICIT_SEMANTIC_BULK_THRESHOLD_BYTES, MAX_BULK_OBJECT_BYTES, SpooledBulkSource,
+    BULK_SPOOL_RAM_THRESHOLD, BulkPlane, BulkTransferOptions, DEFAULT_BULK_THRESHOLD_BYTES,
+    EXPLICIT_SEMANTIC_BULK_THRESHOLD_BYTES, MAX_BULK_OBJECT_BYTES,
 };
 use crate::preview_video::{
     PreviewVideoMetricsAtomic, PreviewVideoRouter, client_handle_preview_video_ws,
@@ -62,7 +60,6 @@ use crate::update_profile::{
 pub const STREAM_KIND_RAW_TCP: u8 = 0x00;
 pub const STREAM_KIND_CONTROL: u8 = 0x01;
 pub const STREAM_KIND_HTTP_BULK: u8 = 0x02;
-pub const STREAM_KIND_BULK_BATCH: u8 = 0x03;
 pub const STREAM_KIND_DIRECT_FILE: u8 = 0x04;
 pub const STREAM_KIND_PREVIEW_VIDEO: u8 = 0x05;
 /// Safe read-only 0-RTT reconnect prefetch + idempotent bulk session registration.
@@ -80,7 +77,6 @@ const MAX_RECONNECT_PREFETCH_BODY_BYTES: usize = 256 * 1024;
 const RECONNECT_PREFETCH_TTL: Duration = Duration::from_secs(4);
 
 const DIRECT_FILE_MODE_DOWNLOAD: u8 = 0x01;
-const DIRECT_FILE_MODE_UPLOAD: u8 = 0x02;
 
 const FRAME_END: u8 = 0x00;
 const FRAME_INLINE_FIXED: u8 = 0x01;
@@ -93,7 +89,6 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_JSON_META_BYTES: usize = 512 * 1024;
 const CHUNK_PROMOTE_READ_TIMEOUT: Duration = Duration::from_millis(40);
 const IO_CHUNK_BYTES: usize = 64 * 1024;
-const MAX_BATCH_ITEMS: usize = 64;
 
 pub async fn bridge_quic_and_tcp(
     mut send: quinn::SendStream,
@@ -568,13 +563,6 @@ async fn read_next_http_chunk<R: AsyncRead + Unpin>(
 async fn write_exact_from_async_to_spool<R: AsyncRead + Unpin>(
     reader: &mut R,
     total_len: u64,
-) -> io::Result<SpooledTempFile> {
-    write_exact_from_async_to_spool_profiled(reader, total_len, None).await
-}
-
-async fn write_exact_from_async_to_spool_profiled<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    total_len: u64,
     profiler: Option<&ProfilerHandle>,
 ) -> io::Result<SpooledTempFile> {
     let mut file = tempfile::spooled_tempfile(BULK_SPOOL_RAM_THRESHOLD);
@@ -673,14 +661,6 @@ async fn write_spool_to_async<W: AsyncWrite + Unpin>(
 }
 
 async fn copy_exact_bytes<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    reader: &mut R,
-    writer: &mut W,
-    remaining: u64,
-) -> io::Result<()> {
-    copy_exact_bytes_profiled(reader, writer, remaining, None, false).await
-}
-
-async fn copy_exact_bytes_profiled<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
     mut remaining: u64,
@@ -1236,8 +1216,9 @@ pub async fn client_read_reconnect_prefetch(
         recv.read_exact(&mut path_buf)
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
-        let path = String::from_utf8(path_buf)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 prefetch path"))?;
+        let path = String::from_utf8(path_buf).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 prefetch path")
+        })?;
         let status = read_u16(&mut recv).await?;
         let raw_headers = read_header_bytes(&mut recv).await?;
         let body_len = read_u32(&mut recv).await? as usize;
@@ -1323,7 +1304,8 @@ pub async fn server_write_reconnect_prefetch_resp(
             continue;
         }
         let upstream_clone = upstream.clone();
-        fetches.spawn(async move { fetch_local_upstream_for_prefetch(&upstream_clone, &path).await });
+        fetches
+            .spawn(async move { fetch_local_upstream_for_prefetch(&upstream_clone, &path).await });
     }
     let mut items = Vec::new();
     while let Some(joined) = fetches.join_next().await {
@@ -1583,8 +1565,7 @@ pub async fn handle_client_tcp_v2(
             bridge_buffered_and_quic(reader, tcp_w, send, recv).await;
         } else if let Some(fallback_addr) = direct_fallback_addr {
             semantic_metrics.record_direct_fallback();
-            bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter)
-                .await;
+            bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter).await;
         }
         return;
     }
@@ -1600,8 +1581,7 @@ pub async fn handle_client_tcp_v2(
     else {
         if let Some(fallback_addr) = direct_fallback_addr {
             semantic_metrics.record_direct_fallback();
-            bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter)
-                .await;
+            bridge_metered_to_direct(fallback_addr, &first_parsed.raw, reader, tcp_w, &meter).await;
         }
         return;
     };
@@ -1644,8 +1624,7 @@ pub async fn handle_client_tcp_v2(
                 .and_then(|raw| sanitize_transfer_id(&raw))
                 .unwrap_or_else(|| generate_transfer_id("cli"));
             let range_header = extract_header_from_raw_http(&req.raw, "range");
-            let compression_hint =
-                extract_header_from_raw_http(&req.raw, HEADER_BULK_COMPRESSION);
+            let compression_hint = extract_header_from_raw_http(&req.raw, HEADER_BULK_COMPRESSION);
             let p = ActiveTransferProfiler::start(StartProfileParams {
                 transfer_id,
                 role: TransferRole::Client,
@@ -1845,18 +1824,21 @@ async fn send_client_http_request<R: AsyncRead + Unpin>(
         && let Some(bulk) = bulk_plane
         && let Some((transfer_id, _permit)) = bulk.try_reserve_send(priority)
     {
-        let spooled = write_exact_from_async_to_spool(reader, body_len).await?;
+        let spooled = write_exact_from_async_to_spool(reader, body_len, None).await?;
         send.write_all(&[FRAME_BULK_BODY]).await?;
         send.write_all(&header_len.to_be_bytes()).await?;
         send.write_all(&req.raw).await?;
         send.write_all(&transfer_id.to_be_bytes()).await?;
         send.write_all(&body_len.to_be_bytes()).await?;
-        bulk.send_spooled_classified(
+        bulk.send_spooled(
             transfer_id,
             spooled,
             body_len,
-            priority,
-            req_class == TransportClass::BulkFile,
+            BulkTransferOptions {
+                priority,
+                is_file: req_class == TransportClass::BulkFile,
+                profiler: None,
+            },
         )
         .await
         .map_err(io::Error::other)?;
@@ -1868,7 +1850,7 @@ async fn send_client_http_request<R: AsyncRead + Unpin>(
     send.write_all(&req.raw).await?;
     send.write_all(&body_len.to_be_bytes()).await?;
     if body_len > 0 {
-        copy_exact_bytes(reader, send, body_len).await?;
+        copy_exact_bytes(reader, send, body_len, None, false).await?;
     }
     Ok(())
 }
@@ -1903,7 +1885,7 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
             meter.set_class(resp_class);
             tcp_w.write_all(&headers).await?;
             if body_len > 0 {
-                copy_exact_bytes_profiled(recv, tcp_w, body_len, profiler, false).await?;
+                copy_exact_bytes(recv, tcp_w, body_len, profiler, false).await?;
             }
             Ok((!close, None))
         }
@@ -1956,12 +1938,14 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
             let bulk = bulk_plane
                 .ok_or_else(|| io::Error::other("bulk response received without bulk sidecar"))?;
             let (mut file, got_len, stats) = bulk
-                .receive_spooled_profiled(
+                .receive_spooled(
                     transfer_id,
                     body_len,
-                    resp_priority,
-                    resp_class == TransportClass::BulkFile,
-                    profiler.cloned(),
+                    BulkTransferOptions {
+                        priority: resp_priority,
+                        is_file: resp_class == TransportClass::BulkFile,
+                        profiler: profiler.cloned(),
+                    },
                 )
                 .await
                 .map_err(io::Error::other)?;
@@ -2054,7 +2038,10 @@ pub async fn handle_server_http_bulk_stream(
                 let mut clean_headers = strip_internal_profile_header(&headers);
                 if let Some(ref parsed) = parsed_req
                     && parsed.method.as_deref() == Some("GET")
-                    && parsed.path.as_deref().is_some_and(is_android_apk_update_path)
+                    && parsed
+                        .path
+                        .as_deref()
+                        .is_some_and(is_android_apk_update_path)
                 {
                     let transfer_id =
                         extract_header_from_raw_http(&clean_headers, HEADER_UPDATE_TRANSFER_ID)
@@ -2122,7 +2109,7 @@ pub async fn handle_server_http_bulk_stream(
                     break;
                 }
                 if body_len > 0
-                    && copy_exact_bytes(&mut recv, &mut up_w, body_len)
+                    && copy_exact_bytes(&mut recv, &mut up_w, body_len, None, false)
                         .await
                         .is_err()
                 {
@@ -2186,8 +2173,9 @@ pub async fn handle_server_http_bulk_stream(
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
                     break;
                 };
-                let Ok((mut file, got_len, _stats)) =
-                    bulk.receive_spooled(transfer_id, body_len).await
+                let Ok((mut file, got_len, _stats)) = bulk
+                    .receive_spooled(transfer_id, body_len, BulkTransferOptions::default())
+                    .await
                 else {
                     let _ = send.write_all(&[FRAME_ERROR_CLOSE]).await;
                     break;
@@ -2345,15 +2333,23 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
             && let Some(bulk) = bulk_plane
             && let Some((transfer_id, _permit)) = bulk.try_reserve_send(priority)
         {
-            let spooled =
-                write_exact_from_async_to_spool_profiled(up_reader, body_len, profiler).await?;
+            let spooled = write_exact_from_async_to_spool(up_reader, body_len, profiler).await?;
             send.write_all(&[FRAME_BULK_BODY]).await?;
             send.write_all(&header_len.to_be_bytes()).await?;
             send.write_all(&resp.raw).await?;
             send.write_all(&transfer_id.to_be_bytes()).await?;
             send.write_all(&body_len.to_be_bytes()).await?;
             let stats = bulk
-                .send_spooled_profiled(transfer_id, spooled, body_len, priority, profiler.cloned())
+                .send_spooled(
+                    transfer_id,
+                    spooled,
+                    body_len,
+                    BulkTransferOptions {
+                        priority,
+                        is_file: false,
+                        profiler: profiler.cloned(),
+                    },
+                )
                 .await
                 .map_err(io::Error::other)?;
             return Ok((!resp.connection_close, Some(stats)));
@@ -2370,7 +2366,7 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
         send.write_all(&resp.raw).await?;
         send.write_all(&body_len.to_be_bytes()).await?;
         if body_len > 0 {
-            copy_exact_bytes_profiled(up_reader, send, body_len, profiler, true).await?;
+            copy_exact_bytes(up_reader, send, body_len, profiler, true).await?;
         }
         return Ok((!resp.connection_close, None));
     }
@@ -2453,12 +2449,15 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
                 send.write_all(&transfer_id.to_be_bytes()).await?;
                 send.write_all(&total_len.to_be_bytes()).await?;
                 let stats = bulk
-                    .send_spooled_profiled(
+                    .send_spooled(
                         transfer_id,
                         spooled,
                         total_len,
-                        priority,
-                        profiler.cloned(),
+                        BulkTransferOptions {
+                            priority,
+                            is_file: false,
+                            profiler: profiler.cloned(),
+                        },
                     )
                     .await
                     .map_err(io::Error::other)?;
@@ -2500,85 +2499,11 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
 }
 
 // ============================================================================
-// STREAM_KIND_BULK_BATCH (0x03): Coordinated Multi-Object DAG Batch Transfers
+// STREAM_KIND_DIRECT_FILE (0x04): Direct-to-Disk FileBulkReceiver Download
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BulkBatchItemRequest {
-    pub object_id: u32,
-    #[serde(default = "default_get")]
-    pub method: String,
-    pub path: String,
-    #[serde(default)]
-    pub headers: HashMap<String, String>,
-    #[serde(default)]
-    pub priority: u8,
-    #[serde(default)]
-    pub deps: Vec<u32>,
-}
-
-fn default_get() -> String {
-    "GET".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BulkBatchRequest {
-    pub items: Vec<BulkBatchItemRequest>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BulkBatchItemMeta {
-    object_id: u32,
-    status: u16,
-    content_type: Option<String>,
-    body_len: u64,
-    error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BulkBatchResponseMeta {
-    transfer_id: Option<u32>,
-    items: Vec<BulkBatchItemMeta>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BulkBatchItemResult {
-    pub object_id: u32,
-    pub status: u16,
-    pub content_type: Option<String>,
-    pub body_len: u64,
-    pub body_utf8: Option<String>,
-    pub body_base64: Option<String>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BulkBatchResult {
-    pub items: Vec<BulkBatchItemResult>,
-    pub total_bytes: u64,
-    pub goodput_mbps: f64,
-}
-
-/// Fetch a single local upstream HTTP resource into a [`SpooledTempFile`] (used by DAG batch
-/// and direct-file server handlers).
+/// Fetch a single local upstream HTTP resource into a [`SpooledTempFile`] for direct-file download.
 async fn fetch_local_upstream_to_spool(
-    upstream: &UpstreamConnector,
-    method: &str,
-    path: &str,
-    headers: &HashMap<String, String>,
-    inject_quic_bulk: bool,
-) -> Result<(u16, Option<String>, SpooledTempFile, u64), String> {
-    fetch_local_upstream_to_spool_profiled(upstream, method, path, headers, inject_quic_bulk, None)
-        .await
-}
-
-async fn fetch_local_upstream_to_spool_profiled(
     upstream: &UpstreamConnector,
     method: &str,
     path: &str,
@@ -2673,7 +2598,7 @@ async fn fetch_local_upstream_to_spool_profiled(
         if let Some(p) = profiler {
             p.set_expected_bytes(len);
         }
-        let file = write_exact_from_async_to_spool_profiled(&mut reader, len, profiler)
+        let file = write_exact_from_async_to_spool(&mut reader, len, profiler)
             .await
             .map_err(|e| format!("upstream body spool failed: {e}"))?;
         return Ok((status, content_type, file, len));
@@ -2759,256 +2684,6 @@ async fn fetch_local_upstream_to_spool_profiled(
     Ok((status, content_type, file, total_len))
 }
 
-/// Server handler for `STREAM_KIND_BULK_BATCH (0x03)`: fetches all requested T3 resources
-/// concurrently on loopback and sends them together in ONE `quinn_bulk::BatchBulkSender` DAG.
-pub async fn handle_server_bulk_batch_stream(
-    mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
-    upstream: UpstreamConnector,
-    bulk_plane: Option<Arc<BulkPlane>>,
-) {
-    let Ok(req) = read_json_frame::<BulkBatchRequest>(&mut recv).await else {
-        let _ = send.finish();
-        return;
-    };
-    if req.items.is_empty() || req.items.len() > MAX_BATCH_ITEMS {
-        let _ = write_json_frame(
-            &mut send,
-            &BulkBatchResponseMeta {
-                transfer_id: None,
-                items: Vec::new(),
-            },
-        )
-        .await;
-        let _ = send.finish();
-        return;
-    }
-
-    let Some(bulk) = bulk_plane.filter(|b| b.is_alive()) else {
-        let _ = write_json_frame(
-            &mut send,
-            &BulkBatchResponseMeta {
-                transfer_id: None,
-                items: req
-                    .items
-                    .iter()
-                    .map(|i| BulkBatchItemMeta {
-                        object_id: i.object_id,
-                        status: 503,
-                        content_type: None,
-                        body_len: 0,
-                        error: Some("bulk sidecar unavailable".into()),
-                    })
-                    .collect(),
-            },
-        )
-        .await;
-        let _ = send.finish();
-        return;
-    };
-
-    // Fetch all batch items concurrently from local loopback upstream.
-    let mut fetches = tokio::task::JoinSet::new();
-    for item in req.items {
-        let upstream_clone = upstream.clone();
-        fetches.spawn(async move {
-            let res = fetch_local_upstream_to_spool(
-                &upstream_clone,
-                &item.method,
-                &item.path,
-                &item.headers,
-                true,
-            )
-            .await;
-            (item, res)
-        });
-    }
-
-    let mut metas = Vec::new();
-    let mut sources = Vec::new();
-    let mut highest_priority = BulkPriority::BACKGROUND;
-    while let Some(joined) = fetches.join_next().await {
-        let Ok((item, res)) = joined else { continue };
-        let prio = BulkPriority(item.priority.min(2));
-        if prio < highest_priority {
-            highest_priority = prio;
-        }
-        match res {
-            Ok((status, content_type, file, len)) => {
-                metas.push(BulkBatchItemMeta {
-                    object_id: item.object_id,
-                    status,
-                    content_type,
-                    body_len: len,
-                    error: None,
-                });
-                sources.push(
-                    SpooledBulkSource::new(item.object_id, file, len)
-                        .with_priority(prio)
-                        .with_deps(item.deps),
-                );
-            }
-            Err(err) => {
-                metas.push(BulkBatchItemMeta {
-                    object_id: item.object_id,
-                    status: 502,
-                    content_type: None,
-                    body_len: 0,
-                    error: Some(err),
-                });
-            }
-        }
-    }
-
-    if sources.is_empty() {
-        let _ = write_json_frame(
-            &mut send,
-            &BulkBatchResponseMeta {
-                transfer_id: None,
-                items: metas,
-            },
-        )
-        .await;
-        let _ = send.finish();
-        return;
-    }
-
-    let Ok((transfer_id, _permit)) = bulk.acquire_send(highest_priority).await else {
-        let _ = send.finish();
-        return;
-    };
-    let _ = write_json_frame(
-        &mut send,
-        &BulkBatchResponseMeta {
-            transfer_id: Some(transfer_id),
-            items: metas,
-        },
-    )
-    .await;
-    let _ = send.finish();
-    let _ = bulk.send_batch_spooled(transfer_id, sources).await;
-}
-
-/// Client execution for `STREAM_KIND_BULK_BATCH (0x03)`: fetches N T3 HTTP resources in ONE
-/// coordinated `quinn-bulk` DAG batch with per-object priority & dependency ordering.
-pub async fn client_execute_bulk_batch(
-    conn: &quinn::Connection,
-    bulk: &BulkPlane,
-    req: BulkBatchRequest,
-) -> Result<BulkBatchResult, String> {
-    if req.items.is_empty() || req.items.len() > MAX_BATCH_ITEMS {
-        return Err(format!("batch must contain 1..={MAX_BATCH_ITEMS} items"));
-    }
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| format!("open batch stream failed: {e}"))?;
-    let _ = send.set_priority(TransportClass::BulkSnapshot.quic_stream_priority());
-    send.write_all(&[STREAM_KIND_BULK_BATCH])
-        .await
-        .map_err(|e| format!("write batch stream kind failed: {e}"))?;
-    write_json_frame(&mut send, &req)
-        .await
-        .map_err(|e| format!("write batch request failed: {e}"))?;
-    send.finish()
-        .map_err(|e| format!("finish batch request failed: {e}"))?;
-
-    let meta = read_json_frame::<BulkBatchResponseMeta>(&mut recv)
-        .await
-        .map_err(|e| format!("read batch response meta failed: {e}"))?;
-
-    let Some(transfer_id) = meta.transfer_id else {
-        return Ok(BulkBatchResult {
-            items: meta
-                .items
-                .into_iter()
-                .map(|m| BulkBatchItemResult {
-                    object_id: m.object_id,
-                    status: m.status,
-                    content_type: m.content_type,
-                    body_len: 0,
-                    body_utf8: None,
-                    body_base64: None,
-                    error: m.error,
-                })
-                .collect(),
-            total_bytes: 0,
-            goodput_mbps: 0.0,
-        });
-    };
-
-    let expected_ids: Vec<u32> = meta
-        .items
-        .iter()
-        .filter(|m| m.error.is_none())
-        .map(|m| m.object_id)
-        .collect();
-    let highest_priority = req
-        .items
-        .iter()
-        .map(|i| BulkPriority(i.priority.min(2)))
-        .min()
-        .unwrap_or(BulkPriority::INTERACTIVE);
-    let (mut files, stats) = bulk
-        .receive_batch_spooled_with_priority(
-            transfer_id,
-            &expected_ids,
-            MAX_BULK_OBJECT_BYTES,
-            highest_priority,
-        )
-        .await?;
-
-    let mut out_items = Vec::with_capacity(meta.items.len());
-    for m in meta.items {
-        if let Some((mut file, len)) = files.remove(&m.object_id) {
-            let mut bytes = Vec::with_capacity(len as usize);
-            file.read_to_end(&mut bytes)
-                .map_err(|e| format!("read batch object {} failed: {e}", m.object_id))?;
-            let is_text = m
-                .content_type
-                .as_deref()
-                .is_some_and(|ct| ct.contains("json") || ct.starts_with("text/"));
-            let (body_utf8, body_base64) = if is_text {
-                match String::from_utf8(bytes) {
-                    Ok(s) => (Some(s), None),
-                    Err(e) => (None, Some(encode_base64(e.as_bytes()))),
-                }
-            } else {
-                (None, Some(encode_base64(&bytes)))
-            };
-            out_items.push(BulkBatchItemResult {
-                object_id: m.object_id,
-                status: m.status,
-                content_type: m.content_type,
-                body_len: len,
-                body_utf8,
-                body_base64,
-                error: None,
-            });
-        } else {
-            out_items.push(BulkBatchItemResult {
-                object_id: m.object_id,
-                status: m.status,
-                content_type: m.content_type,
-                body_len: 0,
-                body_utf8: None,
-                body_base64: None,
-                error: m.error,
-            });
-        }
-    }
-
-    Ok(BulkBatchResult {
-        items: out_items,
-        total_bytes: stats.bytes_transferred,
-        goodput_mbps: stats.goodput_bps / 1_000_000.0,
-    })
-}
-
-// ============================================================================
-// STREAM_KIND_DIRECT_FILE (0x04): Direct-to-Disk FileBulkSender / FileBulkReceiver
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DirectFileDownloadWireReq {
@@ -3030,30 +2705,6 @@ struct DirectFileDownloadWireResp {
     content_type: Option<String>,
     body_len: u64,
     transfer_id: Option<u32>,
-    error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DirectFileUploadWireReq {
-    #[serde(default = "default_post")]
-    method: String,
-    path: String,
-    #[serde(default)]
-    headers: HashMap<String, String>,
-    content_length: u64,
-    transfer_id: u32,
-}
-
-fn default_post() -> String {
-    "POST".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DirectFileUploadWireResp {
-    status: u16,
-    body_utf8: Option<String>,
     error: Option<String>,
 }
 
@@ -3102,17 +2753,16 @@ pub struct DirectFileDownloadResult {
     pub profile: Option<TransferProfile>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DirectFileUploadResult {
-    pub status: u16,
-    pub bytes_sent: u64,
-    pub goodput_mbps: f64,
-    pub body_utf8: Option<String>,
+/// Optional progress tracking and profiling hooks for [`client_download_file_to_path`].
+#[derive(Default)]
+pub struct DirectFileDownloadOptions {
+    pub progress: Option<Arc<DirectDownloadProgress>>,
+    pub socket: Option<Arc<AdaptiveRedundancySocket>>,
+    pub profile_store: Option<Arc<TransferProfileStore>>,
 }
 
-/// Server handler for `STREAM_KIND_DIRECT_FILE (0x04)`: serves direct-to-disk downloads and
-/// direct-from-disk uploads over `quinn-bulk`.
+/// Server handler for `STREAM_KIND_DIRECT_FILE (0x04)`: serves direct-to-disk downloads
+/// over `quinn-bulk`.
 pub async fn handle_server_direct_file_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
@@ -3130,366 +2780,193 @@ pub async fn handle_server_direct_file_stream(
         return;
     };
 
-    match mode {
-        DIRECT_FILE_MODE_DOWNLOAD => {
-            let Ok(mut req) = read_json_frame::<DirectFileDownloadWireReq>(&mut recv).await else {
-                let _ = send.finish();
-                return;
-            };
-            let priority = BulkPriority(req.priority.min(2));
-            let is_apk = is_android_apk_update_path(&req.path);
-            let apk_profiler = if is_apk {
-                let transfer_id = extract_transfer_id_from_map(&req.headers)
-                    .unwrap_or_else(|| generate_transfer_id("srv"));
-                if extract_transfer_id_from_map(&req.headers).is_none() {
-                    req.headers
-                        .insert("X-T3-Update-Transfer-Id".to_string(), transfer_id.clone());
-                }
-                let range_header = req
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("range"))
-                    .map(|(_, v)| v.trim().to_string());
-                let compression_hint = req
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(HEADER_BULK_COMPRESSION))
-                    .map(|(_, v)| v.trim().to_string());
-                let p = ActiveTransferProfiler::start(StartProfileParams {
-                    transfer_id,
-                    role: TransferRole::ServerQuic,
-                    transport: "quic-bulk".to_string(),
-                    path: req.path.clone(),
-                    range_header,
-                    offset_bytes: None,
-                    expected_bytes: None,
-                    compression_hint,
-                    primary_conn,
-                    bulk_plane: Some(Arc::clone(&bulk)),
-                    socket,
-                });
-                let h = p.handle();
-                h.update_milestones(|m| {
-                    m.stream_accepted_ms = Some(0);
-                    m.bulk_sidecar_ready_ms = Some(0);
-                });
-                h.record_event("bulk_sidecar_established", None);
-                Some(p)
-            } else {
-                None
-            };
-            let profiler_handle = apk_profiler.as_ref().map(ActiveTransferProfiler::handle);
+    if mode != DIRECT_FILE_MODE_DOWNLOAD {
+        let _ = send.finish();
+        return;
+    }
 
-            match fetch_local_upstream_to_spool_profiled(
-                &upstream,
-                "GET",
-                &req.path,
-                &req.headers,
-                true,
-                profiler_handle.as_ref(),
-            )
-            .await
-            {
-                Ok((status, content_type, file, len)) if (200..300).contains(&status) => {
-                    if let Some(ref h) = profiler_handle {
-                        h.set_phase(TransferPhase::LaneWait);
-                    }
-                    let Ok((transfer_id, _permit)) = bulk.acquire_send(priority).await else {
-                        if let Some(profiler) = apk_profiler {
-                            let profile = profiler
-                                .finish(
-                                    TransferStatus::Failed,
-                                    Some("bulk acquire_send failed".to_string()),
-                                    None,
-                                )
-                                .await;
-                            spawn_post_server_profile(upstream, profile);
-                        }
-                        let _ = send.finish();
-                        return;
-                    };
-                    let _ = write_json_frame(
-                        &mut send,
-                        &DirectFileDownloadWireResp {
-                            status,
-                            content_type,
-                            body_len: len,
-                            transfer_id: Some(transfer_id),
-                            error: None,
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                    let send_res = bulk
-                        .send_spooled_profiled(
-                            transfer_id,
-                            file,
-                            len,
-                            priority,
-                            profiler_handle.clone(),
+    let Ok(mut req) = read_json_frame::<DirectFileDownloadWireReq>(&mut recv).await else {
+        let _ = send.finish();
+        return;
+    };
+    let priority = BulkPriority(req.priority.min(2));
+    let is_apk = is_android_apk_update_path(&req.path);
+    let apk_profiler = if is_apk {
+        let transfer_id = extract_transfer_id_from_map(&req.headers)
+            .unwrap_or_else(|| generate_transfer_id("srv"));
+        if extract_transfer_id_from_map(&req.headers).is_none() {
+            req.headers
+                .insert("X-T3-Update-Transfer-Id".to_string(), transfer_id.clone());
+        }
+        let range_header = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("range"))
+            .map(|(_, v)| v.trim().to_string());
+        let compression_hint = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(HEADER_BULK_COMPRESSION))
+            .map(|(_, v)| v.trim().to_string());
+        let p = ActiveTransferProfiler::start(StartProfileParams {
+            transfer_id,
+            role: TransferRole::ServerQuic,
+            transport: "quic-bulk".to_string(),
+            path: req.path.clone(),
+            range_header,
+            offset_bytes: None,
+            expected_bytes: None,
+            compression_hint,
+            primary_conn,
+            bulk_plane: Some(Arc::clone(&bulk)),
+            socket,
+        });
+        let h = p.handle();
+        h.update_milestones(|m| {
+            m.stream_accepted_ms = Some(0);
+            m.bulk_sidecar_ready_ms = Some(0);
+        });
+        h.record_event("bulk_sidecar_established", None);
+        Some(p)
+    } else {
+        None
+    };
+    let profiler_handle = apk_profiler.as_ref().map(ActiveTransferProfiler::handle);
+
+    match fetch_local_upstream_to_spool(
+        &upstream,
+        "GET",
+        &req.path,
+        &req.headers,
+        true,
+        profiler_handle.as_ref(),
+    )
+    .await
+    {
+        Ok((status, content_type, file, len)) if (200..300).contains(&status) => {
+            if let Some(ref h) = profiler_handle {
+                h.set_phase(TransferPhase::LaneWait);
+            }
+            let Ok((transfer_id, _permit)) = bulk.acquire_send(priority).await else {
+                if let Some(profiler) = apk_profiler {
+                    let profile = profiler
+                        .finish(
+                            TransferStatus::Failed,
+                            Some("bulk acquire_send failed".to_string()),
+                            None,
                         )
                         .await;
-                    if let Some(profiler) = apk_profiler {
-                        let h = profiler.handle();
-                        let done_ms = h.elapsed_ms();
-                        h.update_milestones(|m| {
-                            m.stream_finish_done_ms = Some(done_ms);
-                        });
-                        let profile = match send_res {
-                            Ok(stats) => {
-                                profiler
-                                    .finish(TransferStatus::Completed, None, Some(&stats))
-                                    .await
-                            }
-                            Err(err) => {
-                                h.record_event("stream_error", Some(err.clone()));
-                                profiler
-                                    .finish(TransferStatus::Failed, Some(err), None)
-                                    .await
-                            }
-                        };
-                        spawn_post_server_profile(upstream, profile);
-                    }
+                    spawn_post_server_profile(upstream, profile);
                 }
-                Ok((status, content_type, _, _)) => {
-                    let err_msg = format!("upstream returned HTTP {status}");
-                    let _ = write_json_frame(
-                        &mut send,
-                        &DirectFileDownloadWireResp {
-                            status,
-                            content_type,
-                            body_len: 0,
-                            transfer_id: None,
-                            error: Some(err_msg.clone()),
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                    if let Some(profiler) = apk_profiler {
-                        let profile = profiler
-                            .finish(TransferStatus::Failed, Some(err_msg), None)
-                            .await;
-                        spawn_post_server_profile(upstream, profile);
-                    }
-                }
-                Err(err) => {
-                    let _ = write_json_frame(
-                        &mut send,
-                        &DirectFileDownloadWireResp {
-                            status: 502,
-                            content_type: None,
-                            body_len: 0,
-                            transfer_id: None,
-                            error: Some(err.clone()),
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                    if let Some(profiler) = apk_profiler {
-                        let profile = profiler
-                            .finish(TransferStatus::Failed, Some(err), None)
-                            .await;
-                        spawn_post_server_profile(upstream, profile);
-                    }
-                }
-            }
-        }
-        DIRECT_FILE_MODE_UPLOAD => {
-            let Ok(req) = read_json_frame::<DirectFileUploadWireReq>(&mut recv).await else {
                 let _ = send.finish();
                 return;
             };
-            let received = bulk
-                .receive_spooled(req.transfer_id, req.content_length)
-                .await;
-            let (mut file, got_len) = match received {
-                Ok((f, len, _)) if len == req.content_length => (f, len),
-                Ok((_, len, _)) => {
-                    let _ = write_json_frame(
-                        &mut send,
-                        &DirectFileUploadWireResp {
-                            status: 400,
-                            body_utf8: None,
-                            error: Some(format!(
-                                "upload length mismatch: expected {}, got {len}",
-                                req.content_length
-                            )),
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                    return;
-                }
-                Err(err) => {
-                    let _ = write_json_frame(
-                        &mut send,
-                        &DirectFileUploadWireResp {
-                            status: 502,
-                            body_utf8: None,
-                            error: Some(err),
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                    return;
-                }
-            };
-
-            let resp = forward_spooled_upload_to_upstream(
-                &upstream,
-                &req.method,
-                &req.path,
-                &req.headers,
-                &mut file,
-                got_len,
-            )
-            .await;
-            let wire = match resp {
-                Ok((status, body_utf8)) => DirectFileUploadWireResp {
+            let _ = write_json_frame(
+                &mut send,
+                &DirectFileDownloadWireResp {
                     status,
-                    body_utf8,
+                    content_type,
+                    body_len: len,
+                    transfer_id: Some(transfer_id),
                     error: None,
                 },
-                Err(err) => DirectFileUploadWireResp {
-                    status: 502,
-                    body_utf8: None,
-                    error: Some(err),
+            )
+            .await;
+            let _ = send.finish();
+            let send_res = bulk
+                .send_spooled(
+                    transfer_id,
+                    file,
+                    len,
+                    BulkTransferOptions {
+                        priority,
+                        is_file: false,
+                        profiler: profiler_handle.clone(),
+                    },
+                )
+                .await;
+            if let Some(profiler) = apk_profiler {
+                let h = profiler.handle();
+                let done_ms = h.elapsed_ms();
+                h.update_milestones(|m| {
+                    m.stream_finish_done_ms = Some(done_ms);
+                });
+                let profile = match send_res {
+                    Ok(stats) => {
+                        profiler
+                            .finish(TransferStatus::Completed, None, Some(&stats))
+                            .await
+                    }
+                    Err(err) => {
+                        h.record_event("stream_error", Some(err.clone()));
+                        profiler
+                            .finish(TransferStatus::Failed, Some(err), None)
+                            .await
+                    }
+                };
+                spawn_post_server_profile(upstream, profile);
+            }
+        }
+        Ok((status, content_type, _, _)) => {
+            let err_msg = format!("upstream returned HTTP {status}");
+            let _ = write_json_frame(
+                &mut send,
+                &DirectFileDownloadWireResp {
+                    status,
+                    content_type,
+                    body_len: 0,
+                    transfer_id: None,
+                    error: Some(err_msg.clone()),
                 },
-            };
-            let _ = write_json_frame(&mut send, &wire).await;
+            )
+            .await;
             let _ = send.finish();
+            if let Some(profiler) = apk_profiler {
+                let profile = profiler
+                    .finish(TransferStatus::Failed, Some(err_msg), None)
+                    .await;
+                spawn_post_server_profile(upstream, profile);
+            }
         }
-        _ => {
+        Err(err) => {
+            let _ = write_json_frame(
+                &mut send,
+                &DirectFileDownloadWireResp {
+                    status: 502,
+                    content_type: None,
+                    body_len: 0,
+                    transfer_id: None,
+                    error: Some(err.clone()),
+                },
+            )
+            .await;
             let _ = send.finish();
+            if let Some(profiler) = apk_profiler {
+                let profile = profiler
+                    .finish(TransferStatus::Failed, Some(err), None)
+                    .await;
+                spawn_post_server_profile(upstream, profile);
+            }
         }
     }
 }
 
-async fn forward_spooled_upload_to_upstream(
-    upstream: &UpstreamConnector,
-    method: &str,
-    path: &str,
-    headers: &HashMap<String, String>,
-    file: &mut SpooledTempFile,
-    content_length: u64,
-) -> Result<(u16, Option<String>), String> {
-    let (mut tcp, upstream_addr) = upstream
-        .connect()
-        .await
-        .map_err(|e| format!("upstream connect failed: {e}"))?;
-    let _ = tcp.set_nodelay(true);
-
-    let host_header = headers
-        .iter()
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("host"))
-        .map(|(_, v)| v.trim())
-        .filter(|v| !v.is_empty() && !v.contains(['\r', '\n']))
-        .map(str::to_owned)
-        .unwrap_or_else(|| upstream_addr.to_string());
-    let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Length: {content_length}\r\nX-T3-Quic-Bulk: 1\r\n"
-    );
-    for (k, v) in headers {
-        let lower = k.trim().to_ascii_lowercase();
-        if lower == "host"
-            || lower == "connection"
-            || lower == "content-length"
-            || lower == crate::semantic::HEADER_QUIC_SERVER_PROFILE
-        {
-            continue;
-        }
-        if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
-            head.push_str(&format!("{k}: {v}\r\n"));
-        }
-    }
-    head.push_str("\r\n");
-    tcp.write_all(head.as_bytes())
-        .await
-        .map_err(|e| format!("upstream write head failed: {e}"))?;
-    write_spool_to_async(file, &mut tcp)
-        .await
-        .map_err(|e| format!("upstream write body failed: {e}"))?;
-    tcp.flush()
-        .await
-        .map_err(|e| format!("upstream flush failed: {e}"))?;
-
-    let (r, _w) = tcp.into_split();
-    let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, r);
-    let raw_head = read_http_head(&mut reader)
-        .await
-        .map_err(|e| format!("upstream resp head read failed: {e}"))?
-        .ok_or_else(|| "upstream closed before upload response".to_string())?;
-    let parsed = parse_http_head(raw_head, false)
-        .ok_or_else(|| "invalid upstream upload response".to_string())?;
-    let status = parsed.status_code.unwrap_or(502);
-    if response_has_no_body(Some(method), Some(status)) {
-        return Ok((status, None));
-    }
-    let mut body = Vec::new();
-    if let Some(len) = parsed.content_length {
-        let bounded = (len as usize).min(256 * 1024);
-        body.resize(bounded, 0);
-        if bounded > 0 {
-            let _ = reader.read_exact(&mut body).await;
-        }
-    } else {
-        let mut take = reader.take(256 * 1024);
-        let _ = take.read_to_end(&mut body).await;
-    }
-    let body_utf8 = if body.is_empty() {
-        None
-    } else {
-        Some(String::from_utf8_lossy(&body).into_owned())
-    };
-    Ok((status, body_utf8))
-}
-
-/// Client direct-to-disk download over `quinn_bulk::FileBulkReceiver` (e.g. 108 MB Android APK
-/// or large asset directly to a local file with zero intermediate HTTP copies).
+/// Client direct-to-disk download over `quinn_bulk::FileBulkReceiver` with optional live progress
+/// and high-resolution transfer profiling for Android APK updates.
 pub async fn client_download_file_to_path(
-    conn: &quinn::Connection,
-    bulk: &Arc<BulkPlane>,
-    path: String,
-    headers: HashMap<String, String>,
-    dest_path: &Path,
-    priority: BulkPriority,
-) -> Result<DirectFileDownloadResult, String> {
-    client_download_file_to_path_profiled(
-        conn, bulk, path, headers, dest_path, priority, None, None, None,
-    )
-    .await
-}
-
-/// Client direct-to-disk download over `quinn_bulk::FileBulkReceiver` with live progress tracking.
-pub async fn client_download_file_to_path_with_progress(
-    conn: &quinn::Connection,
-    bulk: &Arc<BulkPlane>,
-    path: String,
-    headers: HashMap<String, String>,
-    dest_path: &Path,
-    priority: BulkPriority,
-    progress: Option<Arc<DirectDownloadProgress>>,
-) -> Result<DirectFileDownloadResult, String> {
-    client_download_file_to_path_profiled(
-        conn, bulk, path, headers, dest_path, priority, progress, None, None,
-    )
-    .await
-}
-
-/// Client direct-to-disk download over `quinn_bulk::FileBulkReceiver` with live progress and
-/// high-resolution transfer profiling for Android APK updates.
-#[allow(clippy::too_many_arguments)]
-pub async fn client_download_file_to_path_profiled(
     conn: &quinn::Connection,
     bulk: &Arc<BulkPlane>,
     path: String,
     mut headers: HashMap<String, String>,
     dest_path: &Path,
     priority: BulkPriority,
-    progress: Option<Arc<DirectDownloadProgress>>,
-    socket: Option<Arc<AdaptiveRedundancySocket>>,
-    profile_store: Option<Arc<TransferProfileStore>>,
+    opts: DirectFileDownloadOptions,
 ) -> Result<DirectFileDownloadResult, String> {
+    let DirectFileDownloadOptions {
+        progress,
+        socket,
+        profile_store,
+    } = opts;
     let explicit_transfer_id = extract_transfer_id_from_map(&headers);
     let should_profile = is_android_apk_update_path(&path) || explicit_transfer_id.is_some();
     let correlation_id = if should_profile {
@@ -3579,7 +3056,7 @@ pub async fn client_download_file_to_path_profiled(
         }
 
         let (stats, blake3_hash) = bulk
-            .receive_file_path_profiled(
+            .receive_file_path(
                 transfer_id,
                 dest_path,
                 priority,
@@ -3588,11 +3065,15 @@ pub async fn client_download_file_to_path_profiled(
             )
             .await?;
         if let Some(p) = progress.as_ref() {
-            p.bytes_downloaded
-                .store(stats.bytes_transferred, std::sync::atomic::Ordering::Relaxed);
+            p.bytes_downloaded.store(
+                stats.bytes_transferred,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             if meta.body_len == 0 {
-                p.total_bytes
-                    .store(stats.bytes_transferred, std::sync::atomic::Ordering::Relaxed);
+                p.total_bytes.store(
+                    stats.bytes_transferred,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
         }
         Ok((meta.status, stats, blake3_hash))
@@ -3641,59 +3122,6 @@ pub async fn client_download_file_to_path_profiled(
             Err(err)
         }
     }
-}
-
-/// Client direct-from-disk upload over `quinn_bulk::FileBulkSender` (zero intermediate HTTP copy).
-pub async fn client_upload_file_from_path(
-    conn: &quinn::Connection,
-    bulk: &BulkPlane,
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-    src_path: &Path,
-    priority: BulkPriority,
-) -> Result<DirectFileUploadResult, String> {
-    let content_length = std::fs::metadata(src_path)
-        .map_err(|e| format!("stat source file {} failed: {e}", src_path.display()))?
-        .len();
-    let (transfer_id, _permit) = bulk.acquire_send(priority).await?;
-
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| format!("open direct upload stream failed: {e}"))?;
-    let _ = send.set_priority(TransportClass::BulkFile.quic_stream_priority());
-    send.write_all(&[STREAM_KIND_DIRECT_FILE, DIRECT_FILE_MODE_UPLOAD])
-        .await
-        .map_err(|e| format!("write direct upload header failed: {e}"))?;
-    write_json_frame(
-        &mut send,
-        &DirectFileUploadWireReq {
-            method,
-            path,
-            headers,
-            content_length,
-            transfer_id,
-        },
-    )
-    .await
-    .map_err(|e| format!("write direct upload req failed: {e}"))?;
-    send.finish()
-        .map_err(|e| format!("finish direct upload req failed: {e}"))?;
-
-    let stats = bulk.send_file_path(transfer_id, src_path, priority).await?;
-    let resp = read_json_frame::<DirectFileUploadWireResp>(&mut recv)
-        .await
-        .map_err(|e| format!("read direct upload response failed: {e}"))?;
-    if let Some(err) = resp.error {
-        return Err(err);
-    }
-    Ok(DirectFileUploadResult {
-        status: resp.status,
-        bytes_sent: stats.bytes_transferred,
-        goodput_mbps: stats.goodput_bps / 1_000_000.0,
-        body_utf8: resp.body_utf8,
-    })
 }
 
 // ============================================================================
@@ -4047,7 +3475,10 @@ pub async fn handle_server_rpc_stream(
                     Ok(0) => break,
                     Ok(n) => {
                         remaining -= n as u64;
-                        if write_rpc_chunk_if_alive(&mut send, &buf[..n]).await.is_err() {
+                        if write_rpc_chunk_if_alive(&mut send, &buf[..n])
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -4068,7 +3499,10 @@ pub async fn handle_server_rpc_stream(
                 match read_res {
                     Ok(0) => break,
                     Ok(n) => {
-                        if write_rpc_chunk_if_alive(&mut send, &buf[..n]).await.is_err() {
+                        if write_rpc_chunk_if_alive(&mut send, &buf[..n])
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -4090,30 +3524,6 @@ fn hex_32(bytes: &[u8; 32]) -> String {
     for b in bytes {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
     }
     out
 }

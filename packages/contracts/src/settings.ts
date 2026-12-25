@@ -6,7 +6,7 @@ import {
   type T3WorkspaceProfile,
 } from "./workspaceProfiles.ts";
 import { ReadAloudPreference } from "./readAloud.ts";
-import { QuicTransportClass } from "./quicTransport.ts";
+import { QuicRedundancyMode, QuicTransportClass } from "./quicTransport.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
   AuthOrchestrationOperateScope,
@@ -107,9 +107,6 @@ import {
   BusyForkPolicyPatch,
   DEFAULT_BUSY_FORK_POLICY,
 } from "./forkCacheMonitor.ts";
-
-export const QuicRedundancyMode = Schema.Literals(["auto", "1", "2", "3", "off"]);
-export type QuicRedundancyMode = typeof QuicRedundancyMode.Type;
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;

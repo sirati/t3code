@@ -9,8 +9,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::sync::{Arc, OnceLock};
 
 use t3_quic_core::client::{
-    DirectFileDownloadRequest, DirectFileUploadRequest, QuicClientManager,
-    QuicRpcStreamOpenRequest, TunnelBulkBatchRequest, TunnelEnsureRequest,
+    DirectFileDownloadRequest, QuicClientManager, QuicRpcStreamOpenRequest, TunnelEnsureRequest,
 };
 use t3_quic_core::redundancy::RedundancyMode;
 use t3_quic_core::update_profile::extract_transfer_id_from_map;
@@ -44,11 +43,13 @@ fn ensure_tunnel_json_inner(request_json: &str) -> Result<String, String> {
     serde_json::to_string(&res).map_err(|e| format!("serialize error: {e}"))
 }
 
-fn get_statuses_json_inner() -> String {
+fn get_statuses_json_inner(include_history: bool) -> String {
     let Ok(st) = state() else {
         return "[]".to_string();
     };
-    let statuses = st.runtime.block_on(st.manager.get_statuses());
+    let statuses = st
+        .runtime
+        .block_on(st.manager.get_statuses_with_options(include_history));
     serde_json::to_string(&statuses).unwrap_or_else(|_| "[]".to_string())
 }
 
@@ -91,22 +92,6 @@ fn get_download_progress_json_inner(dest_path: &str) -> Option<String> {
     serde_json::to_string(&snap).ok()
 }
 
-fn upload_file_json_inner(request_json: &str) -> Result<String, String> {
-    let st = state()?;
-    let req: DirectFileUploadRequest = serde_json::from_str(request_json)
-        .map_err(|e| format!("invalid direct upload request: {e}"))?;
-    let res = st.runtime.block_on(st.manager.upload_file_from_path(req))?;
-    serde_json::to_string(&res).map_err(|e| format!("serialize error: {e}"))
-}
-
-fn fetch_bulk_batch_json_inner(request_json: &str) -> Result<String, String> {
-    let st = state()?;
-    let req: TunnelBulkBatchRequest = serde_json::from_str(request_json)
-        .map_err(|e| format!("invalid bulk batch request: {e}"))?;
-    let res = st.runtime.block_on(st.manager.fetch_bulk_batch(req))?;
-    serde_json::to_string(&res).map_err(|e| format!("serialize error: {e}"))
-}
-
 fn open_rpc_stream_json_inner(request_json: &str) -> Result<u64, String> {
     let st = state()?;
     let req: QuicRpcStreamOpenRequest = serde_json::from_str(request_json)
@@ -142,8 +127,8 @@ pub extern "C" fn t3_quic_ensure_tunnel_json(request_json: *const c_char) -> *mu
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn t3_quic_get_statuses_json() -> *mut c_char {
-    let json = get_statuses_json_inner();
+pub extern "C" fn t3_quic_get_statuses_json(include_history: bool) -> *mut c_char {
+    let json = get_statuses_json_inner(include_history);
     CString::new(json)
         .map(CString::into_raw)
         .unwrap_or(std::ptr::null_mut())
@@ -233,40 +218,6 @@ pub extern "C" fn t3_quic_take_transfer_profile_json(transfer_id: *const c_char)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn t3_quic_upload_file_json(request_json: *const c_char) -> *mut c_char {
-    if request_json.is_null() {
-        return std::ptr::null_mut();
-    }
-    let raw = unsafe { CStr::from_ptr(request_json) };
-    let Ok(text) = raw.to_str() else {
-        return std::ptr::null_mut();
-    };
-    match upload_file_json_inner(text) {
-        Ok(json) => CString::new(json)
-            .map(CString::into_raw)
-            .unwrap_or(std::ptr::null_mut()),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn t3_quic_fetch_bulk_batch_json(request_json: *const c_char) -> *mut c_char {
-    if request_json.is_null() {
-        return std::ptr::null_mut();
-    }
-    let raw = unsafe { CStr::from_ptr(request_json) };
-    let Ok(text) = raw.to_str() else {
-        return std::ptr::null_mut();
-    };
-    match fetch_bulk_batch_json_inner(text) {
-        Ok(json) => CString::new(json)
-            .map(CString::into_raw)
-            .unwrap_or(std::ptr::null_mut()),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn t3_quic_set_disabled_classes_json(classes_json: *const c_char) -> bool {
     if classes_json.is_null() {
         return false;
@@ -304,13 +255,14 @@ pub extern "C" fn t3_quic_set_rpc_event_callback(callback: Option<T3QuicRpcEvent
     };
     match callback {
         Some(cb) => {
-            st.manager.set_rpc_event_callback(Some(Arc::new(move |event| {
-                if let Ok(json) = serde_json::to_string(&event)
-                    && let Ok(cstr) = CString::new(json)
-                {
-                    cb(cstr.as_ptr());
-                }
-            })));
+            st.manager
+                .set_rpc_event_callback(Some(Arc::new(move |event| {
+                    if let Ok(json) = serde_json::to_string(&event)
+                        && let Ok(cstr) = CString::new(json)
+                    {
+                        cb(cstr.as_ptr());
+                    }
+                })));
         }
         None => {
             st.manager.set_rpc_event_callback(None);
@@ -370,8 +322,9 @@ pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeG
 >(
     env: jni::JNIEnv<'local>,
     _class: jni::objects::JClass<'local>,
+    include_history: jni::sys::jboolean,
 ) -> jni::sys::jstring {
-    let json = get_statuses_json_inner();
+    let json = get_statuses_json_inner(include_history != 0);
     env.new_string(json)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
@@ -499,48 +452,6 @@ pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeT
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeUploadFileFromPath<
-    'local,
->(
-    mut env: jni::JNIEnv<'local>,
-    _class: jni::objects::JClass<'local>,
-    request_json: jni::objects::JString<'local>,
-) -> jni::sys::jstring {
-    let Ok(raw) = env.get_string(&request_json) else {
-        return std::ptr::null_mut();
-    };
-    let text: String = raw.into();
-    match upload_file_json_inner(&text) {
-        Ok(json) => env
-            .new_string(json)
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut()),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeFetchBulkBatch<
-    'local,
->(
-    mut env: jni::JNIEnv<'local>,
-    _class: jni::objects::JClass<'local>,
-    request_json: jni::objects::JString<'local>,
-) -> jni::sys::jstring {
-    let Ok(raw) = env.get_string(&request_json) else {
-        return std::ptr::null_mut();
-    };
-    let text: String = raw.into();
-    match fetch_bulk_batch_json_inner(&text) {
-        Ok(json) => env
-            .new_string(json)
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut()),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeCloseAllTunnels<
     'local,
 >(
@@ -573,22 +484,23 @@ pub extern "system" fn Java_expo_modules_t3quictunnel_T3QuicTunnelModule_nativeS
     let Ok(global_ref) = env.new_global_ref(handler) else {
         return 0;
     };
-    st.manager.set_rpc_event_callback(Some(Arc::new(move |event| {
-        let Ok(json) = serde_json::to_string(&event) else {
-            return;
-        };
-        let Ok(mut attach) = jvm.attach_current_thread() else {
-            return;
-        };
-        if let Ok(jstr) = attach.new_string(&json) {
-            let _ = attach.call_method(
-                global_ref.as_obj(),
-                "onNativeRpcEvent",
-                "(Ljava/lang/String;)V",
-                &[jni::objects::JValue::Object(&jstr)],
-            );
-        }
-    })));
+    st.manager
+        .set_rpc_event_callback(Some(Arc::new(move |event| {
+            let Ok(json) = serde_json::to_string(&event) else {
+                return;
+            };
+            let Ok(mut attach) = jvm.attach_current_thread() else {
+                return;
+            };
+            if let Ok(jstr) = attach.new_string(&json) {
+                let _ = attach.call_method(
+                    global_ref.as_obj(),
+                    "onNativeRpcEvent",
+                    "(Ljava/lang/String;)V",
+                    &[jni::objects::JValue::Object(&jstr)],
+                );
+            }
+        })));
     1
 }
 

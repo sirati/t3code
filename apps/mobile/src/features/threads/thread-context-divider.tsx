@@ -8,7 +8,7 @@ import { ShimmeringWorkContent } from "./thread-work-log";
 export function ThreadContextDivider(props: {
   label: string;
   icon?: AppSymbolName;
-  iconColor: ColorValue;
+  iconColor?: ColorValue;
   active?: boolean;
   failed?: boolean;
   children?: ReactNode;
@@ -20,9 +20,23 @@ export function ThreadContextDivider(props: {
         {/* One row, so a long label wraps beside its icon instead of under it. */}
         <View className="shrink flex-row items-center gap-1.5">
           {props.icon ? (
-            <SymbolView name={props.icon} size={12} tintColor={props.iconColor} type="monochrome" />
+            props.iconColor !== undefined ? (
+              <SymbolView
+                name={props.icon}
+                size={12}
+                tintColor={props.iconColor}
+                type="monochrome"
+              />
+            ) : (
+              <SymbolView
+                name={props.icon}
+                size={12}
+                tintColorClassName="accent-icon-subtle"
+                type="monochrome"
+              />
+            )
           ) : null}
-          {props.active ? (
+          {props.active && props.iconColor !== undefined ? (
             <ShimmeringWorkContent
               className="flex-none"
               textClassName="font-t3-medium"

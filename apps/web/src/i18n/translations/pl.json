@@ -3336,6 +3336,12 @@
   "01072a167f10eb08": "Kompaktowanie…",
   "cd7b04b6cf312a8e": "Automatycznie skompaktowano przed wygaśnięciem cache",
   "29996e99c60908c9": "Kontekst skompaktowano przed wysłaniem",
+  "3c90bd1023591977": "Przerywanie wątku w celu forka…",
+  "440adcd81c36ce77": "Przerwano wątek w celu forka",
+  "233b6031315c1deb": "Przerwano wątek w celu forka · Kontynuowano",
+  "c714e1a0864afa51": "Kontynuowano po forku",
+  "f96abb0e50e1c725": "Przerywanie wątku w celu forka",
+  "da8861c624616ffa": "Kontynuowanie po forku",
   "b4dc01021faf4127": "Powiąż to środowisko z T3 Connect, aby uzyskać publiczny adres URL.",
   "c197c95f5ed66584": "Tylko ten komputer może wywołać ten adres. Powiąż środowisko z T3 Connect, aby uzyskać publiczny adres URL.",
   "656bc2938fa43ab7": "Działa wszędzie tam, gdzie dostępny jest adres tego środowiska, na przykład przez Tailscale lub własne proxy. Powiąż środowisko z T3 Connect, aby uzyskać publiczny adres URL.",
@@ -12312,6 +12318,20 @@
   "5b30ae788fdc4fd0": "Wysyłanie…",
   "835b802a3c6cb7ef": [
     "Pobierz ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "458beb206bbbc2c0": [
+    "Przerwano o ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "d824d0e996e13cfa": [
+    "Kontynuowano o ",
     {
       "i": 1,
       "v": "v"

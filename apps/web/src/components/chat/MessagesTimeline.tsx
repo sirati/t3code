@@ -2341,8 +2341,8 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
             : row.kind === "message" && row.groupedWithNext
               ? "pb-1"
               : (row.kind === "message" &&
-                    row.message.role === "assistant" &&
-                    !row.showAssistantMeta) ||
+                    ((row.message.role === "assistant" && !row.showAssistantMeta) ||
+                      row.forkDisruption !== undefined)) ||
                   row.kind === "worktree-setup" ||
                   row.kind === "context-compaction" ||
                   row.kind === "event" ||

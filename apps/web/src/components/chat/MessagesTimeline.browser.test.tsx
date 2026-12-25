@@ -11,11 +11,13 @@ import {
   NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RESUME_AFTER_FORK_PROMPT,
   RunId,
   RuntimeRequestId,
   TurnItemId,
   ScheduledTaskId,
   ThreadId,
+  YIELD_TO_FORK_PROMPT,
   type OrchestrationV2Subagent,
   type ResponseContextRecord,
   DEFAULT_CLIENT_SETTINGS,
@@ -3393,4 +3395,78 @@ it("fills a secret request field that holds only whitespace from a composer past
   );
   expect(filled).toBe(true);
   expect(input.value).toBe("sk-test-dummy-value");
+});
+
+describe("MessagesTimeline fork disruption rows", () => {
+  it("renders paired yield+continue as one expandable fork disruption divider without human bubble or Steer", async () => {
+    setup();
+    await using screen = await renderTimeline([
+      message("Ship the patch", { createdBy: "user", creationSource: "web" }, "human-prompt-1"),
+      message(
+        YIELD_TO_FORK_PROMPT,
+        {
+          createdBy: "system",
+          creationSource: "server",
+          inputIntent: "steer",
+          createdAt: "2026-03-17T19:12:30.000Z",
+          updatedAt: "2026-03-17T19:12:30.000Z",
+        },
+        "cache-fork:yield-msg:test-1",
+      ),
+      message(
+        "Pausing turn cleanly before fork.",
+        {
+          role: "assistant",
+          createdAt: "2026-03-17T19:12:35.000Z",
+          updatedAt: "2026-03-17T19:12:35.000Z",
+        },
+        "assistant-yield-reply",
+      ),
+      message(
+        RESUME_AFTER_FORK_PROMPT,
+        {
+          createdBy: "system",
+          creationSource: "server",
+          createdAt: "2026-03-17T19:12:40.000Z",
+          updatedAt: "2026-03-17T19:12:40.000Z",
+        },
+        "cache-fork:continue-msg:test-1",
+      ),
+      message(
+        "continue",
+        {
+          createdBy: "user",
+          creationSource: "web",
+          createdAt: "2026-03-17T19:12:50.000Z",
+          updatedAt: "2026-03-17T19:12:50.000Z",
+        },
+        "human-continue-1",
+      ),
+    ]);
+
+    const forkRows = [...document.querySelectorAll<HTMLElement>("[data-fork-disruption-row]")];
+    expect(forkRows).toHaveLength(1);
+    expect(forkRows[0]?.getAttribute("data-fork-disruption-row")).toBe("yield");
+    expect(forkRows[0]?.getAttribute("data-fork-disruption-continued")).toBe("true");
+    expect(forkRows[0]?.textContent).toContain("Disrupted thread to fork · Continued");
+    expect(forkRows[0]?.querySelector("[data-user-message-bubble]")).toBeNull();
+    expect(screen.text()).not.toContain("Please yield (end your turn)");
+    expect(screen.text()).not.toContain("Steer");
+    expect(screen.text()).toContain("Pausing turn cleanly before fork.");
+
+    // Real human typing "continue" still renders as a normal human bubble, and the system continue is absorbed.
+    const humanBubbles = [...document.querySelectorAll<HTMLElement>("[data-user-message-bubble]")];
+    expect(humanBubbles).toHaveLength(2);
+    expect(humanBubbles[1]?.textContent).toContain("continue");
+    expect(document.querySelector('[data-message-id="cache-fork:continue-msg:test-1"]')).toBeNull();
+
+    // Clicking the fork disruption row expands its yield/continue timestamps & IDs.
+    const toggle = forkRows[0]?.querySelector<HTMLButtonElement>("button");
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    if (!toggle) throw new Error("expected fork disruption toggle button");
+    await click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(forkRows[0]?.textContent).toContain("cache-fork:yield-msg:test-1");
+    expect(forkRows[0]?.textContent).toContain("cache-fork:continue-msg:test-1");
+  });
 });

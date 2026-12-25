@@ -9,7 +9,12 @@ import {
   worktreeSetupAgentStarted,
   worktreeSetupSettledTurn,
 } from "@t3tools/client-runtime/worktree-setup";
-import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
+import {
+  deriveForkDisruptionTimelineState,
+  IDLE_COMPACTING_LABELS,
+  IDLE_COMPACTION_TITLES,
+  resolveUserMessagePresentation,
+} from "@t3tools/client-runtime/user-message";
 import {
   isLiveSubagentTurnItem,
   countLiveSubagentTurnItems,
@@ -19,10 +24,6 @@ import {
 import * as Equal from "effect/Equal";
 import { shallow } from "zustand/vanilla/shallow";
 import { claudeResumeCompactionAge } from "@t3tools/shared/claudeCompaction";
-import {
-  IDLE_COMPACTING_LABELS,
-  IDLE_COMPACTION_TITLES,
-} from "@t3tools/client-runtime/user-message";
 import type { PendingSubagentRequest } from "@t3tools/client-runtime/state/models";
 import type { HandoffTimelineRun } from "@t3tools/client-runtime/handoff";
 import { renderCodexDirectivesForCopy } from "~/markdown/markdownText";
@@ -717,6 +718,14 @@ type MessagesTimelineRowContent =
       groupedWithPrevious?: boolean;
       /** Set when the message above is a steer too, so the label shows once. */
       continuesSteer?: boolean;
+      /** Set for cache-preserving fork yield/continue messages rendered as a system divider. */
+      forkDisruption?: {
+        readonly kind: "yield" | "continue";
+        readonly continued: boolean;
+        readonly active: boolean;
+        readonly continueMessageId?: string | undefined;
+        readonly continueCreatedAt?: string | undefined;
+      };
     }
   | {
       kind: "assistant-meta";
@@ -1974,6 +1983,40 @@ export function deriveMessagesTimelineRows(
   // A pending steer hasn't started a reply yet. Keep the current tools and live
   // thinking row together until the provider places the steer in the transcript.
   const unsettledRunId = deriveUnsettledRunId(input.latestRun ?? null, input.runningRunId ?? null);
+  const forkDisruptionState = deriveForkDisruptionTimelineState(
+    input.timelineEntries.flatMap((entry) => (entry.kind === "message" ? [entry.message] : [])),
+  );
+  const resolveForkDisruptionRowState = (
+    entry: Extract<TimelineEntry, { kind: "message" }>,
+  ): Extract<MessagesTimelineRow, { kind: "message" }>["forkDisruption"] => {
+    const presentation = resolveUserMessagePresentation(entry.message);
+    if (presentation.attribution !== "fork-disruption" || !presentation.forkDisruption) {
+      return undefined;
+    }
+    if (presentation.forkDisruption.kind === "continue") {
+      return { kind: "continue", continued: false, active: false };
+    }
+    const yieldState = forkDisruptionState.byYieldMessageId.get(entry.message.id);
+    const continued = yieldState?.continued === true;
+    const active =
+      !continued &&
+      forkDisruptionState.openYieldMessageId === entry.message.id &&
+      (entry.optimistic === true ||
+        entry.projectedItem?.item.status === "pending" ||
+        entry.projectedItem?.item.status === "running" ||
+        (input.isWorking && unsettledRunId !== null && entry.message.runId === unsettledRunId));
+    return {
+      kind: "yield",
+      continued,
+      active,
+      ...(yieldState?.continueMessageId === undefined
+        ? {}
+        : { continueMessageId: yieldState.continueMessageId }),
+      ...(yieldState?.continueCreatedAt === undefined
+        ? {}
+        : { continueCreatedAt: yieldState.continueCreatedAt }),
+    };
+  };
   const isPendingSteer = (
     entry: TimelineEntry,
   ): entry is Extract<TimelineEntry, { kind: "message" }> =>
@@ -2825,6 +2868,11 @@ export function deriveMessagesTimelineRows(
       continue;
     }
 
+    if (forkDisruptionState.absorbedContinueMessageIds.has(timelineEntry.message.id)) {
+      continue;
+    }
+
+    const forkDisruption = resolveForkDisruptionRowState(timelineEntry);
     const assistantResponseStillInProgress =
       timelineEntry.message.role === "assistant" &&
       runIdIsActiveResponse(timelineEntry.message.runId);
@@ -2842,6 +2890,7 @@ export function deriveMessagesTimelineRows(
       ...(timelineEntry.projectedItem === undefined
         ? {}
         : { projectedItem: timelineEntry.projectedItem }),
+      ...(forkDisruption === undefined ? {} : { forkDisruption }),
       showAssistantMeta,
       suppressEmptyResponse:
         timelineEntry.message.role === "assistant" &&
@@ -2850,7 +2899,7 @@ export function deriveMessagesTimelineRows(
       showAssistantCopyButton: showAssistantMeta,
       assistantCopyStreaming: timelineEntry.message.streaming || assistantResponseStillInProgress,
       revertTurnCount:
-        timelineEntry.message.role === "user"
+        timelineEntry.message.role === "user" && forkDisruption === undefined
           ? revertTurnCountByUserMessageId.get(timelineEntry.message.id)
           : undefined,
     });
@@ -2880,7 +2929,7 @@ export function deriveMessagesTimelineRows(
       embedded: setupHandedOff,
     } as const;
     const userRows = nextRows.flatMap((row, index) =>
-      row.kind === "message" && row.message.role === "user"
+      row.kind === "message" && row.message.role === "user" && row.forkDisruption === undefined
         ? [{ index, sentAt: row.createdAt }]
         : [],
     );
@@ -2971,12 +3020,20 @@ export function deriveMessagesTimelineRows(
   }
 
   for (const steer of pendingSteers) {
+    if (forkDisruptionState.absorbedContinueMessageIds.has(steer.message.id)) {
+      continue;
+    }
+    const forkDisruption = resolveForkDisruptionRowState(steer);
     nextRows.push({
       ...steer,
+      ...(forkDisruption === undefined ? {} : { forkDisruption }),
       showAssistantMeta: false,
       showAssistantCopyButton: false,
       assistantCopyStreaming: false,
-      revertTurnCount: revertTurnCountByUserMessageId.get(steer.message.id),
+      revertTurnCount:
+        forkDisruption === undefined
+          ? revertTurnCountByUserMessageId.get(steer.message.id)
+          : undefined,
     });
   }
   const result = attachTrailingToolGroupsToAssistant(
@@ -3497,7 +3554,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.revertTurnCount === bm.revertTurnCount &&
         a.groupedWithNext === bm.groupedWithNext &&
         a.groupedWithPrevious === bm.groupedWithPrevious &&
-        a.continuesSteer === bm.continuesSteer
+        a.continuesSteer === bm.continuesSteer &&
+        shallow(a.forkDisruption, bm.forkDisruption)
       );
     }
   }

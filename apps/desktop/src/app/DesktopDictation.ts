@@ -1,5 +1,8 @@
 import { Consumer } from "@dictation-api/client";
-import type { DesktopDictationContext } from "@t3tools/contracts";
+import type {
+  DesktopDictationContext,
+  DesktopDictationLiveTranscriptEdit,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
@@ -14,6 +17,7 @@ const claimChannel = "dictation:claim";
 const acceptChannel = "dictation:accept";
 const declineChannel = "dictation:decline";
 const contextChannel = "dictation:context";
+const liveTranscriptEditChannel = "dictation:live_transcript_edit";
 const endChannel = "dictation:end";
 const moveChannel = "dictation:move";
 const ackChannel = "dictation:ack";
@@ -37,6 +41,22 @@ function encodeApplicationIconPng(pngPath: string | null): string | null {
 function isValidContextInput(value: unknown): value is DesktopDictationContext | null | undefined {
   return (
     value === undefined || value === null || (typeof value === "object" && !Array.isArray(value))
+  );
+}
+
+function isValidLiveTranscriptEditInput(
+  value: unknown,
+): value is DesktopDictationLiveTranscriptEdit {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    "edit_revision" in value &&
+    typeof value.edit_revision === "number" &&
+    "base_revision" in value &&
+    typeof value.base_revision === "number" &&
+    "text" in value &&
+    typeof value.text === "string"
   );
 }
 
@@ -126,6 +146,13 @@ function connectDictation(
     await controller.updateContext(event.sender.id, session, context ?? null);
   });
 
+  ipcMain.handle(liveTranscriptEditChannel, async (event, session: unknown, edit: unknown) => {
+    if (typeof session !== "string" || !isValidLiveTranscriptEditInput(edit)) {
+      throw new Error("Invalid dictation live transcript edit");
+    }
+    await controller.liveTranscriptEdit(event.sender.id, session, edit);
+  });
+
   ipcMain.handle(endChannel, async (event, session: unknown) => {
     if (typeof session !== "string") throw new Error("Invalid dictation end request");
     return controller.end(event.sender.id, session);
@@ -180,6 +207,7 @@ function connectDictation(
       ipcMain.removeHandler(acceptChannel);
       ipcMain.removeHandler(declineChannel);
       ipcMain.removeHandler(contextChannel);
+      ipcMain.removeHandler(liveTranscriptEditChannel);
       ipcMain.removeHandler(endChannel);
       ipcMain.removeHandler(moveChannel);
       ipcMain.removeHandler(ackChannel);

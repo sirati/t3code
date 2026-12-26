@@ -1,7 +1,9 @@
 import type {
+  DesktopDictationBridge,
   DesktopDictationContext,
   DesktopDictationEndReply,
   DesktopDictationLiveTranscript,
+  DesktopDictationLiveTranscriptEdit,
   DesktopDictationSessionSnapshot,
   DesktopDictationSessionStatus,
   DesktopDictationVisualizationFrame,
@@ -19,6 +21,7 @@ import {
 } from "./dictationState";
 
 export const CONTEXT_DEBOUNCE_MS = 300;
+export const LIVE_EDIT_DEBOUNCE_MS = 150;
 const END_REJECTED_NOTICE_MS = 3000;
 
 export type DictationTargetDisposeReason =
@@ -28,13 +31,23 @@ export type DictationTargetDisposeReason =
   | "timeout"
   | "teardown";
 
+export type DictationLiveTranscriptUserEdit = DesktopDictationLiveTranscriptEdit;
+
+export type DictationLiveTranscriptUpdate = DesktopDictationLiveTranscript;
+
+export interface DictationApplyOptions {
+  readonly acked_edit_revision?: number | null;
+}
+
 export interface DictationTarget {
-  apply(text: string, submit: boolean): boolean;
+  apply(text: string, submit: boolean, options?: DictationApplyOptions): boolean;
   dispose(reason?: DictationTargetDisposeReason): void;
   failureReason?(): string | null;
   readContext?(): DesktopDictationContext | null;
   subscribeContext?(onChange: () => void): () => void;
-  setLivePreview?(preview: DesktopDictationLiveTranscript | null): void;
+  setLivePreview?(preview: DictationLiveTranscriptUpdate | null): void;
+  initLiveEditRevision?(lastEditRevision: number): void;
+  subscribeLiveTranscriptEdit?(onEdit: (edit: DictationLiveTranscriptUserEdit) => void): () => void;
   readonly rendersLivePreviewInline?: boolean;
 }
 
@@ -172,9 +185,15 @@ interface Session {
   status: DesktopDictationSessionStatus;
   statusUpdatedAt: number;
   liveTranscript: DesktopDictationLiveTranscript | null;
+  lastEditRevision: number;
   lastSentContextJson: string | null;
+  contextTarget: DictationTarget | null;
   contextUnsubscribe: (() => void) | null;
   contextDebounceTimer: ReturnType<typeof setTimeout> | null;
+  liveEditTarget: DictationTarget | null;
+  liveEditUnsubscribe: (() => void) | null;
+  liveEditDebounceTimer: ReturnType<typeof setTimeout> | null;
+  pendingLiveEdit: DesktopDictationLiveTranscriptEdit | null;
   endReason: DictationTargetDisposeReason;
   previousEndReason: DictationTargetDisposeReason;
 }
@@ -188,6 +207,20 @@ function stopContextSync(entry: Session) {
     entry.contextUnsubscribe();
     entry.contextUnsubscribe = null;
   }
+  entry.contextTarget = null;
+}
+
+function stopLiveEditSync(entry: Session) {
+  if (entry.liveEditDebounceTimer !== null) {
+    clearTimeout(entry.liveEditDebounceTimer);
+    entry.liveEditDebounceTimer = null;
+  }
+  entry.pendingLiveEdit = null;
+  if (entry.liveEditUnsubscribe) {
+    entry.liveEditUnsubscribe();
+    entry.liveEditUnsubscribe = null;
+  }
+  entry.liveEditTarget = null;
 }
 
 function clearEndRejectedNotice(entry: Session) {
@@ -204,6 +237,7 @@ function releaseTargets(
   previousReason: DictationTargetDisposeReason = targetReason,
 ) {
   stopContextSync(entry);
+  stopLiveEditSync(entry);
   clearEndRejectedNotice(entry);
   const target = entry.target;
   const previous = entry.previous;
@@ -251,8 +285,20 @@ function toSessionView(entry: Session): DictationSessionView {
 }
 
 export function startDictationTargets() {
-  const bridge = window.desktopBridge?.dictation;
+  const bridge: DesktopDictationBridge | undefined = window.desktopBridge?.dictation;
   if (!bridge) return () => {};
+
+  const canSendContextForSession = (features: readonly string[]) =>
+    dictationState.getState().consumerFeatures.includes("context") || features.includes("context");
+
+  const canSendLiveEditForSession = (features: readonly string[]) =>
+    dictationState.getState().consumerFeatures.includes("live_transcript_edit") ||
+    features.includes("live_transcript_edit");
+
+  const shouldReadInitialContext = () => {
+    const state = dictationState.getState();
+    return !state.connected || state.consumerFeatures.includes("context");
+  };
 
   const publish = () =>
     dictationState.setState((state) => {
@@ -271,15 +317,19 @@ export function startDictationTargets() {
     });
 
   const publishVisualization = (session: string, frame: DesktopDictationVisualizationFrame) =>
-    dictationState.setState((state) => ({
-      visualization: {
-        ...state.visualization,
-        [session]: {
-          level: frame.level,
-          bands: frame.bands ? [...frame.bands] : null,
+    dictationState.setState((state) => {
+      const previous = state.visualization[session];
+      return {
+        visualization: {
+          ...state.visualization,
+          [session]: {
+            level: frame.level,
+            bands: frame.bands ? [...frame.bands] : null,
+            sampleSeq: (previous?.sampleSeq ?? 0) + 1,
+          },
         },
-      },
-    }));
+      };
+    });
 
   const deliveryWaiters = new Map<string, Set<(outcome: DictationDeliveryOutcome) => void>>();
   const resolveDeliveryWaiters = (session: string, outcome: DictationDeliveryOutcome) => {
@@ -334,25 +384,36 @@ export function startDictationTargets() {
     status: defaultStatus("capturing"),
     statusUpdatedAt: Date.now(),
     liveTranscript: null,
+    lastEditRevision: 0,
     lastSentContextJson: null,
+    contextTarget: null,
     contextUnsubscribe: null,
     contextDebounceTimer: null,
+    liveEditTarget: null,
+    liveEditUnsubscribe: null,
+    liveEditDebounceTimer: null,
+    pendingLiveEdit: null,
     endReason: "cancelled",
     previousEndReason: "cancelled",
   });
 
   const syncContextSubscription = (entry: Session) => {
-    stopContextSync(entry);
-    if (
-      !entry.owned ||
-      !entry.target ||
-      !entry.target.subscribeContext ||
-      !entry.features.includes("context") ||
-      (entry.phase !== "capturing" && entry.phase !== "processing")
-    ) {
+    const shouldSubscribe =
+      entry.owned &&
+      entry.target !== null &&
+      Boolean(entry.target.subscribeContext) &&
+      canSendContextForSession(entry.features) &&
+      (entry.phase === "capturing" || entry.phase === "processing");
+    if (!shouldSubscribe) {
+      stopContextSync(entry);
       return;
     }
-    entry.contextUnsubscribe = entry.target.subscribeContext(() => {
+    if (entry.contextUnsubscribe && entry.contextTarget === entry.target) {
+      return;
+    }
+    stopContextSync(entry);
+    entry.contextTarget = entry.target;
+    entry.contextUnsubscribe = entry.target!.subscribeContext!(() => {
       if (entry.contextDebounceTimer !== null) {
         clearTimeout(entry.contextDebounceTimer);
       }
@@ -375,9 +436,68 @@ export function startDictationTargets() {
     });
   };
 
+  const flushPendingLiveEdit = async (entry: Session): Promise<void> => {
+    if (entry.liveEditDebounceTimer !== null) {
+      clearTimeout(entry.liveEditDebounceTimer);
+      entry.liveEditDebounceTimer = null;
+    }
+    const pending = entry.pendingLiveEdit;
+    entry.pendingLiveEdit = null;
+    if (
+      !pending ||
+      sessions.get(entry.session) !== entry ||
+      !entry.owned ||
+      !canSendLiveEditForSession(entry.features) ||
+      (entry.phase !== "capturing" && entry.phase !== "processing")
+    ) {
+      return;
+    }
+    try {
+      await bridge.liveTranscriptEdit(entry.session, pending);
+    } catch {
+      // Best-effort live edit sync; late edits may race with session end/delivery.
+    }
+  };
+
+  const syncLiveEditSubscription = (entry: Session) => {
+    const shouldSubscribe =
+      entry.owned &&
+      entry.target !== null &&
+      Boolean(entry.target.subscribeLiveTranscriptEdit) &&
+      canSendLiveEditForSession(entry.features) &&
+      (entry.phase === "capturing" || entry.phase === "processing");
+    if (!shouldSubscribe) {
+      stopLiveEditSync(entry);
+      return;
+    }
+    if (entry.liveEditUnsubscribe && entry.liveEditTarget === entry.target) {
+      return;
+    }
+    stopLiveEditSync(entry);
+    entry.liveEditTarget = entry.target;
+    entry.liveEditUnsubscribe = entry.target!.subscribeLiveTranscriptEdit!((edit) => {
+      if (edit.edit_revision > entry.lastEditRevision) {
+        entry.lastEditRevision = edit.edit_revision;
+      }
+      entry.pendingLiveEdit = edit;
+      if (entry.liveEditDebounceTimer !== null) {
+        clearTimeout(entry.liveEditDebounceTimer);
+      }
+      entry.liveEditDebounceTimer = setTimeout(() => {
+        entry.liveEditDebounceTimer = null;
+        void flushPendingLiveEdit(entry);
+      }, LIVE_EDIT_DEBOUNCE_MS);
+    });
+  };
+
+  const syncTargetSubscriptions = (entry: Session) => {
+    syncContextSubscription(entry);
+    syncLiveEditSubscription(entry);
+  };
+
   const applyLiveTranscript = (
     entry: Session,
-    transcript: DesktopDictationLiveTranscript | null,
+    transcript: DictationLiveTranscriptUpdate | null,
   ) => {
     if (transcript === null) {
       entry.liveTranscript = null;
@@ -404,10 +524,18 @@ export function startDictationTargets() {
     entry.phase = snapshot.status.phase === "processing" ? "processing" : "capturing";
     entry.canMove = entry.phase === "capturing";
     entry.lastSentContextJson = JSON.stringify(sentContext);
+    if (
+      typeof snapshot.last_edit_revision === "number" &&
+      Number.isSafeInteger(snapshot.last_edit_revision) &&
+      snapshot.last_edit_revision >= 0
+    ) {
+      entry.lastEditRevision = Math.max(entry.lastEditRevision, snapshot.last_edit_revision);
+      entry.target?.initLiveEditRevision?.(entry.lastEditRevision);
+    }
     if (snapshot.latest_transcript) {
       applyLiveTranscript(entry, snapshot.latest_transcript);
     }
-    syncContextSubscription(entry);
+    syncTargetSubscriptions(entry);
   };
 
   const commitMove = async (
@@ -418,7 +546,7 @@ export function startDictationTargets() {
     try {
       const revision = await bridge.move(
         session,
-        entry.features.includes("context") ? contextForMove : undefined,
+        canSendContextForSession(entry.features) ? contextForMove : undefined,
       );
       if (sessions.get(session) !== entry || !entry.moving) return false;
       if (entry.revision <= revision) {
@@ -435,10 +563,13 @@ export function startDictationTargets() {
       entry.moving = false;
       entry.moveRevision = null;
       entry.lastSentContextJson = JSON.stringify(contextForMove);
+      if (entry.lastEditRevision > 0) {
+        entry.target?.initLiveEditRevision?.(entry.lastEditRevision);
+      }
       if (entry.liveTranscript && entry.target) {
         entry.target.setLivePreview?.(entry.liveTranscript);
       }
-      syncContextSubscription(entry);
+      syncTargetSubscriptions(entry);
       publish();
       return entry.owned;
     } catch (error) {
@@ -459,7 +590,7 @@ export function startDictationTargets() {
       if (entry.liveTranscript && entry.target) {
         entry.target.setLivePreview?.(entry.liveTranscript);
       }
-      syncContextSubscription(entry);
+      syncTargetSubscriptions(entry);
       publish();
       console.error("Could not move dictation", { session, error });
       void getMessages().then((m) =>
@@ -480,7 +611,7 @@ export function startDictationTargets() {
     if (!targetEl) return false;
     const target = captureDictationElement(targetEl);
     if (!target) return false;
-    const context = target.readContext?.() ?? null;
+    const context = shouldReadInitialContext() ? (target.readContext?.() ?? null) : null;
     try {
       const result = await bridge.start(context);
       if (!result.ok) {
@@ -524,7 +655,7 @@ export function startDictationTargets() {
     // RFC §6.3: capture local insertion target BEFORE sending claim.
     const target = captureDictationElement(element);
     if (!target) return false;
-    const context = target.readContext?.() ?? null;
+    const context = shouldReadInitialContext() ? (target.readContext?.() ?? null) : null;
     dictationState.setState({ claiming: true });
     try {
       const result = await bridge.claim(context);
@@ -574,13 +705,17 @@ export function startDictationTargets() {
     if (!entry || !entry.canMove || entry.moving) return Promise.resolve(false);
     const target = captureDictationElement(element);
     if (!target) return Promise.resolve(false);
-    const context = target.readContext?.() ?? null;
+    const context = canSendContextForSession(entry.features)
+      ? (target.readContext?.() ?? null)
+      : null;
     stopContextSync(entry);
+    stopLiveEditSync(entry);
     entry.previous = entry.target;
     entry.previousId = entry.targetId;
     entry.previous?.setLivePreview?.(null);
     entry.target = target;
     entry.targetId = dictationTargetId(element);
+    if (entry.lastEditRevision > 0) target.initLiveEditRevision?.(entry.lastEditRevision);
     if (entry.liveTranscript) target.setLivePreview?.(entry.liveTranscript);
     entry.moving = true;
     entry.moveRevision = entry.revision;
@@ -600,6 +735,14 @@ export function startDictationTargets() {
     entry.ending = true;
     publish();
     try {
+      await flushPendingLiveEdit(entry);
+      if (sessions.get(session) !== entry || entry.phase !== "capturing") {
+        if (sessions.get(session) === entry) {
+          entry.ending = false;
+          publish();
+        }
+        return { accepted: false, code: "invalid_state" };
+      }
       const reply = await bridge.end(session);
       if (sessions.get(session) !== entry) return reply;
       entry.ending = false;
@@ -675,6 +818,9 @@ export function startDictationTargets() {
         connected: event.connected,
         consumerFeatures: [...event.features],
       });
+      for (const [, entry] of sessions) {
+        syncTargetSubscriptions(entry);
+      }
       return;
     }
 
@@ -713,7 +859,9 @@ export function startDictationTargets() {
         void bridge.decline(event.session).catch(() => {});
         return;
       }
-      const context = event.features.includes("context") ? (target.readContext?.() ?? null) : null;
+      const context = canSendContextForSession(event.features)
+        ? (target.readContext?.() ?? null)
+        : null;
       const entry = createEntry(event.session, event.provider, event.features);
       entry.target = target;
       entry.targetId = dictationTargetId(focused);
@@ -766,6 +914,14 @@ export function startDictationTargets() {
         entry.ending = false;
         clearEndRejectedNotice(entry);
       }
+      if (
+        typeof event.lastEditRevision === "number" &&
+        Number.isSafeInteger(event.lastEditRevision) &&
+        event.lastEditRevision >= 0
+      ) {
+        entry.lastEditRevision = Math.max(entry.lastEditRevision, event.lastEditRevision);
+        entry.target?.initLiveEditRevision?.(entry.lastEditRevision);
+      }
       if (event.latestTranscript) {
         applyLiveTranscript(entry, event.latestTranscript);
       }
@@ -794,7 +950,7 @@ export function startDictationTargets() {
           entry.target.setLivePreview?.(entry.liveTranscript);
         }
       }
-      syncContextSubscription(entry);
+      syncTargetSubscriptions(entry);
       publish();
       return;
     }
@@ -837,9 +993,18 @@ export function startDictationTargets() {
       try {
         if (entry) {
           stopContextSync(entry);
-          applyLiveTranscript(entry, null);
+          stopLiveEditSync(entry);
+          // Clear session-level liveTranscript without calling target.setLivePreview(null) first so
+          // inline editable targets can merge local live edits and commit in one atomic transaction.
+          entry.liveTranscript = null;
         }
-        applied = entry?.target?.apply(event.transcript.text, event.transcript.submit) ?? false;
+        const ackedEditRevision = event.transcript.acked_edit_revision;
+        applied =
+          ackedEditRevision !== undefined
+            ? (entry?.target?.apply(event.transcript.text, event.transcript.submit, {
+                acked_edit_revision: ackedEditRevision,
+              }) ?? false)
+            : (entry?.target?.apply(event.transcript.text, event.transcript.submit) ?? false);
         if (!applied) {
           error = !entry
             ? "The renderer no longer has this dictation session."

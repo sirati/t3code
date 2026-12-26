@@ -48,7 +48,7 @@ export function MicrophoneTest({
   const [phase, setPhase] = useState<"idle" | "starting" | "recording" | "ready">("idle");
   const [recording, setRecording] = useState<{ url: string; duration: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [level, setLevel] = useState(0);
+  const [levelSample, setLevelSample] = useState({ level: 0, seq: 0 });
   const [elapsed, setElapsed] = useState(0);
   const capture = useRef<Capture | null>(null);
   const recordingUrl = useRef<string | null>(null);
@@ -84,7 +84,7 @@ export function MicrophoneTest({
     releaseCapture();
     discard();
     setError(null);
-    setLevel(0);
+    setLevelSample({ level: 0, seq: 0 });
     setElapsed(0);
     setPhase("starting");
     if (
@@ -120,7 +120,7 @@ export function MicrophoneTest({
         const duration =
           current.startedAt === undefined ? 0 : (performance.now() - current.startedAt) / 1_000;
         releaseCapture();
-        setLevel(0);
+        setLevelSample({ level: 0, seq: 0 });
         if (!blob.size) {
           if (!current.disconnected) {
             setError(gt`No audio was recorded. Try again.`);
@@ -135,7 +135,7 @@ export function MicrophoneTest({
       const onRecordingError = () => {
         if (capture.current !== current) return;
         releaseCapture();
-        setLevel(0);
+        setLevelSample({ level: 0, seq: 0 });
         setError(gt`Could not record microphone audio. Try again.`);
         setPhase("idle");
       };
@@ -162,7 +162,9 @@ export function MicrophoneTest({
       });
       current.worklet = worklet;
       worklet.port.onmessage = ({ data }: MessageEvent<number | "stopped">) => {
-        if (capture.current === current && typeof data === "number") setLevel(data);
+        if (capture.current === current && typeof data === "number") {
+          setLevelSample((previous) => ({ level: data, seq: previous.seq + 1 }));
+        }
       };
       worklet.onprocessorerror = onRecordingError;
       context.createMediaStreamSource(stream).connect(worklet);
@@ -235,7 +237,7 @@ export function MicrophoneTest({
     <>
       <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-destructive" />
       <div className="flex w-24 min-w-0">
-        <VoiceWaveform level={level} />
+        <VoiceWaveform level={levelSample.level} sampleSeq={levelSample.seq} />
       </div>
       <span
         className="ms-auto shrink-0 text-xs tabular-nums text-muted-foreground"
@@ -247,7 +249,7 @@ export function MicrophoneTest({
         aria-label={gt`Microphone input level`}
         min={0}
         max={1}
-        value={level}
+        value={levelSample.level}
         className="sr-only"
       />
     </>

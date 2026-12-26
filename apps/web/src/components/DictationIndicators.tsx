@@ -140,14 +140,15 @@ function SessionBands({ bands }: { readonly bands: readonly number[] }) {
       className="flex h-4 min-w-0 flex-1 items-center justify-end gap-0.5 overflow-hidden"
     >
       {visible.map((value, index) => {
-        const clamped = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+        const raw = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+        const clamped = raw < 0.02 ? 0 : raw;
         const scale = prefersReducedMotion ? 0.4 : Math.max(BAND_REST_SCALE, clamped);
         return (
           <span
             key={BAND_BAR_IDS[index]}
             className="h-full w-0.5 shrink-0 origin-center rounded-full bg-foreground transition-[transform,opacity] duration-100 ease-out motion-reduce:transition-none"
             style={{
-              opacity: 0.3 + clamped * 0.55,
+              opacity: prefersReducedMotion ? 0.35 : 0.3 + clamped * 0.55,
               transform: `scaleY(${scale})`,
             }}
           />
@@ -166,7 +167,10 @@ function SessionVisualization({ session, enabled }: { session: string; enabled: 
   }
   return (
     <div data-dictation-visualization="level" className="flex min-w-0 flex-1 items-center">
-      <VoiceWaveform level={enabled ? (frame?.level ?? 0) : 0} />
+      <VoiceWaveform
+        level={enabled ? (frame?.level ?? 0) : 0}
+        sampleSeq={enabled ? (frame?.sampleSeq ?? 0) : 0}
+      />
     </div>
   );
 }
@@ -177,7 +181,9 @@ function isIndicatorNode(node: Node): boolean {
     (node.matches("[data-dictation-indicators]") ||
       node.closest("[data-dictation-indicators]") !== null ||
       node.matches("[data-dictation-live-preview-banner]") ||
-      node.closest("[data-dictation-live-preview-banner]") !== null)
+      node.closest("[data-dictation-live-preview-banner]") !== null ||
+      node.matches("[data-dictation-anchor]") ||
+      node.closest("[data-dictation-anchor]") !== null)
   );
 }
 
@@ -185,7 +191,8 @@ function isOwnDictationMutation(record: MutationRecord): boolean {
   if (
     record.target instanceof Element &&
     (record.target.closest("[data-dictation-indicators]") ||
-      record.target.closest("[data-dictation-live-preview-banner]"))
+      record.target.closest("[data-dictation-live-preview-banner]") ||
+      record.target.closest("[data-dictation-anchor]"))
   ) {
     return true;
   }

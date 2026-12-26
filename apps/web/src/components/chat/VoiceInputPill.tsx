@@ -5,24 +5,71 @@ import { cn } from "~/lib/utils";
 const WAVEFORM_BAR_COUNT = 24;
 const WAVEFORM_BAR_IDS = Array.from({ length: WAVEFORM_BAR_COUNT }, (_, index) => String(index));
 const WAVEFORM_REST_SCALE = 0.2;
+const WAVEFORM_NOISE_FLOOR = 0.02;
 
-export const VoiceWaveform = memo(function VoiceWaveform(props: { level: number }) {
+export const VoiceWaveform = memo(function VoiceWaveform(props: {
+  level: number;
+  sampleSeq?: number;
+}) {
   const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const barsRef = useRef<Array<HTMLSpanElement | null>>([]);
   const levelsRef = useRef(Array<number>(WAVEFORM_BAR_COUNT).fill(0));
+  const settledAtRestRef = useRef(true);
+  const renderedReducedMotionRef = useRef<boolean | null>(null);
+  const lastSampleSeqRef = useRef<number | undefined>(undefined);
+  const lastLevelRef = useRef<number>(0);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- updates native waveform bar styles when microphone levels arrive
   useEffect(() => {
+    const seqChanged =
+      props.sampleSeq !== undefined && props.sampleSeq !== lastSampleSeqRef.current;
+    const levelChanged = props.level !== lastLevelRef.current;
+    lastSampleSeqRef.current = props.sampleSeq;
+    lastLevelRef.current = props.level;
+
+    if (prefersReducedMotion) {
+      if (renderedReducedMotionRef.current === true) return;
+      for (const bar of barsRef.current) {
+        if (!bar) continue;
+        bar.style.opacity = "0.35";
+        bar.style.transform = "scaleY(0.4)";
+      }
+      renderedReducedMotionRef.current = true;
+      return;
+    }
+
+    const clamped = Number.isFinite(props.level) ? Math.max(0, Math.min(1, props.level)) : 0;
+    const normalizedLevel = clamped < WAVEFORM_NOISE_FLOOR ? 0 : clamped;
+    const isInitialPaint = renderedReducedMotionRef.current === null;
+    const returningFromReducedMotion = renderedReducedMotionRef.current === true;
+
+    if (
+      normalizedLevel === 0 &&
+      settledAtRestRef.current &&
+      !isInitialPaint &&
+      !returningFromReducedMotion
+    ) {
+      return;
+    }
+
     const levels = levelsRef.current;
-    levels.copyWithin(0, 1);
-    levels[levels.length - 1] = props.level;
-    barsRef.current.forEach((bar, index) => {
-      if (!bar) return;
+    if (isInitialPaint || seqChanged || levelChanged) {
+      levels.copyWithin(0, 1);
+      levels[levels.length - 1] = normalizedLevel;
+    }
+
+    let allSilent = true;
+    for (let index = 0; index < levels.length; index += 1) {
       const level = levels[index] ?? 0;
+      if (level > 0) allSilent = false;
+      const bar = barsRef.current[index];
+      if (!bar) continue;
       bar.style.opacity = String(0.3 + level * 0.55);
-      bar.style.transform = `scaleY(${prefersReducedMotion ? 0.4 : Math.max(WAVEFORM_REST_SCALE, level)})`;
-    });
-  }, [prefersReducedMotion, props.level]);
+      bar.style.transform = `scaleY(${Math.max(WAVEFORM_REST_SCALE, level)})`;
+    }
+    settledAtRestRef.current = allSilent;
+    renderedReducedMotionRef.current = false;
+  }, [prefersReducedMotion, props.level, props.sampleSeq]);
 
   return (
     <div
@@ -35,8 +82,11 @@ export const VoiceWaveform = memo(function VoiceWaveform(props: { level: number 
           ref={(bar) => {
             barsRef.current[index] = bar;
           }}
-          className="h-full w-0.5 shrink-0 origin-center rounded-full bg-foreground opacity-35 transition-[transform,opacity] duration-100 ease-out motion-reduce:transition-none"
-          style={{ transform: `scaleY(${prefersReducedMotion ? 0.4 : WAVEFORM_REST_SCALE})` }}
+          className="h-full w-0.5 shrink-0 origin-center rounded-full bg-foreground transition-[transform,opacity] duration-100 ease-out motion-reduce:transition-none"
+          style={{
+            opacity: prefersReducedMotion ? 0.35 : 0.3,
+            transform: `scaleY(${prefersReducedMotion ? 0.4 : WAVEFORM_REST_SCALE})`,
+          }}
         />
       ))}
     </div>

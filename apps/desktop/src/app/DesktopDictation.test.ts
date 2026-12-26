@@ -3,6 +3,7 @@ import type {
   ConsumerEvent,
   DictationContext,
   EndReply,
+  LiveTranscriptEdit,
   SessionSnapshot,
 } from "@dictation-api/client";
 import type { DesktopDictationEvent } from "@t3tools/contracts";
@@ -69,6 +70,7 @@ class FakeConsumer implements DictationConsumerLike {
     latest_transcript: { revision: 3, stable: "hello ", tentative: "world" },
   }));
   contextMock = vi.fn(async (_session: string, _ctx: DictationContext | null) => {});
+  liveTranscriptEditMock = vi.fn(async (_session: string, _edit: LiveTranscriptEdit) => {});
   endMock = vi.fn(async (_session: string): Promise<EndReply> => ({ accepted: true }));
   ackMock = vi.fn(async (_session: string, _applied: boolean, _message?: string | null) => {});
   cancelMock = vi.fn(
@@ -100,6 +102,9 @@ class FakeConsumer implements DictationConsumerLike {
   }
   context(session: string, context: DictationContext | null) {
     return this.contextMock(session, context);
+  }
+  liveTranscriptEdit(session: string, edit: LiveTranscriptEdit) {
+    return this.liveTranscriptEditMock(session, edit);
   }
   end(session: string) {
     return this.endMock(session);
@@ -387,5 +392,177 @@ describe("DesktopDictationController (DDP 0.1)", () => {
       windowId: 1,
       event: { kind: "disconnected", code: "eof", message: "broker died" },
     });
+  });
+
+  it("negotiates live_transcript_edit, forwards validated edits and acked_edit_revision/last_edit_revision, and swallows late race errors gracefully", async () => {
+    expect(DDP_CONSUMER_FEATURES).toContain("live_transcript_edit");
+    const consumer = new FakeConsumer();
+    consumer.claimMock.mockResolvedValueOnce({
+      session: "s-rev2",
+      provider: "Capture ASR",
+      // Capture provider omits both live_transcript_edit and context; downstream processor uses them!
+      features: ["visualization", "live_transcript", "end_intent"],
+      status: { phase: "capturing", state: "ok", stalled: false },
+      latest_transcript: {
+        revision: 2,
+        stable: "Draft ",
+        tentative: "text",
+        acked_edit_revision: 3,
+      },
+      last_edit_revision: 4,
+    });
+    const sent: Array<{ windowId: number; event: DesktopDictationEvent }> = [];
+    const errors: Array<{ session: string; error: string }> = [];
+    const controller = new DesktopDictationController({
+      application: { id: "t3-code", name: "T3 Code" },
+      connect: async () => consumer,
+      send: (windowId, event) => sent.push({ windowId, event }),
+      reportError: (session, error) => errors.push({ session, error }),
+      getFocusedWindowId: () => 1,
+      hasListener: () => true,
+    });
+
+    const runPromise = controller.runOnce();
+    await Promise.resolve();
+    controller.listen(1);
+
+    const structuredContext = {
+      field_kind: "comment",
+      language: "markdown",
+      location: "Citation comment",
+      title: "DDP Rev2 Thread",
+      summary: "Reviewing live transcript edits",
+      before_cursor: "Fix ",
+      selected: "",
+      after_cursor: "",
+      items: [
+        { kind: "conversation_turn", role: "user", text: "Let's check DDP Rev2." },
+        {
+          kind: "quoted_excerpt",
+          role: "assistant",
+          label: "Quoted passage being commented on",
+          text: "Broker stores latest_context",
+        },
+      ],
+      vocabulary: ["LiveTranscriptEdit", "DictationContext"],
+    } as const;
+
+    const claimed = await controller.claim(1, structuredContext);
+    expect(claimed.ok).toBe(true);
+    if (claimed.ok) {
+      expect(claimed.snapshot.last_edit_revision).toBe(4);
+    }
+    expect(consumer.claimMock).toHaveBeenCalledWith(structuredContext);
+    expect(sent.at(-1)?.event).toMatchObject({
+      kind: "active",
+      session: "s-rev2",
+      lastEditRevision: 4,
+      latestTranscript: { revision: 2, acked_edit_revision: 3 },
+    });
+
+    // Asymmetric context updates and move push context even when session.features omits "context".
+    await controller.updateContext(1, "s-rev2", {
+      field_kind: "prompt",
+      title: "DDP Rev2 Thread",
+      before_cursor: "Updated ",
+    });
+    expect(consumer.contextMock).toHaveBeenCalledWith("s-rev2", {
+      field_kind: "prompt",
+      title: "DDP Rev2 Thread",
+      before_cursor: "Updated ",
+    });
+    controller.move(1, "s-rev2", { field_kind: "prompt", before_cursor: "Moved " });
+    expect(consumer.contextMock).toHaveBeenLastCalledWith("s-rev2", {
+      field_kind: "prompt",
+      before_cursor: "Moved ",
+    });
+
+    // Asymmetric liveTranscriptEdit forwards validated edits and ignores invalid inputs.
+    await controller.liveTranscriptEdit(1, "s-rev2", {
+      edit_revision: 0,
+      base_revision: 2,
+      text: "invalid rev",
+    });
+    await controller.liveTranscriptEdit(1, "s-rev2", {
+      edit_revision: 5,
+      base_revision: -1,
+      text: "invalid base",
+    });
+    expect(consumer.liveTranscriptEditMock).not.toHaveBeenCalled();
+
+    await controller.liveTranscriptEdit(1, "s-rev2", {
+      edit_revision: 5,
+      base_revision: 2,
+      text: "Draft RFC-Draft",
+    });
+    expect(consumer.liveTranscriptEditMock).toHaveBeenCalledWith("s-rev2", {
+      edit_revision: 5,
+      base_revision: 2,
+      text: "Draft RFC-Draft",
+    });
+
+    // Late edit racing with invalid_state / unknown_session / unsupported_feature does not throw or report error.
+    for (const code of ["invalid_state", "unknown_session", "unsupported_feature"] as const) {
+      consumer.liveTranscriptEditMock.mockRejectedValueOnce(makeApiError(code, "race"));
+      await expect(
+        controller.liveTranscriptEdit(1, "s-rev2", {
+          edit_revision: 6,
+          base_revision: 2,
+          text: "Late edit",
+        }),
+      ).resolves.toBeUndefined();
+    }
+    expect(errors).toEqual([]);
+
+    // Forward acked_edit_revision on live_transcript and final transcript events.
+    consumer.push({
+      event: "live_transcript",
+      session: "s-rev2",
+      transcript: {
+        revision: 3,
+        stable: "Draft RFC-Draft ",
+        tentative: "now",
+        acked_edit_revision: 5,
+      },
+    });
+    consumer.push({
+      event: "transcript",
+      session: "s-rev2",
+      transcript: {
+        text: "Draft RFC-Draft now.",
+        submit: false,
+        acked_edit_revision: 5,
+      },
+    });
+    await vi.waitFor(() => {
+      expect(sent).toContainEqual({
+        windowId: 1,
+        event: {
+          kind: "live_transcript",
+          session: "s-rev2",
+          transcript: {
+            revision: 3,
+            stable: "Draft RFC-Draft ",
+            tentative: "now",
+            acked_edit_revision: 5,
+          },
+        },
+      });
+      expect(sent).toContainEqual({
+        windowId: 1,
+        event: {
+          kind: "transcript",
+          session: "s-rev2",
+          transcript: {
+            text: "Draft RFC-Draft now.",
+            submit: false,
+            acked_edit_revision: 5,
+          },
+        },
+      });
+    });
+
+    controller.stop();
+    await runPromise;
   });
 });

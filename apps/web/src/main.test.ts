@@ -64,6 +64,7 @@ it("starts broker dictation target routing and mounts indicators inside AppRoot 
         accept: vi.fn(async () => ({ ok: false as const, code: "disconnected", message: "" })),
         decline: vi.fn(async () => {}),
         updateContext: vi.fn(async () => {}),
+        liveTranscriptEdit: vi.fn(async () => {}),
         end: vi.fn(async () => ({ accepted: false })),
         move: vi.fn(async () => 1),
         ack: vi.fn(async () => {}),

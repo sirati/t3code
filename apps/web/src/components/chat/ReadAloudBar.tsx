@@ -31,9 +31,17 @@ export function ReadAloudBar() {
   const settings = useClientSettings((value) => value.readAloud);
   const shown =
     state.status === "loading" || state.status === "playing" || state.status === "paused";
-  const [level, setLevel] = useState(0);
+  const [levelSample, setLevelSample] = useState({ level: 0, seq: 0 });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Follows the playing audio's loudness, which only the player reports.
-  useEffect(() => (shown ? readAloudController.subscribeLevel(setLevel) : undefined), [shown]);
+  useEffect(
+    () =>
+      shown
+        ? readAloudController.subscribeLevel((nextLevel) =>
+            setLevelSample((previous) => ({ level: nextLevel, seq: previous.seq + 1 })),
+          )
+        : undefined,
+    [shown],
+  );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Holds a document listener that pauses reading when a page video or audio starts.
   useEffect(() => {
     if (!shown) return;
@@ -84,7 +92,10 @@ export function ReadAloudBar() {
               </Badge>
             ) : null}
             <div className="flex w-12 items-center">
-              <VoiceWaveform level={paused ? 0 : level} />
+              <VoiceWaveform
+                level={paused ? 0 : levelSample.level}
+                sampleSeq={paused ? 0 : levelSample.seq}
+              />
             </div>
             {/* As wide as the widest speed, so picking one never moves the waveform. */}
             <div className="flex w-18 justify-end">

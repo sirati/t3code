@@ -71,7 +71,13 @@ import {
 import { EditorContent, useEditor } from "@tiptap/react";
 import type { CitationDictationTargetConfig } from "../lib/dictationCitation";
 import { dictationTargetIdForCitation } from "../lib/dictationState";
-import { ComposerDictationPreviewExtension, registerDictationTiptap } from "../lib/dictationTiptap";
+import {
+  ComposerDictationPreviewExtension,
+  preserveDictationLiveSpans,
+  registerDictationTiptap,
+  stripDictationLiveSpans,
+  type DictationTiptapContextMetaReader,
+} from "../lib/dictationTiptap";
 
 import {
   clampCollapsedComposerCursor,
@@ -224,6 +230,7 @@ export interface ComposerPromptEditorProps {
   /** The value is a question answer that temporarily replaces the draft. */
   answeringQuestion?: boolean;
   dictationDraftKey?: string;
+  readDictationContextMeta?: DictationTiptapContextMetaReader | undefined;
   captureDictationDraft?: () =>
     | {
         read(): string;
@@ -1545,6 +1552,7 @@ function ComposerPromptEditorTiptapInner(
   const lastKeydownRef = useRef({ code: "", shiftKey: false });
   const readCallbacks = useStableCallback(() => ({
     captureDictationDraft: props.captureDictationDraft,
+    readDictationContextMeta: props.readDictationContextMeta,
     skills,
     ariaLabel,
     onChange,
@@ -1623,9 +1631,11 @@ function ComposerPromptEditorTiptapInner(
   };
 
   const handleEditorChange = (updated: TiptapEditor, transaction: Transaction) => {
-    const map = serializeEditorDoc(updated.state.doc);
+    const stripped = stripDictationLiveSpans(updated.state);
+    const map = serializeEditorDoc(stripped.doc);
     const contextIds = literalText ? [] : [...map.contextIds];
-    const { from, to } = updated.state.selection;
+    const from = stripped.mapPos(updated.state.selection.from);
+    const to = stripped.mapPos(updated.state.selection.to);
     const fromFlat = pmToFlat(map, from);
     const toFlat = pmToFlat(map, to);
     const nextValue = map.value;
@@ -1639,7 +1649,11 @@ function ComposerPromptEditorTiptapInner(
     };
     const previousSelectionRange = selectionRangeRef.current;
     selectionRangeRef.current = nextSelectionRange;
-    setIsEmpty(nextValue.length === 0);
+    setIsEmpty(
+      stripped.hasLiveSpan
+        ? serializeEditorDoc(updated.state.doc).value.length === 0
+        : nextValue.length === 0,
+    );
     const previousSnapshot = snapshotRef.current;
     const snapshotChanged = !(
       previousSnapshot.value === nextValue &&
@@ -2358,10 +2372,15 @@ function ComposerPromptEditorTiptapInner(
       props.dictationDraftKey ?? draftKey,
       () => {
         const callbacks = readCallbacks();
+        const extra = callbacks.readDictationContextMeta?.();
         return {
-          fieldKind: "prompt",
-          location: callbacks.ariaLabel ?? null,
-          vocabulary: callbacks.skills.map((skill) => skill.name),
+          fieldKind: extra?.fieldKind ?? "prompt",
+          language: extra?.language,
+          location: extra?.location ?? callbacks.ariaLabel ?? null,
+          title: extra?.title,
+          summary: extra?.summary,
+          items: extra?.items,
+          vocabulary: extra?.vocabulary ?? callbacks.skills.map((skill) => skill.name),
         };
       },
     );
@@ -2377,8 +2396,10 @@ function ComposerPromptEditorTiptapInner(
   const readSnapshot = () => {
     const snapshot = snapshotRef.current;
     if (!editor) return snapshot;
-    const map = serializeEditorDoc(editor.state.doc);
-    const { from, to } = editor.state.selection;
+    const stripped = stripDictationLiveSpans(editor.state);
+    const map = serializeEditorDoc(stripped.doc);
+    const from = stripped.mapPos(editor.state.selection.from);
+    const to = stripped.mapPos(editor.state.selection.to);
     const fromFlat = pmToFlat(map, from);
     const expandedCursor = Math.max(0, Math.min(map.value.length, flatToMarkdown(map, fromFlat)));
     const next: typeof snapshot = {
@@ -2574,12 +2595,14 @@ function ComposerPromptEditorTiptapInner(
     } else if (previousSnapshot.value !== value) {
       saveCitationDraft(editor, previousSnapshot.value, draftKey);
       docRebuildGenerationRef.current += 1;
-      editor.commands.setContent(
-        buildDocJson(value, skillLabelFor, { styling: richText, literalText, isKnownModel }),
-        {
-          emitUpdate: false,
-        },
-      );
+      preserveDictationLiveSpans(editor, () => {
+        editor.commands.setContent(
+          buildDocJson(value, skillLabelFor, { styling: richText, literalText, isKnownModel }),
+          {
+            emitUpdate: false,
+          },
+        );
+      });
     }
     selectMarkdownOffset(editor, value, start, end);
     const map = serializeEditorDoc(editor.state.doc);

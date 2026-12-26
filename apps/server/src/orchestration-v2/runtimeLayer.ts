@@ -203,6 +203,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
       DelegateLaunches.layer,
       BackgroundCompactionService.layer,
       layerContextHandoffServiceProvided,
+      EffectOutbox.layer,
       layerEventSink,
       IdAllocator.layer,
       ProjectStore.layer,

@@ -3,7 +3,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import {
   CheckpointScopeId,
+  CommandId,
   ContextTransferId,
+  EventId,
   MessageId,
   NodeId,
   ProjectId,
@@ -15,6 +17,7 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
@@ -22,12 +25,16 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import { expect, vi } from "vite-plus/test";
 
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProviderTurnStartFixtures from "../../testkit/ProviderTurnStartFixtures.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -51,6 +58,7 @@ import * as DelegateLaunches from "./DelegateLaunches.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -81,11 +89,12 @@ const makeTurnStartTestLayer = (options: {
   }).pipe(Layer.provide(NodeServices.layer));
   const layerSettings = ServerSettings.layerTest();
   const layerIdAllocator = IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer));
+  const layerEffectOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
   const layerBaseStores = Layer.mergeAll(
     EventStore.layer,
     CommandReceiptStore.layer,
     ProjectStore.layer,
-    EffectOutbox.layer,
+    layerEffectOutbox,
     TurnItemPositionStore.layer,
     ThreadViewers.layer,
     ProjectionStore.layer,
@@ -200,60 +209,64 @@ const makeTurnStartTestLayer = (options: {
           ),
         );
 
-  return Layer.fresh(ProviderTurnStart.layer).pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        layerNode,
-        FileSystem.layerNoop({ exists: () => Effect.succeed(true) }),
-        layerConfig,
-        layerSettings,
-        layerIdAllocator,
-        layerDelegateLaunches,
-        ContextHandoffService.layer.pipe(Layer.provide(layerIdAllocator)),
-        ProviderTurnStartFixtures.layer,
-        layerProjectService,
-        layerWorktreeRestore,
-        TurnItemPositionStore.layer.pipe(Layer.provide(layerDatabase)),
-        layerProjectStore,
-        Layer.effect(
-          EventSink.EventSinkV2,
-          Effect.map(EventSink.EventSinkV2, (base) =>
-            EventSink.EventSinkV2.of({
-              ...base,
-              write: options.write,
+  return Layer.merge(
+    layerEffectOutbox,
+    Layer.fresh(ProviderTurnStart.layer).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerNode,
+          FileSystem.layerNoop({ exists: () => Effect.succeed(true) }),
+          layerConfig,
+          layerSettings,
+          layerIdAllocator,
+          layerDelegateLaunches,
+          ContextHandoffService.layer.pipe(Layer.provide(layerIdAllocator)),
+          ProviderTurnStartFixtures.layer,
+          layerProjectService,
+          layerWorktreeRestore,
+          TurnItemPositionStore.layer.pipe(Layer.provide(layerDatabase)),
+          layerEffectOutbox,
+          layerProjectStore,
+          Layer.effect(
+            EventSink.EventSinkV2,
+            Effect.map(EventSink.EventSinkV2, (base) =>
+              EventSink.EventSinkV2.of({
+                ...base,
+                write: options.write,
+              }),
+            ),
+          ).pipe(Layer.provide(layerRealEventSink)),
+          layerProjectionStore,
+          layerSessionManager,
+          layerProviderAuth,
+          Layer.succeed(
+            RunExecutionService.RunExecutionServiceV2,
+            RunExecutionService.RunExecutionServiceV2.of({
+              startRootRun: options.startRootRun,
+              forkBaseline: () => Effect.succeed(Effect.void),
             }),
           ),
-        ).pipe(Layer.provide(layerRealEventSink)),
-        layerProjectionStore,
-        layerSessionManager,
-        layerProviderAuth,
-        Layer.succeed(
-          RunExecutionService.RunExecutionServiceV2,
-          RunExecutionService.RunExecutionServiceV2.of({
-            startRootRun: options.startRootRun,
-            forkBaseline: () => Effect.succeed(Effect.void),
-          }),
+          Layer.succeed(
+            RuntimePolicy.RuntimePolicyV2,
+            RuntimePolicy.RuntimePolicyV2.of({
+              resolve: () =>
+                Effect.succeed(
+                  ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    cwd: "/tmp/reattach-project",
+                  }),
+                ),
+            }),
+          ),
+          layerSessionKeeper,
+          ...(options.cliproxyPinStore === undefined
+            ? []
+            : [Layer.succeed(CliproxyAccountPinStore, options.cliproxyPinStore)]),
+          ...(options.cliproxyLookup === undefined
+            ? []
+            : [Layer.succeed(CliproxySessionAffinityLookup, options.cliproxyLookup)]),
         ),
-        Layer.succeed(
-          RuntimePolicy.RuntimePolicyV2,
-          RuntimePolicy.RuntimePolicyV2.of({
-            resolve: () =>
-              Effect.succeed(
-                ProviderAdapter.ProviderAdapterRuntimePolicy.make({
-                  runtimeMode: "full-access",
-                  interactionMode: "default",
-                  cwd: "/tmp/reattach-project",
-                }),
-              ),
-          }),
-        ),
-        layerSessionKeeper,
-        ...(options.cliproxyPinStore === undefined
-          ? []
-          : [Layer.succeed(CliproxyAccountPinStore, options.cliproxyPinStore)]),
-        ...(options.cliproxyLookup === undefined
-          ? []
-          : [Layer.succeed(CliproxySessionAffinityLookup, options.cliproxyLookup)]),
       ),
     ),
   );
@@ -737,6 +750,611 @@ effectIt.effect(
         });
         expect(failedResult.failedThreadIds).toEqual([failedThreadId]);
         expect(releasedOrphanHold).toHaveBeenCalledOnce();
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+effectIt.effect(
+  "reattachKept re-enqueues provider-turn.start for an orphaned starting run without duplicating an already pending start",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-12-06T22:00:00.000Z");
+      const projectId = ProjectId.make("project-reattach-starting");
+      const orphanedThreadId = ThreadId.make("thread-reattach-orphaned-starting");
+      const pendingThreadId = ThreadId.make("thread-reattach-pending-starting");
+      const orphanedSessionId = ProviderSessionId.make("session-reattach-orphaned-starting");
+      const pendingSessionId = ProviderSessionId.make("session-reattach-pending-starting");
+      const orphanedProviderThreadId = ProviderThreadId.make("pthread-reattach-orphaned-starting");
+      const pendingProviderThreadId = ProviderThreadId.make("pthread-reattach-pending-starting");
+      const orphanedRunId = RunId.make("run-reattach-orphaned-starting");
+      const pendingRunId = RunId.make("run-reattach-pending-starting");
+      const instanceId = ProviderInstanceId.make("antigravity");
+      const driver = ProviderDriverKind.make("antigravity");
+
+      const makeStartingProjection = (
+        tid: ThreadId,
+        ptid: ProviderThreadId,
+        sid: ProviderSessionId,
+        runId: RunId,
+      ) =>
+        ({
+          thread: {
+            id: tid,
+            projectId,
+            title: "Starting",
+            branch: null,
+            worktreePath: null,
+            modelSelection: { instanceId, model: "gemini-3-pro" },
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            creationSource: "web" as const,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: tid },
+            createdAt: now,
+            updatedAt: now,
+          },
+          runs: [
+            {
+              id: runId,
+              threadId: tid,
+              ordinal: 6,
+              status: "starting" as const,
+              userMessageId: MessageId.make(`msg-${runId}`),
+              activeAttemptId: RunAttemptId.make(`attempt-${runId}`),
+              rootNodeId: NodeId.make(`node-${runId}`),
+              providerThreadId: ptid,
+              providerInstanceId: instanceId,
+              modelSelection: { instanceId, model: "gemini-3-pro" },
+              requestedAt: now,
+              startedAt: null,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+          attempts: [],
+          nodes: [],
+          providerThreads: [
+            {
+              id: ptid,
+              driver,
+              providerInstanceId: instanceId,
+              providerSessionId: sid,
+              appThreadId: tid,
+              ownerNodeId: null,
+              status: "idle" as const,
+              nativeThreadRef: { driver, nativeId: `native-${tid}`, strength: "strong" as const },
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          providerSessions: [{ id: sid, status: "ready" as const }],
+          providerTurns: [],
+          messages: [],
+          turnItems: [],
+          subagents: [],
+          runtimeRequests: [],
+          checkpoints: [],
+          contextHandoffs: [],
+        }) as unknown as OrchestrationV2ThreadProjection;
+
+      const projections = new Map<ThreadId, OrchestrationV2ThreadProjection>([
+        [
+          orphanedThreadId,
+          makeStartingProjection(
+            orphanedThreadId,
+            orphanedProviderThreadId,
+            orphanedSessionId,
+            orphanedRunId,
+          ),
+        ],
+        [
+          pendingThreadId,
+          makeStartingProjection(
+            pendingThreadId,
+            pendingProviderThreadId,
+            pendingSessionId,
+            pendingRunId,
+          ),
+        ],
+      ]);
+
+      const layer = makeTurnStartTestLayer({
+        name: "orphaned-starting",
+        getThreadRecords: (tid) => Effect.succeed(projections.get(tid)! as never),
+        write: () => Effect.succeed([]),
+        open: (openInput) =>
+          Effect.succeed({
+            driver,
+            providerSessionId: openInput.providerSessionId,
+            resumeThread: ({ providerThread }: { readonly providerThread: unknown }) =>
+              Effect.succeed(providerThread),
+          } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime),
+        startRootRun: () => Effect.void,
+        sessionKeeper: { releaseIdleReattach: () => undefined },
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+
+        // Seed a cancelled start effect for orphanedThreadId (simulating pre-fix shutdown drain).
+        yield* outbox.enqueue([
+          {
+            id: "effect:cancelled-orphaned-start",
+            commandId: CommandId.make("command:cancelled-orphaned-start"),
+            threadId: orphanedThreadId,
+            request: { type: "provider-turn.start", runId: orphanedRunId },
+          },
+        ]);
+        yield* outbox.cancelUnsettled({
+          threadId: orphanedThreadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "Cancelled on shutdown",
+        });
+
+        // Seed an already-pending start effect for pendingThreadId (preserved across restart).
+        yield* outbox.enqueue([
+          {
+            id: "effect:preserved-pending-start",
+            commandId: CommandId.make("command:preserved-pending-start"),
+            threadId: pendingThreadId,
+            request: { type: "provider-turn.start", runId: pendingRunId },
+          },
+        ]);
+
+        const orphanedResult = yield* service.reattachKept!({
+          providerSessionId: orphanedSessionId,
+          driver,
+          threadId: orphanedThreadId,
+          providerThreadId: orphanedProviderThreadId,
+          socket: "/tmp/orphaned.sock",
+          unit: null,
+          pending: [],
+          nativeTurnIds: [],
+          continueRun: false,
+        });
+        expect(orphanedResult.reattachedIdleThreadIds).toEqual([orphanedThreadId]);
+        expect(orphanedResult.failedThreadIds).toEqual([]);
+
+        const pendingResult = yield* service.reattachKept!({
+          providerSessionId: pendingSessionId,
+          driver,
+          threadId: pendingThreadId,
+          providerThreadId: pendingProviderThreadId,
+          socket: "/tmp/pending.sock",
+          unit: null,
+          pending: [],
+          nativeTurnIds: [],
+          continueRun: false,
+        });
+        expect(pendingResult.reattachedIdleThreadIds).toEqual([pendingThreadId]);
+        expect(pendingResult.failedThreadIds).toEqual([]);
+
+        const claimed: Array<EffectOutbox.OrchestrationEffectV2> = [];
+        while (true) {
+          const next = yield* outbox.claimNext({ workerId: "verify-worker", lane: "turns" });
+          if (Option.isNone(next)) break;
+          claimed.push(next.value);
+          yield* outbox.succeed({ effectId: next.value.id, workerId: "verify-worker" });
+        }
+
+        const orphanedStarts = claimed.filter((effect) => effect.threadId === orphanedThreadId);
+        expect(orphanedStarts).toHaveLength(1);
+        expect(orphanedStarts[0]?.request).toEqual({
+          type: "provider-turn.start",
+          runId: orphanedRunId,
+        });
+
+        const pendingStarts = claimed.filter((effect) => effect.threadId === pendingThreadId);
+        expect(pendingStarts).toHaveLength(1);
+        expect(pendingStarts[0]?.id).toBe("effect:preserved-pending-start");
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+effectIt.effect(
+  "reattachKept interrupts an orphaned running run on an idle kept session without cancelling live background work and starts the next queued run",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-12-06T22:00:00.000Z");
+      const projectId = ProjectId.make("project-reattach-orphaned-running");
+      const threadId = ThreadId.make("thread-reattach-orphaned-running");
+      const providerSessionId = ProviderSessionId.make("session-reattach-orphaned-running");
+      const providerTurnId = ProviderTurnId.make("pturn-reattach-orphaned-running");
+      const bgItemId = TurnItemId.make("item-bg-cmd-kept");
+      const subagentNodeId = NodeId.make("node-subagent-kept");
+      const subagentItemId = TurnItemId.make("item-subagent-kept");
+      const instanceId = ProviderInstanceId.make("codex");
+      const driver = ProviderDriverKind.make("codex");
+
+      const adapter = {
+        instanceId,
+        driver,
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: (openInput) =>
+          Effect.succeed({
+            instanceId,
+            driver,
+            providerSessionId: openInput.providerSessionId,
+            providerSession: {
+              id: openInput.providerSessionId,
+              driver,
+              providerInstanceId: instanceId,
+              status: "ready",
+              cwd: openInput.runtimePolicy.cwd ?? process.cwd(),
+              model: openInput.modelSelection.model,
+              capabilities: CodexProviderCapabilities,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+            events: Stream.never,
+            resumeThread: ({
+              providerThread,
+            }: {
+              readonly providerThread: OrchestrationV2ProviderThread;
+            }) => Effect.succeed(providerThread),
+            close: Effect.void,
+          } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime),
+      } as ProviderAdapter.ProviderAdapter["Service"];
+
+      const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
+      const layer = ProviderReplayHarness.layerWithRegistry(
+        { name: "reattach-orphaned-running" },
+        ProviderAdapterRegistry.layerFromAdapters([adapter]),
+        { databaseLayer: layerDatabase, runEffectWorker: false },
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:orphaned-running:create"),
+          threadId,
+          projectId,
+          title: "Kept running recovery",
+          modelSelection: { instanceId, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:orphaned-running:msg-1"),
+          threadId,
+          messageId: MessageId.make("msg-orphaned-1"),
+          text: "First turn",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const afterFirst = yield* projections.getThreadRecords(threadId, [
+          "runs",
+          "attempts",
+          "nodes",
+          "providerThreads",
+        ]);
+        const orphanedRun = afterFirst.runs[0]!;
+        const orphanedAttempt = afterFirst.attempts.find(
+          (candidate) => candidate.id === orphanedRun.activeAttemptId,
+        )!;
+        const orphanedRootNode = afterFirst.nodes.find(
+          (candidate) => candidate.id === orphanedRun.rootNodeId,
+        )!;
+        const providerThread = afterFirst.providerThreads.find(
+          (candidate) => candidate.id === orphanedRun.providerThreadId,
+        )!;
+
+        // Cancel the initial provider-turn.start and project the run as running with live kept background work.
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "Simulated process loss after turn started",
+        });
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("ev:orphaned-running:session"),
+              type: "provider-session.attached",
+              threadId,
+              driver,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: providerSessionId,
+                driver,
+                providerInstanceId: instanceId,
+                status: "running",
+                cwd: process.cwd(),
+                model: "gpt-5.4",
+                capabilities: CodexProviderCapabilities,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+            },
+            {
+              id: EventId.make("ev:orphaned-running:pthread"),
+              type: "provider-thread.updated",
+              threadId,
+              driver,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                ...providerThread,
+                providerSessionId,
+                status: "active",
+                nativeThreadRef: {
+                  driver,
+                  nativeId: "native-orphaned-running",
+                  strength: "strong",
+                },
+                pendingBackgroundTasks: [
+                  {
+                    taskId: "bg-shell-1",
+                    kind: "command",
+                    description: "long build",
+                  },
+                ],
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("ev:orphaned-running:run"),
+              type: "run.updated",
+              threadId,
+              runId: orphanedRun.id,
+              nodeId: orphanedRootNode.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...orphanedRun, status: "running", startedAt: now },
+            },
+            {
+              id: EventId.make("ev:orphaned-running:attempt"),
+              type: "run-attempt.updated",
+              threadId,
+              runId: orphanedRun.id,
+              nodeId: orphanedRootNode.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...orphanedAttempt, status: "running", startedAt: now },
+            },
+            {
+              id: EventId.make("ev:orphaned-running:node"),
+              type: "node.updated",
+              threadId,
+              runId: orphanedRun.id,
+              nodeId: orphanedRootNode.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: { ...orphanedRootNode, status: "running", startedAt: now },
+            },
+            {
+              id: EventId.make("ev:orphaned-running:pturn"),
+              type: "provider-turn.updated",
+              threadId,
+              runId: orphanedRun.id,
+              nodeId: orphanedRootNode.id,
+              driver,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: providerTurnId,
+                providerThreadId: providerThread.id,
+                nodeId: orphanedRootNode.id,
+                runAttemptId: orphanedAttempt.id,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+            {
+              id: EventId.make("ev:orphaned-running:bg-item"),
+              type: "turn-item.updated",
+              threadId,
+              runId: orphanedRun.id,
+              nodeId: orphanedRootNode.id,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: bgItemId,
+                threadId,
+                runId: orphanedRun.id,
+                nodeId: orphanedRootNode.id,
+                providerThreadId: providerThread.id,
+                providerTurnId,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 2,
+                type: "command_execution",
+                title: "long build",
+                input: "cargo build",
+                output: "",
+                completionWake: "always",
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("ev:orphaned-running:subagent"),
+              type: "subagent.updated",
+              threadId,
+              runId: orphanedRun.id,
+              nodeId: subagentNodeId,
+              driver,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: subagentNodeId,
+                threadId,
+                runId: orphanedRun.id,
+                parentNodeId: orphanedRootNode.id,
+                origin: "provider_native",
+                createdBy: "agent",
+                driver,
+                providerInstanceId: instanceId,
+                providerThreadId: providerThread.id,
+                childThreadId: null,
+                nativeTaskRef: { driver, nativeId: "native-subagent-1", strength: "strong" },
+                prompt: "Check logs",
+                title: "Background reviewer",
+                model: null,
+                status: "running",
+                result: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("ev:orphaned-running:subagent-item"),
+              type: "turn-item.updated",
+              threadId,
+              runId: orphanedRun.id,
+              nodeId: subagentNodeId,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: subagentItemId,
+                threadId,
+                runId: orphanedRun.id,
+                nodeId: subagentNodeId,
+                providerThreadId: providerThread.id,
+                providerTurnId,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 3,
+                type: "subagent",
+                subagentId: subagentNodeId,
+                origin: "provider_native",
+                driver,
+                providerInstanceId: instanceId,
+                childThreadId: null,
+                title: "Background reviewer",
+                prompt: "Check logs",
+                result: null,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+
+        // Queue a follow-up message behind the orphaned running run.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:orphaned-running:msg-2"),
+          threadId,
+          messageId: MessageId.make("msg-orphaned-2"),
+          text: "Follow-up turn",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const beforeReattach = yield* projections.getThreadRecords(threadId, ["runs"]);
+        const queuedRun = beforeReattach.runs.find((candidate) => candidate.status === "queued")!;
+        expect(queuedRun).toBeDefined();
+
+        const queuedRunStarted = yield* eventSink
+          .stream({ threadId, eventType: "run.updated" })
+          .pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "run.updated" &&
+                stored.event.payload.id === queuedRun.id &&
+                stored.event.payload.status === "starting",
+            ),
+            Stream.runHead,
+            Effect.forkChild,
+          );
+
+        const result = yield* service.reattachKept!({
+          providerSessionId,
+          driver,
+          threadId,
+          providerThreadId: providerThread.id,
+          socket: "/tmp/orphaned-running.sock",
+          unit: null,
+          pending: [],
+          nativeTurnIds: [],
+          continueRun: false,
+        });
+        expect(result.reattachedIdleThreadIds).toEqual([threadId]);
+        expect(result.failedThreadIds).toEqual([]);
+
+        // Wait for Orchestrator's run.updated reaction to promote the queued run to starting.
+        const promoted = yield* Fiber.join(queuedRunStarted);
+        expect(Option.isSome(promoted)).toBe(true);
+
+        const afterReattach = yield* projections.getThreadRecords(threadId, [
+          "runs",
+          "attempts",
+          "nodes",
+          "providerTurns",
+          "providerThreads",
+          "turnItems",
+          "subagents",
+        ]);
+        const recoveredRun = afterReattach.runs.find(
+          (candidate) => candidate.id === orphanedRun.id,
+        );
+        expect(recoveredRun?.status).toBe("interrupted");
+        expect(recoveredRun?.completedAt).not.toBeNull();
+        expect(
+          afterReattach.attempts.find((candidate) => candidate.id === orphanedAttempt.id)?.status,
+        ).toBe("interrupted");
+        expect(
+          afterReattach.nodes.find((candidate) => candidate.id === orphanedRootNode.id)?.status,
+        ).toBe("interrupted");
+        expect(
+          afterReattach.providerTurns.find((candidate) => candidate.id === providerTurnId)?.status,
+        ).toBe("interrupted");
+        // Live kept background items, native subagents, and background roster stay untouched.
+        expect(afterReattach.turnItems.find((candidate) => candidate.id === bgItemId)?.status).toBe(
+          "running",
+        );
+        expect(
+          afterReattach.subagents.find((candidate) => candidate.id === subagentNodeId)?.status,
+        ).toBe("running");
+        expect(
+          afterReattach.turnItems.find((candidate) => candidate.id === subagentItemId)?.status,
+        ).toBe("running");
+        expect(
+          afterReattach.providerThreads.find((candidate) => candidate.id === providerThread.id)
+            ?.pendingBackgroundTasks,
+        ).toHaveLength(1);
+        expect(afterReattach.runs.find((candidate) => candidate.id === queuedRun.id)?.status).toBe(
+          "starting",
+        );
+
+        const nextEffect = yield* outbox.claimNext({ workerId: "verify-worker", lane: "turns" });
+        expect(Option.isSome(nextEffect)).toBe(true);
+        if (Option.isSome(nextEffect)) {
+          expect(nextEffect.value.request).toEqual({
+            type: "provider-turn.start",
+            runId: queuedRun.id,
+          });
+        }
       }).pipe(Effect.provide(layer));
     }),
 );

@@ -10,6 +10,7 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Console from "effect/Console";
@@ -35,6 +36,7 @@ import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { flushCompileCache } from "./compileCache.ts";
 import * as Keybindings from "./keybindings.ts";
+import * as McpGateway from "./mcp/McpGateway.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
@@ -521,6 +523,11 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const sessionKeeper = Option.getOrUndefined(
     yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
   );
+  const mcpGateway = Option.getOrUndefined(yield* Effect.serviceOption(McpGateway.McpGateway));
+  const projectionStore = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+  );
+  const hostEnv = yield* HostProcess.Environment;
 
   const commandGate = yield* makeCommandGate;
   const httpListening = yield* Deferred.make<void>();
@@ -541,8 +548,19 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       if (reattachFiber !== null) {
         yield* Fiber.interrupt(reattachFiber).pipe(Effect.ignore);
       }
-      // Before anything stops or interrupts turns: busy sessions keep running in their keepers.
-      if (sessionKeeper !== undefined) yield* sessionKeeper.detachBusy;
+      // Before anything stops or interrupts turns: busy and live idle sessions keep running in their keepers.
+      if (sessionKeeper !== undefined) {
+        const keptThreads = yield* sessionKeeper.detachBusy;
+        if (mcpGateway?.detachForReload !== undefined) {
+          yield* mcpGateway.detachForReload(keptThreads).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to detach kept MCP gateway bindings for reload", {
+                cause: Cause.pretty(cause),
+              }),
+            ),
+          );
+        }
+      }
       const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
       if (workerFiber !== null) {
         yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
@@ -602,6 +620,29 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         ),
       ),
     );
+
+    if (mcpGateway?.hydrateKept !== undefined && mcpGateway.hasPendingKept?.() === true) {
+      yield* runStartupPhase(
+        "mcp-gateway.hydrate-kept",
+        Effect.gen(function* () {
+          const currentSettings = yield* serverSettings.getSettings;
+          yield* mcpGateway.hydrateKept!({
+            settings: currentSettings,
+            getThreadShell: (threadId) =>
+              projectionStore !== undefined
+                ? projectionStore.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null))
+                : Effect.succeed(null),
+            env: hostEnv,
+          });
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to hydrate kept MCP gateway bindings", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        ),
+      );
+    }
 
     const welcomeBase = yield* resolveWelcomeBase;
     const environment = yield* serverEnvironment.getDescriptor;

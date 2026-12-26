@@ -1,8 +1,13 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Real loopback HTTP integration test uses node:http.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
+import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
 import {
   EventId,
@@ -21,6 +26,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -29,12 +35,14 @@ import * as Layer from "effect/Layer";
 import { FetchHttpClient, HttpClient, HttpRouter } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerConfig from "../config.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import {
   ASYNC_INBOX_LISTENER_ID_PARAM,
   ASYNC_INBOX_WAIT_PATH,
   AsyncInboxBaseUrlOverride,
   AsyncInboxService,
+  buildAsyncInboxListenerCommand,
   handleAsyncInboxWaitRequest,
   isCommandExecutionFromSubagent,
   layer as asyncInboxLayer,
@@ -221,7 +229,7 @@ function makeHarness() {
     ),
   );
 
-  return { recordsByThread, registerThread, layer };
+  return { recordsByThread, registerThread, layer, threadManagement: threadMgmt };
 }
 
 describe("AsyncInboxService", () => {
@@ -851,4 +859,188 @@ describe("AsyncInboxService", () => {
       }).pipe(Effect.provide(harness.layer)),
     );
   });
+
+  it.live(
+    "persists active listener token hashes across smooth reload and replies 503 Retry-After: 1 on shutdown without revoking",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = makeHarness();
+          const threadId = ThreadId.make("thread:reload-inbox");
+          const runId = RunId.make("run:reload-inbox");
+          harness.registerThread({ threadId, runId });
+
+          const configCtx = yield* Layer.build(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-async-inbox-reload-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          );
+          const config = Context.get(configCtx, ServerConfig.ServerConfig);
+          const layerWithConfig = asyncInboxLayer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                NodeCrypto.layer,
+                Layer.succeed(ThreadManagement.ThreadManagementService, harness.threadManagement),
+                Layer.succeed(ServerConfig.ServerConfig, config),
+              ),
+            ),
+          );
+
+          // Server 1: mint listener, open waiting request, then trigger prepareForReload.
+          const server1 = yield* Layer.build(layerWithConfig);
+          const service1 = Context.get(server1, AsyncInboxService);
+          const minted = yield* service1.mintListener({ threadId, runId });
+          expect(minted).not.toBeNull();
+          expect(minted!.command).toContain(
+            "--retry 15 --retry-delay 1 --retry-max-time 30 --retry-connrefused",
+          );
+          expect(minted!.command).not.toContain("--retry-all-errors");
+
+          const waitingFiber = yield* Effect.forkChild(
+            service1.handleWaitRequest({
+              threadId,
+              listenerId: minted!.listenerId,
+              token: minted!.token,
+            }),
+          );
+          yield* service1.awaitVerifiedListenerState(threadId, true, runId);
+
+          yield* service1.prepareForReload!;
+          const shutdownResult = yield* Fiber.join(waitingFiber);
+          expect(shutdownResult.status).toBe(503);
+          expect(shutdownResult.headers?.["retry-after"]).toBe("1");
+          expect(shutdownResult.body.status).toBe("server_reloading");
+
+          // Verify HttpRouter routeLayer serves 503 with Retry-After: 1 and empty body while reloading.
+          const routes1 = asyncInboxRouteLayer.pipe(
+            Layer.provide(Layer.succeed(AsyncInboxService, service1)),
+          );
+          const { handler: routeHandler1 } = yield* Effect.acquireRelease(
+            Effect.sync(() => HttpRouter.toWebHandler(routes1, { disableLogger: true })),
+            ({ dispose }) => Effect.promise(() => dispose()),
+          );
+          const reloadingResp = yield* Effect.promise(() =>
+            routeHandler1(new Request(minted!.waitUrl)),
+          );
+          expect(reloadingResp.status).toBe(503);
+          expect(reloadingResp.headers.get("retry-after")).toBe("1");
+          expect(yield* Effect.promise(() => reloadingResp.text())).toBe("");
+
+          // Verify persisted async-inbox.json contains only tokenHash (never the raw token).
+          const persistedPath = NodePath.join(config.stateDir, "kept-sessions", "async-inbox.json");
+          expect(NodeFS.existsSync(persistedPath)).toBe(true);
+          const persistedRaw = NodeFS.readFileSync(persistedPath, "utf8");
+          expect(persistedRaw).toContain(minted!.listenerId);
+          expect(persistedRaw).not.toContain(minted!.token);
+
+          // Server 2: restores active listener token hash, consumes the file, and accepts the pre-restart token.
+          const server2 = yield* Layer.build(layerWithConfig);
+          const service2 = Context.get(server2, AsyncInboxService);
+          expect(NodeFS.existsSync(persistedPath)).toBe(false);
+
+          const waitAfterReload = yield* Effect.forkChild(
+            service2.handleWaitRequest({
+              threadId,
+              listenerId: minted!.listenerId,
+              token: minted!.token,
+            }),
+          );
+          yield* service2.awaitVerifiedListenerState(threadId, true, runId);
+          yield* service2.enqueueIncomingMessage({
+            deliveryId: MailboxDeliveryId.make("inbx-del:after-reload-1"),
+            sourceKind: "thread_send",
+            fromThreadId: ThreadId.make("thread:sender"),
+            externalSource: null,
+            fromLabel: "Sender",
+            fromLink: null,
+            toThreadId: threadId,
+            subject: "Survived reload",
+            compactSummary: null,
+            message: "Delivered after smooth reload",
+            urgent: true,
+            requireVerifiedWaiter: true,
+            onSteerFallback: () => Effect.void,
+          });
+          const delivered = yield* Fiber.join(waitAfterReload);
+          expect(delivered.status).toBe(200);
+          expect(delivered.body.status).toBe("messages");
+          if (delivered.body.status === "messages") {
+            expect(delivered.body.messages[0]?.body).toBe("Delivered after smooth reload");
+          }
+        }),
+      ),
+  );
+
+  it.live(
+    "buildAsyncInboxListenerCommand retries HTTP 503 with curl and exits immediately on 200 or 401",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          if ((yield* HostProcess.Platform) === "win32") return;
+          let transientHits = 0;
+          let authFailHits = 0;
+          const server = yield* Effect.acquireRelease(
+            Effect.promise(
+              () =>
+                new Promise<NodeHttp.Server>((resolve, reject) => {
+                  const s = NodeHttp.createServer((req, res) => {
+                    if (req.url?.includes("mode=retry")) {
+                      transientHits += 1;
+                      if (transientHits === 1) {
+                        res.writeHead(503, {
+                          "retry-after": "1",
+                          "cache-control": "no-store",
+                        });
+                        res.end();
+                        return;
+                      }
+                      res.writeHead(200, { "content-type": "application/json" });
+                      res.end(JSON.stringify({ status: "messages", ok: true }));
+                      return;
+                    }
+                    authFailHits += 1;
+                    res.writeHead(401, { "content-type": "application/json" });
+                    res.end(JSON.stringify({ status: "error", error: "invalid_token" }));
+                  });
+                  s.once("error", reject);
+                  s.listen(0, "127.0.0.1", () => resolve(s));
+                }),
+            ),
+            (s) => Effect.promise(() => new Promise<void>((resolve) => s.close(() => resolve()))),
+          );
+          const port = (server.address() as NodeNet.AddressInfo).port;
+          const runShell = (cmd: string) =>
+            Effect.promise(
+              () =>
+                new Promise<{ readonly code: number | null; readonly stdout: string }>(
+                  (resolve) => {
+                    const child = NodeChildProcess.spawn("/bin/sh", ["-c", cmd], {
+                      stdio: ["ignore", "pipe", "ignore"],
+                    });
+                    let stdout = "";
+                    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+                      stdout += chunk;
+                    });
+                    child.once("exit", (code) => resolve({ code, stdout }));
+                  },
+                ),
+            );
+
+          // 503 -> curl retries and exits 0 with the 200 JSON body.
+          const retryCmd = buildAsyncInboxListenerCommand(
+            `http://127.0.0.1:${port}/wait?mode=retry`,
+          );
+          const retryRes = yield* runShell(retryCmd);
+          expect(retryRes.code).toBe(0);
+          expect(transientHits).toBe(2);
+          expect(JSON.parse(retryRes.stdout)).toEqual({ status: "messages", ok: true });
+
+          // 401 -> curl does NOT retry and returns immediately after 1 request.
+          const failCmd = buildAsyncInboxListenerCommand(`http://127.0.0.1:${port}/wait?mode=401`);
+          const failRes = yield* runShell(failCmd);
+          expect(authFailHits).toBe(1);
+          expect(JSON.parse(failRes.stdout)).toEqual({ status: "error", error: "invalid_token" });
+        }),
+      ),
+  );
 });

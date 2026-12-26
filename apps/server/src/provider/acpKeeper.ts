@@ -246,6 +246,7 @@ const acpKeeperHandle = Effect.fn("SessionKeeper.acpKeeperHandle")(function* (
     readonly agentScope: AgentScopeShape;
     readonly reattach: KeptSession | undefined;
     readonly activity: Effect.Effect<AcpSessionActivity | undefined>;
+    readonly onDetach?: (() => void) | undefined;
   },
 ) {
   const context = yield* Effect.context<never>();
@@ -266,20 +267,30 @@ const acpKeeperHandle = Effect.fn("SessionKeeper.acpKeeperHandle")(function* (
     reattach === undefined
       ? undefined
       : reattach.continueRun
-        ? input.keeper.holdReattached(input.providerSessionId, keptTurnIds, [
-            {
-              ...(existingConsumer ?? {
-                threadId: reattach.threadId,
-                providerThreadId: reattach.providerThreadId,
-              }),
-              nativeTurnIds: keptTurnIds,
-            },
-          ])
+        ? input.keeper.holdReattached(
+            input.providerSessionId,
+            keptTurnIds,
+            [
+              {
+                ...(existingConsumer ?? {
+                  threadId: reattach.threadId,
+                  providerThreadId: reattach.providerThreadId,
+                }),
+                nativeTurnIds: keptTurnIds,
+              },
+            ],
+            reattach.acpBackground === undefined
+              ? undefined
+              : { acpBackground: reattach.acpBackground },
+          )
         : input.keeper.holdReattached(input.providerSessionId, [], [], {
             idle: true,
             ...(reattach.acpRunningBackgroundTaskIds === undefined
               ? {}
               : { acpRunningBackgroundTaskIds: reattach.acpRunningBackgroundTaskIds }),
+            ...(reattach.acpBackground === undefined
+              ? {}
+              : { acpBackground: reattach.acpBackground }),
           });
   const encoder = new TextEncoder();
   const clientLines = new LineSplitter();
@@ -330,6 +341,7 @@ const acpKeeperHandle = Effect.fn("SessionKeeper.acpKeeperHandle")(function* (
     pending,
     activity: () => runSync(input.activity),
     drained,
+    ...(input.onDetach === undefined ? {} : { onDetach: input.onDetach }),
     exited: runPromise(
       handle.exitCode.pipe(
         Effect.matchEffect({
@@ -380,6 +392,7 @@ export const makeAcpKeeperSpawner = (input: {
   readonly providerSessionId: ProviderSessionId;
   readonly driver: ProviderDriverKind;
   readonly activity: Effect.Effect<AcpSessionActivity | undefined>;
+  readonly onDetach?: (() => void) | undefined;
 }) =>
   ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
@@ -419,6 +432,7 @@ export const makeAcpKeeperSpawner = (input: {
         agentScope: input.agentScope,
         reattach,
         activity: input.activity,
+        ...(input.onDetach === undefined ? {} : { onDetach: input.onDetach }),
       });
     }),
   );

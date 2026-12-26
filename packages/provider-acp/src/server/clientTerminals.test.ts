@@ -3,6 +3,8 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as TestClock from "effect/testing/TestClock";
 import * as Result from "effect/Result";
@@ -317,6 +319,176 @@ describe("AcpClientTerminals", () => {
         expect(terminals.readOutputSnapshot("owner-session", created.terminalId)).toBeDefined();
       }),
     ),
+  );
+
+  it.live(
+    "detaches and restores keeper-backed client terminals across reload without killing them",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          if ((yield* HostProcess.Platform) === "win32") return;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-acp-term-keeper-" });
+          const keeperScript = path.join(dir, "fake-keeper.mjs");
+          const socketPath = path.join(dir, "term-1.sock");
+          const gateFile = path.join(dir, "finish.flag");
+          const shim = `
+import * as fs from "node:fs";
+import * as net from "node:net";
+import { spawn } from "node:child_process";
+
+const mode = process.argv[2];
+const sock = process.argv[3];
+if (mode === "launch") {
+  const sep = process.argv.indexOf("--");
+  const serveCmd = process.argv.slice(sep + 1);
+  const serveSep = serveCmd.indexOf("--");
+  const childCmd = serveCmd.slice(serveSep + 1);
+  const bg = spawn(process.execPath, [process.argv[1], "daemon", sock, "--", ...childCmd], {
+    detached: true,
+    stdio: "ignore",
+  });
+  bg.unref();
+  for (let i = 0; i < 100; i++) {
+    if (fs.existsSync(sock)) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  attach(sock);
+} else if (mode === "attach") {
+  attach(sock);
+} else if (mode === "daemon") {
+  const sep = process.argv.indexOf("--");
+  const [cmd, ...args] = process.argv.slice(sep + 1);
+  let frontend = null;
+  let exitCode = null;
+  const held = [];
+  const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+  const push = (buf) => {
+    const line = JSON.stringify({ t: "out", d: buf.toString("utf8") }) + "\\n";
+    if (frontend) frontend.write(line);
+    else held.push(line);
+  };
+  child.stdout.on("data", push);
+  child.stderr.on("data", push);
+  child.once("exit", (code) => {
+    exitCode = code ?? 0;
+    const line = JSON.stringify({ t: "exit", c: exitCode }) + "\\n";
+    if (frontend) {
+      frontend.write(line);
+      frontend.end();
+      server.close();
+      try { fs.unlinkSync(sock); } catch {}
+      process.exit(0);
+    } else {
+      held.push(line);
+    }
+  });
+  const server = net.createServer((client) => {
+    frontend = client;
+    while (held.length > 0) client.write(held.shift());
+    if (exitCode !== null) {
+      client.end();
+      server.close();
+      try { fs.unlinkSync(sock); } catch {}
+      process.exit(0);
+    }
+    client.on("close", () => {
+      if (frontend === client) frontend = null;
+    });
+  });
+  server.listen(sock);
+}
+
+function attach(sockPath) {
+  const client = net.connect(sockPath);
+  let detached = false;
+  process.on("SIGUSR1", () => {
+    detached = true;
+    client.end();
+    process.exit(75);
+  });
+  let buf = "";
+  client.setEncoding("utf8").on("data", (chunk) => {
+    buf += chunk;
+    const lines = buf.split("\\n");
+    buf = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.t === "out") process.stdout.write(msg.d);
+      if (msg.t === "exit") process.exit(msg.c);
+    }
+  });
+  client.on("error", () => {
+    if (!detached) process.exit(125);
+  });
+}
+`;
+          yield* fs.writeFileString(keeperScript, `#!/usr/bin/env node\n${shim}`, { mode: 0o755 });
+          const keeper = {
+            keeperPath: keeperScript,
+            socketForTerminal: () => socketPath,
+          };
+          const terminals1 = yield* makeAcpClientTerminals({
+            defaultCwd: dir,
+            keeper,
+          });
+          const childScript = `
+const fs = require("node:fs");
+process.stdout.write("phase-1\\n");
+const t = setInterval(() => {
+  if (fs.existsSync(${JSON.stringify(gateFile)})) {
+    clearInterval(t);
+    process.stdout.write("phase-2\\n");
+    process.exit(0);
+  }
+}, 20);
+`;
+          const created = yield* terminals1.create({
+            sessionId: "sess-reload",
+            command: process.execPath,
+            args: ["-e", childScript],
+          });
+          yield* Effect.promise(() =>
+            expect
+              .poll(
+                () =>
+                  terminals1.readOutputSnapshot("sess-reload", created.terminalId)?.output ?? "",
+              )
+              .toContain("phase-1"),
+          );
+          expect(terminals1.hasLiveTerminals()).toBe(true);
+
+          terminals1.detachLiveNow();
+          const snapshots = terminals1.snapshot();
+          yield* terminals1.detachAll;
+          expect(snapshots).toHaveLength(1);
+          expect(snapshots[0]?.socket).toBe(socketPath);
+          expect(snapshots[0]?.output).toContain("phase-1");
+
+          const terminals2 = yield* makeAcpClientTerminals({
+            defaultCwd: dir,
+            keeper,
+          });
+          yield* Effect.addFinalizer(() => terminals2.disposeAll);
+          yield* terminals2.restoreSnapshot(snapshots);
+          expect(terminals2.hasLiveTerminals()).toBe(true);
+          yield* fs.writeFileString(gateFile, "go");
+          const exitStatus = yield* terminals2.waitForExit({
+            sessionId: "sess-reload",
+            terminalId: created.terminalId,
+          });
+          expect(exitStatus).toEqual({ exitCode: 0, signal: null });
+          const out2 = yield* terminals2.output({
+            sessionId: "sess-reload",
+            terminalId: created.terminalId,
+          });
+          expect(out2.output).toContain("phase-1");
+          expect(out2.output).toContain("phase-2");
+          expect(terminals2.hasLiveTerminals()).toBe(false);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      ),
   );
 });
 

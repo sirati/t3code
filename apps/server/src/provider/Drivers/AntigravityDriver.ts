@@ -868,6 +868,7 @@ export const AntigravityDriver: ProviderDriver<
               providerSessionId: session.providerSessionId,
               driver: DRIVER,
               activity: session.activity,
+              ...(session.onDetach === undefined ? {} : { onDetach: session.onDetach }),
             });
       const { makeAntigravityAcpRuntime } = yield* loadAcpSupport;
       const runtime = yield* makeAntigravityAcpRuntime({
@@ -1460,6 +1461,9 @@ export const AntigravityDriver: ProviderDriver<
                           ...(turns.consumer?.acpTurn === undefined
                             ? {}
                             : { acpTurn: turns.consumer.acpTurn }),
+                          ...(turns.acpBackground === undefined
+                            ? {}
+                            : { acpBackground: turns.acpBackground }),
                         };
                   }),
                 isDetaching: (providerSessionId) =>

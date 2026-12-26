@@ -2084,10 +2084,9 @@ describe("AntigravityAdapter work after the prompt ends", () => {
         agy.harness
           .turnItems(turn)
           .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId)?.status;
-      // The command still runs in agy; its own exit settles the row.
+      // The command still runs in agy; keep the live session pinned until its own exit settles the row.
       assert.equal(commandStatus(), "running");
-      // Its exit may never be reported, so it must not pin the session or block worktree switches.
-      assert.isFalse(yield* agy.harness.session.hasPendingBackgroundWork!);
+      assert.isTrue(yield* agy.harness.session.hasPendingBackgroundWork!);
       yield* agy.send(u.cmdDone(agy.command));
       yield* agy.harness.awaitEventOf(
         "turn_item.updated",

@@ -21,6 +21,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as NodeNet from "node:net";
 import * as NodeCrypto from "node:crypto";
+import * as NodeChildProcess from "node:child_process";
 import * as ServerConfig from "../config.ts";
 import * as SessionKeeper from "./SessionKeeper.ts";
 
@@ -549,6 +550,213 @@ it.live(
     ).pipe(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-snapshot-config-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.live(
+  "detaches idle live sessions across 2 consecutive reloads, preserves reserved state files, and filters idle shared consumers",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-idle-reload-" });
+        const socket = path.join(root, "idle.sock");
+        yield* Effect.acquireRelease(
+          Effect.promise(async () => {
+            const server = NodeNet.createServer((client) =>
+              client.once("data", () => client.end(Buffer.from([8, 0, 0, 0, 0]))),
+            );
+            await new Promise<void>((resolve, reject) => {
+              server.once("error", reject);
+              server.listen(socket, resolve);
+            });
+            return server;
+          }),
+          (server) =>
+            Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+        );
+
+        const spawnDetachableChild = () =>
+          Effect.acquireRelease(
+            Effect.promise(
+              () =>
+                new Promise<{
+                  readonly child: NodeChildProcess.ChildProcess;
+                  readonly exited: Promise<void>;
+                }>((resolve, reject) => {
+                  const child = NodeChildProcess.spawn(
+                    process.execPath,
+                    [
+                      "-e",
+                      'process.on("SIGUSR1", () => process.exit(75)); process.stdout.write("ready\\n"); setInterval(() => {}, 1000);',
+                    ],
+                    { stdio: ["ignore", "pipe", "ignore"] },
+                  );
+                  const exited = new Promise<void>((res) => {
+                    child.once("exit", () => res());
+                  });
+                  child.once("error", reject);
+                  child.stdout?.once("data", () => resolve({ child, exited }));
+                }),
+            ),
+            ({ child }) =>
+              Effect.sync(() => {
+                try {
+                  child.kill("SIGKILL");
+                } catch {}
+              }),
+          );
+
+        const env = {
+          T3CODE_KEEP_SESSIONS: "1",
+          T3CODE_SESSION_KEEPER_PATH: "/unused",
+          XDG_RUNTIME_DIR: root,
+        };
+        const idleSessionId = ProviderSessionId.make("idle-live-acp");
+        const idleThreadId = ThreadId.make("thread-idle-live");
+        const idleProviderThreadId = ProviderThreadId.make("provider-idle-live");
+        let onDetachCalled = 0;
+
+        // Place reserved companion state files in kept-sessions/ to ensure SessionKeeper never deletes them.
+        const records = path.join(config.stateDir, "kept-sessions");
+        yield* fs.makeDirectory(records, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(records, "mcp-gateway.json"),
+          '{"version":1,"bindings":[]}',
+        );
+        yield* fs.writeFileString(
+          path.join(records, "async-inbox.json"),
+          '{"version":1,"listeners":[]}',
+        );
+
+        // Server 1: registers an IDLE live session (busy: false, continueRun: false) and shuts down.
+        const proc1 = yield* spawnDetachableChild();
+        yield* Effect.gen(function* () {
+          const keeper = yield* SessionKeeper.SessionKeeper;
+          assert.isTrue(yield* fs.exists(path.join(records, "mcp-gateway.json")));
+          assert.isTrue(yield* fs.exists(path.join(records, "async-inbox.json")));
+          keeper.register({
+            providerSessionId: idleSessionId,
+            driver: ProviderDriverKind.make("antigravity"),
+            pid: proc1.child.pid!,
+            socket,
+            unit: "t3code-idle-live.scope",
+            pending: undefined,
+            activity: () => ({
+              busy: false,
+              continueRun: false,
+              threadId: idleThreadId,
+              providerThreadId: idleProviderThreadId,
+              acpBackground: {
+                runningBackgroundTaskIds: ["bg-30m"],
+                holdExpiredCommandIds: ["call_30m"],
+              },
+            }),
+            exited: proc1.exited,
+            onDetach: () => {
+              onDetachCalled += 1;
+            },
+          });
+          const keptThreads = yield* keeper.detachBusy;
+          assert.isTrue(keptThreads.has(idleThreadId));
+          assert.equal(onDetachCalled, 1);
+        }).pipe(
+          Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+          Effect.provideService(HostProcess.Environment, env),
+        );
+
+        // Server 2: boots, reattaches the idle session (continueRun: false), registers it again, and reloads a 2nd time!
+        const proc2 = yield* spawnDetachableChild();
+        yield* Effect.gen(function* () {
+          const keeper = yield* SessionKeeper.SessionKeeper;
+          const record = keeper.takeReattach(idleSessionId);
+          assert.isDefined(record);
+          assert.equal(record?.continueRun, false);
+          assert.deepEqual(record?.acpBackground?.holdExpiredCommandIds, ["call_30m"]);
+          assert.deepEqual(record?.acpBackground?.runningBackgroundTaskIds, ["bg-30m"]);
+          const waiting = keeper.holdReattached(idleSessionId, [], [], {
+            idle: true,
+            ...(record?.acpBackground === undefined ? {} : { acpBackground: record.acpBackground }),
+          });
+          const released = keeper.releaseIdleReattach?.(idleSessionId);
+          assert.deepEqual(released?.acpBackground?.holdExpiredCommandIds, ["call_30m"]);
+          yield* Effect.promise(() => waiting);
+
+          // Re-register on Server 2 and trigger Reload #2.
+          keeper.register({
+            providerSessionId: idleSessionId,
+            driver: ProviderDriverKind.make("antigravity"),
+            pid: proc2.child.pid!,
+            socket,
+            unit: "t3code-idle-live.scope",
+            pending: undefined,
+            activity: () => ({
+              busy: false,
+              continueRun: false,
+              threadId: idleThreadId,
+              providerThreadId: idleProviderThreadId,
+              ...(released?.acpBackground === undefined
+                ? {}
+                : { acpBackground: released.acpBackground }),
+            }),
+            exited: proc2.exited,
+          });
+          const keptThreads2 = yield* keeper.detachBusy;
+          assert.isTrue(keptThreads2.has(idleThreadId));
+        }).pipe(
+          Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+          Effect.provideService(HostProcess.Environment, env),
+        );
+
+        // Server 3: still receives the idle live session + its full acpBackground after 2 consecutive reloads,
+        // and verify mixed active + idle consumers only hold/continue the active consumer.
+        yield* Effect.gen(function* () {
+          const keeper = yield* SessionKeeper.SessionKeeper;
+          const record3 = keeper.takeReattach(idleSessionId);
+          assert.isDefined(record3);
+          assert.equal(record3?.continueRun, false);
+          assert.deepEqual(record3?.acpBackground?.holdExpiredCommandIds, ["call_30m"]);
+
+          const mixedId = ProviderSessionId.make("mixed-codex");
+          const activeThread = ProviderThreadId.make("provider-active");
+          const idleThread = ProviderThreadId.make("provider-idle");
+          const waiting = keeper.holdReattached(
+            mixedId,
+            ["turn-1"],
+            [
+              {
+                threadId: ThreadId.make("app-active"),
+                providerThreadId: activeThread,
+                nativeTurnIds: ["turn-1"],
+              },
+              {
+                threadId: ThreadId.make("app-idle"),
+                providerThreadId: idleThread,
+                nativeTurnIds: [],
+                continueRun: false,
+              },
+            ],
+          );
+          // Only active consumer is tracked for turn handover; idle consumer is not held.
+          assert.isUndefined(keeper.reattachedTurns(mixedId, idleThread));
+          const activeTurn = keeper.reattachedTurns(mixedId, activeThread);
+          assert.isDefined(activeTurn);
+          yield* activeTurn!.release;
+          yield* Effect.promise(() => waiting);
+        }).pipe(
+          Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+          Effect.provideService(HostProcess.Environment, env),
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-idle-reload-config-" }).pipe(
           Layer.provideMerge(NodeServices.layer),
         ),
       ),

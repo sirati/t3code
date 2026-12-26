@@ -1,3 +1,7 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Kept listener metadata is persisted in stateDir/kept-sessions/async-inbox.json.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 import {
   type MailboxDeliveryId,
   type MailboxMessageId,
@@ -7,7 +11,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
-  type RunId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -24,6 +28,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Stream from "effect/Stream";
@@ -49,6 +54,37 @@ export { ASYNC_INBOX_LISTENER_ID_PARAM, ASYNC_INBOX_WAIT_PATH };
 
 const MAX_ENDED_TOKEN_HINTS = 512;
 const MAX_TOKENS_PER_RUN = 16;
+const ASYNC_INBOX_STATE_FILE = "async-inbox.json";
+
+const PersistedAsyncInboxListener = Schema.Struct({
+  listenerId: Schema.String,
+  tokenHash: Schema.String,
+  threadId: ThreadId,
+  runId: RunId,
+  createdAtMs: Schema.Number,
+});
+
+const PersistedAsyncInboxState = Schema.Struct({
+  version: Schema.Literal(1),
+  listeners: Schema.Array(PersistedAsyncInboxListener),
+});
+
+const decodePersistedAsyncInbox = Schema.decodeUnknownOption(
+  Schema.fromJsonString(PersistedAsyncInboxState),
+);
+const encodePersistedAsyncInbox = Schema.encodeSync(
+  Schema.fromJsonString(PersistedAsyncInboxState),
+);
+
+function readAndConsumeAsyncInboxFile(filePath: string): string | undefined {
+  try {
+    const raw = NodeFS.readFileSync(filePath, "utf8");
+    NodeFS.rmSync(filePath, { force: true });
+    return raw;
+  } catch {
+    return undefined;
+  }
+}
 
 export class AsyncInboxBaseUrlOverride extends Context.Reference<string | undefined>(
   "t3/agentCity/AsyncInboxBaseUrlOverride",
@@ -87,7 +123,7 @@ function shellSingleQuote(value: string): string {
 }
 
 export function buildAsyncInboxListenerCommand(waitUrl: string): string {
-  return `curl -sS --no-buffer ${shellSingleQuote(waitUrl)}`;
+  return `curl -sS --no-buffer --retry 15 --retry-delay 1 --retry-max-time 30 --retry-connrefused ${shellSingleQuote(waitUrl)}`;
 }
 
 export function buildAsyncInboxInstruction(steerFallbackTimeoutMs: number): string {
@@ -119,9 +155,12 @@ function runKey(threadId: ThreadId, runId: RunId): string {
 
 function commandMatchesListener(
   commandText: string,
-  session: { readonly listenerId: string; readonly token: string },
+  session: { readonly listenerId: string; readonly token: string | null },
 ): boolean {
-  return commandText.includes(session.listenerId) || commandText.includes(session.token);
+  return (
+    commandText.includes(session.listenerId) ||
+    (session.token !== null && commandText.includes(session.token))
+  );
 }
 
 /**
@@ -314,6 +353,12 @@ export type AsyncInboxWaitHttpBody =
       readonly runId: RunId;
     }
   | {
+      readonly status: "server_reloading";
+      readonly threadId: ThreadId;
+      readonly runId: RunId;
+      readonly message: string;
+    }
+  | {
       readonly status: "error";
       readonly error:
         | "method_not_allowed"
@@ -330,6 +375,7 @@ export type AsyncInboxWaitHttpBody =
 export interface AsyncInboxWaitHttpResult {
   readonly status: number;
   readonly body: AsyncInboxWaitHttpBody;
+  readonly headers?: Record<string, string> | undefined;
 }
 
 export interface AsyncInboxNodeRequest {
@@ -356,7 +402,7 @@ type WaitStopReason =
 
 interface ListenerSession {
   readonly listenerId: string;
-  readonly token: string;
+  readonly token: string | null;
   readonly tokenHash: string;
   readonly threadId: ThreadId;
   readonly runId: RunId;
@@ -414,6 +460,8 @@ export interface AsyncInboxServiceShape {
   ) => Effect.Effect<AsyncInboxWaitHttpResult>;
   /** Revokes all active listener tokens for `threadId` and exits open long-poll waits cleanly. */
   readonly unregisterThread: (threadId: ThreadId) => Effect.Effect<void>;
+  /** Persists active listener token hashes for smooth reload and signals active waiters with HTTP 503. */
+  readonly prepareForReload?: Effect.Effect<void>;
 }
 
 export class AsyncInboxService extends Context.Service<AsyncInboxService, AsyncInboxServiceShape>()(
@@ -514,7 +562,18 @@ const make = Effect.gen(function* () {
   const activeWaitersByThread = new Map<ThreadId, Set<ActiveWaiter>>();
   const activeWaitersByListenerId = new Map<string, Set<ActiveWaiter>>();
   const listenerStateWatchers = new Map<ThreadId, Set<() => void>>();
+  const waiterDrainedWatchers = new Set<() => void>();
   let started = false;
+  let reloading = false;
+  let persistedForShutdown = false;
+
+  const notifyWaiterDrainedIfEmpty = () => {
+    if (activeWaitersByListenerId.size > 0) return;
+    for (const notify of Array.from(waiterDrainedWatchers)) {
+      notify();
+    }
+    waiterDrainedWatchers.clear();
+  };
 
   const notifyListenerStateWatchers = (threadId: ThreadId) => {
     const watchers = listenerStateWatchers.get(threadId);
@@ -634,14 +693,69 @@ const make = Effect.gen(function* () {
     }
   });
 
-  // Ensure any open HTTP long-poll waiters exit cleanly when the service scope closes.
-  yield* Effect.addFinalizer(() =>
-    Effect.forEach(
-      Array.from(sessionsByListenerId.values()),
-      (session) => revokeSession(session, { _tag: "shutdown" }),
-      { discard: true },
-    ),
-  );
+  const persistActiveListeners = () => {
+    if (persistedForShutdown) return;
+    persistedForShutdown = true;
+    if (Option.isNone(serverConfigOpt)) return;
+    const active = Array.from(sessionsByListenerId.values())
+      .filter((session) => !session.revoked)
+      .map((session) => ({
+        listenerId: session.listenerId,
+        tokenHash: session.tokenHash,
+        threadId: session.threadId,
+        runId: session.runId,
+        createdAtMs: session.createdAtMs,
+      }));
+    const recordsDir = NodePath.join(serverConfigOpt.value.stateDir, "kept-sessions");
+    const filePath = NodePath.join(recordsDir, ASYNC_INBOX_STATE_FILE);
+    if (active.length === 0) {
+      try {
+        NodeFS.rmSync(filePath, { force: true });
+      } catch {}
+      return;
+    }
+    try {
+      NodeFS.mkdirSync(recordsDir, { recursive: true, mode: 0o700 });
+      const tmpPath = `${filePath}.${process.pid}.tmp`;
+      NodeFS.writeFileSync(tmpPath, encodePersistedAsyncInbox({ version: 1, listeners: active }), {
+        mode: 0o600,
+      });
+      NodeFS.renameSync(tmpPath, filePath);
+    } catch {}
+  };
+
+  const prepareForReload: NonNullable<AsyncInboxServiceShape["prepareForReload"]> = Effect.gen(
+    function* () {
+      reloading = true;
+      persistActiveListeners();
+      // Signal active waiters with 503 Retry-After: 1 without revoking their listener tokens.
+      for (const listenerId of Array.from(activeWaitersByListenerId.keys())) {
+        yield* signalWaitersForListener(listenerId, { _tag: "shutdown" });
+      }
+      if (activeWaitersByListenerId.size === 0) return;
+      const drained = yield* Deferred.make<void>();
+      const onDrained = () => {
+        Deferred.doneUnsafe(drained, Exit.void);
+      };
+      waiterDrainedWatchers.add(onDrained);
+      if (activeWaitersByListenerId.size === 0) {
+        waiterDrainedWatchers.delete(onDrained);
+        return;
+      }
+      yield* Deferred.await(drained).pipe(
+        Effect.timeoutOption("500 millis"),
+        Effect.ensuring(
+          Effect.sync(() => {
+            waiterDrainedWatchers.delete(onDrained);
+          }),
+        ),
+        Effect.asVoid,
+      );
+    },
+  ).pipe(Effect.withSpan("AsyncInboxService.prepareForReload"));
+
+  // Persist active listener metadata and wake any open HTTP long-poll waiters with retryable 503 on shutdown.
+  yield* Effect.addFinalizer(() => prepareForReload);
 
   const loadRunInspection = Effect.fn("AsyncInboxService.loadRunInspection")(function* (
     threadId: ThreadId,
@@ -692,6 +806,47 @@ const make = Effect.gen(function* () {
       subagents,
     };
   });
+
+  // Restore active listener token hashes saved by the previous server across a smooth reload.
+  if (Option.isSome(serverConfigOpt)) {
+    const filePath = NodePath.join(
+      serverConfigOpt.value.stateDir,
+      "kept-sessions",
+      ASYNC_INBOX_STATE_FILE,
+    );
+    const raw = readAndConsumeAsyncInboxFile(filePath);
+    if (raw !== undefined) {
+      const decoded = Option.getOrUndefined(decodePersistedAsyncInbox(raw));
+      if (decoded !== undefined) {
+        for (const entry of decoded.listeners) {
+          const inspection = yield* loadRunInspection(entry.threadId, entry.runId);
+          const stillActive =
+            (inspection.targetRun !== null && ThreadManagement.isActiveRun(inspection.targetRun)) ||
+            (inspection.targetRun === null && inspection.activeRunId === entry.runId);
+          if (!stillActive) continue;
+          const restored: ListenerSession = {
+            listenerId: entry.listenerId,
+            token: null,
+            tokenHash: entry.tokenHash,
+            threadId: entry.threadId,
+            runId: entry.runId,
+            createdAtMs: entry.createdAtMs,
+            revoked: false,
+            revokedReason: null,
+          };
+          sessionsByTokenHash.set(restored.tokenHash, restored);
+          sessionsByListenerId.set(restored.listenerId, restored);
+          const key = runKey(restored.threadId, restored.runId);
+          let runSet = sessionsByRunKey.get(key);
+          if (runSet === undefined) {
+            runSet = new Set();
+            sessionsByRunKey.set(key, runSet);
+          }
+          runSet.add(restored);
+        }
+      }
+    }
+  }
 
   const checkSessionAllowedForRoot = Effect.fn("AsyncInboxService.checkSessionAllowedForRoot")(
     function* (
@@ -1047,7 +1202,11 @@ const make = Effect.gen(function* () {
 
     const tokenHash = yield* hashToken(query.token);
     const session = sessionsByTokenHash.get(tokenHash);
-    if (session === undefined || !constantTimeStringEqual(session.token, query.token)) {
+    const tokenMatches =
+      session !== undefined &&
+      constantTimeStringEqual(session.tokenHash, tokenHash) &&
+      (session.token === null || constantTimeStringEqual(session.token, query.token));
+    if (!tokenMatches) {
       const endedHint = endedTokenHints.get(tokenHash);
       if (endedHint !== undefined) {
         if (endedHint.threadId !== query.threadId) {
@@ -1135,6 +1294,19 @@ const make = Effect.gen(function* () {
       };
     }
 
+    if (reloading) {
+      return {
+        status: 503,
+        headers: { "retry-after": "1" },
+        body: {
+          status: "server_reloading",
+          threadId: session.threadId,
+          runId: session.runId,
+          message: "Server is reloading; retry shortly.",
+        },
+      };
+    }
+
     const stopSignal = yield* Deferred.make<WaitStopReason>();
     const activeWaiter: ActiveWaiter = { session, stopSignal };
 
@@ -1164,6 +1336,7 @@ const make = Effect.gen(function* () {
         activeWaitersByListenerId.delete(session.listenerId);
       }
       notifyListenerStateWatchers(session.threadId);
+      notifyWaiterDrainedIfEmpty();
     });
 
     const waitResult = yield* broker
@@ -1263,7 +1436,6 @@ const make = Effect.gen(function* () {
           },
         };
       case "revoked":
-      case "shutdown":
         return {
           status: 200,
           body: {
@@ -1271,6 +1443,17 @@ const make = Effect.gen(function* () {
             threadId: session.threadId,
             runId: session.runId,
             reason: waitResult.reason._tag,
+          },
+        };
+      case "shutdown":
+        return {
+          status: 503,
+          headers: { "retry-after": "1" },
+          body: {
+            status: "server_reloading",
+            threadId: session.threadId,
+            runId: session.runId,
+            message: "Server is reloading; retry shortly.",
           },
         };
     }
@@ -1287,6 +1470,7 @@ const make = Effect.gen(function* () {
     enqueueIncomingMessage: broker.enqueueIncoming,
     handleWaitRequest,
     unregisterThread,
+    prepareForReload,
   });
 });
 
@@ -1318,12 +1502,18 @@ export const routeLayer = HttpRouter.use((router) =>
         const request = yield* HttpServerRequest.HttpServerRequest;
         const query = parseWaitQueryFromUrl(request.url);
         const result = yield* service.handleWaitRequest(query);
+        const headers = {
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          ...result.headers,
+        };
+        // Empty 503 body so `curl --retry` never concatenates transient 503 text before the final 200 JSON.
+        if (result.status === 503) {
+          return HttpServerResponse.empty({ status: 503, headers });
+        }
         return HttpServerResponse.jsonUnsafe(result.body, {
           status: result.status,
-          headers: {
-            "cache-control": "no-store",
-            "x-content-type-options": "nosniff",
-          },
+          headers,
         });
       }),
     );
@@ -1339,12 +1529,26 @@ export async function handleAsyncInboxWaitRequest(
   req: AsyncInboxNodeRequest,
   res: AsyncInboxNodeResponse,
 ): Promise<void> {
-  const writeJson = (status: number, body: AsyncInboxWaitHttpBody) => {
+  const writeJson = (
+    status: number,
+    body: AsyncInboxWaitHttpBody,
+    headers?: Record<string, string>,
+  ) => {
     if (res.writableEnded === true || res.destroyed === true) return;
+    if (status === 503) {
+      res.writeHead(503, {
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        ...headers,
+      });
+      res.end();
+      return;
+    }
     res.writeHead(status, {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
+      ...headers,
     });
     res.end(JSON.stringify(body));
   };
@@ -1372,7 +1576,7 @@ export async function handleAsyncInboxWaitRequest(
   try {
     const result = await Effect.runPromise(Fiber.await(fiber));
     if (Exit.isSuccess(result)) {
-      writeJson(result.value.status, result.value.body);
+      writeJson(result.value.status, result.value.body, result.value.headers);
     }
   } finally {
     if (res.off !== undefined) {

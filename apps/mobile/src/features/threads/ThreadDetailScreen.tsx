@@ -4,7 +4,9 @@ import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   FORK_UNAVAILABLE,
+  resolveMailboxMarkReadVisitedAt,
   shouldAdvanceMailboxOnSend,
+  type ComposerRequeueOption,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { watchShownPage } from "./threadForkNavigation";
 import { useForkFromRun } from "./useForkFromRun";
@@ -37,8 +39,12 @@ import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-v
 import { resolveActiveWorkspaceSentFromKey } from "@t3tools/client-runtime/state/workspace-profiles";
 import {
   syncedMobileWorkspacesStateAtom,
+  useMobileWorkspaces,
   workspaceProfileEnvironment,
 } from "../../state/workspaceProfiles";
+import { threadCanArchive } from "../home/threadArchive";
+import { useThreadListActions } from "../home/useThreadListActions";
+import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
 import {
   useChildThreadInputs,
   useEnvironmentServerConfig,
@@ -1534,6 +1540,11 @@ function ThreadDetailBody(
   const showContent = props.showContent ?? true;
   const { isMailboxMode, mailboxQueueDeferrals, deferThreadInMailbox, clearThreadDeferral } =
     useMobileThreadViews();
+  const threadListActions = useThreadListActions();
+  const { shouldArchiveEverywhere } = useMobileWorkspaces();
+  const goBack = useWorkspaceBackNavigation();
+  const layoutVariant = props.layoutVariant ?? "compact";
+  const isSplitLayout = layoutVariant !== "compact";
   const activeWorkingRequeueReminder = !props.draftMode
     ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, selectedThreadKey)
     : null;
@@ -1593,6 +1604,18 @@ function ThreadDetailBody(
   };
   const canMailboxRequeue =
     !props.draftMode && isMailboxMode && isThreadMailboxQueueable(props.selectedThread);
+  const mailboxArchiveEverywhere =
+    canMailboxRequeue && shouldArchiveEverywhere(props.selectedThread);
+  const advanceAfterMailboxAction = (
+    threadRef: ScopedThreadRef,
+    options?: { readonly leaveInSplitView?: boolean },
+  ) => {
+    const mailboxAdvance = planMobileMailboxAdvance(threadRef);
+    const openedNext = mailboxAdvance?.() ?? false;
+    if (!openedNext && (options?.leaveInSplitView === true || !isSplitLayout)) {
+      goBack();
+    }
+  };
   const handleMailboxRequeue = () => {
     if (!canMailboxRequeue || props.connectionStateLabel !== "connected") return;
     const threadRef = {
@@ -1620,10 +1643,119 @@ function ThreadDetailBody(
     );
     if (!applied) return;
     Keyboard.dismiss();
+    advanceAfterMailboxAction(threadRef);
+  };
+  const handleMailboxMarkRead = () => {
+    if (!canMailboxRequeue || props.connectionStateLabel !== "connected") return;
+    const threadRef = {
+      environmentId: props.environmentId,
+      threadId: props.selectedThread.id,
+    };
+    const shell =
+      appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef)) ??
+      props.selectedThread;
+    const visitedAt = resolveMailboxMarkReadVisitedAt(shell, new Date().toISOString());
+    Keyboard.dismiss();
     const mailboxAdvance = planMobileMailboxAdvance(threadRef);
+    clearThreadDeferral(selectedThreadKey);
+    void visitThread({
+      environmentId: threadRef.environmentId,
+      input: { threadId: threadRef.threadId, visitedAt },
+    });
     const openedNext = mailboxAdvance?.() ?? false;
-    if (!openedNext && !isSplitLayout && navigation.canGoBack()) {
-      navigation.goBack();
+    if (!openedNext && !isSplitLayout) {
+      goBack();
+    }
+  };
+  const handleMailboxSettle = () => {
+    if (
+      !canMailboxRequeue ||
+      props.connectionStateLabel !== "connected" ||
+      !canTriageThread ||
+      !configLoaded ||
+      settled
+    ) {
+      return;
+    }
+    const threadRef = {
+      environmentId: props.environmentId,
+      threadId: props.selectedThread.id,
+    };
+    const shell =
+      appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef)) ??
+      props.selectedThread;
+    Keyboard.dismiss();
+    const mailboxAdvance = planMobileMailboxAdvance(threadRef);
+    clearThreadDeferral(selectedThreadKey);
+    void threadListActions.settleThread(shell);
+    const openedNext = mailboxAdvance?.() ?? false;
+    if (!openedNext && !isSplitLayout) {
+      goBack();
+    }
+  };
+  const handleMailboxArchive = () => {
+    if (
+      !canMailboxRequeue ||
+      props.connectionStateLabel !== "connected" ||
+      !props.canOperateThread
+    ) {
+      return;
+    }
+    const threadRef = {
+      environmentId: props.environmentId,
+      threadId: props.selectedThread.id,
+    };
+    const shell =
+      appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef)) ??
+      props.selectedThread;
+    if (shell.archivedAt !== null) return;
+    if (!threadCanArchive(shell.runtime)) {
+      Dialog.alert(
+        gt`Could not archive thread`,
+        gt`This thread is working. Interrupt it first, then try again.`,
+      );
+      return;
+    }
+    const archiveEverywhere = shouldArchiveEverywhere(shell);
+    const title = shell.title || gt`Untitled thread`;
+    const scope = threadScope.current.signal;
+    Keyboard.dismiss();
+    void Dialog.confirm({
+      title: archiveEverywhere ? gt`Archive thread everywhere?` : gt`Archive thread?`,
+      message: archiveEverywhere
+        ? gt`“${{ title }}” is visible in other workspaces and will be moved to Archive everywhere.`
+        : gt`“${{ title }}” will be moved to Archive.`,
+      confirmText: archiveEverywhere
+        ? gt({ context: "verb, confirms archiving a thread everywhere" })`Archive everywhere`
+        : gt({ context: "verb, confirms archiving a thread" })`Archive`,
+      destructive: true,
+      onConfirm: () => {
+        void (async () => {
+          const liveShell =
+            appAtomRegistry.get(environmentThreadShells.threadShellAtom(threadRef)) ?? shell;
+          if (liveShell.archivedAt === null) {
+            const succeeded = await threadListActions.archiveThread(liveShell);
+            if (!succeeded) return;
+          }
+          clearThreadDeferral(selectedThreadKey);
+          if (!scope.aborted) {
+            advanceAfterMailboxAction(threadRef, { leaveInSplitView: true });
+          }
+        })();
+      },
+    });
+  };
+  const handleMailboxRequeueOption = (option: ComposerRequeueOption) => {
+    switch (option.kind) {
+      case "mark_read":
+        handleMailboxMarkRead();
+        return;
+      case "settle":
+        handleMailboxSettle();
+        return;
+      case "archive":
+        handleMailboxArchive();
+        return;
     }
   };
   // Showing the thread counts as viewing it unless in mailbox mode, where threads stay unread until acted on.
@@ -1634,8 +1766,6 @@ function ThreadDetailBody(
         : null,
     ),
   );
-  const layoutVariant = props.layoutVariant ?? "compact";
-  const isSplitLayout = layoutVariant !== "compact";
   const contentMaxWidth =
     Platform.OS === "android"
       ? ANDROID_READING_MAX_WIDTH
@@ -2573,6 +2703,10 @@ function ThreadDetailBody(
                         onStopThread={props.onStopThread}
                         onResumeQueue={props.onResumeQueue}
                         onMailboxRequeue={canMailboxRequeue ? handleMailboxRequeue : undefined}
+                        onMailboxRequeueOption={
+                          canMailboxRequeue ? handleMailboxRequeueOption : undefined
+                        }
+                        mailboxArchiveEverywhere={mailboxArchiveEverywhere}
                         mailboxRequeueDisabled={props.connectionStateLabel !== "connected"}
                         isMailboxMode={isMailboxMode}
                         isMailboxAdvanceEligible={

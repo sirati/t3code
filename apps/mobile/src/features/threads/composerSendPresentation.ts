@@ -2,6 +2,7 @@ import {
   alternateComposerDispatchAction,
   resolveComposerSendOptions,
   type ActiveTurnComposerAction,
+  type ComposerRequeueOptionKind,
   type ComposerSendOption,
   type ComposerSendOptionKind,
 } from "@t3tools/client-runtime/state/composer-dispatch";
@@ -13,6 +14,7 @@ import type { MessageResolver } from "../../i18n/messages";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 
 export type ComposerSendOptionSymbol = "arrow.up" | "list.number" | "arrow.turn.left.up";
+export type ComposerRequeueOptionSymbol = "envelope.open" | "checkmark.circle" | "archivebox";
 
 export interface ComposerSendPresentation {
   readonly label: string;
@@ -46,6 +48,19 @@ export function resolveComposerSendOptionIcon(
     case "queue":
     case "queue_stay":
       return "list.number";
+  }
+}
+
+export function resolveComposerRequeueOptionIcon(
+  kind: ComposerRequeueOptionKind,
+): ComposerRequeueOptionSymbol {
+  switch (kind) {
+    case "mark_read":
+      return "envelope.open";
+    case "settle":
+      return "checkmark.circle";
+    case "archive":
+      return "archivebox";
   }
 }
 

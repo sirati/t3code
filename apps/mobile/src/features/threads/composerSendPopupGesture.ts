@@ -91,35 +91,39 @@ export function computeAnchorWindowRectFromGesture(
   };
 }
 
-interface ComposerSendGestureSessionCallbacks {
+interface ComposerSendGestureSessionCallbacks<
+  Option extends { readonly id: string } = ComposerSendOption,
+> {
   readonly readAnchorSize: () => { readonly width: number; readonly height: number };
-  readonly readOptionBoxes: () => ReadonlyArray<ComposerSendPopupOptionBox>;
+  readonly readOptionBoxes: () => ReadonlyArray<ComposerSendPopupOptionBox<Option>>;
   readonly onOpen: (
     anchor: ComposerSendPopupRect,
     initialPoint: ComposerSendPopupPoint,
     refineAnchor: (nextAnchor: ComposerSendPopupRect) => void,
   ) => void;
-  readonly onHoverChange: (option: ComposerSendOption | null) => void;
-  readonly onSelect: (option: ComposerSendOption) => void;
+  readonly onHoverChange: (option: Option | null) => void;
+  readonly onSelect: (option: Option) => void;
   readonly onKeepOpen: () => void;
   readonly onDismiss: () => void;
   readonly onQuickTap: () => void;
 }
 
 /**
- * Pure state machine for Send's tap + hold-and-slide-up gesture so tap suppression, hover changes,
- * and release outcomes stay deterministic across Android and iOS.
+ * Pure state machine for composer action tap + hold-and-slide-up gesture so tap suppression,
+ * hover changes, and release outcomes stay deterministic across Android and iOS.
  */
-export function createComposerSendGestureSession(callbacks: ComposerSendGestureSessionCallbacks) {
+export function createComposerSendGestureSession<
+  Option extends { readonly id: string } = ComposerSendOption,
+>(callbacks: ComposerSendGestureSessionCallbacks<Option>) {
   let open = false;
   let gestureActive = false;
   let released = false;
   let suppressNextPress = false;
   let anchorRect: ComposerSendPopupRect | null = null;
   let lastPoint: ComposerSendPopupPoint | null = null;
-  let hoveredOption: ComposerSendOption | null = null;
+  let hoveredOption: Option | null = null;
 
-  const setHovered = (next: ComposerSendOption | null) => {
+  const setHovered = (next: Option | null) => {
     if (hoveredOption?.id === next?.id) return;
     hoveredOption = next;
     callbacks.onHoverChange(next);
@@ -210,7 +214,7 @@ export function createComposerSendGestureSession(callbacks: ComposerSendGestureS
       }
       callbacks.onQuickTap();
     },
-    onSelectTap: (option: ComposerSendOption) => {
+    onSelectTap: (option: Option) => {
       open = false;
       anchorRect = null;
       resetGestureTracking();

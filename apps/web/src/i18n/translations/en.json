@@ -3118,6 +3118,7 @@
     " GB."
   ],
   "b4761d662bed1fc9": "Cannot fork from the last response.",
+  "2a8a775041a05483": "Mark read",
   "19b0245b68244222": "Send & stay",
   "106be1e8dc6f2be8": "Steer",
   "f79e35cb72c72980": "Queue",
@@ -3641,6 +3642,10 @@
   "24d9cbd49d4a3685": "The connection dropped before this finished.",
   "99176868269d7231": "More",
   "768276567a03861e": "Settle",
+  "d49a2e7210b8429e": "Archive",
+  "c73be180f3bace8b": "Clear unread and move to next",
+  "1f0b08d6ac09f34b": "Move to Settled and open next",
+  "9d821019ba05628a": "Move thread to Archive",
   "9d8419ae066f8832": "Reorder",
   "a0e3354bdf2fe7d5": "Pin",
   "08a29ac62ed7b44d": "Unpin",

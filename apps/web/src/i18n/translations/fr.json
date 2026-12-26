@@ -3216,6 +3216,7 @@
     " Go."
   ],
   "b4761d662bed1fc9": "Impossible de créer un fork depuis la dernière réponse.",
+  "2a8a775041a05483": "Marquer comme lu",
   "19b0245b68244222": "Envoyer et rester",
   "106be1e8dc6f2be8": "Réorienter",
   "f79e35cb72c72980": "Mettre en file d’attente",
@@ -3751,6 +3752,10 @@
   "24d9cbd49d4a3685": "La connexion a été interrompue avant la fin.",
   "99176868269d7231": "Plus",
   "768276567a03861e": "Clore",
+  "d49a2e7210b8429e": "Archiver",
+  "c73be180f3bace8b": "Effacer le statut non lu et passer au suivant",
+  "1f0b08d6ac09f34b": "Déplacer dans Clos et ouvrir le suivant",
+  "9d821019ba05628a": "Déplacer le fil dans Archives",
   "9d8419ae066f8832": "Réordonner",
   "a0e3354bdf2fe7d5": "Épingler",
   "08a29ac62ed7b44d": "Désépingler",

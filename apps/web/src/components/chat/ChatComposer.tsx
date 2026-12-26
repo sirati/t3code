@@ -341,6 +341,7 @@ import {
   composerRunsDraftLocally,
   resolveComposerDispatchMode,
   resolveComposerSendOptions,
+  resolveMailboxMarkReadVisitedAt,
   type ComposerDispatchMode,
   type ComposerSendOption,
   type ForkLatest,
@@ -426,7 +427,6 @@ import { useMarkThreadVisited } from "../../hooks/useThreadActions";
 import { planAdvanceToNextMailboxThread } from "../../advanceToNextThread";
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import { buildMailboxDeferralOptions } from "@t3tools/client-runtime/state/thread-list";
-import { threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
 import { environmentThreadDetails } from "../../state/threads";
 import {
   findLastUserMessageAnchor,
@@ -3456,23 +3456,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     const nowIso = new Date().toISOString();
     const shell = readThreadShell(routeThreadRef);
-    // Advance past any server-stamped completion or snooze wake so client/server clock skew never leaves the row unread.
-    const candidates = [
-      nowIso,
-      shell?.updatedAt,
-      shell?.latestRun?.completedAt,
-      shell ? threadWokeAt(shell, { now: nowIso }) : null,
-    ];
-    let visitedAt = nowIso;
-    let visitedAtMs = Date.parse(nowIso);
-    for (const candidate of candidates) {
-      if (!candidate) continue;
-      const ms = Date.parse(candidate);
-      if (Number.isFinite(ms) && ms > visitedAtMs) {
-        visitedAt = candidate;
-        visitedAtMs = ms;
-      }
-    }
+    const visitedAt = resolveMailboxMarkReadVisitedAt(shell, nowIso);
     const threadKey = scopedThreadKey(routeThreadRef);
     markThreadVisited(routeThreadRef, visitedAt);
     clearThreadDeferral(threadKey);

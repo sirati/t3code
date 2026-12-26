@@ -34,6 +34,7 @@ import {
   captureDictationTarget,
   registerDictationEditor,
   startDictationTargets,
+  type DictationLiveTranscriptUserEdit,
 } from "./dictationTargets";
 import { registerDictationTiptap } from "./dictationTiptap";
 import "../index.css";
@@ -304,7 +305,7 @@ it("maps the remembered rich-text selection through edits and inserts transcript
   }
 });
 
-it("renders non-destructive revisable LiveTranscript decorations in Tiptap without mutating doc, replaces earlier stable text, ignores stale revisions, and clears on transcript/ended/disconnected", async () => {
+it("renders editable inline LiveTranscript spans in Tiptap, replaces earlier stable text, ignores stale revisions, excludes provisional text from context, and clears cleanly on transcript/ended/disconnected", async () => {
   await using screen = await render(<div data-testid="editor" />, { router: false });
   const editor = new Editor({
     element: screen.getByTestId("editor").element() as HTMLElement,
@@ -324,14 +325,14 @@ it("renders non-destructive revisable LiveTranscript decorations in Tiptap witho
       session: "live-tiptap",
       transcript: { revision: 2, stable: "We should ship ", tentative: "tonite" },
     });
-    // Document MUST remain untouched while preview widget renders inline.
-    expect(editor.getText()).toBe("Draft");
-    const preview = screen.container.querySelector("[data-dictation-live-preview]")!;
-    expect(preview).not.toBeNull();
-    expect(preview.querySelector("[data-dictation-preview-stable]")?.textContent).toBe(
+    expect(editor.getText()).toBe("DraftWe should ship tonite");
+    expect(screen.container.querySelector("[data-dictation-live-span]")).not.toBeNull();
+    expect(screen.container.querySelector("[data-dictation-preview-stable]")?.textContent).toBe(
       "We should ship ",
     );
-    expect(preview.querySelector("[data-dictation-preview-tentative]")?.textContent).toBe("tonite");
+    expect(screen.container.querySelector("[data-dictation-preview-tentative]")?.textContent).toBe(
+      "tonite",
+    );
 
     // Out-of-order revision <= current MUST be ignored.
     await bridge.deliver({
@@ -339,7 +340,7 @@ it("renders non-destructive revisable LiveTranscript decorations in Tiptap witho
       session: "live-tiptap",
       transcript: { revision: 1, stable: "stale", tentative: "" },
     });
-    expect(preview.querySelector("[data-dictation-preview-stable]")?.textContent).toBe(
+    expect(screen.container.querySelector("[data-dictation-preview-stable]")?.textContent).toBe(
       "We should ship ",
     );
 
@@ -349,51 +350,425 @@ it("renders non-destructive revisable LiveTranscript decorations in Tiptap witho
       session: "live-tiptap",
       transcript: { revision: 3, stable: "Ship tonight.", tentative: "" },
     });
-    expect(editor.getText()).toBe("Draft");
-    const replaced = screen.container.querySelector("[data-dictation-live-preview]")!;
-    expect(replaced.textContent).toBe("Ship tonight.");
-    expect(replaced.querySelector("[data-dictation-preview-tentative]")).toBeNull();
+    expect(editor.getText()).toBe("DraftShip tonight.");
+    expect(screen.container.querySelector("[data-dictation-preview-stable]")?.textContent).toBe(
+      "Ship tonight.",
+    );
+    expect(screen.container.querySelector("[data-dictation-preview-tentative]")).toBeNull();
 
-    // Empty stable + tentative clears the widget.
+    // Empty stable + tentative clears the provisional span cleanly.
     await bridge.deliver({
       kind: "live_transcript",
       session: "live-tiptap",
       transcript: { revision: 4, stable: "", tentative: "" },
     });
-    expect(screen.container.querySelector("[data-dictation-live-preview]")).toBeNull();
+    expect(screen.container.querySelector("[data-dictation-live-span]")).toBeNull();
+    expect(editor.getText()).toBe("Draft");
 
-    // Another preview followed by final transcript clears widget and commits authoritative text.
+    // Another preview followed by final transcript clears live span and commits authoritative text.
     await bridge.deliver({
       kind: "live_transcript",
       session: "live-tiptap",
       transcript: { revision: 5, stable: "temp", tentative: "..." },
     });
-    expect(screen.container.querySelector("[data-dictation-live-preview]")).not.toBeNull();
+    expect(screen.container.querySelector("[data-dictation-live-span]")).not.toBeNull();
     await bridge.deliver({
       kind: "transcript",
       session: "live-tiptap",
       transcript: { text: ": Final text.", submit: false },
     });
-    expect(screen.container.querySelector("[data-dictation-live-preview]")).toBeNull();
+    expect(screen.container.querySelector("[data-dictation-live-span]")).toBeNull();
     expect(editor.getText()).toBe("Draft: Final text.");
     expect(bridge.ack).toHaveBeenCalledWith("live-tiptap", true, null);
 
-    // Abrupt disconnected event discards live preview without committing anything to doc.
+    // Abrupt disconnected event removes the provisional span without leaving ghost text behind.
     await startActiveSession(bridge, "live-disconnect");
     await bridge.deliver({
       kind: "live_transcript",
       session: "live-disconnect",
       transcript: { revision: 1, stable: "never commit", tentative: " this" },
     });
-    expect(screen.container.querySelector("[data-dictation-live-preview]")).not.toBeNull();
+    expect(screen.container.querySelector("[data-dictation-live-span]")).not.toBeNull();
     await bridge.deliver({ kind: "disconnected", code: "eof", message: "Broker crashed" });
-    expect(screen.container.querySelector("[data-dictation-live-preview]")).toBeNull();
+    expect(screen.container.querySelector("[data-dictation-live-span]")).toBeNull();
     expect(editor.getText()).toBe("Draft: Final text.");
     expect(dictationState.getState().sessions).toEqual([]);
   } finally {
     stop();
     unregister();
     editor.destroy();
+  }
+});
+
+it("shows a visible dictation insertion anchor while unfocused (idle and active), hides redundant idle carets when focused, and clears detached anchors on empty", async () => {
+  await using screen = await render(
+    <>
+      <div data-testid="editor" />
+      <input aria-label="other" />
+    </>,
+    { router: false },
+  );
+  const editor = new Editor({
+    element: screen.getByTestId("editor").element() as HTMLElement,
+    extensions: [StarterKit],
+    content: "<p>hello world</p>",
+  });
+  const unregister = registerDictationTiptap(editor);
+  using bridge = installDictationBridge();
+  const stop = startDictationTargets();
+  try {
+    const other = screen.getByRole("textbox", { name: "other" }).element() as HTMLInputElement;
+    editor.commands.setTextSelection(7);
+    editor.view.dom.focus();
+    // Focused + idle + not detached: no redundant double caret.
+    await bridge.deliver({ kind: "connection", connected: true, features: ["context"] });
+    expect(screen.container.querySelector("[data-dictation-anchor]")).toBeNull();
+
+    // Blur while connected with existing text -> shows quiet idle unfocused insertion anchor.
+    other.focus();
+    await vi.waitFor(() => {
+      const anchor = screen.container.querySelector("[data-dictation-anchor]");
+      expect(anchor).not.toBeNull();
+      expect(anchor?.getAttribute("data-dictation-anchor-mode")).toBe("idle");
+    });
+
+    // Focus back -> idle non-detached anchor disappears cleanly.
+    editor.view.dom.focus();
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector("[data-dictation-anchor]")).toBeNull();
+    });
+
+    // Active dictation with NO live transcript still renders active anchor whether focused or blurred.
+    await startActiveSession(bridge, "no-live-anchor", ["context"]);
+    expect(
+      screen.container.querySelector(
+        '[data-dictation-anchor][data-dictation-anchor-mode="active"]',
+      ),
+    ).not.toBeNull();
+    other.focus();
+    expect(
+      screen.container.querySelector(
+        '[data-dictation-anchor][data-dictation-anchor-mode="active"]',
+      ),
+    ).not.toBeNull();
+
+    // Typing elsewhere in the editor keeps the dictation anchor independent of the typing cursor.
+    editor.commands.setTextSelection(1);
+    editor.view.dispatch(editor.state.tr.insertText("Start: ", 1));
+    expect(editor.state.selection.from).toBe(8);
+    await bridge.deliver({
+      kind: "transcript",
+      session: "no-live-anchor",
+      transcript: { text: "DICTATED ", submit: false },
+    });
+    expect(editor.getText()).toBe("Start: hello DICTATED world");
+    expect(
+      screen.container.querySelector(
+        '[data-dictation-anchor][data-dictation-anchor-mode="active"]',
+      ),
+    ).toBeNull();
+
+    // Emptying the document hides idle anchor even while blurred and connected.
+    editor.commands.clearContent();
+    other.focus();
+    expect(screen.container.querySelector("[data-dictation-anchor]")).toBeNull();
+
+    // Range selection shows [data-dictation-replace-range] and preserves selected text on cancel.
+    editor.commands.setContent("<p>hello world</p>");
+    editor.commands.setTextSelection({ from: 7, to: 12 });
+    editor.view.dom.focus();
+    await startActiveSession(bridge, "replace-range-cancel", ["live_transcript", "context"]);
+    expect(screen.container.querySelector("[data-dictation-replace-range]")?.textContent).toBe(
+      "world",
+    );
+    await bridge.deliver({
+      kind: "live_transcript",
+      session: "replace-range-cancel",
+      transcript: { revision: 1, stable: "universe", tentative: "" },
+    });
+    expect(screen.container.querySelector("[data-dictation-live-span]")?.textContent).toBe(
+      "universe",
+    );
+    await bridge.deliver({
+      kind: "ended",
+      session: "replace-range-cancel",
+      code: "user_cancelled",
+      message: null,
+    });
+    expect(editor.getText()).toBe("hello world");
+    expect(screen.container.querySelector("[data-dictation-replace-range]")).toBeNull();
+    expect(screen.container.querySelector("[data-dictation-live-span]")).toBeNull();
+  } finally {
+    stop();
+    unregister();
+    editor.destroy();
+  }
+});
+
+it("drags the dictation insertion anchor without stealing focus, updates context, relocates active live transcript spans, and primes idle anchors before capture", async () => {
+  await using screen = await render(
+    <>
+      <div data-testid="editor" style={{ width: 420, padding: 8, fontSize: 14, lineHeight: 1.6 }} />
+      <input aria-label="other" />
+    </>,
+    { router: false },
+  );
+  const editor = new Editor({
+    element: screen.getByTestId("editor").element() as HTMLElement,
+    extensions: [StarterKit],
+    content: "<p>alpha beta gamma</p>",
+  });
+  const unregister = registerDictationTiptap(editor);
+  using bridge = installDictationBridge();
+  const stop = startDictationTargets();
+  try {
+    const other = screen.getByRole("textbox", { name: "other" }).element() as HTMLInputElement;
+    editor.commands.setTextSelection(17);
+    editor.view.dom.focus();
+    await bridge.deliver({ kind: "connection", connected: true, features: ["context"] });
+    other.focus();
+    expect(document.activeElement).toBe(other);
+
+    // 1. Drag idle unfocused anchor from end of "alpha beta gamma" to between "alpha " and "beta" (pos 7).
+    const idleHandle = screen.container.querySelector<HTMLElement>(
+      "[data-dictation-anchor-handle]",
+    )!;
+    expect(idleHandle).not.toBeNull();
+    const pos7Coords = editor.view.coordsAtPos(7);
+    idleHandle.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 1,
+        clientX: idleHandle.getBoundingClientRect().left,
+        clientY: idleHandle.getBoundingClientRect().top,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        clientX: pos7Coords.left,
+        clientY: (pos7Coords.top + pos7Coords.bottom) / 2,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        clientX: pos7Coords.left,
+        clientY: (pos7Coords.top + pos7Coords.bottom) / 2,
+      }),
+    );
+    // Focus MUST NOT have moved away from `other`, and typing selection stayed at 17.
+    expect(document.activeElement).toBe(other);
+    expect(editor.state.selection.from).toBe(17);
+
+    // Starting/capturing dictation on the editor picks up the dragged idle anchor!
+    const target = captureDictationTarget(document);
+    // `other` is focused, so capture directly via `start(editor.view.dom)`!
+    target?.dispose();
+    const started = await dictationState.getState().start!(editor.view.dom);
+    expect(started).toBe(true);
+    expect(bridge.start).toHaveBeenCalledWith(
+      expect.objectContaining({
+        before_cursor: "alpha ",
+        after_cursor: "beta gamma",
+      }),
+    );
+
+    // Stream live transcript at the dragged anchor, edit it, then drag the active anchor to the start (pos 1).
+    await bridge.deliver({
+      kind: "live_transcript",
+      session: "started",
+      transcript: { revision: 1, stable: "one ", tentative: "two" },
+    });
+    expect(editor.getText()).toBe("alpha one two beta gamma".replace("two beta", "twobeta"));
+
+    // Edit inside the live span: change "two" -> "TWO "
+    const liveSpanTextPos = editor.getText().indexOf("two") + 1;
+    editor.view.dispatch(editor.state.tr.insertText("TWO ", liveSpanTextPos, liveSpanTextPos + 3));
+    expect(editor.getText()).toBe("alpha one TWO beta gamma");
+
+    // Drag active anchor handle to pos 1 (before "alpha").
+    const activeHandle = screen.container.querySelector<HTMLElement>(
+      '[data-dictation-anchor-mode="active"] [data-dictation-anchor-handle]',
+    )!;
+    expect(activeHandle).not.toBeNull();
+    const pos1Coords = editor.view.coordsAtPos(1);
+    activeHandle.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 2,
+        clientX: activeHandle.getBoundingClientRect().left,
+        clientY: activeHandle.getBoundingClientRect().top,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 2,
+        clientX: pos1Coords.left,
+        clientY: (pos1Coords.top + pos1Coords.bottom) / 2,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 2,
+        clientX: pos1Coords.left,
+        clientY: (pos1Coords.top + pos1Coords.bottom) / 2,
+      }),
+    );
+    // Live span relocated cleanly to the beginning with user's "TWO " edit preserved!
+    expect(editor.getText()).toBe("one TWO alpha beta gamma");
+
+    // Final unacked transcript delivers at the dragged location and preserves user's edit.
+    await bridge.deliver({
+      kind: "transcript",
+      session: "started",
+      transcript: { text: "one two three ", submit: false },
+    });
+    expect(editor.getText()).toBe("one TWO three alpha beta gamma");
+  } finally {
+    stop();
+    unregister();
+    editor.destroy();
+  }
+});
+
+it("allows live editing inside inline live transcripts, emits monotonic DDP user-edit events, honors acked_edit_revision and initLiveEditRevision, and isolates ComposerPromptEditorTiptap onChange from provisional text", async () => {
+  const onChange = vi.fn();
+  const editorRef = createRef<ComposerPromptEditorHandle>();
+
+  function ControlledComposer() {
+    const [value, setValue] = useState("Intro ");
+    const [cursor, setCursor] = useState(6);
+    return (
+      <ComposerPromptEditorTiptap
+        draftKey="live-edit-draft"
+        editorRef={editorRef}
+        value={value}
+        cursor={cursor}
+        contextRecords={new Map()}
+        skills={[]}
+        disabled={false}
+        placeholder="Ask anything"
+        onChange={(next, nextCursor) => {
+          onChange(next, nextCursor);
+          setValue(next);
+          setCursor(nextCursor);
+        }}
+        onPaste={() => {}}
+      />
+    );
+  }
+
+  await using screen = await render(<ControlledComposer />);
+  const editorDom = screen.getByTestId("composer-editor").element() as HTMLElement & {
+    editor: Editor;
+  };
+  const editor = editorDom.editor;
+  editor.commands.setTextSelection(7);
+  editorDom.focus();
+
+  const target = captureDictationTarget(document)!;
+  const edits: DictationLiveTranscriptUserEdit[] = [];
+  const unsubEdit = target.subscribeLiveTranscriptEdit?.((edit) => edits.push(edit));
+
+  try {
+    // Simulate resumed session after claim with prior last_edit_revision = 4.
+    target.initLiveEditRevision?.(4);
+
+    // Provider streams rev 1.
+    target.setLivePreview?.({ revision: 1, stable: "deploy to ", tentative: "prod" });
+    expect(editor.getText()).toBe("Intro deploy to prod");
+    // Provisional live transcript MUST NOT pollute controlled draft onChange or readContext().
+    expect(onChange).not.toHaveBeenCalled();
+    expect(target.readContext?.()).toMatchObject({
+      before_cursor: "Intro ",
+      after_cursor: "",
+    });
+
+    // User clicks into live span and corrects "prod" -> "staging" using real keyboard input.
+    const prodPos = editor.getText().indexOf("prod") + 1;
+    editor.commands.setTextSelection({ from: prodPos, to: prodPos + 4 });
+    editor.view.focus();
+    await userEvent.keyboard("staging");
+    expect(editor.getText()).toBe("Intro deploy to staging");
+    expect(onChange).not.toHaveBeenCalled();
+    expect(edits[0]?.edit_revision).toBe(5);
+    expect(
+      edits.every((e, idx) => idx === 0 || e.edit_revision === edits[idx - 1]!.edit_revision + 1),
+    ).toBe(true);
+    expect(edits.at(-1)).toEqual({
+      edit_revision: 5 + "staging".length - 1,
+      base_revision: 1,
+      text: "deploy to staging",
+    });
+    const revAfterStaging = edits.at(-1)!.edit_revision;
+
+    // Place typing caret inside "deploy" and verify streaming append at the end keeps caret steady.
+    const caretInDeploy = editor.getText().indexOf("deploy") + 3;
+    editor.commands.setTextSelection(caretInDeploy);
+
+    // Subsequent unacked provider update preserves user's "staging" edit while appending new words.
+    target.setLivePreview?.({
+      revision: 2,
+      stable: "deploy to prod ",
+      tentative: "tonite",
+    });
+    expect(editor.getText()).toBe("Intro deploy to staging tonite");
+    expect(editor.state.selection.from).toBe(caretInDeploy);
+    expect(onChange).not.toHaveBeenCalled();
+
+    // User edits outside the live span ("Intro " -> "Plan: Intro "): onChange receives committed text ONLY.
+    editor.view.dispatch(editor.state.tr.insertText("Plan: ", 1));
+    expect(editor.getText()).toBe("Plan: Intro deploy to staging tonite");
+    expect(onChange).toHaveBeenLastCalledWith("Plan: Intro ", expect.any(Number));
+    expect(target.readContext?.()).toMatchObject({
+      before_cursor: "Plan: Intro ",
+      after_cursor: "",
+    });
+
+    // Provider update that acknowledges latest edit_revision is accepted directly.
+    target.setLivePreview?.({
+      revision: 3,
+      stable: "deploy to staging tonight",
+      tentative: "",
+      acked_edit_revision: revAfterStaging,
+    });
+    expect(editor.getText()).toBe("Plan: Intro deploy to staging tonight");
+
+    // User makes another edit right before final transcript arrives with older acked_edit_revision.
+    const tonightPos = editor.getText().indexOf("tonight") + 1;
+    editor.view.dispatch(editor.state.tr.insertText("tomorrow", tonightPos, tonightPos + 7));
+    expect(edits.at(-1)).toEqual({
+      edit_revision: revAfterStaging + 1,
+      base_revision: 3,
+      text: "deploy to staging tomorrow",
+    });
+
+    // Final transcript (acked_edit_revision < latest) reconciles cleanly and commits via onChange.
+    expect(
+      target.apply("deploy to staging tonight.", false, { acked_edit_revision: revAfterStaging }),
+    ).toBe(true);
+    expect(editor.getText()).toBe("Plan: Intro deploy to staging tomorrow.");
+    expect(screen.container.querySelector("[data-dictation-live-span]")).toBeNull();
+    expect(onChange).toHaveBeenLastCalledWith(
+      "Plan: Intro deploy to staging tomorrow.",
+      expect.any(Number),
+    );
+  } finally {
+    unsubEdit?.();
+    target.dispose();
   }
 });
 

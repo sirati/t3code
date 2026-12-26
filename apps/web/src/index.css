@@ -2916,6 +2916,149 @@ code {
   margin: 0;
 }
 
+/* Dictation insertion anchor & inline editable live transcript decorations (dictationTiptap.ts).
+   Zero layout width/height on the anchor wrapper avoids shifting line-height or text wrapping. */
+[data-dictation-anchor] {
+  position: relative;
+  display: inline-block;
+  width: 0;
+  height: 0;
+  vertical-align: baseline;
+  overflow: visible;
+  user-select: none;
+  pointer-events: none;
+  z-index: 2;
+}
+
+[data-dictation-anchor-bar] {
+  position: absolute;
+  left: -1px;
+  bottom: -0.18em;
+  width: 2px;
+  height: 1.24em;
+  border-radius: 9999px;
+  pointer-events: none;
+  transition:
+    background-color 120ms ease-out,
+    opacity 120ms ease-out;
+}
+
+[data-dictation-anchor-mode="active"] [data-dictation-anchor-bar] {
+  background-color: var(--destructive);
+}
+
+[data-dictation-anchor-mode="idle"] [data-dictation-anchor-bar] {
+  background-color: color-mix(in srgb, var(--contrast-muted-foreground) 72%, transparent);
+}
+
+[data-dictation-anchor-mode="idle"][data-dictation-anchor-detached="true"]
+  [data-dictation-anchor-bar] {
+  background-color: var(--info);
+}
+
+[data-dictation-anchor-handle] {
+  position: absolute;
+  left: 0;
+  bottom: 0.92em;
+  transform: translateX(-50%);
+  width: 14px;
+  height: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+}
+
+[data-dictation-anchor-dragging="true"] [data-dictation-anchor-handle] {
+  pointer-events: none;
+  cursor: grabbing;
+}
+
+[data-dictation-anchor-pin] {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  box-shadow: 0 0 0 1.5px var(--background);
+  transition:
+    transform 120ms ease-out,
+    background-color 120ms ease-out;
+}
+
+[data-dictation-anchor-mode="active"] [data-dictation-anchor-pin] {
+  background-color: var(--destructive);
+}
+
+[data-dictation-anchor-mode="idle"] [data-dictation-anchor-pin] {
+  background-color: color-mix(in srgb, var(--contrast-muted-foreground) 80%, transparent);
+}
+
+[data-dictation-anchor-mode="idle"][data-dictation-anchor-detached="true"]
+  [data-dictation-anchor-pin] {
+  background-color: var(--info);
+}
+
+[data-dictation-anchor-handle]:hover [data-dictation-anchor-pin] {
+  transform: scale(1.22);
+}
+
+[data-dictation-anchor-mode="idle"]
+  [data-dictation-anchor-handle]:hover
+  [data-dictation-anchor-pin] {
+  background-color: var(--foreground);
+}
+
+[data-dictation-anchor-dragging="true"] [data-dictation-anchor-pin] {
+  transform: scale(1.3);
+  box-shadow:
+    0 0 0 1.5px var(--background),
+    0 0 0 3.5px color-mix(in srgb, var(--destructive) 30%, transparent);
+}
+
+[data-dictation-anchor-mode="idle"][data-dictation-anchor-dragging="true"]
+  [data-dictation-anchor-pin] {
+  background-color: var(--info);
+  box-shadow:
+    0 0 0 1.5px var(--background),
+    0 0 0 3.5px color-mix(in srgb, var(--info) 30%, transparent);
+}
+
+[data-dictation-replace-range] {
+  background-color: color-mix(in srgb, var(--destructive) 14%, transparent);
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--destructive) 55%, transparent);
+  border-radius: 2px;
+}
+
+[data-dictation-live-span] {
+  background-color: color-mix(in srgb, var(--info) 11%, transparent);
+  border-radius: 2px;
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: color-mix(in srgb, var(--info) 55%, transparent);
+  text-underline-offset: 3px;
+}
+
+[data-dictation-live-span][data-dictation-live-edited="true"] {
+  background-color: color-mix(in srgb, var(--info) 16%, transparent);
+  text-decoration-style: solid;
+  text-decoration-color: color-mix(in srgb, var(--info) 65%, transparent);
+}
+
+[data-dictation-live-span][data-dictation-live-moving="true"] {
+  opacity: 0.45;
+}
+
+[data-dictation-preview-stable] {
+  color: var(--contrast-foreground);
+}
+
+[data-dictation-preview-tentative] {
+  color: color-mix(in srgb, var(--contrast-muted-foreground) 78%, transparent);
+  font-style: italic;
+}
+
 @layer components {
   .chat-composer-lane {
     padding-inline-start: calc(

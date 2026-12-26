@@ -177,7 +177,9 @@ function isIndicatorNode(node: Node): boolean {
     (node.matches("[data-dictation-indicators]") ||
       node.closest("[data-dictation-indicators]") !== null ||
       node.matches("[data-dictation-live-preview-banner]") ||
-      node.closest("[data-dictation-live-preview-banner]") !== null)
+      node.closest("[data-dictation-live-preview-banner]") !== null ||
+      node.matches("[data-dictation-anchor]") ||
+      node.closest("[data-dictation-anchor]") !== null)
   );
 }
 
@@ -185,7 +187,8 @@ function isOwnDictationMutation(record: MutationRecord): boolean {
   if (
     record.target instanceof Element &&
     (record.target.closest("[data-dictation-indicators]") ||
-      record.target.closest("[data-dictation-live-preview-banner]"))
+      record.target.closest("[data-dictation-live-preview-banner]") ||
+      record.target.closest("[data-dictation-anchor]"))
   ) {
     return true;
   }

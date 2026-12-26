@@ -28,13 +28,29 @@ export type DictationTargetDisposeReason =
   | "timeout"
   | "teardown";
 
+export interface DictationLiveTranscriptUserEdit {
+  readonly edit_revision: number;
+  readonly base_revision: number;
+  readonly text: string;
+}
+
+export type DictationLiveTranscriptUpdate = DesktopDictationLiveTranscript & {
+  readonly acked_edit_revision?: number | null;
+};
+
+export interface DictationApplyOptions {
+  readonly acked_edit_revision?: number | null;
+}
+
 export interface DictationTarget {
-  apply(text: string, submit: boolean): boolean;
+  apply(text: string, submit: boolean, options?: DictationApplyOptions): boolean;
   dispose(reason?: DictationTargetDisposeReason): void;
   failureReason?(): string | null;
   readContext?(): DesktopDictationContext | null;
   subscribeContext?(onChange: () => void): () => void;
-  setLivePreview?(preview: DesktopDictationLiveTranscript | null): void;
+  setLivePreview?(preview: DictationLiveTranscriptUpdate | null): void;
+  initLiveEditRevision?(lastEditRevision: number): void;
+  subscribeLiveTranscriptEdit?(onEdit: (edit: DictationLiveTranscriptUserEdit) => void): () => void;
   readonly rendersLivePreviewInline?: boolean;
 }
 
@@ -377,7 +393,7 @@ export function startDictationTargets() {
 
   const applyLiveTranscript = (
     entry: Session,
-    transcript: DesktopDictationLiveTranscript | null,
+    transcript: DictationLiveTranscriptUpdate | null,
   ) => {
     if (transcript === null) {
       entry.liveTranscript = null;
@@ -404,6 +420,13 @@ export function startDictationTargets() {
     entry.phase = snapshot.status.phase === "processing" ? "processing" : "capturing";
     entry.canMove = entry.phase === "capturing";
     entry.lastSentContextJson = JSON.stringify(sentContext);
+    if ("last_edit_revision" in snapshot) {
+      const lastEditRevision = (snapshot as { readonly last_edit_revision?: unknown })
+        .last_edit_revision;
+      if (typeof lastEditRevision === "number" && Number.isFinite(lastEditRevision)) {
+        entry.target?.initLiveEditRevision?.(lastEditRevision);
+      }
+    }
     if (snapshot.latest_transcript) {
       applyLiveTranscript(entry, snapshot.latest_transcript);
     }
@@ -837,9 +860,21 @@ export function startDictationTargets() {
       try {
         if (entry) {
           stopContextSync(entry);
-          applyLiveTranscript(entry, null);
+          // Clear session-level liveTranscript without calling target.setLivePreview(null) first so
+          // inline editable targets can merge local live edits and commit in one atomic transaction.
+          entry.liveTranscript = null;
         }
-        applied = entry?.target?.apply(event.transcript.text, event.transcript.submit) ?? false;
+        const ackedEditRevision =
+          "acked_edit_revision" in event.transcript
+            ? (event.transcript as { readonly acked_edit_revision?: number | null })
+                .acked_edit_revision
+            : undefined;
+        applied =
+          ackedEditRevision !== undefined
+            ? (entry?.target?.apply(event.transcript.text, event.transcript.submit, {
+                acked_edit_revision: ackedEditRevision,
+              }) ?? false)
+            : (entry?.target?.apply(event.transcript.text, event.transcript.submit) ?? false);
         if (!applied) {
           error = !entry
             ? "The renderer no longer has this dictation session."

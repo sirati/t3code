@@ -528,7 +528,7 @@ function usageCandidates(
  * Merging preserves exact cross-DB `resolveCandidates` results whenever at least one
  * candidate already has a concrete model (quality 4) or both share the same `modelId`.
  */
-export function compactDatabaseCandidates(candidates: readonly UsageCandidate[]): {
+function compactDatabaseCandidates(candidates: readonly UsageCandidate[]): {
   readonly candidates: UsageCandidate[];
   readonly removed: number;
 } {

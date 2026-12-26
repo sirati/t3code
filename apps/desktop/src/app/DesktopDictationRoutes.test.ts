@@ -185,3 +185,72 @@ it("tracks externalActive and clears all sessions cleanly on broker disconnect",
     router.clear();
   }
 });
+
+it("permits asymmetric context/live_transcript_edit routing and forwards lastEditRevision and acked_edit_revision", () => {
+  const events: Array<{ window: number; event: DesktopDictationEvent }> = [];
+  const router = new DesktopDictationRoutes(
+    (window, event) => events.push({ window, event }),
+    () => {},
+  );
+  try {
+    router.listen(1);
+    router.activateFromSnapshot(
+      makeSnapshot("asym", {
+        features: ["visualization", "live_transcript"],
+        last_edit_revision: 7,
+      }),
+      1,
+    );
+    expect(router.canUpdateContext("asym", 1)).toBe(true);
+    expect(router.canSendLiveTranscriptEdit("asym", 1)).toBe(true);
+    expect(router.canUpdateContext("asym", 2)).toBe(false);
+    expect(router.canSendLiveTranscriptEdit("asym", 2)).toBe(false);
+    expect(events.at(-1)?.event).toMatchObject({
+      kind: "active",
+      session: "asym",
+      lastEditRevision: 7,
+    });
+
+    router.recordLiveEditRevision("asym", 9);
+    router.liveTranscript("asym", {
+      revision: 1,
+      stable: "edited",
+      tentative: "",
+      acked_edit_revision: 9,
+    });
+    expect(events.at(-1)?.event).toEqual({
+      kind: "live_transcript",
+      session: "asym",
+      transcript: {
+        revision: 1,
+        stable: "edited",
+        tentative: "",
+        acked_edit_revision: 9,
+      },
+    });
+
+    expect(
+      router.deliver("asym", {
+        text: "edited.",
+        submit: false,
+        acked_edit_revision: 9,
+      }),
+    ).toBe(true);
+    expect(events.at(-1)).toEqual({
+      window: 1,
+      event: {
+        kind: "transcript",
+        session: "asym",
+        transcript: {
+          text: "edited.",
+          submit: false,
+          acked_edit_revision: 9,
+        },
+      },
+    });
+    expect(router.canUpdateContext("asym", 1)).toBe(false);
+    expect(router.canSendLiveTranscriptEdit("asym", 1)).toBe(false);
+  } finally {
+    router.clear();
+  }
+});

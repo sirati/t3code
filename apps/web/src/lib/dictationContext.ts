@@ -1,11 +1,13 @@
-import type { DesktopDictationContext } from "@t3tools/contracts";
+import type { DesktopDictationContext, DesktopDictationContextItem } from "@t3tools/contracts";
 
 export const MAX_CONTEXT_TEXT_BYTES = 4096;
+export const MAX_CONTEXT_ITEMS = 32;
+export const MAX_CONTEXT_TOTAL_BYTES = 65_536;
 export const MAX_CONTEXT_IDENTIFIER_BYTES = 256;
 export const MAX_CONTEXT_VOCABULARY = 128;
 
+const DEFAULT_MAX_CONVERSATION_TURNS = 12;
 const OPEN_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
-
 const SECRET_AUTOCOMPLETE_EXACT = new Set(["current-password", "new-password", "one-time-code"]);
 
 function utf8CodePointLength(cp: number): number {
@@ -16,9 +18,22 @@ function utf8CodePointLength(cp: number): number {
 }
 
 /**
+ * Returns the exact UTF-8 octet length of `text` (treating lone surrogates as 0 once stripped).
+ */
+export function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length;) {
+    const cp = text.codePointAt(i)!;
+    bytes += utf8CodePointLength(cp);
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return bytes;
+}
+
+/**
  * Removes unpaired UTF-16 surrogates so serialized wire payloads remain valid I-JSON (RFC 7493).
  */
-export function stripLoneSurrogates(text: string): string {
+function stripLoneSurrogates(text: string): string {
   let out = "";
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
@@ -58,7 +73,7 @@ export function truncateUtf8Prefix(text: string, maxBytes: number): string {
 
 /**
  * Truncates `text` to its trailing suffix of at most `maxBytes` UTF-8 octets without splitting
- * a multi-byte UTF-8 sequence or UTF-16 surrogate pair. Used for `before_cursor` and `surrounding`.
+ * a multi-byte UTF-8 sequence or UTF-16 surrogate pair. Used for `before_cursor` and trailing items.
  */
 export function truncateUtf8Suffix(text: string, maxBytes: number): string {
   if (maxBytes <= 0 || text.length === 0) return "";
@@ -182,9 +197,9 @@ export function isSecretDictationElement(element: Element): boolean {
   return false;
 }
 
-export function sanitizeFieldKind(kind?: string | null): string | null {
-  if (!kind) return null;
-  const trimmed = kind.trim();
+function sanitizeOpenCode(value?: string | null): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
   return OPEN_CODE_RE.test(trimmed) ? trimmed : null;
 }
 
@@ -202,55 +217,150 @@ export function sanitizeVocabulary(items?: readonly string[] | null): string[] |
   return result.length > 0 ? result : null;
 }
 
+export interface DictationContextItemInput {
+  readonly kind: string;
+  readonly role?: string | null | undefined;
+  readonly label?: string | null | undefined;
+  readonly language?: string | null | undefined;
+  readonly text: string;
+}
+
 export interface DictationContextInput {
   readonly fieldKind?: string | null | undefined;
+  readonly language?: string | null | undefined;
   readonly location?: string | null | undefined;
+  readonly title?: string | null | undefined;
+  readonly summary?: string | null | undefined;
   readonly beforeCursor?: string | null | undefined;
   readonly selected?: string | null | undefined;
   readonly afterCursor?: string | null | undefined;
-  readonly surrounding?: string | null | undefined;
+  readonly items?: readonly DictationContextItemInput[] | null | undefined;
   readonly vocabulary?: readonly string[] | null | undefined;
+}
+
+export function buildConversationTurnItems(
+  messages: ReadonlyArray<{ readonly role: string; readonly text: string }>,
+  maxTurns = DEFAULT_MAX_CONVERSATION_TURNS,
+): DictationContextItemInput[] {
+  if (maxTurns <= 0 || messages.length === 0) return [];
+  const turns: DictationContextItemInput[] = [];
+  for (const message of messages) {
+    if (message.role !== "user" && message.role !== "assistant") continue;
+    const trimmed = message.text.trim();
+    if (trimmed.length === 0) continue;
+    turns.push({
+      kind: "conversation_turn",
+      role: message.role,
+      text: trimmed,
+    });
+  }
+  return turns.length > maxTurns ? turns.slice(-maxTurns) : turns;
+}
+
+function truncateItemText(kind: string, cleanText: string, maxBytes: number): string {
+  return kind === "surrounding_before" || kind === "conversation_turn"
+    ? truncateUtf8Suffix(cleanText, maxBytes)
+    : truncateUtf8Prefix(cleanText, maxBytes);
 }
 
 export function buildDictationContext(
   input: DictationContextInput,
 ): DesktopDictationContext | null {
-  const field_kind = sanitizeFieldKind(input.fieldKind);
+  const field_kind = sanitizeOpenCode(input.fieldKind);
+  const language = sanitizeOpenCode(input.language);
   const location = input.location ? sanitizeContextIdentifier(input.location) : null;
-  const before_cursor =
-    input.beforeCursor !== undefined && input.beforeCursor !== null
-      ? truncateUtf8Suffix(sanitizeContextText(input.beforeCursor), MAX_CONTEXT_TEXT_BYTES)
-      : null;
-  const selected =
-    input.selected !== undefined && input.selected !== null
-      ? truncateUtf8Prefix(sanitizeContextText(input.selected), MAX_CONTEXT_TEXT_BYTES)
-      : null;
-  const after_cursor =
-    input.afterCursor !== undefined && input.afterCursor !== null
-      ? truncateUtf8Prefix(sanitizeContextText(input.afterCursor), MAX_CONTEXT_TEXT_BYTES)
-      : null;
-  const surrounding =
-    input.surrounding !== undefined && input.surrounding !== null
-      ? truncateUtf8Suffix(sanitizeContextText(input.surrounding), MAX_CONTEXT_TEXT_BYTES)
-      : null;
+  const title = input.title ? sanitizeContextIdentifier(input.title) : null;
   const vocabulary = sanitizeVocabulary(input.vocabulary);
+
+  // Enforce RFC §5.4.5 per-field (4096 B) and combined (65536 B) UTF-8 byte limits.
+  let remainingBytes = MAX_CONTEXT_TOTAL_BYTES;
+  const takeText = (raw: string | null | undefined, mode: "prefix" | "suffix"): string | null => {
+    if (raw === undefined || raw === null) return null;
+    const limit = Math.min(MAX_CONTEXT_TEXT_BYTES, remainingBytes);
+    const clean = sanitizeContextText(raw);
+    const truncated =
+      mode === "suffix" ? truncateUtf8Suffix(clean, limit) : truncateUtf8Prefix(clean, limit);
+    remainingBytes = Math.max(0, remainingBytes - utf8ByteLength(truncated));
+    return truncated;
+  };
+
+  // Prioritize active cursor fields first (4 * 4096 B max leaves >= 49152 B for items).
+  const before_cursor = takeText(input.beforeCursor, "suffix");
+  const selected = takeText(input.selected, "prefix");
+  const after_cursor = takeText(input.afterCursor, "prefix");
+  const summary = takeText(input.summary, "prefix");
+
+  let items: DesktopDictationContextItem[] | null = null;
+  if (input.items && input.items.length > 0) {
+    // Prepare valid items in order, cap to the newest MAX_CONTEXT_ITEMS entries, then allocate the
+    // remaining combined byte budget from newest to oldest so recent turns and quoted excerpts survive.
+    const validCandidates: Array<{
+      readonly kind: string;
+      readonly role: string | null;
+      readonly label: string | null;
+      readonly language: string | null;
+      readonly cleanText: string;
+    }> = [];
+    for (const raw of input.items) {
+      const kind = sanitizeOpenCode(raw.kind);
+      if (!kind) continue;
+      validCandidates.push({
+        kind,
+        role: raw.role ? sanitizeContextIdentifier(raw.role) : null,
+        label: raw.label ? sanitizeContextIdentifier(raw.label) : null,
+        language: sanitizeOpenCode(raw.language),
+        cleanText: sanitizeContextText(raw.text),
+      });
+    }
+    const capped =
+      validCandidates.length > MAX_CONTEXT_ITEMS
+        ? validCandidates.slice(-MAX_CONTEXT_ITEMS)
+        : validCandidates;
+
+    const keptReversed: DesktopDictationContextItem[] = [];
+    for (let i = capped.length - 1; i >= 0; i -= 1) {
+      const candidate = capped[i]!;
+      const limit = Math.min(MAX_CONTEXT_TEXT_BYTES, remainingBytes);
+      if (candidate.cleanText.length > 0 && limit === 0) break;
+      const text = truncateItemText(candidate.kind, candidate.cleanText, limit);
+      if (candidate.cleanText.length > 0 && text.length === 0) break;
+      remainingBytes = Math.max(0, remainingBytes - utf8ByteLength(text));
+      keptReversed.push({
+        kind: candidate.kind,
+        ...(candidate.role !== null ? { role: candidate.role } : {}),
+        ...(candidate.label !== null ? { label: candidate.label } : {}),
+        ...(candidate.language !== null ? { language: candidate.language } : {}),
+        text,
+      });
+    }
+    if (keptReversed.length > 0) {
+      keptReversed.reverse();
+      items = keptReversed;
+    }
+  }
 
   const ctx: {
     field_kind?: string;
+    language?: string;
     location?: string;
+    title?: string;
+    summary?: string;
     before_cursor?: string;
     selected?: string;
     after_cursor?: string;
-    surrounding?: string;
+    items?: DesktopDictationContextItem[];
     vocabulary?: string[];
   } = {};
 
   if (field_kind !== null) ctx.field_kind = field_kind;
+  if (language !== null) ctx.language = language;
   if (location !== null) ctx.location = location;
+  if (title !== null) ctx.title = title;
+  if (summary !== null) ctx.summary = summary;
   if (before_cursor !== null) ctx.before_cursor = before_cursor;
   if (selected !== null) ctx.selected = selected;
   if (after_cursor !== null) ctx.after_cursor = after_cursor;
-  if (surrounding !== null) ctx.surrounding = surrounding;
+  if (items !== null) ctx.items = items;
   if (vocabulary !== null) ctx.vocabulary = vocabulary;
 
   return Object.keys(ctx).length > 0 ? ctx : null;
@@ -274,8 +384,11 @@ export function readDomInputContext(
   element: HTMLInputElement | HTMLTextAreaElement,
   overrides?: {
     readonly fieldKind?: string | null | undefined;
+    readonly language?: string | null | undefined;
     readonly location?: string | null | undefined;
-    readonly surrounding?: string | null | undefined;
+    readonly title?: string | null | undefined;
+    readonly summary?: string | null | undefined;
+    readonly items?: readonly DictationContextItemInput[] | null | undefined;
     readonly vocabulary?: readonly string[] | null | undefined;
   },
 ): DesktopDictationContext | null {
@@ -296,11 +409,14 @@ export function readDomInputContext(
 
   return buildDictationContext({
     fieldKind: inferredKind,
+    language: overrides?.language,
     location: overrides?.location ?? resolveElementLocation(element),
+    title: overrides?.title,
+    summary: overrides?.summary,
     beforeCursor: value.slice(0, clampedStart),
     selected: value.slice(clampedStart, clampedEnd),
     afterCursor: value.slice(clampedEnd),
-    surrounding: overrides?.surrounding,
+    items: overrides?.items,
     vocabulary: overrides?.vocabulary,
   });
 }

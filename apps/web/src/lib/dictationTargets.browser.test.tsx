@@ -20,6 +20,7 @@ import {
   type DesktopDictationContext,
   type DesktopDictationEndReply,
   type DesktopDictationEvent,
+  type DesktopDictationLiveTranscriptEdit,
   type DesktopDictationSessionResult,
   type DesktopDictationSessionSnapshot,
   type DesktopDictationSessionStatus,
@@ -31,6 +32,7 @@ import {
 import { ToastProvider } from "../components/ui/toast";
 import {
   CONTEXT_DEBOUNCE_MS,
+  LIVE_EDIT_DEBOUNCE_MS,
   captureDictationTarget,
   registerDictationEditor,
   startDictationTargets,
@@ -39,7 +41,13 @@ import {
 import { registerDictationTiptap } from "./dictationTiptap";
 import "../index.css";
 
-const DEFAULT_FEATURES = ["visualization", "live_transcript", "end_intent", "context"] as const;
+const DEFAULT_FEATURES = [
+  "visualization",
+  "live_transcript",
+  "live_transcript_edit",
+  "end_intent",
+  "context",
+] as const;
 
 const CAPTURING_STATUS: DesktopDictationSessionStatus = {
   phase: "capturing",
@@ -113,6 +121,9 @@ function installDictationBridge(options?: {
   const updateContext = vi.fn(
     async (_session: string, _context: DesktopDictationContext | null) => {},
   );
+  const liveTranscriptEdit = vi.fn(
+    async (_session: string, _edit: DesktopDictationLiveTranscriptEdit) => {},
+  );
   const end = vi.fn(
     async (_session: string): Promise<DesktopDictationEndReply> =>
       options?.endReply ?? { accepted: true },
@@ -138,6 +149,7 @@ function installDictationBridge(options?: {
         accept,
         decline,
         updateContext,
+        liveTranscriptEdit,
         end,
         move,
         ack,
@@ -152,6 +164,7 @@ function installDictationBridge(options?: {
     accept,
     decline,
     updateContext,
+    liveTranscriptEdit,
     end,
     move,
     ack,
@@ -1788,4 +1801,225 @@ it("waits on Send without end_intent, and requires Broker end acceptance when en
   expect(sentPrompts).toEqual([
     `See ${serializeAssistantCitation(withAssistantCitationComment(citation, "Note inserted final"))} `,
   ]);
+});
+
+it("syncs debounced live_transcript_edit over bridge asymmetrically, flushes before end(), seeds last_edit_revision on claim, and reconciles acked_edit_revision", async () => {
+  await using screen = await render(<div data-testid="editor" />, { router: false });
+  using _timers = fakeTimers();
+  const editor = new Editor({
+    element: screen.getByTestId("editor").element() as HTMLElement,
+    extensions: [StarterKit],
+    content: "<p>Base:</p>",
+  });
+  editor.view.dispatch(editor.state.tr.insertText(" ", 6));
+  const unregister = registerDictationTiptap(editor, undefined, undefined, () => ({
+    fieldKind: "prompt",
+    title: "DDP Rev2 Thread",
+    items: [{ kind: "conversation_turn", role: "user", text: "Check live edits" }],
+  }));
+  // Capture provider omits both live_transcript_edit and context, while Consumer negotiated both!
+  const callOrder: string[] = [];
+  using bridge = installDictationBridge({
+    claimSnapshot: makeSnapshot("rev2-edit", {
+      features: ["visualization", "live_transcript", "end_intent"],
+      latest_transcript: { revision: 2, stable: "ship ", tentative: "prod" },
+      last_edit_revision: 4,
+    }),
+  });
+  bridge.liveTranscriptEdit.mockImplementation(async () => {
+    callOrder.push("liveTranscriptEdit");
+  });
+  bridge.end.mockImplementation(async () => {
+    callOrder.push("end");
+    return { accepted: true };
+  });
+  const stop = startDictationTargets();
+  try {
+    await bridge.deliver({
+      kind: "connection",
+      connected: true,
+      features: [
+        "visualization",
+        "live_transcript",
+        "live_transcript_edit",
+        "end_intent",
+        "context",
+      ],
+    });
+    editor.commands.setTextSelection(7);
+    editor.view.dom.focus();
+
+    const claimed = await dictationState.getState().claim!(editor.view.dom);
+    expect(claimed).toBe(true);
+    expect(bridge.claim).toHaveBeenCalledWith(
+      expect.objectContaining({
+        field_kind: "prompt",
+        title: "DDP Rev2 Thread",
+        before_cursor: "Base: ",
+        items: [{ kind: "conversation_turn", role: "user", text: "Check live edits" }],
+      }),
+    );
+    expect(editor.getText()).toBe("Base: ship prod");
+
+    // 1. User types two rapid edits inside the live span: edit_revision starts at 5 (above last_edit_revision=4), debounced by 150ms.
+    const prodPos = editor.getText().indexOf("prod") + 1;
+    editor.view.dispatch(editor.state.tr.insertText("stag", prodPos, prodPos + 4));
+    editor.view.dispatch(editor.state.tr.insertText("ing", prodPos + 4, prodPos + 4));
+    expect(editor.getText()).toBe("Base: ship staging");
+    await vi.advanceTimersByTimeAsync(LIVE_EDIT_DEBOUNCE_MS - 1);
+    expect(bridge.liveTranscriptEdit).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(bridge.liveTranscriptEdit).toHaveBeenCalledTimes(1);
+    expect(bridge.liveTranscriptEdit).toHaveBeenCalledWith("rev2-edit", {
+      edit_revision: 6,
+      base_revision: 2,
+      text: "ship staging",
+    });
+
+    // Asymmetric context update also fires when editing outside live span even though session.features omits "context".
+    editor.view.dispatch(editor.state.tr.insertText("Now ", 1));
+    await vi.advanceTimersByTimeAsync(CONTEXT_DEBOUNCE_MS);
+    expect(bridge.updateContext).toHaveBeenCalledWith(
+      "rev2-edit",
+      expect.objectContaining({
+        field_kind: "prompt",
+        title: "DDP Rev2 Thread",
+        before_cursor: "Now Base: ",
+      }),
+    );
+
+    // 2. Provider acks edit_revision 6 in live_transcript rev 3.
+    await bridge.deliver({
+      kind: "live_transcript",
+      session: "rev2-edit",
+      transcript: {
+        revision: 3,
+        stable: "ship staging ",
+        tentative: "tonight",
+        acked_edit_revision: 6,
+      },
+    });
+    expect(editor.getText()).toBe("Now Base: ship staging tonight");
+
+    // 3. User makes one last keystroke and immediately clicks Finish (end) BEFORE debounce expires:
+    // liveTranscriptEdit MUST flush immediately BEFORE bridge.end("rev2-edit")!
+    callOrder.length = 0;
+    const tonightPos = editor.getText().indexOf("tonight") + 1;
+    editor.view.dispatch(editor.state.tr.insertText("tomorrow", tonightPos, tonightPos + 7));
+    expect(editor.getText()).toBe("Now Base: ship staging tomorrow");
+
+    const endReply = await dictationState.getState().end!("rev2-edit");
+    expect(endReply).toEqual({ accepted: true });
+    expect(callOrder).toEqual(["liveTranscriptEdit", "end"]);
+    expect(bridge.liveTranscriptEdit).toHaveBeenLastCalledWith("rev2-edit", {
+      edit_revision: 7,
+      base_revision: 3,
+      text: "ship staging tomorrow",
+    });
+
+    // 4. Final transcript arrives with acked_edit_revision=6 (< latest 7) -> local "tomorrow" preserved!
+    await bridge.deliver({
+      kind: "transcript",
+      session: "rev2-edit",
+      transcript: {
+        text: "ship staging tonight.",
+        submit: false,
+        acked_edit_revision: 6,
+      },
+    });
+    expect(editor.getText()).toBe("Now Base: ship staging tomorrow.");
+    expect(bridge.ack).toHaveBeenCalledWith("rev2-edit", true, null);
+  } finally {
+    stop();
+    unregister();
+    editor.destroy();
+  }
+});
+
+it("advances VoiceWaveform on repeated identical loud levels while staying quiet without DOM mutations on silent noise", async () => {
+  await using screen = await render(
+    <>
+      <input aria-label="wave-field" />
+      <DictationIndicators />
+    </>,
+    { router: false },
+  );
+  using bridge = installDictationBridge();
+  const stop = startDictationTargets();
+  using _cleanup = { [Symbol.dispose]: stop };
+
+  const input = screen.getByRole("textbox", { name: "wave-field" }).element() as HTMLInputElement;
+  input.focus();
+  await startActiveSession(bridge, "wave", ["visualization"]);
+
+  const statusEl = page.getByRole("status", { name: "Recording: wave-field", exact: true });
+  await expect.element(statusEl).toBeVisible();
+
+  // Repeated identical loud speech frames (1.0, 1.0, 1.0) MUST advance across consecutive bars (no freeze!).
+  for (let i = 0; i < 3; i += 1) {
+    await bridge.deliver({
+      kind: "visualization",
+      session: "wave",
+      frame: { level: 1, bands: null },
+    });
+  }
+  await vi.waitFor(() => {
+    const bars = statusEl.element().querySelectorAll<HTMLElement>("span");
+    expect(bars[bars.length - 1]?.style.transform).toBe("scaleY(1)");
+    expect(bars[bars.length - 2]?.style.transform).toBe("scaleY(1)");
+    expect(bars[bars.length - 3]?.style.transform).toBe("scaleY(1)");
+    expect(bars[bars.length - 4]?.style.transform).toBe("scaleY(0.2)");
+  });
+
+  // Flush the 24-bar buffer back to rest with sub-noise-floor silence frames (< 0.02).
+  for (let i = 0; i < 25; i += 1) {
+    await bridge.deliver({
+      kind: "visualization",
+      session: "wave",
+      frame: { level: 0.005 + (i % 3) * 0.003, bands: null },
+    });
+  }
+  await vi.waitFor(() => {
+    const bars = statusEl.element().querySelectorAll<HTMLElement>("span");
+    expect([...bars].every((bar) => bar.style.transform === "scaleY(0.2)")).toBe(true);
+  });
+
+  // Once settled at rest, further silent noise frames MUST NOT mutate bar styles at all!
+  const waveContainer = statusEl
+    .element()
+    .querySelector<HTMLElement>('[data-dictation-visualization="level"]')!;
+  let styleMutations = 0;
+  const observer = new MutationObserver((records) => {
+    styleMutations += records.length;
+  });
+  observer.observe(waveContainer, { attributes: true, attributeFilter: ["style"], subtree: true });
+  try {
+    const seqBeforeNoise = dictationState.getState().visualization.wave?.sampleSeq ?? 0;
+    for (let i = 0; i < 10; i += 1) {
+      await bridge.deliver({
+        kind: "visualization",
+        session: "wave",
+        frame: { level: 0.001 + (i % 5) * 0.003, bands: null },
+      });
+    }
+    await vi.waitFor(() => {
+      expect(dictationState.getState().visualization.wave?.sampleSeq).toBe(seqBeforeNoise + 10);
+    });
+    expect(styleMutations).toBe(0);
+
+    // Real audio above the noise floor wakes the waveform back up cleanly.
+    await bridge.deliver({
+      kind: "visualization",
+      session: "wave",
+      frame: { level: 0.6, bands: null },
+    });
+    await vi.waitFor(() => {
+      expect(styleMutations).toBeGreaterThan(0);
+      const bars = statusEl.element().querySelectorAll<HTMLElement>("span");
+      expect(bars[bars.length - 1]?.style.transform).toBe("scaleY(0.6)");
+    });
+  } finally {
+    observer.disconnect();
+  }
 });

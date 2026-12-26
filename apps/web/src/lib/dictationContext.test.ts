@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   MAX_CONTEXT_IDENTIFIER_BYTES,
+  MAX_CONTEXT_ITEMS,
   MAX_CONTEXT_TEXT_BYTES,
+  MAX_CONTEXT_TOTAL_BYTES,
   MAX_CONTEXT_VOCABULARY,
+  buildConversationTurnItems,
   buildDictationContext,
   isSecretDictationElement,
   readDomInputContext,
@@ -12,6 +15,7 @@ import {
   sanitizeVocabulary,
   truncateUtf8Prefix,
   truncateUtf8Suffix,
+  utf8ByteLength,
 } from "./dictationContext";
 
 const utf8Bytes = (value: string) => new TextEncoder().encode(value).byteLength;
@@ -152,5 +156,118 @@ describe("dictationContext (DDP 0.1 §5.4.5 & §9.4)", () => {
       selected: "world",
       after_cursor: "",
     });
+  });
+
+  it("builds DDP 0.1 Rev2 structured context with comment field_kind, title, language, summary, conversation_turn, and quoted_excerpt items", () => {
+    const turns = buildConversationTurnItems([
+      { role: "system", text: "ignored system prompt" },
+      { role: "user", text: "   " },
+      { role: "user", text: "How does DDP Rev2 work?" },
+      { role: "assistant", text: "The Broker stores latest_context for processors." },
+    ]);
+    expect(turns).toEqual([
+      { kind: "conversation_turn", role: "user", text: "How does DDP Rev2 work?" },
+      {
+        kind: "conversation_turn",
+        role: "assistant",
+        text: "The Broker stores latest_context for processors.",
+      },
+    ]);
+
+    const ctx = buildDictationContext({
+      fieldKind: "comment",
+      language: "markdown",
+      location: "Citation comment",
+      title: "DDP 0.1 Rev2\x00 Thread",
+      summary: "Reviewing structured context.",
+      beforeCursor: "Clarify ",
+      selected: "",
+      afterCursor: "",
+      items: [
+        ...turns,
+        {
+          kind: "quoted_excerpt",
+          role: "assistant",
+          label: "Quoted passage being commented on",
+          language: "rust",
+          text: "latest_context for processors",
+        },
+        {
+          kind: "INVALID KIND!",
+          text: "dropped because kind is not an OpenCode",
+        },
+      ],
+      vocabulary: ["DictationContext", "LiveTranscriptEdit"],
+    });
+
+    expect(ctx).toEqual({
+      field_kind: "comment",
+      language: "markdown",
+      location: "Citation comment",
+      title: "DDP 0.1 Rev2 Thread",
+      summary: "Reviewing structured context.",
+      before_cursor: "Clarify ",
+      selected: "",
+      after_cursor: "",
+      items: [
+        { kind: "conversation_turn", role: "user", text: "How does DDP Rev2 work?" },
+        {
+          kind: "conversation_turn",
+          role: "assistant",
+          text: "The Broker stores latest_context for processors.",
+        },
+        {
+          kind: "quoted_excerpt",
+          role: "assistant",
+          label: "Quoted passage being commented on",
+          language: "rust",
+          text: "latest_context for processors",
+        },
+      ],
+      vocabulary: ["DictationContext", "LiveTranscriptEdit"],
+    });
+  });
+
+  it("enforces MAX_CONTEXT_ITEMS (32), MAX_CONTEXT_TEXT_BYTES (4096) per item, and MAX_CONTEXT_TOTAL_BYTES (65536) combined while keeping newest items", () => {
+    // 40 items of 3000 UTF-8 bytes each (120,000 bytes > 65,536) plus 4096-byte cursor fields
+    const manyItems = Array.from({ length: 40 }, (_, index) => ({
+      kind: index === 39 ? "quoted_excerpt" : "conversation_turn",
+      role: index % 2 === 0 ? "user" : "assistant",
+      text: `turn-${index}-` + "漢".repeat(1500), // > 4500 bytes per item before per-item truncation
+    }));
+
+    const ctx = buildDictationContext({
+      fieldKind: "prompt",
+      summary: "S".repeat(5000),
+      beforeCursor: "B".repeat(5000),
+      selected: "X".repeat(5000),
+      afterCursor: "A".repeat(5000),
+      items: manyItems,
+    });
+
+    expect(ctx).not.toBeNull();
+    expect(ctx?.items).toBeDefined();
+    expect(ctx!.items!.length).toBeLessThanOrEqual(MAX_CONTEXT_ITEMS);
+    expect(ctx!.items!.at(-1)?.kind).toBe("quoted_excerpt");
+    expect(ctx!.items!.at(-1)?.text.startsWith("turn-39-")).toBe(true);
+
+    let combinedBytes = 0;
+    for (const field of [ctx?.summary, ctx?.before_cursor, ctx?.selected, ctx?.after_cursor]) {
+      if (field !== undefined && field !== null) {
+        const bytes = utf8Bytes(field);
+        expect(bytes).toBeLessThanOrEqual(MAX_CONTEXT_TEXT_BYTES);
+        expect(bytes).toBe(utf8ByteLength(field));
+        expect(hasNoLoneSurrogates(field)).toBe(true);
+        combinedBytes += bytes;
+      }
+    }
+    for (const item of ctx!.items!) {
+      const bytes = utf8Bytes(item.text);
+      expect(bytes).toBeLessThanOrEqual(MAX_CONTEXT_TEXT_BYTES);
+      expect(bytes).toBe(utf8ByteLength(item.text));
+      expect(hasNoLoneSurrogates(item.text)).toBe(true);
+      combinedBytes += bytes;
+    }
+    expect(combinedBytes).toBeLessThanOrEqual(MAX_CONTEXT_TOTAL_BYTES);
   });
 });

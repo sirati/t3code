@@ -1,7 +1,7 @@
 import { ASSISTANT_CITATION_MAX_COMMENT_LENGTH } from "@t3tools/contracts";
 import { useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
-import { readDomInputContext } from "./dictationContext";
+import { readDomInputContext, type DictationContextItemInput } from "./dictationContext";
 import {
   registerDictationEditor,
   type DictationTarget,
@@ -113,6 +113,13 @@ export type CitationDictationTargetConfig = {
 export type LiveCitationCommentEditor = {
   readonly textarea: HTMLTextAreaElement;
   readonly citationText?: string | undefined;
+  readonly readContextMeta?:
+    | (() => {
+        readonly title?: string | null | undefined;
+        readonly location?: string | null | undefined;
+        readonly items?: readonly DictationContextItemInput[] | undefined;
+      })
+    | undefined;
   readonly getComment: () => string;
   readonly updateComment: (next: string) => void;
   readonly submitComment: (next: string) => boolean;
@@ -201,10 +208,26 @@ function captureCitationTarget(
       if (disposed) return null;
       const live = bucket.live;
       if (!live) return null;
+      const meta = live.readContextMeta?.();
+      const items: DictationContextItemInput[] = [...(meta?.items ?? [])];
+      if (
+        live.citationText &&
+        live.citationText.trim().length > 0 &&
+        !items.some((item) => item.kind === "quoted_excerpt")
+      ) {
+        items.push({
+          kind: "quoted_excerpt",
+          role: "assistant",
+          // oxlint-disable-next-line t3code/no-untranslated-copy -- DDP ContextItem.label sent to speech/LLM providers, not user-facing UI copy.
+          label: "Quoted passage being commented on",
+          text: live.citationText,
+        });
+      }
       return readDomInputContext(live.textarea, {
-        fieldKind: "chat",
-        location: "Citation comment",
-        surrounding: live.citationText,
+        fieldKind: "comment",
+        location: meta?.location ?? "Citation comment",
+        title: meta?.title,
+        items: items.length > 0 ? items : undefined,
       });
     },
     subscribeContext(onChange) {
@@ -442,11 +465,11 @@ export function registerDictationCitation(
   };
 }
 
-export function getCitationDictationView(targetId: string): CitationDictationView {
+function getCitationDictationView(targetId: string): CitationDictationView {
   return buckets.get(targetId)?.snapshot ?? IDLE_VIEW;
 }
 
-export function subscribeCitationDictation(targetId: string, listener: () => void): () => void {
+function subscribeCitationDictation(targetId: string, listener: () => void): () => void {
   const bucket = getOrCreateBucket(targetId);
   bucket.listeners.add(listener);
   return () => {

@@ -11,11 +11,11 @@
         "unit2nix": "unit2nix"
       },
       "locked": {
-        "lastModified": 1798265337,
-        "narHash": "sha256-SdgqJP/khU8C3PEvxONFlwqIMpZiNslpFDDLtsIUP2w=",
+        "lastModified": 1798275364,
+        "narHash": "sha256-zbzpO7WqjzXsa9MkrT4qW2LmpATuJuLyJB4wiTLSOmc=",
         "owner": "sirati",
         "repo": "dictation-api",
-        "rev": "6532473264c9dc96b09b4b6370e2e767f72ea97b",
+        "rev": "ace85344e7b5d2bc2e1754700f67a7e8e17d04ea",
         "type": "github"
       },
       "original": {

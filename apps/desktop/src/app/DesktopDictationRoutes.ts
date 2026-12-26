@@ -19,6 +19,7 @@ interface Route {
   features: readonly string[];
   status: DesktopDictationSessionStatus;
   latestTranscript: DesktopDictationLiveTranscript | null;
+  lastEditRevision: number;
   revision: number;
 }
 
@@ -76,6 +77,7 @@ export class DesktopDictationRoutes {
       phase: route.phase === "offered" ? "capturing" : route.phase,
       status: route.status,
       latestTranscript: route.latestTranscript,
+      lastEditRevision: route.lastEditRevision,
       revision: route.revision,
     };
   }
@@ -160,6 +162,7 @@ export class DesktopDictationRoutes {
       phase: "offered",
       status: { phase: "capturing", state: "ok", stalled: false },
       latestTranscript: null,
+      lastEditRevision: 0,
       revision: 0,
     });
     this.send(owner, { kind: "offer", session, provider, features: [...features] });
@@ -174,6 +177,12 @@ export class DesktopDictationRoutes {
     this.clearExternalActive(false);
     const existing = this.sessions.get(snapshot.session);
     const phase: RoutePhase = snapshot.status.phase === "processing" ? "processing" : "capturing";
+    const snapshotEditRevision =
+      typeof snapshot.last_edit_revision === "number" &&
+      Number.isSafeInteger(snapshot.last_edit_revision) &&
+      snapshot.last_edit_revision >= 0
+        ? snapshot.last_edit_revision
+        : 0;
     const route: Route = existing
       ? {
           ...existing,
@@ -183,6 +192,7 @@ export class DesktopDictationRoutes {
           phase,
           status: snapshot.status,
           latestTranscript: snapshot.latest_transcript ?? existing.latestTranscript,
+          lastEditRevision: Math.max(existing.lastEditRevision, snapshotEditRevision),
         }
       : {
           owner,
@@ -191,6 +201,7 @@ export class DesktopDictationRoutes {
           phase,
           status: snapshot.status,
           latestTranscript: snapshot.latest_transcript ?? null,
+          lastEditRevision: snapshotEditRevision,
           revision: 0,
         };
     if (existing) {
@@ -229,9 +240,25 @@ export class DesktopDictationRoutes {
     return (
       route !== undefined &&
       route.owner === owner &&
-      (route.phase === "capturing" || route.phase === "processing") &&
-      route.features.includes("context")
+      (route.phase === "capturing" || route.phase === "processing")
     );
+  }
+
+  canSendLiveTranscriptEdit(session: string, owner: number) {
+    const route = this.sessions.get(session);
+    return (
+      route !== undefined &&
+      route.owner === owner &&
+      (route.phase === "capturing" || route.phase === "processing")
+    );
+  }
+
+  recordLiveEditRevision(session: string, editRevision: number) {
+    const route = this.sessions.get(session);
+    if (!route) return;
+    if (editRevision > route.lastEditRevision) {
+      route.lastEditRevision = editRevision;
+    }
   }
 
   canRequestEnd(

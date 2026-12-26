@@ -1,14 +1,18 @@
 import type {
   ApplicationInfo,
   ConsumerEvent,
+  ContextItem,
   DictationContext,
   EndReply,
+  LiveTranscriptEdit,
   SessionSnapshot,
 } from "@dictation-api/client";
 import type {
   DesktopDictationContext,
+  DesktopDictationContextItem,
   DesktopDictationEndReply,
   DesktopDictationEvent,
+  DesktopDictationLiveTranscriptEdit,
   DesktopDictationSessionResult,
 } from "@t3tools/contracts";
 import { DesktopDictationRoutes } from "./DesktopDictationRoutes.ts";
@@ -16,12 +20,13 @@ import { DesktopDictationRoutes } from "./DesktopDictationRoutes.ts";
 export const DDP_CONSUMER_FEATURES = [
   "visualization",
   "live_transcript",
+  "live_transcript_edit",
   "end_intent",
   "context",
 ] as const;
 
 export const MAX_ICON_BYTES = 65_536;
-export const MAX_ICON_DIMENSION = 256;
+const MAX_ICON_DIMENSION = 256;
 export const QUERY_ACTIVE_RETRY_DELAY_MS = 120;
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
@@ -35,6 +40,7 @@ export interface DictationConsumerLike {
   queryActive(): Promise<boolean>;
   claim(context?: DictationContext | null): Promise<SessionSnapshot>;
   context(session: string, context: DictationContext | null): Promise<void>;
+  liveTranscriptEdit(session: string, edit: LiveTranscriptEdit): Promise<void>;
   end(session: string): Promise<EndReply>;
   ack(session: string, applied: boolean, message?: string | null): Promise<void>;
   cancel(session: string, code?: string | null, message?: string | null): Promise<void>;
@@ -47,7 +53,7 @@ export interface DictationApiErrorShape {
   readonly brokerMessage: string;
 }
 
-export function asDictationApiError(err: unknown): DictationApiErrorShape | null {
+function asDictationApiError(err: unknown): DictationApiErrorShape | null {
   if (
     typeof err === "object" &&
     err !== null &&
@@ -85,19 +91,75 @@ export function encodePngBytesIfValid(
   return Buffer.from(bytes).toString("base64");
 }
 
+function toDictationContextItem(item: DesktopDictationContextItem): ContextItem | null {
+  if (
+    typeof item !== "object" ||
+    item === null ||
+    typeof item.kind !== "string" ||
+    typeof item.text !== "string"
+  ) {
+    return null;
+  }
+  return {
+    kind: item.kind,
+    ...(item.role !== undefined ? { role: item.role } : {}),
+    ...(item.label !== undefined ? { label: item.label } : {}),
+    ...(item.language !== undefined ? { language: item.language } : {}),
+    text: item.text,
+  };
+}
+
 function toDictationContext(context?: DesktopDictationContext | null): DictationContext | null {
   if (!context) return null;
+  const items =
+    context.items === undefined
+      ? undefined
+      : Array.isArray(context.items)
+        ? context.items
+            .map(toDictationContextItem)
+            .filter((item): item is ContextItem => item !== null)
+        : null;
   return {
     ...(context.field_kind !== undefined ? { field_kind: context.field_kind } : {}),
+    ...(context.language !== undefined ? { language: context.language } : {}),
     ...(context.location !== undefined ? { location: context.location } : {}),
+    ...(context.title !== undefined ? { title: context.title } : {}),
+    ...(context.summary !== undefined ? { summary: context.summary } : {}),
     ...(context.before_cursor !== undefined ? { before_cursor: context.before_cursor } : {}),
     ...(context.selected !== undefined ? { selected: context.selected } : {}),
     ...(context.after_cursor !== undefined ? { after_cursor: context.after_cursor } : {}),
-    ...(context.surrounding !== undefined ? { surrounding: context.surrounding } : {}),
+    ...(items !== undefined ? { items } : {}),
     ...(context.vocabulary !== undefined
-      ? { vocabulary: context.vocabulary ? [...context.vocabulary] : null }
+      ? { vocabulary: Array.isArray(context.vocabulary) ? [...context.vocabulary] : null }
       : {}),
   };
+}
+
+function normalizeLiveTranscriptEdit(
+  edit: DesktopDictationLiveTranscriptEdit,
+): LiveTranscriptEdit | null {
+  if (
+    typeof edit !== "object" ||
+    edit === null ||
+    typeof edit.text !== "string" ||
+    typeof edit.edit_revision !== "number" ||
+    typeof edit.base_revision !== "number" ||
+    !Number.isFinite(edit.edit_revision) ||
+    !Number.isFinite(edit.base_revision)
+  ) {
+    return null;
+  }
+  const edit_revision = Math.floor(edit.edit_revision);
+  const base_revision = Math.floor(edit.base_revision);
+  if (
+    edit_revision < 1 ||
+    edit_revision > Number.MAX_SAFE_INTEGER ||
+    base_revision < 0 ||
+    base_revision > Number.MAX_SAFE_INTEGER
+  ) {
+    return null;
+  }
+  return { edit_revision, base_revision, text: edit.text };
 }
 
 function toErrorResult(err: unknown): {
@@ -388,6 +450,29 @@ export class DesktopDictationController {
     }
   }
 
+  async liveTranscriptEdit(
+    senderId: number,
+    session: string,
+    edit: DesktopDictationLiveTranscriptEdit,
+  ): Promise<void> {
+    const current = this.consumer;
+    if (
+      !current ||
+      !current.hasFeature("live_transcript_edit") ||
+      !this.routes.canSendLiveTranscriptEdit(session, senderId)
+    ) {
+      return;
+    }
+    const normalized = normalizeLiveTranscriptEdit(edit);
+    if (!normalized) return;
+    try {
+      await current.liveTranscriptEdit(session, normalized);
+      this.routes.recordLiveEditRevision(session, normalized.edit_revision);
+    } catch {
+      // Best-effort live edit sync; late edits may race with session end/delivery or unsupported feature.
+    }
+  }
+
   async end(senderId: number, session: string): Promise<DesktopDictationEndReply> {
     const check = this.routes.canRequestEnd(session, senderId);
     if (!check.ok) {
@@ -418,14 +503,11 @@ export class DesktopDictationController {
     if (!this.deps.hasListener(senderId)) {
       throw new Error("Invalid dictation destination");
     }
-    const { revision, features } = this.routes.move(session, senderId);
+    const { revision } = this.routes.move(session, senderId);
     const current = this.consumer;
-    if (
-      context !== undefined &&
-      current &&
-      current.hasFeature("context") &&
-      features.includes("context")
-    ) {
+    // Asymmetric (RFC §5.4.6): push context whenever Consumer negotiated "context" so Broker stores
+    // latest_context for downstream "processor" stages even when the capture Provider omits it.
+    if (context !== undefined && current && current.hasFeature("context")) {
       void current.context(session, toDictationContext(context)).catch(() => {});
     }
     return revision;

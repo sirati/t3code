@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { insertCitationDictationText } from "./dictationCitation";
+import { insertCitationDictationText, registerDictationCitation } from "./dictationCitation";
+import { captureDictationTarget } from "./dictationTargets";
 
 describe("insertCitationDictationText", () => {
   it("inserts directly into an empty comment", () => {
@@ -129,5 +130,79 @@ describe("insertCitationDictationText", () => {
         transcript: "",
       }),
     ).toEqual({ text: "existing", caret: 8 });
+  });
+});
+
+describe("registerDictationCitation structured context (DDP 0.1 Rev2)", () => {
+  it("emits field_kind comment with quoted_excerpt and thread conversation_turn items", () => {
+    const textarea = {
+      tagName: "TEXTAREA",
+      value: "Clarify ",
+      isConnected: true,
+      disabled: false,
+      readOnly: false,
+      selectionStart: 8,
+      selectionEnd: 8,
+      labels: null,
+      getAttribute: () => null,
+      hasAttribute: () => false,
+      closest: () => null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as HTMLTextAreaElement;
+
+    const unregister = registerDictationCitation(
+      "citation:test-rev2",
+      {
+        textarea,
+        citationText: "at most one capturing session at a time",
+        readContextMeta: () => ({
+          title: "DDP 0.1 Protocol Revision",
+          items: [
+            {
+              kind: "conversation_turn",
+              role: "assistant",
+              text: "The Broker enforces at most one capturing session at a time.",
+            },
+          ],
+        }),
+        getComment: () => textarea.value,
+        updateComment: () => {},
+        submitComment: () => true,
+        submitAndSend: () => true,
+        canSend: () => true,
+      },
+      null,
+    );
+    try {
+      const target = captureDictationTarget({
+        activeElement: textarea,
+      } as unknown as Document);
+      expect(target).not.toBeNull();
+      expect(target!.readContext?.()).toEqual({
+        field_kind: "comment",
+        location: "Citation comment",
+        title: "DDP 0.1 Protocol Revision",
+        before_cursor: "Clarify ",
+        selected: "",
+        after_cursor: "",
+        items: [
+          {
+            kind: "conversation_turn",
+            role: "assistant",
+            text: "The Broker enforces at most one capturing session at a time.",
+          },
+          {
+            kind: "quoted_excerpt",
+            role: "assistant",
+            label: "Quoted passage being commented on",
+            text: "at most one capturing session at a time",
+          },
+        ],
+      });
+      target!.dispose();
+    } finally {
+      unregister();
+    }
   });
 });

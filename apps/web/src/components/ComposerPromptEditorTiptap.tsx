@@ -76,6 +76,7 @@ import {
   preserveDictationLiveSpans,
   registerDictationTiptap,
   stripDictationLiveSpans,
+  type DictationTiptapContextMetaReader,
 } from "../lib/dictationTiptap";
 
 import {
@@ -229,6 +230,7 @@ export interface ComposerPromptEditorProps {
   /** The value is a question answer that temporarily replaces the draft. */
   answeringQuestion?: boolean;
   dictationDraftKey?: string;
+  readDictationContextMeta?: DictationTiptapContextMetaReader | undefined;
   captureDictationDraft?: () =>
     | {
         read(): string;
@@ -1550,6 +1552,7 @@ function ComposerPromptEditorTiptapInner(
   const lastKeydownRef = useRef({ code: "", shiftKey: false });
   const readCallbacks = useStableCallback(() => ({
     captureDictationDraft: props.captureDictationDraft,
+    readDictationContextMeta: props.readDictationContextMeta,
     skills,
     ariaLabel,
     onChange,
@@ -2369,10 +2372,15 @@ function ComposerPromptEditorTiptapInner(
       props.dictationDraftKey ?? draftKey,
       () => {
         const callbacks = readCallbacks();
+        const extra = callbacks.readDictationContextMeta?.();
         return {
-          fieldKind: "prompt",
-          location: callbacks.ariaLabel ?? null,
-          vocabulary: callbacks.skills.map((skill) => skill.name),
+          fieldKind: extra?.fieldKind ?? "prompt",
+          language: extra?.language,
+          location: extra?.location ?? callbacks.ariaLabel ?? null,
+          title: extra?.title,
+          summary: extra?.summary,
+          items: extra?.items,
+          vocabulary: extra?.vocabulary ?? callbacks.skills.map((skill) => skill.name),
         };
       },
     );

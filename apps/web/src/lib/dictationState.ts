@@ -28,6 +28,7 @@ export interface DictationSessionView {
 export interface DictationVisualizationView {
   readonly level: number;
   readonly bands: readonly number[] | null;
+  readonly sampleSeq: number;
 }
 
 export type DictationVisualizationFrame = DesktopDictationVisualizationFrame;

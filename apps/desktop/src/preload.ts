@@ -147,9 +147,18 @@ contextBridge.exposeInMainWorld("desktopBridge", {
           v.message === undefined ||
           v.message === null ||
           typeof v.message === "string");
+      const isOptionalNonNegativeSafeInt = (v: unknown): v is number | null | undefined =>
+        v === undefined ||
+        v === null ||
+        (typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
       const isLiveTranscript = (
         v: unknown,
-      ): v is { revision: number; stable: string; tentative: string } =>
+      ): v is {
+        revision: number;
+        stable: string;
+        tentative: string;
+        acked_edit_revision?: number | null;
+      } =>
         typeof v === "object" &&
         v !== null &&
         "revision" in v &&
@@ -159,7 +168,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
         "stable" in v &&
         typeof v.stable === "string" &&
         "tentative" in v &&
-        typeof v.tentative === "string";
+        typeof v.tentative === "string" &&
+        (!("acked_edit_revision" in v) || isOptionalNonNegativeSafeInt(v.acked_edit_revision));
 
       const handler = (_event: Electron.IpcRendererEvent, value: unknown) => {
         if (typeof value !== "object" || value === null || !("kind" in value)) return;
@@ -222,11 +232,20 @@ contextBridge.exposeInMainWorld("desktopBridge", {
           isStatus(value.status) &&
           "latestTranscript" in value &&
           (value.latestTranscript === null || isLiveTranscript(value.latestTranscript)) &&
+          (!("lastEditRevision" in value) ||
+            value.lastEditRevision === undefined ||
+            (typeof value.lastEditRevision === "number" &&
+              Number.isSafeInteger(value.lastEditRevision) &&
+              value.lastEditRevision >= 0)) &&
           "revision" in value &&
           typeof value.revision === "number" &&
           Number.isSafeInteger(value.revision) &&
           value.revision >= 0
         ) {
+          const lastEditRevision =
+            "lastEditRevision" in value && typeof value.lastEditRevision === "number"
+              ? value.lastEditRevision
+              : undefined;
           listener({
             kind: "active",
             session: value.session,
@@ -237,6 +256,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
             phase: value.phase,
             status: value.status,
             latestTranscript: value.latestTranscript,
+            ...(lastEditRevision !== undefined ? { lastEditRevision } : {}),
             revision: value.revision,
           });
         } else if (
@@ -291,12 +311,26 @@ contextBridge.exposeInMainWorld("desktopBridge", {
           "text" in value.transcript &&
           typeof value.transcript.text === "string" &&
           "submit" in value.transcript &&
-          typeof value.transcript.submit === "boolean"
+          typeof value.transcript.submit === "boolean" &&
+          (!("acked_edit_revision" in value.transcript) ||
+            isOptionalNonNegativeSafeInt(value.transcript.acked_edit_revision))
         ) {
+          const rawAcked =
+            "acked_edit_revision" in value.transcript
+              ? value.transcript.acked_edit_revision
+              : undefined;
+          const ackedEditRevision =
+            rawAcked === null || typeof rawAcked === "number" ? rawAcked : undefined;
           listener({
             kind: "transcript",
             session: value.session,
-            transcript: { text: value.transcript.text, submit: value.transcript.submit },
+            transcript: {
+              text: value.transcript.text,
+              submit: value.transcript.submit,
+              ...(ackedEditRevision !== undefined
+                ? { acked_edit_revision: ackedEditRevision }
+                : {}),
+            },
           });
         } else if (kind === "ended" && "code" in value && typeof value.code === "string") {
           listener({
@@ -319,6 +353,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     accept: (session, context) => ipcRenderer.invoke("dictation:accept", session, context),
     decline: (session) => ipcRenderer.invoke("dictation:decline", session),
     updateContext: (session, context) => ipcRenderer.invoke("dictation:context", session, context),
+    liveTranscriptEdit: (session, edit) =>
+      ipcRenderer.invoke("dictation:live_transcript_edit", session, edit),
     end: (session) => ipcRenderer.invoke("dictation:end", session),
     move: (session, context) => ipcRenderer.invoke("dictation:move", session, context),
     ack: (session, applied, message) =>

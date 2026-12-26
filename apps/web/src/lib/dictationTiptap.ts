@@ -35,7 +35,7 @@ type DetachedTarget = (before: EditorState, after: EditorState, submit: boolean)
 
 export type DictationTiptapContextMetaReader = () => Pick<
   DictationContextInput,
-  "fieldKind" | "location" | "surrounding" | "vocabulary"
+  "fieldKind" | "language" | "location" | "title" | "summary" | "items" | "vocabulary"
 >;
 
 interface LiveSpanState {
@@ -957,11 +957,14 @@ function readTiptapContext(
 
   return buildDictationContext({
     fieldKind: meta?.fieldKind ?? "prompt",
+    language: meta?.language,
     location,
+    title: meta?.title,
+    summary: meta?.summary,
     beforeCursor,
     selected,
     afterCursor,
-    surrounding: meta?.surrounding,
+    items: meta?.items,
     vocabulary: meta?.vocabulary,
   });
 }

@@ -1148,6 +1148,13 @@ export interface DesktopDictationLiveTranscript {
   readonly revision: number;
   readonly stable: string;
   readonly tentative: string;
+  readonly acked_edit_revision?: number | null;
+}
+
+export interface DesktopDictationLiveTranscriptEdit {
+  readonly edit_revision: number;
+  readonly base_revision: number;
+  readonly text: string;
 }
 
 export interface DesktopDictationSessionStatus {
@@ -1159,19 +1166,31 @@ export interface DesktopDictationSessionStatus {
   readonly message?: string | null;
 }
 
+export interface DesktopDictationContextItem {
+  readonly kind: string;
+  readonly role?: string | null;
+  readonly label?: string | null;
+  readonly language?: string | null;
+  readonly text: string;
+}
+
 export interface DesktopDictationContext {
   readonly field_kind?: string | null;
+  readonly language?: string | null;
   readonly location?: string | null;
+  readonly title?: string | null;
+  readonly summary?: string | null;
   readonly before_cursor?: string | null;
   readonly selected?: string | null;
   readonly after_cursor?: string | null;
-  readonly surrounding?: string | null;
+  readonly items?: readonly DesktopDictationContextItem[] | null;
   readonly vocabulary?: readonly string[] | null;
 }
 
 export interface DesktopDictationTranscript {
   readonly text: string;
   readonly submit: boolean;
+  readonly acked_edit_revision?: number | null;
 }
 
 export interface DesktopDictationSessionSnapshot {
@@ -1180,6 +1199,7 @@ export interface DesktopDictationSessionSnapshot {
   readonly features: readonly string[];
   readonly status: DesktopDictationSessionStatus;
   readonly latest_transcript?: DesktopDictationLiveTranscript | null;
+  readonly last_edit_revision?: number | null;
 }
 
 export interface DesktopDictationEndReply {
@@ -1216,6 +1236,7 @@ export type DesktopDictationEvent =
       readonly phase: "capturing" | "processing" | "delivering";
       readonly status: DesktopDictationSessionStatus;
       readonly latestTranscript: DesktopDictationLiveTranscript | null;
+      readonly lastEditRevision?: number;
       readonly revision: number;
     }
   | {
@@ -1250,6 +1271,24 @@ export type DesktopDictationEvent =
       readonly message?: string | null;
     };
 
+export interface DesktopDictationBridge {
+  onEvent: (listener: (event: DesktopDictationEvent) => void) => () => void;
+  start: (context?: DesktopDictationContext | null) => Promise<DesktopDictationSessionResult>;
+  claim: (context?: DesktopDictationContext | null) => Promise<DesktopDictationSessionResult>;
+  accept: (
+    session: string,
+    context?: DesktopDictationContext | null,
+  ) => Promise<DesktopDictationSessionResult>;
+  decline: (session: string) => Promise<void>;
+  updateContext: (session: string, context: DesktopDictationContext | null) => Promise<void>;
+  liveTranscriptEdit: (session: string, edit: DesktopDictationLiveTranscriptEdit) => Promise<void>;
+  end: (session: string) => Promise<DesktopDictationEndReply>;
+  move: (session: string, context?: DesktopDictationContext | null) => Promise<number>;
+  ack: (session: string, applied: boolean, message?: string | null) => Promise<void>;
+  /** Ends the session at the broker; its provider discards the recording. */
+  cancel: (session: string, code?: string | null, message?: string | null) => Promise<void>;
+}
+
 export interface DesktopBridge {
   isCustomFrontend?: () => boolean;
   restoreBundledFrontend?: () => Promise<void>;
@@ -1259,22 +1298,7 @@ export interface DesktopBridge {
     readonly clerkJwtTemplate: string;
     readonly relayUrl: string;
   } | null;
-  dictation?: {
-    onEvent: (listener: (event: DesktopDictationEvent) => void) => () => void;
-    start: (context?: DesktopDictationContext | null) => Promise<DesktopDictationSessionResult>;
-    claim: (context?: DesktopDictationContext | null) => Promise<DesktopDictationSessionResult>;
-    accept: (
-      session: string,
-      context?: DesktopDictationContext | null,
-    ) => Promise<DesktopDictationSessionResult>;
-    decline: (session: string) => Promise<void>;
-    updateContext: (session: string, context: DesktopDictationContext | null) => Promise<void>;
-    end: (session: string) => Promise<DesktopDictationEndReply>;
-    move: (session: string, context?: DesktopDictationContext | null) => Promise<number>;
-    ack: (session: string, applied: boolean, message?: string | null) => Promise<void>;
-    /** Ends the session at the broker; its provider discards the recording. */
-    cancel: (session: string, code?: string | null, message?: string | null) => Promise<void>;
-  };
+  dictation?: DesktopDictationBridge;
   getAppBranding: () => DesktopAppBranding | null;
   getDatabaseMigrationProgress?: () => Promise<DatabaseMigrationProgress | null>;
   /** `null` until the desktop host has read the login shell's environment; ask again later. */

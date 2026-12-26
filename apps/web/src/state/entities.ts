@@ -457,6 +457,11 @@ export function readThreadTurnItems(ref: ScopedThreadRef) {
   );
 }
 
+/** The thread's loaded messages, read once on demand without subscribing. */
+export function readThreadMessages(ref: ScopedThreadRef) {
+  return appAtomRegistry.get(environmentThreadDetails.threadAtom(ref))?.projection.messages ?? [];
+}
+
 /** An environment's thread shells with `threadId`'s family, which the shell can leave out. */
 export function readEnvironmentThreadsWithFamily(environmentId: EnvironmentId, threadId: ThreadId) {
   return threadFamilies.readWithFamily(appAtomRegistry, environmentId, threadId, () =>

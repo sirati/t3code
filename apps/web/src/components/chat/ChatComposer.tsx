@@ -6,6 +6,7 @@ import { readVoiceRecording, saveVoiceRecording } from "../../lib/voiceRecording
 import { VoiceInputSetup } from "./VoiceInputSetup";
 import { useStore } from "zustand";
 import { captureComposerDictationDraft } from "../../lib/composerDictation";
+import { buildConversationTurnItems } from "../../lib/dictationContext";
 import { dictationState, dictationTargetIdForDraft } from "../../lib/dictationState";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
@@ -264,7 +265,11 @@ import {
 import { rememberCopiedComposerAttachments } from "~/lib/copiedComposerAttachments";
 import { useThreadContextDrop, threadContextDropTargetProps } from "./threadContextDrag";
 import { droppedThreadContextRecord } from "./threadContextDrop.logic";
-import { readEnvironmentServerConfigLoaded, readThreadShell } from "~/state/entities";
+import {
+  readEnvironmentServerConfigLoaded,
+  readThreadMessages,
+  readThreadShell,
+} from "~/state/entities";
 import { useLinkedEnvironments } from "~/state/peerLinks";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import type {
@@ -5565,6 +5570,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     draftKey={composerDraftTargetKey}
                     answeringQuestion={activePendingProgress !== null}
                     dictationDraftKey={dictationDraftKey}
+                    readDictationContextMeta={() => {
+                      const recentMessages =
+                        routeKind === "server" && activeThreadId
+                          ? readThreadMessages(routeThreadRef)
+                          : [];
+                      const items = buildConversationTurnItems(recentMessages);
+                      return {
+                        fieldKind: "prompt",
+                        location: projectName ?? undefined,
+                        title: activeThread?.title?.trim() || null,
+                        items: items.length > 0 ? items : undefined,
+                        vocabulary: selectedProviderSkills.map((skill) => skill.name),
+                      };
+                    }}
                     captureDictationDraft={() =>
                       activePendingProgress
                         ? props.capturePendingDictationDraft()

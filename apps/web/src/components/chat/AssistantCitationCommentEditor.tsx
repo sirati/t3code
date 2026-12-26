@@ -17,6 +17,7 @@ import {
 import { flushSync } from "react-dom";
 
 import { useFormattingLocale } from "~/i18n/I18nProvider";
+import { buildConversationTurnItems } from "~/lib/dictationContext";
 import {
   armCitationDictationPendingSend,
   cancelCitationDictationPendingSend,
@@ -29,6 +30,7 @@ import {
   type CitationSavedDraftTarget,
 } from "~/lib/dictationCitation";
 import { dictationState, dictationTargetIdForCitation } from "~/lib/dictationState";
+import { readThreadMessages, readThreadShell } from "~/state/entities";
 import { isMacPlatform } from "~/lib/utils";
 import type { VoiceInputPersistentDraft } from "~/speech/useEnvironmentSpeechInput";
 import {
@@ -243,6 +245,18 @@ export function AssistantCitationCommentEditor({
       {
         textarea,
         citationText: citation.text,
+        readContextMeta: () => {
+          const ref = { environmentId: citation.environmentId, threadId: citation.threadId };
+          const threadTitle = readThreadShell(ref)?.title?.trim() || null;
+          const messages = readThreadMessages(ref);
+          const citedIndex = messages.findIndex((message) => message.id === citation.messageId);
+          const relevantMessages = citedIndex >= 0 ? messages.slice(0, citedIndex + 1) : messages;
+          const items = buildConversationTurnItems(relevantMessages, 6);
+          return {
+            title: threadTitle,
+            items: items.length > 0 ? items : undefined,
+          };
+        },
         getComment: () => liveDictationCallbacksRef.current.getComment(),
         updateComment: (next) => liveDictationCallbacksRef.current.updateComment(next),
         submitComment: (next) => liveDictationCallbacksRef.current.submitComment(next),
@@ -251,7 +265,14 @@ export function AssistantCitationCommentEditor({
       },
       () => liveDictationCallbacksRef.current.captureSavedTarget?.() ?? null,
     );
-  }, [citation.text, citationTargetId, textareaRef]);
+  }, [
+    citation.environmentId,
+    citation.messageId,
+    citation.text,
+    citation.threadId,
+    citationTargetId,
+    textareaRef,
+  ]);
   const submit = () => {
     markCitationDictationSaved(citationTargetId);
     setSendTooltipOpen(false);

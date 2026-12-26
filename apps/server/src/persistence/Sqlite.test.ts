@@ -218,6 +218,11 @@ it.effect("installs performance indexes and tunes reader/writer SQLite pragmas",
       const writerCache = yield* sql<{ readonly cache_size: number }>`PRAGMA cache_size`;
       assert.equal(writerCache[0]?.cache_size, -65536);
 
+      const checkpointFullFsync = yield* sql<{
+        readonly checkpoint_fullfsync: number;
+      }>`PRAGMA checkpoint_fullfsync`;
+      assert.equal(checkpointFullFsync[0]?.checkpoint_fullfsync, 0);
+
       const readerCache = yield* sql<{ readonly cache_size: number }>`PRAGMA cache_size`.pipe(
         NodeSqliteClient.readOnly,
       );
@@ -226,6 +231,14 @@ it.effect("installs performance indexes and tunes reader/writer SQLite pragmas",
       );
       assert.equal(readerCache[0]?.cache_size, -32768);
       assert.equal(readerTempStore[0]?.temp_store, 2);
-    }).pipe(Effect.provide(persistence));
+    }).pipe(Effect.provide(persistence), Effect.provideService(HostProcess.Platform, "linux"));
+
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const checkpointFullFsync = yield* sql<{
+        readonly checkpoint_fullfsync: number;
+      }>`PRAGMA checkpoint_fullfsync`;
+      assert.equal(checkpointFullFsync[0]?.checkpoint_fullfsync, 1);
+    }).pipe(Effect.provide(persistence), Effect.provideService(HostProcess.Platform, "darwin"));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

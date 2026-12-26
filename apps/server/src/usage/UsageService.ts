@@ -74,6 +74,7 @@ import {
   readTranscriptRecords,
 } from "./usageTranscriptReader.ts";
 import {
+  applyScanCacheFileOrder,
   decodeScanCache,
   dedupeWithinFile,
   LEGACY_SCAN_CACHE_FILE_NAMES,
@@ -102,7 +103,7 @@ const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
 
 const TRANSCRIPT_READ_CONCURRENCY = 4;
 const TRANSCRIPT_DIR_CONCURRENCY = 4;
-const PERSIST_DEBOUNCE_MS = 2_000;
+const PERSIST_DEBOUNCE_MS = 30_000;
 const SUMMARY_CACHE_CAPACITY = 16;
 const PERSISTED_SUMMARY_LIMIT = 6;
 const SUMMARY_DISK_CACHE_FILE_NAME = "usage-summary-cache-v1.json";
@@ -986,9 +987,10 @@ export const make = Effect.gen(function* () {
         return;
       }
       const snapshot = decodeSnapshot(document);
-      const decoded = snapshot.files;
+      let decoded = snapshot.files;
       let complete = snapshot.complete;
       if (current && snapshot.id !== undefined) {
+        const basePaths = [...decoded.keys()];
         if (complete) base = scanCacheBase(snapshot.id, decoded);
         const changes = yield* readDocument(changesPath);
         if (changes !== null) {
@@ -996,6 +998,13 @@ export const make = Effect.gen(function* () {
           if (patch.id === snapshot.id) {
             complete = complete && patch.complete;
             for (const [path, entry] of patch.files) decoded.set(path, entry);
+            const rawFileOrder =
+              typeof changes === "object" && changes !== null && "fileOrder" in changes
+                ? (changes as { readonly fileOrder?: unknown }).fileOrder
+                : undefined;
+            const ordered = applyScanCacheFileOrder(basePaths, decoded, rawFileOrder);
+            decoded = ordered.files;
+            complete = complete && ordered.complete;
             document = changes;
           }
         }
@@ -1242,18 +1251,19 @@ export const make = Effect.gen(function* () {
       cacheDirty = false;
       const snapshotFileCacheVersion = fileCacheVersion;
       yield* Effect.gen(function* () {
-        const changes = base?.changes(fileCache);
+        const delta = base?.changes(fileCache);
         const snapshot =
-          changes === undefined ? scanCacheBase(NodeCrypto.randomUUID(), fileCache) : base!;
-        const contents = makeScanCacheWriter()(changes ?? fileCache, {
+          delta === undefined ? scanCacheBase(NodeCrypto.randomUUID(), fileCache) : base!;
+        const contents = makeScanCacheWriter()(delta?.files ?? fileCache, {
           baseId: snapshot.id,
+          ...(delta?.fileOrder === undefined ? {} : { fileOrder: delta.fileOrder }),
           sources: Object.fromEntries(sourceCache),
           coveredSince: Object.fromEntries(coveredSince),
         });
-        yield* writeCacheFile(changes === undefined ? scanCachePath : changesPath, contents);
+        yield* writeCacheFile(delta === undefined ? scanCachePath : changesPath, contents);
         base = snapshot;
         persistedFileCacheVersion = snapshotFileCacheVersion;
-        if (changes === undefined) yield* fileSystem.remove(changesPath).pipe(Effect.ignore);
+        if (delta === undefined) yield* fileSystem.remove(changesPath).pipe(Effect.ignore);
       }).pipe(
         Effect.andThen(
           Effect.suspend(() => {

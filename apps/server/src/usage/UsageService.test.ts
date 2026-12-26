@@ -2940,9 +2940,23 @@ describe("UsageService", () => {
           const changes = yield* Effect.promise(() => NodeFSP.stat(`${cachePath}.changes`));
           assert.isBelow(changes.size, base.size);
         }
-        yield* Effect.forEach(paths, (file) => Effect.promise(() => NodeFSP.rm(file)));
+        // Adding a brand-new transcript when deleted files already exist reorders walked entries
+        // ahead of deleted ones; the base snapshot must stay untouched via fileOrder in .changes.
+        yield* Effect.promise(() => NodeFSP.rm(paths[15]!));
+        const insertedPath = NodePath.join(NodePath.dirname(transcript), "000-new-session.jsonl");
+        yield* Effect.promise(() => NodeFSP.writeFile(insertedPath, claudeLine(99, 3)));
+        const withInserted = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* withInserted.readSummary(WINDOW)), 23);
+        yield* withInserted.awaitPersisted;
+        const savedAfterInsert = yield* Effect.promise(() => NodeFSP.stat(cachePath));
+        assert.strictEqual(savedAfterInsert.ino, base.ino);
+        assert.strictEqual(savedAfterInsert.size, base.size);
+
+        yield* Effect.forEach([...paths.slice(0, 15), insertedPath], (file) =>
+          Effect.promise(() => NodeFSP.rm(file)),
+        );
         const restored = yield* UsageService.make;
-        assert.strictEqual(totalOutputTokens(yield* restored.readSummary(WINDOW)), 20);
+        assert.strictEqual(totalOutputTokens(yield* restored.readSummary(WINDOW)), 23);
         yield* restored.awaitPersisted;
       }).pipe(
         Effect.scoped,

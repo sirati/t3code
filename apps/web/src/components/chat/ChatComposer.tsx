@@ -2369,11 +2369,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // Two dictations into one draft would reject each other's transcript, so in-app voice input
   // waits while the system broker writes here; the broker's offers are refused while the
   // editor is frozen for in-app voice input.
-  const brokerDictationActive = useStore(dictationState, (state) =>
-    state.sessions.some(
-      (session) => session.targetId === dictationTargetIdForDraft(dictationDraftKey),
-    ),
+  const brokerDictationTargetId = dictationTargetIdForDraft(dictationDraftKey);
+  const brokerDictationSession = useStore(
+    dictationState,
+    (state) =>
+      state.sessions.find((session) => session.targetId === brokerDictationTargetId) ?? null,
   );
+  const brokerDictationActive = brokerDictationSession !== null;
+  const brokerDictationCanEnd =
+    brokerDictationSession !== null &&
+    brokerDictationSession.phase === "capturing" &&
+    brokerDictationSession.endIntentSupported;
   const dictationDisabled =
     brokerDictationActive ||
     !canOperateThread ||
@@ -2988,6 +2994,27 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       readonly ctrlEnter?: boolean;
     },
   ) => {
+    if (brokerDictationCanEnd && brokerDictationSession && !options?.afterDictation) {
+      event?.preventDefault();
+      const state = dictationState.getState();
+      if (!state.end || !state.waitForDelivery) return false;
+      const queuedOwnerKey = attachmentTargetKey;
+      const cancelGeneration = composerAttachmentCancelGeneration(queuedOwnerKey);
+      const sessionId = brokerDictationSession.session;
+      const deliveryPromise = state.waitForDelivery(sessionId);
+      void state.end(sessionId).then(async (reply) => {
+        // Non-optimistic (RFC §6.4): stay in capturing and do not send unless Broker accepts end.
+        if (!reply.accepted) return;
+        const outcome = await deliveryPromise;
+        if (outcome !== "delivered") return;
+        if (composerAttachmentCancelGeneration(queuedOwnerKey) !== cancelGeneration) return;
+        if (!composerMountedRef.current || attachmentTargetKeyRef.current !== queuedOwnerKey) {
+          return;
+        }
+        submitComposerRef.current(dispatchMode, submissionIntent, { afterDictation: true });
+      });
+      return false;
+    }
     if (voiceInputActive && !options?.afterDictation) {
       event?.preventDefault();
       const queuedOwnerKey = attachmentTargetKey;
@@ -5541,7 +5568,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     sendDisabledReason={primaryActionSendDisabledReason}
                     isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
                     isPreparingWorktree={isPreparingWorktree}
-                    hasSendableContent={hasMessageToSend || voiceInputActive}
+                    hasSendableContent={
+                      hasMessageToSend || voiceInputActive || brokerDictationCanEnd
+                    }
                     canResume={showResumeAction}
                     preserveComposerFocusOnPointerDown={isMobileViewport}
                     isEditingQueuedMessage={isEditingQueuedMessage}

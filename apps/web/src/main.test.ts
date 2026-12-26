@@ -59,10 +59,15 @@ it("starts broker dictation target routing and mounts indicators inside AppRoot 
     desktopBridge: {
       dictation: {
         onEvent,
-        respond: vi.fn(async () => {}),
+        start: vi.fn(async () => ({ ok: false as const, code: "disconnected", message: "" })),
+        claim: vi.fn(async () => ({ ok: false as const, code: "disconnected", message: "" })),
+        accept: vi.fn(async () => ({ ok: false as const, code: "disconnected", message: "" })),
+        decline: vi.fn(async () => {}),
+        updateContext: vi.fn(async () => {}),
+        end: vi.fn(async () => ({ accepted: false })),
         move: vi.fn(async () => 1),
+        ack: vi.fn(async () => {}),
         cancel: vi.fn(async () => {}),
-        acknowledge: vi.fn(async () => {}),
       },
     },
     sessionStorage: {

@@ -101,7 +101,7 @@ stdenv.mkDerivation (
         ;
 
       fetcherVersion = 4;
-      hash = "sha256-qpgne/zhU7+Putp38A34aTCzdMEpG5OZKQT9hwmgQ4Y=";
+      hash = "sha256-rUlMsRP3Onz1EgFE5dCQdIQ4P+Iflq3XN5i7oVlL270=";
     };
 
     preBuild = ''

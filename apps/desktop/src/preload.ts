@@ -117,106 +117,194 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.GET_DATABASE_MIGRATION_PROGRESS_CHANNEL),
   dictation: {
     onEvent: (listener) => {
+      const isStringArray = (v: unknown): v is string[] =>
+        Array.isArray(v) && v.every((item) => typeof item === "string");
+      const isStatus = (
+        v: unknown,
+      ): v is {
+        phase: "capturing" | "processing";
+        state: string;
+        stalled: boolean;
+        code?: string | null;
+        retry_after_ms?: number | null;
+        message?: string | null;
+      } =>
+        typeof v === "object" &&
+        v !== null &&
+        "phase" in v &&
+        (v.phase === "capturing" || v.phase === "processing") &&
+        "state" in v &&
+        typeof v.state === "string" &&
+        "stalled" in v &&
+        typeof v.stalled === "boolean" &&
+        (!("code" in v) || v.code === undefined || v.code === null || typeof v.code === "string") &&
+        (!("retry_after_ms" in v) ||
+          v.retry_after_ms === undefined ||
+          v.retry_after_ms === null ||
+          (typeof v.retry_after_ms === "number" && Number.isFinite(v.retry_after_ms))) &&
+        (!("message" in v) ||
+          v.message === undefined ||
+          v.message === null ||
+          typeof v.message === "string");
+      const isLiveTranscript = (
+        v: unknown,
+      ): v is { revision: number; stable: string; tentative: string } =>
+        typeof v === "object" &&
+        v !== null &&
+        "revision" in v &&
+        typeof v.revision === "number" &&
+        Number.isSafeInteger(v.revision) &&
+        v.revision >= 1 &&
+        "stable" in v &&
+        typeof v.stable === "string" &&
+        "tentative" in v &&
+        typeof v.tentative === "string";
+
       const handler = (_event: Electron.IpcRendererEvent, value: unknown) => {
+        if (typeof value !== "object" || value === null || !("kind" in value)) return;
+        const kind = value.kind;
         if (
-          typeof value !== "object" ||
-          value === null ||
-          !("kind" in value) ||
-          !("session" in value) ||
-          typeof value.session !== "string"
-        )
+          kind === "connection" &&
+          "connected" in value &&
+          typeof value.connected === "boolean" &&
+          "features" in value &&
+          isStringArray(value.features)
+        ) {
+          listener({ kind: "connection", connected: value.connected, features: value.features });
           return;
-        if (value.kind === "offer")
+        }
+        if (kind === "external_active" && "active" in value && typeof value.active === "boolean") {
+          listener({ kind: "external_active", active: value.active });
+          return;
+        }
+        if (kind === "active_cleared") {
+          listener({ kind: "active_cleared" });
+          return;
+        }
+        if (kind === "disconnected" && "code" in value && typeof value.code === "string") {
+          listener({
+            kind: "disconnected",
+            code: value.code,
+            message: "message" in value && typeof value.message === "string" ? value.message : null,
+          });
+          return;
+        }
+        if (!("session" in value) || typeof value.session !== "string") return;
+        if (
+          kind === "offer" &&
+          "provider" in value &&
+          typeof value.provider === "string" &&
+          "features" in value &&
+          isStringArray(value.features)
+        ) {
           listener({
             kind: "offer",
             session: value.session,
-            ...("provider" in value && typeof value.provider === "string"
-              ? { provider: value.provider }
-              : {}),
-            ...("audio" in value &&
-            typeof value.audio === "object" &&
-            value.audio !== null &&
-            "level" in value.audio &&
-            "spectrum" in value.audio &&
-            typeof value.audio.level === "boolean" &&
-            typeof value.audio.spectrum === "boolean"
-              ? { audio: { level: value.audio.level, spectrum: value.audio.spectrum } }
-              : {}),
+            provider: value.provider,
+            features: value.features,
           });
-        else if (value.kind === "cancelled")
-          listener({ kind: "cancelled", session: value.session });
-        else if (
-          value.kind === "active" &&
-          "revision" in value &&
-          typeof value.revision === "number" &&
-          Number.isSafeInteger(value.revision) &&
-          value.revision >= 0 &&
+        } else if (
+          kind === "active" &&
           "provider" in value &&
           typeof value.provider === "string" &&
+          "features" in value &&
+          isStringArray(value.features) &&
           "owned" in value &&
           typeof value.owned === "boolean" &&
           "canMove" in value &&
           typeof value.canMove === "boolean" &&
           "phase" in value &&
-          (value.phase === "recording" ||
+          (value.phase === "capturing" ||
             value.phase === "processing" ||
             value.phase === "delivering") &&
-          "audio" in value &&
-          typeof value.audio === "object" &&
-          value.audio !== null &&
-          "level" in value.audio &&
-          "spectrum" in value.audio &&
-          typeof value.audio.level === "boolean" &&
-          typeof value.audio.spectrum === "boolean"
-        )
+          "status" in value &&
+          isStatus(value.status) &&
+          "latestTranscript" in value &&
+          (value.latestTranscript === null || isLiveTranscript(value.latestTranscript)) &&
+          "revision" in value &&
+          typeof value.revision === "number" &&
+          Number.isSafeInteger(value.revision) &&
+          value.revision >= 0
+        ) {
           listener({
             kind: "active",
             session: value.session,
             provider: value.provider,
+            features: value.features,
             owned: value.owned,
             canMove: value.canMove,
             phase: value.phase,
+            status: value.status,
+            latestTranscript: value.latestTranscript,
             revision: value.revision,
-            audio: { level: value.audio.level, spectrum: value.audio.spectrum },
           });
-        else if (
-          value.kind === "audio" &&
-          "level" in value &&
-          (value.level === null ||
-            (typeof value.level === "number" && Number.isFinite(value.level))) &&
-          "spectrum" in value &&
-          (value.spectrum === null ||
-            (Array.isArray(value.spectrum) &&
-              value.spectrum.length <= 64 &&
-              value.spectrum.every(
+        } else if (
+          kind === "visualization" &&
+          "frame" in value &&
+          typeof value.frame === "object" &&
+          value.frame !== null &&
+          "level" in value.frame &&
+          typeof value.frame.level === "number" &&
+          Number.isFinite(value.frame.level) &&
+          (!("bands" in value.frame) ||
+            value.frame.bands === undefined ||
+            value.frame.bands === null ||
+            (Array.isArray(value.frame.bands) &&
+              value.frame.bands.length <= 16 &&
+              value.frame.bands.every(
                 (band: unknown) => typeof band === "number" && Number.isFinite(band),
               )))
-        )
+        ) {
           listener({
-            kind: "audio",
+            kind: "visualization",
             session: value.session,
-            level: value.level,
-            spectrum: value.spectrum,
+            frame: {
+              level: value.frame.level,
+              bands:
+                "bands" in value.frame && Array.isArray(value.frame.bands)
+                  ? value.frame.bands
+                  : null,
+            },
           });
-        else if (value.kind === "timeout")
+        } else if (
+          kind === "live_transcript" &&
+          "transcript" in value &&
+          isLiveTranscript(value.transcript)
+        ) {
           listener({
-            kind: "timeout",
+            kind: "live_transcript",
             session: value.session,
-            ...("error" in value && typeof value.error === "string" ? { error: value.error } : {}),
+            transcript: value.transcript,
           });
-        else if (
-          value.kind === "transcript" &&
-          "text" in value &&
-          typeof value.text === "string" &&
-          "submit" in value &&
-          typeof value.submit === "boolean"
-        )
+        } else if (kind === "status" && "status" in value && isStatus(value.status)) {
+          listener({
+            kind: "status",
+            session: value.session,
+            status: value.status,
+          });
+        } else if (
+          kind === "transcript" &&
+          "transcript" in value &&
+          typeof value.transcript === "object" &&
+          value.transcript !== null &&
+          "text" in value.transcript &&
+          typeof value.transcript.text === "string" &&
+          "submit" in value.transcript &&
+          typeof value.transcript.submit === "boolean"
+        ) {
           listener({
             kind: "transcript",
             session: value.session,
-            text: value.text,
-            submit: value.submit,
+            transcript: { text: value.transcript.text, submit: value.transcript.submit },
           });
+        } else if (kind === "ended" && "code" in value && typeof value.code === "string") {
+          listener({
+            kind: "ended",
+            session: value.session,
+            code: value.code,
+            message: "message" in value && typeof value.message === "string" ? value.message : null,
+          });
+        }
       };
       ipcRenderer.on("dictation:event", handler);
       ipcRenderer.send("dictation:listen");
@@ -225,11 +313,17 @@ contextBridge.exposeInMainWorld("desktopBridge", {
         ipcRenderer.send("dictation:unlisten");
       };
     },
-    respond: (session, accept) => ipcRenderer.invoke("dictation:respond", session, accept),
-    move: (session) => ipcRenderer.invoke("dictation:move", session),
-    acknowledge: (session, applied, error) =>
-      ipcRenderer.invoke("dictation:acknowledge", session, applied, error),
-    cancel: (session) => ipcRenderer.invoke("dictation:cancel", session),
+    start: (context) => ipcRenderer.invoke("dictation:start", context),
+    claim: (context) => ipcRenderer.invoke("dictation:claim", context),
+    accept: (session, context) => ipcRenderer.invoke("dictation:accept", session, context),
+    decline: (session) => ipcRenderer.invoke("dictation:decline", session),
+    updateContext: (session, context) => ipcRenderer.invoke("dictation:context", session, context),
+    end: (session) => ipcRenderer.invoke("dictation:end", session),
+    move: (session, context) => ipcRenderer.invoke("dictation:move", session, context),
+    ack: (session, applied, message) =>
+      ipcRenderer.invoke("dictation:ack", session, applied, message),
+    cancel: (session, code, message) =>
+      ipcRenderer.invoke("dictation:cancel", session, code, message),
   },
   getAppBranding: () => {
     const result = ipcRenderer.sendSync(IpcChannels.GET_APP_BRANDING_CHANNEL);

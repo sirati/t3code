@@ -1,7 +1,7 @@
 import { ASSISTANT_CITATION_MAX_COMMENT_LENGTH } from "@t3tools/contracts";
 import { useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
-
+import { readDomInputContext } from "./dictationContext";
 import {
   registerDictationEditor,
   type DictationTarget,
@@ -112,6 +112,7 @@ export type CitationDictationTargetConfig = {
 
 export type LiveCitationCommentEditor = {
   readonly textarea: HTMLTextAreaElement;
+  readonly citationText?: string | undefined;
   readonly getComment: () => string;
   readonly updateComment: (next: string) => void;
   readonly submitComment: (next: string) => boolean;
@@ -196,6 +197,42 @@ function captureCitationTarget(
   let failure: string | null = null;
 
   const record: CitationDictationTargetRecord = {
+    readContext() {
+      if (disposed) return null;
+      const live = bucket.live;
+      if (!live) return null;
+      return readDomInputContext(live.textarea, {
+        fieldKind: "chat",
+        location: "Citation comment",
+        surrounding: live.citationText,
+      });
+    },
+    subscribeContext(onChange) {
+      let currentTextarea: HTMLTextAreaElement | null = bucket.live?.textarea ?? null;
+      const events = ["input", "keyup", "mouseup", "select"] as const;
+      const bindEl = (el: HTMLTextAreaElement | null) => {
+        if (!el) return;
+        for (const name of events) el.addEventListener(name, onChange);
+      };
+      const unbindEl = (el: HTMLTextAreaElement | null) => {
+        if (!el) return;
+        for (const name of events) el.removeEventListener(name, onChange);
+      };
+      bindEl(currentTextarea);
+      const onBucketChange = () => {
+        const nextTextarea = bucket.live?.textarea ?? null;
+        if (nextTextarea === currentTextarea) return;
+        unbindEl(currentTextarea);
+        currentTextarea = nextTextarea;
+        bindEl(currentTextarea);
+      };
+      bucket.listeners.add(onBucketChange);
+      return () => {
+        bucket.listeners.delete(onBucketChange);
+        unbindEl(currentTextarea);
+        currentTextarea = null;
+      };
+    },
     apply(text, submit) {
       failure = null;
       if (disposed) {
@@ -215,23 +252,28 @@ function captureCitationTarget(
           return false;
         }
         const currentText = live.getComment();
-        const { text: nextText, caret } = insertCitationDictationText({
-          currentText,
-          capturedText,
-          selectionStart,
-          selectionEnd,
-          transcript: text,
-        });
         const shouldSendNow = bucket.pendingSend && bucket.targets.size === 1;
         if (shouldSendNow) {
           bucket.pendingSend = false;
           notifyBucket(targetId, bucket);
         }
-        flushSync(() => {
-          live.updateComment(nextText);
-        });
-        if (input.isConnected && input.value === nextText) {
-          input.setSelectionRange(caret, caret);
+        // RFC §5.4.4: empty text with submit=true submits existing comment without mutating selection.
+        let nextText = currentText;
+        if (text.length > 0) {
+          const inserted = insertCitationDictationText({
+            currentText,
+            capturedText,
+            selectionStart,
+            selectionEnd,
+            transcript: text,
+          });
+          nextText = inserted.text;
+          flushSync(() => {
+            live.updateComment(nextText);
+          });
+          if (input.isConnected && input.value === nextText) {
+            input.setSelectionRange(inserted.caret, inserted.caret);
+          }
         }
         if (shouldSendNow) {
           if (live.canSend() && nextText.length <= ASSISTANT_CITATION_MAX_COMMENT_LENGTH) {
@@ -265,6 +307,9 @@ function captureCitationTarget(
       if (savedComment === null) {
         failure = "The saved citation was removed before dictation finished.";
         return false;
+      }
+      if (text.length === 0) {
+        return true;
       }
       const { text: nextText } = insertCitationDictationText({
         currentText: savedComment,
@@ -424,6 +469,17 @@ export function toggleCitationDictationPendingSend(targetId: string): boolean {
   if (!bucket || bucket.targets.size === 0) return false;
   bucket.pendingSend = !bucket.pendingSend;
   notifyBucket(targetId, bucket);
+  return true;
+}
+
+/** Arms pending-send while broker dictation is active on `targetId` (non-toggle). */
+export function armCitationDictationPendingSend(targetId: string): boolean {
+  const bucket = buckets.get(targetId);
+  if (!bucket || bucket.targets.size === 0) return false;
+  if (!bucket.pendingSend) {
+    bucket.pendingSend = true;
+    notifyBucket(targetId, bucket);
+  }
   return true;
 }
 

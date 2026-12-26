@@ -1,13 +1,26 @@
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import type { DesktopDictationEvent } from "@t3tools/contracts";
-import { DICTATION_SESSION_IDLE_TIMEOUT_MS } from "@t3tools/shared/dictationSessionTargets";
+import type { DesktopDictationEvent, DesktopDictationSessionSnapshot } from "@t3tools/contracts";
 import { DesktopDictationRoutes } from "./DesktopDictationRoutes.ts";
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
-it("moves an accepted dictation across windows only on request, and freezes ownership during delivery", () => {
+function makeSnapshot(
+  session: string,
+  overrides?: Partial<DesktopDictationSessionSnapshot>,
+): DesktopDictationSessionSnapshot {
+  return {
+    session,
+    provider: "Provider",
+    features: ["visualization", "live_transcript", "end_intent", "context"],
+    status: { phase: "capturing", state: "ok", stalled: false },
+    latest_transcript: null,
+    ...overrides,
+  };
+}
+
+it("moves an accepted dictation across windows only on request, clamps visualization bands to 16, and freezes ownership during delivery", () => {
   const events: Array<{ window: number; event: DesktopDictationEvent }> = [];
   const router = new DesktopDictationRoutes(
     (window, event) => events.push({ window, event }),
@@ -16,44 +29,86 @@ it("moves an accepted dictation across windows only on request, and freezes owne
   try {
     router.listen(1);
     router.listen(2);
-    router.offer("session", 1, "Provider", { level: true, spectrum: true });
+    router.offer("session", 1, "Provider", ["visualization", "live_transcript", "end_intent"]);
     expect(() => router.move("session", 2)).toThrow();
-    router.accept("session", 1, true);
+    router.activateFromSnapshot(makeSnapshot("session"), 1);
     router.listen(3);
-    expect(events.at(-1)).toMatchObject({ window: 3, event: { kind: "active", owned: false } });
-    router.audio("session", { level: 0.7, spectrum: [0.2, 0.8] });
-    expect(events.at(-1)?.event).toMatchObject({ kind: "audio", level: 0.7 });
-    router.move("session", 2);
-    router.processing("session");
-    expect(events.at(-1)?.event).toMatchObject({
-      kind: "active",
-      phase: "processing",
-      canMove: false,
+    expect(events.at(-1)).toMatchObject({
+      window: 3,
+      event: { kind: "active", owned: false, phase: "capturing", canMove: true },
     });
+
+    router.visualization("session", {
+      level: 0.7,
+      bands: Array.from({ length: 20 }, (_, i) => i / 10),
+    });
+    expect(events.at(-1)?.event).toMatchObject({
+      kind: "visualization",
+      session: "session",
+      frame: {
+        level: 0.7,
+        bands: expect.arrayContaining([0, 0.5, 1]),
+      },
+    });
+    const lastViz = events.at(-1)?.event;
+    if (lastViz?.kind === "visualization") {
+      expect(lastViz.frame.bands).toHaveLength(16);
+    }
+
+    // Monotonic live transcript revisions; out-of-order revisions are ignored.
+    router.liveTranscript("session", { revision: 2, stable: "Hello ", tentative: "wor" });
+    expect(events.at(-1)?.event).toMatchObject({
+      kind: "live_transcript",
+      transcript: { revision: 2, stable: "Hello ", tentative: "wor" },
+    });
+    const beforeStale = events.length;
+    router.liveTranscript("session", { revision: 1, stable: "stale", tentative: "" });
+    router.liveTranscript("session", { revision: 2, stable: "dup", tentative: "" });
+    expect(events).toHaveLength(beforeStale);
+
+    expect(router.move("session", 2).revision).toBe(1);
+
+    // Status transition to processing freezes move and ignores subsequent visualization frames.
+    router.status("session", {
+      phase: "processing",
+      state: "ok",
+      stalled: false,
+      code: "uploading",
+    });
+    expect(
+      events.some(
+        (e) => e.event.kind === "active" && e.event.phase === "processing" && !e.event.canMove,
+      ),
+    ).toBe(true);
     expect(() => router.move("session", 1)).toThrow();
     const count = events.length;
-    router.processing("session");
-    router.audio("session", { level: 1, spectrum: [1] });
+    router.visualization("session", { level: 1, bands: [1] });
+    // Backward phase transition processing -> capturing is ignored.
+    router.status("session", { phase: "capturing", state: "ok", stalled: false });
     expect(events).toHaveLength(count);
+
     router.listen(4);
     expect(events.at(-1)?.event).toMatchObject({
       kind: "active",
       phase: "processing",
       canMove: false,
     });
-    router.offer("next", 1, "Provider", { level: true, spectrum: false });
-    router.accept("next", 1, true);
-    router.move("next", 2);
-    expect(router.deliver("session", "destination", true)).toBe(true);
+
+    // Deliver transcript and require ack only during delivering phase from owner.
+    expect(() => router.acknowledge("session", 2, true)).toThrow();
+    expect(router.deliver("session", { text: "destination", submit: true })).toBe(true);
     expect(events.at(-1)).toEqual({
       window: 2,
-      event: { kind: "transcript", session: "session", text: "destination", submit: true },
+      event: {
+        kind: "transcript",
+        session: "session",
+        transcript: { text: "destination", submit: true },
+      },
     });
     expect(() => router.move("session", 1)).toThrow();
     expect(() => router.acknowledge("session", 1, true)).toThrow();
     router.acknowledge("session", 2, true);
-    expect(events.at(-1)?.event.kind).toBe("cancelled");
-    expect(() => router.move("session", 1)).toThrow();
+    expect(events.at(-1)?.event).toMatchObject({ kind: "ended", session: "session" });
   } finally {
     router.clear();
   }
@@ -67,78 +122,65 @@ it("drops a closed window's ownership and allows another window to explicitly re
   try {
     router.listen(1);
     router.listen(2);
-    router.offer("session", 1, "Provider", { level: false, spectrum: false });
-    router.accept("session", 1, true);
+    router.activateFromSnapshot(makeSnapshot("session"), 1);
     router.unlisten(1);
-    expect(router.deliver("session", "late", false)).toBe(false);
+    expect(router.deliver("session", { text: "late", submit: false })).toBe(false);
     router.move("session", 2);
-    expect(router.deliver("session", "recovered", false)).toBe(true);
+    expect(router.deliver("session", { text: "recovered", submit: false })).toBe(true);
   } finally {
     router.clear();
   }
 });
 
-it("lets any listening window cancel a session only after it was accepted", () => {
-  const router = new DesktopDictationRoutes(
-    () => {},
-    () => {},
-  );
-  try {
-    router.listen(1);
-    router.listen(2);
-    router.offer("session", 1, "Provider", { level: false, spectrum: false });
-    expect(router.visibleTo("session", 1)).toBe(false);
-    router.accept("session", 1, true);
-    expect(router.visibleTo("session", 2)).toBe(true);
-    expect(router.visibleTo("session", 3)).toBe(false);
-    router.end("session");
-    expect(router.visibleTo("session", 1)).toBe(false);
-  } finally {
-    router.clear();
-  }
-});
-
-it("never times out a long dictation while audio updates keep arriving, and times out only after stalling", async () => {
+it("keeps active sessions alive indefinitely without any local idle timeout", async () => {
   vi.useFakeTimers();
-  const events: Array<{ window: number; event: DesktopDictationEvent }> = [];
   const errors: Array<{ session: string; error: string }> = [];
   const router = new DesktopDictationRoutes(
-    (window, event) => events.push({ window, event }),
+    () => {},
     (session, error) => errors.push({ session, error }),
   );
   try {
     router.listen(1);
-    router.offer("long", 1, "Provider", { level: true, spectrum: true });
-    router.accept("long", 1, true);
-
-    // 90 minutes (3x the 30-minute idle threshold) of ongoing audio/waveform updates.
-    for (let step = 0; step < 9; step += 1) {
-      await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
-      router.audio("long", { level: 0.4, spectrum: [0.1, 0.5, 0.2] });
-      expect(errors).toEqual([]);
-      expect(router.visibleTo("long", 1)).toBe(true);
-    }
-
-    // Entering processing also refreshes the watchdog before transcript delivery.
-    await vi.advanceTimersByTimeAsync(20 * 60 * 1000);
-    router.processing("long");
-    await vi.advanceTimersByTimeAsync(20 * 60 * 1000);
+    router.activateFromSnapshot(makeSnapshot("long"), 1);
+    await vi.advanceTimersByTimeAsync(12 * 60 * 60 * 1000);
     expect(errors).toEqual([]);
-    expect(router.deliver("long", "very long dictation", false)).toBe(true);
+    expect(router.visibleTo("long", 1)).toBe(true);
+    expect(router.deliver("long", { text: "still alive", submit: false })).toBe(true);
     router.acknowledge("long", 1, true);
     expect(errors).toEqual([]);
+  } finally {
+    router.clear();
+  }
+});
 
-    // A genuinely stalled session with no updates expires after the idle timeout.
-    router.offer("stalled", 1, "Provider", { level: true, spectrum: false });
-    router.accept("stalled", 1, true);
-    await vi.advanceTimersByTimeAsync(20 * 60 * 1000);
-    router.audio("stalled", { level: 0.2, spectrum: null });
-    await vi.advanceTimersByTimeAsync(DICTATION_SESSION_IDLE_TIMEOUT_MS - 1);
-    expect(errors).toEqual([]);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(errors).toHaveLength(1);
-    expect(errors[0]?.session).toBe("stalled");
-    expect(events.at(-1)?.event).toMatchObject({ kind: "timeout", session: "stalled" });
+it("tracks externalActive and clears all sessions cleanly on broker disconnect", () => {
+  const events: Array<{ window: number; event: DesktopDictationEvent }> = [];
+  const router = new DesktopDictationRoutes(
+    (window, event) => events.push({ window, event }),
+    () => {},
+  );
+  try {
+    router.listen(1);
+    router.setExternalActive(true);
+    expect(events.at(-1)).toEqual({ window: 1, event: { kind: "external_active", active: true } });
+
+    router.listen(2);
+    expect(
+      events.some((e) => e.window === 2 && e.event.kind === "external_active" && e.event.active),
+    ).toBe(true);
+
+    router.clearExternalActive(true);
+    expect(events.at(-1)?.event).toEqual({ kind: "active_cleared" });
+    expect(router.isExternalActive()).toBe(false);
+
+    router.activateFromSnapshot(makeSnapshot("s1"), 1);
+    router.handleDisconnected("broker_shutdown", "restarting");
+    expect(router.visibleTo("s1", 1)).toBe(false);
+    expect(events.at(-1)?.event).toEqual({
+      kind: "disconnected",
+      code: "broker_shutdown",
+      message: "restarting",
+    });
   } finally {
     router.clear();
   }

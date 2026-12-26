@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
-  DICTATION_SESSION_IDLE_TIMEOUT_MS,
+  DICTATION_DELIVERY_TIMEOUT_MS,
   DictationSessionTargets,
 } from "./dictationSessionTargets.ts";
 
@@ -10,51 +10,69 @@ describe("DictationSessionTargets", () => {
     vi.useRealTimers();
   });
 
-  it("keeps a long session alive past the idle timeout while touch updates arrive, and expires only after stalling", async () => {
+  it("keeps active sessions alive indefinitely during Capturing/Processing without any local idle timer", async () => {
     vi.useFakeTimers();
     const release = vi.fn();
     const expired = vi.fn();
     const sessions = new DictationSessionTargets<{ id: string }>(release, expired);
     try {
       sessions.set("long", { id: "long" });
+      expect(vi.getTimerCount()).toBe(0);
 
-      // Simulate 2 hours (4x the 30-minute idle threshold) of continuous updates every 10 minutes.
-      for (let step = 0; step < 12; step += 1) {
-        await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
-        sessions.touch("long");
-        expect(expired).not.toHaveBeenCalled();
-        expect(release).not.toHaveBeenCalled();
-        expect(sessions.get("long")).toEqual({ id: "long" });
-      }
-
-      // After updates stop, the session remains alive until the full idle timeout elapses.
-      await vi.advanceTimersByTimeAsync(DICTATION_SESSION_IDLE_TIMEOUT_MS - 1);
+      // Advance 24 hours without any local touches; Broker owns PROVIDER_TIMEOUT / STALL_TIMEOUT.
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
       expect(expired).not.toHaveBeenCalled();
       expect(release).not.toHaveBeenCalled();
+      expect(sessions.get("long")).toEqual({ id: "long" });
 
-      await vi.advanceTimersByTimeAsync(1);
-      expect(release).toHaveBeenCalledExactlyOnceWith({ id: "long" }, true);
-      expect(expired).toHaveBeenCalledExactlyOnceWith("long", { id: "long" });
-      expect(sessions.get("long")).toBeUndefined();
+      sessions.delete("long");
+      expect(release).toHaveBeenCalledExactlyOnceWith({ id: "long" }, false);
+      expect(expired).not.toHaveBeenCalled();
     } finally {
       sessions.clear();
     }
   });
 
-  it("releases manually deleted sessions with timedOut=false and cancels their timer", async () => {
+  it("only expires when an explicit delivery timeout is armed and elapses", async () => {
     vi.useFakeTimers();
     const release = vi.fn();
     const expired = vi.fn();
     const sessions = new DictationSessionTargets<{ id: string }>(release, expired);
     try {
-      sessions.set("done", { id: "done" });
-      sessions.delete("done");
-      expect(release).toHaveBeenCalledExactlyOnceWith({ id: "done" }, false);
-      expect(expired).not.toHaveBeenCalled();
+      sessions.set("delivering", { id: "delivering" });
+      sessions.armDeliveryTimeout("delivering");
 
-      await vi.advanceTimersByTimeAsync(DICTATION_SESSION_IDLE_TIMEOUT_MS * 2);
+      await vi.advanceTimersByTimeAsync(DICTATION_DELIVERY_TIMEOUT_MS - 1);
       expect(expired).not.toHaveBeenCalled();
-      expect(release).toHaveBeenCalledOnce();
+      expect(release).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(release).toHaveBeenCalledExactlyOnceWith({ id: "delivering" }, true);
+      expect(expired).toHaveBeenCalledExactlyOnceWith("delivering", { id: "delivering" });
+      expect(sessions.get("delivering")).toBeUndefined();
+    } finally {
+      sessions.clear();
+    }
+  });
+
+  it("cancels an armed delivery timeout on delete or disarmTimeout", async () => {
+    vi.useFakeTimers();
+    const release = vi.fn();
+    const expired = vi.fn();
+    const sessions = new DictationSessionTargets<{ id: string }>(release, expired);
+    try {
+      sessions.set("a", { id: "a" });
+      sessions.armDeliveryTimeout("a");
+      sessions.disarmTimeout("a");
+      await vi.advanceTimersByTimeAsync(DICTATION_DELIVERY_TIMEOUT_MS * 2);
+      expect(expired).not.toHaveBeenCalled();
+      expect(release).not.toHaveBeenCalled();
+
+      sessions.armDeliveryTimeout("a");
+      sessions.delete("a");
+      expect(release).toHaveBeenCalledExactlyOnceWith({ id: "a" }, false);
+      await vi.advanceTimersByTimeAsync(DICTATION_DELIVERY_TIMEOUT_MS * 2);
+      expect(expired).not.toHaveBeenCalled();
     } finally {
       sessions.clear();
     }

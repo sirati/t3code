@@ -3640,6 +3640,18 @@
   "ca61934875e62c42": "Iniciando",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " em ", ["elapsed"]],
+  "88afe7e1069e9b90": "Erro do provedor, tentando novamente agora...",
+  "204992c6f8a96022": [
+    "Erro do provedor, tentando novamente em ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " segundo"],
+        "other": [["seconds"], " segundos"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagente",
   "31dc3f2217048e35": [
     [
@@ -11541,6 +11553,8 @@
       }
     }
   ],
+  "cf7fcb40e40ef0ec": "Não foi possível tentar novamente agora",
+  "677d171f223f5d65": "Não foi possível cancelar a nova tentativa automática",
   "08e4f118ba567126": "Aguardando nova tentativa",
   "46119b67f9a0235a": ["Retoma ", ["time"]],
   "9d9ae0f46ac61032": ["Limite de uso · Retoma ", ["time"]],

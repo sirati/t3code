@@ -58,18 +58,25 @@ export function withCompactThreadSnapshotPolicy<T extends Record<string, unknown
     readonly linkProfile: ClientLinkProfile | undefined;
     readonly decorateVanillaAgentSender: boolean;
     readonly postboxUi: boolean;
+    readonly providerErrorRecovery?: boolean;
   },
 ): T & {
   readonly decorateVanillaAgentSender: boolean;
   readonly postboxUi: boolean;
+  readonly providerErrorRecovery?: boolean;
   readonly snapshotPolicy?: ThreadHistoryPagePolicy;
   readonly snapshotRowLimit?: number;
 } {
+  const providerErrorRecoveryOpt =
+    options.providerErrorRecovery === undefined
+      ? {}
+      : { providerErrorRecovery: options.providerErrorRecovery };
   return options.linkProfile?.shouldUseCompactSnapshots()
     ? {
         ...input,
         decorateVanillaAgentSender: options.decorateVanillaAgentSender,
         postboxUi: options.postboxUi,
+        ...providerErrorRecoveryOpt,
         snapshotPolicy: REMOTE_THREAD_HISTORY_PAGE_POLICY,
         snapshotRowLimit: REMOTE_THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
       }
@@ -77,6 +84,7 @@ export function withCompactThreadSnapshotPolicy<T extends Record<string, unknown
         ...input,
         decorateVanillaAgentSender: options.decorateVanillaAgentSender,
         postboxUi: options.postboxUi,
+        ...providerErrorRecoveryOpt,
       };
 }
 
@@ -200,6 +208,7 @@ export const withReparentSnapshotReplacement =
       { readonly snapshotItem: OrchestrationV2ThreadStreamItem },
       OrchestrationV2GetThreadProjectionError
     >,
+    options?: { readonly replaceOnProviderErrorRecovery?: boolean },
   ) =>
   <R>(
     stream: Stream.Stream<
@@ -207,8 +216,14 @@ export const withReparentSnapshotReplacement =
       OrchestrationV2GetThreadProjectionError,
       R
     >,
-  ) =>
-    stream.pipe(
+  ) => {
+    const needsSnapshotReplacement = (item: OrchestrationV2ThreadStreamItem) =>
+      item.kind === "event" &&
+      (item.event.type === "subagent.reparented" ||
+        (options?.replaceOnProviderErrorRecovery === true &&
+          item.event.type === "thread.metadata-updated" &&
+          item.event.payload.limitRecovery?.source === "provider_error"));
+    return stream.pipe(
       Stream.mapArrayEffect(
         (
           items,
@@ -216,7 +231,7 @@ export const withReparentSnapshotReplacement =
           Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem>,
           OrchestrationV2GetThreadProjectionError
         > =>
-          items.some((item) => item.kind === "event" && item.event.type === "subagent.reparented")
+          items.some(needsSnapshotReplacement)
             ? Effect.forEach(
                 items,
                 (
@@ -225,7 +240,7 @@ export const withReparentSnapshotReplacement =
                   OrchestrationV2ThreadStreamItem,
                   OrchestrationV2GetThreadProjectionError
                 > =>
-                  item.kind === "event" && item.event.type === "subagent.reparented"
+                  needsSnapshotReplacement(item)
                     ? loadThreadSnapshotItem().pipe(Effect.map(({ snapshotItem }) => snapshotItem))
                     : Effect.succeed(item),
               ).pipe(
@@ -236,3 +251,4 @@ export const withReparentSnapshotReplacement =
             : Effect.succeed(items),
       ),
     );
+  };

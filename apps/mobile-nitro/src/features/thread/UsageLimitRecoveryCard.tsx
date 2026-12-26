@@ -1,7 +1,10 @@
+import { countdownSecondsStore } from "@t3tools/client-runtime/clock";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
+  formatProviderErrorRetryStatus,
+  isActiveProviderErrorRecovery,
   limitRecoveryOwnsSnooze,
   threadLimitNoticeResetAt,
 } from "@t3tools/client-runtime/state/thread-execution";
@@ -13,7 +16,7 @@ import {
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
 } from "@t3tools/shared/usageLimits";
 import { msg } from "gt-i18n";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { Text, View } from "nitro-ui-renderer";
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
@@ -62,6 +65,20 @@ function UsageLimitRecoveryCardContent(props: {
   const nowMs = useNowAfter(thread.snoozedUntil ? Date.parse(thread.snoozedUntil) : null);
   const resetAt = threadLimitNoticeResetAt(thread, nowMs);
   const matchedRecovery = recovery != null && recovery.runId === runId ? recovery : null;
+  const providerErrorActive = isActiveProviderErrorRecovery({
+    status: thread.runtime?.status,
+    runId,
+    settled: thread.settledOverride === "settled",
+    recovery,
+  });
+  const countdownStore = countdownSecondsStore(
+    providerErrorActive && resetAt !== null ? Date.parse(resetAt) : null,
+  );
+  const remainingSeconds = useSyncExternalStore(
+    countdownStore.subscribe,
+    countdownStore.getSnapshot,
+    countdownStore.getSnapshot,
+  );
   const hasProxyRecovery = Boolean(proxyRecoveryId) || matchedRecovery?.source === "cliproxy";
   const canSchedule =
     thread.settledOverride !== "settled" &&
@@ -71,7 +88,9 @@ function UsageLimitRecoveryCardContent(props: {
           Date.parse(
             thread.latestRun?.completedAt ?? thread.latestRun?.requestedAt ?? thread.updatedAt,
           )));
-  const resetPassed = useDeadlinePassed(resetAt === null ? null : Date.parse(resetAt));
+  const resetPassed = useDeadlinePassed(
+    providerErrorActive || resetAt === null ? null : Date.parse(resetAt),
+  );
   const scheduled =
     recovery?.runId === runId && recovery?.resetAt === resetAt && recovery?.autoResume;
   const displayAt =
@@ -82,7 +101,9 @@ function UsageLimitRecoveryCardContent(props: {
     Date.parse(thread.snoozedUntil) > Date.parse(resetAt)
       ? thread.snoozedUntil
       : resetAt;
-  const displayPassed = useDeadlinePassed(displayAt === null ? null : Date.parse(displayAt));
+  const displayPassed = useDeadlinePassed(
+    providerErrorActive || displayAt === null ? null : Date.parse(displayAt),
+  );
   const code = thread.runtime?.lastErrorCode;
   // OpenAI's partner guidelines specify the ChatGPT notice and its action.
   const workspaceLimit = code === CHATGPT_WORKSPACE_USAGE_LIMIT_CODE;
@@ -90,10 +111,80 @@ function UsageLimitRecoveryCardContent(props: {
   if (
     thread.runtime?.status !== "failed" ||
     // Older servers report ChatGPT sharing limits as provider errors.
-    (thread.runtime.lastErrorClass !== "usage_limit" && !chatGptLimit) ||
+    (!providerErrorActive && thread.runtime.lastErrorClass !== "usage_limit" && !chatGptLimit) ||
     !runId
   )
     return null;
+  if (providerErrorActive && resetAt !== null) {
+    async function actProviderError(action: "retry_now" | "cancel") {
+      if (!runId || resetAt === null) return;
+      setPending(true);
+      setError(null);
+      const result = await runAtomCommand(appAtomRegistry, threadEnvironment.updateMetadata, {
+        environmentId,
+        input: {
+          threadId: thread.id,
+          limitRecovery: {
+            runId,
+            resetAt: action === "retry_now" ? new Date().toISOString() : resetAt,
+            source: "provider_error",
+            autoResume: action === "retry_now",
+            snooze: false,
+          },
+        },
+      });
+      setPending(false);
+      if (result._tag === "Failure") {
+        setError(
+          errorDisplayMessage(squashAtomCommandFailure(result), mNow) ??
+            (action === "retry_now"
+              ? mNow(msg("Could not retry now."))
+              : mNow(msg("Could not cancel automatic retry."))),
+        );
+      }
+    }
+    return (
+      <View
+        layout={{ flexDirection: "row", gap: 8, padding: 12, borderWidth: 1 }}
+        style={{
+          background: theme.screen,
+          borderColor: `${theme.warningForeground}40`,
+          cornerRadius: 12,
+        }}
+      >
+        <View layout={{ flex: 1, gap: 4 }}>
+          <Text fontSize={14} color={theme.warningForeground}>
+            {formatProviderErrorRetryStatus(remainingSeconds, m)}
+          </Text>
+          <View
+            layout={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              columnGap: 16,
+              marginTop: -8,
+              marginBottom: -12,
+            }}
+          >
+            <RecoveryAction
+              label={m(msg("Retry now"))}
+              disabled={pending}
+              onPress={() => void actProviderError("retry_now")}
+            />
+            <RecoveryAction
+              label={m(msg("Cancel"))}
+              disabled={pending}
+              onPress={() => void actProviderError("cancel")}
+            />
+          </View>
+          {error ? (
+            <Text fontSize={14} color={theme.danger}>
+              {error}
+            </Text>
+          ) : null}
+        </View>
+      </View>
+    );
+  }
   const resumes = canSchedule && scheduled;
   const resumesUpcoming = resumes && !displayPassed;
   const isRetry =

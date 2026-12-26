@@ -371,7 +371,12 @@ export function isUsageLimitRunFailure(input: {
 }): boolean {
   if (input.run.status !== "failed") return false;
   if (input.shell?.lastErrorClass === "usage_limit") return true;
-  if (input.shell?.limitRecovery?.runId === input.run.id) return true;
+  if (
+    input.shell?.limitRecovery?.runId === input.run.id &&
+    input.shell.limitRecovery.source !== "provider_error"
+  ) {
+    return true;
+  }
   if (isUsageLimitErrorMessage(input.shell?.lastError)) return true;
 
   if (input.turnItems !== undefined && input.turnItems.length > 0) {

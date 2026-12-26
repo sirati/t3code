@@ -88,6 +88,7 @@ import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
   POSTBOX_UI_CAPABILITY,
+  PROVIDER_ERROR_RECOVERY_CAPABILITY,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -1450,6 +1451,7 @@ function readSettingsClient(url: URL) {
     workspaceProfiles: capabilities.includes(WORKSPACE_PROFILES_CAPABILITY),
     clickableAgentSender: capabilities.includes(CLICKABLE_AGENT_SENDER_CAPABILITY),
     postboxUi: capabilities.includes(POSTBOX_UI_CAPABILITY),
+    providerErrorRecovery: capabilities.includes(PROVIDER_ERROR_RECOVERY_CAPABILITY),
   };
 }
 
@@ -1567,6 +1569,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       readonly snapshotPolicy?: ThreadHistoryPagePolicy;
       readonly snapshotRowLimit?: number;
       readonly postboxUi?: boolean;
+      readonly providerErrorRecovery?: boolean;
     },
     preloadAdapter?: ProviderRegistry.ProviderRegistry["Service"]["preloadAdapter"],
   ) {
@@ -1635,7 +1638,9 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
                 cause,
               }),
           ),
-          withReparentSnapshotReplacement(loadThreadSnapshotItem),
+          withReparentSnapshotReplacement(loadThreadSnapshotItem, {
+            replaceOnProviderErrorRecovery: input.providerErrorRecovery !== true,
+          }),
         );
 
     const loadReplayThrough = (afterSequence: number, throughSequence: number) =>
@@ -3132,6 +3137,7 @@ const layerOrchestrationReadWsRpcForClient = (
       const workspaceProfiles = settingsClient.workspaceProfiles === true;
       const decorateVanillaAgentSender = settingsClient.clickableAgentSender !== true;
       const postboxUi = settingsClient.postboxUi === true;
+      const providerErrorRecovery = settingsClient.providerErrorRecovery === true;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const hostEnvironmentId = yield* resolveHostEnvironmentId();
@@ -3347,6 +3353,7 @@ const layerOrchestrationReadWsRpcForClient = (
                   linkProfile,
                   decorateVanillaAgentSender,
                   postboxUi,
+                  providerErrorRecovery,
                 }),
                 providers.preloadAdapter,
               );

@@ -171,6 +171,7 @@ function isThreadLocallyUsageLimited(
   }
   if (
     shell.limitRecovery != null &&
+    shell.limitRecovery.source !== "provider_error" &&
     shell.latestRunId !== null &&
     shell.limitRecovery.runId === shell.latestRunId
   ) {
@@ -363,7 +364,9 @@ const make = Effect.gen(function* () {
     if (shell.latestRunId === runId && shell.lastErrorClass === "usage_limit") {
       return true;
     }
-    if (shell.limitRecovery?.runId === runId) return true;
+    if (shell.limitRecovery?.runId === runId && shell.limitRecovery.source !== "provider_error") {
+      return true;
+    }
     return shell.latestRunId === runId && isThreadLocallyUsageLimited(shell, nowMs);
   });
 

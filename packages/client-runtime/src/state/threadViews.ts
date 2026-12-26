@@ -84,6 +84,8 @@ export type MailQueueThread = Pick<
   readonly hasPendingSecret?: EnvironmentThreadShell["hasPendingSecret"] | undefined;
   readonly pendingSecretAt?: EnvironmentThreadShell["pendingSecretAt"] | undefined;
   readonly lastVisitedAt?: EnvironmentThreadShell["lastVisitedAt"] | undefined;
+  readonly archivedAt?: EnvironmentThreadShell["archivedAt"] | undefined;
+  readonly settledAt?: EnvironmentThreadShell["settledAt"] | undefined;
   readonly blockedOnThreadWait?: EnvironmentThreadShell["blockedOnThreadWait"] | undefined;
   readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"] | undefined;
   readonly pendingBackgroundTasks?: EnvironmentThreadShell["pendingBackgroundTasks"] | undefined;
@@ -857,6 +859,7 @@ export function isThreadInMailQueue(
   },
 ): boolean {
   if (isThreadUrgentInMailbox(thread, options.urgentThreads)) return true;
+  if (thread.settledOverride === "settled") return false;
   if (isMailboxWorkingRequeueActive(options.deferral)) return true;
   const statusInput: ThreadListRowStatusInput = {
     ...thread,

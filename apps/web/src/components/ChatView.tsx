@@ -1099,9 +1099,6 @@ export default function ChatView(props: ChatViewProps) {
       )
     : undefined;
   const isServerThread = serverThread !== null;
-  const activeWorkingRequeueReminder = isServerThread
-    ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, routeThreadKey)
-    : null;
   const serverThreadProviders = serverThread
     ? (providersByEnvironment.get(serverThread.environmentId) ?? [])
     : [];
@@ -2273,6 +2270,12 @@ export default function ChatView(props: ChatViewProps) {
   useQuietThreadShell(activeWorkspaceInheritedOwnerRef);
   const projectedActiveThreadShell =
     activeThreadShell !== null ? projectThreadForActiveWorkspace(activeThreadShell) : null;
+  const activeWorkingRequeueReminder =
+    isServerThread &&
+    serverThread.settledOverride !== "settled" &&
+    projectedActiveThreadShell?.settledOverride !== "settled"
+      ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, routeThreadKey)
+      : null;
   const activeThreadInOtherWorkspaces =
     isServerThread && activeThreadShell !== null && isThreadInOtherWorkspaces(activeThreadShell);
   const [activatingWorkspaceThreadKey, setActivatingWorkspaceThreadKey] = useState<string | null>(

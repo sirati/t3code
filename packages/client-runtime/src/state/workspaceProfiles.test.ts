@@ -1722,4 +1722,81 @@ describe("workspaceProfiles client-runtime state", () => {
         ).toBe("otherWorkspaces");
       }),
   );
+
+  it("treats global threadSettledOverride === 'settled' as settled in member concrete workspaces and Everything even before workspace-state upsert arrives", () => {
+    const workspaces = [PERSONAL, WORK, EVERYTHING_WORKSPACE_PROFILE];
+    const staleStates: ThreadWorkspaceStateEntry[] = [
+      {
+        threadId: THREAD_1,
+        workspaceId: "personal",
+        seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+        lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+        sentFromWorkspaceId: "work",
+        settledAt: null,
+        archivedAt: null,
+        pinnedAt: IsoDateTime.make("2026-04-10T10:05:00.000Z"),
+        group: { id: "g-personal", name: "Personal Group" },
+      },
+    ];
+    const globallySettledShell: ProjectableWorkspaceThreadShell = {
+      ...makeShell(THREAD_1),
+      settledOverride: "settled",
+      settledAt: "2026-04-10T12:00:00.000Z",
+      pinnedAt: "2026-04-10T10:05:00.000Z",
+    };
+
+    expect(
+      resolveThreadWorkspacePlacement({
+        activeWorkspaceId: "personal",
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: staleStates,
+        statesLoaded: true,
+        threadSettledOverride: "settled",
+      }),
+    ).toBe("settled");
+    expect(
+      resolveThreadWorkspacePlacement({
+        activeWorkspaceId: EVERYTHING_WORKSPACE_PROFILE_ID,
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: staleStates,
+        statesLoaded: true,
+        threadSettledOverride: "settled",
+      }),
+    ).toBe("settled");
+    // Non-member workspace still places it in otherWorkspaces.
+    expect(
+      resolveThreadWorkspacePlacement({
+        activeWorkspaceId: "work",
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: staleStates,
+        statesLoaded: true,
+        threadSettledOverride: "settled",
+      }),
+    ).toBe("otherWorkspaces");
+
+    const projectedPersonal = projectThreadShellForWorkspace(globallySettledShell, {
+      activeWorkspace: PERSONAL,
+      workspaces,
+      defaultWorkspaceId: "personal",
+      statesForThread: staleStates,
+      statesLoaded: true,
+    });
+    expect(projectedPersonal.settledOverride).toBe("settled");
+    expect(projectedPersonal.settledAt).toBe("2026-04-10T12:00:00.000Z");
+    expect(projectedPersonal.pinnedAt).toBeNull();
+
+    const projectedEverything = projectThreadShellForWorkspace(globallySettledShell, {
+      activeWorkspace: EVERYTHING_WORKSPACE_PROFILE,
+      workspaces,
+      defaultWorkspaceId: "personal",
+      statesForThread: staleStates,
+      statesLoaded: true,
+    });
+    expect(projectedEverything.settledOverride).toBe("settled");
+    expect(projectedEverything.settledAt).toBe("2026-04-10T12:00:00.000Z");
+    expect(projectedEverything.pinnedAt).toBeNull();
+  });
 });

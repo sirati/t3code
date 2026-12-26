@@ -601,18 +601,39 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       }
       const icon =
         input.group?.icon ?? (current?.id === input.group?.id ? current?.icon : undefined);
+      const nextGroup =
+        input.action === "group" && input.group
+          ? { ...input.group, ...(icon ? { icon } : {}) }
+          : null;
       const result = yield* threads
         .dispatch(
-          input.action === "group" && input.group
+          nextGroup !== null
             ? {
                 ...common,
                 type: "thread.group.set",
-                group: { ...input.group, ...(icon ? { icon } : {}) },
+                group: nextGroup,
                 expectedGroup: current,
               }
             : { ...common, type: "thread.group.set", group: null },
         )
         .pipe(Effect.mapError(dispatchFailure));
+      const workspaceProfiles = yield* Effect.serviceOption(
+        WorkspaceProfileService.WorkspaceProfileService,
+      );
+      if (Option.isSome(workspaceProfiles)) {
+        yield* workspaceProfiles.value
+          .syncGlobalThreadGroup({ threadId: projection.thread.id, group: nextGroup })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Failed to sync workspace group state after t3_thread_group", {
+                    threadId: projection.thread.id,
+                    cause,
+                  }),
+            ),
+          );
+      }
       return { sequence: result.sequence };
     }),
   ),

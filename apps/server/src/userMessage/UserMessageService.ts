@@ -22,18 +22,22 @@ import {
   type UserMessageSentResult,
   type UserMessageToolResult,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 
 export const DEFAULT_USER_MESSAGE_DRAFT_TTL_MS = 30 * 60_000;
 export const DEFAULT_MAX_PENDING_USER_MESSAGE_DRAFTS = 512;
@@ -453,9 +457,18 @@ export class UserMessageService extends Context.Service<
   UserMessageServiceShape
 >()("t3/userMessage/UserMessageService") {}
 
+const URGENT_DISMISS_EVENT_TYPES: ReadonlySet<OrchestrationV2DomainEvent["type"]> = new Set([
+  "thread.settled",
+  "thread.archived",
+  "thread.deleted",
+]);
+
 const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const orchestrator = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
+  const eventStoreOption = yield* Effect.serviceOption(
+    OrchestrationEventStore.OrchestrationEventStore,
+  );
   const secureRandom = yield* Effect.serviceOption(SecureRandom.SecureRandom);
   const notifier = yield* UserMessageNotifier;
   const configOverride = yield* UserMessageServiceConfigOverride;
@@ -797,6 +810,62 @@ const make = Effect.gen(function* () {
       }
       return dismissed;
     });
+
+  if (Option.isSome(eventStoreOption)) {
+    const eventStore = eventStoreOption.value;
+    const initialAfterSequence = yield* eventStore.latestApplicationSequence.pipe(
+      Effect.orElseSucceed(() => 0),
+    );
+    let lastProcessedSequence = initialAfterSequence;
+    const retryBackoff = Schedule.exponential(Duration.seconds(1)).pipe(
+      Schedule.modifyDelay(({ duration }) =>
+        Effect.succeed(Duration.min(duration, Duration.seconds(30))),
+      ),
+    );
+    yield* Stream.suspend(() =>
+      eventStore.streamProjectedApplicationEvents({
+        afterSequence: lastProcessedSequence,
+        filter: (stored) => "event" in stored && URGENT_DISMISS_EVENT_TYPES.has(stored.event.type),
+        project: (stored) => ({
+          sequence: stored.sequence,
+          threadId: "event" in stored ? stored.event.threadId : null,
+        }),
+      }),
+    ).pipe(
+      Stream.mapEffect((projected) =>
+        (projected.threadId === null
+          ? Effect.void
+          : dismissUrgentMessagesForThread(projected.threadId).pipe(Effect.asVoid)
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("UserMessageService failed to dismiss urgent thread on event", {
+                  sequence: projected.sequence,
+                  cause,
+                }),
+          ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (projected.sequence > lastProcessedSequence) {
+                lastProcessedSequence = projected.sequence;
+              }
+            }),
+          ),
+        ),
+      ),
+      Stream.tapCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.void
+          : Effect.logWarning("UserMessageService urgent dismissal event stream failed; retrying", {
+              cause,
+            }),
+      ),
+      Stream.retry(retryBackoff),
+      Stream.runDrain,
+      Effect.forkScoped,
+    );
+  }
 
   return UserMessageService.of({
     submitMessage,

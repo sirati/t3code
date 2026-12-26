@@ -3,6 +3,7 @@ import {
   CommandId,
   EVERYTHING_WORKSPACE_PROFILE_ID,
   EnvironmentId,
+  EventId,
   IsoDateTime,
   ProjectId,
   ProviderInstanceId,
@@ -11,7 +12,9 @@ import {
   WorkspaceProfileError,
   WorkspaceThreadStateStreamEvent,
   getConcreteWorkspaceProfiles,
+  type OrchestrationV2AppThread,
   type OrchestrationV2Command,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadShell,
   type ThreadGroup,
 } from "@t3tools/contracts";
@@ -22,6 +25,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import { Rpc, RpcGroup } from "effect/rpc";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
@@ -31,7 +35,9 @@ import * as Stream from "effect/Stream";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { projectThreadShellForVanillaWorkspace } from "./vanillaProjection.ts";
 import * as WorkspaceProfileService from "./WorkspaceProfileService.ts";
 import * as WorkspaceProfileStore from "./WorkspaceProfileStore.ts";
 
@@ -2591,4 +2597,685 @@ describe("WorkspaceProfileService (SQLite)", () => {
         assert.deepStrictEqual(yield* store.listByThreadId(forkSideChatId), []);
       }).pipe(Effect.provide(makeTestLayer())),
   );
+
+  it.effect(
+    "syncs global orchestration domain events into thread_workspace_state while preserving WS per-workspace isolation",
+    () => {
+      const sqliteLayer = NodeSqliteClient.layer({ filename: ":memory:" });
+      const migratedLayer = Layer.effectDiscard(runMigrations()).pipe(
+        Layer.provideMerge(sqliteLayer),
+      );
+      const settingsLayer = ServerSettings.layerTest();
+      const envLayer = Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+        getEnvironmentId: Effect.succeed(ENV_ID),
+      });
+      const eventStoreLayer = OrchestrationEventStore.layer.pipe(Layer.provideMerge(migratedLayer));
+      const storeLayer = WorkspaceProfileStore.layer.pipe(Layer.provide(migratedLayer));
+      const serviceLayer = WorkspaceProfileService.layer.pipe(
+        Layer.provide(storeLayer),
+        Layer.provide(settingsLayer),
+        Layer.provide(envLayer),
+        Layer.provide(eventStoreLayer),
+      );
+      const fullLayer = Layer.mergeAll(
+        migratedLayer,
+        NodeCrypto.layer,
+        settingsLayer,
+        envLayer,
+        eventStoreLayer,
+        storeLayer,
+        serviceLayer,
+      );
+
+      const makeAppThread = (
+        id: ThreadId,
+        overrides: Partial<OrchestrationV2AppThread> = {},
+      ): OrchestrationV2AppThread => ({
+        id,
+        projectId: PROJECT_ID,
+        title: `Thread ${id}`,
+        providerInstanceId: PROVIDER_ID,
+        modelSelection: { instanceId: PROVIDER_ID, model: "gpt-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: {
+          rootThreadId: id,
+          parentThreadId: null,
+          relationshipToParent: null,
+        },
+        forkedFrom: null,
+        createdBy: "user",
+        creationSource: "web",
+        createdAt: DateTime.makeUnsafe("2026-04-20T10:00:00.000Z"),
+        updatedAt: DateTime.makeUnsafe("2026-04-20T10:00:00.000Z"),
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        deletedAt: null,
+        lastVisitedAt: null,
+        pinnedAt: null,
+        group: null,
+        ...overrides,
+      });
+
+      return Effect.gen(function* () {
+        const service = yield* WorkspaceProfileService.WorkspaceProfileService;
+        const store = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+        const settingsService = yield* ServerSettings.ServerSettingsService;
+        const eventStore = yield* OrchestrationEventStore.OrchestrationEventStore;
+
+        const work = yield* service.createWorkspace({
+          name: "Work",
+          includeExistingThreads: false,
+        });
+
+        const tMain = ThreadId.make("t-global-sync-main");
+        const tLegacy = ThreadId.make("t-global-sync-legacy");
+        const tSub = ThreadId.make("t-global-sync-sub");
+
+        yield* insertMockThread({
+          id: tMain,
+          createdAt: "2026-04-20T10:00:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: tLegacy,
+          createdAt: "2026-04-20T10:01:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+        });
+        yield* insertMockThread({
+          id: tSub,
+          createdAt: "2026-04-20T10:02:00.000Z",
+          settledOverride: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: null,
+          lineage: {
+            rootThreadId: tMain,
+            parentThreadId: tMain,
+            relationshipToParent: "subagent",
+          },
+        });
+
+        // Put tMain in both "default" and Work with a pin and sentFrom on Work.
+        const initialPin = IsoDateTime.make("2026-04-20T10:05:00.000Z");
+        yield* store.upsertMany([
+          {
+            threadId: tMain,
+            workspaceId: "default",
+            seenAt: IsoDateTime.make("2026-04-20T10:00:00.000Z"),
+            lastSentAt: IsoDateTime.make("2026-04-20T10:00:00.000Z"),
+            sentFromWorkspaceId: null,
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: initialPin,
+            group: null,
+          },
+          {
+            threadId: tMain,
+            workspaceId: work.workspace.id,
+            seenAt: IsoDateTime.make("2026-04-20T10:00:00.000Z"),
+            lastSentAt: null,
+            sentFromWorkspaceId: "default",
+            settledAt: null,
+            archivedAt: null,
+            pinnedAt: initialPin,
+            group: null,
+          },
+        ]);
+
+        // Seed defaultViewPinnedThreadKeys and defaultViewGroups on default + Everything + Work (defined on default/Everything, undefined on Work for group safety check).
+        const mainScopedKey = `${ENV_ID}:${tMain}`;
+        const legacyScopedKey = `${ENV_ID}:${tLegacy}`;
+        const existingSettings = yield* settingsService.getSettings;
+        yield* settingsService.updateSettings({
+          workspaces: existingSettings.workspaces.map((ws) =>
+            ws.id === "default" || ws.id === EVERYTHING_WORKSPACE_PROFILE_ID
+              ? {
+                  ...ws,
+                  defaultViewPinnedThreadKeys: [mainScopedKey, legacyScopedKey],
+                  defaultViewGroups: {},
+                }
+              : {
+                  ...ws,
+                  defaultViewPinnedThreadKeys: [mainScopedKey],
+                },
+          ),
+        });
+
+        const rawEvents = yield* service.subscribeRawEvents;
+        const eventQueue = yield* Queue.unbounded<WorkspaceThreadStateStreamEvent>();
+        yield* rawEvents.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
+          Effect.forkScoped,
+        );
+
+        let eventCounter = 0;
+        const commitDomainEvent = (event: OrchestrationV2DomainEvent, commandId?: CommandId) =>
+          Effect.gen(function* () {
+            const stored = yield* eventStore.appendAgentEvents({
+              ...(commandId === undefined ? {} : { commandId }),
+              events: [event],
+            });
+            yield* eventStore.publishCommitted(stored);
+            return stored[0]!.sequence;
+          });
+
+        const nextEventMatching = (
+          predicate: (event: WorkspaceThreadStateStreamEvent) => boolean,
+        ) =>
+          Effect.gen(function* () {
+            while (true) {
+              const event = yield* Queue.take(eventQueue);
+              if (predicate(event)) return event;
+            }
+          });
+
+        // 1. Non-WS thread.settled settles all non-archived concrete rows, clears pin & sentFrom,
+        // clears defaultViewPinnedThreadKeys across workspaces + Everything, and emits upsert.
+        const settleTime = DateTime.makeUnsafe("2026-04-20T10:10:00.000Z");
+        yield* commitDomainEvent({
+          id: EventId.make(`evt-${++eventCounter}`),
+          type: "thread.settled",
+          threadId: tMain,
+          occurredAt: settleTime,
+          payload: makeAppThread(tMain, {
+            settledOverride: "settled",
+            settledAt: settleTime,
+            pinnedAt: null,
+          }),
+        });
+        const settledEvent = yield* nextEventMatching(
+          (event) =>
+            event.kind === "upsert" && event.entries.some((entry) => entry.threadId === tMain),
+        );
+        assert.strictEqual(settledEvent.kind, "upsert");
+        if (settledEvent.kind === "upsert") {
+          assert.strictEqual(settledEvent.entries.length, 2);
+          for (const entry of settledEvent.entries) {
+            assert.strictEqual(entry.settledAt, IsoDateTime.make("2026-04-20T10:10:00.000Z"));
+            assert.isNull(entry.pinnedAt);
+            assert.isNull(entry.sentFromWorkspaceId);
+          }
+        }
+        const afterSettleSettings = yield* settingsService.getSettings;
+        for (const ws of afterSettleSettings.workspaces) {
+          assert.isFalse(ws.defaultViewPinnedThreadKeys?.includes(mainScopedKey) ?? false);
+        }
+
+        // Legacy thread (0 rows) settled globally must NOT materialize synthetic rows,
+        // yet MUST still clean up defaultViewPinnedThreadKeys.
+        yield* commitDomainEvent({
+          id: EventId.make(`evt-${++eventCounter}`),
+          type: "thread.settled",
+          threadId: tLegacy,
+          occurredAt: settleTime,
+          payload: makeAppThread(tLegacy, {
+            settledOverride: "settled",
+            settledAt: settleTime,
+            pinnedAt: null,
+          }),
+        });
+        // Subagent event must be ignored completely (0 rows).
+        yield* commitDomainEvent({
+          id: EventId.make(`evt-${++eventCounter}`),
+          type: "thread.settled",
+          threadId: tSub,
+          occurredAt: settleTime,
+          payload: makeAppThread(tSub, {
+            settledOverride: "settled",
+            settledAt: settleTime,
+            lineage: {
+              rootThreadId: tMain,
+              parentThreadId: tMain,
+              relationshipToParent: "subagent",
+            },
+          }),
+        });
+
+        // 2. UI workspace-scoped thread.unsettle on "default" must preserve Work's settledAt
+        // even when dispatchGlobal commits thread.unsettled to OrchestrationEventStore!
+        const uiUnsettleCmdId = CommandId.make("cmd-ui-unsettle-default");
+        yield* service.dispatchCommand(
+          {
+            type: "thread.unsettle",
+            commandId: uiUnsettleCmdId,
+            threadId: tMain,
+            workspaceProfileId: "default",
+            reason: "user",
+          },
+          (cmd) =>
+            commitDomainEvent(
+              {
+                id: EventId.make(`evt-${++eventCounter}`),
+                type: "thread.unsettled",
+                threadId: tMain,
+                occurredAt: DateTime.makeUnsafe("2026-04-20T10:11:00.000Z"),
+                payload: makeAppThread(tMain, { settledOverride: "active", settledAt: null }),
+              },
+              cmd.commandId,
+            ).pipe(Effect.map((sequence) => ({ sequence, replayed: false }))),
+        );
+        // Drain the WS-emitted upsert for default.
+        yield* nextEventMatching(
+          (event) =>
+            event.kind === "upsert" &&
+            event.entries.some(
+              (entry) => entry.threadId === tMain && entry.workspaceId === "default",
+            ),
+        );
+
+        // UI workspace-scoped message.dispatch on "default" (after re-settling default) must also preserve Work's settledAt.
+        yield* service.dispatchCommand(
+          {
+            type: "thread.settle",
+            commandId: CommandId.make("cmd-ui-resettled-default"),
+            threadId: tMain,
+            workspaceProfileId: "default",
+          },
+          (cmd) =>
+            commitDomainEvent(
+              {
+                id: EventId.make(`evt-${++eventCounter}`),
+                type: "thread.settled",
+                threadId: tMain,
+                occurredAt: DateTime.makeUnsafe("2026-04-20T10:12:00.000Z"),
+                payload: makeAppThread(tMain, {
+                  settledOverride: "settled",
+                  settledAt: DateTime.makeUnsafe("2026-04-20T10:12:00.000Z"),
+                }),
+              },
+              cmd.commandId,
+            ).pipe(Effect.map((sequence) => ({ sequence, replayed: false }))),
+        );
+        yield* nextEventMatching(
+          (event) =>
+            event.kind === "upsert" &&
+            event.entries.some(
+              (entry) => entry.threadId === tMain && entry.workspaceId === "default",
+            ),
+        );
+
+        // UI workspace-scoped thread.pin on a settled thread dispatches synthetic `${commandId}:unsettle`
+        // plus `thread.pin`; both must be skipped by the event-store subscriber so Work stays settled & unpinned.
+        yield* service.dispatchCommand(
+          {
+            type: "thread.pin",
+            commandId: CommandId.make("cmd-ui-pin-default"),
+            threadId: tMain,
+            workspaceProfileId: "default",
+          },
+          (cmd) =>
+            commitDomainEvent(
+              cmd.type === "thread.unsettle"
+                ? {
+                    id: EventId.make(`evt-${++eventCounter}`),
+                    type: "thread.unsettled",
+                    threadId: tMain,
+                    occurredAt: DateTime.makeUnsafe("2026-04-20T10:12:30.000Z"),
+                    payload: makeAppThread(tMain, { settledOverride: "active", settledAt: null }),
+                  }
+                : {
+                    id: EventId.make(`evt-${++eventCounter}`),
+                    type: "thread.pinned",
+                    threadId: tMain,
+                    occurredAt: DateTime.makeUnsafe("2026-04-20T10:12:31.000Z"),
+                    payload: makeAppThread(tMain, {
+                      settledOverride: "active",
+                      settledAt: null,
+                      pinnedAt: DateTime.makeUnsafe("2026-04-20T10:12:31.000Z"),
+                    }),
+                  },
+              cmd.commandId,
+            ).pipe(Effect.map((sequence) => ({ sequence, replayed: false }))),
+        );
+        yield* nextEventMatching(
+          (event) =>
+            event.kind === "upsert" &&
+            event.entries.some(
+              (entry) =>
+                entry.threadId === tMain &&
+                entry.workspaceId === "default" &&
+                entry.pinnedAt !== null,
+            ),
+        );
+        yield* service.dispatchCommand(
+          {
+            type: "thread.settle",
+            commandId: CommandId.make("cmd-ui-resettled-default-2"),
+            threadId: tMain,
+            workspaceProfileId: "default",
+          },
+          (cmd) =>
+            commitDomainEvent(
+              {
+                id: EventId.make(`evt-${++eventCounter}`),
+                type: "thread.settled",
+                threadId: tMain,
+                occurredAt: DateTime.makeUnsafe("2026-04-20T10:12:45.000Z"),
+                payload: makeAppThread(tMain, {
+                  settledOverride: "settled",
+                  settledAt: DateTime.makeUnsafe("2026-04-20T10:12:45.000Z"),
+                }),
+              },
+              cmd.commandId,
+            ).pipe(Effect.map((sequence) => ({ sequence, replayed: false }))),
+        );
+        yield* nextEventMatching(
+          (event) =>
+            event.kind === "upsert" &&
+            event.entries.some(
+              (entry) =>
+                entry.threadId === tMain &&
+                entry.workspaceId === "default" &&
+                entry.settledAt !== null,
+            ),
+        );
+
+        yield* service.dispatchCommand(
+          {
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd-ui-msg-default"),
+            threadId: tMain,
+            messageId: "msg-1" as never,
+            text: "follow up",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+            workspaceProfileId: "default",
+          },
+          (cmd) =>
+            commitDomainEvent(
+              {
+                id: EventId.make(`evt-${++eventCounter}`),
+                type: "thread.unsettled",
+                threadId: tMain,
+                occurredAt: DateTime.makeUnsafe("2026-04-20T10:13:00.000Z"),
+                payload: makeAppThread(tMain, { settledOverride: null, settledAt: null }),
+              },
+              cmd.commandId,
+            ).pipe(Effect.map((sequence) => ({ sequence, replayed: false }))),
+        );
+        yield* nextEventMatching(
+          (event) =>
+            event.kind === "upsert" &&
+            event.entries.some(
+              (entry) => entry.threadId === tMain && entry.workspaceId === "default",
+            ),
+        );
+
+        // 3. Non-WS thread.unsettled (e.g. MCP unsettle or agent message waking thread) clears Work's settledAt too!
+        // Emit a non-WS thread.unsettled to also act as a barrier confirming earlier events were processed.
+        yield* commitDomainEvent({
+          id: EventId.make(`evt-${++eventCounter}`),
+          type: "thread.unsettled",
+          threadId: tMain,
+          occurredAt: DateTime.makeUnsafe("2026-04-20T10:14:00.000Z"),
+          payload: makeAppThread(tMain, { settledOverride: null, settledAt: null }),
+        });
+        const globalUnsettledEvent = yield* nextEventMatching(
+          (event) =>
+            event.kind === "upsert" &&
+            event.entries.some(
+              (entry) =>
+                entry.threadId === tMain &&
+                entry.workspaceId === work.workspace.id &&
+                entry.settledAt === null,
+            ),
+        );
+        // Only Work changed (default was already unsettled by WS message.dispatch, confirming WS kept Work settled and unpinned until the global event arrived!).
+        assert.strictEqual(globalUnsettledEvent.kind, "upsert");
+        if (globalUnsettledEvent.kind === "upsert") {
+          assert.deepStrictEqual(
+            globalUnsettledEvent.entries.map((entry) => entry.workspaceId),
+            [work.workspace.id],
+          );
+          assert.isNull(globalUnsettledEvent.entries[0]?.pinnedAt);
+        }
+        // Confirm legacy thread still has 0 rows, subagent has 0 rows, and legacy defaultViewPinnedThreadKeys was cleaned up!
+        assert.deepStrictEqual(yield* store.listByThreadId(tLegacy), []);
+        assert.deepStrictEqual(yield* store.listByThreadId(tSub), []);
+        const afterLegacyCleanSettings = yield* settingsService.getSettings;
+        for (const ws of afterLegacyCleanSettings.workspaces) {
+          assert.isFalse(ws.defaultViewPinnedThreadKeys?.includes(legacyScopedKey) ?? false);
+        }
+
+        // 4. Non-WS thread.pinned and thread.unpinned sync concrete rows + defined defaultViewPinnedThreadKeys.
+        const pinTime = DateTime.makeUnsafe("2026-04-20T10:15:00.000Z");
+        yield* commitDomainEvent({
+          id: EventId.make(`evt-${++eventCounter}`),
+          type: "thread.pinned",
+          threadId: tMain,
+          occurredAt: pinTime,
+          payload: makeAppThread(tMain, { pinnedAt: pinTime }),
+        });
+        yield* nextEventMatching(
+          (event) =>
+            event.kind === "upsert" &&
+            event.entries.length === 2 &&
+            event.entries.every((entry) => entry.pinnedAt !== null),
+        );
+        const afterPinSettings = yield* settingsService.getSettings;
+        assert.isTrue(
+          afterPinSettings.workspaces
+            .find((ws) => ws.id === EVERYTHING_WORKSPACE_PROFILE_ID)
+            ?.defaultViewPinnedThreadKeys?.includes(mainScopedKey) ?? false,
+        );
+
+        yield* commitDomainEvent({
+          id: EventId.make(`evt-${++eventCounter}`),
+          type: "thread.unpinned",
+          threadId: tMain,
+          occurredAt: DateTime.makeUnsafe("2026-04-20T10:16:00.000Z"),
+          payload: makeAppThread(tMain, { pinnedAt: null }),
+        });
+        yield* nextEventMatching(
+          (event) =>
+            event.kind === "upsert" &&
+            event.entries.length === 2 &&
+            event.entries.every((entry) => entry.pinnedAt === null),
+        );
+
+        // 5. Non-WS thread.archived and thread.unarchived sync concrete rows.
+        const archiveTime = DateTime.makeUnsafe("2026-04-20T10:17:00.000Z");
+        yield* commitDomainEvent({
+          id: EventId.make(`evt-${++eventCounter}`),
+          type: "thread.archived",
+          threadId: tMain,
+          occurredAt: archiveTime,
+          payload: makeAppThread(tMain, { archivedAt: archiveTime }),
+        });
+        yield* nextEventMatching(
+          (event) =>
+            event.kind === "upsert" &&
+            event.entries.length === 2 &&
+            event.entries.every((entry) => entry.archivedAt !== null),
+        );
+
+        yield* commitDomainEvent({
+          id: EventId.make(`evt-${++eventCounter}`),
+          type: "thread.unarchived",
+          threadId: tMain,
+          occurredAt: DateTime.makeUnsafe("2026-04-20T10:18:00.000Z"),
+          payload: makeAppThread(tMain, { archivedAt: null }),
+        });
+        yield* nextEventMatching(
+          (event) =>
+            event.kind === "upsert" &&
+            event.entries.length === 2 &&
+            event.entries.every((entry) => entry.archivedAt === null),
+        );
+
+        // 6. syncGlobalThreadGroup updates concrete rows + defined defaultViewGroups without initializing undefined ones.
+        const mcpGroup: ThreadGroup = { id: "grp-mcp", name: "MCP Group" };
+        yield* service.syncGlobalThreadGroup({ threadId: tMain, group: mcpGroup });
+        const groupedRows = yield* store.listByThreadId(tMain);
+        assert.strictEqual(groupedRows.length, 2);
+        for (const row of groupedRows) {
+          assert.deepStrictEqual(row.group, mcpGroup);
+        }
+        const afterGroupSettings = yield* settingsService.getSettings;
+        assert.deepStrictEqual(
+          afterGroupSettings.workspaces.find((ws) => ws.id === "default")?.defaultViewGroups?.[
+            mainScopedKey
+          ],
+          mcpGroup,
+        );
+        assert.deepStrictEqual(
+          afterGroupSettings.workspaces.find((ws) => ws.id === EVERYTHING_WORKSPACE_PROFILE_ID)
+            ?.defaultViewGroups?.[mainScopedKey],
+          mcpGroup,
+        );
+        assert.isUndefined(
+          afterGroupSettings.workspaces.find((ws) => ws.id === work.workspace.id)
+            ?.defaultViewGroups,
+        );
+
+        // 7. Non-WS thread.deleted deletes rows and publishes thread.deleted.
+        yield* commitDomainEvent({
+          id: EventId.make(`evt-${++eventCounter}`),
+          type: "thread.deleted",
+          threadId: tMain,
+          occurredAt: DateTime.makeUnsafe("2026-04-20T10:19:00.000Z"),
+          payload: makeAppThread(tMain, {
+            deletedAt: DateTime.makeUnsafe("2026-04-20T10:19:00.000Z"),
+          }),
+        });
+        const deletedEvent = yield* nextEventMatching(
+          (event) => event.kind === "thread.deleted" && event.threadId === tMain,
+        );
+        assert.strictEqual(deletedEvent.kind, "thread.deleted");
+        assert.deepStrictEqual(yield* store.listByThreadId(tMain), []);
+      }).pipe(Effect.provide(fullLayer));
+    },
+  );
+
+  it("vanilla projection respects global settledOverride and archivedAt over stale workspace rows while keeping partial settle intact", () => {
+    const tId = ThreadId.make("t-vanilla-defense");
+    const scoped = `${ENV_ID}:${tId}`;
+    const settledAt = DateTime.makeUnsafe("2026-04-20T11:00:00.000Z");
+    const archivedAt = DateTime.makeUnsafe("2026-04-20T11:05:00.000Z");
+    const staleRow = {
+      threadId: tId,
+      workspaceId: "work",
+      seenAt: IsoDateTime.make("2026-04-20T10:00:00.000Z"),
+      lastSentAt: IsoDateTime.make("2026-04-20T10:00:00.000Z"),
+      sentFromWorkspaceId: null,
+      settledAt: null,
+      archivedAt: null,
+      pinnedAt: IsoDateTime.make("2026-04-20T10:05:00.000Z"),
+      group: null,
+    };
+    const profileWithPin = {
+      id: "work",
+      name: "Work",
+      createdAt: IsoDateTime.make("2026-04-01T00:00:00.000Z"),
+      threadViews: [],
+      mailboxQueueDeferrals: [],
+      defaultViewPinnedThreadKeys: [scoped],
+    };
+
+    const globallySettledShell = makeMockShell({
+      id: tId,
+      createdAt: "2026-04-20T10:00:00.000Z",
+      settledOverride: "settled",
+      settledAt: "2026-04-20T11:00:00.000Z",
+      archivedAt: null,
+      pinnedAt: "2026-04-20T10:05:00.000Z",
+      group: null,
+    });
+
+    // Concrete workspace projects global settle and clears pin even if targetState.settledAt is stale null.
+    const projectedConcrete = projectThreadShellForVanillaWorkspace(globallySettledShell, {
+      defaultWorkspaceId: "default",
+      targetWorkspaceId: "work",
+      targetWorkspaceProfile: profileWithPin,
+      environmentId: ENV_ID,
+      statesForThread: [staleRow],
+    });
+    assert.strictEqual(projectedConcrete.settledOverride, "settled");
+    assert.strictEqual(projectedConcrete.settledAt?.epochMilliseconds, settledAt.epochMilliseconds);
+    assert.isNull(projectedConcrete.pinnedAt);
+
+    // Everything workspace projects global settle and clears pin too.
+    const projectedEverything = projectThreadShellForVanillaWorkspace(globallySettledShell, {
+      defaultWorkspaceId: "default",
+      targetWorkspaceId: EVERYTHING_WORKSPACE_PROFILE_ID,
+      targetWorkspaceProfile: { ...profileWithPin, id: EVERYTHING_WORKSPACE_PROFILE_ID },
+      environmentId: ENV_ID,
+      statesForThread: [staleRow],
+    });
+    assert.strictEqual(projectedEverything.settledOverride, "settled");
+    assert.isNull(projectedEverything.pinnedAt);
+
+    // Global archive is never overwritten back to null by stale workspace rows.
+    const globallyArchivedShell = makeMockShell({
+      id: tId,
+      createdAt: "2026-04-20T10:00:00.000Z",
+      settledOverride: null,
+      settledAt: null,
+      archivedAt: "2026-04-20T11:05:00.000Z",
+      pinnedAt: "2026-04-20T10:05:00.000Z",
+      group: null,
+    });
+    const archivedConcrete = projectThreadShellForVanillaWorkspace(globallyArchivedShell, {
+      defaultWorkspaceId: "default",
+      targetWorkspaceId: "work",
+      targetWorkspaceProfile: profileWithPin,
+      environmentId: ENV_ID,
+      statesForThread: [staleRow],
+    });
+    assert.strictEqual(
+      archivedConcrete.archivedAt?.epochMilliseconds,
+      archivedAt.epochMilliseconds,
+    );
+    assert.isNull(archivedConcrete.pinnedAt);
+
+    // Legitimate partial per-workspace settle (W1 settled, W2 unsettled, global null) stays per-workspace.
+    const partialShell = makeMockShell({
+      id: tId,
+      createdAt: "2026-04-20T10:00:00.000Z",
+      settledOverride: null,
+      settledAt: null,
+      archivedAt: null,
+      pinnedAt: null,
+      group: null,
+    });
+    const partialStates = [
+      {
+        ...staleRow,
+        workspaceId: "default",
+        settledAt: IsoDateTime.make("2026-04-20T10:30:00.000Z"),
+      },
+      { ...staleRow, workspaceId: "work", settledAt: null },
+    ];
+    assert.strictEqual(
+      projectThreadShellForVanillaWorkspace(partialShell, {
+        defaultWorkspaceId: "default",
+        targetWorkspaceId: "default",
+        statesForThread: partialStates,
+      }).settledOverride,
+      "settled",
+    );
+    assert.isNull(
+      projectThreadShellForVanillaWorkspace(partialShell, {
+        defaultWorkspaceId: "default",
+        targetWorkspaceId: "work",
+        statesForThread: partialStates,
+      }).settledOverride,
+    );
+  });
 });

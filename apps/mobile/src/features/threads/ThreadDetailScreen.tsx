@@ -1545,9 +1545,10 @@ function ThreadDetailBody(
   const goBack = useWorkspaceBackNavigation();
   const layoutVariant = props.layoutVariant ?? "compact";
   const isSplitLayout = layoutVariant !== "compact";
-  const activeWorkingRequeueReminder = !props.draftMode
-    ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, selectedThreadKey)
-    : null;
+  const activeWorkingRequeueReminder =
+    !props.draftMode && props.selectedThread.settledOverride !== "settled"
+      ? findMailboxWorkingRequeueReminder(mailboxQueueDeferrals, selectedThreadKey)
+      : null;
   const readLastUserMessageForMailbox = () => {
     const optimisticUserMessages = [
       ...(props.pendingCreationMessage

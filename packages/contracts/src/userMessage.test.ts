@@ -279,5 +279,27 @@ describe("userMessage contracts", () => {
 
     const ordered = prioritizeUrgentMailboxThreads([t1, t2, t3, t4], urgentThreads);
     expect(ordered.map((thread) => thread.id)).toEqual([t4.id, t2.id, t1.id, t3.id]);
+
+    expect(
+      isThreadUrgentInMailbox({ ...t2, archivedAt: "2026-12-23T10:10:00.000Z" }, urgentThreads),
+    ).toBe(false);
+    expect(
+      isThreadUrgentInMailbox(
+        { ...t2, settledOverride: "settled", settledAt: "2026-12-23T10:00:00.000Z" },
+        urgentThreads,
+      ),
+    ).toBe(false);
+    expect(
+      isThreadUrgentInMailbox(
+        { ...t2, settledOverride: "settled", settledAt: null },
+        urgentThreads,
+      ),
+    ).toBe(false);
+    expect(
+      isThreadUrgentInMailbox(
+        { ...t2, settledOverride: "settled", settledAt: "2026-12-23T09:59:00.000Z" },
+        urgentThreads,
+      ),
+    ).toBe(true);
   });
 });

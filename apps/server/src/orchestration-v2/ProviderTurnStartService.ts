@@ -1821,6 +1821,7 @@ export const layer: Layer.Layer<
               run,
               checkpointScope,
               sourceOrdinalWithinScope,
+              workspaceFolders: resolvedRuntimePolicy.workspace?.folders ?? [],
             });
       const brokenNativeThread = providerThread.status === "error";
       const canonicalWorkspaceKey = Effect.fnUntraced(function* (target: string) {

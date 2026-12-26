@@ -172,6 +172,11 @@ const SETTINGS_SEARCH_TERMS = {
     msg({ context: "settings search keyword" })`snooze`,
     msg({ context: "settings search keyword" })`usage limits`,
     msg({ context: "settings search keyword" })`auto-resume`,
+    msg({ context: "settings search keyword" })`emergency workers`,
+    msg({ context: "settings search keyword" })`emergency escalation`,
+    msg({ context: "settings search keyword" })`local ninfer`,
+    "gpu-switch",
+    msg({ context: "settings search keyword" })`ack timeout`,
     msg({ context: "settings search keyword" })`thread behavior`,
   ],
   SettingsFollowUp: [

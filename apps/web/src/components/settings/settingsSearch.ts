@@ -555,6 +555,34 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("usage quota rate limit reset recover continue")],
   },
   {
+    id: "emergency-workers",
+    title: msg("Emergency workers"),
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    environmentOnly: true,
+    searchTerms: [
+      msg(
+        "emergency escalation fallback workers tier ninfer local gpu-switch ack timeout watchdog",
+      ),
+    ],
+  },
+  {
+    id: "emergency-ack-timeout",
+    title: msg("Default ack timeout"),
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    environmentOnly: true,
+    searchTerms: [msg("emergency escalation acknowledgment timeout seconds wait")],
+  },
+  {
+    id: "emergency-gpu-switch-socket",
+    title: msg("gpu-switch socket path"),
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    environmentOnly: true,
+    searchTerms: [msg("emergency local ninfer gpu switch unix socket host path")],
+  },
+  {
     id: "workspaces",
     targetId: "workspaces",
     title: msg("Workspaces"),

@@ -33,4 +33,32 @@ describe("filterSettingsSections", () => {
       "connect",
     ]);
   });
+
+  it("matches emergency worker keywords under Threads", () => {
+    const threadSections = [
+      {
+        title: "Agents",
+        rows: [
+          {
+            id: "threads",
+            title: "Threads",
+            terms: [
+              "emergency workers",
+              "emergency escalation",
+              "local ninfer",
+              "gpu-switch",
+              "ack timeout",
+            ],
+          },
+        ],
+      },
+    ];
+    for (const query of ["emergency workers", "local ninfer", "gpu-switch", "ack timeout"]) {
+      expect(
+        filterSettingsSections(threadSections, query, mSource).flatMap((section) =>
+          section.rows.map((row) => row.id),
+        ),
+      ).toEqual(["threads"]);
+    }
+  });
 });

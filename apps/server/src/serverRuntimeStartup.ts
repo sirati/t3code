@@ -552,7 +552,11 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       if (sessionKeeper !== undefined) {
         const keptThreads = yield* sessionKeeper.detachBusy;
         if (mcpGateway?.detachForReload !== undefined) {
-          yield* mcpGateway.detachForReload(keptThreads).pipe(
+          const keptMcpThreads = new Set<ThreadId>([
+            ...keptThreads,
+            ...(sessionKeeper.keptMcpThreadIds?.() ?? []),
+          ]);
+          yield* mcpGateway.detachForReload(keptMcpThreads).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("Failed to detach kept MCP gateway bindings for reload", {
                 cause: Cause.pretty(cause),
@@ -665,43 +669,115 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         >,
         keptSession: SessionKeeper.KeptSession,
       ) {
-        const result = yield* reattach(keptSession).pipe(Effect.timeoutOption("30 seconds"));
-        const allSessionThreads =
+        const consumers: ReadonlyArray<SessionKeeper.KeptConsumer> =
           keptSession.consumers !== undefined && keptSession.consumers.length > 0
-            ? keptSession.consumers.map((consumer) => consumer.threadId)
-            : [keptSession.threadId];
+            ? keptSession.consumers
+            : [
+                {
+                  threadId: keptSession.threadId,
+                  providerThreadId: keptSession.providerThreadId,
+                  nativeTurnIds: keptSession.nativeTurnIds,
+                },
+              ];
+        const allSessionThreads = [...new Set(consumers.map((consumer) => consumer.threadId))];
+        const settledAdoptedThreads = new Set<ThreadId>();
+        const settledIdleThreads = new Set<ThreadId>();
+        const settledLegacyThreads = new Set<ThreadId>();
+        // Each consumer has its own 30s timeout inside reattachKept; scale the outer ceiling so
+        // multi-consumer shared sessions never discard already-adopted consumers on a flat 30s cap.
+        const outerTimeout = Duration.seconds(Math.min(300, Math.max(35, consumers.length * 35)));
+        const result = yield* reattach(keptSession, {
+          onConsumerSettled: ({ threadId, outcome }) => {
+            if (outcome === "adopted") settledAdoptedThreads.add(threadId);
+            else if (outcome === "idle") settledIdleThreads.add(threadId);
+            else if (outcome === "legacy") settledLegacyThreads.add(threadId);
+          },
+        }).pipe(Effect.timeoutOption(outerTimeout));
+        const adoptedThreadIds = Option.isSome(result)
+          ? result.value.adoptedThreadIds
+          : [...settledAdoptedThreads];
+        const reattachedIdleThreadIds = Option.isSome(result)
+          ? result.value.reattachedIdleThreadIds
+          : [...settledIdleThreads];
+        const legacyConsumers = Option.isSome(result)
+          ? result.value.legacyFallbackConsumers
+          : consumers
+              .filter((consumer) => settledLegacyThreads.has(consumer.threadId))
+              .map((consumer) => ({
+                threadId: consumer.threadId,
+                providerThreadId: consumer.providerThreadId,
+                providerSessionId: keptSession.providerSessionId,
+                driver: keptSession.driver,
+              }));
         const fallbackFailedThreads = Option.isSome(result)
           ? result.value.failedThreadIds
-          : allSessionThreads;
-        const legacyConsumers = Option.isSome(result) ? result.value.legacyFallbackConsumers : [];
+          : allSessionThreads.filter(
+              (threadId) =>
+                !settledAdoptedThreads.has(threadId) &&
+                !settledIdleThreads.has(threadId) &&
+                !settledLegacyThreads.has(threadId),
+            );
         if (Option.isNone(result)) {
           yield* Effect.logWarning("Timed out reattaching kept provider session", {
             providerSessionId: keptSession.providerSessionId,
+            adoptedThreadIds,
+            reattachedIdleThreadIds,
             threadIds: fallbackFailedThreads,
           });
-        } else if (
-          result.value.adoptedThreadIds.length > 0 ||
-          result.value.reattachedIdleThreadIds.length > 0
-        ) {
+          const failedSet = new Set(fallbackFailedThreads);
+          for (const consumer of consumers) {
+            if (!failedSet.has(consumer.threadId)) continue;
+            const orphan = keeper.reattachedTurns(
+              keptSession.providerSessionId,
+              consumer.providerThreadId,
+            );
+            if (orphan !== undefined) yield* orphan.release;
+          }
+          if (!keptSession.continueRun) {
+            keeper.releaseIdleReattach?.(keptSession.providerSessionId);
+          }
+        } else if (adoptedThreadIds.length > 0 || reattachedIdleThreadIds.length > 0) {
           yield* Effect.logInfo("Reattached kept provider session in place", {
             providerSessionId: keptSession.providerSessionId,
-            adoptedThreadIds: result.value.adoptedThreadIds,
-            reattachedIdleThreadIds: result.value.reattachedIdleThreadIds,
+            adoptedThreadIds,
+            reattachedIdleThreadIds,
           });
         }
-        for (const threadId of fallbackFailedThreads) {
-          keeper.forgetKeptThread?.(threadId, keptSession.providerSessionId);
-          if (providerRuntimeRecovery.reconcileThread !== undefined) {
+        if (fallbackFailedThreads.length > 0) {
+          for (const threadId of fallbackFailedThreads) {
+            keeper.forgetKeptThread?.(threadId, keptSession.providerSessionId);
+          }
+          const hasLiveThreads =
+            adoptedThreadIds.length > 0 ||
+            reattachedIdleThreadIds.length > 0 ||
+            legacyConsumers.length > 0;
+          if (!hasLiveThreads) {
+            keeper.markSessionReattached?.(keptSession.providerSessionId, fallbackFailedThreads);
+          }
+          if (providerRuntimeRecovery.reconcileThreads !== undefined) {
             yield* providerRuntimeRecovery
-              .reconcileThread(threadId, "startup")
+              .reconcileThreads(fallbackFailedThreads, "startup")
               .pipe(
                 Effect.catchCause((cause) =>
                   Effect.logWarning(
                     "Failed fallback recovery after kept session reattach failure",
-                    { threadId, cause: Cause.pretty(cause) },
+                    { threadIds: fallbackFailedThreads, cause: Cause.pretty(cause) },
                   ),
                 ),
               );
+          } else if (providerRuntimeRecovery.reconcileThread !== undefined) {
+            for (const threadId of fallbackFailedThreads) {
+              yield* providerRuntimeRecovery
+                .reconcileThread(threadId, "startup")
+                .pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning(
+                      "Failed fallback recovery after kept session reattach failure",
+                      { threadId, cause: Cause.pretty(cause) },
+                    ),
+                  ),
+                );
+            }
           }
         }
         for (const legacy of legacyConsumers) {

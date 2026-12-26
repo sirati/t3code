@@ -1077,6 +1077,83 @@ describe("CodexAdapter session lifecycle & initialize", () => {
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect(
+    "omits idle completed threads from sessionActivity.consumers while preserving them in mcpThreadIds",
+    () =>
+      Effect.gen(function* () {
+        let threadStartIndex = 0;
+        const nativeIds = ["codex-idle-done", "codex-active-running"];
+        const activeTurnStarted = yield* Deferred.make<void>();
+        const { harness, activity } = yield* openCodexHarness({
+          scenario: "session-activity-omit-idle-completed",
+          ensureThread: false,
+          client: {
+            onTurnStart: (ctx) =>
+              ctx.threadId === "codex-idle-done"
+                ? ctx.controller.completeTurn({
+                    threadId: ctx.threadId,
+                    turnId: ctx.turnId,
+                    status: "completed",
+                  })
+                : Deferred.succeed(activeTurnStarted, undefined).pipe(Effect.asVoid),
+            onRequest: (method, _params, _ctrl, fallback) => {
+              if (method === "thread/start") {
+                const id = nativeIds[threadStartIndex++]!;
+                return Effect.succeed({
+                  thread: {
+                    id,
+                    preview: "",
+                    ephemeral: false,
+                    modelProvider: "openai",
+                    createdAt: 1,
+                    updatedAt: 1,
+                    status: { type: "idle" },
+                    path: null,
+                    cwd: "/repo",
+                    cliVersion: "0.104.0",
+                    source: "appServer",
+                    agentNickname: null,
+                    agentRole: null,
+                    gitInfo: null,
+                    name: null,
+                    turns: [],
+                  },
+                });
+              }
+              return fallback();
+            },
+          },
+        });
+
+        const idleThreadId = ThreadId.make("app-codex-idle-done");
+        const idleThread = yield* harness.ensureThread({
+          threadId: idleThreadId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        yield* idleThread.turn("Quick completed turn");
+
+        const activeThreadId = ThreadId.make("app-codex-active-running");
+        const activeThread = yield* harness.ensureThread({
+          threadId: activeThreadId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        yield* activeThread.startTurn("Long running turn");
+        yield* Deferred.await(activeTurnStarted);
+
+        const snapshot = yield* activity();
+        assert.isDefined(snapshot);
+        assert.equal(snapshot?.continueRun, true);
+        assert.deepEqual(
+          snapshot?.consumers?.map((consumer) => consumer.threadId),
+          [activeThreadId],
+        );
+        assert.isTrue(snapshot?.mcpThreadIds?.includes(activeThreadId));
+        assert.isTrue(snapshot?.mcpThreadIds?.includes(idleThreadId));
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("sends one initialize when two threads start on a fresh session at once", () =>
     Effect.gen(function* () {
       const initializeAwaiting = yield* Deferred.make<void>();

@@ -38,6 +38,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -510,6 +511,16 @@ export interface ReattachKeptResult {
   }>;
 }
 
+interface ReattachKeptOptions {
+  readonly consumerTimeout?: Duration.Input;
+  readonly onConsumerSettled?: (event: {
+    readonly threadId: ThreadId;
+    readonly outcome: "adopted" | "idle" | "legacy" | "failed";
+  }) => void;
+}
+
+const DEFAULT_REATTACH_CONSUMER_TIMEOUT: Duration.Input = "30 seconds";
+
 export interface ProviderTurnStartServiceV2Shape {
   readonly start: (input: {
     readonly threadId: ThreadId;
@@ -519,6 +530,7 @@ export interface ProviderTurnStartServiceV2Shape {
   }) => Effect.Effect<void, ProviderTurnStartError>;
   readonly reattachKept?: (
     keptSession: SessionKeeper.KeptSession,
+    options?: ReattachKeptOptions,
   ) => Effect.Effect<ReattachKeptResult>;
   readonly failStartingRun: (input: {
     readonly threadId: ThreadId;
@@ -4355,7 +4367,7 @@ export const layer: Layer.Layer<
 
     const reattachKept: NonNullable<ProviderTurnStartServiceV2Shape["reattachKept"]> = Effect.fn(
       "ProviderTurnStartService.reattachKept",
-    )(function* (keptSession: SessionKeeper.KeptSession) {
+    )(function* (keptSession: SessionKeeper.KeptSession, options?: ReattachKeptOptions) {
       const adoptedThreadIds: Array<ThreadId> = [];
       const reattachedIdleThreadIds: Array<ThreadId> = [];
       const failedThreadIds: Array<ThreadId> = [];
@@ -4365,7 +4377,7 @@ export const layer: Layer.Layer<
         readonly providerSessionId: ProviderSessionId;
         readonly driver: ProviderDriverKind;
       }> = [];
-      const consumers: ReadonlyArray<SessionKeeper.KeptConsumer> =
+      const rawConsumers: ReadonlyArray<SessionKeeper.KeptConsumer> =
         keptSession.consumers !== undefined && keptSession.consumers.length > 0
           ? keptSession.consumers
           : [
@@ -4375,6 +4387,21 @@ export const layer: Layer.Layer<
                 nativeTurnIds: keptSession.nativeTurnIds,
               },
             ];
+      const isActiveConsumer = (consumer: SessionKeeper.KeptConsumer): boolean =>
+        consumer.continueRun !== false &&
+        (keptSession.continueRun ||
+          consumer.continueRun === true ||
+          consumer.runId !== undefined ||
+          consumer.nativeTurnIds.length > 0);
+      // Adopt active runs first on shared sessions so idle consumers never block or starve them.
+      const consumers = [
+        ...rawConsumers.filter(isActiveConsumer),
+        ...rawConsumers.filter((consumer) => !isActiveConsumer(consumer)),
+      ];
+      const isMultiConsumer = consumers.length > 1;
+      const consumerTimeout = options?.consumerTimeout ?? DEFAULT_REATTACH_CONSUMER_TIMEOUT;
+      let sessionOpened = false;
+      let sessionAttachLost = false;
 
       const releaseOrphanConsumer = (providerThreadId: ProviderThreadId) =>
         Effect.suspend(() => {
@@ -4385,15 +4412,51 @@ export const layer: Layer.Layer<
           return orphan === undefined ? Effect.void : orphan.release;
         });
 
+      const openKeptSession = Effect.fnUntraced(function* (
+        input: Parameters<typeof providerSessions.open>[0],
+      ) {
+        const hadReattachBeforeOpen =
+          !sessionOpened &&
+          sessionKeeper?.peekReattach?.(keptSession.providerSessionId) !== undefined;
+        return yield* providerSessions.open(input).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              sessionOpened = true;
+            }),
+          ),
+          Effect.onError(() =>
+            Effect.sync(() => {
+              if (
+                hadReattachBeforeOpen &&
+                !sessionOpened &&
+                sessionKeeper?.peekReattach?.(keptSession.providerSessionId) === undefined
+              ) {
+                sessionAttachLost = true;
+              }
+            }),
+          ),
+        );
+      });
+
       for (const consumer of consumers) {
-        const outcome = yield* Effect.gen(function* () {
+        if (sessionAttachLost) {
+          yield* releaseOrphanConsumer(consumer.providerThreadId);
+          failedThreadIds.push(consumer.threadId);
+          options?.onConsumerSettled?.({ threadId: consumer.threadId, outcome: "failed" });
+          continue;
+        }
+
+        const timedOutcome = yield* Effect.gen(function* () {
           // Load only lightweight routing records first so idle threads never hydrate full
           // turn-item histories (which can contain tens of thousands of rows per thread).
-          const baseProjection = yield* projectionStore.getThreadRecords(consumer.threadId, [
-            "runs",
-            "providerSessions",
-            "providerThreads",
-          ]);
+          const baseProjection = yield* projectionStore.getThreadRecords(
+            consumer.threadId,
+            ["runs", "providerSessions", "providerThreads", "runtimeRequests", "subagents"],
+            {
+              runtimeRequestStatuses: ["pending"],
+              subagentStatuses: ["pending", "running", "waiting"],
+            },
+          );
           const providerThread = baseProjection.providerThreads.find(
             (candidate) => candidate.id === consumer.providerThreadId,
           );
@@ -4423,50 +4486,64 @@ export const layer: Layer.Layer<
               // Legacy pre-upgrade record whose run was cancelled by the old server before restart.
               return "legacy" as const;
             }
-            // Idle between turns with live background work or pending subagents: reattach the
-            // session without creating any run or synthetic notification.
-            const latestRun = baseProjection.runs.findLast(
-              (candidate) => candidate.providerThreadId === providerThread.id,
-            );
-            const modelSelection =
-              latestRun?.modelSelection ?? baseProjection.thread.modelSelection;
-            const resolvedRuntimePolicy = yield* runtimePolicy.resolve({
-              thread: baseProjection.thread,
-              modelSelection,
-            });
-            const session = yield* providerSessions.open({
-              threadId: baseProjection.thread.id,
-              providerSessionId: keptSession.providerSessionId,
-              modelSelection,
-              runtimePolicy: resolvedRuntimePolicy,
-              expectedDriver: providerThread.nativeThreadRef?.driver ?? providerThread.driver,
-              ...(existingSessionProjection === undefined
-                ? {}
-                : { resumeFromSession: existingSessionProjection }),
-              ...(providerThread.nativeThreadRef?.nativeId == null
-                ? {}
-                : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
-              ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
-                ? {}
-                : {
-                    initialProviderItemIdentityVersion:
-                      providerThread.nativeMetadata.itemIdentityVersion,
-                  }),
-              ...(providerThread.nativeMetadata == null
-                ? {}
-                : { initialNativeMetadata: providerThread.nativeMetadata }),
-            });
-            if (providerThread.nativeThreadRef !== null) {
-              yield* session.resumeThread({
-                providerThread,
+            const hasPendingBackgroundWork =
+              (providerThread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+              providerThread.goal?.status === "active" ||
+              (baseProjection.runtimeRequests ?? []).some(
+                (request) => request.status === "pending",
+              ) ||
+              (baseProjection.subagents ?? []).some(
+                (subagent) =>
+                  subagent.origin === "provider_native" &&
+                  isOrchestrationV2WorkActive(subagent.status),
+              );
+            // Once a shared session is attached, truly idle completed consumers resume lazily on
+            // their next turn instead of blocking startup with sequential resumeThread RPCs.
+            const needsEagerResume = !sessionOpened || !isMultiConsumer || hasPendingBackgroundWork;
+            if (needsEagerResume) {
+              const latestRun = baseProjection.runs.findLast(
+                (candidate) => candidate.providerThreadId === providerThread.id,
+              );
+              const modelSelection =
+                latestRun?.modelSelection ?? baseProjection.thread.modelSelection;
+              const resolvedRuntimePolicy = yield* runtimePolicy.resolve({
+                thread: baseProjection.thread,
+                modelSelection,
+              });
+              const session = yield* openKeptSession({
                 threadId: baseProjection.thread.id,
-                appThread: baseProjection.thread,
+                providerSessionId: keptSession.providerSessionId,
                 modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
-                importedNativeSession: false,
+                expectedDriver: providerThread.nativeThreadRef?.driver ?? providerThread.driver,
+                ...(existingSessionProjection === undefined
+                  ? {}
+                  : { resumeFromSession: existingSessionProjection }),
+                ...(providerThread.nativeThreadRef?.nativeId == null
+                  ? {}
+                  : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
+                ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
+                  ? {}
+                  : {
+                      initialProviderItemIdentityVersion:
+                        providerThread.nativeMetadata.itemIdentityVersion,
+                    }),
+                ...(providerThread.nativeMetadata == null
+                  ? {}
+                  : { initialNativeMetadata: providerThread.nativeMetadata }),
               });
+              if (providerThread.nativeThreadRef !== null) {
+                yield* session.resumeThread({
+                  providerThread,
+                  threadId: baseProjection.thread.id,
+                  appThread: baseProjection.thread,
+                  modelSelection,
+                  runtimePolicy: resolvedRuntimePolicy,
+                  importedNativeSession: false,
+                });
+              }
+              sessionKeeper?.releaseIdleReattach?.(keptSession.providerSessionId);
             }
-            sessionKeeper?.releaseIdleReattach?.(keptSession.providerSessionId);
             yield* recoverOrphanedIdleRun({
               threadId: consumer.threadId,
               providerThread,
@@ -4520,7 +4597,7 @@ export const layer: Layer.Layer<
             thread: projection.thread,
             modelSelection: activeRun.modelSelection,
           });
-          const session = yield* providerSessions.open({
+          const session = yield* openKeptSession({
             threadId: projection.thread.id,
             providerSessionId: keptSession.providerSessionId,
             modelSelection: activeRun.modelSelection,
@@ -4744,15 +4821,30 @@ export const layer: Layer.Layer<
           });
           return "adopted" as const;
         }).pipe(
+          Effect.timeoutOption(consumerTimeout),
           Effect.catchCause((cause) =>
-            Effect.logWarning("Failed to reattach kept provider session in place", {
-              threadId: consumer.threadId,
-              providerSessionId: keptSession.providerSessionId,
-              providerThreadId: consumer.providerThreadId,
-              cause: Cause.pretty(cause),
-            }).pipe(Effect.as("failed" as const)),
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Failed to reattach kept provider session in place", {
+                  threadId: consumer.threadId,
+                  providerSessionId: keptSession.providerSessionId,
+                  providerThreadId: consumer.providerThreadId,
+                  cause: Cause.pretty(cause),
+                }).pipe(Effect.as(Option.some("failed" as const))),
           ),
         );
+
+        let outcome: "adopted" | "idle" | "legacy" | "failed";
+        if (Option.isNone(timedOutcome)) {
+          yield* Effect.logWarning("Timed out reattaching kept provider consumer", {
+            threadId: consumer.threadId,
+            providerSessionId: keptSession.providerSessionId,
+            providerThreadId: consumer.providerThreadId,
+          });
+          outcome = "failed";
+        } else {
+          outcome = timedOutcome.value;
+        }
 
         if (outcome === "adopted") {
           adoptedThreadIds.push(consumer.threadId);
@@ -4769,6 +4861,7 @@ export const layer: Layer.Layer<
           yield* releaseOrphanConsumer(consumer.providerThreadId);
           failedThreadIds.push(consumer.threadId);
         }
+        options?.onConsumerSettled?.({ threadId: consumer.threadId, outcome });
       }
 
       if (!keptSession.continueRun) {

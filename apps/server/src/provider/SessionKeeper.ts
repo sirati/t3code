@@ -376,6 +376,8 @@ export interface SessionActivity {
   readonly providerThreadId: ProviderThreadId;
   readonly nativeTurnIds?: ReadonlyArray<string>;
   readonly consumers?: ReadonlyArray<KeptConsumer>;
+  /** Extra threads whose MCP credentials and gateway bindings should survive reload without eager reattach. */
+  readonly mcpThreadIds?: ReadonlyArray<ThreadId>;
   /** Active run identity for single-consumer sessions when a turn is in flight. */
   readonly runId?: RunId;
   readonly attemptId?: RunAttemptId;
@@ -427,6 +429,8 @@ export interface SessionKeeperShape {
   /** Detaches every live session at shutdown and returns their threads. */
   readonly detachBusy: Effect.Effect<ReadonlySet<ThreadId>>;
   readonly keptThreadIds: () => ReadonlySet<ThreadId>;
+  /** Threads whose MCP credentials and gateway bindings are preserved across shutdown reload. */
+  readonly keptMcpThreadIds?: () => ReadonlySet<ThreadId>;
   /** Provider sessions currently protected from teardown or recovery across a restart. */
   readonly keptProviderSessionIds?: () => ReadonlySet<ProviderSessionId>;
   /** Whether this provider session is currently detaching for a smooth restart. */
@@ -616,6 +620,7 @@ const make = Effect.gen(function* () {
     { readonly promise: Promise<void>; readonly resolve: () => void }
   >();
   const shutdownKeptThreads = new Set<ThreadId>();
+  const shutdownKeptMcpThreads = new Set<ThreadId>();
   const shutdownKeptSessionIds = new Set<ProviderSessionId>();
 
   const registerPendingReattachThread = (threadId: ThreadId) => {
@@ -781,7 +786,8 @@ const make = Effect.gen(function* () {
           : [latestActivity.threadId],
       ),
     ];
-    const mcpCredentials = yield* exportActiveThreadCredentials(new Set(threadIds));
+    const mcpThreadIds = [...new Set([...threadIds, ...(latestActivity.mcpThreadIds ?? [])])];
+    const mcpCredentials = yield* exportActiveThreadCredentials(new Set(mcpThreadIds));
     const record: KeptSession = {
       providerSessionId: session.providerSessionId,
       driver: session.driver,
@@ -806,7 +812,7 @@ const make = Effect.gen(function* () {
     };
     const file = NodePath.join(recordsDir, `${hash(session.providerSessionId)}.json`);
     NodeFS.writeFileSync(file, encodeKeptSession(record), { mode: 0o600 });
-    return { providerSessionId: session.providerSessionId, threadIds };
+    return { providerSessionId: session.providerSessionId, threadIds, mcpThreadIds };
   });
 
   const offerLegacyContinuation: NonNullable<SessionKeeperShape["offerLegacyContinuation"]> = (
@@ -876,6 +882,7 @@ const make = Effect.gen(function* () {
         if (entry === undefined) continue;
         shutdownKeptSessionIds.add(entry.providerSessionId);
         for (const threadId of entry.threadIds) shutdownKeptThreads.add(threadId);
+        for (const threadId of entry.mcpThreadIds) shutdownKeptMcpThreads.add(threadId);
       }
       // Carry forward any kept sessions from the previous server that were not yet reattached
       // before this server shut down, so multi-hop restarts never drop or kill them.
@@ -885,11 +892,18 @@ const make = Effect.gen(function* () {
         const file = NodePath.join(recordsDir, `${hash(unattached.providerSessionId)}.json`);
         NodeFS.writeFileSync(file, encodeKeptSession(unattached), { mode: 0o600 });
         shutdownKeptSessionIds.add(unattached.providerSessionId);
-        for (const threadId of keptSessionThreadIds(unattached)) shutdownKeptThreads.add(threadId);
+        for (const threadId of keptSessionThreadIds(unattached)) {
+          shutdownKeptThreads.add(threadId);
+          shutdownKeptMcpThreads.add(threadId);
+        }
+        for (const credential of unattached.mcpCredentials ?? []) {
+          shutdownKeptMcpThreads.add(credential.threadId);
+        }
       }
       return shutdownKeptThreads;
     }).pipe(Effect.withSpan("SessionKeeper.detachBusy")),
     keptThreadIds: () => new Set([...startupKeptThreads, ...shutdownKeptThreads]),
+    keptMcpThreadIds: () => new Set([...shutdownKeptThreads, ...shutdownKeptMcpThreads]),
     keptProviderSessionIds: () => new Set([...startupKeptSessionIds, ...shutdownKeptSessionIds]),
     isDetaching: (providerSessionId) => detaching.has(providerSessionId),
     isKeptForShutdown: (providerSessionId) =>
@@ -916,11 +930,7 @@ const make = Effect.gen(function* () {
       }
     },
     forgetKeptThread: (threadId, providerSessionId) => {
-      startupKeptThreads.delete(threadId);
       if (providerSessionId !== undefined) {
-        startupKeptSessionIds.delete(providerSessionId);
-        kept.delete(providerSessionId);
-        pendingResume.delete(providerSessionId);
         const tracked = startupThreadsBySession.get(providerSessionId);
         if (tracked !== undefined) {
           tracked.delete(threadId);
@@ -928,8 +938,17 @@ const make = Effect.gen(function* () {
             startupThreadsBySession.delete(providerSessionId);
           }
         }
+        // Only drop session-level protection once no tracked threads remain on this shared session.
+        if (tracked === undefined || tracked.size === 0) {
+          startupKeptSessionIds.delete(providerSessionId);
+          kept.delete(providerSessionId);
+          pendingResume.delete(providerSessionId);
+        }
+        clearStartupThreadIfUnreferenced(threadId);
+      } else {
+        startupKeptThreads.delete(threadId);
+        resolvePendingReattachThread(threadId);
       }
-      resolvePendingReattachThread(threadId);
     },
     clearStartupKept: () => {
       startupKeptThreads.clear();

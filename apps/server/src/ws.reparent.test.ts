@@ -673,7 +673,12 @@ describe("subagent reparent vanilla client stream compatibility", () => {
           assert.strictEqual(resumedShell[0]?.kind, "snapshot");
 
           const headShellSeq = yield* eventStore.latestApplicationSequence;
-          const resumePlan = yield* planShellResume(eventStore, preShellSeq, headShellSeq);
+          const resumePlan = yield* planShellResume(
+            eventStore,
+            preShellSeq,
+            headShellSeq,
+            Effect.succeed([]),
+          );
           assert.strictEqual(resumePlan.kind, "snapshot");
 
           // Verify ShellChangeLog also forces snapshot across subagent.reparented!

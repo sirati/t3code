@@ -4,10 +4,12 @@ import { assert, it } from "@effect/vitest";
 import {
   MessageId,
   NodeId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
@@ -374,6 +376,250 @@ it.effect(
             event.payload.status === "cancelled",
         ),
       );
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "reconcileThreads shares stoppedThisPass across failed consumers on a shared session so all receive restart continuations",
+  () => {
+    const now = DateTime.makeUnsafe("2026-12-26T22:03:32.000Z");
+    const startedAt = DateTime.makeUnsafe("2026-12-26T21:48:58.000Z");
+    const projectId = ProjectId.make("project_shared_codex_recovery");
+    const sharedSessionId = ProviderSessionId.make(
+      "provider-session:provider-instance:codex:shared",
+    );
+    const driver = ProviderDriverKind.make("codex");
+    const instanceId = ProviderInstanceId.make("codex");
+
+    const threadA = ThreadId.make("thread_shared_a");
+    const threadB = ThreadId.make("thread_shared_b");
+    const runA = RunId.make("run_shared_a");
+    const runB = RunId.make("run_shared_b");
+    let sharedSessionStatus: "ready" | "stopped" = "ready";
+
+    const makeProjection = (
+      threadId: ThreadId,
+      runId: RunId,
+      suffix: string,
+    ): OrchestrationV2ThreadProjection => {
+      const providerThreadId = ProviderThreadId.make(`pthread_shared_${suffix}`);
+      const attemptId = RunAttemptId.make(`attempt_shared_${suffix}`);
+      const nodeId = NodeId.make(`node_shared_${suffix}`);
+      const providerTurnId = ProviderTurnId.make(`pturn_shared_${suffix}`);
+      return {
+        thread: {
+          id: threadId,
+          projectId,
+          title: `Shared ${suffix}`,
+          providerInstanceId: instanceId,
+          modelSelection: { instanceId, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: providerThreadId,
+          creationSource: "mcp",
+          createdBy: "agent",
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: startedAt,
+          updatedAt: startedAt,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          snoozedUntil: null,
+          snoozedAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+        runs: [
+          {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "gpt-5.4" },
+            providerThreadId,
+            userMessageId: MessageId.make(`msg_shared_${suffix}`),
+            rootNodeId: nodeId,
+            activeAttemptId: attemptId,
+            status: "running",
+            requestedAt: startedAt,
+            startedAt,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        ],
+        attempts: [
+          {
+            id: attemptId,
+            runId,
+            rootNodeId: nodeId,
+            ordinal: 1,
+            status: "running",
+            providerThreadId,
+            providerTurnId,
+            startedAt,
+            completedAt: null,
+          },
+        ],
+        nodes: [
+          {
+            id: nodeId,
+            threadId,
+            runId,
+            parentNodeId: null,
+            rootNodeId: nodeId,
+            kind: "root",
+            status: "running",
+            startedAt,
+            completedAt: null,
+          },
+        ],
+        providerThreads: [
+          {
+            id: providerThreadId,
+            driver,
+            providerInstanceId: instanceId,
+            providerSessionId: sharedSessionId,
+            appThreadId: threadId,
+            ownerNodeId: null,
+            status: "active",
+            nativeThreadRef: {
+              driver,
+              nativeId: `native_shared_${suffix}`,
+              strength: "strong",
+            },
+            createdAt: startedAt,
+            updatedAt: startedAt,
+          },
+        ],
+        providerSessions: [
+          {
+            id: sharedSessionId,
+            driver,
+            providerInstanceId: instanceId,
+            status: sharedSessionStatus,
+            updatedAt: now,
+            lastError: null,
+          },
+        ],
+        providerTurns: [
+          {
+            id: providerTurnId,
+            threadId,
+            providerThreadId,
+            runAttemptId: attemptId,
+            nodeId,
+            ordinal: 1,
+            status: "running",
+            startedAt,
+            completedAt: null,
+          },
+        ],
+        runtimeRequests: [],
+        subagents: [],
+        messages: [],
+        turnItems: [],
+      } as unknown as OrchestrationV2ThreadProjection;
+    };
+
+    const committedCommands: Array<
+      Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0]
+    > = [];
+    const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+    const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
+    const layerConfig = ServerConfig.layerTest(process.cwd(), {
+      prefix: "t3-provider-runtime-recovery-shared-",
+    }).pipe(Layer.provide(NodeServices.layer));
+    const layerBaseStores = Layer.mergeAll(
+      EventStore.layer,
+      CommandReceiptStore.layer,
+      ProjectStore.layer,
+      TurnItemPositionStore.layer,
+      ThreadViewers.layer,
+      ProjectionStore.layer,
+      EffectOutbox.layer,
+    ).pipe(Layer.provide(layerDatabase), Layer.provide(layerNode));
+    const layerRealEventSink = EventSink.layerFromStores.pipe(
+      Layer.provide(layerBaseStores),
+      Layer.provide(layerDatabase),
+      Layer.provide(layerNode),
+    );
+
+    const layer = Layer.fresh(ProviderRuntimeRecovery.layer).pipe(
+      Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.effect(
+            ProjectionStore.ProjectionStoreV2,
+            Effect.map(ProjectionStore.ProjectionStoreV2, (base) =>
+              ProjectionStore.ProjectionStoreV2.of({
+                ...base,
+                getRuntimeRecoveryProjection: (threadId) =>
+                  Effect.succeed(
+                    threadId === threadA
+                      ? makeProjection(threadA, runA, "a")
+                      : makeProjection(threadB, runB, "b"),
+                  ),
+              }),
+            ),
+          ).pipe(Layer.provide(layerBaseStores)),
+          Layer.effect(
+            EventSink.EventSinkV2,
+            Effect.map(EventSink.EventSinkV2, (base) =>
+              EventSink.EventSinkV2.of({
+                ...base,
+                commitCommand: (input) => {
+                  committedCommands.push(input);
+                  for (const event of input.events) {
+                    if (
+                      event.type === "provider-session.updated" &&
+                      event.payload.id === sharedSessionId &&
+                      event.payload.status === "stopped"
+                    ) {
+                      sharedSessionStatus = "stopped";
+                    }
+                  }
+                  return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+                },
+                withProviderBatch: (effect) => effect,
+              }),
+            ),
+          ).pipe(Layer.provide(layerRealEventSink)),
+          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
+          Layer.effect(
+            EffectOutbox.EffectOutboxV2,
+            Effect.map(EffectOutbox.EffectOutboxV2, (base) =>
+              EffectOutbox.EffectOutboxV2.of({
+                ...base,
+                listByCommandId: () => Effect.succeed([]),
+                signalCancellations: () => Effect.void,
+              }),
+            ),
+          ).pipe(Layer.provide(layerBaseStores)),
+          SessionKeeper.layer.pipe(Layer.provide(layerConfig), Layer.provide(layerNode)),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      yield* recovery.reconcileThreads!([threadA, threadB], "startup");
+
+      assert.equal(sharedSessionStatus, "stopped");
+      const continuationSourceRuns = committedCommands.flatMap((cmd) =>
+        (cmd.effects ?? [])
+          .filter((effect) => effect.request.type === "provider-runtime.continue")
+          .map((effect) =>
+            effect.request.type === "provider-runtime.continue"
+              ? effect.request.sourceRunId
+              : undefined,
+          ),
+      );
+      assert.deepEqual(continuationSourceRuns, [runA, runB]);
     }).pipe(Effect.provide(layer));
   },
 );

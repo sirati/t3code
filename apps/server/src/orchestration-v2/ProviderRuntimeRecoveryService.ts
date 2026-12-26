@@ -92,6 +92,10 @@ export class ProviderRuntimeRecoveryService extends Context.Service<
       threadId: ThreadId,
       trigger: "startup" | "shutdown",
     ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
+    readonly reconcileThreads?: (
+      threadIds: ReadonlyArray<ThreadId>,
+      trigger: "startup" | "shutdown",
+    ) => Effect.Effect<ProviderRuntimeReconciliationSummary, ProviderRuntimeRecoveryError>;
     readonly prepareForShutdown: Effect.Effect<void, ProviderRuntimeRecoveryError>;
     readonly recover: Effect.Effect<ProviderRuntimeRecoverySummary, ProviderRuntimeRecoveryError>;
   }
@@ -1303,14 +1307,16 @@ export const make = Effect.gen(function* () {
     } satisfies ProviderRuntimeReconciliationSummary;
   });
 
-  const reconcileThread = Effect.fn("ProviderRuntimeRecoveryService.reconcileThread")(function* (
-    threadId: ThreadId,
+  // Reconcile a batch of fallback threads in one pass so shared provider sessions stay live
+  // in stoppedThisPass for every thread's restart-continuation check.
+  const reconcileThreads = Effect.fn("ProviderRuntimeRecoveryService.reconcileThreads")(function* (
+    threadIds: ReadonlyArray<ThreadId>,
     trigger: "startup" | "shutdown",
   ) {
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     const keptSessionIds =
       sessionKeeper?.keptProviderSessionIds?.() ?? new Set<ProviderSessionId>();
-    const queue: Array<ThreadId> = [threadId];
+    const queue: Array<ThreadId> = [...threadIds];
     const visited = new Set<ThreadId>();
     const stoppedThisPass = new Map<string, RecoverySession>();
     let terminalizedRuns = 0;
@@ -1378,7 +1384,7 @@ export const make = Effect.gen(function* () {
           (cause) =>
             new ProviderRuntimeRecoveryError({
               operation: "reconcile",
-              threadId,
+              ...(threadIds.length === 1 ? { threadId: threadIds[0] } : {}),
               cause,
             }),
         ),
@@ -1391,6 +1397,13 @@ export const make = Effect.gen(function* () {
       retiredEffects,
       requeuedEffects: 0,
     } satisfies ProviderRuntimeReconciliationSummary;
+  });
+
+  const reconcileThread = Effect.fn("ProviderRuntimeRecoveryService.reconcileThread")(function* (
+    threadId: ThreadId,
+    trigger: "startup" | "shutdown",
+  ) {
+    return yield* reconcileThreads([threadId], trigger);
   });
 
   const prepareForShutdown = Effect.gen(function* () {
@@ -1468,6 +1481,7 @@ export const make = Effect.gen(function* () {
   return ProviderRuntimeRecoveryService.of({
     reconcile,
     reconcileThread,
+    reconcileThreads,
     prepareForShutdown,
     recover,
   });

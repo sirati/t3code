@@ -56,6 +56,7 @@ import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderTurnStartService from "./orchestration-v2/ProviderTurnStartService.ts";
 import * as RuntimeLayer from "./orchestration-v2/runtimeLayer.ts";
 import * as RuntimePolicy from "./orchestration-v2/RuntimePolicy.ts";
@@ -746,6 +747,182 @@ it.effect("parks kept-session reattach after activation without blocking command
       Effect.provideService(ServerActivation, Deferred.await(activation)),
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "preserves already-adopted consumers on a shared kept session when an outer timeout fires",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3code-kept-partial-timeout-startup-",
+      });
+      const activation = yield* Deferred.make<void>();
+      const partialSettled = yield* Deferred.make<void>();
+      const startupKeptCleared = yield* Deferred.make<void>();
+
+      const sharedSessionId = ProviderSessionId.make(
+        "provider-session:provider-instance:codex:shared",
+      );
+      const adoptedThreadId = ThreadId.make("thread-shared-adopted");
+      const hungThreadId = ThreadId.make("thread-shared-hung");
+      const idleThreadId = ThreadId.make("thread-shared-idle");
+      const adoptedProviderThreadId = ProviderThreadId.make("pthread-shared-adopted");
+      const hungProviderThreadId = ProviderThreadId.make("pthread-shared-hung");
+      const idleProviderThreadId = ProviderThreadId.make("pthread-shared-idle");
+      const keptSession: SessionKeeper.KeptSession = {
+        providerSessionId: sharedSessionId,
+        driver: ProviderDriverKind.make("codex"),
+        threadId: adoptedThreadId,
+        providerThreadId: adoptedProviderThreadId,
+        socket: "/tmp/codex-shared.sock",
+        unit: null,
+        pending: [],
+        nativeTurnIds: ["turn-a", "turn-b"],
+        consumers: [
+          {
+            threadId: adoptedThreadId,
+            providerThreadId: adoptedProviderThreadId,
+            nativeTurnIds: ["turn-a"],
+          },
+          {
+            threadId: hungThreadId,
+            providerThreadId: hungProviderThreadId,
+            nativeTurnIds: ["turn-b"],
+          },
+          {
+            threadId: idleThreadId,
+            providerThreadId: idleProviderThreadId,
+            nativeTurnIds: [],
+            continueRun: false,
+          },
+        ],
+        continueRun: true,
+      };
+      let pendingList: ReadonlyArray<SessionKeeper.KeptSession> = [keptSession];
+      const forgottenThreads: Array<ThreadId> = [];
+      const releasedOrphans: Array<ProviderThreadId> = [];
+      const reconciledBatches: Array<ReadonlyArray<ThreadId>> = [];
+
+      const dependencies = Layer.merge(
+        layerStartupDependencies({
+          cwd,
+          config: { mode: "web" },
+        }),
+        Layer.mergeAll(
+          Layer.succeed(
+            SessionKeeper.SessionKeeper,
+            SessionKeeper.SessionKeeper.of({
+              keeperPath: "/usr/bin/t3-session-keeper",
+              socketFor: () => "/tmp/unused.sock",
+              register: () => () => {},
+              takeReattach: () => undefined,
+              detachBusy: Effect.succeed(new Set()),
+              keptThreadIds: () => new Set([adoptedThreadId, hungThreadId, idleThreadId]),
+              keptProviderSessionIds: () => new Set([sharedSessionId]),
+              takePendingResumeSessions: () => {
+                const out = pendingList;
+                pendingList = [];
+                return out;
+              },
+              forgetKeptThread: (threadId) => {
+                forgottenThreads.push(threadId);
+              },
+              markSessionReattached: () => {},
+              clearStartupKept: () => {
+                Deferred.doneUnsafe(startupKeptCleared, Exit.void);
+              },
+              resumeKept: Effect.void,
+              holdReattached: () => Promise.resolve(),
+              whenReattached: () => undefined,
+              reattachedTurns: (_sid, ptid) =>
+                ptid === hungProviderThreadId
+                  ? {
+                      nativeTurnIds: ["turn-b"],
+                      release: Effect.sync(() => {
+                        releasedOrphans.push(ptid);
+                      }),
+                    }
+                  : undefined,
+              isSessionAlive: () => Effect.succeed(true),
+            }),
+          ),
+          Layer.succeed(
+            ProviderRuntimeRecovery.ProviderRuntimeRecoveryService,
+            ProviderRuntimeRecovery.ProviderRuntimeRecoveryService.of({
+              reconcile: () =>
+                Effect.succeed({
+                  terminalizedRuns: 0,
+                  stoppedSessions: 0,
+                  closedRequests: 0,
+                  retiredEffects: 0,
+                  requeuedEffects: 0,
+                }),
+              reconcileThreads: (threadIds) => {
+                reconciledBatches.push(threadIds);
+                return Effect.succeed({
+                  terminalizedRuns: 0,
+                  stoppedSessions: 0,
+                  closedRequests: 0,
+                  retiredEffects: 0,
+                  requeuedEffects: 0,
+                });
+              },
+              prepareForShutdown: Effect.void,
+              recover: Effect.succeed({
+                terminalizedRuns: 0,
+                stoppedSessions: 0,
+                closedRequests: 0,
+                retiredEffects: 0,
+                requeuedEffects: 0,
+              }),
+            }),
+          ),
+          Layer.succeed(
+            ProviderTurnStartService.ProviderTurnStartServiceV2,
+            ProviderTurnStartService.ProviderTurnStartServiceV2.of({
+              start: () => Effect.void,
+              failStartingRun: () => Effect.void,
+              reattachKept: (_session, options) =>
+                Effect.gen(function* () {
+                  options?.onConsumerSettled?.({
+                    threadId: adoptedThreadId,
+                    outcome: "adopted",
+                  });
+                  options?.onConsumerSettled?.({
+                    threadId: idleThreadId,
+                    outcome: "idle",
+                  });
+                  yield* Deferred.succeed(partialSettled, undefined);
+                  return yield* Effect.never;
+                }),
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+        yield* startup.markHttpListening;
+        yield* Deferred.await(activation);
+        yield* Deferred.await(partialSettled);
+
+        // Scaled outer timeout for 3 consumers is 3 * 35s = 105s.
+        yield* TestClock.adjust("106 seconds");
+        yield* Deferred.await(startupKeptCleared);
+
+        assert.deepStrictEqual(forgottenThreads, [hungThreadId]);
+        assert.deepStrictEqual(reconciledBatches, [[hungThreadId]]);
+        assert.deepStrictEqual(releasedOrphans, [hungProviderThreadId]);
+      }).pipe(
+        Effect.provide(
+          ServerRuntimeStartup.layerWithOptions({
+            activate: Deferred.succeed(activation, undefined).pipe(Effect.asVoid),
+          }).pipe(Layer.provide(dependencies)),
+        ),
+        Effect.provideService(ServerActivation, Deferred.await(activation)),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("queues commands until startup signals readiness", () =>

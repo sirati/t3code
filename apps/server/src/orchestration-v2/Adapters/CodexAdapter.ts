@@ -10493,12 +10493,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         });
         // A turn, a request, or background work in flight keeps the session through a restart.
         sessionActivity = Effect.gen(function* () {
-          const roots = [...(yield* Ref.get(activeTurns)).values()].filter(
-            (turn) => turn.subagent === null,
-          );
-          const latest = roots.at(-1) ?? [...(yield* Ref.get(settledTurns)).values()].at(-1);
+          const allActiveTurns = [...(yield* Ref.get(activeTurns)).values()];
+          const allSettledTurns = [...(yield* Ref.get(settledTurns)).values()];
+          const roots = allActiveTurns.filter((turn) => turn.subagent === null);
+          const pendingRoots = yield* Ref.get(pendingRootTurns);
+          const pendingSubagents = yield* Ref.get(pendingSubagentTurns);
+          const openRuntimeRequests = yield* Ref.get(pendingRuntimeRequests);
+          const registeredSubagents = yield* Ref.get(subagentThreads);
+          const latest = roots.at(-1) ?? allSettledTurns.at(-1);
+          const loadedFallbackThread = [...rootProviderThreads.entries()].findLast(([nativeId]) =>
+            loadedConfig.has(nativeId),
+          )?.[1];
           const fallbackThread =
-            latest === undefined ? [...rootProviderThreads.values()].at(-1) : undefined;
+            latest === undefined
+              ? (loadedFallbackThread ?? [...rootProviderThreads.values()].at(-1))
+              : undefined;
           const fallbackThreadId =
             latest?.projectionThreadId ?? fallbackThread?.appThreadId ?? undefined;
           const fallbackProviderThreadId = latest?.providerThread.id ?? fallbackThread?.id;
@@ -10507,9 +10516,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           }
           const busy =
             roots.length > 0 ||
-            (yield* Ref.get(pendingRootTurns)).size > 0 ||
-            (yield* Ref.get(pendingSubagentTurns)).size > 0 ||
-            (yield* Ref.get(pendingRuntimeRequests)).size > 0 ||
+            pendingRoots.size > 0 ||
+            pendingSubagents.size > 0 ||
+            openRuntimeRequests.size > 0 ||
             (yield* pendingBackgroundWork);
           const consumers: Array<KeptConsumer> = [];
           for (const id of new Set(roots.map((turn) => turn.providerThread.id))) {
@@ -10565,10 +10574,31 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             });
           }
           const activeProviderThreadIds = new Set(consumers.map((c) => c.providerThreadId));
-          for (const rootThread of rootProviderThreads.values()) {
+          const idlePendingProviderThreadIds = new Set<ProviderThreadId>();
+          for (const pending of pendingRoots.values()) {
+            idlePendingProviderThreadIds.add(pending.turnInput.providerThread.id);
+          }
+          for (const subagent of registeredSubagents.values()) {
+            if (subagent.task.status === "running") {
+              idlePendingProviderThreadIds.add(
+                rootCodexTurn(subagent.parentContext).owner.providerThread.id,
+              );
+            }
+          }
+          for (const settled of allSettledTurns) {
+            if (yield* turnHasRetainedBackgroundWork(settled.nativeTurnId)) {
+              idlePendingProviderThreadIds.add(rootCodexTurn(settled).owner.providerThread.id);
+            }
+          }
+          for (const [nativeThreadId, rootThread] of rootProviderThreads.entries()) {
             if (rootThread.appThreadId == null || activeProviderThreadIds.has(rootThread.id)) {
               continue;
             }
+            const hasPendingState =
+              idlePendingProviderThreadIds.has(rootThread.id) ||
+              goalsByNativeThread.get(nativeThreadId)?.status === "active" ||
+              (openRuntimeRequests.size > 0 && loadedConfig.has(nativeThreadId));
+            if (!hasPendingState) continue;
             activeProviderThreadIds.add(rootThread.id);
             consumers.push({
               threadId: rootThread.appThreadId,
@@ -10585,12 +10615,23 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               continueRun: false,
             });
           }
+          const mcpThreadIds = [
+            ...new Set([
+              ...consumers.map((consumer) => consumer.threadId),
+              ...[...rootProviderThreads.entries()].flatMap(([nativeId, rootThread]) =>
+                rootThread.appThreadId != null && loadedConfig.has(nativeId)
+                  ? [rootThread.appThreadId]
+                  : [],
+              ),
+            ]),
+          ];
           return {
             busy,
             threadId: fallbackThreadId,
             providerThreadId: fallbackProviderThreadId,
             nativeTurnIds: roots.map((turn) => turn.nativeTurnId),
             consumers,
+            mcpThreadIds,
             // Codex does not wake by itself, so only a turn in flight adopts an active run.
             continueRun: roots.length > 0,
           };

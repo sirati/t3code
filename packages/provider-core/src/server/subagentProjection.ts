@@ -59,11 +59,13 @@ export function makeSubagentChildThread(input: {
   readonly creationSource: OrchestrationV2CreationSource;
 }): OrchestrationV2AppThread {
   // The remote parent delegated the parent thread, not its subagents.
-  // Nor does a subagent take part in its parent's move, or join its group.
+  // Nor does a subagent take part in its parent's move, rewind, recovery, or group.
   const {
     delegatedFrom: _delegatedFrom,
     handoff: _handoff,
     group: _group,
+    movedSubagentBranches: _movedSubagentBranches,
+    rollbackRequestId: _rollbackRequestId,
     ...inherited
   } = input.parentThread;
   return {
@@ -73,8 +75,10 @@ export function makeSubagentChildThread(input: {
     id: input.childThreadId,
     title: input.title,
     titleRegeneration: null,
+    lastTitleRegeneration: null,
     titleRenamed: false,
     linkedPullRequest: null,
+    branchPullRequest: null,
     pullRequests: [],
     issues: [],
     historyOrigin: undefined,
@@ -95,14 +99,22 @@ export function makeSubagentChildThread(input: {
     archivedAt: null,
     settledOverride: null,
     settledAt: null,
+    unsettledAt: null,
     snoozedUntil: null,
     snoozedAt: null,
+    lastSnoozeWakeAt: null,
+    limitRecovery: null,
+    rollbackFailure: null,
+    rollbackUnrestored: null,
     pinnedAt: null,
     pinOrderKey: null,
+    activeOrderKey: null,
+    activeOrderAt: null,
     autoSettleDisabledAt: null,
     // A guest link belongs to the thread it was made for.
     guestShare: null,
     lastVisitedAt: null,
+    opens: null,
     deletedAt: null,
   };
 }

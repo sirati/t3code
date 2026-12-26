@@ -24,12 +24,14 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { expect, vi } from "vite-plus/test";
 
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
@@ -1771,6 +1773,645 @@ effectIt.effect(
         const resumedOpen = observedOpens.find((entry) => entry.threadId === resumedThreadId);
         expect(resumedOpen?.initialNativeThreadId).toBe("cascade-resumed-2");
         expect(resumedOpen?.initialNativeMetadata).toEqual(resumedMetadata);
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+effectIt.effect(
+  "reattachKept prioritizes active consumers on a shared session and skips eager resumeThread for truly idle completed consumers",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-12-26T22:03:00.000Z");
+      const projectId = ProjectId.make("project-codex-shared");
+      const sharedSessionId = ProviderSessionId.make(
+        "provider-session:provider-instance:codex:shared",
+      );
+      const instanceId = ProviderInstanceId.make("codex");
+      const driver = ProviderDriverKind.make("codex");
+
+      const makeActiveFixture = (suffix: string) => {
+        const threadId = ThreadId.make(`thread-active-${suffix}`);
+        const providerThreadId = ProviderThreadId.make(`pthread-active-${suffix}`);
+        const runId = RunId.make(`run-active-${suffix}`);
+        const attemptId = RunAttemptId.make(`attempt-active-${suffix}`);
+        const rootNodeId = NodeId.make(`node-active-${suffix}`);
+        const messageId = MessageId.make(`msg-active-${suffix}`);
+        const scopeId = CheckpointScopeId.make(`scope-active-${suffix}`);
+        const providerTurnId = ProviderTurnId.make(`pturn-active-${suffix}`);
+        const projection = {
+          thread: {
+            id: threadId,
+            projectId,
+            title: `Active ${suffix}`,
+            branch: null,
+            worktreePath: null,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            creationSource: "mcp" as const,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            createdAt: now,
+            updatedAt: now,
+          },
+          runs: [
+            {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              status: "running" as const,
+              providerInstanceId: instanceId,
+              modelSelection: { instanceId, model: "gpt-5.4" },
+              providerThreadId,
+              userMessageId: messageId,
+              rootNodeId,
+              activeAttemptId: attemptId,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+          attempts: [
+            {
+              id: attemptId,
+              runId,
+              rootNodeId,
+              ordinal: 1,
+              status: "running" as const,
+              providerThreadId,
+              providerTurnId,
+              startedAt: now,
+              completedAt: null,
+            },
+          ],
+          nodes: [
+            {
+              id: rootNodeId,
+              threadId,
+              runId,
+              parentNodeId: null,
+              rootNodeId,
+              kind: "root" as const,
+              status: "running" as const,
+              checkpointScopeId: scopeId,
+              startedAt: now,
+              completedAt: null,
+            },
+          ],
+          checkpointScopes: [
+            {
+              id: scopeId,
+              threadId,
+              name: "root",
+              kind: "workspace" as const,
+              cwd: "/tmp/reattach-project",
+              createdAt: now,
+            },
+          ],
+          providerThreads: [
+            {
+              id: providerThreadId,
+              driver,
+              providerInstanceId: instanceId,
+              providerSessionId: sharedSessionId,
+              appThreadId: threadId,
+              ownerNodeId: null,
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              pendingBackgroundTasks: [],
+              status: "active" as const,
+              nativeThreadRef: {
+                driver,
+                nativeId: `native-active-${suffix}`,
+                strength: "strong" as const,
+              },
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          providerSessions: [{ id: sharedSessionId, status: "ready" as const }],
+          providerTurns: [
+            {
+              id: providerTurnId,
+              threadId,
+              providerThreadId,
+              runAttemptId: attemptId,
+              nodeId: rootNodeId,
+              ordinal: 1,
+              status: "running" as const,
+              startedAt: now,
+              completedAt: null,
+            },
+          ],
+          messages: [
+            {
+              id: messageId,
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              role: "user" as const,
+              text: `Work ${suffix}`,
+              attachments: [],
+              createdBy: "agent" as const,
+              creationSource: "mcp" as const,
+              streaming: false,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          turnItems: [],
+          subagents: [],
+          runtimeRequests: [],
+          checkpoints: [],
+          contextHandoffs: [],
+        } as unknown as OrchestrationV2ThreadProjection;
+        return {
+          consumer: {
+            threadId,
+            providerThreadId,
+            nativeTurnIds: [`native-turn-${suffix}`],
+            runId,
+            attemptId,
+            providerTurnId,
+            providerTurnOrdinal: 1,
+          } satisfies SessionKeeper.KeptConsumer,
+          projection,
+        };
+      };
+
+      const makeIdleFixture = (suffix: string, withBackgroundWork = false) => {
+        const threadId = ThreadId.make(`thread-idle-${suffix}`);
+        const providerThreadId = ProviderThreadId.make(`pthread-idle-${suffix}`);
+        const projection = {
+          thread: {
+            id: threadId,
+            projectId,
+            title: `Idle ${suffix}`,
+            branch: null,
+            worktreePath: null,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            creationSource: "mcp" as const,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            createdAt: now,
+            updatedAt: now,
+          },
+          runs: [
+            {
+              id: RunId.make(`run-idle-${suffix}`),
+              threadId,
+              ordinal: 1,
+              status: "completed" as const,
+              providerInstanceId: instanceId,
+              modelSelection: { instanceId, model: "gpt-5.4" },
+              providerThreadId,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+            },
+          ],
+          attempts: [],
+          nodes: [],
+          providerThreads: [
+            {
+              id: providerThreadId,
+              driver,
+              providerInstanceId: instanceId,
+              providerSessionId: sharedSessionId,
+              appThreadId: threadId,
+              ownerNodeId: null,
+              pendingBackgroundTasks: withBackgroundWork
+                ? [{ taskId: `bg-${suffix}`, kind: "command" as const }]
+                : [],
+              status: "idle" as const,
+              nativeThreadRef: {
+                driver,
+                nativeId: `native-idle-${suffix}`,
+                strength: "strong" as const,
+              },
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          providerSessions: [{ id: sharedSessionId, status: "ready" as const }],
+          providerTurns: [],
+          messages: [],
+          turnItems: [],
+          subagents: [],
+          runtimeRequests: [],
+          checkpoints: [],
+          contextHandoffs: [],
+        } as unknown as OrchestrationV2ThreadProjection;
+        return {
+          consumer: {
+            threadId,
+            providerThreadId,
+            nativeTurnIds: [],
+            continueRun: false,
+          } satisfies SessionKeeper.KeptConsumer,
+          projection,
+        };
+      };
+
+      const idleFixtures = Array.from({ length: 29 }, (_, idx) => makeIdleFixture(`${idx + 1}`));
+      const bgIdleFixture = makeIdleFixture("bg", true);
+      const activeA = makeActiveFixture("a");
+      const activeB = makeActiveFixture("b");
+
+      const projections = new Map<ThreadId, OrchestrationV2ThreadProjection>([
+        ...idleFixtures.map((fixture) => [fixture.consumer.threadId, fixture.projection] as const),
+        [bgIdleFixture.consumer.threadId, bgIdleFixture.projection],
+        [activeA.consumer.threadId, activeA.projection],
+        [activeB.consumer.threadId, activeB.projection],
+      ]);
+
+      const openedThreads: Array<ThreadId> = [];
+      const resumedThreads: Array<ThreadId> = [];
+      const adoptedOrder: Array<ThreadId> = [];
+
+      const layer = makeTurnStartTestLayer({
+        name: "shared-codex-prioritize-active",
+        getThreadRecords: (tid) => Effect.succeed(projections.get(tid)! as never),
+        getInheritedBackgroundTurnItems: () => Effect.succeed([]),
+        write: () => Effect.succeed([]),
+        open: (openInput) =>
+          Effect.sync(() => {
+            openedThreads.push(openInput.threadId);
+            return {
+              driver,
+              providerSessionId: openInput.providerSessionId,
+              resumeThread: (resumeInput: {
+                readonly providerThread: OrchestrationV2ProviderThread;
+                readonly threadId?: ThreadId;
+              }) =>
+                Effect.sync(() => {
+                  const targetThreadId =
+                    resumeInput.threadId ?? resumeInput.providerThread.appThreadId;
+                  if (targetThreadId !== null) resumedThreads.push(targetThreadId);
+                  return resumeInput.providerThread;
+                }),
+            } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime;
+          }),
+        startRootRun: (input) =>
+          Effect.sync(() => {
+            adoptedOrder.push(input.appThread.id);
+          }),
+        sessionKeeper: {
+          releaseIdleReattach: () => undefined,
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+        // Put the 29 idle consumers and the background-bearing idle consumer BEFORE activeA/activeB.
+        const result = yield* service.reattachKept!({
+          providerSessionId: sharedSessionId,
+          driver,
+          threadId: idleFixtures[0]!.consumer.threadId,
+          providerThreadId: idleFixtures[0]!.consumer.providerThreadId,
+          socket: "/tmp/codex-shared.sock",
+          unit: null,
+          pending: [],
+          nativeTurnIds: ["native-turn-a", "native-turn-b"],
+          consumers: [
+            ...idleFixtures.map((fixture) => fixture.consumer),
+            bgIdleFixture.consumer,
+            activeA.consumer,
+            activeB.consumer,
+          ],
+          continueRun: true,
+        });
+
+        expect(result.adoptedThreadIds).toEqual([
+          activeA.consumer.threadId,
+          activeB.consumer.threadId,
+        ]);
+        expect(result.reattachedIdleThreadIds).toHaveLength(30);
+        expect(result.failedThreadIds).toEqual([]);
+        expect(adoptedOrder).toEqual([activeA.consumer.threadId, activeB.consumer.threadId]);
+        // Only the 2 active consumers + 1 background-bearing idle consumer open and resume eagerly.
+        expect(resumedThreads).toEqual([
+          activeA.consumer.threadId,
+          activeB.consumer.threadId,
+          bgIdleFixture.consumer.threadId,
+        ]);
+        expect(openedThreads).toEqual([
+          activeA.consumer.threadId,
+          activeB.consumer.threadId,
+          bgIdleFixture.consumer.threadId,
+        ]);
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+effectIt.effect(
+  "reattachKept bounds per-consumer timeout and preserves already-adopted consumers on partial failure",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-12-26T22:03:00.000Z");
+      const projectId = ProjectId.make("project-codex-partial-timeout");
+      const sharedSessionId = ProviderSessionId.make(
+        "provider-session:provider-instance:codex:shared",
+      );
+      const instanceId = ProviderInstanceId.make("codex");
+      const driver = ProviderDriverKind.make("codex");
+
+      const makeActive = (suffix: string) => {
+        const threadId = ThreadId.make(`thread-partial-${suffix}`);
+        const providerThreadId = ProviderThreadId.make(`pthread-partial-${suffix}`);
+        const runId = RunId.make(`run-partial-${suffix}`);
+        const attemptId = RunAttemptId.make(`attempt-partial-${suffix}`);
+        const rootNodeId = NodeId.make(`node-partial-${suffix}`);
+        const messageId = MessageId.make(`msg-partial-${suffix}`);
+        const scopeId = CheckpointScopeId.make(`scope-partial-${suffix}`);
+        const providerTurnId = ProviderTurnId.make(`pturn-partial-${suffix}`);
+        return {
+          consumer: {
+            threadId,
+            providerThreadId,
+            nativeTurnIds: [`native-turn-${suffix}`],
+            runId,
+            attemptId,
+            providerTurnId,
+            providerTurnOrdinal: 1,
+          } satisfies SessionKeeper.KeptConsumer,
+          projection: {
+            thread: {
+              id: threadId,
+              projectId,
+              title: `Partial ${suffix}`,
+              branch: null,
+              worktreePath: null,
+              providerInstanceId: instanceId,
+              modelSelection: { instanceId, model: "gpt-5.4" },
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+              creationSource: "mcp" as const,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+              createdAt: now,
+              updatedAt: now,
+            },
+            runs: [
+              {
+                id: runId,
+                threadId,
+                ordinal: 1,
+                status: "running" as const,
+                providerInstanceId: instanceId,
+                modelSelection: { instanceId, model: "gpt-5.4" },
+                providerThreadId,
+                userMessageId: messageId,
+                rootNodeId,
+                activeAttemptId: attemptId,
+                requestedAt: now,
+                startedAt: now,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            ],
+            attempts: [
+              {
+                id: attemptId,
+                runId,
+                rootNodeId,
+                ordinal: 1,
+                status: "running" as const,
+                providerThreadId,
+                providerTurnId,
+                startedAt: now,
+                completedAt: null,
+              },
+            ],
+            nodes: [
+              {
+                id: rootNodeId,
+                threadId,
+                runId,
+                parentNodeId: null,
+                rootNodeId,
+                kind: "root" as const,
+                status: "running" as const,
+                checkpointScopeId: scopeId,
+                startedAt: now,
+                completedAt: null,
+              },
+            ],
+            checkpointScopes: [
+              {
+                id: scopeId,
+                threadId,
+                name: "root",
+                kind: "workspace" as const,
+                cwd: "/tmp/reattach-project",
+                createdAt: now,
+              },
+            ],
+            providerThreads: [
+              {
+                id: providerThreadId,
+                driver,
+                providerInstanceId: instanceId,
+                providerSessionId: sharedSessionId,
+                appThreadId: threadId,
+                ownerNodeId: null,
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                pendingBackgroundTasks: [],
+                status: "active" as const,
+                nativeThreadRef: {
+                  driver,
+                  nativeId: `native-partial-${suffix}`,
+                  strength: "strong" as const,
+                },
+                createdAt: now,
+                updatedAt: now,
+              },
+            ],
+            providerSessions: [{ id: sharedSessionId, status: "ready" as const }],
+            providerTurns: [
+              {
+                id: providerTurnId,
+                threadId,
+                providerThreadId,
+                runAttemptId: attemptId,
+                nodeId: rootNodeId,
+                ordinal: 1,
+                status: "running" as const,
+                startedAt: now,
+                completedAt: null,
+              },
+            ],
+            messages: [
+              {
+                id: messageId,
+                threadId,
+                runId,
+                nodeId: rootNodeId,
+                role: "user" as const,
+                text: `Task ${suffix}`,
+                attachments: [],
+                createdBy: "agent" as const,
+                creationSource: "mcp" as const,
+                streaming: false,
+                createdAt: now,
+                updatedAt: now,
+              },
+            ],
+            turnItems: [],
+            subagents: [],
+            runtimeRequests: [],
+            checkpoints: [],
+            contextHandoffs: [],
+          } as unknown as OrchestrationV2ThreadProjection,
+        };
+      };
+
+      const activeA = makeActive("a");
+      const activeB = makeActive("b");
+      const idleThreadId = ThreadId.make("thread-partial-idle");
+      const idleProviderThreadId = ProviderThreadId.make("pthread-partial-idle");
+      const idleProjection = {
+        thread: {
+          id: idleThreadId,
+          projectId,
+          title: "Idle",
+          branch: null,
+          worktreePath: null,
+          providerInstanceId: instanceId,
+          modelSelection: { instanceId, model: "gpt-5.4" },
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          creationSource: "mcp" as const,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: idleThreadId },
+          createdAt: now,
+          updatedAt: now,
+        },
+        runs: [],
+        attempts: [],
+        nodes: [],
+        providerThreads: [
+          {
+            id: idleProviderThreadId,
+            driver,
+            providerInstanceId: instanceId,
+            providerSessionId: sharedSessionId,
+            appThreadId: idleThreadId,
+            ownerNodeId: null,
+            pendingBackgroundTasks: [],
+            status: "idle" as const,
+            nativeThreadRef: {
+              driver,
+              nativeId: "native-partial-idle",
+              strength: "strong" as const,
+            },
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        providerSessions: [{ id: sharedSessionId, status: "ready" as const }],
+        providerTurns: [],
+        messages: [],
+        turnItems: [],
+        subagents: [],
+        runtimeRequests: [],
+        checkpoints: [],
+        contextHandoffs: [],
+      } as unknown as OrchestrationV2ThreadProjection;
+
+      const projections = new Map<ThreadId, OrchestrationV2ThreadProjection>([
+        [activeA.consumer.threadId, activeA.projection],
+        [activeB.consumer.threadId, activeB.projection],
+        [idleThreadId, idleProjection],
+      ]);
+
+      const hangingStarted = yield* Deferred.make<void>();
+      const releasedOrphans: Array<ProviderThreadId> = [];
+      const settledEvents: Array<{ readonly threadId: ThreadId; readonly outcome: string }> = [];
+
+      const layer = makeTurnStartTestLayer({
+        name: "shared-codex-partial-timeout",
+        getThreadRecords: (tid) => Effect.succeed(projections.get(tid)! as never),
+        getInheritedBackgroundTurnItems: () => Effect.succeed([]),
+        write: () => Effect.succeed([]),
+        open: (openInput) =>
+          Effect.succeed({
+            driver,
+            providerSessionId: openInput.providerSessionId,
+            resumeThread: (resumeInput: {
+              readonly providerThread: OrchestrationV2ProviderThread;
+              readonly threadId?: ThreadId;
+            }) =>
+              resumeInput.providerThread.id === activeB.consumer.providerThreadId
+                ? Deferred.succeed(hangingStarted, undefined).pipe(Effect.andThen(Effect.never))
+                : Effect.succeed(resumeInput.providerThread),
+          } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime),
+        startRootRun: () => Effect.void,
+        sessionKeeper: {
+          reattachedTurns: (_sid, ptid) =>
+            ptid === activeB.consumer.providerThreadId
+              ? {
+                  nativeTurnIds: ["native-turn-b"],
+                  release: Effect.sync(() => {
+                    releasedOrphans.push(ptid);
+                  }),
+                }
+              : undefined,
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+        const fiber = yield* service.reattachKept!(
+          {
+            providerSessionId: sharedSessionId,
+            driver,
+            threadId: activeA.consumer.threadId,
+            providerThreadId: activeA.consumer.providerThreadId,
+            socket: "/tmp/codex-shared.sock",
+            unit: null,
+            pending: [],
+            nativeTurnIds: ["native-turn-a", "native-turn-b"],
+            consumers: [
+              activeA.consumer,
+              activeB.consumer,
+              {
+                threadId: idleThreadId,
+                providerThreadId: idleProviderThreadId,
+                nativeTurnIds: [],
+                continueRun: false,
+              },
+            ],
+            continueRun: true,
+          },
+          {
+            onConsumerSettled: (event) => {
+              settledEvents.push(event);
+            },
+          },
+        ).pipe(Effect.forkChild);
+
+        yield* Deferred.await(hangingStarted);
+        // activeA is already adopted while activeB is hung.
+        expect(settledEvents).toEqual([
+          { threadId: activeA.consumer.threadId, outcome: "adopted" },
+        ]);
+
+        yield* TestClock.adjust("31 seconds");
+        const result = yield* Fiber.join(fiber);
+
+        expect(result.adoptedThreadIds).toEqual([activeA.consumer.threadId]);
+        expect(result.failedThreadIds).toEqual([activeB.consumer.threadId]);
+        expect(result.reattachedIdleThreadIds).toEqual([idleThreadId]);
+        expect(releasedOrphans).toEqual([activeB.consumer.providerThreadId]);
       }).pipe(Effect.provide(layer));
     }),
 );

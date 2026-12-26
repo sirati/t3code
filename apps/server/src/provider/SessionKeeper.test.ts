@@ -762,3 +762,144 @@ it.live(
       ),
     ),
 );
+
+it.live(
+  "forgetKeptThread keeps shared session protection until its last tracked thread is forgotten and tracks mcpThreadIds separately",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-shared-forget-" });
+        const socket = path.join(root, "shared-codex.sock");
+        yield* Effect.acquireRelease(
+          Effect.promise(async () => {
+            const server = NodeNet.createServer((client) =>
+              client.once("data", () => client.end(Buffer.from([8, 0, 0, 0, 0]))),
+            );
+            await new Promise<void>((resolve, reject) => {
+              server.once("error", reject);
+              server.listen(socket, resolve);
+            });
+            return server;
+          }),
+          (server) =>
+            Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+        );
+
+        const proc = yield* Effect.acquireRelease(
+          Effect.promise(
+            () =>
+              new Promise<{
+                readonly child: NodeChildProcess.ChildProcess;
+                readonly exited: Promise<void>;
+              }>((resolve, reject) => {
+                const child = NodeChildProcess.spawn(
+                  process.execPath,
+                  [
+                    "-e",
+                    'process.on("SIGUSR1", () => process.exit(75)); process.stdout.write("ready\\n"); setInterval(() => {}, 1000);',
+                  ],
+                  { stdio: ["ignore", "pipe", "ignore"] },
+                );
+                const exited = new Promise<void>((res) => {
+                  child.once("exit", () => res());
+                });
+                child.once("error", reject);
+                child.stdout?.once("data", () => resolve({ child, exited }));
+              }),
+          ),
+          ({ child }) =>
+            Effect.sync(() => {
+              try {
+                child.kill("SIGKILL");
+              } catch {}
+            }),
+        );
+
+        const env = {
+          T3CODE_KEEP_SESSIONS: "1",
+          T3CODE_SESSION_KEEPER_PATH: "/unused",
+          XDG_RUNTIME_DIR: root,
+        };
+        const sharedSessionId = ProviderSessionId.make(
+          "provider-session:provider-instance:codex:shared",
+        );
+        const threadA = ThreadId.make("app-codex-a");
+        const threadB = ThreadId.make("app-codex-b");
+        const idleMcpThread = ThreadId.make("app-codex-idle-mcp");
+
+        // Server 1: detach shared session with 2 active consumers + 1 extra loaded idle MCP thread.
+        yield* Effect.gen(function* () {
+          const keeper = yield* SessionKeeper.SessionKeeper;
+          keeper.register({
+            providerSessionId: sharedSessionId,
+            driver: ProviderDriverKind.make("codex"),
+            pid: proc.child.pid!,
+            socket,
+            unit: undefined,
+            pending: undefined,
+            activity: () => ({
+              busy: true,
+              continueRun: true,
+              threadId: threadA,
+              providerThreadId: ProviderThreadId.make("pt-a"),
+              nativeTurnIds: ["turn-a", "turn-b"],
+              consumers: [
+                {
+                  threadId: threadA,
+                  providerThreadId: ProviderThreadId.make("pt-a"),
+                  nativeTurnIds: ["turn-a"],
+                },
+                {
+                  threadId: threadB,
+                  providerThreadId: ProviderThreadId.make("pt-b"),
+                  nativeTurnIds: ["turn-b"],
+                },
+              ],
+              mcpThreadIds: [threadA, threadB, idleMcpThread],
+            }),
+            exited: proc.exited,
+          });
+          const keptThreads = yield* keeper.detachBusy;
+          assert.isTrue(keptThreads.has(threadA));
+          assert.isTrue(keptThreads.has(threadB));
+          assert.isFalse(keptThreads.has(idleMcpThread));
+          const mcpThreads = keeper.keptMcpThreadIds!();
+          assert.isTrue(mcpThreads.has(threadA));
+          assert.isTrue(mcpThreads.has(threadB));
+          assert.isTrue(mcpThreads.has(idleMcpThread));
+        }).pipe(
+          Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+          Effect.provideService(HostProcess.Environment, env),
+        );
+
+        // Server 2: forgetting one failed consumer keeps shared session protected for the survivor.
+        yield* Effect.gen(function* () {
+          const keeper = yield* SessionKeeper.SessionKeeper;
+          const pending = keeper.takePendingResumeSessions!();
+          assert.lengthOf(pending, 1);
+          assert.isTrue(keeper.keptProviderSessionIds!().has(sharedSessionId));
+
+          keeper.forgetKeptThread!(threadB, sharedSessionId);
+          assert.isFalse(keeper.keptThreadIds().has(threadB));
+          assert.isTrue(keeper.keptThreadIds().has(threadA));
+          assert.isTrue(keeper.keptProviderSessionIds!().has(sharedSessionId));
+
+          keeper.forgetKeptThread!(threadA, sharedSessionId);
+          assert.isFalse(keeper.keptThreadIds().has(threadA));
+          assert.isFalse(keeper.keptProviderSessionIds!().has(sharedSessionId));
+        }).pipe(
+          Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+          Effect.provideService(HostProcess.Environment, env),
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-shared-forget-config-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);

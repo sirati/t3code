@@ -113,6 +113,15 @@ import {
   EmergencyAckTimeoutSecs,
 } from "./emergency.ts";
 
+export const DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB = 1536;
+export const AntigravityMemoryRecycleLimitMb = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+export type AntigravityMemoryRecycleLimitMb = typeof AntigravityMemoryRecycleLimitMb.Type;
+
+export function clampAntigravityMemoryRecycleLimitMb(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB;
+  return Math.max(0, Math.round(value));
+}
+
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
 const DEFAULT_TIMESTAMP_FORMAT: TimestampFormat = "locale";
@@ -1923,6 +1932,10 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Emergency escalation hierarchy, ack timeout, and local NInfer gpu-switch socket path. */
   emergency: EmergencySettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Memory limit (VmRSS + VmSwap, in MB) for recycling Antigravity harness processes. 0 disables. */
+  antigravityMemoryRecycleLimitMb: AntigravityMemoryRecycleLimitMb.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2671,6 +2684,7 @@ export const ServerSettingsPatch = Schema.Struct({
   mailboxHarnessConfigs: Schema.optionalKey(MailboxHarnessConfigMap),
   busyForkPolicy: Schema.optionalKey(BusyForkPolicyPatch),
   emergency: Schema.optionalKey(EmergencySettingsPatch),
+  antigravityMemoryRecycleLimitMb: Schema.optionalKey(AntigravityMemoryRecycleLimitMb),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

@@ -1346,6 +1346,9 @@ export const OrchestratorMcpDeleteScheduledTaskResult = Schema.Struct({
 export type OrchestratorMcpDeleteScheduledTaskResult =
   typeof OrchestratorMcpDeleteScheduledTaskResult.Type;
 
+export const EMERGENCY_ACK_TOOL_NAME = "t3_emergency_ack" as const;
+export const EMERGENCY_ACK_TOOL_NAME_SET: ReadonlySet<string> = new Set([EMERGENCY_ACK_TOOL_NAME]);
+
 export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFailure>()(
   "OrchestratorMcpFailure",
   {

@@ -1716,7 +1716,11 @@ export const layerPullRequestsToolkit = servedToolkitRegistration(
 
 const layerIssuesToolkit = servedToolkitRegistration(IssuesToolkit, IssuesHandlers.layer);
 const forkToolkits = ForkToolkits.makeForkToolkits(servedToolkitRegistration);
-export const { layerTurnCompletionVerifierToolkit, layerScheduledReminderToolkit } = forkToolkits;
+export const {
+  layerTurnCompletionVerifierToolkit,
+  layerScheduledReminderToolkit,
+  layerEmergencyAckToolkit,
+} = forkToolkits;
 
 const layerDeviceStandardToolkitRegistration = servedToolkitRegistration(
   DeviceStandardToolkit,

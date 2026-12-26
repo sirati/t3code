@@ -23,6 +23,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
 import { AGENT_THREAD_ENV } from "../preview/PortScanner.ts";
+import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
 import { resolveBaseDir } from "../os-jank.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
@@ -108,6 +109,13 @@ const aptOffered = Effect.fn("browserSetup.aptOffered")(function* (names: Readon
 
 const installedBrowser = Effect.fn("browserSetup.installedBrowser")(function* (baseDir: string) {
   const fs = yield* FileSystem.FileSystem;
+  const env = yield* HostProcess.Environment;
+  const configured = env[PreviewBrowser.PREVIEW_BROWSER_PATH_ENV]?.trim();
+  if (configured) {
+    return (yield* fs.exists(configured).pipe(Effect.orElseSucceed(() => false)))
+      ? Option.some(configured)
+      : Option.none<string>();
+  }
   const path = yield* Path.Path;
   const root = path.join(baseDir, "tools", "chrome-headless-shell");
   for (const platform of yield* fs.readDirectoryEntries(root).pipe(

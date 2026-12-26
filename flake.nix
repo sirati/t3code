@@ -77,7 +77,10 @@
           };
           t3code-quic-bridge = final.callPackage ./nix/quic-bridge.nix { inherit src; };
           t3code-quic-node = final.callPackage ./nix/quic-node.nix { inherit src; };
-          t3code = final.callPackage ./nix/package.nix { inherit src; };
+          t3code = final.callPackage ./nix/package.nix {
+            inherit src;
+            chromium = if prev.stdenv.hostPlatform.isLinux then prev.chromium else null;
+          };
         };
 
       packages = eachSystem (

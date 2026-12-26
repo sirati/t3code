@@ -26,6 +26,7 @@ import { openZipArchive } from "../zipArchive.ts";
 // Never pin below 156.0.8078.70: the shell has no CRLSet and older SPKI blocklists trust
 // compromised eMudhra intermediates (crrev.com/c/8627687).
 export const VERSION = "159.0.8154.112";
+export const PREVIEW_BROWSER_PATH_ENV = "T3CODE_PREVIEW_BROWSER_PATH";
 const ARCHIVES = {
   linux64: {
     bytes: 131_970_436,
@@ -167,6 +168,8 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
   const serviceScope = yield* Effect.scope;
   const platform = yield* HostProcess.Platform;
   const arch = yield* HostProcess.Architecture;
+  const environment = yield* HostProcess.Environment;
+  const configuredPath = environment[PREVIEW_BROWSER_PATH_ENV]?.trim() || undefined;
   const release =
     options.release === undefined ? previewBrowserRelease(platform, arch) : options.release;
   const wait = options.wait ?? "45 seconds";
@@ -182,17 +185,39 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
   let state: InstallState = { _tag: "idle" };
   const progress = { downloadedBytes: 0, unpacking: false };
 
-  const installedExecutable = (release: PreviewBrowserRelease) => {
-    const executable = path.join(installRoot, release.version, executableName);
-    return fs.stat(executable).pipe(
+  const isExecutable = (type: string, mode: number) =>
+    type === "File" && (platform === "win32" || (mode & 0o111) !== 0);
+
+  const validatedExecutable = (target: string) =>
+    fs.stat(target).pipe(
       Effect.map((info) =>
-        info.type === "File" && (platform === "win32" || (info.mode & 0o111) !== 0)
-          ? Option.some(executable)
-          : Option.none<string>(),
+        isExecutable(info.type, info.mode) ? Option.some(target) : Option.none<string>(),
       ),
       Effect.orElseSucceed(() => Option.none<string>()),
     );
-  };
+
+  const resolveConfiguredExecutable = Effect.fn("PreviewBrowser.resolveConfiguredExecutable")(
+    function* (target: string) {
+      const info = yield* fs.stat(target).pipe(
+        Effect.mapError(
+          (cause) =>
+            new PreviewBrowserInstallError({
+              detail: `${PREVIEW_BROWSER_PATH_ENV} points to "${target}", which could not be accessed.`,
+              cause,
+            }),
+        ),
+      );
+      if (!isExecutable(info.type, info.mode)) {
+        return yield* new PreviewBrowserInstallError({
+          detail: `${PREVIEW_BROWSER_PATH_ENV} points to "${target}", which is not an executable file.`,
+        });
+      }
+      return target;
+    },
+  );
+
+  const installedExecutable = (release: PreviewBrowserRelease) =>
+    validatedExecutable(path.join(installRoot, release.version, executableName));
 
   const download = Effect.fn("PreviewBrowser.download")(
     function* (release: PreviewBrowserRelease, archivePath: string) {
@@ -406,6 +431,9 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
     );
 
   const executable = Effect.gen(function* () {
+    if (configuredPath !== undefined) {
+      return yield* resolveConfiguredExecutable(configuredPath);
+    }
     if (release === null) {
       return yield* new PreviewBrowserUnsupportedError({ platform, arch });
     }
@@ -433,7 +461,12 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
     }
   }).pipe(Effect.withSpan("PreviewBrowser.executable"));
 
-  const installed = release === null ? Effect.succeedNone : installedExecutable(release);
+  const installed =
+    configuredPath !== undefined
+      ? validatedExecutable(configuredPath)
+      : release === null
+        ? Effect.succeedNone
+        : installedExecutable(release);
 
   return PreviewBrowser.of({ executable, installed });
 });

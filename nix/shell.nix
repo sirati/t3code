@@ -32,6 +32,9 @@ pkgs.mkShell {
   PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux (
     pkgs.lib.getExe pkgs.chromium
   );
+  T3CODE_PREVIEW_BROWSER_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux (
+    pkgs.lib.getExe pkgs.chromium
+  );
   npm_config_nodedir = "${pkgs.t3code-nodejs}";
   # Electron's npm entry point appends path.txt to this directory.
   ELECTRON_OVERRIDE_DIST_PATH =

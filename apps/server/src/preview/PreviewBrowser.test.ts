@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -77,6 +78,8 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
     readonly version?: string;
     readonly archive?: Buffer;
     readonly sha256?: string;
+    readonly release?: PreviewBrowser.PreviewBrowserRelease | null;
+    readonly env?: NodeJS.ProcessEnv;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -89,16 +92,20 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
   const requests: Array<string> = [];
   const browser = yield* PreviewBrowser.makePreviewBrowser({
     baseDir,
-    release: {
-      version: options.version ?? "1.2.3",
-      platform: "fixture",
-      url: "https://storage.googleapis.com/chrome-headless-shell-fixture.zip",
-      bytes: archive.byteLength,
-      sha256,
-    },
+    release:
+      options.release !== undefined
+        ? options.release
+        : {
+            version: options.version ?? "1.2.3",
+            platform: "fixture",
+            url: "https://storage.googleapis.com/chrome-headless-shell-fixture.zip",
+            bytes: archive.byteLength,
+            sha256,
+          },
   }).pipe(
     Effect.provideService(HostProcess.Platform, hostPlatform),
     Effect.provideService(HostProcess.Architecture, "x64"),
+    Effect.provideService(HostProcess.Environment, options.env ?? {}),
     Effect.provideService(
       HttpClient.HttpClient,
       HttpClient.make((request) =>
@@ -187,6 +194,70 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PreviewBrowser",
       expect(yield* fs.exists(path.join(baseDir, "tools", "chrome-headless-shell", "escape"))).toBe(
         false,
       );
+    }),
+  );
+
+  it.effect("uses T3CODE_PREVIEW_BROWSER_PATH without downloading even without a release", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-preview-browser-override-" });
+      const target = path.join(dir, "chromium");
+      yield* fs.writeFileString(target, "#!/bin/sh\n");
+      if (hostPlatform !== "win32") yield* fs.chmod(target, 0o755);
+
+      const configured = symlinksSupported ? path.join(dir, "chromium-link") : target;
+      if (symlinksSupported) yield* fs.symlink(target, configured);
+
+      const { browser, requests } = yield* makeHarness({
+        release: null,
+        env: { [PreviewBrowser.PREVIEW_BROWSER_PATH_ENV]: `  ${configured}  ` },
+      });
+
+      expect(yield* browser.installed).toEqual(Option.some(configured));
+      expect(yield* browser.executable).toBe(configured);
+      expect(requests).toHaveLength(0);
+    }),
+  );
+
+  it.effect("fails immediately when T3CODE_PREVIEW_BROWSER_PATH is missing or not executable", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-preview-browser-invalid-" });
+      const missing = path.join(dir, "missing-chromium");
+      const invalidPaths = [missing, dir];
+      if (hostPlatform !== "win32") {
+        const nonExec = path.join(dir, "non-executable");
+        yield* fs.writeFileString(nonExec, "#!/bin/sh\n");
+        yield* fs.chmod(nonExec, 0o644);
+        invalidPaths.push(nonExec);
+      }
+
+      for (const invalidPath of invalidPaths) {
+        const { browser, requests } = yield* makeHarness({
+          env: { [PreviewBrowser.PREVIEW_BROWSER_PATH_ENV]: invalidPath },
+        });
+        expect(yield* browser.installed).toEqual(Option.none());
+        const error = yield* browser.executable.pipe(Effect.flip);
+        expect(error._tag).toBe("PreviewBrowserInstallError");
+        expect(error.message).toContain(PreviewBrowser.PREVIEW_BROWSER_PATH_ENV);
+        expect(error.message).toContain(invalidPath);
+        expect(requests).toHaveLength(0);
+      }
+    }),
+  );
+
+  it.effect("treats whitespace T3CODE_PREVIEW_BROWSER_PATH as unset", () =>
+    Effect.gen(function* () {
+      const { browser, requests } = yield* makeHarness({
+        env: { [PreviewBrowser.PREVIEW_BROWSER_PATH_ENV]: "   " },
+      });
+
+      const executable = yield* browser.executable;
+
+      expect(executable).toContain(executableName);
+      expect(requests).toHaveLength(1);
     }),
   );
 });

@@ -1,6 +1,7 @@
 # Adapted from nixpkgs pkgs/by-name/t3/t3code/unwrapped.nix (MIT).
 {
   cctools,
+  chromium ? null,
   copyDesktopItems,
   t3code-electron,
   src,
@@ -164,6 +165,11 @@ stdenv.mkDerivation (
         --set-default T3CODE_RESOURCE_MONITOR_PATH ${lib.getExe t3code-resource-monitor} \
         --set-default T3CODE_SESSION_KEEPER_PATH ${lib.getExe t3code-session-keeper} \
         --set-default T3CODE_QUIC_BRIDGE_PATH ${lib.getExe t3code-quic-bridge} \
+    ''
+    + lib.optionalString (stdenv.hostPlatform.isLinux && chromium != null) ''
+      --set-default T3CODE_PREVIEW_BROWSER_PATH ${lib.getExe chromium} \
+    ''
+    + ''
         --prefix PATH : ${
           lib.makeBinPath [
             nodejs
@@ -177,14 +183,19 @@ stdenv.mkDerivation (
         --add-flags "$out"/libexec/t3code/apps/desktop \
         --set-default T3CODE_RESOURCE_MONITOR_PATH ${lib.getExe t3code-resource-monitor} \
         --set-default T3CODE_QUIC_ADDON_PATH ${t3code-quic-node}/lib/${t3code-quic-node.addonName} \
-        --prefix PATH : ${
-          lib.makeBinPath [
-            nodejs
-            git
-            git-lfs
-          ]
-        } \
-        --inherit-argv0
+    ''
+    + lib.optionalString (stdenv.hostPlatform.isLinux && chromium != null) ''
+      --set-default T3CODE_PREVIEW_BROWSER_PATH ${lib.getExe chromium} \
+    ''
+    + ''
+      --prefix PATH : ${
+        lib.makeBinPath [
+          nodejs
+          git
+          git-lfs
+        ]
+      } \
+      --inherit-argv0
     ''
     + lib.optionalString stdenv.hostPlatform.isDarwin ''
       # node-pty tries to chmod this helper at runtime, but the Nix store is
@@ -276,4 +287,3 @@ stdenv.mkDerivation (
     };
   }
 )
-

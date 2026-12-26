@@ -4036,6 +4036,8 @@
   "9993eae2878cea04": "Compactage du contexte",
   "c00fece8b9e39d92": "Chargement de l’activité antérieure…",
   "98445e1881643eb7": "Charger l’activité antérieure",
+  "1b3f4fcbec06c407": "Impossible de réessayer maintenant.",
+  "c4e7f26e0f83c86c": "Impossible d'annuler la nouvelle tentative automatique.",
   "f583165987358d39": "En attente d’une nouvelle tentative.",
   "d78f456d2f703d4b": ["Reprise le ", ["date"], "."],
   "d9bd02973d2041d5": ["Réinitialisé le ", ["date"], "."],
@@ -8259,6 +8261,18 @@
   "ca61934875e62c42": "Démarrage",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " en ", ["elapsed"]],
+  "88afe7e1069e9b90": "Erreur du fournisseur, nouvelle tentative en cours...",
+  "204992c6f8a96022": [
+    "Erreur du fournisseur, nouvelle tentative dans ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " seconde"],
+        "other": [["seconds"], " secondes"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "sous-agent",
   "9f2be60c5c4088af": "commande",
   "3edf35ec15da6fc2": [
@@ -15032,6 +15046,8 @@
   "a49146194dd37d55": "Attend la fin du tour en cours, puis démarre un nouveau tour.",
   "db00c929f2ff47c0": "Réorienter ou démarrer",
   "8f978068b714399f": "Réoriente le tour en cours lorsqu’il peut recevoir de nouvelles instructions. Sinon, fonctionne comme « File d’attente », qui démarre un nouveau tour lorsque le fil est inactif.",
+  "d75bd920ec5b22bb": "Forker et rejoindre",
+  "793e7ddb9ff68cec": "Vérifie d’abord le rappel dans un fork isolé et ne réveille le fil ou ne vous avertit qu’en cas d’action nécessaire.",
   "e28153207f21dbf5": "Tous les jours à 02:00",
   "c7ad0565a997b609": "Vérification nocturne des dépendances",
   "a9578aef80c2bf95": "Mettre à jour les dépendances obsolètes et ouvrir une PR si les tests passent.",

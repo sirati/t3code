@@ -3553,6 +3553,18 @@
   "ca61934875e62c42": "Starting",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " in ", ["elapsed"]],
+  "88afe7e1069e9b90": "Provider error, retrying now...",
+  "204992c6f8a96022": [
+    "Provider error, retrying in ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " second"],
+        "other": [["seconds"], " seconds"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagent",
   "31dc3f2217048e35": [
     [
@@ -11340,6 +11352,8 @@
       }
     }
   ],
+  "cf7fcb40e40ef0ec": "Could not retry now",
+  "677d171f223f5d65": "Could not cancel automatic retry",
   "08e4f118ba567126": "Waiting to retry",
   "46119b67f9a0235a": ["Resumes ", ["time"]],
   "9d9ae0f46ac61032": ["Usage limited · Resumes ", ["time"]],
@@ -24011,6 +24025,8 @@
   "a49146194dd37d55": "Waits for the current turn to finish, then starts a new turn.",
   "db00c929f2ff47c0": "Steer or start",
   "8f978068b714399f": "Steers the current turn when it can take new input. Otherwise works like Queue, which starts a new turn when the thread is idle.",
+  "d75bd920ec5b22bb": "Fork & rejoin",
+  "793e7ddb9ff68cec": "Checks the reminder in an isolated fork first, and only wakes the thread or notifies you when action is needed.",
   "7434809c62781474": "Queued",
   "bbf04c5214fca9bb": "Delivery",
   "0f383e3376d7de0b": ["Checking access on ", ["target"], "…"],

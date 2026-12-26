@@ -75,8 +75,9 @@ import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { webhookAddress } from "@t3tools/client-runtime/webhook-address";
 import {
+  availableScheduledTaskSendModes,
+  normalizeScheduledTaskSendMode,
   SCHEDULED_TASK_SEND_MODE_COPY,
-  SCHEDULED_TASK_SEND_MODES,
 } from "@t3tools/client-runtime/scheduled-task-send-mode";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { usePreparedConnection } from "../../state/session";
@@ -832,7 +833,16 @@ function TaskForm({
     config?.environment.capabilities.oneTimeSchedules === true ||
     draft.task?.schedule.type === "once";
   const offersThreadModes = config?.environment.capabilities.scheduledTaskThreadModes === true;
+  const offersForkRejoin = config?.environment.capabilities.scheduledTaskForkRejoin === true;
   const offersGateScripts = config?.environment.capabilities.scheduledTaskGateScripts === true;
+  const availableSendModes = availableScheduledTaskSendModes({
+    supportsForkRejoin: offersForkRejoin,
+    isWebhook: draft.schedule.mode === "webhook",
+  });
+  const displayedSendMode = normalizeScheduledTaskSendMode(draft.sendMode, {
+    supportsForkRejoin: offersForkRejoin,
+    isWebhook: draft.schedule.mode === "webhook",
+  });
   const save = async () => {
     const current = readEditor();
     if (!current || current.environmentId !== environmentId) return;
@@ -1134,22 +1144,22 @@ function TaskForm({
         config?.environment.capabilities.scheduledTaskSendMode === true ? (
           <SettingsSection
             title={gt`Thread`}
-            footer={m(SCHEDULED_TASK_SEND_MODE_COPY[draft.sendMode].description)}
+            footer={m(SCHEDULED_TASK_SEND_MODE_COPY[displayedSendMode].description)}
           >
             <SelectRow
               label={gt({ context: "how a scheduled task sends its prompt" })`Delivery`}
-              value={m(SCHEDULED_TASK_SEND_MODE_COPY[draft.sendMode].label)}
+              value={m(SCHEDULED_TASK_SEND_MODE_COPY[displayedSendMode].label)}
               actions={
                 saving || dictationPending
                   ? []
-                  : SCHEDULED_TASK_SEND_MODES.map((mode) => ({
+                  : availableSendModes.map((mode) => ({
                       id: mode,
                       title: m(SCHEDULED_TASK_SEND_MODE_COPY[mode].label),
-                      state: mode === draft.sendMode ? "on" : undefined,
+                      state: mode === displayedSendMode ? "on" : undefined,
                     }))
               }
               onSelect={(id) => {
-                const mode = SCHEDULED_TASK_SEND_MODES.find((candidate) => candidate === id);
+                const mode = availableSendModes.find((candidate) => candidate === id);
                 if (mode) setDraft((current) => ({ ...current, sendMode: mode }));
               }}
             />
@@ -1246,6 +1256,10 @@ function TaskForm({
                 setRunAtPicker(null);
                 setDraft((current) => ({
                   ...current,
+                  sendMode: normalizeScheduledTaskSendMode(current.sendMode, {
+                    supportsForkRejoin: offersForkRejoin,
+                    isWebhook: mode === "webhook",
+                  }),
                   prompt:
                     mode === "webhook" && !current.prompt.trim()
                       ? DEFAULT_WEBHOOK_PROMPT

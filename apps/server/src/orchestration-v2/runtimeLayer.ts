@@ -4,6 +4,7 @@ import * as Option from "effect/Option";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import * as ProviderErrorRetryService from "./ProviderErrorRetryService.ts";
 import * as EmergencyService from "./EmergencyService.ts";
 import * as GpuSwitchClient from "./GpuSwitchClient.ts";
 import * as CliproxyRecovery from "../usage/CliproxyRecovery.ts";
@@ -580,6 +581,9 @@ export const layerProduction = Layer.mergeAll(
   layerFeedbackStoreProvided,
   GuestShareService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   UsageLimitRecoveryWorker.layer.pipe(
+    Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
+  ),
+  ProviderErrorRetryService.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
   ),
   layerAgentSessionScannerProvided,

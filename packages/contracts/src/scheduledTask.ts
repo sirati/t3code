@@ -245,7 +245,7 @@ export type ScheduledTaskUpsertSchedule = typeof ScheduledTaskUpsertSchedule.Typ
 export const ScheduledTaskRunStatus = Schema.Literals(["never", "running", "succeeded", "failed"]);
 export type ScheduledTaskRunStatus = typeof ScheduledTaskRunStatus.Type;
 
-export const ScheduledTaskSendMode = Schema.Literals(["queue", "auto"]);
+export const ScheduledTaskSendMode = Schema.Literals(["queue", "auto", "fork_rejoin"]);
 export type ScheduledTaskSendMode = typeof ScheduledTaskSendMode.Type;
 
 export const ScheduledTaskWebhookEndpoint = Schema.Struct({

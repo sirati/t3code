@@ -1,9 +1,7 @@
 import {
   type AuthSessionId,
-  CLIENT_CAPABILITIES_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION,
-  PROXY_LIMIT_RECOVERY_CAPABILITY,
   QUIC_RPC_STREAM_PATH,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
@@ -164,17 +162,17 @@ export const makeQuicRpcPostRoute = <E, R>(deps: {
           const session = authResult.success;
 
           const settingsClient = deps.readSettingsClient(url.value);
-          const settingsClientKey = `${settingsClient.secretReferences ? 1 : 0}:${settingsClient.httpUsageLimitSources ? 1 : 0}:${settingsClient.workspaceProfiles ? 1 : 0}:${settingsClient.clickableAgentSender ? 1 : 0}:${settingsClient.postboxUi ? 1 : 0}`;
-          const proxyLimitRecovery =
-            url.value.searchParams
-              .getAll(CLIENT_CAPABILITIES_QUERY_PARAM)
-              .some((raw) => raw.split(",").includes(PROXY_LIMIT_RECOVERY_CAPABILITY)) === true;
+          const wireCapabilities = ProxyLimitRecoveryWire.readWireCapabilities(
+            url.value,
+            request.headers,
+          );
+          const settingsClientKey = `${settingsClient.secretReferences ? 1 : 0}:${settingsClient.httpUsageLimitSources ? 1 : 0}:${settingsClient.workspaceProfiles ? 1 : 0}:${settingsClient.clickableAgentSender ? 1 : 0}:${settingsClient.postboxUi ? 1 : 0}:${settingsClient.providerErrorRecovery ? 1 : 0}:${settingsClient.scheduledTaskForkRejoin ? 1 : 0}`;
           const directKey = deps.isDirectRouteRequest(request)
             ? deps.isTailscalePeerRequest(request)
               ? "ts"
               : "dir"
             : "none";
-          const cacheKey = `${session.sessionId}\0${settingsClientKey}\0${session.proofKeyThumbprint ?? ""}\0${proxyLimitRecovery ? "1" : "0"}\0${directKey}`;
+          const cacheKey = `${session.sessionId}\0${settingsClientKey}\0${session.proofKeyThumbprint ?? ""}\0${wireCapabilities.proxyLimitRecovery ? "1" : "0"}:${wireCapabilities.providerErrorRecovery ? "1" : "0"}\0${directKey}`;
 
           const getOrCreateSession = Effect.fn("Ws.quicRpc.getOrCreateSession")(function* () {
             const existing = cachedSessions.get(cacheKey);

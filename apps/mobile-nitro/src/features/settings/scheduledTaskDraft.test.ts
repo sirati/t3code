@@ -111,6 +111,9 @@ describe("scheduledTaskDraft", () => {
     expect(
       hasScheduledTaskDraftChanges(initial, { ...initial, runtimeMode: "approval-required" }),
     ).toBe(true);
+    expect(hasScheduledTaskDraftChanges(initial, { ...initial, sendMode: "fork_rejoin" })).toBe(
+      true,
+    );
   });
 
   it("keeps what the user changed when the task is updated elsewhere", () => {
@@ -123,12 +126,12 @@ describe("scheduledTaskDraft", () => {
       ...task,
       enabled: false,
       title: "Triage",
-      sendMode: "auto",
+      sendMode: "fork_rejoin",
     });
     expect(paused.draft).toMatchObject({
       prompt: "Check all open tickets",
       title: "Triage",
-      sendMode: "auto",
+      sendMode: "fork_rejoin",
       enabled: false,
       threadId: thread1,
     });

@@ -3955,6 +3955,8 @@
   "9993eae2878cea04": "Compacting context",
   "c00fece8b9e39d92": "Loading earlier activity…",
   "98445e1881643eb7": "Load earlier activity",
+  "1b3f4fcbec06c407": "Could not retry now.",
+  "c4e7f26e0f83c86c": "Could not cancel automatic retry.",
   "f583165987358d39": "Waiting to retry.",
   "d78f456d2f703d4b": ["Resumes ", ["date"], "."],
   "d9bd02973d2041d5": ["Reset ", ["date"], "."],
@@ -8061,6 +8063,18 @@
   "ca61934875e62c42": "Starting",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " in ", ["elapsed"]],
+  "88afe7e1069e9b90": "Provider error, retrying now...",
+  "204992c6f8a96022": [
+    "Provider error, retrying in ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " second"],
+        "other": [["seconds"], " seconds"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagent",
   "9f2be60c5c4088af": "command",
   "3edf35ec15da6fc2": [
@@ -14753,6 +14767,8 @@
   "a49146194dd37d55": "Waits for the current turn to finish, then starts a new turn.",
   "db00c929f2ff47c0": "Steer or start",
   "8f978068b714399f": "Steers the current turn when it can take new input. Otherwise works like Queue, which starts a new turn when the thread is idle.",
+  "d75bd920ec5b22bb": "Fork & rejoin",
+  "793e7ddb9ff68cec": "Checks the reminder in an isolated fork first, and only wakes the thread or notifies you when action is needed.",
   "e28153207f21dbf5": "Daily at 02:00",
   "c7ad0565a997b609": "Nightly dependency check",
   "a9578aef80c2bf95": "Update outdated dependencies and open a PR if tests pass.",

@@ -4017,6 +4017,8 @@
   "9993eae2878cea04": "Compactando o contexto",
   "c00fece8b9e39d92": "Carregando atividade anterior…",
   "98445e1881643eb7": "Carregar atividade anterior",
+  "1b3f4fcbec06c407": "Não foi possível tentar novamente agora.",
+  "c4e7f26e0f83c86c": "Não foi possível cancelar a nova tentativa automática.",
   "f583165987358d39": "Aguardando nova tentativa.",
   "d78f456d2f703d4b": ["Retoma ", ["date"], "."],
   "d9bd02973d2041d5": ["Redefinido em ", ["date"], "."],
@@ -8212,6 +8214,18 @@
   "ca61934875e62c42": "Iniciando",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " em ", ["elapsed"]],
+  "88afe7e1069e9b90": "Erro do provedor, tentando novamente agora...",
+  "204992c6f8a96022": [
+    "Erro do provedor, tentando novamente em ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " segundo"],
+        "other": [["seconds"], " segundos"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagente",
   "9f2be60c5c4088af": "comando",
   "3edf35ec15da6fc2": [
@@ -14975,6 +14989,8 @@
   "a49146194dd37d55": "Espera o turno atual terminar e então inicia um novo turno.",
   "db00c929f2ff47c0": "Direcionar ou iniciar",
   "8f978068b714399f": "Direciona o turno atual quando ele pode receber novas instruções. Caso contrário, funciona como “Enfileirar”, que inicia um novo turno quando a thread está ociosa.",
+  "d75bd920ec5b22bb": "Fazer fork e retornar",
+  "793e7ddb9ff68cec": "Verifica o lembrete primeiro em um fork isolado e só desperta a thread ou notifica você quando alguma ação é necessária.",
   "e28153207f21dbf5": "Diariamente às 02:00",
   "c7ad0565a997b609": "Verificação noturna de dependências",
   "a9578aef80c2bf95": "Atualiza as dependências desatualizadas e abre um PR se os testes passarem.",

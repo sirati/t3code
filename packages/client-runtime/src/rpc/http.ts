@@ -6,7 +6,9 @@ import {
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
   POSTBOX_UI_CAPABILITY,
+  PROVIDER_ERROR_RECOVERY_CAPABILITY,
   PROXY_LIMIT_RECOVERY_CAPABILITY,
+  SCHEDULED_TASK_FORK_REJOIN_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   type EnvironmentAuthInvalidError,
   type EnvironmentConnectApprovalPendingError,
@@ -120,9 +122,11 @@ const isOrchestrationRequest = (url: string) => url.includes("/api/orchestration
 
 const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [
   PROXY_LIMIT_RECOVERY_CAPABILITY,
+  PROVIDER_ERROR_RECOVERY_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   CLICKABLE_AGENT_SENDER_CAPABILITY,
   POSTBOX_UI_CAPABILITY,
+  SCHEDULED_TASK_FORK_REJOIN_CAPABILITY,
 ] as const;
 
 /** The URL an orchestration request sends, for signing; other URLs are returned as is. */

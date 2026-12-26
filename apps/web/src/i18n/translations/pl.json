@@ -4306,6 +4306,20 @@
   "ca61934875e62c42": "Uruchamianie",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " za ", ["elapsed"]],
+  "88afe7e1069e9b90": "Błąd dostawcy, ponawianie teraz...",
+  "204992c6f8a96022": [
+    "Błąd dostawcy, ponowna próba za ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " sekundę"],
+        "few": [["seconds"], " sekundy"],
+        "many": [["seconds"], " sekund"],
+        "other": [["seconds"], " sekundy"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagent",
   "31dc3f2217048e35": [
     [
@@ -12535,6 +12549,8 @@
       }
     }
   ],
+  "cf7fcb40e40ef0ec": "Nie udało się ponowić teraz",
+  "677d171f223f5d65": "Nie udało się anulować automatycznego ponawiania",
   "08e4f118ba567126": "Oczekiwanie na ponowną próbę",
   "46119b67f9a0235a": ["Wznawia się ", ["time"]],
   "9d9ae0f46ac61032": ["Limit użycia · Wznawia się ", ["time"]],
@@ -26001,6 +26017,8 @@
   "a49146194dd37d55": "Czeka na zakończenie bieżącej tury, a potem rozpoczyna nową turę.",
   "db00c929f2ff47c0": "Steruj lub rozpocznij",
   "8f978068b714399f": "Steruje bieżącą turą, gdy może ona przyjąć nowe dane. W przeciwnym razie działa jak Kolejkuj, czyli rozpoczyna nową turę, gdy wątek jest bezczynny.",
+  "d75bd920ec5b22bb": "Sforkuj i wróć",
+  "793e7ddb9ff68cec": "Najpierw sprawdza przypomnienie w odizolowanym forku i wybudza wątek lub powiadamia Cię tylko wtedy, gdy potrzebna jest akcja.",
   "7434809c62781474": "W kolejce",
   "bbf04c5214fca9bb": "Dostarczanie",
   "0f383e3376d7de0b": ["Sprawdzanie dostępu na ", ["target"], "…"],

@@ -3837,6 +3837,7 @@
     " GB."
   ],
   "b4761d662bed1fc9": "Nie można utworzyć forka z ostatniej odpowiedzi.",
+  "2a8a775041a05483": "Oznacz jako przeczytane",
   "19b0245b68244222": "Wyślij i zostań",
   "106be1e8dc6f2be8": "Steruj",
   "f79e35cb72c72980": "Kolejka",
@@ -4404,6 +4405,10 @@
   "24d9cbd49d4a3685": "Połączenie zerwało się, zanim to się zakończyło.",
   "99176868269d7231": "Więcej",
   "768276567a03861e": "Dokończ",
+  "d49a2e7210b8429e": "Zarchiwizuj",
+  "c73be180f3bace8b": "Usuń status nieprzeczytanego i przejdź dalej",
+  "1f0b08d6ac09f34b": "Przenieś do Dokończonych i otwórz następny",
+  "9d821019ba05628a": "Przenieś wątek do Archiwum",
   "9d8419ae066f8832": "Zmień kolejność",
   "a0e3354bdf2fe7d5": "Przypnij",
   "08a29ac62ed7b44d": "Odepnij",

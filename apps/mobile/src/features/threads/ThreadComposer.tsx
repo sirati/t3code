@@ -129,12 +129,18 @@ import type { RemoteClientConnectionState } from "../../lib/connection";
 import {
   composerRunsDraftLocally,
   FORK_UNAVAILABLE,
+  resolveComposerRequeueOptions,
   type ActiveTurnComposerAction,
+  type ComposerRequeueOption,
   type ComposerSendRequest,
   type ForkLatest,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
-import { ComposerSendOptionsButton } from "./ComposerSendOptionsButton";
+import { threadCanArchive } from "../home/threadArchive";
+import {
+  ComposerRequeueOptionsButton,
+  ComposerSendOptionsButton,
+} from "./ComposerSendOptionsButton";
 import {
   resolveComposerRequeueMode,
   resolveComposerSendPresentation,
@@ -229,6 +235,8 @@ export interface ThreadComposerProps {
   readonly onResumeQueue: (() => Promise<void>) | null;
   /** Present in mailbox mode on queueable threads to push an empty-composer thread to the back of the queue. */
   readonly onMailboxRequeue?: (() => void) | undefined;
+  readonly onMailboxRequeueOption?: ((option: ComposerRequeueOption) => void) | undefined;
+  readonly mailboxArchiveEverywhere?: boolean | undefined;
   readonly mailboxRequeueDisabled?: boolean | undefined;
   readonly isMailboxMode?: boolean | undefined;
   readonly isMailboxAdvanceEligible?: boolean | undefined;
@@ -700,6 +708,18 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const showRequeueAction = requeueMode !== "hidden";
   const requeueDisabled = props.mailboxRequeueDisabled === true;
   const canTriggerRequeue = showRequeueAction && !requeueDisabled;
+  const requeueOptions =
+    showRequeueAction && props.onMailboxRequeueOption !== undefined
+      ? resolveComposerRequeueOptions({
+          isMailboxMode: props.isMailboxMode === true,
+          isDraft: props.isDraft === true,
+          canOperateThread: props.canOperateThread,
+          isSettled: props.selectedThread.settledOverride === "settled",
+          isArchived: props.selectedThread.archivedAt !== null,
+          canArchive: threadCanArchive(props.selectedThread.runtime),
+          canSettle: props.serverConfig !== null,
+        })
+      : [];
   const requeueLabel = gt({
     context: "verb, moves a mailbox thread to the back of the queue",
   })`Requeue`;
@@ -723,6 +743,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       return;
     }
     props.onMailboxRequeue();
+  };
+  const handleRequeueOption = (option: ComposerRequeueOption) => {
+    if (!canTriggerRequeue || !props.onMailboxRequeueOption) return;
+    props.onMailboxRequeueOption(option);
   };
 
   // A pending sheet presentation or focus restore has no composer left to act on.
@@ -1381,14 +1405,17 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   onCancel={voiceInput.cancel}
                 />
                 {requeueMode === "beside-primary" ? (
-                  <ComposerActionButton
+                  <ComposerRequeueOptionsButton
                     testID="mobile-composer-requeue-button"
                     size={usesLargeControls ? "large" : "regular"}
                     accessibilityLabel={requeueAccessibilityLabel}
                     icon="arrow.uturn.forward"
                     variant="secondary"
                     disabled={requeueDisabled}
-                    onPress={handleRequeue}
+                    options={requeueOptions}
+                    archiveEverywhere={props.mailboxArchiveEverywhere}
+                    onRequeue={handleRequeue}
+                    onSelectOption={handleRequeueOption}
                   />
                 ) : null}
                 {showStopAction && !dictationOwnsSend ? (
@@ -1409,7 +1436,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     onPress={() => void handleResumeQueue()}
                   />
                 ) : requeueMode === "primary-pill" || requeueMode === "primary-icon" ? (
-                  <ComposerActionButton
+                  <ComposerRequeueOptionsButton
                     testID="mobile-composer-requeue-button"
                     size={usesLargeControls ? "large" : "regular"}
                     accessibilityLabel={requeueAccessibilityLabel}
@@ -1417,7 +1444,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     icon="arrow.uturn.forward"
                     variant="secondary"
                     disabled={requeueDisabled}
-                    onPress={handleRequeue}
+                    options={requeueOptions}
+                    archiveEverywhere={props.mailboxArchiveEverywhere}
+                    onRequeue={handleRequeue}
+                    onSelectOption={handleRequeueOption}
                   />
                 ) : (
                   <ComposerSendOptionsButton

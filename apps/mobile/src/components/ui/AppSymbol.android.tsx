@@ -103,6 +103,7 @@ import IconMenu2 from "@tabler/icons-react-native/IconMenu2";
 import IconMessageCircleQuestion from "@tabler/icons-react-native/IconMessageCircleQuestion";
 import IconMessage from "@tabler/icons-react-native/IconMessage";
 import IconMail from "@tabler/icons-react-native/IconMail";
+import IconMailOpened from "@tabler/icons-react-native/IconMailOpened";
 import IconMessageDots from "@tabler/icons-react-native/IconMessageDots";
 import IconMessagePlus from "@tabler/icons-react-native/IconMessagePlus";
 import IconMinus from "@tabler/icons-react-native/IconMinus";
@@ -236,6 +237,7 @@ const ANDROID_ICON_BY_SF_SYMBOL = {
   "ellipsis.circle": IconDotsCircleHorizontal,
   envelope: IconMail,
   "envelope.badge": IconMail,
+  "envelope.open": IconMailOpened,
   "exclamationmark.triangle": IconAlertTriangle,
   "exclamationmark.circle": IconAlertCircle,
   "exclamationmark.circle.fill": IconAlertCircleFilled,

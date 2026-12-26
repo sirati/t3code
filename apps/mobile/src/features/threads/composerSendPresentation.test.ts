@@ -3,7 +3,9 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import {
   COMPOSER_SEND_LONG_PRESS_DURATION_MS,
+  resolveComposerRequeueOptions,
   shouldAdvanceMailboxOnSend,
+  type ComposerRequeueOption,
   type ComposerSendOption,
   type ComposerSendPopupOptionBox,
 } from "@t3tools/client-runtime/state/composer-dispatch";
@@ -18,6 +20,7 @@ import {
 } from "./composerSendPopupGesture";
 import {
   resolveComposerRequeueMode,
+  resolveComposerRequeueOptionIcon,
   resolveComposerSendOptionIcon,
   resolveComposerSendPresentation,
 } from "./composerSendPresentation";
@@ -310,6 +313,74 @@ describe("composerSendPopupGesture", () => {
     session.onFinalize({ x: 22, y: -64, absoluteX: 356, absoluteY: 676 }, false);
     expect(onSelect).not.toHaveBeenCalled();
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps every Requeue popup option icon on Android and resolves slide-up releases for Mark read, Settle, and Archive", () => {
+    const androidSymbolSource = NodeFS.readFileSync(
+      NodePath.join(THREADS_DIR, "../../components/ui/AppSymbol.android.tsx"),
+      "utf8",
+    );
+    for (const kind of ["mark_read", "settle", "archive"] as const) {
+      const symbol = resolveComposerRequeueOptionIcon(kind);
+      expect(symbol).toBeTruthy();
+      expect(androidSymbolSource).toMatch(
+        new RegExp(`(?:"${symbol.replace(/\./g, "\\.")}"|\\b${symbol.replace(/\./g, "\\.")})\\s*:`),
+      );
+    }
+
+    const requeueOptions = resolveComposerRequeueOptions({
+      isMailboxMode: true,
+      isDraft: false,
+      canOperateThread: true,
+      isSettled: false,
+      isArchived: false,
+    });
+    const requeueBoxes: ReadonlyArray<ComposerSendPopupOptionBox<ComposerRequeueOption>> =
+      requeueOptions.map((option, index) => ({
+        option,
+        rect: { x: 140, y: 548 + index * 52, width: 244, height: 48 },
+      }));
+    const onSelect = vi.fn();
+    const onQuickTap = vi.fn();
+    const onKeepOpen = vi.fn();
+    const onDismiss = vi.fn();
+    const session = createComposerSendGestureSession<ComposerRequeueOption>({
+      readAnchorSize: () => ({ width: 104, height: 44 }),
+      readOptionBoxes: () => requeueBoxes,
+      onOpen: vi.fn(),
+      onHoverChange: vi.fn(),
+      onSelect,
+      onKeepOpen,
+      onDismiss,
+      onQuickTap,
+    });
+
+    // Slide up slightly from Requeue -> Mark read (bottom row).
+    session.onBegin();
+    session.onStart({ x: 52, y: 22, absoluteX: 332, absoluteY: 762 });
+    session.onUpdate({ x: 52, y: -68, absoluteX: 332, absoluteY: 672 });
+    session.onEnd({ x: 52, y: -68, absoluteX: 332, absoluteY: 672 }, true);
+    expect(onSelect).toHaveBeenLastCalledWith({ id: "mark-read", kind: "mark_read" });
+
+    // Slide up to middle row -> Settle.
+    session.onBegin();
+    session.onStart({ x: 52, y: 22, absoluteX: 332, absoluteY: 762 });
+    session.onUpdate({ x: 52, y: -120, absoluteX: 332, absoluteY: 620 });
+    session.onEnd({ x: 52, y: -120, absoluteX: 332, absoluteY: 620 }, true);
+    expect(onSelect).toHaveBeenLastCalledWith({ id: "settle", kind: "settle" });
+
+    // Slide up to top row -> Archive (destructive).
+    session.onBegin();
+    session.onStart({ x: 52, y: 22, absoluteX: 332, absoluteY: 762 });
+    session.onUpdate({ x: 52, y: -172, absoluteX: 332, absoluteY: 568 });
+    session.onEnd({ x: 52, y: -172, absoluteX: 332, absoluteY: 568 }, true);
+    expect(onSelect).toHaveBeenLastCalledWith({
+      id: "archive",
+      kind: "archive",
+      destructive: true,
+    });
+
+    expect(onQuickTap).not.toHaveBeenCalled();
   });
 });
 

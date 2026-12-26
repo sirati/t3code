@@ -3181,6 +3181,7 @@
     " GB."
   ],
   "b4761d662bed1fc9": "Não é possível criar um fork a partir da última resposta.",
+  "2a8a775041a05483": "Marcar como lida",
   "19b0245b68244222": "Enviar e ficar",
   "106be1e8dc6f2be8": "Direcionar",
   "f79e35cb72c72980": "Enfileirar",
@@ -3728,6 +3729,10 @@
   "24d9cbd49d4a3685": "A conexão caiu antes de isto terminar.",
   "99176868269d7231": "Mais",
   "768276567a03861e": "Concluir",
+  "d49a2e7210b8429e": "Arquivar",
+  "c73be180f3bace8b": "Limpar não lida e ir para a próxima",
+  "1f0b08d6ac09f34b": "Mover para Concluídas e abrir a próxima",
+  "9d821019ba05628a": "Mover thread para Arquivados",
   "9d8419ae066f8832": "Reordenar",
   "a0e3354bdf2fe7d5": "Fixar",
   "08a29ac62ed7b44d": "Desafixar",

@@ -3187,6 +3187,7 @@
     " GB."
   ],
   "b4761d662bed1fc9": "No se puede bifurcar desde la última respuesta.",
+  "2a8a775041a05483": "Marcar como leído",
   "19b0245b68244222": "Enviar y permanecer",
   "106be1e8dc6f2be8": "Redirigir",
   "f79e35cb72c72980": "Poner en cola",
@@ -3722,6 +3723,10 @@
   "24d9cbd49d4a3685": "La conexión se cortó antes de que esto terminara.",
   "99176868269d7231": "Más",
   "768276567a03861e": "Resolver",
+  "d49a2e7210b8429e": "Archivar",
+  "c73be180f3bace8b": "Quitar no leído y pasar al siguiente",
+  "1f0b08d6ac09f34b": "Mover a Resueltos y abrir el siguiente",
+  "9d821019ba05628a": "Mover hilo a Archivados",
   "9d8419ae066f8832": "Reordenar",
   "a0e3354bdf2fe7d5": "Fijar",
   "08a29ac62ed7b44d": "Desfijar",

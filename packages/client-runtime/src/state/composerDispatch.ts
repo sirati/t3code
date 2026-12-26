@@ -7,6 +7,7 @@ import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import { msg, type Msg } from "gt-i18n";
 
 import { parseCodexFeedbackCommand } from "./threadFeedback.ts";
+import { threadWokeAt, type ThreadSnoozeShell } from "./threadSettled.ts";
 
 export const FORK_UNAVAILABLE = msg("Cannot fork from the last response.");
 
@@ -18,6 +19,94 @@ export type ActiveTurnComposerAction = Exclude<ComposerDispatchMode, "auto">;
 export type ComposerFollowUpBehavior = Extract<ActiveTurnComposerAction, "queue" | "steer">;
 
 export type ComposerSendOptionKind = "send_stay" | "steer" | "queue" | "steer_stay" | "queue_stay";
+
+export type ComposerRequeueOptionKind = "mark_read" | "settle" | "archive";
+
+export interface ComposerRequeueOption {
+  readonly id: string;
+  readonly kind: ComposerRequeueOptionKind;
+  readonly destructive?: boolean | undefined;
+}
+
+export interface ResolveComposerRequeueOptionsInput {
+  readonly isMailboxMode: boolean;
+  readonly isDraft: boolean;
+  readonly canOperateThread: boolean;
+  readonly isSettled: boolean;
+  readonly isArchived: boolean;
+  readonly canArchive?: boolean | undefined;
+  readonly canSettle?: boolean | undefined;
+}
+
+export type MailboxMarkReadShell = ThreadSnoozeShell & {
+  readonly updatedAt?: string | null | undefined;
+};
+
+/**
+ * Advances a mailbox mark-read watermark past any server-stamped completion or snooze wake
+ * so client/server clock skew never leaves the row unread.
+ */
+export function resolveMailboxMarkReadVisitedAt(
+  shell: MailboxMarkReadShell | null | undefined,
+  nowIso: string,
+): string {
+  const candidates = [
+    nowIso,
+    shell?.updatedAt,
+    shell?.latestRun?.completedAt,
+    shell ? threadWokeAt(shell, { now: nowIso }) : null,
+  ];
+  let visitedAt = nowIso;
+  let visitedAtMs = Date.parse(nowIso);
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const ms = Date.parse(candidate);
+    if (Number.isFinite(ms) && (!Number.isFinite(visitedAtMs) || ms > visitedAtMs)) {
+      visitedAt = candidate;
+      visitedAtMs = ms;
+    }
+  }
+  return visitedAt;
+}
+
+export const COMPOSER_REQUEUE_OPTION_LABEL: Record<ComposerRequeueOptionKind, string | Msg> = {
+  mark_read: msg("Mark read"),
+  settle: msg({ context: "verb, thread action" })`Settle`,
+  archive: msg({ context: "verb, thread action" })`Archive`,
+};
+
+export const COMPOSER_REQUEUE_OPTION_SUBTITLE: Record<ComposerRequeueOptionKind, string | Msg> = {
+  mark_read: msg("Clear unread and move to next"),
+  settle: msg("Move to Settled and open next"),
+  archive: msg("Move thread to Archive"),
+};
+
+/** Resolves Requeue popup options top-to-bottom (Mark read nearest the button, Archive at top). */
+export function resolveComposerRequeueOptions(
+  input: ResolveComposerRequeueOptionsInput,
+): ReadonlyArray<ComposerRequeueOption> {
+  if (!input.isMailboxMode || input.isDraft) return [];
+
+  const options: ComposerRequeueOption[] = [];
+  if (input.canOperateThread && !input.isArchived && input.canArchive !== false) {
+    options.push({
+      id: "archive",
+      kind: "archive",
+      destructive: true,
+    });
+  }
+  if (input.canOperateThread && !input.isSettled && input.canSettle !== false) {
+    options.push({
+      id: "settle",
+      kind: "settle",
+    });
+  }
+  options.push({
+    id: "mark-read",
+    kind: "mark_read",
+  });
+  return options;
+}
 
 export interface ComposerSendOption {
   readonly id: string;
@@ -191,8 +280,10 @@ export interface ComposerSendPopupRect {
   readonly height: number;
 }
 
-export interface ComposerSendPopupOptionBox {
-  readonly option: ComposerSendOption;
+export interface ComposerSendPopupOptionBox<
+  Option extends { readonly id: string } = ComposerSendOption,
+> {
+  readonly option: Option;
   readonly rect: ComposerSendPopupRect;
 }
 
@@ -203,8 +294,10 @@ export interface ComposerSendPopupFrame {
   readonly maxHeight: number;
 }
 
-export type ComposerSendPopupReleaseOutcome =
-  | { readonly action: "select"; readonly option: ComposerSendOption }
+export type ComposerSendPopupReleaseOutcome<
+  Option extends { readonly id: string } = ComposerSendOption,
+> =
+  | { readonly action: "select"; readonly option: Option }
   | { readonly action: "keep-open" }
   | { readonly action: "dismiss" };
 
@@ -288,22 +381,24 @@ export function computeComposerSendPopupFrame(input: {
 }
 
 /**
- * Hit-tests a live pointer coordinate against rendered Send popup option rows.
+ * Hit-tests a live pointer coordinate against rendered composer popup option rows.
  * Exact hits win; horizontal swipe slop catches slight thumb drift within a row's vertical band.
  */
-export function resolveComposerSendPopupHit(
+export function resolveComposerSendPopupHit<
+  Option extends { readonly id: string } = ComposerSendOption,
+>(
   point: ComposerSendPopupPoint | null,
-  boxes: ReadonlyArray<ComposerSendPopupOptionBox>,
+  boxes: ReadonlyArray<ComposerSendPopupOptionBox<Option>>,
   options?: {
     readonly horizontalSlop?: number;
     readonly verticalSlop?: number;
   },
-): ComposerSendOption | null {
+): Option | null {
   if (point === null || boxes.length === 0) return null;
   const horizontalSlop = options?.horizontalSlop ?? DEFAULT_HORIZONTAL_SLOP;
   const verticalSlop = options?.verticalSlop ?? DEFAULT_VERTICAL_SLOP;
 
-  let exactMatch: ComposerSendPopupOptionBox | null = null;
+  let exactMatch: ComposerSendPopupOptionBox<Option> | null = null;
   let exactDist = Number.POSITIVE_INFINITY;
   for (const box of boxes) {
     if (pointInsideRect(point, box.rect, 0, verticalSlop)) {
@@ -316,7 +411,7 @@ export function resolveComposerSendPopupHit(
   }
   if (exactMatch !== null) return exactMatch.option;
 
-  let slopMatch: ComposerSendPopupOptionBox | null = null;
+  let slopMatch: ComposerSendPopupOptionBox<Option> | null = null;
   let slopDist = Number.POSITIVE_INFINITY;
   for (const box of boxes) {
     if (pointInsideRect(point, box.rect, horizontalSlop, verticalSlop)) {
@@ -331,16 +426,18 @@ export function resolveComposerSendPopupHit(
 }
 
 /** Resolves long-press-and-slide release: over option selects, over anchor keeps open, else dismisses. */
-export function resolveComposerSendPopupReleaseOutcome(input: {
+export function resolveComposerSendPopupReleaseOutcome<
+  Option extends { readonly id: string } = ComposerSendOption,
+>(input: {
   readonly point: ComposerSendPopupPoint | null;
-  readonly hoveredOption: ComposerSendOption | null;
+  readonly hoveredOption: Option | null;
   readonly anchorRect: ComposerSendPopupRect;
-  readonly optionBoxes: ReadonlyArray<ComposerSendPopupOptionBox>;
+  readonly optionBoxes: ReadonlyArray<ComposerSendPopupOptionBox<Option>>;
   readonly cancelled: boolean;
   readonly anchorKeepOpenSlop?: number;
   readonly horizontalSlop?: number;
   readonly verticalSlop?: number;
-}): ComposerSendPopupReleaseOutcome {
+}): ComposerSendPopupReleaseOutcome<Option> {
   if (input.cancelled) return { action: "dismiss" };
 
   const hit =

@@ -1,7 +1,10 @@
 import {
+  COMPOSER_REQUEUE_OPTION_LABEL,
+  COMPOSER_REQUEUE_OPTION_SUBTITLE,
   COMPOSER_SEND_OPTION_LABEL,
   COMPOSER_SEND_OPTION_SUBTITLE,
   computeComposerSendPopupFrame,
+  type ComposerRequeueOption,
   type ComposerSendOption,
   type ComposerSendPopupOptionBox,
   type ComposerSendPopupPoint,
@@ -9,8 +12,8 @@ import {
   type ComposerSendRequest,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import * as Haptics from "expo-haptics";
-import { useGT, useMessages } from "gt-react-native";
-import { use, useEffect, useRef, useState } from "react";
+import { msg, useGT, useMessages } from "gt-react-native";
+import { use, useEffect, useRef, useState, type ComponentProps } from "react";
 import {
   Pressable,
   StyleSheet,
@@ -31,7 +34,7 @@ import Animated, {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { ComposerActionButton } from "../../components/ComposerToolbar";
-import { SymbolView } from "../../components/ui/AppSymbol";
+import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { OverlayPortal } from "../../components/ui/OverlayPortal";
 import { useHardwareBack } from "../../lib/backHandler";
@@ -44,6 +47,7 @@ import {
   createComposerSendGestureSession,
 } from "./composerSendPopupGesture";
 import {
+  resolveComposerRequeueOptionIcon,
   resolveComposerSendOptionIcon,
   type ComposerSendPresentation,
 } from "./composerSendPresentation";
@@ -51,6 +55,9 @@ import {
 const DESIRED_POPUP_WIDTH = 244;
 const POPUP_PADDING = 6;
 const POPUP_REVEAL_DURATION_MS = 140;
+
+const ARCHIVE_EVERYWHERE_LABEL = msg({ context: "verb, thread action" })`Archive everywhere`;
+const ARCHIVE_EVERYWHERE_SUBTITLE = msg("Move to Archive in all workspaces");
 
 interface LocalLayoutRect {
   readonly x: number;
@@ -65,6 +72,34 @@ interface PopupState {
   readonly keyboardWasVisible: boolean;
 }
 
+interface ComposerPopupRowPresentation {
+  readonly label: string;
+  readonly subtitle: string;
+  readonly icon: AppSymbolName;
+  readonly destructive?: boolean | undefined;
+  readonly pinned?: boolean | undefined;
+}
+
+interface ComposerLongPressOptionsButtonProps<Option extends { readonly id: string }> {
+  readonly testID?: string | undefined;
+  readonly size?: "regular" | "large" | undefined;
+  readonly label?: string | undefined;
+  readonly accessibilityLabel: string;
+  readonly accessibilityHint: string;
+  readonly icon: ComponentProps<typeof SymbolView>["name"];
+  readonly variant: "primary" | "secondary" | "danger";
+  readonly disabled: boolean;
+  readonly options: ReadonlyArray<Option>;
+  readonly popupTestID: string;
+  readonly backdropTestID: string;
+  readonly optionTestIDPrefix: string;
+  readonly popupAccessibilityLabel: string;
+  readonly backdropAccessibilityLabel: string;
+  readonly resolveRow: (option: Option) => ComposerPopupRowPresentation;
+  readonly onQuickTap: () => void;
+  readonly onSelectOption: (option: Option) => void;
+}
+
 export interface ComposerSendOptionsButtonProps {
   readonly size?: "regular" | "large";
   readonly accessibilityLabel: string;
@@ -75,31 +110,121 @@ export interface ComposerSendOptionsButtonProps {
 }
 
 export function ComposerSendOptionsButton(props: ComposerSendOptionsButtonProps) {
+  const gt = useGT();
+  const m = useMessages();
+  return (
+    <ComposerLongPressOptionsButton
+      size={props.size}
+      accessibilityLabel={props.accessibilityLabel}
+      accessibilityHint={gt`Hold for more send options`}
+      icon={props.presentation.icon}
+      variant="primary"
+      disabled={props.disabled}
+      options={props.options}
+      popupTestID="composer-send-options-popup"
+      backdropTestID="composer-send-options-backdrop"
+      optionTestIDPrefix="composer-send-option"
+      popupAccessibilityLabel={gt`Send options`}
+      backdropAccessibilityLabel={gt`Close send options`}
+      resolveRow={(option) => ({
+        label: m(COMPOSER_SEND_OPTION_LABEL[option.kind]),
+        subtitle: m(COMPOSER_SEND_OPTION_SUBTITLE[option.kind]),
+        icon: resolveComposerSendOptionIcon(option.kind),
+        pinned: option.stayInThread,
+      })}
+      onQuickTap={() => props.onSend()}
+      onSelectOption={(option) =>
+        props.onSend({
+          followUp: option.followUp,
+          stayInThread: option.stayInThread,
+        })
+      }
+    />
+  );
+}
+
+export interface ComposerRequeueOptionsButtonProps {
+  readonly testID?: string | undefined;
+  readonly size?: "regular" | "large";
+  readonly accessibilityLabel: string;
+  readonly label?: string | undefined;
+  readonly icon?: ComponentProps<typeof SymbolView>["name"];
+  readonly variant?: "primary" | "secondary" | "danger";
+  readonly disabled: boolean;
+  readonly options: ReadonlyArray<ComposerRequeueOption>;
+  readonly archiveEverywhere?: boolean | undefined;
+  readonly onRequeue: () => void;
+  readonly onSelectOption: (option: ComposerRequeueOption) => void;
+}
+
+export function ComposerRequeueOptionsButton(props: ComposerRequeueOptionsButtonProps) {
+  const gt = useGT();
+  const m = useMessages();
+  return (
+    <ComposerLongPressOptionsButton
+      testID={props.testID}
+      size={props.size}
+      label={props.label}
+      accessibilityLabel={props.accessibilityLabel}
+      accessibilityHint={gt`Hold for more mailbox options`}
+      icon={props.icon ?? "arrow.uturn.forward"}
+      variant={props.variant ?? "secondary"}
+      disabled={props.disabled}
+      options={props.options}
+      popupTestID="composer-requeue-options-popup"
+      backdropTestID="composer-requeue-options-backdrop"
+      optionTestIDPrefix="composer-requeue-option"
+      popupAccessibilityLabel={gt`Requeue options`}
+      backdropAccessibilityLabel={gt`Close requeue options`}
+      resolveRow={(option) => {
+        const archiveEverywhere = option.kind === "archive" && props.archiveEverywhere === true;
+        return {
+          label: archiveEverywhere
+            ? m(ARCHIVE_EVERYWHERE_LABEL)
+            : m(COMPOSER_REQUEUE_OPTION_LABEL[option.kind]),
+          subtitle: archiveEverywhere
+            ? m(ARCHIVE_EVERYWHERE_SUBTITLE)
+            : m(COMPOSER_REQUEUE_OPTION_SUBTITLE[option.kind]),
+          icon: resolveComposerRequeueOptionIcon(option.kind),
+          destructive: option.destructive === true,
+        };
+      }}
+      onQuickTap={props.onRequeue}
+      onSelectOption={props.onSelectOption}
+    />
+  );
+}
+
+function ComposerLongPressOptionsButton<Option extends { readonly id: string }>(
+  props: ComposerLongPressOptionsButtonProps<Option>,
+) {
   if (props.disabled || props.options.length === 0) {
     return (
       <ComposerActionButton
+        testID={props.testID}
         accessibilityLabel={props.accessibilityLabel}
+        label={props.label}
         size={props.size}
-        icon={props.presentation.icon}
-        variant="primary"
+        icon={props.icon}
+        variant={props.variant}
         disabled={props.disabled}
-        onPress={() => props.onSend()}
+        onPress={props.onQuickTap}
       />
     );
   }
-  return <EnabledComposerSendOptionsButton {...props} />;
+  return <EnabledComposerLongPressOptionsButton {...props} />;
 }
 
-function EnabledComposerSendOptionsButton(props: ComposerSendOptionsButtonProps) {
-  const gt = useGT();
-  const m = useMessages();
-  const { options, onSend } = props;
+function EnabledComposerLongPressOptionsButton<Option extends { readonly id: string }>(
+  props: ComposerLongPressOptionsButtonProps<Option>,
+) {
+  const { options, onQuickTap, onSelectOption, resolveRow } = props;
   const [popupState, setPopupState] = useState<PopupState | null>(null);
   const [hoveredOptionId, setHoveredOptionId] = useState<string | null>(null);
 
   const anchorViewRef = useRef<ViewInstance>(null);
   const anchorSizeRef = useRef({ width: 44, height: 44 });
-  const optionBoxesRef = useRef<ReadonlyArray<ComposerSendPopupOptionBox>>([]);
+  const optionBoxesRef = useRef<ReadonlyArray<ComposerSendPopupOptionBox<Option>>>([]);
 
   const keyboardVisible = useKeyboardState((state) => state.isVisible);
   const keyboardVisibleRef = useRef(keyboardVisible);
@@ -131,20 +256,18 @@ function EnabledComposerSendOptionsButton(props: ComposerSendOptionsButtonProps)
       });
     },
   );
-  const handleSessionHoverChange = useStableCallback((option: ComposerSendOption | null) => {
+  const handleSessionHoverChange = useStableCallback((option: Option | null) => {
     setHoveredOptionId(option?.id ?? null);
     if (option !== null) {
       void Haptics.selectionAsync().catch(() => undefined);
     }
   });
-  const handleSessionSelect = useStableCallback((option: ComposerSendOption) => {
+  const handleSessionSelect = useStableCallback((option: Option) => {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     optionBoxesRef.current = [];
     setHoveredOptionId(null);
     setPopupState(null);
-    onSend({
-      followUp: option.followUp,
-      stayInThread: option.stayInThread,
-    });
+    onSelectOption(option);
   });
   const handleSessionKeepOpen = useStableCallback(() => {
     setHoveredOptionId(null);
@@ -156,11 +279,11 @@ function EnabledComposerSendOptionsButton(props: ComposerSendOptionsButtonProps)
     setPopupState(null);
   });
   const handleSessionQuickTap = useStableCallback(() => {
-    onSend();
+    onQuickTap();
   });
 
   const [session] = useState(() =>
-    createComposerSendGestureSession({
+    createComposerSendGestureSession<Option>({
       readAnchorSize,
       readOptionBoxes,
       onOpen: handleSessionOpen,
@@ -195,7 +318,7 @@ function EnabledComposerSendOptionsButton(props: ComposerSendOptionsButtonProps)
   );
 
   const handleOptionBoxesChange = useStableCallback(
-    (boxes: ReadonlyArray<ComposerSendPopupOptionBox>) => {
+    (boxes: ReadonlyArray<ComposerSendPopupOptionBox<Option>>) => {
       optionBoxesRef.current = boxes;
       session.onOptionBoxesChanged();
     },
@@ -203,7 +326,7 @@ function EnabledComposerSendOptionsButton(props: ComposerSendOptionsButtonProps)
 
   const accessibilityActions = options.map((option) => ({
     name: option.id,
-    label: m(COMPOSER_SEND_OPTION_LABEL[option.kind]),
+    label: resolveRow(option).label,
   }));
 
   return (
@@ -220,16 +343,18 @@ function EnabledComposerSendOptionsButton(props: ComposerSendOptionsButtonProps)
           }}
         >
           <ComposerActionButton
+            testID={props.testID}
             accessibilityLabel={props.accessibilityLabel}
-            accessibilityHint={gt`Hold for more send options`}
+            accessibilityHint={props.accessibilityHint}
             accessibilityActions={accessibilityActions}
             onAccessibilityAction={({ nativeEvent }) => {
               const matched = options.find((option) => option.id === nativeEvent.actionName);
               if (matched) session.onSelectTap(matched);
             }}
+            label={props.label}
             size={props.size}
-            icon={props.presentation.icon}
-            variant="primary"
+            icon={props.icon}
+            variant={props.variant}
             disabled={props.disabled}
             onPress={session.onPress}
           />
@@ -237,10 +362,16 @@ function EnabledComposerSendOptionsButton(props: ComposerSendOptionsButtonProps)
       </GestureDetector>
       {popupState === null ? null : (
         <OverlayPortal>
-          <ComposerSendOptionsPopup
+          <ComposerLongPressOptionsPopup
             anchor={popupState.anchor}
             options={options}
             hoveredOptionId={hoveredOptionId}
+            popupTestID={props.popupTestID}
+            backdropTestID={props.backdropTestID}
+            optionTestIDPrefix={props.optionTestIDPrefix}
+            popupAccessibilityLabel={props.popupAccessibilityLabel}
+            backdropAccessibilityLabel={props.backdropAccessibilityLabel}
+            resolveRow={resolveRow}
             onOptionBoxesChange={handleOptionBoxesChange}
             onSelect={session.onSelectTap}
             onClose={session.onClose}
@@ -251,17 +382,34 @@ function EnabledComposerSendOptionsButton(props: ComposerSendOptionsButtonProps)
   );
 }
 
-function ComposerSendOptionsPopup(props: {
+function ComposerLongPressOptionsPopup<Option extends { readonly id: string }>(props: {
   readonly anchor: ComposerSendPopupRect;
-  readonly options: ReadonlyArray<ComposerSendOption>;
+  readonly options: ReadonlyArray<Option>;
   readonly hoveredOptionId: string | null;
-  readonly onOptionBoxesChange: (boxes: ReadonlyArray<ComposerSendPopupOptionBox>) => void;
-  readonly onSelect: (option: ComposerSendOption) => void;
+  readonly popupTestID: string;
+  readonly backdropTestID: string;
+  readonly optionTestIDPrefix: string;
+  readonly popupAccessibilityLabel: string;
+  readonly backdropAccessibilityLabel: string;
+  readonly resolveRow: (option: Option) => ComposerPopupRowPresentation;
+  readonly onOptionBoxesChange: (boxes: ReadonlyArray<ComposerSendPopupOptionBox<Option>>) => void;
+  readonly onSelect: (option: Option) => void;
   readonly onClose: () => void;
 }) {
-  const { anchor, options, hoveredOptionId, onOptionBoxesChange, onSelect, onClose } = props;
-  const gt = useGT();
-  const m = useMessages();
+  const {
+    anchor,
+    options,
+    hoveredOptionId,
+    popupTestID,
+    backdropTestID,
+    optionTestIDPrefix,
+    popupAccessibilityLabel,
+    backdropAccessibilityLabel,
+    resolveRow,
+    onOptionBoxesChange,
+    onSelect,
+    onClose,
+  } = props;
   const insets = useSafeAreaInsets();
   const window = useWindowDimensions();
   const windowHinge = use(WindowHingeContext);
@@ -295,38 +443,36 @@ function ComposerSendOptionsPopup(props: {
     transform: [{ translateY: (1 - reveal.value) * 8 }, { scale: 0.96 + reveal.value * 0.04 }],
   }));
 
-  const rebuildOptionBoxes = useStableCallback(
-    (currentOptions: ReadonlyArray<ComposerSendOption>) => {
-      const cardOrigin =
-        cardWindowOriginRef.current ??
-        (cardLocalLayoutRef.current === null
-          ? null
-          : {
-              x: overlayOriginRef.current.x + cardLocalLayoutRef.current.x,
-              y: overlayOriginRef.current.y + cardLocalLayoutRef.current.y,
-            });
-      if (cardOrigin === null) {
-        onOptionBoxesChange([]);
-        return;
-      }
+  const rebuildOptionBoxes = useStableCallback((currentOptions: ReadonlyArray<Option>) => {
+    const cardOrigin =
+      cardWindowOriginRef.current ??
+      (cardLocalLayoutRef.current === null
+        ? null
+        : {
+            x: overlayOriginRef.current.x + cardLocalLayoutRef.current.x,
+            y: overlayOriginRef.current.y + cardLocalLayoutRef.current.y,
+          });
+    if (cardOrigin === null) {
+      onOptionBoxesChange([]);
+      return;
+    }
 
-      const boxes: ComposerSendPopupOptionBox[] = [];
-      for (const option of currentOptions) {
-        const rowLayout = rowLayoutsRef.current.get(option.id);
-        if (rowLayout === undefined) continue;
-        boxes.push({
-          option,
-          rect: {
-            x: cardOrigin.x + rowLayout.x,
-            y: cardOrigin.y + rowLayout.y,
-            width: rowLayout.width,
-            height: rowLayout.height,
-          },
-        });
-      }
-      onOptionBoxesChange(boxes);
-    },
-  );
+    const boxes: ComposerSendPopupOptionBox<Option>[] = [];
+    for (const option of currentOptions) {
+      const rowLayout = rowLayoutsRef.current.get(option.id);
+      if (rowLayout === undefined) continue;
+      boxes.push({
+        option,
+        rect: {
+          x: cardOrigin.x + rowLayout.x,
+          y: cardOrigin.y + rowLayout.y,
+          width: rowLayout.width,
+          height: rowLayout.height,
+        },
+      });
+    }
+    onOptionBoxesChange(boxes);
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- rebuilds option hit targets if available options change while open
   useEffect(() => {
@@ -380,18 +526,18 @@ function ComposerSendOptionsPopup(props: {
       style={StyleSheet.absoluteFill}
     >
       <Pressable
-        testID="composer-send-options-backdrop"
+        testID={backdropTestID}
         accessibilityRole="button"
-        accessibilityLabel={gt`Close send options`}
+        accessibilityLabel={backdropAccessibilityLabel}
         onPress={onClose}
         style={StyleSheet.absoluteFill}
       />
       <View
         ref={cardRef}
         collapsable={false}
-        testID="composer-send-options-popup"
+        testID={popupTestID}
         accessibilityViewIsModal
-        accessibilityLabel={gt`Send options`}
+        accessibilityLabel={popupAccessibilityLabel}
         onLayout={handleCardLayout}
         style={{
           position: "absolute",
@@ -418,29 +564,41 @@ function ComposerSendOptionsPopup(props: {
         >
           {options.map((option) => {
             const hovered = hoveredOptionId === option.id;
-            const label = m(COMPOSER_SEND_OPTION_LABEL[option.kind]);
-            const subtitle = m(COMPOSER_SEND_OPTION_SUBTITLE[option.kind]);
+            const row = resolveRow(option);
+            const destructive = row.destructive === true;
             return (
               <Pressable
                 key={option.id}
-                testID={`composer-send-option-${option.id}`}
+                testID={`${optionTestIDPrefix}-${option.id}`}
                 accessibilityRole="button"
-                accessibilityLabel={label}
-                accessibilityHint={subtitle}
+                accessibilityLabel={row.label}
+                accessibilityHint={row.subtitle}
                 accessibilityState={{ selected: hovered }}
                 onLayout={(event) => handleRowLayout(option.id, event)}
                 onPress={() => onSelect(option)}
                 className={cn(
                   "min-h-11 flex-row items-center gap-2.5 rounded-xl px-2.5 py-2",
-                  hovered ? "bg-primary/15" : "bg-transparent active:bg-subtle",
+                  destructive
+                    ? hovered
+                      ? "bg-danger"
+                      : "bg-transparent active:bg-danger"
+                    : hovered
+                      ? "bg-primary/15"
+                      : "bg-transparent active:bg-subtle",
                 )}
               >
                 <View className="size-5 items-center justify-center">
                   <SymbolView
-                    name={resolveComposerSendOptionIcon(option.kind)}
+                    name={row.icon}
                     size={16}
                     weight="semibold"
-                    tintColorClassName={hovered ? "accent-primary" : "accent-foreground"}
+                    tintColorClassName={
+                      destructive
+                        ? "accent-danger-foreground"
+                        : hovered
+                          ? "accent-primary"
+                          : "accent-foreground"
+                    }
                     type="monochrome"
                   />
                 </View>
@@ -449,16 +607,20 @@ function ComposerSendOptionsPopup(props: {
                     numberOfLines={1}
                     className={cn(
                       "text-sm font-t3-medium",
-                      hovered ? "text-primary" : "text-foreground",
+                      destructive
+                        ? "text-danger-foreground"
+                        : hovered
+                          ? "text-primary"
+                          : "text-foreground",
                     )}
                   >
-                    {label}
+                    {row.label}
                   </Text>
                   <Text numberOfLines={1} className="text-xs text-foreground-muted">
-                    {subtitle}
+                    {row.subtitle}
                   </Text>
                 </View>
-                {option.stayInThread ? (
+                {row.pinned ? (
                   <SymbolView
                     name="pin"
                     size={13}

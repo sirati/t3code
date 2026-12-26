@@ -3170,6 +3170,7 @@
     " GB."
   ],
   "b4761d662bed1fc9": "Det går inte att forka från det senaste svaret.",
+  "2a8a775041a05483": "Markera som läst",
   "19b0245b68244222": "Skicka och stanna",
   "106be1e8dc6f2be8": "Styr om",
   "f79e35cb72c72980": "Köa",
@@ -3697,6 +3698,10 @@
   "24d9cbd49d4a3685": "Anslutningen bröts innan det här blev klart.",
   "99176868269d7231": "Mer",
   "768276567a03861e": "Markera som klar",
+  "d49a2e7210b8429e": "Arkivera",
+  "c73be180f3bace8b": "Rensa oläst och gå till nästa",
+  "1f0b08d6ac09f34b": "Flytta till Klara och öppna nästa",
+  "9d821019ba05628a": "Flytta tråden till Arkiv",
   "9d8419ae066f8832": "Ändra ordning",
   "a0e3354bdf2fe7d5": "Fäst",
   "08a29ac62ed7b44d": "Lossa",

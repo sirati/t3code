@@ -628,7 +628,6 @@ const make = Effect.gen(function* () {
     if (shell.activeRunId !== null && shell.pendingRuntimeRequest == null) {
       return yield* sendWithMode("steer").pipe(
         Effect.catchTags({
-          ThreadManagementNoSteerableRunError: () => sendWithMode("auto", ":auto"),
           OrchestratorSteerBlockedByQuestionError: () => sendWithMode("queue", ":queue"),
         }),
       );

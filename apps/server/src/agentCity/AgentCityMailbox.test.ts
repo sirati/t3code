@@ -2,19 +2,23 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
   type AgentCityError,
+  CommandId,
   ContextTransferId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  IsoDateTime,
   MailboxMessageId,
   MessageId,
   type ModelSelection,
   NodeId,
+  NonNegativeInt,
   type OrchestrationMessageContext,
   type OrchestrationV2Actor,
   type OrchestrationV2AppThread,
   type OrchestrationV2CreationSource,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
+  PostboxId,
   type PostboxThreadState,
   ProjectId,
   ProviderDriverKind,
@@ -25,6 +29,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -35,11 +40,18 @@ import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as SideChatCacheForkService from "../orchestration-v2/SideChatCacheForkService.ts";
 import * as ThreadForkService from "../orchestration-v2/ThreadForkService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import {
   CliproxyAccountPinStore,
   makeCliproxyAccountPinStore,
@@ -1720,6 +1732,298 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
           });
           expect(allMessages).toHaveLength(1);
         }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "t3_mailbox_triage forward/trim with steer: true and onSteerFallback succeed against real ThreadManagementService when the main thread is idle",
+    () =>
+      Effect.gen(function* () {
+        const brokerScope = yield* Scope.make();
+        const sharedBroker = makeMailboxInboxBroker(brokerScope);
+        const projectId = ProjectId.make("project:postbox-idle-steer");
+        const mainThread = ThreadId.make("thread:main-idle-steer");
+        const baseThread = ThreadId.make("postbox-base:main-idle-steer");
+        const postboxId = PostboxId.make("postbox:main-idle-steer");
+        const codexId = ProviderInstanceId.make("codex");
+        const driver = ProviderDriverKind.make("codex");
+        const modelSelection: ModelSelection = { instanceId: codexId, model: "gpt-5.4" };
+        const stubAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+          instanceId: codexId,
+          driver,
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: () => Effect.die("unused"),
+        };
+
+        const dbLayer = SqlitePersistence.layerMemory;
+        const settingsLayer = ServerSettings.layerTest();
+        const coreLayer = ProviderReplayHarness.layerWithRegistry(
+          { name: "agent-city-idle-steer" },
+          ProviderAdapterRegistry.layerFromAdapters([stubAdapter]),
+          { databaseLayer: dbLayer, runEffectWorker: false },
+        );
+        const receiptsLayer = CommandReceiptStore.layer.pipe(Layer.provide(dbLayer));
+        const realThreadsLayer = Layer.fresh(ThreadManagement.layerWithLegacyImporter).pipe(
+          Layer.provide(Layer.mergeAll(coreLayer, receiptsLayer, settingsLayer)),
+        );
+        const storeLayer = AgentCityStore.layer.pipe(
+          Layer.provide(NodeSqliteClient.layer({ filename: ":memory:" })),
+        );
+        const providerRegistryLayer = ProviderRegistryMock.layer([
+          makeProvider({
+            instanceId: "codex",
+            driver: "codex",
+            models: [{ slug: "gpt-5.4", name: "GPT 5.4" }],
+          }),
+        ]);
+        const projectServiceLayer = Layer.succeed(ProjectService.ProjectService, {
+          getById: () => Effect.succeedNone,
+        } as unknown as ProjectService.ProjectService["Service"]);
+        const threadLaunchLayer = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+          launch: () => Effect.die("unused"),
+        } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
+        const depsLayer = Layer.mergeAll(
+          coreLayer,
+          realThreadsLayer,
+          storeLayer,
+          settingsLayer,
+          threadLaunchLayer,
+          projectServiceLayer,
+          providerRegistryLayer,
+          Layer.succeed(CliproxyAccountPinStore, makeCliproxyAccountPinStore()),
+          Layer.succeed(MailboxInboxConfigOverride, { sharedBroker }),
+          NodeCrypto.layer,
+        );
+        const compactLayer = ThreadCompactService.layer.pipe(Layer.provideMerge(depsLayer));
+        const agentCityLayer = AgentCityService.layer.pipe(Layer.provideMerge(compactLayer));
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const store = yield* AgentCityStore.AgentCityStore;
+          const svc = yield* AgentCityService.AgentCityService;
+          const nowIso = IsoDateTime.make("2026-07-24T09:10:00.000Z");
+
+          // Create an IDLE main thread (zero runs).
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:main-idle"),
+            threadId: mainThread,
+            projectId,
+            title: "optim",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* store.upsertMailbox({
+            postboxId,
+            ownerThreadId: mainThread,
+            baseThreadId: baseThread,
+            cityId: null,
+            harness: null,
+            modelSelection,
+            fallbackChain: [],
+            activeFallbackIndex: NonNegativeInt.make(0),
+            baseForkRunId: null,
+            additionalInstructions: [],
+            enabled: true,
+            now: nowIso,
+          });
+
+          const forwardMsgId = MailboxMessageId.make("mbx-idle-forward");
+          yield* store.insertMailboxMessage({
+            id: forwardMsgId,
+            postboxId,
+            cityId: null,
+            fromThreadId: null,
+            externalSource: "monitor",
+            toThreadId: mainThread,
+            subject: "Alert",
+            rawBody: "GPU node lost heartbeat.",
+            attemptedSteer: true,
+            createdAt: nowIso,
+          });
+
+          // 1. forward with steer: true on an idle main thread starts a new run instead of failing!
+          const forwardRes = yield* svc.executeMailboxTriageAction({
+            callerThreadId: baseThread,
+            messageId: forwardMsgId,
+            action: "forward",
+            compactSummary: "Compute node lost heartbeat and needs immediate check.",
+            steer: true,
+          });
+          expect(forwardRes.delivered).toBe(true);
+          expect(forwardRes.deliveryMethod).toBe("direct_steer");
+          expect(forwardRes.steered).toBe(true);
+          expect(forwardRes.deliveredRunId).not.toBeNull();
+
+          const afterForward = yield* orchestrator.getThreadProjection(mainThread);
+          const startedRun = afterForward.runs.find((r) => r.id === forwardRes.deliveredRunId);
+          expect(startedRun?.status).toBe("starting");
+
+          // 2. trim with steer: true on an idle thread also starts a fresh turn cleanly.
+          const trimThread = ThreadId.make("thread:main-idle-trim");
+          const trimBaseThread = ThreadId.make("postbox-base:main-idle-trim");
+          const trimPostboxId = PostboxId.make("postbox:main-idle-trim");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:main-idle-trim"),
+            threadId: trimThread,
+            projectId,
+            title: "optim-trim",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* store.upsertMailbox({
+            postboxId: trimPostboxId,
+            ownerThreadId: trimThread,
+            baseThreadId: trimBaseThread,
+            cityId: null,
+            harness: null,
+            modelSelection,
+            fallbackChain: [],
+            activeFallbackIndex: NonNegativeInt.make(0),
+            baseForkRunId: null,
+            additionalInstructions: [],
+            enabled: true,
+            now: nowIso,
+          });
+          const trimMsgId = MailboxMessageId.make("mbx-idle-trim");
+          yield* store.insertMailboxMessage({
+            id: trimMsgId,
+            postboxId: trimPostboxId,
+            cityId: null,
+            fromThreadId: null,
+            externalSource: "monitor",
+            toThreadId: trimThread,
+            subject: "Digest",
+            rawBody: "Verbose log payload with critical disk failure at the end.",
+            attemptedSteer: true,
+            createdAt: nowIso,
+          });
+          const trimRes = yield* svc.executeMailboxTriageAction({
+            callerThreadId: trimBaseThread,
+            messageId: trimMsgId,
+            action: "trim",
+            compactSummary: "Disk failure reported and requires immediate check.",
+            trimmedSummary: "Critical disk failure reported on storage node.",
+            steer: true,
+          });
+          expect(trimRes.delivered).toBe(true);
+          expect(trimRes.deliveryMethod).toBe("direct_steer");
+          expect(trimRes.steered).toBe(true);
+          expect(trimRes.deliveredRunId).not.toBeNull();
+          const afterTrim = yield* orchestrator.getThreadProjection(trimThread);
+          expect(afterTrim.runs.find((r) => r.id === trimRes.deliveredRunId)?.status).toBe(
+            "starting",
+          );
+
+          // 3. onSteerFallback after 60s unacked async inbox delivery starts an idle main thread cleanly!
+          const fallbackThread = ThreadId.make("thread:main-idle-fallback");
+          const fallbackBaseThread = ThreadId.make("postbox-base:main-idle-fallback");
+          const fallbackPostboxId = PostboxId.make("postbox:main-idle-fallback");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:main-idle-fallback"),
+            threadId: fallbackThread,
+            projectId,
+            title: "optim-fallback",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* store.upsertMailbox({
+            postboxId: fallbackPostboxId,
+            ownerThreadId: fallbackThread,
+            baseThreadId: fallbackBaseThread,
+            cityId: null,
+            harness: null,
+            modelSelection,
+            fallbackChain: [],
+            activeFallbackIndex: NonNegativeInt.make(0),
+            baseForkRunId: null,
+            additionalInstructions: [],
+            enabled: true,
+            now: nowIso,
+          });
+
+          // Establish a poller lease without pulling the second message so it triggers onSteerFallback at 60s.
+          const primeFiber = yield* Effect.forkChild(
+            sharedBroker.receive({ threadId: fallbackThread, waitMs: 30_000 }),
+          );
+          yield* Effect.yieldNow;
+          const primeMsgId = MailboxMessageId.make("mbx-idle-prime");
+          yield* store.insertMailboxMessage({
+            id: primeMsgId,
+            postboxId: fallbackPostboxId,
+            cityId: null,
+            fromThreadId: null,
+            externalSource: "pager",
+            toThreadId: fallbackThread,
+            subject: null,
+            rawBody: "Prime listener",
+            attemptedSteer: true,
+            createdAt: nowIso,
+          });
+          yield* svc.executeMailboxTriageAction({
+            callerThreadId: fallbackBaseThread,
+            messageId: primeMsgId,
+            action: "forward",
+            compactSummary: "Prime inbox listener lease.",
+            steer: true,
+          });
+          yield* Fiber.join(primeFiber);
+
+          const fallbackMsgId = MailboxMessageId.make("mbx-idle-fallback");
+          yield* store.insertMailboxMessage({
+            id: fallbackMsgId,
+            postboxId: fallbackPostboxId,
+            cityId: null,
+            fromThreadId: null,
+            externalSource: "pager",
+            toThreadId: fallbackThread,
+            subject: null,
+            rawBody: "Unhandled urgent alert while main thread is idle.",
+            attemptedSteer: true,
+            createdAt: nowIso,
+          });
+          const fallbackQueued = yield* svc.executeMailboxTriageAction({
+            callerThreadId: fallbackBaseThread,
+            messageId: fallbackMsgId,
+            action: "forward",
+            compactSummary: "Urgent alert awaiting fallback delivery.",
+            steer: true,
+          });
+          expect(fallbackQueued.deliveryMethod).toBe("async_inbox");
+          expect((yield* orchestrator.getThreadProjection(fallbackThread)).runs).toHaveLength(0);
+
+          yield* TestClock.adjust(Duration.seconds(60));
+          yield* Effect.yieldNow;
+
+          const afterFallback = yield* orchestrator.getThreadProjection(fallbackThread);
+          expect(afterFallback.runs).toHaveLength(1);
+          expect(afterFallback.runs[0]?.status).toBe("starting");
+          const reloadedFallback = yield* svc.readMailboxMessage(fallbackMsgId);
+          expect(reloadedFallback?.deliveryMethod).toBe("steer_fallback");
+          expect(reloadedFallback?.steered).toBe(true);
+          expect(reloadedFallback?.deliveredRunId).toBe(afterFallback.runs[0]?.id);
+        }).pipe(
+          Effect.provide(agentCityLayer),
+          Effect.ensuring(Scope.close(brokerScope, { _tag: "Success", value: undefined } as never)),
+        );
       }),
   );
 });

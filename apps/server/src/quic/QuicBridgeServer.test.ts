@@ -10,12 +10,16 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import * as QuicBridgeServer from "./QuicBridgeServer.ts";
 
 const FAKE_FINGERPRINT = "a".repeat(64);
+const FAKE_WT_FINGERPRINT_1 = "b".repeat(64);
+const FAKE_WT_FINGERPRINT_2 = "c".repeat(64);
 
 function writeExecutable(filePath: string, content: string): void {
   NodeFS.writeFileSync(filePath, content, { mode: 0o755 });
@@ -159,6 +163,89 @@ setTimeout(() => process.exit(0), 5000);
             )
             .toBe('{"type":"detach"}');
         });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "advertises webTransportFingerprintSha256 and updates it live on webTransportCertRotated events",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-quic-bridge-wt-rotate-" });
+        const binDir = NodePath.join(dir, "bin");
+        NodeFS.mkdirSync(binDir, { recursive: true });
+
+        const fakeBridge = NodePath.join(binDir, "t3-quic-bridge");
+        writeExecutable(
+          fakeBridge,
+          `#!${process.execPath}
+const ready = {
+  type: "serverReady",
+  listenAddr: "127.0.0.1:4774",
+  port: 4774,
+  fingerprintSha256: "${FAKE_FINGERPRINT}",
+  webTransportFingerprintSha256: "${FAKE_WT_FINGERPRINT_1}",
+  alpn: "t3-quic/2",
+  adaptiveRedundancy: true,
+  quicRpcStreams: true,
+  reattached: false,
+};
+process.stdout.write(JSON.stringify(ready) + "\\n");
+setTimeout(() => {
+  process.stdout.write(JSON.stringify({
+    type: "webTransportCertRotated",
+    webTransportFingerprintSha256: "${FAKE_WT_FINGERPRINT_2}",
+  }) + "\\n");
+}, 50);
+process.stdin.on("data", () => process.exit(0));
+setTimeout(() => process.exit(0), 5000);
+`,
+        );
+
+        const scope = yield* Scope.make("sequential");
+        const layer = QuicBridgeServer.layer.pipe(
+          Layer.provide(
+            ServerConfig.layerTest(dir, { prefix: "t3-quic-wt-cfg-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              Layer.succeed(HostProcess.Platform, "darwin"),
+              Layer.succeed(HostProcess.Environment, {
+                PATH: binDir,
+                T3CODE_QUIC_BRIDGE_PATH: fakeBridge,
+                T3CODE_QUIC_HOST: "127.0.0.1",
+                T3CODE_QUIC_PORT: "4774",
+              }),
+            ),
+          ),
+        );
+
+        const ctx = yield* Layer.buildWithScope(layer, scope);
+        const service = Context.get(ctx, QuicBridgeServer.QuicBridgeServer);
+        const initial = yield* service.getAdvertisedTransport;
+        assert.strictEqual(initial?.fingerprintSha256, FAKE_FINGERPRINT);
+        assert.strictEqual(initial?.webTransportFingerprintSha256, FAKE_WT_FINGERPRINT_1);
+
+        const rotated = yield* service.advertisedTransportChanges.pipe(
+          Stream.filter(
+            (current) => current?.webTransportFingerprintSha256 === FAKE_WT_FINGERPRINT_2,
+          ),
+          Stream.runHead,
+          Effect.timeout("5 seconds"),
+        );
+        assert.strictEqual(
+          Option.getOrUndefined(rotated)?.webTransportFingerprintSha256,
+          FAKE_WT_FINGERPRINT_2,
+        );
+        assert.strictEqual(
+          (yield* service.getAdvertisedTransport)?.webTransportFingerprintSha256,
+          FAKE_WT_FINGERPRINT_2,
+        );
+
+        yield* Scope.close(scope, Exit.void);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

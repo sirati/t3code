@@ -13,6 +13,7 @@ import {
   formatRate,
   formatRateAxis,
   isLegacyQuicSession,
+  isWebTransportQuicSession,
   matchTunnelsForEnvironment,
   type QuicHealthTone,
 } from "@t3tools/client-runtime/connection/quic-telemetry";
@@ -132,6 +133,7 @@ function buildTrafficClassRows(
   // A t3-quic/1 server (older bridge build) has no per-type routing, datagrams or bulk sidecar:
   // every loopback connection is spliced raw onto one QUIC stream and counted as control.
   const legacy = connected && isLegacyQuicSession(tunnel);
+  const webTransport = connected && isWebTransportQuicSession(tunnel);
   const disconnectedHealth = (): { label: string; tone: TypeHealthTone } =>
     onDirectFallback
       ? { label: gt`HTTPS fallback`, tone: "degraded" }
@@ -157,7 +159,11 @@ function buildTrafficClassRows(
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return disconnectedHealth();
     if (lossPct >= 15) return { label: gt`Lossy`, tone: "degraded" };
-    if (dup > 1 || lossPct >= 2) return { label: gt`Dup ${{ factor: dup }}x`, tone: "guarded" };
+    if (dup > 1 || lossPct >= 2) {
+      return webTransport
+        ? { label: gt`Lossy`, tone: "guarded" }
+        : { label: gt`Dup ${{ factor: dup }}x`, tone: "guarded" };
+    }
     return { label: gt`Healthy`, tone: "healthy" };
   };
 
@@ -169,6 +175,7 @@ function buildTrafficClassRows(
   const videoHealth = (): { label: string; tone: TypeHealthTone } => {
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return disconnectedHealth();
+    if (webTransport) return interactiveHealth();
     if (legacy) return { label: gt`No datagrams`, tone: "guarded" };
     if (videoTotal > 0 && videoDropPct >= 15) return { label: gt`Dropping`, tone: "degraded" };
     if (videoFec > 0 || (videoTotal > 0 && videoDropPct >= 3)) {
@@ -180,6 +187,7 @@ function buildTrafficClassRows(
   const bulkHealth = (): { label: string; tone: TypeHealthTone } => {
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return disconnectedHealth();
+    if (webTransport) return interactiveHealth();
     if (legacy) return { label: gt`No sidecar`, tone: "guarded" };
     if (!bulkReady) return { label: gt`Sidecar reconnecting`, tone: "guarded" };
     if (lossPct >= 20) return { label: gt`Heavy FEC`, tone: "degraded" };
@@ -216,9 +224,11 @@ function buildTrafficClassRows(
     {
       id: "control",
       name: gt`Control`,
-      delivery: legacy
-        ? gt`t3-quic/1 raw stream · adaptive ${{ factor: dup }}x dup`
-        : gt`t3-quic/2 stream P100 · adaptive ${{ factor: dup }}x dup`,
+      delivery: webTransport
+        ? gt`WebTransport h3 · isolated RPC streams`
+        : legacy
+          ? gt`t3-quic/1 raw stream · adaptive ${{ factor: dup }}x dup`
+          : gt`t3-quic/2 stream P100 · adaptive ${{ factor: dup }}x dup`,
       healthLabel: ctrlH.label,
       healthTone: ctrlH.tone,
       detail: tunnel
@@ -228,7 +238,11 @@ function buildTrafficClassRows(
     {
       id: "terminal",
       name: gt`Terminal`,
-      delivery: legacy ? legacyDelivery : gt`Dedicated /api/terminals/ws P85 · isolated from /ws`,
+      delivery: webTransport
+        ? gt`WebTransport h3 · priority stream`
+        : legacy
+          ? legacyDelivery
+          : gt`Dedicated /api/terminals/ws P85 · isolated from /ws`,
       healthLabel: routedH.label,
       healthTone: routedH.tone,
       detail: tunnel
@@ -238,7 +252,11 @@ function buildTrafficClassRows(
     {
       id: "realtime-audio",
       name: gt`Realtime Audio`,
-      delivery: legacy ? legacyDelivery : gt`QUIC stream P80 · adaptive ${{ factor: dup }}x dup`,
+      delivery: webTransport
+        ? gt`WebTransport h3 · priority stream`
+        : legacy
+          ? legacyDelivery
+          : gt`QUIC stream P80 · adaptive ${{ factor: dup }}x dup`,
       healthLabel: routedH.label,
       healthTone: routedH.tone,
       detail: tunnel
@@ -248,9 +266,11 @@ function buildTrafficClassRows(
     {
       id: "realtime-media",
       name: gt`Realtime Video`,
-      delivery: legacy
-        ? legacyDelivery
-        : gt`Unreliable QUIC DATAGRAMs · 25% XOR FEC · stale-frame drop`,
+      delivery: webTransport
+        ? gt`WebTransport h3 · priority stream`
+        : legacy
+          ? legacyDelivery
+          : gt`Unreliable QUIC DATAGRAMs · 25% XOR FEC · stale-frame drop`,
       healthLabel: vidH.label,
       healthTone: vidH.tone,
       detail: tunnel
@@ -262,7 +282,11 @@ function buildTrafficClassRows(
     {
       id: "preview-tunnel",
       name: gt`Preview Tunnel`,
-      delivery: legacy ? legacyDelivery : gt`QUIC stream P25 · ordered local dev TCP`,
+      delivery: webTransport
+        ? gt`WebTransport h3 · priority stream`
+        : legacy
+          ? legacyDelivery
+          : gt`QUIC stream P25 · ordered local dev TCP`,
       healthLabel: routedH.label,
       healthTone: routedH.tone,
       detail: tunnel
@@ -272,8 +296,9 @@ function buildTrafficClassRows(
     {
       id: "bulk-snapshot",
       name: gt`Bulk Snapshot`,
-      delivery:
-        !tunnel || (bulkReady && !legacy)
+      delivery: webTransport
+        ? gt`WebTransport h3 · HTTP stream`
+        : !tunnel || (bulkReady && !legacy)
           ? gt`t3-quic-bulk/1 P0 express · Zstd · GF(2^8) MDS FEC`
           : bulkFallbackDelivery,
       healthLabel: blkH.label,
@@ -285,8 +310,9 @@ function buildTrafficClassRows(
     {
       id: "bulk-file",
       name: gt`Bulk File`,
-      delivery:
-        !tunnel || (bulkReady && !legacy)
+      delivery: webTransport
+        ? gt`WebTransport h3 · HTTP stream`
+        : !tunnel || (bulkReady && !legacy)
           ? gt`t3-quic-bulk/1 P1/P2 · direct-to-disk · MIME Zstd/raw`
           : bulkFallbackDelivery,
       healthLabel: blkH.label,
@@ -874,6 +900,7 @@ function TunnelTelemetryCard({
   const samples1h = tunnel.history1h ?? [];
   const samples5m = tunnel.history5m ?? [];
   const legacy = tunnel.connected && isLegacyQuicSession(tunnel);
+  const webTransport = isWebTransportQuicSession(tunnel);
   const alpnLabel = tunnel.negotiatedAlpn ?? "t3-quic/2";
 
   // Until the tunnel has more history than the fast graph can hold, the 1 h graph would only
@@ -905,15 +932,17 @@ function TunnelTelemetryCard({
           </span>
         </div>
         <div className="font-mono text-2xs text-muted-foreground">
-          {gt`${{ factor: tunnel.redundancyFactor }}x | RTT ${{
-            rtt: tunnel.rttMs.toFixed(1),
-          }} ms | loss ${{ loss: lossPct.toFixed(1) }}% | dup ${{
-            sent: tunnel.duplicatesSent,
-          }}/${{ dropped: tunnel.duplicatesDroppedRx }} | mig ${{
-            migrations: tunnel.migrations,
-          }} | ↓${{ down: formatBytes(tunnel.bytesDown ?? 0) }} ↑${{
-            up: formatBytes(tunnel.bytesUp ?? 0),
-          }}`}
+          {webTransport
+            ? gt`RTT ${{ rtt: tunnel.rttMs.toFixed(1) }} ms | loss ${{ loss: lossPct.toFixed(1) }}% | mig ${{ migrations: tunnel.migrations }} | ↓${{ down: formatBytes(tunnel.bytesDown ?? 0) }} ↑${{ up: formatBytes(tunnel.bytesUp ?? 0) }}`
+            : gt`${{ factor: tunnel.redundancyFactor }}x | RTT ${{
+                rtt: tunnel.rttMs.toFixed(1),
+              }} ms | loss ${{ loss: lossPct.toFixed(1) }}% | dup ${{
+                sent: tunnel.duplicatesSent,
+              }}/${{ dropped: tunnel.duplicatesDroppedRx }} | mig ${{
+                migrations: tunnel.migrations,
+              }} | ↓${{ down: formatBytes(tunnel.bytesDown ?? 0) }} ↑${{
+                up: formatBytes(tunnel.bytesUp ?? 0),
+              }}`}
           {(tunnel.zeroRttAttempts ?? 0) > 0
             ? ` | ${gt`0-RTT ${{ accepted: tunnel.zeroRttAccepted ?? 0 }}/${{
                 attempts: tunnel.zeroRttAttempts ?? 0,
@@ -996,14 +1025,20 @@ export function QuicConnectionTelemetry({
     off: gt`Off (plain QUIC)`,
   };
 
+  const showRedundancySelector =
+    onChangeRedundancyMode !== undefined && redundancyMode !== undefined;
   const controlsBar =
-    onChangeRedundancyMode || onMigratePath ? (
+    showRedundancySelector || onMigratePath ? (
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-2xs text-muted-foreground">
-          <T>Packet duplication mode</T>
-        </span>
+        {showRedundancySelector ? (
+          <span className="text-2xs text-muted-foreground">
+            <T>Packet duplication mode</T>
+          </span>
+        ) : (
+          <span />
+        )}
         <div className="flex items-center gap-2">
-          {onChangeRedundancyMode && redundancyMode !== undefined ? (
+          {showRedundancySelector ? (
             <Select
               value={redundancyMode}
               onValueChange={(nextValue) => {

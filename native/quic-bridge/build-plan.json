@@ -1,28 +1,28 @@
 {
   "version": 2,
   "roots": [
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-mobile#0.2.0",
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-node#0.2.0",
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-server#0.2.0"
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-mobile#0.2.0",
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-node#0.2.0",
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-server#0.2.0"
   ],
   "workspaceMembers": {
-    "t3-quic-core": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
-    "t3-quic-mobile": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-mobile#0.2.0",
-    "t3-quic-node": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-node#0.2.0",
-    "t3-quic-server": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-server#0.2.0"
+    "t3-quic-core": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
+    "t3-quic-mobile": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-mobile#0.2.0",
+    "t3-quic-node": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-node#0.2.0",
+    "t3-quic-server": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-server#0.2.0"
   },
-  "cargoLockHash": "43ab72fe9dbdc277efbb92f6d6c14203362f19b8ed690323f77318d1a7c73607",
-  "inputsHash": "edd85076bc36c817ab0942e7cb03569baa00024c4f15df657fefa6ded2f7dd39",
+  "cargoLockHash": "9d3525665d4db0d724d4e640fe2623e86b0de2c936a88ed55a231b03107d8314",
+  "inputsHash": "09fcb8fcf850d249bf55a063823412cccedd257ff01235bbd9ef4b210c3a6827",
   "manifestHashes": {
-    "Cargo.toml": "8b3a4a52a5a9c15ffab31abaa5335778f22043d4792aba162c4253da5a22f003",
-    "crates/t3-quic-core/Cargo.toml": "2508c0f72937a3b8cc3f55eb3dd192c71a25f330118ff1e094a50b50d4ec9e22",
+    "Cargo.toml": "067caab4942c73f007a07a9e8d3dca03584a7d1a9b836f5823ad928695ee20be",
+    "crates/t3-quic-core/Cargo.toml": "875f29dd91661584d318a905ad7970dc2667c0c8c22def58487f40b8c5cbe01d",
     "crates/t3-quic-mobile/Cargo.toml": "aab837ea20286fb734ea894178311a75943c3162e76970c26745eecec695b06c",
     "crates/t3-quic-node/Cargo.toml": "385674fdbca8df35caa0bf79bc5e03cb3b1849d55fc797e480349abbe4b6662a",
     "crates/t3-quic-server/Cargo.toml": "420c6e83b08588ab2419da9614ff2adf54b740a31681b2642b8fba7ab44fb469"
   },
   "crates": {
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0": {
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0": {
       "crateName": "t3-quic-core",
       "version": "0.2.0",
       "edition": "2024",
@@ -40,6 +40,10 @@
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.12.2",
           "externCrateName": "bytes"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#http@1.6.0",
+          "externCrateName": "http"
         },
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#oxbulk-core@0.1.1",
@@ -94,8 +98,24 @@
           "externCrateName": "tempfile"
         },
         {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#thiserror@2.0.21",
+          "externCrateName": "thiserror"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#time@0.3.55",
+          "externCrateName": "time"
+        },
+        {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#tokio@1.54.2",
           "externCrateName": "tokio"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#url@2.5.9",
+          "externCrateName": "url"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#web-transport-proto@0.2.8",
+          "externCrateName": "web_transport_proto"
         }
       ],
       "buildDependencies": [],
@@ -104,13 +124,11 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "license": "MIT"
     },
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-mobile#0.2.0": {
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-mobile#0.2.0": {
       "crateName": "t3-quic-mobile",
       "version": "0.2.0",
       "edition": "2024",
@@ -122,7 +140,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -150,7 +168,7 @@
       },
       "devDependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -169,14 +187,11 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "cdylib",
-        "staticlib"
-      ],
+      "libCrateTypes": ["cdylib", "staticlib"],
       "links": null,
       "license": "MIT"
     },
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-node#0.2.0": {
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-node#0.2.0": {
       "crateName": "t3-quic-node",
       "version": "0.2.0",
       "edition": "2024",
@@ -188,7 +203,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -230,7 +245,7 @@
       },
       "devDependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -253,13 +268,11 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "cdylib"
-      ],
+      "libCrateTypes": ["cdylib"],
       "links": null,
       "license": "MIT"
     },
-    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-server#0.2.0": {
+    "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-server#0.2.0": {
       "crateName": "t3-quic-server",
       "version": "0.2.0",
       "edition": "2024",
@@ -271,7 +284,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -309,7 +322,7 @@
       },
       "devDependencies": [
         {
-          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-b184e0de-69f1e67e94c29e5c/native/quic-bridge/crates/t3-quic-core#0.2.0",
+          "packageId": "path+file:///home/sirati/.t3/worktrees/t3-code/t3-ace43e22-ef66e179b76d4911/native/quic-bridge/crates/t3-quic-core#0.2.0",
           "externCrateName": "t3_quic_core"
         },
         {
@@ -340,11 +353,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "getrandom",
-        "rand_core"
-      ],
+      "features": ["alloc", "getrandom", "rand_core"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#crypto-common@0.1.7",
@@ -361,13 +370,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Traits for Authenticated Encryption with Associated Data (AEAD) algorithms, such as AES-GCM as ChaCha20Poly1305, which provide a high-level API ",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/traits"
@@ -380,9 +385,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "zeroize"
-      ],
+      "features": ["zeroize"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#zeroize@1.9.2",
@@ -395,13 +398,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "bluss"
-      ],
+      "authors": ["bluss"],
       "description": "A vector with fixed capacity, backed by an array (it can be stored on the stack too). Implements fixed capacity ArrayVec and ArrayString.",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/bluss/arrayvec"
@@ -414,10 +413,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "aws-lc-sys",
-        "prebuilt-nasm"
-      ],
+      "features": ["aws-lc-sys", "prebuilt-nasm"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#aws-lc-sys@0.48.0",
@@ -434,13 +430,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": "aws_lc_rs_1_20_0_sys",
-      "authors": [
-        "AWS-LibCrypto"
-      ],
+      "authors": ["AWS-LibCrypto"],
       "description": "aws-lc-rs is a cryptographic library using AWS-LC for its cryptographic operations. This library strives to be API-compatible with the popular Rust library named ring.",
       "homepage": "https://github.com/aws/aws-lc-rs",
       "license": "ISC AND (Apache-2.0 OR ISC)",
@@ -454,9 +446,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "prebuilt-nasm"
-      ],
+      "features": ["prebuilt-nasm"],
       "dependencies": [],
       "buildDependencies": [
         {
@@ -481,13 +471,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": "aws_lc_0_48_0",
-      "authors": [
-        "AWS-LC"
-      ],
+      "authors": ["AWS-LC"],
       "description": "AWS-LC is a general-purpose cryptographic library maintained by the AWS Cryptography team for AWS and their customers. It іs based on code from the Google BoringSSL project and the OpenSSL project.",
       "license": "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)",
       "repository": "https://github.com/aws/aws-lc-rs"
@@ -500,9 +486,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "std"
-      ],
+      "features": ["std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -510,13 +494,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rust Project Developers"
-      ],
+      "authors": ["The Rust Project Developers"],
       "description": "A macro to generate structures which behave like bitflags. ",
       "homepage": "https://github.com/bitflags/bitflags",
       "license": "MIT OR Apache-2.0",
@@ -530,11 +510,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std",
-        "zeroize"
-      ],
+      "features": ["default", "std", "zeroize"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#arrayvec@0.7.9",
@@ -568,14 +544,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Jack O'Connor <oconnor663@gmail.com>",
-        "Samuel Neves"
-      ],
+      "authors": ["Jack O'Connor <oconnor663@gmail.com>", "Samuel Neves"],
       "description": "the BLAKE3 hash function",
       "license": "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception",
       "repository": "https://github.com/BLAKE3-team/BLAKE3"
@@ -601,13 +572,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Buffer type for block processing of data",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/utils"
@@ -620,10 +587,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -631,14 +595,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Carl Lerche <me@carllerche.com>",
-        "Sean McArthur <sean@seanmonstar.com>"
-      ],
+      "authors": ["Carl Lerche <me@carllerche.com>", "Sean McArthur <sean@seanmonstar.com>"],
       "description": "Types and traits for working with bytes",
       "license": "MIT",
       "repository": "https://github.com/tokio-rs/bytes"
@@ -651,9 +610,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "parallel"
-      ],
+      "features": ["parallel"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#find-msvc-tools@0.1.18",
@@ -678,9 +635,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "A build-time dependency for Cargo build scripts to assist in invoking the native C compiler to compile native C code into a static archive to be linked into Rust code. ",
       "homepage": "https://github.com/rust-lang/cc-rs",
@@ -703,13 +658,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Eric Kidd <git@randomhacks.net>"
-      ],
+      "authors": ["Eric Kidd <git@randomhacks.net>"],
       "description": "Convert to and from CESU-8 encoding (similar to UTF-8)",
       "license": "Apache-2.0/MIT",
       "repository": "https://github.com/emk/cesu8-rs"
@@ -730,13 +681,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Alex Crichton <alex@alexcrichton.com>"
-      ],
+      "authors": ["Alex Crichton <alex@alexcrichton.com>"],
       "description": "A macro to ergonomically define an item depending on a large number of #[cfg] parameters. Structured like an if-else chain, the first matching branch is the item that gets emitted. ",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-lang/cfg-if"
@@ -757,13 +704,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Zicklag <zicklag@katharostech.com>"
-      ],
+      "authors": ["Zicklag <zicklag@katharostech.com>"],
       "description": "A tiny utility to help save you a lot of effort with long winded `#[cfg()]` checks.",
       "homepage": "https://github.com/katharostech/cfg_aliases",
       "license": "MIT",
@@ -777,9 +720,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "rng"
-      ],
+      "features": ["rng"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
@@ -800,13 +741,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "The ChaCha20 stream cipher (RFC 8439) implemented in pure Rust using traits from the RustCrypto `cipher` crate, with optional architecture-specific hardware acceleration (AVX2, SSE2). Additionally provides the ChaCha8, ChaCha12, XChaCha20, XChaCha12 and XChaCha8 stream ciphers, and also optional rand_core-compatible RNGs based on those ciphers. ",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/stream-ciphers"
@@ -819,9 +756,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "zeroize"
-      ],
+      "features": ["zeroize"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
@@ -842,13 +777,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "The ChaCha20 stream cipher (RFC 8439) implemented in pure Rust using traits from the RustCrypto `cipher` crate, with optional architecture-specific hardware acceleration (AVX2, SSE2). Additionally provides the ChaCha8, ChaCha12, XChaCha20, XChaCha12 and XChaCha8 stream ciphers, and also optional rand_core-compatible RNGs based on those ciphers. ",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/RustCrypto/stream-ciphers"
@@ -861,12 +792,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "default",
-        "getrandom",
-        "rand_core"
-      ],
+      "features": ["alloc", "default", "getrandom", "rand_core"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#aead@0.5.2",
@@ -895,13 +821,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Pure Rust implementation of the ChaCha20Poly1305 Authenticated Encryption with Additional Data Cipher (RFC 8439) with optional architecture-specific hardware acceleration. Also contains implementations of the XChaCha20Poly1305 extended nonce variant of ChaCha20Poly1305, and the reduced-round ChaCha8Poly1305 and ChaCha12Poly1305 lightweight variants. ",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305"
@@ -914,9 +836,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "zeroize"
-      ],
+      "features": ["zeroize"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#crypto-common@0.1.7",
@@ -937,13 +857,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Traits for describing block ciphers and stream ciphers",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/traits"
@@ -969,13 +885,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Alex Crichton <alex@alexcrichton.com>"
-      ],
+      "authors": ["Alex Crichton <alex@alexcrichton.com>"],
       "description": "A build dependency for running `cmake` to build a native library ",
       "homepage": "https://github.com/rust-lang/cmake-rs",
       "license": "MIT OR Apache-2.0",
@@ -989,12 +901,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "bytes",
-        "default",
-        "std"
-      ],
+      "features": ["alloc", "bytes", "default", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.12.2",
@@ -1011,13 +918,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Markus Westerlind <marwes91@gmail.com>"
-      ],
+      "authors": ["Markus Westerlind <marwes91@gmail.com>"],
       "description": "Fast parser combinators on arbitrary streams with zero-copy support.",
       "license": "MIT",
       "repository": "https://github.com/Marwes/combine"
@@ -1030,9 +933,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "std"
-      ],
+      "features": ["std"],
       "dependencies": [],
       "buildDependencies": [
         {
@@ -1045,13 +946,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Cesar Eduardo Barros <cesarb@cesarb.eti.br>"
-      ],
+      "authors": ["Cesar Eduardo Barros <cesarb@cesarb.eti.br>"],
       "description": "Compares two equal-sized byte strings in constant time.",
       "license": "CC0-1.0 OR MIT-0 OR Apache-2.0",
       "repository": "https://codeberg.org/cesarb/constant_time_eq"
@@ -1077,13 +974,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "rutrum <dave@rutrum.net>"
-      ],
+      "authors": ["rutrum <dave@rutrum.net>"],
       "description": "Convert strings into any case",
       "license": "MIT",
       "repository": "https://github.com/rutrum/convert-case"
@@ -1104,13 +997,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Lightweight runtime CPU feature detection for aarch64, loongarch64, and x86/x86_64 targets,  with no_std support and support for mobile targets including Android and iOS ",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/utils"
@@ -1131,13 +1020,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Lightweight runtime CPU feature detection for aarch64, loongarch64, and x86/x86_64 targets, with no_std support and support for mobile targets including Android and iOS ",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/utils"
@@ -1150,11 +1035,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "getrandom",
-        "rand_core",
-        "std"
-      ],
+      "features": ["getrandom", "rand_core", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#generic-array@0.14.7",
@@ -1175,13 +1056,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Common cryptographic traits",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/traits"
@@ -1202,13 +1079,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Matt Mastracci <matthew@mastracci.com>"
-      ],
+      "authors": ["Matt Mastracci <matthew@mastracci.com>"],
       "description": "Global, no_std-compatible constructors for all platforms that run before main (like C/C++ __attribute__((constructor)))",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/mmastrac/linktime"
@@ -1221,9 +1094,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default"
-      ],
+      "features": ["default"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -1231,13 +1102,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Jacob Pratt <jacob@jhpratt.dev>"
-      ],
+      "authors": ["Jacob Pratt <jacob@jhpratt.dev>"],
       "description": "Ranged integers",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/jhpratt/deranged"
@@ -1250,13 +1117,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "block-buffer",
-        "core-api",
-        "default",
-        "std"
-      ],
+      "features": ["alloc", "block-buffer", "core-api", "default", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#block-buffer@0.10.4",
@@ -1273,16 +1134,49 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Traits for cryptographic hash functions and message authentication codes",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/traits"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7": {
+      "crateName": "displaydoc",
+      "version": "0.2.7",
+      "edition": "2021",
+      "sha256": "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+          "externCrateName": "proc_macro2"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+          "externCrateName": "quote"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#syn@3.0.10",
+          "externCrateName": "syn"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": true,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["proc-macro"],
+      "links": null,
+      "authors": ["Jane Lusby <jlusby@yaah.dev>"],
+      "description": "A derive macro for implementing the display Trait via a doc comment and string interpolation ",
+      "homepage": "https://github.com/yaahc/displaydoc",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/yaahc/displaydoc"
     },
     "registry+https://github.com/rust-lang/crates.io-index#dunce@1.0.5": {
       "crateName": "dunce",
@@ -1300,13 +1194,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Kornel <kornel@geekhood.net>"
-      ],
+      "authors": ["Kornel <kornel@geekhood.net>"],
       "description": "Normalize Windows paths to the most compatible format, avoiding UNC where possible",
       "homepage": "https://lib.rs/crates/dunce",
       "license": "CC0-1.0 OR MIT-0 OR Apache-2.0",
@@ -1320,10 +1210,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.191",
@@ -1336,14 +1223,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Chris Wong <lambda.fairy@gmail.com>",
-        "Dan Gohman <dev@sunfishcode.online>"
-      ],
+      "authors": ["Chris Wong <lambda.fairy@gmail.com>", "Dan Gohman <dev@sunfishcode.online>"],
       "description": "Cross-platform interface to the `errno` variable.",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/lambda-fairy/rust-errno"
@@ -1381,13 +1263,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "tomtomwombat"
-      ],
+      "authors": ["tomtomwombat"],
       "description": "The fastest Bloom filter in Rust. No accuracy compromises. Full concurrency support and compatible with any hasher.",
       "homepage": "https://github.com/tomtomwombat/fastbloom/",
       "license": "MIT OR Apache-2.0",
@@ -1401,11 +1279,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "default",
-        "std"
-      ],
+      "features": ["alloc", "default", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -1413,13 +1287,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Stjepan Glavina <stjepang@gmail.com>"
-      ],
+      "authors": ["Stjepan Glavina <stjepang@gmail.com>"],
       "description": "A simple and fast random number generator",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/smol-rs/fastrand"
@@ -1440,9 +1310,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Find windows-specific tools, read MSVC versions from the registry and from COM interfaces",
       "license": "MIT OR Apache-2.0",
@@ -1464,16 +1332,40 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Orson Peters <orsonpeters@gmail.com>"
-      ],
+      "authors": ["Orson Peters <orsonpeters@gmail.com>"],
       "description": "A fast, non-cryptographic, minimally DoS-resistant hashing algorithm.",
       "license": "Zlib",
       "repository": "https://github.com/orlp/foldhash"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#form_urlencoded@1.2.3": {
+      "crateName": "form_urlencoded",
+      "version": "1.2.3",
+      "edition": "2018",
+      "sha256": "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["alloc", "std"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#percent-encoding@2.3.2",
+          "externCrateName": "percent_encoding"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The rust-url developers"],
+      "description": "Parser and serializer for the application/x-www-form-urlencoded syntax, as used by HTML forms.",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/servo/rust-url"
     },
     "registry+https://github.com/rust-lang/crates.io-index#futures-channel@0.3.34": {
       "crateName": "futures-channel",
@@ -1483,12 +1375,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "futures-sink",
-        "sink",
-        "std"
-      ],
+      "features": ["alloc", "futures-sink", "sink", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#futures-core@0.3.34",
@@ -1505,9 +1392,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Channels for asynchronous communication using futures-rs. ",
       "homepage": "https://rust-lang.github.io/futures-rs",
@@ -1522,10 +1407,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "std"
-      ],
+      "features": ["alloc", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -1533,9 +1415,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "The core traits and types in for the `futures` library. ",
       "homepage": "https://rust-lang.github.io/futures-rs",
@@ -1550,9 +1430,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "std"
-      ],
+      "features": ["std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#futures-core@0.3.34",
@@ -1573,9 +1451,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Executors for asynchronous tasks based on the futures-rs library. ",
       "homepage": "https://rust-lang.github.io/futures-rs",
@@ -1590,9 +1466,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "std"
-      ],
+      "features": ["std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -1600,9 +1474,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "The `AsyncRead`, `AsyncWrite`, `AsyncSeek`, and `AsyncBufRead` traits for the futures-rs library. ",
       "homepage": "https://rust-lang.github.io/futures-rs",
@@ -1638,9 +1510,7 @@
       "procMacro": true,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "proc-macro"
-      ],
+      "libCrateTypes": ["proc-macro"],
       "links": null,
       "description": "The futures-rs procedural macro implementations. ",
       "homepage": "https://rust-lang.github.io/futures-rs",
@@ -1655,10 +1525,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "std"
-      ],
+      "features": ["alloc", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -1666,9 +1533,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "The asynchronous `Sink` trait for the futures-rs library. ",
       "homepage": "https://rust-lang.github.io/futures-rs",
@@ -1683,10 +1548,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "std"
-      ],
+      "features": ["alloc", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -1694,9 +1556,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Tools for working with tasks. ",
       "homepage": "https://rust-lang.github.io/futures-rs",
@@ -1770,9 +1630,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Common utilities and extension traits for the futures-rs library. ",
       "homepage": "https://rust-lang.github.io/futures-rs",
@@ -1787,14 +1645,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "async-await",
-        "default",
-        "executor",
-        "futures-executor",
-        "std"
-      ],
+      "features": ["alloc", "async-await", "default", "executor", "futures-executor", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#futures-channel@0.3.34",
@@ -1831,9 +1682,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "An implementation of futures and streams featuring zero allocations, composability, and iterator-like interfaces. ",
       "homepage": "https://rust-lang.github.io/futures-rs",
@@ -1848,9 +1697,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "more_lengths"
-      ],
+      "features": ["more_lengths"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#typenum@1.20.1",
@@ -1868,14 +1715,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Bartłomiej Kamiński <fizyk20@gmail.com>",
-        "Aaron Trent <novacrazy@gmail.com>"
-      ],
+      "authors": ["Bartłomiej Kamiński <fizyk20@gmail.com>", "Aaron Trent <novacrazy@gmail.com>"],
       "description": "Generic types implementing functionality of arrays",
       "license": "MIT",
       "repository": "https://github.com/fizyk20/generic-array.git"
@@ -1905,13 +1747,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rand Project Developers"
-      ],
+      "authors": ["The Rand Project Developers"],
       "description": "A small cross-platform library for retrieving random data from system source",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-random/getrandom"
@@ -1924,9 +1762,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "std"
-      ],
+      "features": ["std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
@@ -1943,13 +1779,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rand Project Developers"
-      ],
+      "authors": ["The Rand Project Developers"],
       "description": "A small cross-platform library for retrieving random data from system source",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-random/getrandom"
@@ -1962,10 +1794,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "std",
-        "sys_rng"
-      ],
+      "features": ["std", "sys_rng"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
@@ -1986,16 +1815,410 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rand Project Developers"
-      ],
+      "authors": ["The Rand Project Developers"],
       "description": "A small cross-platform library for retrieving random data from system source",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-random/getrandom"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#http@1.6.0": {
+      "crateName": "http",
+      "version": "1.6.0",
+      "edition": "2021",
+      "sha256": "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["default", "std"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.12.2",
+          "externCrateName": "bytes"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#itoa@1.0.19",
+          "externCrateName": "itoa"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": [
+        "Alex Crichton <alex@alexcrichton.com>",
+        "Carl Lerche <me@carllerche.com>",
+        "Sean McArthur <sean@seanmonstar.com>"
+      ],
+      "description": "A set of types for representing HTTP requests and responses. ",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/hyperium/http"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_collections@2.4.0": {
+      "crateName": "icu_collections",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#potential_utf@0.1.6",
+          "externCrateName": "potential_utf"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#utf8_iter@1.1.0",
+          "externCrateName": "utf8_iter"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#yoke@0.8.4",
+          "externCrateName": "yoke"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8",
+          "externCrateName": "zerofrom"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Collection of API for use in ICU libraries.",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_locale_core@2.4.0": {
+      "crateName": "icu_locale_core",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["zerovec"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#litemap@0.8.3",
+          "externCrateName": "litemap"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#tinystr@0.8.5",
+          "externCrateName": "tinystr"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#writeable@0.6.4",
+          "externCrateName": "writeable"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "API for managing Unicode Language and Locale Identifiers",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_normalizer@2.4.0": {
+      "crateName": "icu_normalizer",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["compiled_data"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_collections@2.4.0",
+          "externCrateName": "icu_collections"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_normalizer_data@2.4.0",
+          "externCrateName": "icu_normalizer_data"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_provider@2.4.0",
+          "externCrateName": "icu_provider"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#smallvec@1.16.7",
+          "externCrateName": "smallvec"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "API for normalizing text into Unicode Normalization Forms",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_normalizer_data@2.4.0": {
+      "crateName": "icu_normalizer_data",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Data for the icu_normalizer crate",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_properties@2.4.0": {
+      "crateName": "icu_properties",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["compiled_data"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_collections@2.4.0",
+          "externCrateName": "icu_collections"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_locale_core@2.4.0",
+          "externCrateName": "icu_locale_core"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_properties_data@2.4.0",
+          "externCrateName": "icu_properties_data"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_provider@2.4.0",
+          "externCrateName": "icu_provider"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerotrie@0.2.5",
+          "externCrateName": "zerotrie"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Definitions for Unicode properties",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_properties_data@2.4.0": {
+      "crateName": "icu_properties_data",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Data for the icu_properties crate",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#icu_provider@2.4.0": {
+      "crateName": "icu_provider",
+      "version": "2.4.0",
+      "edition": "2024",
+      "sha256": "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["baked"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_locale_core@2.4.0",
+          "externCrateName": "icu_locale_core"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#writeable@0.6.4",
+          "externCrateName": "writeable"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#yoke@0.8.4",
+          "externCrateName": "yoke"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8",
+          "externCrateName": "zerofrom"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerotrie@0.2.5",
+          "externCrateName": "zerotrie"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Trait and struct definitions for the ICU data provider",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#idna@1.1.0": {
+      "crateName": "idna",
+      "version": "1.1.0",
+      "edition": "2018",
+      "sha256": "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["alloc", "compiled_data", "std"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#idna_adapter@1.2.2",
+          "externCrateName": "idna_adapter"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#smallvec@1.16.7",
+          "externCrateName": "smallvec"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#utf8_iter@1.1.0",
+          "externCrateName": "utf8_iter"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The rust-url developers"],
+      "description": "IDNA (Internationalizing Domain Names in Applications) and Punycode.",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/servo/rust-url/"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#idna_adapter@1.2.2": {
+      "crateName": "idna_adapter",
+      "version": "1.2.2",
+      "edition": "2024",
+      "sha256": "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["compiled_data"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_normalizer@2.4.0",
+          "externCrateName": "icu_normalizer"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#icu_properties@2.4.0",
+          "externCrateName": "icu_properties"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The rust-url developers"],
+      "description": "Back end adapter for idna",
+      "homepage": "https://docs.rs/crate/idna_adapter/latest",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/hsivonen/idna_adapter"
     },
     "registry+https://github.com/rust-lang/crates.io-index#inout@0.1.4": {
       "crateName": "inout",
@@ -2018,13 +2241,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Custom reference types for code generic over in-place and buffer-to-buffer modes of operation.",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/utils"
@@ -2045,13 +2264,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "Fast integer primitive to string conversion",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/itoa"
@@ -2081,13 +2296,9 @@
       "procMacro": true,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "proc-macro"
-      ],
+      "libCrateTypes": ["proc-macro"],
       "links": null,
-      "authors": [
-        "Robert Bragg <robert@sixbynine.org>"
-      ],
+      "authors": ["Robert Bragg <robert@sixbynine.org>"],
       "description": "Macros for jni-sys crate",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/jni-rs/jni-sys"
@@ -2100,9 +2311,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default"
-      ],
+      "features": ["default"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#jni-sys@0.4.1",
@@ -2115,13 +2324,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Steven Fackler <sfackler@gmail.com>"
-      ],
+      "authors": ["Steven Fackler <sfackler@gmail.com>"],
       "description": "Rust definitions corresponding to jni.h",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/jni-rs/jni-sys"
@@ -2147,14 +2352,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Steven Fackler <sfackler@gmail.com>",
-        "Robert Bragg <robert@sixbynine.org>"
-      ],
+      "authors": ["Steven Fackler <sfackler@gmail.com>", "Robert Bragg <robert@sixbynine.org>"],
       "description": "Rust definitions corresponding to jni.h",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/jni-rs/jni-sys"
@@ -2167,9 +2367,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default"
-      ],
+      "features": ["default"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#cesu8@1.1.0",
@@ -2202,13 +2400,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Josh Chase <josh@prevoty.com>"
-      ],
+      "authors": ["Josh Chase <josh@prevoty.com>"],
       "description": "Rust bindings to the JNI",
       "license": "MIT/Apache-2.0",
       "repository": "https://github.com/jni-rs/jni-rs"
@@ -2234,13 +2428,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Alex Crichton <alex@alexcrichton.com>"
-      ],
+      "authors": ["Alex Crichton <alex@alexcrichton.com>"],
       "description": "An implementation of the GNU Make jobserver for Rust. ",
       "homepage": "https://github.com/rust-lang/jobserver-rs",
       "license": "MIT OR Apache-2.0",
@@ -2254,10 +2444,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -2265,9 +2452,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Raw FFI bindings to platform libraries like libc.",
       "license": "MIT OR Apache-2.0",
@@ -2281,10 +2466,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
@@ -2297,13 +2479,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Simonas Kazlauskas <libloading@kazlauskas.me>"
-      ],
+      "authors": ["Simonas Kazlauskas <libloading@kazlauskas.me>"],
       "description": "Bindings around the platform's dynamic library loading primitives with greatly improved memory safety.",
       "license": "ISC",
       "repository": "https://github.com/nagisa/rust_libloading/"
@@ -2316,10 +2494,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "arch",
-        "default"
-      ],
+      "features": ["arch", "default"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -2327,9 +2502,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "authors": [
         "Alex Crichton <alex@alexcrichton.com>",
@@ -2349,14 +2522,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "auxvec",
-        "elf",
-        "errno",
-        "general",
-        "ioctl",
-        "no_std"
-      ],
+      "features": ["auxvec", "elf", "errno", "general", "ioctl", "no_std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -2364,16 +2530,47 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Dan Gohman <dev@sunfishcode.online>"
-      ],
+      "authors": ["Dan Gohman <dev@sunfishcode.online>"],
       "description": "Generated bindings for Linux's userspace API",
       "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
       "repository": "https://github.com/sunfishcode/linux-raw-sys"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#litemap@0.8.3": {
+      "crateName": "litemap",
+      "version": "0.8.3",
+      "edition": "2021",
+      "sha256": "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "crateTests": [
+        {
+          "name": "serde",
+          "path": "tests/serde.rs",
+          "requiredFeatures": ["serde"]
+        },
+        {
+          "name": "store",
+          "path": "tests/store.rs",
+          "requiredFeatures": ["testing"]
+        }
+      ],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "A key-value Map implementation based on a flat, sorted Vec.",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35": {
       "crateName": "log",
@@ -2391,13 +2588,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rust Project Developers"
-      ],
+      "authors": ["The Rust Project Developers"],
       "description": "A lightweight logging facade for Rust ",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-lang/log"
@@ -2418,13 +2611,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Benjamin Saunders <ben.e.saunders@gmail.com>"
-      ],
+      "authors": ["Benjamin Saunders <ben.e.saunders@gmail.com>"],
       "description": "Pre-allocated storage with constant-time LRU tracking",
       "license": "MIT OR Apache-2.0 OR Zlib",
       "repository": "https://github.com/Ralith/lru-slab"
@@ -2437,11 +2626,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "default",
-        "std"
-      ],
+      "features": ["alloc", "default", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -2449,14 +2634,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Andrew Gallant <jamslam@gmail.com>",
-        "bluss"
-      ],
+      "authors": ["Andrew Gallant <jamslam@gmail.com>", "bluss"],
       "description": "Provides extremely fast (uses SIMD on x86_64, aarch64 and wasm32) routines for 1, 2 or 3 byte search and single substring search. ",
       "homepage": "https://github.com/BurntSushi/memchr",
       "license": "Unlicense OR MIT",
@@ -2470,11 +2650,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "net",
-        "os-ext",
-        "os-poll"
-      ],
+      "features": ["net", "os-ext", "os-poll"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.191",
@@ -2487,9 +2663,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "authors": [
         "Carl Lerche <me@carllerche.com>",
@@ -2509,9 +2683,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "wasi-heap-sync"
-      ],
+      "features": ["wasi-heap-sync"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -2519,13 +2691,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "LongYinan <lynweklm@gmail.com>"
-      ],
+      "authors": ["LongYinan <lynweklm@gmail.com>"],
       "description": "N-API build support",
       "license": "MIT",
       "repository": "https://github.com/napi-rs/napi-rs"
@@ -2538,11 +2706,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "semver",
-        "strict",
-        "type-def"
-      ],
+      "features": ["semver", "strict", "type-def"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#convert_case@0.12.0",
@@ -2571,9 +2735,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Codegen backend for napi procedural macro",
       "homepage": "https://napi.rs",
@@ -2588,11 +2750,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "strict",
-        "type-def"
-      ],
+      "features": ["default", "strict", "type-def"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#convert_case@0.12.0",
@@ -2625,14 +2783,9 @@
       "procMacro": true,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "proc-macro"
-      ],
+      "libCrateTypes": ["proc-macro"],
       "links": null,
-      "authors": [
-        "LongYinan <lynweklm@gmail.com>",
-        "Forehalo <forehalo@gmail.com>"
-      ],
+      "authors": ["LongYinan <lynweklm@gmail.com>", "Forehalo <forehalo@gmail.com>"],
       "description": "N-API procedural macros",
       "license": "MIT",
       "repository": "https://github.com/napi-rs/napi-rs"
@@ -2645,16 +2798,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "napi1",
-        "napi2",
-        "napi3",
-        "napi4",
-        "napi5",
-        "napi6",
-        "napi7",
-        "napi8"
-      ],
+      "features": ["napi1", "napi2", "napi3", "napi4", "napi5", "napi6", "napi7", "napi8"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#libloading@0.9.1",
@@ -2667,13 +2811,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "LongYinan <lynweklm@gmail.com>"
-      ],
+      "authors": ["LongYinan <lynweklm@gmail.com>"],
       "description": "NodeJS N-API raw binding",
       "license": "MIT",
       "repository": "https://github.com/napi-rs/napi-rs"
@@ -2755,14 +2895,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Nathan Sobo <nathan@github.com>",
-        "Yinan Long <lynweklm@gmail.com>"
-      ],
+      "authors": ["Nathan Sobo <nathan@github.com>", "Yinan Long <lynweklm@gmail.com>"],
       "description": "N-API bindings",
       "license": "MIT",
       "repository": "https://github.com/napi-rs/napi-rs"
@@ -2775,10 +2910,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -2786,13 +2918,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Parity Technologies <admin@parity.io>"
-      ],
+      "authors": ["Parity Technologies <admin@parity.io>"],
       "description": "An implementation of `std::hash::Hasher` which does not hash at all.",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/paritytech/nohash-hasher"
@@ -2813,13 +2941,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Jacob Pratt <jacob@jhpratt.dev>"
-      ],
+      "authors": ["Jacob Pratt <jacob@jhpratt.dev>"],
       "description": "`num_conv` is a crate to convert between integer types without using `as` casts. This provides better certainty when refactoring, makes the exact behavior of code more explicit, and allows using turbofish syntax. ",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/jhpratt/num-conv"
@@ -2832,11 +2956,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "race",
-        "std"
-      ],
+      "features": ["alloc", "race", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -2844,13 +2964,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Aleksey Kladov <aleksey.kladov@gmail.com>"
-      ],
+      "authors": ["Aleksey Kladov <aleksey.kladov@gmail.com>"],
       "description": "Single assignment cells and lazy values.",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/matklad/once_cell"
@@ -2871,13 +2987,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Macro for opaque Debug trait implementation",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/utils"
@@ -2890,10 +3002,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "zstd"
-      ],
+      "features": ["default", "zstd"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#blake3@1.8.9",
@@ -2918,14 +3027,35 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Pure sans-IO adaptive bulk file transfer state machine, BBRv2-style loss-tolerant pacer, and pure-safe GF(2^8) reactive MDS codec",
       "homepage": "https://github.com/sirati/quinn-bulk",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/sirati/quinn-bulk"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#percent-encoding@2.3.2": {
+      "crateName": "percent-encoding",
+      "version": "2.3.2",
+      "edition": "2018",
+      "sha256": "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["alloc", "std"],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The rust-url developers"],
+      "description": "Percent encoding and decoding",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/servo/rust-url/"
     },
     "registry+https://github.com/rust-lang/crates.io-index#pin-project-lite@0.2.19": {
       "crateName": "pin-project-lite",
@@ -2943,9 +3073,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "A lightweight version of pin-project written with declarative macros. ",
       "license": "Apache-2.0 OR MIT",
@@ -2967,13 +3095,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Alex Crichton <alex@alexcrichton.com>"
-      ],
+      "authors": ["Alex Crichton <alex@alexcrichton.com>"],
       "description": "A library to run the pkg-config system tool at build time in order to be used in Cargo build scripts. ",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-lang/pkg-config-rs"
@@ -3007,13 +3131,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "The Poly1305 universal hash function and message authentication code",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/RustCrypto/universal-hashes"
@@ -3026,9 +3146,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "fallback"
-      ],
+      "features": ["fallback"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -3036,13 +3154,40 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Portable atomic types including support for 128-bit atomics, atomic float, etc. ",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/taiki-e/portable-atomic"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#potential_utf@0.1.6": {
+      "crateName": "potential_utf",
+      "version": "0.1.6",
+      "edition": "2021",
+      "sha256": "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["zerovec"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Unvalidated string and character types",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#powerfmt@0.2.1": {
       "crateName": "powerfmt",
@@ -3060,13 +3205,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Jacob Pratt <jacob@jhpratt.dev>"
-      ],
+      "authors": ["Jacob Pratt <jacob@jhpratt.dev>"],
       "description": "    `powerfmt` is a library that provides utilities for formatting values. This crate makes it     significantly easier to support filling to a minimum width with alignment, avoid heap     allocation, and avoid repetitive calculations. ",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/jhpratt/powerfmt"
@@ -3079,10 +3220,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "simd",
-        "std"
-      ],
+      "features": ["simd", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerocopy@0.8.66",
@@ -3095,13 +3233,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The CryptoCorrosion Contributors"
-      ],
+      "authors": ["The CryptoCorrosion Contributors"],
       "description": "Cross-platform cryptography-oriented low-level SIMD library.",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/cryptocorrosion/cryptocorrosion"
@@ -3114,10 +3248,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "proc-macro"
-      ],
+      "features": ["default", "proc-macro"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#unicode-ident@1.0.27",
@@ -3130,14 +3261,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>",
-        "Alex Crichton <alex@alexcrichton.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>", "Alex Crichton <alex@alexcrichton.com>"],
       "description": "A substitute implementation of the compiler's `proc_macro` API to decouple token-based libraries from the procedural macro use case.",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/proc-macro2"
@@ -3150,11 +3276,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "rustls-aws-lc-rs",
-        "zstd"
-      ],
+      "features": ["default", "rustls-aws-lc-rs", "zstd"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#blake3@1.8.9",
@@ -3207,9 +3329,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Standalone loss-resilient high-BDP bulk file transfer driver and BBRv2-style congestion controller for quinn",
       "homepage": "https://github.com/sirati/quinn-bulk",
@@ -3224,12 +3344,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "runtime",
-        "rustls-aws-lc-rs",
-        "serde"
-      ],
+      "features": ["default", "runtime", "rustls-aws-lc-rs", "serde"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#quinn@0.11.12",
@@ -3262,9 +3377,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Adaptive packet-loss detection and redundant UDP/QUIC transmission for Quinn",
       "homepage": "https://github.com/sirati/quinn-bulk",
@@ -3279,11 +3392,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "aws-lc-rs",
-        "bloom",
-        "rustls-aws-lc-rs"
-      ],
+      "features": ["aws-lc-rs", "bloom", "rustls-aws-lc-rs"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#aws-lc-rs@1.20.0",
@@ -3340,9 +3449,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "State machine for the QUIC transport protocol",
       "license": "MIT OR Apache-2.0",
@@ -3356,9 +3463,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "tracing"
-      ],
+      "features": ["tracing"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.191",
@@ -3384,9 +3489,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "UDP sockets with ECN information for the QUIC transport protocol",
       "license": "MIT OR Apache-2.0",
@@ -3400,12 +3503,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "aws-lc-rs",
-        "bloom",
-        "runtime-tokio",
-        "rustls-aws-lc-rs"
-      ],
+      "features": ["aws-lc-rs", "bloom", "runtime-tokio", "rustls-aws-lc-rs"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.12.2",
@@ -3459,16 +3557,12 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "crateTests": [
         {
           "name": "post_quantum",
           "path": "tests/post_quantum.rs",
-          "requiredFeatures": [
-            "__rustls-post-quantum-test"
-          ]
+          "requiredFeatures": ["__rustls-post-quantum-test"]
         }
       ],
       "links": null,
@@ -3484,10 +3578,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "proc-macro"
-      ],
+      "features": ["default", "proc-macro"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
@@ -3500,13 +3591,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "Quasi-quoting macro quote!(...)",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/quote"
@@ -3519,14 +3606,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "default",
-        "std",
-        "std_rng",
-        "sys_rng",
-        "thread_rng"
-      ],
+      "features": ["alloc", "default", "std", "std_rng", "sys_rng", "thread_rng"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#chacha20@0.10.2",
@@ -3547,14 +3627,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rand Project Developers",
-        "The Rust Project Developers"
-      ],
+      "authors": ["The Rand Project Developers", "The Rust Project Developers"],
       "description": "Random number generators and other randomness functionality. ",
       "homepage": "https://rust-random.github.io/book",
       "license": "MIT OR Apache-2.0",
@@ -3568,15 +3643,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "default",
-        "os_rng",
-        "small_rng",
-        "std",
-        "std_rng",
-        "thread_rng"
-      ],
+      "features": ["alloc", "default", "os_rng", "small_rng", "std", "std_rng", "thread_rng"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#rand_chacha@0.9.0",
@@ -3593,14 +3660,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rand Project Developers",
-        "The Rust Project Developers"
-      ],
+      "authors": ["The Rand Project Developers", "The Rust Project Developers"],
       "description": "Random number generators and other randomness functionality. ",
       "homepage": "https://rust-random.github.io/book",
       "license": "MIT OR Apache-2.0",
@@ -3614,9 +3676,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "std"
-      ],
+      "features": ["std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#ppv-lite86@0.2.21",
@@ -3633,9 +3693,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "authors": [
         "The Rand Project Developers",
@@ -3663,13 +3721,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rand Project Developers"
-      ],
+      "authors": ["The Rand Project Developers"],
       "description": "Core random number generation traits and tools for implementation.",
       "homepage": "https://rust-random.github.io/book",
       "license": "MIT OR Apache-2.0",
@@ -3683,9 +3737,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "getrandom"
-      ],
+      "features": ["getrandom"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#getrandom@0.2.17",
@@ -3698,14 +3750,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rand Project Developers",
-        "The Rust Project Developers"
-      ],
+      "authors": ["The Rand Project Developers", "The Rust Project Developers"],
       "description": "Core random number generator traits and tools for implementation. ",
       "homepage": "https://rust-random.github.io/book",
       "license": "MIT OR Apache-2.0",
@@ -3719,10 +3766,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "os_rng",
-        "std"
-      ],
+      "features": ["os_rng", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#getrandom@0.3.4",
@@ -3735,14 +3779,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rand Project Developers",
-        "The Rust Project Developers"
-      ],
+      "authors": ["The Rand Project Developers", "The Rust Project Developers"],
       "description": "Core random number generator traits and tools for implementation. ",
       "homepage": "https://rust-random.github.io/book",
       "license": "MIT OR Apache-2.0",
@@ -3769,13 +3808,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rand Project Developers"
-      ],
+      "authors": ["The Rand Project Developers"],
       "description": "Selected PCG random number generators",
       "homepage": "https://rust-random.github.io/book",
       "license": "MIT OR Apache-2.0",
@@ -3789,10 +3824,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "aws_lc_rs",
-        "crypto"
-      ],
+      "features": ["aws_lc_rs", "crypto"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#aws-lc-rs@1.20.0",
@@ -3817,9 +3849,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Rust X.509 certificate generator",
       "license": "MIT OR Apache-2.0",
@@ -3833,10 +3863,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -3844,13 +3871,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The Rust Project Developers"
-      ],
+      "authors": ["The Rust Project Developers"],
       "description": "A speedy, non-cryptographic hashing algorithm used by rustc",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/rust-lang/rustc-hash"
@@ -3863,12 +3886,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "default",
-        "fs",
-        "std"
-      ],
+      "features": ["alloc", "default", "fs", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.13.2",
@@ -3885,14 +3903,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Dan Gohman <dev@sunfishcode.online>",
-        "Jakub Konka <kubkon@jakubkonka.com>"
-      ],
+      "authors": ["Dan Gohman <dev@sunfishcode.online>", "Jakub Konka <kubkon@jakubkonka.com>"],
       "description": "Safe Rust bindings to POSIX/Unix/Linux/Winsock-like syscalls",
       "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
       "repository": "https://github.com/bytecodealliance/rustix"
@@ -3905,11 +3918,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "default",
-        "std"
-      ],
+      "features": ["alloc", "default", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#zeroize@1.9.2",
@@ -3922,9 +3931,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Shared types for the rustls PKI ecosystem",
       "homepage": "https://github.com/rustls/pki-types",
@@ -3939,11 +3946,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "aws-lc-rs",
-        "std"
-      ],
+      "features": ["alloc", "aws-lc-rs", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#aws-lc-rs@1.20.0",
@@ -3964,9 +3967,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": "webpki",
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Web PKI X.509 Certificate Verification.",
       "license": "ISC",
@@ -3980,13 +3981,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "aws-lc-rs",
-        "aws_lc_rs",
-        "prefer-post-quantum",
-        "std",
-        "tls12"
-      ],
+      "features": ["aws-lc-rs", "aws_lc_rs", "prefer-post-quantum", "std", "tls12"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#aws-lc-rs@1.20.0",
@@ -4019,9 +4014,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Rustls is a modern TLS library written in Rust.",
       "homepage": "https://github.com/rustls/rustls",
@@ -4044,13 +4037,9 @@
       "procMacro": true,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "proc-macro"
-      ],
+      "libCrateTypes": ["proc-macro"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "Conditional compilation according to rustc compiler version",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/rustversion"
@@ -4063,10 +4052,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -4074,13 +4060,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "Parser and evaluator for Cargo's flavor of Semantic Versioning",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/semver"
@@ -4093,12 +4075,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "derive",
-        "serde_derive",
-        "std"
-      ],
+      "features": ["default", "derive", "serde_derive", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#serde_core@1.0.230",
@@ -4115,9 +4092,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "authors": [
         "Erick Tryzelaar <erick.tryzelaar@gmail.com>",
@@ -4136,10 +4111,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "result",
-        "std"
-      ],
+      "features": ["result", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -4147,9 +4119,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "authors": [
         "Erick Tryzelaar <erick.tryzelaar@gmail.com>",
@@ -4168,9 +4138,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default"
-      ],
+      "features": ["default"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
@@ -4191,9 +4159,7 @@
       "procMacro": true,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "proc-macro"
-      ],
+      "libCrateTypes": ["proc-macro"],
       "links": null,
       "authors": [
         "Erick Tryzelaar <erick.tryzelaar@gmail.com>",
@@ -4212,10 +4178,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#itoa@1.0.19",
@@ -4240,9 +4203,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "A JSON serialization file format",
       "license": "MIT OR Apache-2.0",
@@ -4256,10 +4217,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5",
@@ -4280,13 +4238,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Pure Rust implementation of the SHA-2 hash function family including SHA-224, SHA-256, SHA-384, and SHA-512. ",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/hashes"
@@ -4299,10 +4253,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -4310,9 +4261,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "authors": [
         "comex <comexk@gmail.com>",
@@ -4351,9 +4300,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "authors": [
         "Michal 'vorner' Vaner <vorner@vorner.cz>",
@@ -4379,13 +4326,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Frank Denis <github@pureftpd.org>"
-      ],
+      "authors": ["Frank Denis <github@pureftpd.org>"],
       "description": "SipHash-2-4 and SipHash-1-3 keyed hash functions in pure Rust, with 64-bit and 128-bit output and no_std support",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/jedisct1/rust-siphash"
@@ -4398,10 +4341,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -4409,16 +4349,36 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Carl Lerche <me@carllerche.com>"
-      ],
+      "authors": ["Carl Lerche <me@carllerche.com>"],
       "description": "Pre-allocated storage for a uniform data type",
       "license": "MIT",
       "repository": "https://github.com/tokio-rs/slab"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#smallvec@1.16.7": {
+      "crateName": "smallvec",
+      "version": "1.16.7",
+      "edition": "2018",
+      "sha256": "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["const_generics"],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The Servo Project Developers"],
+      "description": "'Small vector' optimization: store up to a small number of items on the stack",
+      "homepage": "https://smallvec.rs",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/smallvec/smallvec"
     },
     "registry+https://github.com/rust-lang/crates.io-index#socket2@0.6.7": {
       "crateName": "socket2",
@@ -4428,9 +4388,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "all"
-      ],
+      "features": ["all"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.191",
@@ -4443,9 +4401,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "authors": [
         "Alex Crichton <alex@alexcrichton.com>",
@@ -4455,6 +4411,29 @@
       "homepage": "https://github.com/rust-lang/socket2",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-lang/socket2"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#stable_deref_trait@1.2.1": {
+      "crateName": "stable_deref_trait",
+      "version": "1.2.1",
+      "edition": "2015",
+      "sha256": "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Robert Grosse <n210241048576@gmail.com>"],
+      "description": "An unsafe marker trait for types like Box and Rc that dereference to a stable address even when moved, and hence can be used with libraries such as owning_ref and rental. ",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/storyyeller/stable_deref_trait"
     },
     "registry+https://github.com/rust-lang/crates.io-index#subtle@2.6.1": {
       "crateName": "subtle",
@@ -4472,9 +4451,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "authors": [
         "Isis Lovecruft <isis@patternsinthevoid.net>",
@@ -4524,13 +4501,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "Parser for Rust source code",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/syn"
@@ -4553,6 +4526,7 @@
         "parsing",
         "printing",
         "proc-macro",
+        "visit",
         "visit-mut"
       ],
       "dependencies": [
@@ -4575,16 +4549,48 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "Parser for Rust source code",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/syn"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#synstructure@0.14.0": {
+      "crateName": "synstructure",
+      "version": "0.14.0",
+      "edition": "2018",
+      "sha256": "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["default", "proc-macro"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+          "externCrateName": "proc_macro2"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+          "externCrateName": "quote"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#syn@3.0.10",
+          "externCrateName": "syn"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Nika Layzell <nika@thelayzells.com>"],
+      "description": "Helper methods and macros for custom derives",
+      "license": "MIT",
+      "repository": "https://github.com/mystor/synstructure"
     },
     "registry+https://github.com/rust-lang/crates.io-index#tempfile@3.27.0": {
       "crateName": "tempfile",
@@ -4594,10 +4600,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "getrandom"
-      ],
+      "features": ["default", "getrandom"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#fastrand@2.5.0",
@@ -4622,9 +4625,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "authors": [
         "Steven Allen <steven@stebalien.com>",
@@ -4666,13 +4667,9 @@
       "procMacro": true,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "proc-macro"
-      ],
+      "libCrateTypes": ["proc-macro"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "Implementation detail of the `thiserror` crate",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/thiserror"
@@ -4706,13 +4703,9 @@
       "procMacro": true,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "proc-macro"
-      ],
+      "libCrateTypes": ["proc-macro"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "Implementation detail of the `thiserror` crate",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/thiserror"
@@ -4738,13 +4731,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "derive(Error)",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/thiserror"
@@ -4757,10 +4746,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std"
-      ],
+      "features": ["default", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#thiserror-impl@2.0.21",
@@ -4773,13 +4759,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "derive(Error)",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/thiserror"
@@ -4800,14 +4782,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Jacob Pratt <open-source@jhpratt.dev>",
-        "Time contributors"
-      ],
+      "authors": ["Jacob Pratt <open-source@jhpratt.dev>", "Time contributors"],
       "description": "This crate is an implementation detail and should not be relied upon directly.",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/time-rs/time"
@@ -4820,10 +4797,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "std"
-      ],
+      "features": ["alloc", "std"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#deranged@0.5.9",
@@ -4848,18 +4822,52 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Jacob Pratt <open-source@jhpratt.dev>",
-        "Time contributors"
-      ],
+      "authors": ["Jacob Pratt <open-source@jhpratt.dev>", "Time contributors"],
       "description": "Date and time library. Fully interoperable with the standard library. Mostly compatible with #![no_std].",
       "homepage": "https://time-rs.github.io",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/time-rs/time"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#tinystr@0.8.5": {
+      "crateName": "tinystr",
+      "version": "0.8.5",
+      "edition": "2021",
+      "sha256": "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["zerovec"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9",
+          "externCrateName": "zerovec"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "crateTests": [
+        {
+          "name": "serde",
+          "path": "tests/serde.rs",
+          "requiredFeatures": ["serde"]
+        }
+      ],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "A small ASCII-only bounded length string representation.",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#tinyvec@1.13.3": {
       "crateName": "tinyvec",
@@ -4869,10 +4877,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "default"
-      ],
+      "features": ["alloc", "default"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -4880,37 +4885,26 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "crateTests": [
         {
           "name": "debugger_visualizer",
           "path": "tests/debugger_visualizer.rs",
-          "requiredFeatures": [
-            "debugger_visualizer"
-          ]
+          "requiredFeatures": ["debugger_visualizer"]
         },
         {
           "name": "no_std_macro",
           "path": "tests/no_std_macro.rs",
-          "requiredFeatures": [
-            "alloc"
-          ]
+          "requiredFeatures": ["alloc"]
         },
         {
           "name": "tinyvec",
           "path": "tests/tinyvec.rs",
-          "requiredFeatures": [
-            "alloc",
-            "std"
-          ]
+          "requiredFeatures": ["alloc", "std"]
         }
       ],
       "links": null,
-      "authors": [
-        "Lokathor <zefria@gmail.com>"
-      ],
+      "authors": ["Lokathor <zefria@gmail.com>"],
       "description": "`tinyvec` provides 100% safe vec-like data structures.",
       "license": "Zlib OR Apache-2.0 OR MIT",
       "repository": "https://github.com/Lokathor/tinyvec"
@@ -4944,13 +4938,9 @@
       "procMacro": true,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "proc-macro"
-      ],
+      "libCrateTypes": ["proc-macro"],
       "links": null,
-      "authors": [
-        "Tokio Contributors <team@tokio.rs>"
-      ],
+      "authors": ["Tokio Contributors <team@tokio.rs>"],
       "description": "Tokio's proc macros. ",
       "homepage": "https://tokio.rs",
       "license": "MIT",
@@ -5019,13 +5009,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Tokio Contributors <team@tokio.rs>"
-      ],
+      "authors": ["Tokio Contributors <team@tokio.rs>"],
       "description": "An event-driven, non-blocking I/O platform for writing asynchronous I/O backed applications. ",
       "homepage": "https://tokio.rs",
       "license": "MIT",
@@ -5060,9 +5046,7 @@
       "procMacro": true,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "proc-macro"
-      ],
+      "libCrateTypes": ["proc-macro"],
       "links": null,
       "authors": [
         "Tokio Contributors <team@tokio.rs>",
@@ -5082,9 +5066,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "std"
-      ],
+      "features": ["std"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -5092,13 +5074,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Tokio Contributors <team@tokio.rs>"
-      ],
+      "authors": ["Tokio Contributors <team@tokio.rs>"],
       "description": "Core primitives for application-level tracing. ",
       "homepage": "https://tokio.rs",
       "license": "MIT",
@@ -5112,12 +5090,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "attributes",
-        "default",
-        "std",
-        "tracing-attributes"
-      ],
+      "features": ["attributes", "default", "std", "tracing-attributes"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#pin-project-lite@0.2.19",
@@ -5138,14 +5111,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Eliza Weisman <eliza@buoyant.io>",
-        "Tokio Contributors <team@tokio.rs>"
-      ],
+      "authors": ["Eliza Weisman <eliza@buoyant.io>", "Tokio Contributors <team@tokio.rs>"],
       "description": "Application-level tracing for Rust. ",
       "homepage": "https://tokio.rs",
       "license": "MIT",
@@ -5167,9 +5135,7 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
       "description": "Typenum is a Rust library for type-level numbers evaluated at     compile time. It currently supports bits, unsigned integers, and signed     integers. It also provides a type-level array of type-level numbers, but its     implementation is incomplete.",
       "license": "MIT OR Apache-2.0",
@@ -5191,13 +5157,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "Determine whether characters have the XID_Start or XID_Continue properties according to Unicode Standard Annex #31",
       "license": "(MIT OR Apache-2.0) AND Unicode-3.0",
       "repository": "https://github.com/dtolnay/unicode-ident"
@@ -5218,14 +5180,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "kwantam <kwantam@gmail.com>",
-        "Manish Goregaokar <manishsmail@gmail.com>"
-      ],
+      "authors": ["kwantam <kwantam@gmail.com>", "Manish Goregaokar <manishsmail@gmail.com>"],
       "description": "This crate provides Grapheme Cluster, Word and Sentence boundaries according to Unicode Standard Annex #29 rules. ",
       "homepage": "https://github.com/unicode-rs/unicode-segmentation",
       "license": "MIT OR Apache-2.0",
@@ -5256,13 +5213,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "RustCrypto Developers"
-      ],
+      "authors": ["RustCrypto Developers"],
       "description": "Traits which describe the functionality of universal hash functions (UHFs)",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/RustCrypto/traits"
@@ -5283,16 +5236,101 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Brian Smith <brian@briansmith.org>"
-      ],
+      "authors": ["Brian Smith <brian@briansmith.org>"],
       "description": "Safe, fast, zero-panic, zero-crashing, zero-allocation parsing of untrusted inputs in Rust.",
       "license": "ISC",
       "repository": "https://github.com/briansmith/untrusted"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#url@2.5.9": {
+      "crateName": "url",
+      "version": "2.5.9",
+      "edition": "2018",
+      "sha256": "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["default", "std"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#form_urlencoded@1.2.3",
+          "externCrateName": "form_urlencoded"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#idna@1.1.0",
+          "externCrateName": "idna"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#percent-encoding@2.3.2",
+          "externCrateName": "percent_encoding"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The rust-url developers"],
+      "description": "URL library for Rust, based on the WHATWG URL Standard",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/servo/rust-url"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#utf8_iter@1.1.0": {
+      "crateName": "utf8_iter",
+      "version": "1.1.0",
+      "edition": "2021",
+      "sha256": "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#utf_types@1.0.0",
+          "externCrateName": "utf_types"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Henri Sivonen <hsivonen@hsivonen.fi>"],
+      "description": "Iterator by char over potentially-invalid UTF-8 in &[u8]",
+      "homepage": "https://docs.rs/utf8_iter/",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/hsivonen/utf8_iter"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#utf_types@1.0.0": {
+      "crateName": "utf_types",
+      "version": "1.0.0",
+      "edition": "2021",
+      "sha256": "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Henri Sivonen <hsivonen@hsivonen.fi>"],
+      "description": "Types for UTF-8 and UTF-16 code units and code unit sequences",
+      "homepage": "https://docs.rs/utf_types/",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/hsivonen/utf_types"
     },
     "registry+https://github.com/rust-lang/crates.io-index#version_check@0.9.5": {
       "crateName": "version_check",
@@ -5310,16 +5348,75 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Sergio Benitez <sb@sergio.bz>"
-      ],
+      "authors": ["Sergio Benitez <sb@sergio.bz>"],
       "description": "Tiny crate to check the version of the installed/running rustc.",
       "license": "MIT/Apache-2.0",
       "repository": "https://github.com/SergioBenitez/version_check"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#web-transport-proto@0.2.8": {
+      "crateName": "web-transport-proto",
+      "version": "0.2.8",
+      "edition": "2021",
+      "sha256": "974fa1e325e6cc5327de8887f189a441fcff4f8eedcd31ec87f0ef0cc5283fbc",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#bytes@1.12.2",
+          "externCrateName": "bytes"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#http@1.6.0",
+          "externCrateName": "http"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#thiserror@2.0.21",
+          "externCrateName": "thiserror"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#url@2.5.9",
+          "externCrateName": "url"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Luke Curley"],
+      "description": "WebTransport core protocol",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/kixelated/web-transport"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#writeable@0.6.4": {
+      "crateName": "writeable",
+      "version": "0.6.4",
+      "edition": "2021",
+      "sha256": "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "A more efficient alternative to fmt::Display",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#yasna@0.6.0": {
       "crateName": "yasna",
@@ -5329,11 +5426,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "default",
-        "std",
-        "time"
-      ],
+      "features": ["default", "std", "time"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#time@0.3.55",
@@ -5346,17 +5439,89 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Masaki Hara <ackie.h.gmai@gmail.com>"
-      ],
+      "authors": ["Masaki Hara <ackie.h.gmai@gmail.com>"],
       "description": "ASN.1 library for Rust",
       "homepage": "https://github.com/qnighy/yasna.rs",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/qnighy/yasna.rs"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#yoke-derive@0.8.4": {
+      "crateName": "yoke-derive",
+      "version": "0.8.4",
+      "edition": "2021",
+      "sha256": "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+          "externCrateName": "proc_macro2"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+          "externCrateName": "quote"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#syn@3.0.10",
+          "externCrateName": "syn"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#synstructure@0.14.0",
+          "externCrateName": "synstructure"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": true,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["proc-macro"],
+      "links": null,
+      "authors": ["Manish Goregaokar <manishsmail@gmail.com>"],
+      "description": "Custom derive for the yoke crate",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#yoke@0.8.4": {
+      "crateName": "yoke",
+      "version": "0.8.4",
+      "edition": "2021",
+      "sha256": "417ef3fcf6c300b7dbd25c85531a746931c02ad536f3cf4786ed1e88223340b3",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["derive", "zerofrom"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#stable_deref_trait@1.2.1",
+          "externCrateName": "stable_deref_trait"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#yoke-derive@0.8.4",
+          "externCrateName": "yoke_derive"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8",
+          "externCrateName": "zerofrom"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["Manish Goregaokar <manishsmail@gmail.com>"],
+      "description": "Abstraction allowing borrowed data to be carried along with the backing data it borrows from",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#zerocopy@0.8.66": {
       "crateName": "zerocopy",
@@ -5366,9 +5531,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "simd"
-      ],
+      "features": ["simd"],
       "dependencies": [],
       "buildDependencies": [],
       "build": null,
@@ -5376,22 +5539,86 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "crateTests": [
         {
           "name": "ui",
           "path": "tests/ui.rs",
-          "requiredFeatures": [
-            "derive"
-          ]
+          "requiredFeatures": ["derive"]
         }
       ],
       "links": null,
       "description": "Zerocopy makes zero-cost memory manipulation effortless. We write 'unsafe' so you don't have to.",
       "license": "BSD-2-Clause OR Apache-2.0 OR MIT",
       "repository": "https://github.com/google/zerocopy"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#zerofrom-derive@0.1.8": {
+      "crateName": "zerofrom-derive",
+      "version": "0.1.8",
+      "edition": "2021",
+      "sha256": "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+          "externCrateName": "proc_macro2"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+          "externCrateName": "quote"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#syn@3.0.10",
+          "externCrateName": "syn"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#synstructure@0.14.0",
+          "externCrateName": "synstructure"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": true,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["proc-macro"],
+      "links": null,
+      "authors": ["Manish Goregaokar <manishsmail@gmail.com>"],
+      "description": "Custom derive for the zerofrom crate",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8": {
+      "crateName": "zerofrom",
+      "version": "0.1.8",
+      "edition": "2021",
+      "sha256": "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["derive"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom-derive@0.1.8",
+          "externCrateName": "zerofrom_derive"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "ZeroFrom trait for constructing",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#zeroize@1.9.2": {
       "crateName": "zeroize",
@@ -5401,12 +5628,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "alloc",
-        "default",
-        "derive",
-        "zeroize_derive"
-      ],
+      "features": ["alloc", "default", "derive", "zeroize_derive"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#zeroize_derive@1.5.0",
@@ -5419,13 +5641,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "The RustCrypto Project Developers"
-      ],
+      "authors": ["The RustCrypto Project Developers"],
       "description": "Securely clear secrets from memory with a simple trait built on stable Rust primitives which guarantee memory is zeroed using an operation will not be 'optimized away' by the compiler. Uses a portable pure Rust implementation that works everywhere, even WASM, with `asm!` optimizations on select platforms ",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/RustCrypto/utils"
@@ -5459,16 +5677,143 @@
       "procMacro": true,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "proc-macro"
-      ],
+      "libCrateTypes": ["proc-macro"],
       "links": null,
-      "authors": [
-        "The RustCrypto Project Developers"
-      ],
+      "authors": ["The RustCrypto Project Developers"],
       "description": "Custom derive support for zeroize",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/RustCrypto/utils"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#zerotrie@0.2.5": {
+      "crateName": "zerotrie",
+      "version": "0.2.5",
+      "edition": "2021",
+      "sha256": "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["yoke", "zerofrom"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
+          "externCrateName": "displaydoc"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#yoke@0.8.4",
+          "externCrateName": "yoke"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8",
+          "externCrateName": "zerofrom"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "crateTests": [
+        {
+          "name": "asciitrie_test",
+          "path": "tests/asciitrie_test.rs",
+          "requiredFeatures": ["alloc", "litemap"]
+        },
+        {
+          "name": "builder_test",
+          "path": "tests/builder_test.rs",
+          "requiredFeatures": ["alloc", "litemap"]
+        },
+        {
+          "name": "dense_test",
+          "path": "tests/dense_test.rs",
+          "requiredFeatures": ["alloc", "dense"]
+        },
+        {
+          "name": "locale_aux_test",
+          "path": "tests/locale_aux_test.rs",
+          "requiredFeatures": ["alloc", "litemap"]
+        }
+      ],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "A data structure that efficiently maps strings to integers",
+      "homepage": "https://icu4x.unicode.org",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#zerovec-derive@0.11.7": {
+      "crateName": "zerovec-derive",
+      "version": "0.11.7",
+      "edition": "2021",
+      "sha256": "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#proc-macro2@1.0.107",
+          "externCrateName": "proc_macro2"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#quote@1.0.47",
+          "externCrateName": "quote"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#syn@3.0.10",
+          "externCrateName": "syn"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": true,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["proc-macro"],
+      "links": null,
+      "authors": ["Manish Goregaokar <manishsmail@gmail.com>"],
+      "description": "Custom derive for the zerovec crate",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.9": {
+      "crateName": "zerovec",
+      "version": "0.11.9",
+      "edition": "2021",
+      "sha256": "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": ["derive", "yoke"],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#yoke@0.8.4",
+          "externCrateName": "yoke"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerofrom@0.1.8",
+          "externCrateName": "zerofrom"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zerovec-derive@0.11.7",
+          "externCrateName": "zerovec_derive"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": ["lib"],
+      "links": null,
+      "authors": ["The ICU4X Project Developers"],
+      "description": "Zero-copy vector backed by a byte array",
+      "license": "Unicode-3.0",
+      "repository": "https://github.com/unicode-org/icu4x"
     },
     "registry+https://github.com/rust-lang/crates.io-index#zmij@1.0.23": {
       "crateName": "zmij",
@@ -5486,13 +5831,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "David Tolnay <dtolnay@gmail.com>"
-      ],
+      "authors": ["David Tolnay <dtolnay@gmail.com>"],
       "description": "A double-to-string conversion algorithm based on Schubfach and xjb",
       "license": "MIT",
       "repository": "https://github.com/dtolnay/zmij"
@@ -5505,12 +5846,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "arrays",
-        "legacy",
-        "std",
-        "zdict_builder"
-      ],
+      "features": ["arrays", "legacy", "std", "zdict_builder"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#zstd-sys@2.2.0+zstd.1.6.0",
@@ -5523,13 +5859,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Alexandre Bury <alexandre.bury@gmail.com>"
-      ],
+      "authors": ["Alexandre Bury <alexandre.bury@gmail.com>"],
       "description": "Safe low-level bindings for the zstd compression library.",
       "license": "BSD-3-Clause",
       "repository": "https://github.com/gyscos/zstd-rs"
@@ -5542,11 +5874,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "legacy",
-        "std",
-        "zdict_builder"
-      ],
+      "features": ["legacy", "std", "zdict_builder"],
       "dependencies": [],
       "buildDependencies": [
         {
@@ -5563,13 +5891,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": "zstd",
-      "authors": [
-        "Alexandre Bury <alexandre.bury@gmail.com>"
-      ],
+      "authors": ["Alexandre Bury <alexandre.bury@gmail.com>"],
       "description": "Low-level bindings for the zstd compression library.",
       "license": "BSD-3-Clause AND BSD-2-Clause",
       "repository": "https://github.com/gyscos/zstd-rs"
@@ -5582,11 +5906,7 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [
-        "arrays",
-        "legacy",
-        "zdict_builder"
-      ],
+      "features": ["arrays", "legacy", "zdict_builder"],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#zstd-safe@7.4.2",
@@ -5599,13 +5919,9 @@
       "procMacro": false,
       "libPath": null,
       "libName": null,
-      "libCrateTypes": [
-        "lib"
-      ],
+      "libCrateTypes": ["lib"],
       "links": null,
-      "authors": [
-        "Alexandre Bury <alexandre.bury@gmail.com>"
-      ],
+      "authors": ["Alexandre Bury <alexandre.bury@gmail.com>"],
       "description": "Binding for the zstd compression library.",
       "license": "BSD-3-Clause",
       "repository": "https://github.com/gyscos/zstd-rs"

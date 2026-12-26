@@ -130,6 +130,9 @@ export interface QuicRpcTransportService {
   ) => Effect.Effect<number, QuicRpcTransportError>;
   readonly closeStream: (streamId: number) => Effect.Effect<void>;
   readonly subscribeEvents: (listener: (event: QuicRpcStreamEvent) => void) => () => void;
+  readonly resolveCookieRpcTicket?: (
+    httpBaseUrl: string,
+  ) => Effect.Effect<string, QuicRpcTransportError>;
 }
 
 /**

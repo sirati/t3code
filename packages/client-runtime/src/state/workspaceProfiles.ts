@@ -1545,7 +1545,8 @@ export function resolveThreadWorkspacePlacement(input: {
     return "otherWorkspaces";
   }
 
-  const globallySettled = memberRows.every((row) => row.settledAt !== null);
+  const globallySettled =
+    input.threadSettledOverride === "settled" || memberRows.every((row) => row.settledAt !== null);
   if (isEverythingWorkspaceId(input.activeWorkspaceId)) {
     return globallySettled ? "settled" : "active";
   }
@@ -1554,10 +1555,13 @@ export function resolveThreadWorkspacePlacement(input: {
   if (ownRow === undefined) {
     return "otherWorkspaces";
   }
+  if (globallySettled) {
+    return "settled";
+  }
   if (ownRow.settledAt === null) {
     return "active";
   }
-  return globallySettled ? "settled" : "otherWorkspaces";
+  return "otherWorkspaces";
 }
 
 export function isThreadSeenByWorkspace(input: {
@@ -1659,7 +1663,12 @@ export function shouldLabelArchiveEverywhere(input: {
     const defaultConcreteId = resolveDefaultConcreteWorkspaceId(concrete, input.defaultWorkspaceId);
     return defaultConcreteId !== input.activeWorkspaceId;
   }
-  if (activeRows.every((row) => row.settledAt !== null)) return false;
+  if (
+    input.threadSettledOverride === "settled" ||
+    activeRows.every((row) => row.settledAt !== null)
+  ) {
+    return false;
+  }
   return activeRows.some((row) => row.workspaceId !== input.activeWorkspaceId);
 }
 
@@ -2152,9 +2161,8 @@ export function projectThreadShellForWorkspace<T extends ProjectableWorkspaceThr
 
   if (placement === "otherWorkspaces") {
     const globallySettled =
-      memberRows.length > 0
-        ? memberRows.every((row) => row.settledAt !== null)
-        : thread.settledOverride === "settled";
+      thread.settledOverride === "settled" ||
+      (memberRows.length > 0 && memberRows.every((row) => row.settledAt !== null));
     const latestSettledAt = globallySettled
       ? memberRows.reduce<string | null>(
           (latest, entry) =>
@@ -2214,10 +2222,12 @@ export function projectThreadShellForWorkspace<T extends ProjectableWorkspaceThr
     if (pinnedKeys === undefined && defaultGroups === undefined) {
       return thread;
     }
+    const isSettled = placement === "settled";
     const isPinned =
-      pinnedKeys !== undefined
+      !isSettled &&
+      (pinnedKeys !== undefined
         ? pinnedKeys.includes(key)
-        : thread.pinnedAt !== null && thread.pinnedAt !== undefined;
+        : thread.pinnedAt !== null && thread.pinnedAt !== undefined);
     const nextGroup =
       defaultGroups !== undefined ? (defaultGroups[key] ?? null) : (thread.group ?? null);
     return {
@@ -2784,10 +2794,19 @@ export function createWorkspaceProfileQueryHelpers(input: WorkspaceProfileQueryH
     thread: Pick<
       ProjectableWorkspaceThreadShell,
       "environmentId" | "id" | "lineage" | "delegatedFrom"
-    >,
+    > & {
+      readonly archivedAt?: string | null | undefined;
+      readonly settledOverride?: "settled" | "active" | null | undefined;
+    },
     resolve: M = mSource,
   ): string | null => {
-    if (isSubthreadWithoutWorkspaceAffinity(thread)) return null;
+    if (
+      isSubthreadWithoutWorkspaceAffinity(thread) ||
+      (thread.archivedAt ?? null) !== null ||
+      thread.settledOverride === "settled"
+    ) {
+      return null;
+    }
     const { workspaces, activeWorkspace, statesForEnv } = resolveEnvContext(thread.environmentId);
     return resolveThreadRowSentFromLabel(
       {

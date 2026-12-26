@@ -522,6 +522,11 @@ const migrationEntries = [
     "NormalizeLegacyImplicitJobForks",
     () => import("./Migrations/181_NormalizeLegacyImplicitJobForks.ts"),
   ],
+  [
+    182,
+    "ReconcileWorkspaceStateWithGlobalThreads",
+    () => import("./Migrations/182_ReconcileWorkspaceStateWithGlobalThreads.ts"),
+  ],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

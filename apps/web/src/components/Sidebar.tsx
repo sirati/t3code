@@ -2333,10 +2333,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         const nextRef = opts.validateLive
           ? (candidateRefs.find((ref) => {
               const live = readThreadShell(ref);
+              if (live === null || live.archivedAt !== null) return false;
+              const projected = projectThreadForActiveWorkspace(live);
               return (
-                live !== null &&
-                (isThreadUrgentInMailbox(live, urgentThreads) ||
-                  (live.settledOverride !== "settled" && !effectiveSnoozed(live, { now })))
+                projected.archivedAt === null &&
+                (isThreadUrgentInMailbox(projected, urgentThreads) ||
+                  (projected.settledOverride !== "settled" &&
+                    !effectiveSnoozed(projected, { now })))
               );
             }) ?? null)
           : firstRef;

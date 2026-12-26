@@ -576,10 +576,28 @@ export function getUrgentThreadEntry(
 }
 
 export function isThreadUrgentInMailbox(
-  thread: { readonly environmentId?: string | null | undefined; readonly id: string },
+  thread: {
+    readonly environmentId?: string | null | undefined;
+    readonly id: string;
+    readonly archivedAt?: string | null | undefined;
+    readonly settledOverride?: "settled" | "active" | null | undefined;
+    readonly settledAt?: string | null | undefined;
+  },
   urgentThreads: UrgentThreadMap | undefined,
 ): boolean {
-  return getUrgentThreadEntry(thread, urgentThreads) !== undefined;
+  const entry = getUrgentThreadEntry(thread, urgentThreads);
+  if (entry === undefined) return false;
+  if ((thread.archivedAt ?? null) !== null) return false;
+  if (thread.settledOverride === "settled") {
+    if (thread.settledAt == null) return false;
+    const settledAtMs = Date.parse(thread.settledAt);
+    const urgentAtMs = Date.parse(entry.urgentAt);
+    if (!Number.isNaN(settledAtMs) && !Number.isNaN(urgentAtMs)) {
+      return urgentAtMs > settledAtMs;
+    }
+    return false;
+  }
+  return true;
 }
 
 /**

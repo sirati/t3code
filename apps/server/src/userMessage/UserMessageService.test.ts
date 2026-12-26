@@ -1,10 +1,22 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
-import { MessageId, RunId, ThreadId, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import {
+  EventId,
+  MessageId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2DomainEvent,
+} from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
@@ -12,6 +24,8 @@ import {
   type UserMessageRecord,
 } from "../../../../packages/contracts/src/userMessage.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as UserMessageService from "./UserMessageService.ts";
 
 function words(count: number, prefix = "word"): string {
@@ -323,3 +337,129 @@ it.effect("enforces required fields per kind and expires stale drafts after TTL"
     expect(Exit.isFailure(expiredEdit)).toBe(true);
   }).pipe(Effect.provide(harness.layer));
 });
+
+it.effect(
+  "automatically dismisses urgent messages when thread.settled, thread.archived, or thread.deleted commits",
+  () => {
+    const sqliteLayer = NodeSqliteClient.layer({ filename: ":memory:" });
+    const migratedLayer = Layer.effectDiscard(runMigrations()).pipe(
+      Layer.provideMerge(sqliteLayer),
+    );
+    const eventStoreLayer = OrchestrationEventStore.layer.pipe(Layer.provideMerge(migratedLayer));
+    const fakeEventSink = EventSink.EventSinkV2.of({
+      write: (input: Parameters<EventSink.EventSinkV2Shape["write"]>[0]) =>
+        Effect.succeed(
+          input.events.map((event, index) => ({
+            sequence: index + 1,
+            commandId: null,
+            event,
+          })),
+        ),
+    } as unknown as EventSink.EventSinkV2Shape);
+
+    return Effect.gen(function* () {
+      const dismissedQueue = yield* Queue.unbounded<{
+        readonly messageId: MessageId;
+        readonly threadId: ThreadId;
+      }>();
+
+      const serviceLayer = UserMessageService.layer.pipe(
+        Layer.provide(Layer.succeed(EventSink.EventSinkV2, fakeEventSink)),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(eventStoreLayer),
+        Layer.provide(
+          Layer.succeed(UserMessageService.UserMessageNotifier, {
+            notify: () => Effect.void,
+            onUrgentDismissed: (entry) => Queue.offer(dismissedQueue, entry).pipe(Effect.asVoid),
+          }),
+        ),
+      );
+      const fullLayer = Layer.mergeAll(eventStoreLayer, serviceLayer);
+
+      const makeThreadPayload = (
+        threadId: ThreadId,
+        overrides: Partial<OrchestrationV2AppThread> = {},
+      ): OrchestrationV2AppThread => ({
+        id: threadId,
+        projectId: ProjectId.make("proj-urgent"),
+        title: `Thread ${threadId}`,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+        forkedFrom: null,
+        createdBy: "user",
+        creationSource: "web",
+        createdAt: DateTime.makeUnsafe("2026-04-20T10:00:00.000Z"),
+        updatedAt: DateTime.makeUnsafe("2026-04-20T10:00:00.000Z"),
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        deletedAt: null,
+        lastVisitedAt: null,
+        pinnedAt: null,
+        group: null,
+        ...overrides,
+      });
+
+      return yield* Effect.gen(function* () {
+        const service = yield* UserMessageService.UserMessageService;
+        const eventStore = yield* OrchestrationEventStore.OrchestrationEventStore;
+
+        const cases: ReadonlyArray<
+          readonly [ThreadId, "thread.settled" | "thread.archived" | "thread.deleted"]
+        > = [
+          [ThreadId.make("thread:urgent-settle"), "thread.settled"],
+          [ThreadId.make("thread:urgent-archive"), "thread.archived"],
+          [ThreadId.make("thread:urgent-delete"), "thread.deleted"],
+        ];
+
+        let eventIndex = 0;
+        for (const [threadId, eventType] of cases) {
+          const sent = yield* service.submitMessage({
+            threadId,
+            kind: "urgent",
+            executiveSummary: "Production issue needs action.",
+            problem: "Critical worker stalled.",
+            why: "Jobs are backing up.",
+            suggestedSolution: "Restart the worker now.",
+            details: "Full logs attached.",
+          });
+          expect(sent.status).toBe("sent");
+          if (sent.status !== "sent") return;
+          expect(yield* service.isThreadUrgent(threadId)).toBe(true);
+
+          const occurredAt = DateTime.makeUnsafe("2026-04-20T10:30:00.000Z");
+          const stored = yield* eventStore.appendAgentEvents({
+            events: [
+              {
+                id: EventId.make(`evt-urgent-${++eventIndex}`),
+                type: eventType,
+                threadId,
+                occurredAt,
+                payload: makeThreadPayload(threadId, {
+                  ...(eventType === "thread.settled"
+                    ? { settledOverride: "settled", settledAt: occurredAt }
+                    : {}),
+                  ...(eventType === "thread.archived" ? { archivedAt: occurredAt } : {}),
+                  ...(eventType === "thread.deleted" ? { deletedAt: occurredAt } : {}),
+                }),
+              },
+            ],
+          });
+          yield* eventStore.publishCommitted(stored);
+
+          const dismissed = yield* Queue.take(dismissedQueue);
+          expect(dismissed).toEqual({ messageId: sent.messageId, threadId });
+          expect(yield* service.isThreadUrgent(threadId)).toBe(false);
+        }
+
+        expect(yield* service.listUrgentMessages()).toEqual([]);
+      }).pipe(Effect.provide(fullLayer));
+    });
+  },
+);

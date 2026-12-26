@@ -83,10 +83,24 @@ export function projectThreadShellForVanillaWorkspace(
   if (isEverythingWorkspaceId(targetWorkspaceId)) {
     const activeStates = states.filter((entry) => entry.archivedAt === null);
     const allArchived = states.length > 0 && activeStates.length === 0;
+    const archivedAt =
+      shell.archivedAt !== null
+        ? shell.archivedAt
+        : allArchived
+          ? parseIsoOrFallback(
+              states.reduce<string | null>(
+                (latest, entry) =>
+                  entry.archivedAt !== null && (latest === null || entry.archivedAt > latest)
+                    ? entry.archivedAt
+                    : latest,
+                null,
+              ),
+              shell.updatedAt,
+            )
+          : null;
     const isSettled =
-      activeStates.length > 0
-        ? activeStates.every((entry) => entry.settledAt !== null)
-        : shell.settledOverride === "settled";
+      shell.settledOverride === "settled" ||
+      (activeStates.length > 0 && activeStates.every((entry) => entry.settledAt !== null));
     const latestSettledIso = isSettled
       ? activeStates.reduce<string | null>(
           (latest, entry) =>
@@ -96,17 +110,14 @@ export function projectThreadShellForVanillaWorkspace(
           null,
         )
       : null;
-    const latestArchivedIso = allArchived
-      ? states.reduce<string | null>(
-          (latest, entry) =>
-            entry.archivedAt !== null && (latest === null || entry.archivedAt > latest)
-              ? entry.archivedAt
-              : latest,
-          null,
-        )
-      : null;
-    let pinnedAt = shell.pinnedAt ?? null;
-    if (profile?.defaultViewPinnedThreadKeys !== undefined && scopedKey !== undefined) {
+    let pinnedAt: DateTime.Utc | null =
+      isSettled || archivedAt !== null ? null : (shell.pinnedAt ?? null);
+    if (
+      !isSettled &&
+      archivedAt === null &&
+      profile?.defaultViewPinnedThreadKeys !== undefined &&
+      scopedKey !== undefined
+    ) {
       pinnedAt = profile.defaultViewPinnedThreadKeys.includes(scopedKey)
         ? (pinnedAt ?? shell.updatedAt)
         : null;
@@ -121,9 +132,7 @@ export function projectThreadShellForVanillaWorkspace(
       settledAt: isSettled
         ? parseIsoOrFallback(latestSettledIso, shell.settledAt ?? shell.updatedAt)
         : null,
-      archivedAt: allArchived
-        ? parseIsoOrFallback(latestArchivedIso, shell.archivedAt ?? shell.updatedAt)
-        : shell.archivedAt,
+      archivedAt,
       pinnedAt,
       pinOrderKey: pinnedAt !== null ? (shell.pinOrderKey ?? null) : null,
       group,
@@ -146,10 +155,12 @@ export function projectThreadShellForVanillaWorkspace(
     const pinnedOverride = profile.defaultViewPinnedThreadKeys;
     const groupOverride = profile.defaultViewGroups;
     if (pinnedOverride === undefined && groupOverride === undefined) return shell;
+    const clearedPin = shell.settledOverride === "settled" || shell.archivedAt !== null;
     const isPinned =
-      pinnedOverride !== undefined
+      !clearedPin &&
+      (pinnedOverride !== undefined
         ? pinnedOverride.includes(scopedKey)
-        : shell.pinnedAt !== null && shell.pinnedAt !== undefined;
+        : shell.pinnedAt !== null && shell.pinnedAt !== undefined);
     const nextGroup =
       groupOverride !== undefined ? (groupOverride[scopedKey] ?? null) : (shell.group ?? null);
     return {
@@ -178,18 +189,29 @@ export function projectThreadShellForVanillaWorkspace(
     };
   }
 
-  const isSettled = targetState.settledAt !== null;
-  const settledAt = isSettled ? parseIsoOrFallback(targetState.settledAt, shell.updatedAt) : null;
   const archivedAt =
-    targetState.archivedAt !== null
-      ? parseIsoOrFallback(targetState.archivedAt, shell.updatedAt)
-      : null;
+    shell.archivedAt !== null
+      ? shell.archivedAt
+      : targetState.archivedAt !== null
+        ? parseIsoOrFallback(targetState.archivedAt, shell.updatedAt)
+        : null;
+  const isSettled = targetState.settledAt !== null || shell.settledOverride === "settled";
+  const settledAt = isSettled
+    ? parseIsoOrFallback(targetState.settledAt, shell.settledAt ?? shell.updatedAt)
+    : null;
 
   let pinnedAt: DateTime.Utc | null =
-    targetState.pinnedAt !== null
-      ? parseIsoOrFallback(targetState.pinnedAt, shell.updatedAt)
-      : null;
-  if (profile?.defaultViewPinnedThreadKeys !== undefined && scopedKey !== undefined) {
+    isSettled || archivedAt !== null
+      ? null
+      : targetState.pinnedAt !== null
+        ? parseIsoOrFallback(targetState.pinnedAt, shell.updatedAt)
+        : null;
+  if (
+    !isSettled &&
+    archivedAt === null &&
+    profile?.defaultViewPinnedThreadKeys !== undefined &&
+    scopedKey !== undefined
+  ) {
     pinnedAt = profile.defaultViewPinnedThreadKeys.includes(scopedKey)
       ? (pinnedAt ?? shell.pinnedAt ?? shell.updatedAt)
       : null;

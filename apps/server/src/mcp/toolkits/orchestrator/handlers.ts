@@ -400,19 +400,6 @@ const handlers = {
                       };
                       const fallbackMode = mode === "steer" ? "steer" : "auto";
                       yield* threads.sendToThread({ ...baseSend, mode: fallbackMode }).pipe(
-                        Effect.catchIf(
-                          (error) =>
-                            fallbackMode === "steer" &&
-                            error._tag === "ThreadManagementNoSteerableRunError",
-                          () =>
-                            threads.sendToThread({
-                              ...baseSend,
-                              commandId: CommandId.make(
-                                `async-inbox:fallback-auto:${delivery.deliveryId}`,
-                              ),
-                              mode: "auto",
-                            }),
-                        ),
                         Effect.asVoid,
                         Effect.catchCause((cause) =>
                           Effect.logWarning(

@@ -8,6 +8,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import { mcpServerVariableRecord, type McpStdioTransport } from "@t3tools/contracts";
 import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
+import type { AgentScopeShape } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
@@ -244,6 +245,12 @@ join_agent_scope "$2" 2>/dev/null < "/proc/$1/cgroup" >/dev/null || echo unscope
 shift 2
 exec "$@" 2>/dev/null`;
 
+export interface ClaudeStdioKeeper {
+  readonly keeperPath: string;
+  readonly socketFor: (key: string) => string;
+  readonly agentScope?: Pick<AgentScopeShape, "wrap" | "stop"> | undefined;
+}
+
 export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
   function* (input: {
     session: McpProviderSessionConfig;
@@ -257,6 +264,7 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
     pid: () => number | undefined;
     track?: (pid: number) => void | (() => void);
     unscoped?: (pid: number) => void | (() => void);
+    keeper?: ClaudeStdioKeeper | undefined;
   }) {
     const { session, options, routes, eager, directory, unit } = input;
     const { cwd, env, settings = {}, mcpServers } = options;
@@ -297,7 +305,9 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const now = yield* Clock.currentTimeMillis;
-    const runFork = Effect.runForkWith(yield* Effect.context<never>());
+    const context = yield* Effect.context<never>();
+    const runFork = Effect.runForkWith(context);
+    const runPromise = Effect.runPromiseWith(context);
     const platform = yield* HostProcess.Platform;
     const startupMs = timeoutMs(source.environment.MCP_TIMEOUT, 30_000);
     const toolMs = timeoutMs(source.environment.MCP_TOOL_TIMEOUT, 100_000_000);
@@ -363,7 +373,48 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
       const command = yield* resolveSpawnCommand(transport.command, transport.args, {
         env: environment,
       });
-      const connect = (push: Parameters<typeof connectStdio>[1]) => {
+      const id = "~" + NodeCrypto.randomUUID();
+      const connect = async (push: Parameters<typeof connectStdio>[1]) => {
+        if (input.keeper !== undefined && platform !== "win32") {
+          const keeper = input.keeper;
+          const socket = keeper.socketFor(`${id}-${NodeCrypto.randomUUID().slice(0, 8)}`);
+          const serveArgs = ["serve", socket, "--", command.command, ...command.args];
+          const wrapped = keeper.agentScope
+            ? await runPromise(
+                keeper.agentScope.wrap({
+                  command: keeper.keeperPath,
+                  args: serveArgs,
+                  name: "mcp-stdio",
+                  env: environment,
+                  survivesRestart: true,
+                  shared: true,
+                }),
+              )
+            : { command: keeper.keeperPath, args: serveArgs, unit: undefined };
+          const child = (input.spawn ?? LaunchedChild.spawnNative)(
+            keeper.keeperPath,
+            ["launch", socket, "--", wrapped.command, ...wrapped.args],
+            {
+              cwd,
+              env: environment,
+              detached: true,
+              stdio: ["pipe", "pipe", "ignore"],
+            },
+          );
+          child.once("spawn", () => {
+            const unregister = child.pid && input.track?.(child.pid);
+            if (unregister) child.once("exit", unregister);
+          });
+          return connectStdio(child, push, {
+            socket,
+            unit: wrapped.unit ?? null,
+            onExit: (detached) => {
+              if (!detached && wrapped.unit !== undefined && keeper.agentScope !== undefined) {
+                runFork(keeper.agentScope.stop(wrapped.unit).pipe(Effect.ignore));
+              }
+            },
+          });
+        }
         const child =
           platform === "win32"
             ? SpawnWorker.spawnPiped(command.command, command.args, {
@@ -446,7 +497,6 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
           if (marker === expected) marker = undefined;
         }
       }, catalogWrites.withPermits(1));
-      const id = "~" + NodeCrypto.randomUUID();
       const route = yield* makeStdioRoute(
         server,
         (push) =>

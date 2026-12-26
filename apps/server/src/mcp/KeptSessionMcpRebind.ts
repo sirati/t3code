@@ -65,7 +65,7 @@ const buildSyntheticMcpRequest = (
 export type AuthenticatedMcpHttpEffect = Effect.Effect<
   HttpServerResponse.HttpServerResponse,
   Types.unhandled,
-  McpInvocationContext.McpInvocationContext
+  McpInvocationContext.McpInvocationContext | HttpServerRequest.HttpServerRequest
 >;
 
 /**
@@ -215,29 +215,70 @@ export function makeKeptSessionMcpRebinder(serverVersion: string) {
       }
       return finalizeResponse(yield* runEffectWithRequest(request));
     }
-    if (request.method === "POST" && !terminatedKeptSessions.has(rebindKey)) {
+    if (request.method === "GET" && !terminatedKeptSessions.has(rebindKey)) {
       const mapped = reboundKeptSessions.get(rebindKey);
+      let fallbackResponse: HttpServerResponse.HttpServerResponse;
       if (mapped !== undefined) {
         const mappedRequest = request.modify({
           headers: Headers.set(request.headers, "mcp-session-id", mapped),
         });
         const mappedResponse = yield* runEffectWithRequest(mappedRequest);
-        if (mappedResponse.status === 404) {
-          reboundKeptSessions.delete(rebindKey);
+        if (mappedResponse.status !== 404) {
+          return finalizeResponse(mappedResponse);
         }
-        return finalizeResponse(mappedResponse);
-      }
-      const firstResponse = yield* runEffectWithRequest(request);
-      if (firstResponse.status !== 404) {
-        return finalizeResponse(firstResponse);
-      }
-      const bodyText = yield* request.text.pipe(Effect.orElseSucceed(() => undefined));
-      if (bodyText === undefined) {
-        return finalizeResponse(firstResponse);
+        reboundKeptSessions.delete(rebindKey);
+        fallbackResponse = mappedResponse;
+      } else {
+        const firstResponse = yield* runEffectWithRequest(request);
+        if (firstResponse.status !== 404) {
+          return finalizeResponse(firstResponse);
+        }
+        fallbackResponse = firstResponse;
       }
       const reboundSessionId = yield* rebindKeptSession(rebindKey);
       if (reboundSessionId === undefined) {
-        return finalizeResponse(firstResponse);
+        return finalizeResponse(fallbackResponse);
+      }
+      const retryRequest = request.modify({
+        headers: Headers.set(request.headers, "mcp-session-id", reboundSessionId),
+      });
+      return finalizeResponse(yield* runEffectWithRequest(retryRequest));
+    }
+    if (request.method === "POST" && !terminatedKeptSessions.has(rebindKey)) {
+      const mapped = reboundKeptSessions.get(rebindKey);
+      const bodyText = yield* request.text.pipe(Effect.orElseSucceed(() => undefined));
+      let fallbackResponse: HttpServerResponse.HttpServerResponse;
+      if (mapped !== undefined) {
+        const mappedRequest =
+          bodyText !== undefined
+            ? buildSyntheticMcpRequest(request, {
+                setHeaders: { "mcp-session-id": mapped },
+                body: bodyText,
+              })
+            : request.modify({
+                headers: Headers.set(request.headers, "mcp-session-id", mapped),
+              });
+        const mappedResponse = yield* runEffectWithRequest(mappedRequest);
+        if (mappedResponse.status !== 404) {
+          return finalizeResponse(mappedResponse);
+        }
+        reboundKeptSessions.delete(rebindKey);
+        fallbackResponse = mappedResponse;
+      } else {
+        const initialRequest =
+          bodyText !== undefined ? buildSyntheticMcpRequest(request, { body: bodyText }) : request;
+        const firstResponse = yield* runEffectWithRequest(initialRequest);
+        if (firstResponse.status !== 404) {
+          return finalizeResponse(firstResponse);
+        }
+        fallbackResponse = firstResponse;
+      }
+      if (bodyText === undefined) {
+        return finalizeResponse(fallbackResponse);
+      }
+      const reboundSessionId = yield* rebindKeptSession(rebindKey);
+      if (reboundSessionId === undefined) {
+        return finalizeResponse(fallbackResponse);
       }
       const retryRequest = buildSyntheticMcpRequest(request, {
         setHeaders: { "mcp-session-id": reboundSessionId },

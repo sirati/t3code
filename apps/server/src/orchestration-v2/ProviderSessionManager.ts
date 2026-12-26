@@ -973,7 +973,9 @@ export const layerWithOptions = (
               .revokeThread(threadId, { preserveKept: true })
               .pipe(
                 Effect.andThen(
-                  Option.isSome(mcpGateway) ? mcpGateway.value.forgetThread(threadId) : Effect.void,
+                  Option.isSome(mcpGateway)
+                    ? mcpGateway.value.forgetThread(threadId, { preserveKept: true })
+                    : Effect.void,
                 ),
                 Effect.uninterruptible,
               );
@@ -2017,29 +2019,32 @@ export const layerWithOptions = (
             Option.match(entry, {
               onNone: () => Effect.void,
               onSome: (entry) =>
-                // Revoke recorded credentials after process death, except those held by live replacements.
-                Ref.get(sessions).pipe(
-                  Effect.flatMap((current) =>
-                    Effect.forEach(
-                      entry.mcpCredentialIdByThread,
-                      ([threadId, mcpCredentialId]) => {
-                        // Only holders of this credential may prevent its revocation; stale credentials must not leak it.
-                        const heldElsewhere =
-                          isMcpCredentialReserved(threadId, mcpCredentialId) ||
-                          Array.from(current.values()).some(
-                            (other) =>
-                              other !== entry &&
-                              (other.attachedThreadIds.has(threadId) ||
-                                other.mcpCredentialIdByThread.get(threadId) === mcpCredentialId),
-                          );
-                        return heldElsewhere
-                          ? Effect.void
-                          : clearMcpSession(threadId, mcpCredentialId);
-                      },
-                      { discard: true },
+                input.reason === "server_shutdown" && isKeptOrDetaching(input.providerSessionId)
+                  ? Effect.void
+                  : // Revoke recorded credentials after process death, except those held by live replacements.
+                    Ref.get(sessions).pipe(
+                      Effect.flatMap((current) =>
+                        Effect.forEach(
+                          entry.mcpCredentialIdByThread,
+                          ([threadId, mcpCredentialId]) => {
+                            // Only holders of this credential may prevent its revocation; stale credentials must not leak it.
+                            const heldElsewhere =
+                              isMcpCredentialReserved(threadId, mcpCredentialId) ||
+                              Array.from(current.values()).some(
+                                (other) =>
+                                  other !== entry &&
+                                  (other.attachedThreadIds.has(threadId) ||
+                                    other.mcpCredentialIdByThread.get(threadId) ===
+                                      mcpCredentialId),
+                              );
+                            return heldElsewhere
+                              ? Effect.void
+                              : clearMcpSession(threadId, mcpCredentialId);
+                          },
+                          { discard: true },
+                        ),
+                      ),
                     ),
-                  ),
-                ),
             }),
         ).pipe(
           Effect.catchCause((cause) =>

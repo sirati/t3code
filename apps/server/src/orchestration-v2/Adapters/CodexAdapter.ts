@@ -10564,11 +10564,25 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               },
             });
           }
-          if (consumers.length === 0 && busy) {
+          const activeProviderThreadIds = new Set(consumers.map((c) => c.providerThreadId));
+          for (const rootThread of rootProviderThreads.values()) {
+            if (rootThread.appThreadId == null || activeProviderThreadIds.has(rootThread.id)) {
+              continue;
+            }
+            activeProviderThreadIds.add(rootThread.id);
+            consumers.push({
+              threadId: rootThread.appThreadId,
+              providerThreadId: rootThread.id,
+              nativeTurnIds: [],
+              continueRun: false,
+            });
+          }
+          if (consumers.length === 0) {
             consumers.push({
               threadId: fallbackThreadId,
               providerThreadId: fallbackProviderThreadId,
               nativeTurnIds: [],
+              continueRun: false,
             });
           }
           return {

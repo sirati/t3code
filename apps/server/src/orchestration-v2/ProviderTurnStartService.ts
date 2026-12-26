@@ -4205,13 +4205,14 @@ export const layer: Layer.Layer<
           if (providerThread === undefined || providerThread.providerSessionId === null) {
             return "failed" as const;
           }
+          const consumerContinueRun = consumer.continueRun ?? keptSession.continueRun;
           const activeRun =
             (consumer.runId === undefined
               ? undefined
               : baseProjection.runs.find(
                   (candidate) => candidate.id === consumer.runId && candidate.status === "running",
                 )) ??
-            (keptSession.continueRun
+            (consumerContinueRun
               ? baseProjection.runs.findLast(
                   (candidate) =>
                     candidate.providerThreadId === providerThread.id &&
@@ -4223,7 +4224,7 @@ export const layer: Layer.Layer<
           );
 
           if (activeRun === undefined) {
-            if (keptSession.continueRun) {
+            if (consumerContinueRun) {
               // Legacy pre-upgrade record whose run was cancelled by the old server before restart.
               return "legacy" as const;
             }

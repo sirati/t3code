@@ -63,6 +63,7 @@ import * as ForkToolkits from "./ForkToolkits.ts";
 import { makeKeptSessionMcpRebinder } from "./KeptSessionMcpRebind.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpRequestDrain from "./McpRequestDrain.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as ToolFailures from "./ToolFailures.ts";
@@ -500,6 +501,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     };
   });
   const keptSessionRebinder = makeKeptSessionMcpRebinder(packageJson.version);
+  const requestDrain = Option.getOrUndefined(
+    yield* Effect.serviceOption(McpRequestDrain.McpRequestDrain),
+  );
 
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
   return Effect.fnUntraced(function* (httpEffect) {
@@ -531,16 +535,24 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
           ? (effect) => effect
           : Effect.provideService(HttpServerRequest.HttpServerRequest, targetRequest),
       );
-    const rebound = yield* keptSessionRebinder.handle({
-      request,
-      admitted,
-      httpEffect,
-      runEffectWithRequest,
-      finalizeResponse,
+    const executeRequest = Effect.gen(function* () {
+      const rebound = yield* keptSessionRebinder.handle({
+        request,
+        admitted,
+        httpEffect,
+        runEffectWithRequest,
+        finalizeResponse,
+      });
+      if (rebound !== undefined) return rebound;
+      return finalizeResponse(yield* runEffectWithRequest(request));
     });
-    if (rebound !== undefined) return rebound;
-
-    return finalizeResponse(yield* runEffectWithRequest(request));
+    const shouldTrackDrain =
+      requestDrain !== undefined &&
+      request.method !== "GET" &&
+      request.headers["mcp-method"] !== "events/stream";
+    return shouldTrackDrain
+      ? yield* requestDrain.trackResponse(executeRequest)
+      : yield* executeRequest;
   }) satisfies McpAuthMiddleware;
 }).pipe(Effect.withSpan("McpHttpServer.makeAuthMiddleware"));
 

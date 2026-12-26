@@ -2158,6 +2158,18 @@ export const makeClaudeQueryRunner = (
               directory: catalogDirectory,
               unit,
               spawn: launchChild,
+              ...(keeperPath !== undefined &&
+              !input.untracked &&
+              platform !== "win32" &&
+              gateway?.stdioSocketFor !== undefined
+                ? {
+                    keeper: {
+                      keeperPath,
+                      socketFor: gateway.stdioSocketFor,
+                      agentScope,
+                    },
+                  }
+                : {}),
               track: (pid) => {
                 startedStdio = true;
                 if (unit && platform === "win32") runFork(agentScope.hold(unit, pid));
@@ -2195,13 +2207,21 @@ export const makeClaudeQueryRunner = (
             )
           : [];
       // Stop the routes now. The CLI can still read its settings until it exits.
-      const closeStdio = Effect.sync(() =>
-        spawnedProcess && !processExited ? stdio?.closeRoutes() : stdio?.close(),
-      );
+      const closeStdio = Effect.sync(() => {
+        if (
+          sessionKeeper?.isDetaching?.(input.providerSessionId) === true ||
+          sessionKeeper?.isKeptForShutdown?.(input.providerSessionId) === true
+        ) {
+          return;
+        }
+        if (spawnedProcess && !processExited) stdio?.closeRoutes();
+        else stdio?.close();
+      });
       const spawnClaudeCodeProcess = (spawnOptions: ClaudeSpawnOptions) => {
         const child = spawnProcess(spawnOptions);
         spawnedProcess = child;
-        child.once("exit", () => {
+        child.once("exit", (code, signal) => {
+          if (isDetachedExit(code, signal)) return;
           if (descendants) {
             // Stop polling the dead CLI's pid immediately, but give MCP helpers time to exit.
             descendants.retire();
@@ -2210,7 +2230,10 @@ export const makeClaudeQueryRunner = (
           }
         });
         if (stdio) {
-          child.once("exit", stdio.close);
+          child.once("exit", (code, signal) => {
+            if (isDetachedExit(code, signal)) return;
+            stdio.close();
+          });
           child.once("error", stdio.close);
         }
         // A spawn that fails emits only "error".
@@ -2282,40 +2305,44 @@ export const makeClaudeQueryRunner = (
                       orElse: timedOut("initialize"),
                     }),
                   );
-                  const onStartupPhase = input.onStartupPhase ?? (() => Effect.void);
-                  yield* onStartupPhase("mcp");
-                  const foreground = { ...mcpServers };
-                  if (initialized?.mcp_servers_applied) {
-                    for (const [name] of background) delete foreground[name];
-                  } else if (background.length) {
-                    // A wrapper or downgrade can replace the CLI without changing its path.
-                    input.forgetMcpTimeouts?.();
-                  }
-                  // Errors and mcp_status can echo headers; log only server names.
-                  const failed = yield* Effect.tryPromise({
-                    try: () => queryRuntime.setMcpServers(foreground),
-                    catch: (cause) => queryRunnerError(cause, "setMcpServers"),
-                  }).pipe(
-                    Effect.map((result) => Object.keys(result.errors)),
-                    Effect.orElseSucceed(() => Object.keys(foreground)),
-                    Effect.timeoutOrElse({
-                      duration: CLAUDE_MCP_REGISTRATION_TIMEOUT,
-                      orElse: timedOut("setMcpServers"),
-                    }),
-                    // A timed-out registration reopens the CLI, which boots before it registers again.
-                    Effect.ensuring(Effect.suspend(() => onStartupPhase(undefined))),
-                  );
-                  if (stdio?.late && !processExited) {
-                    // User commands normally connect without holding up the first turn.
-                    void queryRuntime
-                      .setMcpServers({ ...foreground, ...stdio.late })
-                      .catch(() => {});
-                  }
-                  if (failed.length > 0) {
-                    yield* Effect.logWarning("orchestration-v2.claude-mcp-servers-unavailable", {
-                      threadId: input.threadId,
-                      servers: failed,
-                    });
+                  // A reattached kept CLI already configured its live MCP servers before reload;
+                  // calling setMcpServers again would disconnect or replace active MCP sessions.
+                  if (reattach === undefined) {
+                    const onStartupPhase = input.onStartupPhase ?? (() => Effect.void);
+                    yield* onStartupPhase("mcp");
+                    const foreground = { ...mcpServers };
+                    if (initialized?.mcp_servers_applied) {
+                      for (const [name] of background) delete foreground[name];
+                    } else if (background.length) {
+                      // A wrapper or downgrade can replace the CLI without changing its path.
+                      input.forgetMcpTimeouts?.();
+                    }
+                    // Errors and mcp_status can echo headers; log only server names.
+                    const failed = yield* Effect.tryPromise({
+                      try: () => queryRuntime.setMcpServers(foreground),
+                      catch: (cause) => queryRunnerError(cause, "setMcpServers"),
+                    }).pipe(
+                      Effect.map((result) => Object.keys(result.errors)),
+                      Effect.orElseSucceed(() => Object.keys(foreground)),
+                      Effect.timeoutOrElse({
+                        duration: CLAUDE_MCP_REGISTRATION_TIMEOUT,
+                        orElse: timedOut("setMcpServers"),
+                      }),
+                      // A timed-out registration reopens the CLI, which boots before it registers again.
+                      Effect.ensuring(Effect.suspend(() => onStartupPhase(undefined))),
+                    );
+                    if (stdio?.late && !processExited) {
+                      // User commands normally connect without holding up the first turn.
+                      void queryRuntime
+                        .setMcpServers({ ...foreground, ...stdio.late })
+                        .catch(() => {});
+                    }
+                    if (failed.length > 0) {
+                      yield* Effect.logWarning("orchestration-v2.claude-mcp-servers-unavailable", {
+                        threadId: input.threadId,
+                        servers: failed,
+                      });
+                    }
                   }
                 }
                 yield* logProtocolEvent({
@@ -18685,6 +18712,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           if (!busy) {
             return {
               busy: false,
+              continueRun: false,
               threadId: route.threadId,
               providerThreadId: route.providerThreadId,
             };

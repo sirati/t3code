@@ -138,6 +138,7 @@ import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
 import * as McpClientOAuth from "./mcp/McpClientOAuth.ts";
 import * as McpGateway from "./mcp/McpGateway.ts";
+import * as McpRequestDrain from "./mcp/McpRequestDrain.ts";
 import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
 import * as McpServerIcons from "./mcp/McpServerIcons.ts";
 import * as McpSignInNotices from "./mcp/McpSignInNotices.ts";
@@ -1545,7 +1546,27 @@ const layerMakeServer = Layer.unwrap(
     }).pipe(
       withUntracedRequests,
       withRootRequestSpans,
-      Layer.tap(() => Deferred.succeed(routesReady, undefined).pipe(Effect.orDie)),
+      Layer.tap(() =>
+        Effect.gen(function* () {
+          const asyncInbox = Option.getOrUndefined(
+            yield* Effect.serviceOption(AsyncInboxService.AsyncInboxService),
+          );
+          const mcpDrain = Option.getOrUndefined(
+            yield* Effect.serviceOption(McpRequestDrain.McpRequestDrain),
+          );
+          yield* Effect.addFinalizer(() =>
+            Effect.gen(function* () {
+              if (asyncInbox?.prepareForReload !== undefined) {
+                yield* asyncInbox.prepareForReload.pipe(Effect.ignore);
+              }
+              if (mcpDrain !== undefined) {
+                yield* mcpDrain.drain().pipe(Effect.ignore);
+              }
+            }),
+          );
+          yield* Deferred.succeed(routesReady, undefined).pipe(Effect.orDie);
+        }),
+      ),
     );
     const layerServerApplication = Layer.mergeAll(
       // Discard unused forks before runtime shutdown closes the provider connections.
@@ -1565,8 +1586,11 @@ const layerMakeServer = Layer.unwrap(
       Layer.merge(layerTailscaleServe),
       // One gateway for the sessions that route through it and the /mcp/up route that serves them.
       Layer.provideMerge(
-        McpGateway.layer.pipe(
-          Layer.provideMerge(McpClientOAuth.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+        Layer.merge(
+          McpRequestDrain.layer,
+          McpGateway.layer.pipe(
+            Layer.provideMerge(McpClientOAuth.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+          ),
         ),
       ),
       Layer.provideMerge(AgentMcpServers.layer.pipe(Layer.provide(layerServerSettings))),

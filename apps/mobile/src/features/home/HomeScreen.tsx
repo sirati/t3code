@@ -158,6 +158,7 @@ interface HomeScreenProps {
   readonly onOpenThread: OpenThread;
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly workspaceKeyThreads?: ReadonlyArray<EnvironmentThreadShell>;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly catalogState: WorkspaceState;
   readonly environments: ReadonlyArray<
@@ -491,6 +492,7 @@ export function HomeScreen(props: HomeScreenProps) {
   const viewController = useMobileThreadListViewController({
     workspaces: mobileWorkspacesState,
     threads: props.threads,
+    ...(props.workspaceKeyThreads ? { workspaceKeyThreads: props.workspaceKeyThreads } : {}),
     environmentId: props.selectedEnvironmentId,
     fallbackProjectRefs: scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs,
     queuedThreadKeys,

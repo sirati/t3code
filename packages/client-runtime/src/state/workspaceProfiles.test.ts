@@ -25,6 +25,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -34,6 +35,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
   EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
   applyWorkspaceThreadStateStreamEvent,
+  beginOptimisticThreadWorkspaceOwnership,
   buildBulkThreadWorkspaceVisibilityEntries,
   buildClientWorkspaceAssignmentTargets,
   buildThreadWorkspaceVisibilityEntries,
@@ -50,6 +52,7 @@ import {
   planBulkThreadWorkspaceVisibilityChange,
   planWorkspaceSyncWrites,
   projectThreadShellForWorkspace,
+  resetOptimisticThreadWorkspaceStatesForTests,
   resolveActiveWorkspaceForEnvironment,
   resolveActiveWorkspaceSentFromKey,
   resolveConvergedWorkspacesState,
@@ -63,6 +66,7 @@ import {
   shouldLabelArchiveEverywhere,
   updateWorkspaceProfileInSettings,
   validateWorkspaceProfileName,
+  type EnvironmentWorkspaceThreadStates,
   type ProjectableWorkspaceThreadShell,
   type WorkspaceAffinityThreadNode,
   type WorkspaceSyncEnvironmentTarget,
@@ -1500,4 +1504,222 @@ describe("workspaceProfiles client-runtime state", () => {
       }),
     ).toBe(false);
   });
+
+  effectIt.effect(
+    "overlays optimistic workspace ownership immediately, resolves Everything to concrete default, prunes permanently on stream events, and rolls back cleanly",
+    () =>
+      Effect.gen(function* () {
+        const workspaces = [PERSONAL, WORK, EVERYTHING_WORKSPACE_PROFILE];
+        const events = yield* Queue.unbounded<WorkspaceThreadStateStreamEvent>();
+        const sessionRef = yield* SubscriptionRef.make<Option.Option<unknown>>(
+          Option.some({
+            id: "session-optimistic",
+            client: {
+              [WS_METHODS.workspaceProfilesSubscribeThreadStates]: () => Stream.fromQueue(events),
+            },
+            reportProtocolError: () => Effect.void,
+          }),
+        );
+        const supervisor = {
+          target: { environmentId: ENV_ID, label: "Test" },
+          session: sessionRef,
+        } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"];
+        const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+          followStream: <A, E>(
+            _environmentId: EnvironmentId,
+            source: Stream.Stream<A, E, EnvironmentSupervisor.EnvironmentSupervisor>,
+          ) =>
+            Stream.provideService(source, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+
+        const runtime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+        );
+        const atoms = createWorkspaceProfileEnvironmentAtoms(runtime);
+        const registry = AtomRegistry.make();
+        let waitPredicate: ((states: EnvironmentWorkspaceThreadStates) => boolean) | null = null;
+        let waitDeferred: Deferred.Deferred<void> | null = null;
+        const statesAtom = atoms.statesAtom(ENV_ID);
+        const unsubscribe = registry.subscribe(
+          statesAtom,
+          (states) => {
+            if (waitPredicate && waitDeferred && waitPredicate(states)) {
+              const target = waitDeferred;
+              waitPredicate = null;
+              waitDeferred = null;
+              Deferred.doneUnsafe(target, Exit.void);
+            }
+          },
+          { immediate: true },
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            unsubscribe();
+            registry.dispose();
+            resetOptimisticThreadWorkspaceStatesForTests();
+          }),
+        );
+
+        const pushAndAwait = (
+          event: WorkspaceThreadStateStreamEvent,
+          predicate: (states: EnvironmentWorkspaceThreadStates) => boolean,
+        ) =>
+          Effect.gen(function* () {
+            const done = yield* Deferred.make<void>();
+            waitPredicate = predicate;
+            waitDeferred = done;
+            yield* Queue.offer(events, event);
+            if (predicate(registry.get(statesAtom))) {
+              waitPredicate = null;
+              waitDeferred = null;
+              return;
+            }
+            yield* Deferred.await(done);
+          });
+
+        // Initial snapshot loads default concrete workspace "personal" with no rows.
+        yield* pushAndAwait(
+          { kind: "snapshot", defaultWorkspaceId: "personal", states: [] },
+          (states) => states.loaded,
+        );
+
+        // 1) Optimistic creation in non-default workspace "work" is immediately active in Work and otherWorkspaces in Personal.
+        const handleWork = beginOptimisticThreadWorkspaceOwnership({
+          environmentId: ENV_ID,
+          threadId: THREAD_1,
+          workspaceProfileId: "work",
+          group: { id: "g-1", name: "Launch" },
+        });
+        const afterStamp = registry.get(statesAtom);
+        expect(
+          afterStamp.statesByThreadId.get(THREAD_1)?.map((entry) => entry.workspaceId),
+        ).toEqual(["work"]);
+        expect(afterStamp.statesByThreadId.get(THREAD_1)?.[0]?.group).toEqual({
+          id: "g-1",
+          name: "Launch",
+        });
+        expect(
+          resolveThreadWorkspacePlacement({
+            activeWorkspaceId: "work",
+            workspaces,
+            defaultWorkspaceId: "personal",
+            statesForThread: afterStamp.statesByThreadId.get(THREAD_1) ?? [],
+            statesLoaded: afterStamp.loaded,
+          }),
+        ).toBe("active");
+        expect(
+          resolveThreadWorkspacePlacement({
+            activeWorkspaceId: "personal",
+            workspaces,
+            defaultWorkspaceId: "personal",
+            statesForThread: afterStamp.statesByThreadId.get(THREAD_1) ?? [],
+            statesLoaded: afterStamp.loaded,
+          }),
+        ).toBe("otherWorkspaces");
+
+        // 2) Server upsert permanently prunes the optimistic entry so a later server hide/remove cannot resurrect it.
+        const serverWorkRow: ThreadWorkspaceStateEntry = {
+          threadId: THREAD_1,
+          workspaceId: "work",
+          seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+          lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+          sentFromWorkspaceId: null,
+          settledAt: null,
+          archivedAt: null,
+          pinnedAt: null,
+          group: { id: "g-server", name: "Server Group" },
+        };
+        yield* pushAndAwait(
+          { kind: "upsert", entries: [serverWorkRow] },
+          (states) => states.statesByThreadId.get(THREAD_1)?.[0]?.group?.id === "g-server",
+        );
+        handleWork.confirm();
+        yield* pushAndAwait(
+          { kind: "thread.states.replaced", threadId: THREAD_1, entries: [] },
+          (states) => states.statesByThreadId.get(THREAD_1) === undefined,
+        );
+        expect(registry.get(statesAtom).statesByThreadId.get(THREAD_1)).toBeUndefined();
+
+        // 3) Everything resolves to the environment's concrete default workspace ("personal"), never "everything", and rolls back cleanly.
+        const handleEverything = beginOptimisticThreadWorkspaceOwnership({
+          environmentId: ENV_ID,
+          threadId: THREAD_2,
+          workspaceProfileId: EVERYTHING_WORKSPACE_PROFILE_ID,
+        });
+        expect(
+          registry
+            .get(statesAtom)
+            .statesByThreadId.get(THREAD_2)
+            ?.map((entry) => entry.workspaceId),
+        ).toEqual(["personal"]);
+        handleEverything.rollback();
+        expect(registry.get(statesAtom).statesByThreadId.get(THREAD_2)).toBeUndefined();
+
+        // 4) thread.deleted prunes optimistic-only entries immediately even when server state had no row yet.
+        beginOptimisticThreadWorkspaceOwnership({
+          environmentId: ENV_ID,
+          threadId: THREAD_2,
+          workspaceProfileId: "work",
+        });
+        expect(registry.get(statesAtom).statesByThreadId.get(THREAD_2)).toHaveLength(1);
+        yield* pushAndAwait(
+          { kind: "thread.deleted", threadId: THREAD_2 },
+          (states) => states.statesByThreadId.get(THREAD_2) === undefined,
+        );
+
+        // 5) Optimistic activation clears settledAt immediately on an existing partially-settled row and rolls back on failure.
+        const settledWorkRow: ThreadWorkspaceStateEntry = {
+          ...serverWorkRow,
+          settledAt: IsoDateTime.make("2026-04-10T11:00:00.000Z"),
+        };
+        const activePersonalRow: ThreadWorkspaceStateEntry = {
+          ...serverWorkRow,
+          workspaceId: "personal",
+          settledAt: null,
+        };
+        yield* pushAndAwait(
+          {
+            kind: "thread.states.replaced",
+            threadId: THREAD_1,
+            entries: [activePersonalRow, settledWorkRow],
+          },
+          (states) => states.statesByThreadId.get(THREAD_1)?.length === 2,
+        );
+        expect(
+          resolveThreadWorkspacePlacement({
+            activeWorkspaceId: "work",
+            workspaces,
+            defaultWorkspaceId: "personal",
+            statesForThread: registry.get(statesAtom).statesByThreadId.get(THREAD_1) ?? [],
+            statesLoaded: true,
+          }),
+        ).toBe("otherWorkspaces");
+
+        const activateHandle = beginOptimisticThreadWorkspaceOwnership({
+          environmentId: ENV_ID,
+          threadId: THREAD_1,
+          workspaceProfileId: "work",
+          kind: "activate",
+        });
+        expect(
+          resolveThreadWorkspacePlacement({
+            activeWorkspaceId: "work",
+            workspaces,
+            defaultWorkspaceId: "personal",
+            statesForThread: registry.get(statesAtom).statesByThreadId.get(THREAD_1) ?? [],
+            statesLoaded: true,
+          }),
+        ).toBe("active");
+        activateHandle.rollback();
+        expect(
+          resolveThreadWorkspacePlacement({
+            activeWorkspaceId: "work",
+            workspaces,
+            defaultWorkspaceId: "personal",
+            statesForThread: registry.get(statesAtom).statesByThreadId.get(THREAD_1) ?? [],
+            statesLoaded: true,
+          }),
+        ).toBe("otherWorkspaces");
+      }),
+  );
 });

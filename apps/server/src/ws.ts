@@ -4102,7 +4102,15 @@ const layerWsRpc = (
                         projectId: input.projectId,
                         workspaceStrategy,
                       });
-                      const launched = yield* ThreadMessageIntake.launchThread({
+                      const explicitWorkspaceProfileId = Option.isSome(workspaceProfilesOption)
+                        ? (input.workspaceProfileId ??
+                          (serverAuth.getSessionWorkspaceProfileId !== undefined
+                            ? yield* serverAuth
+                                .getSessionWorkspaceProfileId(currentSessionId)
+                                .pipe(Effect.orElseSucceed(() => null))
+                            : null))
+                        : undefined;
+                      return yield* ThreadMessageIntake.launchThread({
                         ...(projectCheckStartedAt && { projectCheckStartedAt }),
                         commandId: input.commandId,
                         ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
@@ -4135,28 +4143,10 @@ const layerWsRpc = (
                             }),
                         createdBy: "user",
                         creationSource: input.creationSource ?? "web",
-                        // ws.ts records the user's explicit or session workspace below.
-                        skipWorkspaceAffinity: true,
+                        ...(explicitWorkspaceProfileId === undefined
+                          ? {}
+                          : { workspaceProfileId: explicitWorkspaceProfileId }),
                       });
-                      if (Option.isSome(workspaceProfilesOption)) {
-                        const fallbackWorkspaceProfileId =
-                          input.workspaceProfileId === undefined &&
-                          serverAuth.getSessionWorkspaceProfileId !== undefined
-                            ? yield* serverAuth
-                                .getSessionWorkspaceProfileId(currentSessionId)
-                                .pipe(Effect.orElseSucceed(() => null))
-                            : null;
-                        yield* workspaceProfilesOption.value
-                          .recordThreadCreated({
-                            threadId: launched.threadId,
-                            workspaceProfileId:
-                              input.workspaceProfileId ?? fallbackWorkspaceProfileId ?? undefined,
-                            group: input.group ?? null,
-                            reuseExistingThread: input.reuseExistingThread,
-                          })
-                          .pipe(Effect.ignore);
-                      }
-                      return launched;
                     }).pipe(Effect.provide(intakeContext)),
                   )
                   .pipe(

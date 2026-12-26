@@ -16,6 +16,7 @@ import { parseRateTable, priceUsage } from "../../usage/usagePricing.ts";
 
 import {
   decodeAntigravityUsageCache,
+  decodeAntigravityUsageCacheDocument,
   encodeAntigravityUsageCache,
   makeAntigravityUsageCache,
   readAntigravityUsage,
@@ -711,5 +712,59 @@ describe("readAntigravityUsage", () => {
         before,
       );
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "compacts duplicate within-database candidates while preserving cross-database model resolution",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const dir = yield* tempDir;
+        const stamp = protoNumber(1, 1780000000);
+        const usage = [
+          ...protoNumber(2, 100),
+          ...protoNumber(3, 40),
+          ...protoNumber(5, 20),
+          ...protoText(11, "dup-response"),
+        ];
+        const generation = protoBytes(1, [
+          ...protoBytes(4, usage),
+          ...protoText(19, "Gemini 3 Pro"),
+          ...protoBytes(9, protoBytes(4, stamp)),
+        ]);
+        const step = [...protoBytes(9, usage), ...protoBytes(8, stamp)];
+        yield* seedDatabase(path.join(dir, "dup.db"), (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              new Uint8Array(generation),
+            ]);
+            yield* db.run("INSERT INTO steps VALUES (?, ?)", [0, new Uint8Array(step)]);
+            yield* db.run("INSERT INTO steps VALUES (?, ?)", [1, new Uint8Array(step)]);
+          }),
+        );
+
+        const cache = makeAntigravityUsageCache();
+        const result = yield* readAntigravityUsage(dir, 0, cache);
+        assert.strictEqual(records(result).length, 1);
+        const encoded = JSON.parse(encodeAntigravityUsageCache(cache)) as {
+          readonly databases: Record<string, { readonly c?: unknown[][] }>;
+        };
+        const [dbKey, entry] = Object.entries(encoded.databases)[0]!;
+        assert.strictEqual(entry.c?.length, 1);
+
+        // Simulate a legacy uncompacted snapshot with 3 duplicate copies of the same candidate.
+        const row = entry.c![0]!;
+        const legacyDoc = {
+          ...encoded,
+          databases: {
+            [dbKey]: { ...entry, c: [row, [...row], [...row]] },
+          },
+        };
+        const decoded = decodeAntigravityUsageCacheDocument(legacyDoc);
+        assert.strictEqual(decoded.removedCandidates, 2);
+        assert.strictEqual(decoded.databases.get(dbKey)?.data?.candidates.length, 1);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

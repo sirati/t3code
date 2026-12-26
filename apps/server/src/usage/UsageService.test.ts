@@ -2940,9 +2940,23 @@ describe("UsageService", () => {
           const changes = yield* Effect.promise(() => NodeFSP.stat(`${cachePath}.changes`));
           assert.isBelow(changes.size, base.size);
         }
-        yield* Effect.forEach(paths, (file) => Effect.promise(() => NodeFSP.rm(file)));
+        // Adding a brand-new transcript when deleted files already exist reorders walked entries
+        // ahead of deleted ones; the base snapshot must stay untouched via fileOrder in .changes.
+        yield* Effect.promise(() => NodeFSP.rm(paths[15]!));
+        const insertedPath = NodePath.join(NodePath.dirname(transcript), "000-new-session.jsonl");
+        yield* Effect.promise(() => NodeFSP.writeFile(insertedPath, claudeLine(99, 3)));
+        const withInserted = yield* UsageService.make;
+        assert.strictEqual(totalOutputTokens(yield* withInserted.readSummary(WINDOW)), 23);
+        yield* withInserted.awaitPersisted;
+        const savedAfterInsert = yield* Effect.promise(() => NodeFSP.stat(cachePath));
+        assert.strictEqual(savedAfterInsert.ino, base.ino);
+        assert.strictEqual(savedAfterInsert.size, base.size);
+
+        yield* Effect.forEach([...paths.slice(0, 15), insertedPath], (file) =>
+          Effect.promise(() => NodeFSP.rm(file)),
+        );
         const restored = yield* UsageService.make;
-        assert.strictEqual(totalOutputTokens(yield* restored.readSummary(WINDOW)), 20);
+        assert.strictEqual(totalOutputTokens(yield* restored.readSummary(WINDOW)), 23);
         yield* restored.awaitPersisted;
       }).pipe(
         Effect.scoped,
@@ -3848,6 +3862,92 @@ describe("UsageService", () => {
         }).pipe(
           Effect.scoped,
           Effect.provide(layerService({ prefix: "usage-service-revision-test", home, settings })),
+        );
+      }),
+  );
+
+  it.effect(
+    "keeps Claude fork sessions distinct when the original is replaced and the cache restarts",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        const fork = NodePath.join(NodePath.dirname(transcript), "fork.jsonl");
+        const line = (id: number, session: string) => claudeLine(id, id, "claude-fable-5", session);
+        const hourly: UsageSummaryInput = {
+          ...WINDOW,
+          resolution: "hour",
+          sinceTime: "2026-08-01T00:00:00.000Z",
+          untilTime: "2026-08-02T00:00:00.000Z",
+        };
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(transcript, line(1, "original") + line(2, "original")),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          yield* service.readSummary(WINDOW);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(fork, line(1, "fork") + line(2, "fork") + line(3, "fork")),
+          );
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 6);
+          yield* service.awaitPersisted;
+          yield* Effect.promise(() => NodeFSP.writeFile(transcript, line(4, "replacement")));
+          const summary = yield* service.readSummary(WINDOW);
+          assert.strictEqual(totalOutputTokens(summary), 10);
+          assert.strictEqual(summary.buckets[0]?.sessions, 2);
+          assert.strictEqual(
+            summary.sources.find((s) => s.fingerprint.provider === "claude")?.distinctSessions,
+            2,
+          );
+          assert.closeTo(summary.buckets[0]?.costUsd ?? 0, 40 * 1e-5 + 10 * 5e-5, 1e-12);
+          assert.strictEqual((yield* service.readSummary(hourly)).buckets[0]?.sessions, 2);
+          yield* service.awaitPersisted;
+          const restored = yield* UsageService.make;
+          assert.deepStrictEqual((yield* restored.readSummary(WINDOW)).buckets, summary.buckets);
+        }).pipe(
+          Effect.provide(
+            layerService({ prefix: "usage-fork", home, settings, ratesDocument: COPY_RATES }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "evicts idle raw scan cache after idleEvictMs while preserving fast provisional/maxStale reads and exact reloads",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-02T15:00:00Z"));
+        const { transcript, home, settings } = yield* setup;
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(transcript, claudeLine(1, 5) + claudeLine(2, 7)),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const initial = yield* service.readSummary(WINDOW);
+          assert.strictEqual(totalOutputTokens(initial), 12);
+          yield* service.awaitPersisted;
+
+          // Advance past idleEvictMs so raw fileCache entries are evicted from memory.
+          yield* TestClock.adjust("2 seconds");
+
+          // maxStaleMs answers straight from summaryCache without reloading raw caches.
+          const stale = yield* service.readSummary({ ...WINDOW, maxStaleMs: 60_000 });
+          assert.strictEqual(stale.revision, initial.revision);
+          assert.deepStrictEqual(stale.buckets, initial.buckets);
+
+          // Provisional read answers immediately from persistedSummaries even while evicted.
+          const provisional = yield* service.readSummary({ ...WINDOW, provisional: true });
+          assert.strictEqual(provisional.revision, initial.revision);
+          assert.strictEqual(totalOutputTokens(provisional), 12);
+
+          // Fresh exact read reloads cleanly and detects newly appended usage on disk.
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(3, 8)));
+          const afterAppend = yield* service.readSummary(WINDOW);
+          assert.strictEqual(totalOutputTokens(afterAppend), 20);
+          assert.notStrictEqual(afterAppend.revision, initial.revision);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(layerService({ prefix: "usage-service-idle-evict", home, settings })),
+          Effect.provideService(UsageService.UsageCacheConfig, { idleEvictMs: 1_000 }),
         );
       }),
   );

@@ -24,6 +24,9 @@ const workerExits = vi.hoisted(() => new WeakMap<NodeWorkerThreads.Worker, Promi
 const silentWorkers = vi.hoisted(() => ({ on: false, readyOnTerminate: false }));
 const failingWorkers = vi.hoisted(() => ({ message: undefined as string | undefined }));
 const checkpointWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
+const checkpointWorkerConfigs = vi.hoisted(
+  (): Array<{ readonly frames: number; readonly maxAgeMs: number }> => [],
+);
 const checkpointWorkerOverrides = vi.hoisted(() => ({
   frames: undefined as number | undefined,
   maxAgeMs: undefined as number | undefined,
@@ -36,6 +39,7 @@ vi.mock("node:worker_threads", async (importOriginal) => {
       // Worker timers run outside the test clock. Shorten the interval and await worker replies.
       const data = args[1]?.workerData;
       if (data?.frames !== undefined) {
+        checkpointWorkerConfigs.push({ frames: data.frames, maxAgeMs: data.maxAgeMs });
         data.frames = checkpointWorkerOverrides.frames ?? data.frames;
         data.maxAgeMs = checkpointWorkerOverrides.maxAgeMs ?? 25;
       }
@@ -345,6 +349,10 @@ it.effect("notifies the checkpoint worker once per 50 ms window, including the t
     yield* fakeCheckpointNotifications;
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      assert.deepEqual(checkpointWorkerConfigs.at(-1), {
+        frames: 16_384,
+        maxAgeMs: 180_000,
+      });
       using notifications = vi.spyOn(checkpointWorkers.at(-1)!, "postMessage");
       for (let write = 0; write < 20; write++) {
         yield* sql`UPDATE counters SET value = ${write} WHERE id = 1`;

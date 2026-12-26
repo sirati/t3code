@@ -47,6 +47,8 @@ export interface CachedFile {
   readonly size: number;
   readonly mtimeMs: number;
   readonly provider: UsageProviderKind;
+  /** The owning session when Claude forks share the same immutable request records. */
+  readonly sessionId?: string;
   readonly records: readonly UsageRecord[];
   /** Unterminated tail records stay separate because incremental parsing rereads them. */
   readonly tailRecords: readonly UsageRecord[];
@@ -56,6 +58,59 @@ export interface CachedFile {
 }
 
 export type ScanCache = Map<string, CachedFile>;
+
+function singleSession(records: readonly UsageRecord[], tail: readonly UsageRecord[]) {
+  const id = records[0]?.sessionId;
+  return records.every((r) => r.sessionId === id) && tail.every((r) => r.sessionId === id)
+    ? id
+    : undefined;
+}
+
+// Claude rewrites the session id when it forks a transcript. A matching request
+// key alone is insufficient: streaming copies can still have different usage.
+export function shareClaudeRecords(
+  records: readonly UsageRecord[],
+  tail: readonly UsageRecord[],
+  pool: Pick<Map<string, UsageRecord>, "get" | "set">,
+  owner?: string,
+): Pick<CachedFile, "records" | "sessionId"> {
+  const sessionId = owner ?? singleSession(records, tail);
+  if (sessionId === undefined) return { records };
+  let shared = owner !== undefined;
+  const pooled = records.map((record) => {
+    const key = record.dedupeKey;
+    if (key === null) return record;
+    const saved = pool.get(key);
+    if (saved === record) return record;
+    if (
+      saved !== undefined &&
+      saved.timestampMs === record.timestampMs &&
+      saved.model === record.model &&
+      saved.speed === record.speed &&
+      saved.rateModel === record.rateModel &&
+      saved.modelCalls === record.modelCalls &&
+      saved.unresolvedServiceTierTurnId === record.unresolvedServiceTierTurnId &&
+      saved.cacheCreation1hTokens === record.cacheCreation1hTokens &&
+      saved.reportedCostUsd === record.reportedCostUsd &&
+      saved.totals.uncachedInputTokens === record.totals.uncachedInputTokens &&
+      saved.totals.cachedInputTokens === record.totals.cachedInputTokens &&
+      saved.totals.cacheCreationTokens === record.totals.cacheCreationTokens &&
+      saved.totals.outputTokens === record.totals.outputTokens &&
+      saved.totals.reasoningTokens === record.totals.reasoningTokens
+    ) {
+      shared = true;
+      return saved;
+    }
+    pool.set(key, record);
+    return record;
+  });
+  return shared ? { records: pooled, sessionId } : { records };
+}
+
+export function ownRecords(file: CachedFile): readonly UsageRecord[] {
+  const sessionId = file.sessionId;
+  return sessionId === undefined ? file.records : file.records.map((r) => ({ ...r, sessionId }));
+}
 
 type SerializedRecord = readonly [
   timestampMs: number,
@@ -123,7 +178,7 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
   const serializeRecord = (record: UsageRecord): SerializedRecord => [
     record.timestampMs,
     intern(tables.models, tables.modelIndex, record.model),
-    intern(tables.sessions, tables.sessionIndex, record.sessionId),
+    intern(tables.sessions, tables.sessionIndex, entry.sessionId ?? record.sessionId),
     record.totals.uncachedInputTokens,
     record.totals.cachedInputTokens,
     record.totals.cacheCreationTokens,
@@ -189,35 +244,156 @@ export function makeScanCacheWriter(): (
   return (cache, extra) => encode([...cache], extra);
 }
 
+type ScanCacheFileOrderEntry = string | readonly [start: number, count: number];
+
+interface ScanCacheDelta {
+  readonly files: ScanCache;
+  readonly fileOrder?: readonly ScanCacheFileOrderEntry[];
+}
+
+const MAX_SCAN_CACHE_ORDER_SEGMENTS = 1_024;
+
+function scanCacheEntryRowCount(entry: CachedFile): number {
+  return 1 + entry.records.length + entry.tailRecords.length + entry.malformedRecords.length;
+}
+
 /**
- * Entries changed since the base snapshot, or undefined when the base must be rewritten: file
- * order carries dedupe precedence, so only appended paths are allowed, and large deltas compact.
+ * Entries changed since the base snapshot, or undefined when the base must be rewritten.
+ * Reorders, mid-list insertions, and small deletions ride in a run-length-encoded `fileOrder`
+ * instead of forcing a full base snapshot rewrite; large deltas or heavy fragmentation compact.
  */
 export function scanCacheBase(id: string, files: ScanCache) {
   const paths = [...files.keys()];
+  const baseIndexByPath = new Map<string, number>();
+  const baseRowCounts = new Map<string, number>();
+  let baseTotalRows = 0;
+  for (const [index, path] of paths.entries()) {
+    baseIndexByPath.set(path, index);
+    const rows = scanCacheEntryRowCount(files.get(path)!);
+    baseRowCounts.set(path, rows);
+    baseTotalRows += rows;
+  }
   const entries = new WeakSet(files.values());
   return {
     id,
-    changes(current: ScanCache): ScanCache | undefined {
+    changes(current: ScanCache): ScanCacheDelta | undefined {
       const changes: ScanCache = new Map();
       let index = 0;
+      let orderMatchesBasePrefix = true;
       let totalRows = 0;
       let changedRows = 0;
+      let retainedBaseRows = 0;
+      let retainedBaseFiles = 0;
       for (const [path, entry] of current) {
-        if (index < paths.length && paths[index] !== path) return undefined;
+        if (index < paths.length && paths[index] !== path) {
+          orderMatchesBasePrefix = false;
+        }
         index += 1;
-        const rows =
-          1 + entry.records.length + entry.tailRecords.length + entry.malformedRecords.length;
+        const rows = scanCacheEntryRowCount(entry);
         totalRows += rows;
+        const baseRows = baseRowCounts.get(path);
+        if (baseRows !== undefined) {
+          retainedBaseRows += baseRows;
+          retainedBaseFiles += 1;
+        }
         if (!entries.has(entry)) {
           changedRows += rows;
           changes.set(path, entry);
         }
       }
-      if (index < paths.length || changedRows * 4 >= totalRows) return undefined;
-      return changes;
+      const deletedRows = baseTotalRows - retainedBaseRows;
+      const deletedFiles = paths.length - retainedBaseFiles;
+      if (
+        totalRows === 0 ||
+        changedRows * 4 >= totalRows ||
+        (baseTotalRows > 0 && deletedRows * 4 >= baseTotalRows) ||
+        (paths.length > 0 && deletedFiles * 4 >= paths.length)
+      ) {
+        return undefined;
+      }
+      const needsFileOrder = !orderMatchesBasePrefix || index < paths.length;
+      if (!needsFileOrder) {
+        return { files: changes };
+      }
+      const fileOrder: ScanCacheFileOrderEntry[] = [];
+      let runStart = -1;
+      let runCount = 0;
+      const flushRun = () => {
+        if (runCount > 0) {
+          fileOrder.push([runStart, runCount]);
+          runStart = -1;
+          runCount = 0;
+        }
+      };
+      for (const path of current.keys()) {
+        const baseIndex = baseIndexByPath.get(path);
+        if (baseIndex !== undefined) {
+          if (runCount > 0 && baseIndex === runStart + runCount) {
+            runCount += 1;
+          } else {
+            flushRun();
+            runStart = baseIndex;
+            runCount = 1;
+          }
+        } else {
+          flushRun();
+          fileOrder.push(path);
+        }
+      }
+      flushRun();
+      if (fileOrder.length > MAX_SCAN_CACHE_ORDER_SEGMENTS) {
+        return undefined;
+      }
+      return { files: changes, fileOrder };
     },
   };
+}
+
+export function applyScanCacheFileOrder(
+  basePaths: readonly string[],
+  merged: ScanCache,
+  rawFileOrder: unknown,
+): { readonly files: ScanCache; readonly complete: boolean } {
+  if (rawFileOrder === undefined) return { files: merged, complete: true };
+  if (!Array.isArray(rawFileOrder)) return { files: merged, complete: false };
+  const ordered: ScanCache = new Map();
+  let complete = true;
+  for (const segment of rawFileOrder) {
+    if (typeof segment === "string") {
+      const entry = merged.get(segment);
+      if (entry === undefined || ordered.has(segment)) {
+        complete = false;
+        continue;
+      }
+      ordered.set(segment, entry);
+      continue;
+    }
+    if (
+      Array.isArray(segment) &&
+      segment.length === 2 &&
+      typeof segment[0] === "number" &&
+      typeof segment[1] === "number" &&
+      Number.isSafeInteger(segment[0]) &&
+      Number.isSafeInteger(segment[1]) &&
+      segment[0] >= 0 &&
+      segment[1] > 0 &&
+      segment[0] + segment[1] <= basePaths.length
+    ) {
+      const [start, count] = segment;
+      for (let i = start; i < start + count; i += 1) {
+        const path = basePaths[i]!;
+        const entry = merged.get(path);
+        if (entry === undefined || ordered.has(path)) {
+          complete = false;
+          continue;
+        }
+        ordered.set(path, entry);
+      }
+      continue;
+    }
+    return { files: merged, complete: false };
+  }
+  return { files: ordered, complete };
 }
 
 function isRecordArray(value: unknown): value is readonly unknown[] {
@@ -227,6 +403,7 @@ function isRecordArray(value: unknown): value is readonly unknown[] {
 export function decodeScanCache(
   document: unknown,
   formats: ReadonlyMap<UsageProviderKind, TranscriptUsageFormat<unknown>>,
+  pool = new Map<string, UsageRecord>(),
 ): ScanCache {
   const cache: ScanCache = new Map();
   const isValidState = makeStateValidators(formats);
@@ -431,7 +608,7 @@ export function decodeScanCache(
       size: legacy || undated ? -1 : entry.s,
       mtimeMs: entry.m,
       provider,
-      records,
+      ...(provider === "claude" ? shareClaudeRecords(records, tailRecords, pool) : { records }),
       tailRecords,
       malformedRecords: malformedRecords ?? [],
       position: resumable

@@ -912,44 +912,44 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const handleOrchestratorEvent: AsyncInboxServiceShape["handleOrchestratorEvent"] = Effect.fn(
-    "AsyncInboxService.handleOrchestratorEvent",
-  )(function* (event) {
-    if (event.type === "run.updated") {
-      if (ThreadManagement.isTerminalRunStatus(event.payload.status)) {
-        yield* endRunListeners(event.threadId, event.payload.id, event.payload.status);
+  // Untraced: this runs for every orchestration reactor event.
+  const handleOrchestratorEvent: AsyncInboxServiceShape["handleOrchestratorEvent"] =
+    Effect.fnUntraced(function* (event) {
+      if (event.type === "run.updated") {
+        if (ThreadManagement.isTerminalRunStatus(event.payload.status)) {
+          yield* endRunListeners(event.threadId, event.payload.id, event.payload.status);
+        }
+        return;
       }
-      return;
-    }
 
-    if (event.type === "turn-item.updated") {
-      const item = event.payload;
-      if (item.type !== "command_execution" || item.runId === null) return;
-      const runSessions = sessionsByRunKey.get(runKey(event.threadId, item.runId));
-      if (runSessions === undefined || runSessions.size === 0) return;
+      if (event.type === "turn-item.updated") {
+        const item = event.payload;
+        if (item.type !== "command_execution" || item.runId === null) return;
+        const runSessions = sessionsByRunKey.get(runKey(event.threadId, item.runId));
+        if (runSessions === undefined || runSessions.size === 0) return;
 
-      const matching = Array.from(runSessions).filter((session) =>
-        commandMatchesListener(item.input, session),
-      );
-      if (matching.length === 0) return;
+        const matching = Array.from(runSessions).filter((session) =>
+          commandMatchesListener(item.input, session),
+        );
+        if (matching.length === 0) return;
 
-      const inspection = yield* loadRunInspection(event.threadId, item.runId);
-      const targetRun = inspection.targetRun;
-      if (targetRun === null) return;
+        const inspection = yield* loadRunInspection(event.threadId, item.runId);
+        const targetRun = inspection.targetRun;
+        if (targetRun === null) return;
 
-      const fromSubagent = isCommandExecutionFromSubagent({
-        item,
-        run: targetRun,
-        nodes: inspection.nodes,
-        subagents: inspection.subagents,
-      });
-      if (!fromSubagent) return;
+        const fromSubagent = isCommandExecutionFromSubagent({
+          item,
+          run: targetRun,
+          nodes: inspection.nodes,
+          subagents: inspection.subagents,
+        });
+        if (!fromSubagent) return;
 
-      for (const session of matching) {
-        yield* revokeSession(session, { _tag: "subagent_rejected" });
+        for (const session of matching) {
+          yield* revokeSession(session, { _tag: "subagent_rejected" });
+        }
       }
-    }
-  });
+    });
 
   const start: AsyncInboxServiceShape["start"] = Effect.fn("AsyncInboxService.start")(function* () {
     if (started) return;

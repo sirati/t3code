@@ -596,6 +596,7 @@ describe("AsyncInbox prompt injection and passive detection", () => {
                   layerProjectService,
                   layerWorktreeRestore,
                   TurnItemPositionStore.layer.pipe(Layer.provide(layerDatabase)),
+                  EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
                   layerProjectStore,
                   Layer.effect(
                     EventSink.EventSinkV2,

@@ -173,8 +173,10 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
 const KEPT_SESSION_PRESERVABLE_PENDING_EFFECT_TYPES = [
   "provider-session.apply-model-selection",
   "provider-session.apply-thread-title",
+  "provider-turn.start",
   "provider-turn.interrupt",
   "provider-turn.steer",
+  "provider-turn.restart",
   "runtime-request.respond",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
 
@@ -359,6 +361,10 @@ export interface EffectOutboxV2Shape {
   ) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
   readonly hasUnsettledCheckpointCapture: (
     threadId: ThreadId,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
+  readonly hasUnsettledStartingEffect?: (
+    threadId: ThreadId,
+    runId?: RunId,
   ) => Effect.Effect<boolean, EffectOutboxError>;
   /** With a message id, only the steers that deliver that message. */
   readonly listUnsettledSteerEffectIds: (
@@ -686,6 +692,40 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             ),
           ),
       ),
+      hasUnsettledStartingEffect: Effect.fn("EffectOutbox.hasUnsettledStartingEffect")(
+        (threadId, runId) =>
+          sql`
+            SELECT 1
+            FROM orchestration_v2_effect_outbox
+            WHERE thread_id = ${threadId}
+              AND status IN ('pending', 'running')
+              AND effect_type IN ('provider-turn.start', 'provider-turn.restart', 'provider-session.detach')
+              AND (
+                (
+                  effect_type IN ('provider-turn.start', 'provider-turn.restart')
+                  ${runId === undefined ? sql`` : sql`AND json_extract(payload_json, '$.runId') = ${runId}`}
+                )
+                OR (
+                  effect_type = 'provider-session.detach'
+                  AND ${
+                    runId === undefined
+                      ? sql`json_extract(payload_json, '$.handoffRunId') IS NOT NULL`
+                      : sql`json_extract(payload_json, '$.handoffRunId') = ${runId}`
+                  }
+                )
+              )
+            LIMIT 1
+          `,
+        (effect) =>
+          effect.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.map((rows) => rows.length > 0),
+            Effect.mapError(
+              (cause) =>
+                new EffectOutboxError({ operation: "has-unsettled-starting-effect", cause }),
+            ),
+          ),
+      ),
       listUnsettledSteerEffectIds: Effect.fn("EffectOutbox.listUnsettledSteerEffectIds")(
         (threadId, messageId) =>
           sql<{ readonly effect_id: string }>`
@@ -848,7 +888,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const preserved = [...preserveThreadIds];
           if (preserved.length === 0) return yield* service.reconcileAfterProcessLoss;
           const now = DateTime.formatIso(yield* DateTime.now);
-          // Preserve pending interactive controls for kept sessions (steers, stops, approvals);
+          // Preserve pending controls and turn starts for kept sessions;
           // still clear every stale running lease so no thread's effect lane can wedge.
           const cancelledRows = yield* sql<{ readonly effect_id: string }>`
             UPDATE orchestration_v2_effect_outbox

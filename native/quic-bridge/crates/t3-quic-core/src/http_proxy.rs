@@ -3280,6 +3280,18 @@ async fn write_rpc_chunk_if_alive(send: &mut quinn::SendStream, data: &[u8]) -> 
     Ok(())
 }
 
+const RECV_FIN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Wait briefly for the peer's half-close FIN before dropping `recv` so Quinn does not emit a
+/// `STOP_SENDING` frame that makes browser WebTransport `writer.close()` reject on fast replies.
+pub(crate) async fn drain_recv_fin(recv: &mut quinn::RecvStream) {
+    let _ = tokio::time::timeout(RECV_FIN_DRAIN_TIMEOUT, async {
+        let mut scratch = [0u8; 64];
+        while matches!(recv.read(&mut scratch).await, Ok(Some(_))) {}
+    })
+    .await;
+}
+
 /// Server-side handler for `STREAM_KIND_RPC_STREAM (0x07)`.
 ///
 /// Opens one loopback HTTP/1.1 POST to Node's `/api/rpc/quic` endpoint per QUIC bidi stream,
@@ -3442,6 +3454,7 @@ pub async fn handle_server_rpc_stream(
     }
 
     forward_http_response_body_chunks(&mut send, &mut reader, &parsed_resp, "POST").await;
+    drain_recv_fin(&mut recv).await;
 }
 
 pub(crate) async fn forward_http_response_body_chunks(

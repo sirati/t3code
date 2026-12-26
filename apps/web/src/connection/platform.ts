@@ -64,7 +64,11 @@ import {
 import * as ConnectionStorage from "./storage";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 import { clientPresentationMetadata } from "./clientMetadata";
-import { createDesktopQuicRpcTransport, createDesktopQuicTunnelGateway } from "./quicPlatform";
+import {
+  createDesktopQuicRpcTransport,
+  createDesktopQuicTunnelGateway,
+  getBrowserWebTransportManager,
+} from "./quicPlatform";
 import { translatableDetail } from "@t3tools/client-runtime/errors";
 
 function currentNetworkStatus(): "unknown" | "offline" | "online" {
@@ -81,6 +85,9 @@ const layerConnectivity = Connectivity.layer({
       Effect.sync(() => {
         const online = () => {
           void window.desktopBridge?.quic?.migrateTunnels().catch(() => {});
+          void getBrowserWebTransportManager()
+            ?.handleNetworkChange()
+            .catch(() => {});
           Queue.offerUnsafe(queue, "online");
         };
         const offline = () => Queue.offerUnsafe(queue, "offline");
@@ -116,6 +123,9 @@ const networkPathChanges = Stream.callback<"network-changed">((queue) =>
         if (type === undefined || type === previous) return;
         previous = type;
         void window.desktopBridge?.quic?.migrateTunnels().catch(() => {});
+        void getBrowserWebTransportManager()
+          ?.handleNetworkChange()
+          .catch(() => {});
         Queue.offerUnsafe(queue, "network-changed");
       };
       connection.addEventListener("change", listener);

@@ -33,7 +33,16 @@ import {
   provisionDesktopSshEnvironment,
   secondaryRegistrationsToRetainAfterTopologyRead,
 } from "./platform.ts";
-import { canonicalQuicPinKey, createDesktopQuicTunnelGateway } from "./quicPlatform.ts";
+import {
+  canonicalQuicPinKey,
+  createDesktopQuicRpcTransport,
+  createDesktopQuicTunnelGateway,
+} from "./quicPlatform.ts";
+import {
+  BrowserWebTransportManager,
+  STREAM_KIND_WT_PING,
+  type WebTransportLike,
+} from "@t3tools/client-runtime/connection/webtransport-quic";
 import { APP_VERSION } from "../branding.ts";
 
 const TARGET: DesktopSshEnvironmentTarget = {
@@ -557,6 +566,138 @@ describe("desktop QUIC tunnel gateway when TCP is dead", () => {
         >;
         expect(persisted["https://papa.example.ts.net"]?.fingerprintSha256).toBe(newFp);
         expect(persisted["https://papa.example.ts.net"]?.alpn).toBe("t3-quic/2");
+      }),
+  );
+
+  it.effect(
+    "uses BrowserWebTransportManager in plain browsers when desktopBridge is absent and persists webTransportFingerprintSha256",
+    () =>
+      Effect.gen(function* () {
+        const nativeFp = "a".repeat(64);
+        const wtFp = "f".repeat(64);
+        const store = new Map<string, string>();
+        const storage: Pick<Storage, "getItem" | "setItem"> = {
+          getItem: (key) => store.get(key) ?? null,
+          setItem: (key, value) => {
+            store.set(key, value);
+          },
+        };
+        const wtDescriptor: ExecutionEnvironmentDescriptor = {
+          environmentId: EnvironmentId.make("env-browser-wt"),
+          label: "Papa",
+          platform: { os: "linux", arch: "x64" },
+          serverVersion: "0.1.18",
+          orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+          capabilities: {
+            repositoryIdentity: true,
+            quicTransport: {
+              port: 3773,
+              fingerprintSha256: nativeFp,
+              webTransportFingerprintSha256: wtFp,
+              alpn: "t3-quic/2",
+              adaptiveRedundancy: true,
+              quicRpcStreams: true,
+            },
+          },
+        };
+        const httpLayer = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((req) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(
+                req,
+                new Response(encodeQuicDescriptor(wtDescriptor), {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                }),
+              ),
+            ),
+          ),
+        );
+
+        const manager = new BrowserWebTransportManager({
+          webTransportCtor: class implements WebTransportLike {
+            readonly ready = Promise.resolve();
+            readonly closed = new Promise<void>(() => {});
+            close(): void {}
+            async createBidirectionalStream() {
+              let respCtrl!: ReadableStreamDefaultController<Uint8Array>;
+              const readable = new ReadableStream<Uint8Array>({
+                start: (c) => {
+                  respCtrl = c;
+                },
+              });
+              const chunks: Array<Uint8Array> = [];
+              const writable = new WritableStream<Uint8Array>({
+                write: (c) => {
+                  chunks.push(new Uint8Array(c));
+                },
+                close: () => {
+                  if (chunks[0]?.[0] === STREAM_KIND_WT_PING) {
+                    const reply = new Uint8Array(28);
+                    const view = new DataView(reply.buffer);
+                    reply.set(chunks[0].subarray(1, 9), 0);
+                    view.setUint32(8, 12_000, false);
+                    view.setBigUint64(20, 42n, false);
+                    respCtrl.enqueue(reply);
+                    respCtrl.close();
+                  }
+                },
+              });
+              return { readable, writable };
+            }
+          },
+          isSecureContext: () => true,
+          pingIntervalMs: 0,
+          historySampleIntervalMs: 0,
+        });
+
+        const gateway = createDesktopQuicTunnelGateway({
+          getBridge: () => undefined,
+          storage,
+          httpLayer,
+          webTransportManager: manager,
+          getClientSettings: async () => ({ quicTransportEnabled: true }),
+        });
+
+        const resolved = yield* gateway.resolve({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net",
+        });
+
+        expect(Option.getOrNull(resolved)).toEqual({
+          httpBaseUrl: "https://papa.example.ts.net",
+          wsBaseUrl: "wss://papa.example.ts.net/",
+          tunnelKey: `wt:papa.example.ts.net:3773:${wtFp}`,
+          quicRpcStreams: true,
+        });
+
+        const persisted = JSON.parse(store.get("t3.quic.pins.v1") ?? "{}") as Record<
+          string,
+          { readonly webTransportFingerprintSha256?: string }
+        >;
+        expect(persisted["https://papa.example.ts.net"]?.webTransportFingerprintSha256).toBe(wtFp);
+
+        const rpcTransport = createDesktopQuicRpcTransport(() => undefined, manager);
+        expect(rpcTransport.available).toBe(true);
+
+        const unavailableGateway = createDesktopQuicTunnelGateway({
+          getBridge: () => undefined,
+          storage,
+          httpLayer,
+          webTransportManager: null,
+        });
+        expect(
+          Option.isNone(
+            yield* unavailableGateway.resolve({
+              httpBaseUrl: "https://papa.example.ts.net",
+              wsBaseUrl: "wss://papa.example.ts.net",
+            }),
+          ),
+        ).toBe(true);
+        expect(createDesktopQuicRpcTransport(() => undefined, null).available).toBe(false);
+
+        manager.dispose();
       }),
   );
 });

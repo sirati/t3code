@@ -15,7 +15,7 @@ use web_transport_proto::{
 };
 
 use crate::http_proxy::{
-    IO_CHUNK_BYTES, STREAM_KIND_RPC_STREAM, forward_http_response_body_chunks,
+    IO_CHUNK_BYTES, STREAM_KIND_RPC_STREAM, drain_recv_fin, forward_http_response_body_chunks,
     handle_server_rpc_stream, parse_http_head, parse_http_response_headers, read_http_head,
     read_u8, read_u32, read_u64, sanitize_http_header_value,
 };
@@ -540,6 +540,7 @@ async fn handle_server_wt_http_stream(
     }
 
     forward_http_response_body_chunks(&mut send, &mut reader, &parsed_resp, &method).await;
+    drain_recv_fin(&mut recv).await;
 }
 
 async fn handle_server_wt_ping_stream(
@@ -561,6 +562,7 @@ async fn handle_server_wt_ping_stream(
     reply[20..28].copy_from_slice(&stats.path.sent_packets.to_be_bytes());
     let _ = send.write_all(&reply).await;
     let _ = send.finish();
+    drain_recv_fin(&mut recv).await;
 }
 
 #[cfg(test)]

@@ -6,6 +6,10 @@ import {
   ThreadId,
   type ScheduledTask,
 } from "@t3tools/contracts";
+import {
+  availableScheduledTaskSendModes,
+  normalizeScheduledTaskSendMode,
+} from "@t3tools/client-runtime/scheduled-task-send-mode";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type {
@@ -146,6 +150,41 @@ describe("fixed-time scheduled tasks", () => {
     expect(scheduleFromDraft(draft)).toEqual({ type: "fixed_time", timeOfDay: "14:30" });
     // A native time input reports "" when it is cleared or only partly filled.
     expect(scheduleFromDraft({ ...draft, timeOfDay: "" })).toBeNull();
+  });
+
+  it("preserves fork_rejoin sendMode in drafts and gates it on capability and non-webhook schedules", () => {
+    const draft = taskToDraft({
+      ...legacyTask,
+      threadId: ThreadId.make("thread:bound"),
+      threadMode: "continue",
+      sendMode: "fork_rejoin",
+    });
+    expect(draft.sendMode).toBe("fork_rejoin");
+    expect(availableScheduledTaskSendModes({ supportsForkRejoin: true, isWebhook: false })).toEqual(
+      ["queue", "auto", "fork_rejoin"],
+    );
+    expect(availableScheduledTaskSendModes({ supportsForkRejoin: true, isWebhook: true })).toEqual([
+      "queue",
+      "auto",
+    ]);
+    expect(
+      availableScheduledTaskSendModes({ supportsForkRejoin: false, isWebhook: false }),
+    ).toEqual(["queue", "auto"]);
+    expect(
+      normalizeScheduledTaskSendMode("fork_rejoin", { supportsForkRejoin: true, isWebhook: false }),
+    ).toBe("fork_rejoin");
+    expect(
+      normalizeScheduledTaskSendMode("fork_rejoin", { supportsForkRejoin: true, isWebhook: true }),
+    ).toBe("queue");
+    expect(
+      normalizeScheduledTaskSendMode("fork_rejoin", {
+        supportsForkRejoin: false,
+        isWebhook: false,
+      }),
+    ).toBe("queue");
+    expect(
+      normalizeScheduledTaskSendMode("auto", { supportsForkRejoin: false, isWebhook: true }),
+    ).toBe("auto");
   });
 });
 

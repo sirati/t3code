@@ -166,7 +166,7 @@ export const makeQuicRpcPostRoute = <E, R>(deps: {
             url.value,
             request.headers,
           );
-          const settingsClientKey = `${settingsClient.secretReferences ? 1 : 0}:${settingsClient.httpUsageLimitSources ? 1 : 0}:${settingsClient.workspaceProfiles ? 1 : 0}:${settingsClient.clickableAgentSender ? 1 : 0}:${settingsClient.postboxUi ? 1 : 0}:${settingsClient.providerErrorRecovery ? 1 : 0}`;
+          const settingsClientKey = `${settingsClient.secretReferences ? 1 : 0}:${settingsClient.httpUsageLimitSources ? 1 : 0}:${settingsClient.workspaceProfiles ? 1 : 0}:${settingsClient.clickableAgentSender ? 1 : 0}:${settingsClient.postboxUi ? 1 : 0}:${settingsClient.providerErrorRecovery ? 1 : 0}:${settingsClient.scheduledTaskForkRejoin ? 1 : 0}`;
           const directKey = deps.isDirectRouteRequest(request)
             ? deps.isTailscalePeerRequest(request)
               ? "ts"

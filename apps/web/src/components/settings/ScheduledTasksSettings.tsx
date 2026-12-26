@@ -58,8 +58,9 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-templates";
 import { scheduledTaskWorktreeBaseRef } from "@t3tools/client-runtime/scheduled-task-worktree";
 import {
+  availableScheduledTaskSendModes,
+  normalizeScheduledTaskSendMode,
   SCHEDULED_TASK_SEND_MODE_COPY,
-  SCHEDULED_TASK_SEND_MODES,
 } from "@t3tools/client-runtime/scheduled-task-send-mode";
 import {
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
@@ -1675,6 +1676,8 @@ function ScheduledTaskEditorForm({
     task?.schedule.type === "once";
   const offersThreadModes =
     environment?.serverConfig?.environment.capabilities.scheduledTaskThreadModes === true;
+  const offersForkRejoin =
+    environment?.serverConfig?.environment.capabilities.scheduledTaskForkRejoin === true;
   const offersGateScripts =
     environment?.serverConfig?.environment.capabilities.scheduledTaskGateScripts === true;
   const connected =
@@ -1708,6 +1711,14 @@ function ScheduledTaskEditorForm({
           projectId: defaultScheduledTaskProjectId(scopedProjects, scope),
         },
   );
+  const availableSendModes = availableScheduledTaskSendModes({
+    supportsForkRejoin: offersForkRejoin,
+    isWebhook: draft.scheduleMode === "webhook",
+  });
+  const displayedSendMode = normalizeScheduledTaskSendMode(draft.sendMode, {
+    supportsForkRejoin: offersForkRejoin,
+    isWebhook: draft.scheduleMode === "webhook",
+  });
   // Pinned first. The chosen project stays listed after it is archived.
   const projects = scopedProjects
     .filter(
@@ -1932,10 +1943,16 @@ function ScheduledTaskEditorForm({
               onValueChange={(id) => {
                 const next = connectedEnvironments.find((entry) => entry.environmentId === id);
                 if (!next) return;
+                const nextSupportsForkRejoin =
+                  next.serverConfig?.environment.capabilities.scheduledTaskForkRejoin === true;
                 setEnvironmentId(next.environmentId);
                 setDraft((current) => ({
                   ...unbindDraftFromThread(current),
                   projectId: defaultScheduledTaskProjectId(projectsOn(next.environmentId), scope),
+                  sendMode: normalizeScheduledTaskSendMode(current.sendMode, {
+                    supportsForkRejoin: nextSupportsForkRejoin,
+                    isWebhook: current.scheduleMode === "webhook",
+                  }),
                   modelSelection: null,
                   baseRef: "",
                   startFromOrigin: true,
@@ -2038,18 +2055,18 @@ function ScheduledTaskEditorForm({
               htmlFor="scheduled-task-send-mode"
             >
               <Select
-                value={draft.sendMode}
+                value={displayedSendMode}
                 onValueChange={(value) =>
                   setDraft((current) => ({ ...current, sendMode: value as ScheduledTaskSendMode }))
                 }
               >
                 <SelectTrigger size="sm" id="scheduled-task-send-mode">
                   <SelectValue>
-                    {messages(SCHEDULED_TASK_SEND_MODE_COPY[draft.sendMode].label)}
+                    {messages(SCHEDULED_TASK_SEND_MODE_COPY[displayedSendMode].label)}
                   </SelectValue>
                 </SelectTrigger>
                 <SelectPopup>
-                  {SCHEDULED_TASK_SEND_MODES.map((mode) => (
+                  {availableSendModes.map((mode) => (
                     <SelectItem
                       key={mode}
                       value={mode}
@@ -2061,7 +2078,7 @@ function ScheduledTaskEditorForm({
                 </SelectPopup>
               </Select>
               <p className="text-xs text-muted-foreground">
-                {messages(SCHEDULED_TASK_SEND_MODE_COPY[draft.sendMode].description)}
+                {messages(SCHEDULED_TASK_SEND_MODE_COPY[displayedSendMode].description)}
               </p>
             </Field>
           ) : null}
@@ -2257,6 +2274,10 @@ function ScheduledTaskEditorForm({
                       return {
                         ...current,
                         scheduleMode: mode,
+                        sendMode: normalizeScheduledTaskSendMode(current.sendMode, {
+                          supportsForkRejoin: offersForkRejoin,
+                          isWebhook: mode === "webhook",
+                        }),
                         // Keep the instant too, so an hour that repeats when clocks go back stays exact.
                         ...(suggested === null
                           ? {}

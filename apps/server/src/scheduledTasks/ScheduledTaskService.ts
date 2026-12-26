@@ -103,6 +103,16 @@ export const WEBHOOK_ROUTE_PREFIX = "/api/hooks";
 /** The task a create carrying this idempotency key writes, and rewrites when the key is replayed. */
 export const scheduledTaskIdForCommand = (commandId: CommandId) =>
   ScheduledTaskId.make(`scheduled-task:${commandId}`);
+
+/** Projects `"fork_rejoin"` to `"auto"` for clients that do not advertise `scheduledTaskForkRejoin`. */
+export function projectScheduledTaskForClient(
+  task: ScheduledTask,
+  supportsForkRejoin: boolean,
+): ScheduledTask {
+  return supportsForkRejoin || task.sendMode !== "fork_rejoin"
+    ? task
+    : { ...task, sendMode: "auto" };
+}
 const directRunFireKey = (taskId: ScheduledTaskId, startedAt: DateTime.DateTime, trigger: string) =>
   `${taskId}:${DateTime.toEpochMillis(startedAt)}:${trigger}`;
 const directRunCommandIds = (taskId: ScheduledTaskId, startedAt: DateTime.DateTime) =>
@@ -1433,6 +1443,7 @@ export const layer = Layer.effect(
           Option.isSome(reminderFork) &&
           active.threadId !== null &&
           scheduledTaskThreadMode(active) === "continue" &&
+          scheduledTaskEffectiveSendMode(active) === "fork_rejoin" &&
           active.schedule.type !== "webhook" &&
           (yield* reminderFork.value.isEnabled());
         // A thread that stays busy would otherwise collect one copy of the
@@ -1586,6 +1597,7 @@ export const layer = Layer.effect(
         const boundThreadId = active.threadId === null ? null : ThreadId.make(active.threadId);
         // The orchestrator queues a steer-or-start prompt that would not join the running turn as is.
         const boundMode = scheduledTaskEffectiveSendMode(active);
+        const directSendMode = boundMode === "fork_rejoin" ? "queue" : boundMode;
 
         // A bound thread can move to another project (No project to a project) while
         // this fires. Follow it; one move needs at most two retries. Same ids replay safely.
@@ -1603,7 +1615,7 @@ export const layer = Layer.effect(
               scheduledTaskId: active.id,
               text: prompt,
               attachments: [],
-              mode: boundMode,
+              mode: directSendMode,
               ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
               createdBy: active.createdBy,
               creationSource: active.creationSource,
@@ -1658,7 +1670,7 @@ export const layer = Layer.effect(
               )
             : yield* Effect.exit(
                 Effect.gen(function* () {
-                  if (Option.isSome(reminderFork)) {
+                  if (canUseReminderFork && Option.isSome(reminderFork)) {
                     const forked = yield* reminderFork.value.dispatchForkedReminder({
                       task: active,
                       parentThreadId: boundThreadId,

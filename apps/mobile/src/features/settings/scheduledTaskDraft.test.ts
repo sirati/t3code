@@ -9,6 +9,7 @@ import {
 import {
   changeDraftProject,
   editDraft,
+  hasScheduledTaskDraftChanges,
   DEFAULT_SCHEDULE,
   scheduleDraftForTask,
   scheduleFromDraft,
@@ -162,5 +163,18 @@ describe("scheduled task worktree base", () => {
     const moved = changeDraftProject(bound, other);
     expect(moved.threadId).toBeNull();
     expect(changeDraftProject(moved, rootTask.projectId).threadId).toBe("thread-bound");
+  });
+
+  it("preserves fork_rejoin sendMode and detects delivery mode edits", () => {
+    const forkTask: ScheduledTask = {
+      ...rootTask,
+      threadId: ThreadId.make("thread-bound"),
+      threadMode: "continue",
+      sendMode: "fork_rejoin",
+    };
+    const draft = editDraft(forkTask);
+    expect(draft.sendMode).toBe("fork_rejoin");
+    expect(hasScheduledTaskDraftChanges(draft, { ...draft })).toBe(false);
+    expect(hasScheduledTaskDraftChanges(draft, { ...draft, sendMode: "queue" })).toBe(true);
   });
 });

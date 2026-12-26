@@ -118,6 +118,7 @@ export type ScheduledReminderForkSkipReason =
   | "disabled"
   | "unbound_task"
   | "thread_mode_not_continue"
+  | "send_mode_not_fork_rejoin"
   | "webhook_task"
   | "target_is_reminder_fork"
   | "target_is_verifier_thread"
@@ -130,7 +131,7 @@ export type ScheduledReminderForkSkipReason =
 
 export interface ScheduledReminderForkEligibilityInput {
   readonly enabled: boolean;
-  readonly task: Pick<ScheduledTask, "threadId" | "threadMode" | "schedule">;
+  readonly task: Pick<ScheduledTask, "threadId" | "threadMode" | "sendMode" | "schedule">;
   readonly parentThread: OrchestrationV2AppThread | null;
   readonly parentWorktreePending: boolean;
 }
@@ -150,6 +151,9 @@ export function evaluateScheduledReminderForkEligibility(
   }
   if (scheduledTaskThreadMode(input.task) !== "continue") {
     return { eligible: false, reason: "thread_mode_not_continue" };
+  }
+  if (scheduledTaskEffectiveSendMode(input.task) !== "fork_rejoin") {
+    return { eligible: false, reason: "send_mode_not_fork_rejoin" };
   }
   if (input.task.schedule.type === "webhook") {
     return { eligible: false, reason: "webhook_task" };

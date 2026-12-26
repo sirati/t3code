@@ -41,6 +41,8 @@ export const WORKSPACE_PROFILES_CAPABILITY = "workspaceProfiles";
 export const CLICKABLE_AGENT_SENDER_CAPABILITY = "clickableAgentSender";
 /** Client supports native Postbox UI (mail icon, Postbox view, rich delivered/processing/escalation timeline items). */
 export const POSTBOX_UI_CAPABILITY = "postboxUi";
+/** Client supports the `"fork_rejoin"` scheduled task delivery mode; older clients receive `"auto"`. */
+export const SCHEDULED_TASK_FORK_REJOIN_CAPABILITY = "scheduledTaskForkRejoin";
 
 export const ExecutionEnvironmentPlatformOs = Schema.Literals([
   "darwin",
@@ -276,6 +278,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   scheduledTaskThreadModes: Schema.optionalKey(Schema.Boolean),
   /** Server stores a scheduled task's `sendMode`; older servers drop it and always queue. */
   scheduledTaskSendMode: Schema.optionalKey(Schema.Boolean),
+  /** Server supports `"fork_rejoin"` scheduled task delivery mode; older servers reject it. */
+  scheduledTaskForkRejoin: Schema.optionalKey(Schema.Boolean),
   /** Server saves and runs scheduled task `gateScript`; older servers ignore it. */
   scheduledTaskGateScripts: Schema.optionalKey(Schema.Boolean),
   /** Server can transcribe 16 kHz mono PCM audio on the environment machine. */

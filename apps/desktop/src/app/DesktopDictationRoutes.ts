@@ -1,23 +1,52 @@
-import type { DesktopDictationEvent } from "@t3tools/contracts";
-import {
-  DictationSessionTargets,
-  DICTATION_SESSION_TIMEOUT_ERROR,
-} from "@t3tools/shared/dictationSessionTargets";
+import type {
+  DesktopDictationEvent,
+  DesktopDictationLiveTranscript,
+  DesktopDictationSessionSnapshot,
+  DesktopDictationSessionStatus,
+  DesktopDictationTranscript,
+  DesktopDictationVisualizationFrame,
+} from "@t3tools/contracts";
+import { DictationSessionTargets } from "@t3tools/shared/dictationSessionTargets";
 
-type Audio = { level: boolean; spectrum: boolean };
-type Route = {
+const MAX_VISUALIZATION_BANDS = 16;
+
+type RoutePhase = "offered" | "capturing" | "processing" | "delivering";
+
+interface Route {
   owner: number | null;
-  phase: "offered" | "recording" | "processing" | "delivering";
+  phase: RoutePhase;
   provider: string;
-  audio: Audio;
+  features: readonly string[];
+  status: DesktopDictationSessionStatus;
+  latestTranscript: DesktopDictationLiveTranscript | null;
   revision: number;
-};
+}
+
+function clampUnit(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+}
+
+function normalizeFrame(
+  frame: DesktopDictationVisualizationFrame,
+): DesktopDictationVisualizationFrame {
+  const bands =
+    Array.isArray(frame.bands) && frame.bands.length > 0
+      ? frame.bands.slice(0, MAX_VISUALIZATION_BANDS).map(clampUnit)
+      : null;
+  return {
+    level: clampUnit(frame.level),
+    ...(bands !== null ? { bands } : { bands: null }),
+  };
+}
 
 export class DesktopDictationRoutes {
   private readonly listeners = new Set<number>();
   private readonly sessions: DictationSessionTargets<Route>;
   private readonly send: (window: number, event: DesktopDictationEvent) => void;
   private readonly reportError: (session: string, error: string) => void;
+  private connected = false;
+  private consumerFeatures: readonly string[] = [];
+  private externalActive = false;
 
   constructor(
     send: (window: number, event: DesktopDictationEvent) => void,
@@ -25,47 +54,87 @@ export class DesktopDictationRoutes {
   ) {
     this.send = send;
     this.reportError = reportError;
-    this.sessions = new DictationSessionTargets(
-      () => {},
-      (session) => {
-        this.reportError(session, DICTATION_SESSION_TIMEOUT_ERROR);
-        this.broadcast({ kind: "timeout", session, error: DICTATION_SESSION_TIMEOUT_ERROR });
-      },
-    );
+    this.sessions = new DictationSessionTargets(() => {});
   }
 
   private broadcast(event: DesktopDictationEvent) {
     for (const id of this.listeners) this.send(id, event);
   }
 
+  private toActiveEvent(
+    session: string,
+    route: Route,
+    targetWindow: number,
+  ): DesktopDictationEvent {
+    return {
+      kind: "active",
+      session,
+      provider: route.provider,
+      features: route.features,
+      owned: route.owner === targetWindow,
+      canMove: route.phase === "capturing",
+      phase: route.phase === "offered" ? "capturing" : route.phase,
+      status: route.status,
+      latestTranscript: route.latestTranscript,
+      revision: route.revision,
+    };
+  }
+
   private publish(session: string, route: Route) {
-    for (const id of this.listeners)
-      this.send(id, {
-        kind: "active",
-        session,
-        provider: route.provider,
-        audio: route.audio,
-        owned: route.owner === id,
-        canMove: route.phase === "recording",
-        phase: route.phase === "offered" ? "recording" : route.phase,
-        revision: route.revision,
-      });
+    for (const id of this.listeners) this.send(id, this.toActiveEvent(session, route, id));
+  }
+
+  setConnection(connected: boolean, features: readonly string[]) {
+    this.connected = connected;
+    this.consumerFeatures = [...features];
+    this.broadcast({
+      kind: "connection",
+      connected: this.connected,
+      features: this.consumerFeatures,
+    });
+  }
+
+  setExternalActive(active: boolean) {
+    if (this.externalActive === active) return;
+    this.externalActive = active;
+    this.broadcast({ kind: "external_active", active });
+  }
+
+  clearExternalActive(fromBrokerEvent = false) {
+    const wasActive = this.externalActive;
+    this.externalActive = false;
+    if (fromBrokerEvent) {
+      this.broadcast({ kind: "active_cleared" });
+    } else if (wasActive) {
+      this.broadcast({ kind: "external_active", active: false });
+    }
+  }
+
+  isExternalActive() {
+    return this.externalActive;
+  }
+
+  hasCapturingSession() {
+    for (const [, route] of this.sessions) {
+      if (route.phase === "offered" || route.phase === "capturing") return true;
+    }
+    return false;
   }
 
   listen(id: number) {
     this.listeners.add(id);
+    this.send(id, {
+      kind: "connection",
+      connected: this.connected,
+      features: this.consumerFeatures,
+    });
+    if (this.externalActive) {
+      this.send(id, { kind: "external_active", active: true });
+    }
     for (const [session, route] of this.sessions) {
-      if (route.phase !== "offered")
-        this.send(id, {
-          kind: "active",
-          session,
-          provider: route.provider,
-          audio: route.audio,
-          owned: route.owner === id,
-          canMove: route.phase === "recording",
-          phase: route.phase,
-          revision: route.revision,
-        });
+      if (route.phase !== "offered") {
+        this.send(id, this.toActiveEvent(session, route, id));
+      }
     }
   }
 
@@ -73,44 +142,131 @@ export class DesktopDictationRoutes {
     this.listeners.delete(id);
     for (const [session, route] of this.sessions) {
       if (route.owner !== id) continue;
-      if (route.phase === "offered") this.end(session);
-      else {
+      if (route.phase === "offered") {
+        this.end(session, "offer_expired");
+      } else {
         route.owner = null;
         this.publish(session, route);
       }
     }
   }
 
-  offer(session: string, owner: number, provider: string, audio: Audio) {
-    this.sessions.set(session, { owner, provider, audio, phase: "offered", revision: 0 });
-    this.send(owner, { kind: "offer", session, provider, audio });
+  offer(session: string, owner: number, provider: string, features: readonly string[]) {
+    this.clearExternalActive(false);
+    this.sessions.set(session, {
+      owner,
+      provider,
+      features: [...features],
+      phase: "offered",
+      status: { phase: "capturing", state: "ok", stalled: false },
+      latestTranscript: null,
+      revision: 0,
+    });
+    this.send(owner, { kind: "offer", session, provider, features: [...features] });
   }
 
-  offered(session: string, owner: number) {
+  isOfferedTo(session: string, owner: number) {
     const route = this.sessions.get(session);
-    if (!route || route.owner !== owner || route.phase !== "offered")
-      throw new Error("Invalid dictation offer response");
-    return route.audio;
+    return route !== undefined && route.owner === owner && route.phase === "offered";
   }
 
-  accept(session: string, owner: number, accept: boolean) {
-    const route = this.sessions.get(session);
-    if (!route || route.owner !== owner) return;
-    if (!accept) return this.end(session);
-    this.sessions.touch(session);
-    route.phase = "recording";
-    this.publish(session, route);
+  activateFromSnapshot(snapshot: DesktopDictationSessionSnapshot, owner: number) {
+    this.clearExternalActive(false);
+    const existing = this.sessions.get(snapshot.session);
+    const phase: RoutePhase = snapshot.status.phase === "processing" ? "processing" : "capturing";
+    const route: Route = existing
+      ? {
+          ...existing,
+          owner,
+          provider: snapshot.provider,
+          features: [...snapshot.features],
+          phase,
+          status: snapshot.status,
+          latestTranscript: snapshot.latest_transcript ?? existing.latestTranscript,
+        }
+      : {
+          owner,
+          provider: snapshot.provider,
+          features: [...snapshot.features],
+          phase,
+          status: snapshot.status,
+          latestTranscript: snapshot.latest_transcript ?? null,
+          revision: 0,
+        };
+    if (existing) {
+      Object.assign(existing, route);
+      this.publish(snapshot.session, existing);
+    } else {
+      this.sessions.set(snapshot.session, route);
+      this.publish(snapshot.session, route);
+    }
   }
 
-  move(session: string, owner: number) {
+  declineOffer(session: string, owner: number) {
     const route = this.sessions.get(session);
-    if (!route || route.phase !== "recording" || !this.listeners.has(owner))
+    if (!route || route.owner !== owner || route.phase !== "offered") return;
+    this.sessions.delete(session);
+  }
+
+  move(session: string, owner: number): { revision: number; features: readonly string[] } {
+    const route = this.sessions.get(session);
+    if (!route || route.phase !== "capturing" || !this.listeners.has(owner)) {
       throw new Error("This dictation has already finished or is being inserted.");
-    this.sessions.touch(session);
+    }
     route.owner = owner;
     route.revision += 1;
     this.publish(session, route);
-    return route.revision;
+    return { revision: route.revision, features: route.features };
+  }
+
+  isOwnedBy(session: string, owner: number) {
+    const route = this.sessions.get(session);
+    return route !== undefined && route.owner === owner && route.phase !== "offered";
+  }
+
+  canUpdateContext(session: string, owner: number) {
+    const route = this.sessions.get(session);
+    return (
+      route !== undefined &&
+      route.owner === owner &&
+      (route.phase === "capturing" || route.phase === "processing") &&
+      route.features.includes("context")
+    );
+  }
+
+  canRequestEnd(
+    session: string,
+    window: number,
+  ): { ok: true } | { ok: false; code: string; message: string } {
+    const route = this.sessions.get(session);
+    if (!route || route.phase === "offered" || !this.listeners.has(window)) {
+      return { ok: false, code: "unknown_session", message: "Unknown dictation session." };
+    }
+    if (!route.features.includes("end_intent")) {
+      return {
+        ok: false,
+        code: "unsupported_feature",
+        message: "This dictation session does not support end_intent.",
+      };
+    }
+    if (route.phase !== "capturing") {
+      return {
+        ok: false,
+        code: "invalid_state",
+        message: "Dictation is no longer capturing.",
+      };
+    }
+    return { ok: true };
+  }
+
+  /** Called ONLY after the Broker replies `{ accepted: true }` to `end`. */
+  transitionToProcessing(session: string) {
+    const route = this.sessions.get(session);
+    if (!route || route.phase !== "capturing") return;
+    route.phase = "processing";
+    route.status = { ...route.status, phase: "processing" };
+    this.publish(session, route);
+    this.broadcast({ kind: "status", session, status: route.status });
   }
 
   // Every listening window shows an accepted session, so any of them may cancel it.
@@ -119,61 +275,95 @@ export class DesktopDictationRoutes {
     return route !== undefined && route.phase !== "offered" && this.listeners.has(window);
   }
 
-  audio(session: string, frame: { level: number | null; spectrum: number[] | null }) {
+  visualization(session: string, frame: DesktopDictationVisualizationFrame) {
     const route = this.sessions.get(session);
-    if (!route || route.phase !== "recording") return;
-    this.sessions.touch(session);
-    const normalized = (value: number) =>
-      Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+    if (!route || route.phase !== "capturing") return;
     this.broadcast({
-      kind: "audio",
+      kind: "visualization",
       session,
-      level: route.audio.level && frame.level !== null ? normalized(frame.level) : null,
-      spectrum:
-        route.audio.spectrum && frame.spectrum !== null
-          ? frame.spectrum.slice(0, 64).map(normalized)
-          : null,
+      frame: normalizeFrame(frame),
     });
   }
 
-  processing(session: string) {
+  liveTranscript(session: string, transcript: DesktopDictationLiveTranscript) {
     const route = this.sessions.get(session);
-    if (!route || route.phase !== "recording") return;
-    this.sessions.touch(session);
-    route.phase = "processing";
-    this.publish(session, route);
+    if (!route || (route.phase !== "capturing" && route.phase !== "processing")) return;
+    if (
+      !Number.isSafeInteger(transcript.revision) ||
+      transcript.revision < 1 ||
+      (route.latestTranscript !== null && transcript.revision <= route.latestTranscript.revision)
+    ) {
+      return;
+    }
+    route.latestTranscript = transcript;
+    this.broadcast({ kind: "live_transcript", session, transcript });
   }
 
-  deliver(session: string, text: string, submit: boolean) {
+  status(session: string, status: DesktopDictationSessionStatus) {
+    const route = this.sessions.get(session);
+    if (!route || (route.phase !== "capturing" && route.phase !== "processing")) return;
+    if (route.phase === "processing" && status.phase === "capturing") return;
+    const phaseChanged = route.phase === "capturing" && status.phase === "processing";
+    route.status = status;
+    if (phaseChanged) {
+      route.phase = "processing";
+      this.publish(session, route);
+    }
+    this.broadcast({ kind: "status", session, status });
+  }
+
+  deliver(session: string, transcript: DesktopDictationTranscript) {
     const route = this.sessions.get(session);
     if (
       !route ||
-      (route.phase !== "recording" && route.phase !== "processing") ||
-      route.owner === null
-    )
+      (route.phase !== "capturing" && route.phase !== "processing") ||
+      route.owner === null ||
+      !this.listeners.has(route.owner)
+    ) {
       return false;
-    this.sessions.touch(session);
+    }
     route.phase = "delivering";
+    route.latestTranscript = null;
     this.publish(session, route);
-    this.send(route.owner, { kind: "transcript", session, text, submit });
+    this.send(route.owner, { kind: "transcript", session, transcript });
     return true;
   }
 
   acknowledge(session: string, owner: number, applied: boolean) {
     const route = this.sessions.get(session);
-    if (!route || route.owner !== owner || (applied && route.phase !== "delivering"))
+    if (!route || route.owner !== owner || route.phase !== "delivering") {
       throw new Error("Invalid dictation acknowledgement");
-    this.end(session);
+    }
+    this.sessions.delete(session);
+    this.broadcast({
+      kind: "ended",
+      session,
+      code: applied ? "completed" : "error",
+      message: null,
+    });
   }
 
-  end(session: string, error?: string) {
+  end(session: string, code: string, message?: string | null) {
     if (!this.sessions.get(session)) return;
     this.sessions.delete(session);
-    if (error) this.reportError(session, error);
-    this.broadcast(error ? { kind: "timeout", session, error } : { kind: "cancelled", session });
+    if (code === "timeout" || code === "error" || code === "provider_disconnected") {
+      this.reportError(session, message ?? `Dictation ended with ${code}.`);
+    }
+    this.broadcast({ kind: "ended", session, code, message: message ?? null });
+  }
+
+  handleDisconnected(code: string, message?: string | null) {
+    this.sessions.clear();
+    this.connected = false;
+    this.consumerFeatures = [];
+    this.externalActive = false;
+    this.broadcast({ kind: "disconnected", code, message: message ?? null });
   }
 
   clear() {
-    for (const [session] of this.sessions) this.end(session);
+    for (const [session] of this.sessions) {
+      this.end(session, "user_cancelled");
+    }
+    this.externalActive = false;
   }
 }

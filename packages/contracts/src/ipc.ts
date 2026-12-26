@@ -1137,27 +1137,118 @@ export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
 export const SystemSettingsPaneSchema = Schema.Literals(["full-disk-access"]);
 export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 
+export type DesktopDictationSessionPhase = "capturing" | "processing";
+
+export interface DesktopDictationVisualizationFrame {
+  readonly level: number;
+  readonly bands?: readonly number[] | null;
+}
+
+export interface DesktopDictationLiveTranscript {
+  readonly revision: number;
+  readonly stable: string;
+  readonly tentative: string;
+}
+
+export interface DesktopDictationSessionStatus {
+  readonly phase: DesktopDictationSessionPhase;
+  readonly state: string;
+  readonly stalled: boolean;
+  readonly code?: string | null;
+  readonly retry_after_ms?: number | null;
+  readonly message?: string | null;
+}
+
+export interface DesktopDictationContext {
+  readonly field_kind?: string | null;
+  readonly location?: string | null;
+  readonly before_cursor?: string | null;
+  readonly selected?: string | null;
+  readonly after_cursor?: string | null;
+  readonly surrounding?: string | null;
+  readonly vocabulary?: readonly string[] | null;
+}
+
+export interface DesktopDictationTranscript {
+  readonly text: string;
+  readonly submit: boolean;
+}
+
+export interface DesktopDictationSessionSnapshot {
+  readonly session: string;
+  readonly provider: string;
+  readonly features: readonly string[];
+  readonly status: DesktopDictationSessionStatus;
+  readonly latest_transcript?: DesktopDictationLiveTranscript | null;
+}
+
+export interface DesktopDictationEndReply {
+  readonly accepted: boolean;
+  readonly code?: string | null;
+  readonly message?: string | null;
+}
+
+export type DesktopDictationSessionResult =
+  | { readonly ok: true; readonly snapshot: DesktopDictationSessionSnapshot }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
 export type DesktopDictationEvent =
   | {
-      kind: "offer";
-      session: string;
-      provider?: string;
-      audio?: { level: boolean; spectrum: boolean };
+      readonly kind: "connection";
+      readonly connected: boolean;
+      readonly features: readonly string[];
     }
-  | { kind: "cancelled"; session: string }
-  | { kind: "timeout"; session: string; error?: string }
-  | { kind: "transcript"; session: string; text: string; submit: boolean }
+  | { readonly kind: "external_active"; readonly active: boolean }
+  | { readonly kind: "active_cleared" }
   | {
-      kind: "active";
-      session: string;
-      provider: string;
-      owned: boolean;
-      canMove: boolean;
-      phase: "recording" | "processing" | "delivering";
-      revision: number;
-      audio: { level: boolean; spectrum: boolean };
+      readonly kind: "offer";
+      readonly session: string;
+      readonly provider: string;
+      readonly features: readonly string[];
     }
-  | { kind: "audio"; session: string; level: number | null; spectrum: number[] | null };
+  | {
+      readonly kind: "active";
+      readonly session: string;
+      readonly provider: string;
+      readonly features: readonly string[];
+      readonly owned: boolean;
+      readonly canMove: boolean;
+      readonly phase: "capturing" | "processing" | "delivering";
+      readonly status: DesktopDictationSessionStatus;
+      readonly latestTranscript: DesktopDictationLiveTranscript | null;
+      readonly revision: number;
+    }
+  | {
+      readonly kind: "visualization";
+      readonly session: string;
+      readonly frame: DesktopDictationVisualizationFrame;
+    }
+  | {
+      readonly kind: "live_transcript";
+      readonly session: string;
+      readonly transcript: DesktopDictationLiveTranscript;
+    }
+  | {
+      readonly kind: "status";
+      readonly session: string;
+      readonly status: DesktopDictationSessionStatus;
+    }
+  | {
+      readonly kind: "transcript";
+      readonly session: string;
+      readonly transcript: DesktopDictationTranscript;
+    }
+  | {
+      readonly kind: "ended";
+      readonly session: string;
+      readonly code: string;
+      readonly message?: string | null;
+    }
+  | {
+      readonly kind: "disconnected";
+      readonly code: string;
+      readonly message?: string | null;
+    };
 
 export interface DesktopBridge {
   isCustomFrontend?: () => boolean;
@@ -1170,11 +1261,19 @@ export interface DesktopBridge {
   } | null;
   dictation?: {
     onEvent: (listener: (event: DesktopDictationEvent) => void) => () => void;
-    respond: (session: string, accept: boolean) => Promise<void>;
-    move: (session: string) => Promise<number>;
-    acknowledge: (session: string, applied: boolean, error: string | null) => Promise<void>;
+    start: (context?: DesktopDictationContext | null) => Promise<DesktopDictationSessionResult>;
+    claim: (context?: DesktopDictationContext | null) => Promise<DesktopDictationSessionResult>;
+    accept: (
+      session: string,
+      context?: DesktopDictationContext | null,
+    ) => Promise<DesktopDictationSessionResult>;
+    decline: (session: string) => Promise<void>;
+    updateContext: (session: string, context: DesktopDictationContext | null) => Promise<void>;
+    end: (session: string) => Promise<DesktopDictationEndReply>;
+    move: (session: string, context?: DesktopDictationContext | null) => Promise<number>;
+    ack: (session: string, applied: boolean, message?: string | null) => Promise<void>;
     /** Ends the session at the broker; its provider discards the recording. */
-    cancel: (session: string) => Promise<void>;
+    cancel: (session: string, code?: string | null, message?: string | null) => Promise<void>;
   };
   getAppBranding: () => DesktopAppBranding | null;
   getDatabaseMigrationProgress?: () => Promise<DatabaseMigrationProgress | null>;

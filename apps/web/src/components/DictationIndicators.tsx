@@ -1,16 +1,25 @@
 import { msg, useGT, useMessages } from "gt-react";
-import { Component, useLayoutEffect, useState, type ErrorInfo, type ReactNode } from "react";
+import {
+  Component,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  type ErrorInfo,
+  type ReactNode,
+} from "react";
 import { createPortal } from "react-dom";
 import { useStore } from "zustand";
-import { AudioLines, ArrowDownToLine, XIcon } from "lucide-react";
+import { AudioLines, ArrowDownToLine, CheckIcon, XIcon } from "lucide-react";
+import { useMediaQuery } from "~/hooks/useMediaQuery";
+import type { MessageResolver } from "~/i18n/messages";
+import { sanitizeDisplayText } from "../lib/dictationContext";
 import { dictationState, type DictationSessionView } from "../lib/dictationState";
 import { dictationTargetId, isDictationElement } from "../lib/dictationTargets";
+import { observeResize } from "../lib/observeResize";
 import { VoiceInputPill, VoiceWaveform } from "./chat/VoiceInputPill";
 import { Button } from "./ui/button";
-import { Tooltip, TooltipTrigger, TooltipPopup } from "./ui/tooltip";
-import { observeResize } from "../lib/observeResize";
-import type { MessageResolver } from "~/i18n/messages";
 import { Spinner } from "./ui/spinner";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
 // Popups sit above document.body overlays (e.g. PopoverPositioner is z-[130]) and dismiss on
 // outside-press; portaling indicators inside the enclosing popup keeps them visible and clickable.
@@ -26,44 +35,158 @@ const OVERLAY_HOST_SELECTOR = [
   '[data-slot="command-overlay-popup"]',
 ].join(", ");
 
+const MAX_BAND_BARS = 16;
+const BAND_BAR_IDS = Array.from({ length: MAX_BAND_BARS }, (_, index) => `band-${index}`);
+const BAND_REST_SCALE = 0.2;
+
 interface Field {
   element: HTMLElement;
   id: string;
   label: string | null;
   posLeft: number;
   posTop: number;
+  bannerLeft: number;
+  bannerTop: number;
+  bannerWidth: number;
   dock: HTMLElement | null;
   host: HTMLElement | null;
 }
 
-function dictationStatus(session: DictationSessionView, resolve: MessageResolver) {
+function useRetryCountdownSeconds(
+  statusUpdatedAt: number,
+  retryAfterMs: number | null | undefined,
+  active: boolean,
+): number | null {
+  const hasCountdown =
+    active && typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0;
+  const deadline = hasCountdown ? statusUpdatedAt + retryAfterMs : null;
+  const [now, setNow] = useState(() => Date.now());
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Tick retry countdown once per second while status.state === "retrying".
+  useEffect(() => {
+    if (deadline === null) return;
+    const timer = setInterval(() => {
+      const current = Date.now();
+      setNow(current);
+      if (current >= deadline) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [deadline]);
+  if (deadline === null) return null;
+  return Math.max(0, Math.ceil((deadline - Math.max(now, statusUpdatedAt)) / 1000));
+}
+
+function formatStatusLabel(
+  session: DictationSessionView,
+  resolve: MessageResolver,
+  retrySeconds: number | null,
+): string {
   if (session.moving) return resolve(msg("Moving dictation here"));
-  if (session.phase === "processing") return resolve(msg("Transcribing…"));
   if (session.phase === "delivering") return resolve(msg("Inserting…"));
-  return session.levelSupported
+  const { status } = session;
+  if (status.stalled) return resolve(msg("Waiting for speech engine…"));
+  if (status.state === "retrying") {
+    if (status.code === "offline") {
+      return retrySeconds !== null && retrySeconds > 0
+        ? resolve(msg`Offline; retrying in ${{ seconds: retrySeconds }}s…`)
+        : resolve(msg("Offline; retrying…"));
+    }
+    return retrySeconds !== null && retrySeconds > 0
+      ? resolve(msg`Retrying in ${{ seconds: retrySeconds }}s…`)
+      : resolve(msg("Retrying…"));
+  }
+  if (status.state === "error") {
+    if (status.code === "mic_unavailable") return resolve(msg("Microphone unavailable"));
+    if (status.code === "auth_required") return resolve(msg("Speech engine sign-in required"));
+    if (status.code === "quota_exceeded") return resolve(msg("Speech engine quota exceeded"));
+    if (status.code === "offline") return resolve(msg("Offline"));
+    if (status.code === "network_error") return resolve(msg("Network error"));
+    if (status.code === "rate_limited") return resolve(msg("Rate limited"));
+    if (status.code === "service_unavailable") return resolve(msg("Speech service unavailable"));
+    if (status.code === "timeout") return resolve(msg("Speech engine timed out"));
+    return status.message ? sanitizeDisplayText(status.message) : resolve(msg("Dictation error"));
+  }
+  if (status.state === "degraded") {
+    if (status.code === "mic_silent") return resolve(msg("Microphone is silent"));
+    if (status.code === "offline") return resolve(msg("Offline"));
+    if (status.code === "rate_limited") return resolve(msg("Rate limited"));
+    return status.message
+      ? sanitizeDisplayText(status.message)
+      : resolve(msg("Dictation degraded"));
+  }
+  if (session.phase === "processing") {
+    if (status.code === "uploading") return resolve(msg("Uploading…"));
+    if (status.code === "formatting") return resolve(msg("Formatting…"));
+    if (status.code === "queued") return resolve(msg("Queued…"));
+    if (status.code === "model_loading") return resolve(msg("Loading speech model…"));
+    return resolve(msg("Transcribing…"));
+  }
+  if (session.endRejectedNotice) return session.endRejectedNotice;
+  if (status.code === "model_loading") return resolve(msg("Loading speech model…"));
+  if (status.code === "mic_silent") return resolve(msg("Microphone is silent"));
+  return session.visualizationSupported
     ? resolve(msg("Recording"))
     : resolve(msg("Recording. This provider does not supply voice levels."));
 }
 
 const keepFocus = (event: { preventDefault(): void }) => event.preventDefault();
 
-function SessionVoiceWaveform({ session, enabled }: { session: string; enabled: boolean }) {
-  const level = useStore(dictationState, (state) =>
-    enabled ? (state.audio[session]?.level ?? 0) : 0,
+function SessionBands({ bands }: { readonly bands: readonly number[] }) {
+  const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
+  const visible = bands.slice(0, MAX_BAND_BARS);
+  return (
+    <div
+      aria-hidden
+      data-dictation-visualization="bands"
+      className="flex h-4 min-w-0 flex-1 items-center justify-end gap-0.5 overflow-hidden"
+    >
+      {visible.map((value, index) => {
+        const clamped = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+        const scale = prefersReducedMotion ? 0.4 : Math.max(BAND_REST_SCALE, clamped);
+        return (
+          <span
+            key={BAND_BAR_IDS[index]}
+            className="h-full w-0.5 shrink-0 origin-center rounded-full bg-foreground transition-[transform,opacity] duration-100 ease-out motion-reduce:transition-none"
+            style={{
+              opacity: 0.3 + clamped * 0.55,
+              transform: `scaleY(${scale})`,
+            }}
+          />
+        );
+      })}
+    </div>
   );
-  return <VoiceWaveform level={level} />;
+}
+
+function SessionVisualization({ session, enabled }: { session: string; enabled: boolean }) {
+  const frame = useStore(dictationState, (state) =>
+    enabled ? state.visualization[session] : undefined,
+  );
+  if (enabled && frame?.bands && frame.bands.length > 0) {
+    return <SessionBands bands={frame.bands} />;
+  }
+  return (
+    <div data-dictation-visualization="level" className="flex min-w-0 flex-1 items-center">
+      <VoiceWaveform level={enabled ? (frame?.level ?? 0) : 0} />
+    </div>
+  );
 }
 
 function isIndicatorNode(node: Node): boolean {
   return (
     node instanceof Element &&
     (node.matches("[data-dictation-indicators]") ||
-      node.closest("[data-dictation-indicators]") !== null)
+      node.closest("[data-dictation-indicators]") !== null ||
+      node.matches("[data-dictation-live-preview-banner]") ||
+      node.closest("[data-dictation-live-preview-banner]") !== null)
   );
 }
 
 function isOwnDictationMutation(record: MutationRecord): boolean {
-  if (record.target instanceof Element && record.target.closest("[data-dictation-indicators]")) {
+  if (
+    record.target instanceof Element &&
+    (record.target.closest("[data-dictation-indicators]") ||
+      record.target.closest("[data-dictation-live-preview-banner]"))
+  ) {
     return true;
   }
   if (record.type === "childList") {
@@ -84,21 +207,47 @@ function isOwnDictationMutation(record: MutationRecord): boolean {
 function topElementIgnoringIndicators(x: number, y: number): Element | null {
   if (typeof document.elementsFromPoint === "function") {
     for (const hit of document.elementsFromPoint(x, y)) {
-      if (!hit.closest("[data-dictation-indicators]")) return hit;
+      if (
+        !hit.closest("[data-dictation-indicators]") &&
+        !hit.closest("[data-dictation-live-preview-banner]")
+      ) {
+        return hit;
+      }
     }
     return null;
   }
   const hit = document.elementFromPoint(x, y);
-  return hit && !hit.closest("[data-dictation-indicators]") ? hit : null;
+  return hit &&
+    !hit.closest("[data-dictation-indicators]") &&
+    !hit.closest("[data-dictation-live-preview-banner]")
+    ? hit
+    : null;
 }
 
 // The composer gets the capsule in-app voice input uses, with the broker's provider in place of a timer.
 function DockedDictation({ session, label }: { session: DictationSessionView; label: string }) {
   const gt = useGT();
-  const status = dictationStatus(session, useMessages());
-  const recording = session.phase === "recording" && !session.moving;
+  const retrySeconds = useRetryCountdownSeconds(
+    session.statusUpdatedAt,
+    session.status.retry_after_ms,
+    session.status.state === "retrying",
+  );
+  const statusLabel = formatStatusLabel(session, useMessages(), retrySeconds);
+  const capturingHealthy =
+    session.phase === "capturing" &&
+    !session.moving &&
+    !session.status.stalled &&
+    session.status.state === "ok" &&
+    !session.endRejectedNotice;
+  const isError = session.status.state === "error";
+  const showSpinner =
+    session.moving ||
+    session.phase !== "capturing" ||
+    session.status.stalled ||
+    session.status.state === "retrying";
+
   return (
-    <VoiceInputPill>
+    <VoiceInputPill tone={isError ? "error" : "default"}>
       <Tooltip>
         <TooltipTrigger
           render={
@@ -119,49 +268,151 @@ function DockedDictation({ session, label }: { session: DictationSessionView; la
       </Tooltip>
       <div
         role="status"
-        aria-live={recording ? "off" : "polite"}
-        aria-label={gt`${{ status }}: ${{ field: label }}`}
-        className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden pe-2.5"
+        aria-live={capturingHealthy ? "off" : "polite"}
+        aria-label={gt`${{ status: statusLabel }}: ${{ field: label }}`}
+        data-dictation-stalled={session.status.stalled ? "true" : undefined}
+        data-dictation-state={session.status.state}
+        className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden pe-2"
       >
-        {recording ? (
+        {capturingHealthy ? (
           <>
             <span aria-hidden className="size-2 shrink-0 rounded-full bg-destructive" />
             <span className="min-w-0 truncate text-xs text-muted-foreground">
               {session.provider}
             </span>
-            {session.levelSupported ? (
+            {session.visualizationSupported ? (
               <div className="flex w-16 min-w-0 shrink grow">
-                <SessionVoiceWaveform session={session.session} enabled />
+                <SessionVisualization session={session.session} enabled />
               </div>
             ) : null}
           </>
         ) : (
           <>
-            <Spinner aria-hidden size="sm" tone="muted" className="shrink-0" />
-            <span className="min-w-0 truncate text-sm text-muted-foreground">{status}</span>
+            {showSpinner ? (
+              <Spinner aria-hidden size="sm" tone="muted" className="shrink-0" />
+            ) : null}
+            <span
+              className={
+                isError
+                  ? "min-w-0 truncate text-xs text-destructive"
+                  : "min-w-0 truncate text-sm text-muted-foreground"
+              }
+            >
+              {statusLabel}
+            </span>
           </>
         )}
       </div>
+      {session.phase === "capturing" && !session.moving && session.endIntentSupported ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                size="icon-sm-pill"
+                variant="ghost"
+                disabled={session.ending}
+                aria-label={gt`Finish dictation`}
+                onPointerDown={keepFocus}
+                onClick={() => {
+                  void dictationState.getState().end?.(session.session);
+                }}
+                className="pointer-events-auto shrink-0"
+              />
+            }
+          >
+            {session.ending ? <Spinner aria-hidden size="xs" /> : <CheckIcon />}
+          </TooltipTrigger>
+          <TooltipPopup side="top">{gt`Finish dictation`}</TooltipPopup>
+        </Tooltip>
+      ) : null}
     </VoiceInputPill>
   );
 }
 
-// A plain field only has room for the level, drawn like the in-app waveform.
+// A plain field only has room for the level/bands, drawn like the in-app waveform.
 function InlineDictation({ session, label }: { session: DictationSessionView; label: string }) {
   const gt = useGT();
-  const status = dictationStatus(session, useMessages());
+  const retrySeconds = useRetryCountdownSeconds(
+    session.statusUpdatedAt,
+    session.status.retry_after_ms,
+    session.status.state === "retrying",
+  );
+  const statusLabel = formatStatusLabel(session, useMessages(), retrySeconds);
+  const showVisualization =
+    session.phase === "capturing" &&
+    !session.moving &&
+    !session.status.stalled &&
+    session.status.state === "ok";
   return (
     <span
       role="status"
-      aria-label={gt`${{ status }}: ${{ field: label }}`}
-      className="flex h-6 w-10 items-center justify-center overflow-hidden rounded-md bg-muted/48 px-1 ring-1 ring-border ring-inset"
+      aria-label={gt`${{ status: statusLabel }}: ${{ field: label }}`}
+      data-dictation-stalled={session.status.stalled ? "true" : undefined}
+      data-dictation-state={session.status.state}
+      className={
+        session.status.state === "error"
+          ? "flex h-6 w-10 items-center justify-center overflow-hidden rounded-md bg-destructive/10 px-1 ring-1 ring-destructive/40 ring-inset"
+          : "flex h-6 w-10 items-center justify-center overflow-hidden rounded-md bg-muted/48 px-1 ring-1 ring-border ring-inset"
+      }
     >
-      {session.phase === "recording" && !session.moving ? (
-        <SessionVoiceWaveform session={session.session} enabled={session.levelSupported} />
+      {showVisualization ? (
+        <SessionVisualization session={session.session} enabled={session.visualizationSupported} />
       ) : (
         <Spinner aria-hidden size="sm" tone="muted" />
       )}
     </span>
+  );
+}
+
+function PlainFieldLivePreviewBanner({
+  field,
+  session,
+}: {
+  readonly field: Field;
+  readonly session: DictationSessionView;
+}) {
+  const transcript = session.liveTranscript;
+  if (
+    session.rendersLivePreviewInline ||
+    !transcript ||
+    (transcript.stable.length === 0 && transcript.tentative.length === 0)
+  ) {
+    return null;
+  }
+  const stable = sanitizeDisplayText(transcript.stable);
+  const tentative = sanitizeDisplayText(transcript.tentative);
+  if (stable.length === 0 && tentative.length === 0) return null;
+
+  return createPortal(
+    <div
+      data-dictation-live-preview-banner=""
+      role="status"
+      aria-live="polite"
+      className={
+        field.host
+          ? "pointer-events-none absolute z-10 max-w-full truncate rounded-md border border-border bg-popover/95 px-2 py-1 text-xs shadow-sm select-none"
+          : "pointer-events-none fixed z-[60] truncate rounded-md border border-border bg-popover/95 px-2 py-1 text-xs shadow-sm select-none"
+      }
+      style={{
+        left: field.bannerLeft,
+        top: field.bannerTop,
+        maxWidth: Math.max(120, field.bannerWidth),
+      }}
+    >
+      {stable.length > 0 ? (
+        <span data-dictation-preview-stable="" className="text-foreground">
+          {stable}
+        </span>
+      ) : null}
+      {tentative.length > 0 ? (
+        <span data-dictation-preview-tentative="" className="text-muted-foreground italic">
+          {tentative}
+        </span>
+      ) : null}
+    </div>,
+    field.host ?? document.body,
+    `${field.id}:preview:${session.session}`,
   );
 }
 
@@ -186,23 +437,39 @@ class DictationIndicatorsBoundary extends Component<
 
 export function DictationIndicators() {
   const sessions = useStore(dictationState, (state) => state.sessions);
-  return sessions.length ? (
+  const externalActive = useStore(dictationState, (state) => state.externalActive);
+  return sessions.length > 0 || externalActive ? (
     <DictationIndicatorsBoundary>
-      <ActiveDictationIndicators sessions={sessions} />
+      <ActiveDictationIndicators sessions={sessions} externalActive={externalActive} />
     </DictationIndicatorsBoundary>
   ) : null;
 }
 
-function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationSessionView[] }) {
+function ActiveDictationIndicators({
+  sessions,
+  externalActive,
+}: {
+  sessions: readonly DictationSessionView[];
+  externalActive: boolean;
+}) {
   const gt = useGT();
   const messages = useMessages();
+  const claiming = useStore(dictationState, (state) => state.claiming);
   const [fields, setFields] = useState<readonly Field[]>([]);
   const count = sessions.length;
+  const hasLocalCapturing = sessions.some((session) => session.phase === "capturing");
+  const showExternalClaim = externalActive && !hasLocalCapturing;
   // Loudness updates must not rebuild observers or temporarily change input padding.
-  const layoutKey = JSON.stringify(sessions.map(({ targetId, canMove }) => [targetId, canMove]));
+  const layoutKey = JSON.stringify({
+    destinations: sessions.map(({ targetId, canMove }) => [targetId, canMove]),
+    showExternalClaim,
+  });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Observe native and registered editor bounds while dictation is active, releasing observers and field references when it ends.
   useLayoutEffect(() => {
-    const destinations = JSON.parse(layoutKey) as readonly (readonly [string | null, boolean])[];
+    const { destinations, showExternalClaim: canClaimExternal } = JSON.parse(layoutKey) as {
+      destinations: readonly (readonly [string | null, boolean])[];
+      showExternalClaim: boolean;
+    };
     let stopped = false;
     let frame: number | null = null;
     let needsDiscovery = false;
@@ -259,9 +526,9 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
       for (const element of elements) {
         const id = dictationTargetId(element);
         const isTarget = destinations.some(([targetId]) => targetId === id);
-        const visibleCount = destinations.filter(
-          ([targetId, canMove]) => targetId === id || canMove,
-        ).length;
+        const visibleCount =
+          destinations.filter(([targetId, canMove]) => targetId === id || canMove).length +
+          (canClaimExternal ? 1 : 0);
         const composer = element
           .closest("[data-dictation-composer-editor]")
           ?.closest("[data-chat-composer-surface]");
@@ -339,6 +606,9 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
         const host = rawHost && getComputedStyle(rawHost).position !== "static" ? rawHost : null;
         let posLeft = 0;
         let posTop = 0;
+        let bannerLeft = 0;
+        let bannerTop = 0;
+        const bannerWidth = Math.max(120, right - left);
         if (!dock) {
           const width = right - left;
           const height = bottom - top;
@@ -350,15 +620,20 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
             ),
           );
           const viewportTop = top + Math.max(0, (Math.min(height, 32) - 24) / 2);
+          const viewportBannerTop = Math.min(window.innerHeight - 28, bottom + 4);
           if (host) {
             const hostRect = host.getBoundingClientRect();
             const scaleX = host.offsetWidth > 0 ? hostRect.width / host.offsetWidth : 1;
             const scaleY = host.offsetHeight > 0 ? hostRect.height / host.offsetHeight : 1;
             posLeft = (viewportLeft - hostRect.left) / (scaleX || 1) - host.clientLeft;
             posTop = (viewportTop - hostRect.top) / (scaleY || 1) - host.clientTop;
+            bannerLeft = (left - hostRect.left) / (scaleX || 1) - host.clientLeft;
+            bannerTop = (viewportBannerTop - hostRect.top) / (scaleY || 1) - host.clientTop;
           } else {
             posLeft = viewportLeft;
             posTop = viewportTop;
+            bannerLeft = left;
+            bannerTop = viewportBannerTop;
           }
         }
         const labels =
@@ -377,6 +652,9 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
             null,
           posLeft,
           posTop,
+          bannerLeft,
+          bannerTop,
+          bannerWidth,
         });
       }
       setFields((previous) =>
@@ -391,7 +669,10 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
             field.host === other.host &&
             field.label === other.label &&
             field.posLeft === other.posLeft &&
-            field.posTop === other.posTop
+            field.posTop === other.posTop &&
+            field.bannerLeft === other.bannerLeft &&
+            field.bannerTop === other.bannerTop &&
+            field.bannerWidth === other.bannerWidth
           );
         })
           ? previous
@@ -456,77 +737,145 @@ function ActiveDictationIndicators({ sessions }: { sessions: readonly DictationS
       elements = [];
     };
   }, [layoutKey]);
-  return fields.map((field) => {
+
+  return fields.flatMap((field) => {
     const label = field.label ?? messages(msg("text field"));
     const visibleSessions = sessions.filter(
       (session) => session.targetId === field.id || session.canMove,
     );
     if (
-      !visibleSessions.length ||
+      (!visibleSessions.length && !showExternalClaim) ||
       !field.element.isConnected ||
       (field.host && !field.host.isConnected)
-    )
-      return null;
-    return createPortal(
-      <span
-        data-dictation-indicators=""
-        className={
-          field.dock
-            ? "pointer-events-none flex shrink-0 items-center gap-1"
-            : field.host
-              ? "pointer-events-none absolute z-10 flex items-center gap-1 rounded-md bg-background/95"
-              : "pointer-events-none fixed z-[60] flex items-center gap-1 rounded-md bg-background/95"
-        }
-        style={
-          field.dock
-            ? undefined
-            : {
-                left: field.posLeft,
-                top: field.posTop,
-              }
-        }
-      >
-        {visibleSessions.map((session) =>
-          session.targetId === field.id ? (
-            field.dock ? (
-              <DockedDictation key={session.session} session={session} label={label} />
-            ) : (
-              <InlineDictation key={session.session} session={session} label={label} />
-            )
-          ) : session.canMove ? (
-            <Tooltip key={session.session}>
-              <TooltipTrigger
-                render={
-                  <span className="pointer-events-auto flex w-10 items-center justify-center" />
+    ) {
+      return [];
+    }
+    const targetSessions = visibleSessions.filter((session) => session.targetId === field.id);
+    const portals: ReactNode[] = [
+      createPortal(
+        <span
+          data-dictation-indicators=""
+          className={
+            field.dock
+              ? "pointer-events-none flex shrink-0 items-center gap-1"
+              : field.host
+                ? "pointer-events-none absolute z-10 flex items-center gap-1 rounded-md bg-background/95"
+                : "pointer-events-none fixed z-[60] flex items-center gap-1 rounded-md bg-background/95"
+          }
+          style={
+            field.dock
+              ? undefined
+              : {
+                  left: field.posLeft,
+                  top: field.posTop,
                 }
-              >
-                <Button
-                  variant="ghost-muted"
-                  size="icon-xs"
-                  aria-label={
-                    count > 1
-                      ? gt`Move dictation here: ${{ field: label }} (${{ provider: session.provider }})`
-                      : gt`Move dictation here: ${{ field: label }}`
+          }
+        >
+          {visibleSessions.map((session) =>
+            session.targetId === field.id ? (
+              field.dock ? (
+                <DockedDictation key={session.session} session={session} label={label} />
+              ) : (
+                <InlineDictation key={session.session} session={session} label={label} />
+              )
+            ) : session.canMove ? (
+              <Tooltip key={session.session}>
+                <TooltipTrigger
+                  render={
+                    <span className="pointer-events-auto flex w-10 items-center justify-center" />
                   }
-                  onPointerDown={keepFocus}
-                  onMouseDown={keepFocus}
-                  onClick={() => {
-                    void dictationState.getState().move?.(session.session, field.element);
-                  }}
                 >
-                  <span className="relative flex size-5 items-center">
-                    <AudioLines size={14} />
-                    <ArrowDownToLine size={10} className="absolute -right-0.5 bottom-0" />
-                  </span>
-                </Button>
-              </TooltipTrigger>
-              <TooltipPopup>{gt`Move ongoing dictation here`}</TooltipPopup>
-            </Tooltip>
-          ) : null,
-        )}
-      </span>,
-      field.dock ?? field.host ?? document.body,
-      field.id,
-    );
+                  <Button
+                    variant="ghost-muted"
+                    size="icon-xs"
+                    aria-label={
+                      count > 1
+                        ? gt`Move dictation here: ${{ field: label }} (${{ provider: session.provider }})`
+                        : gt`Move dictation here: ${{ field: label }}`
+                    }
+                    onPointerDown={keepFocus}
+                    onMouseDown={keepFocus}
+                    onClick={() => {
+                      void dictationState.getState().move?.(session.session, field.element);
+                    }}
+                  >
+                    <span className="relative flex size-5 items-center">
+                      <AudioLines size={14} />
+                      <ArrowDownToLine size={10} className="absolute -right-0.5 bottom-0" />
+                    </span>
+                  </Button>
+                </TooltipTrigger>
+                <TooltipPopup>{gt`Move ongoing dictation here`}</TooltipPopup>
+              </Tooltip>
+            ) : null,
+          )}
+          {showExternalClaim ? (
+            field.dock ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs-pill"
+                disabled={claiming}
+                data-dictation-claim=""
+                aria-label={gt`Move dictation here: ${{ field: label }}`}
+                onPointerDown={keepFocus}
+                onMouseDown={keepFocus}
+                onClick={() => {
+                  void dictationState.getState().claim?.(field.element);
+                }}
+                className="pointer-events-auto"
+              >
+                <AudioLines size={13} />
+                <span>{gt`Move dictation here`}</span>
+              </Button>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span className="pointer-events-auto flex w-10 items-center justify-center" />
+                  }
+                >
+                  <Button
+                    variant="ghost-muted"
+                    size="icon-xs"
+                    disabled={claiming}
+                    data-dictation-claim=""
+                    aria-label={gt`Move dictation here: ${{ field: label }}`}
+                    onPointerDown={keepFocus}
+                    onMouseDown={keepFocus}
+                    onClick={() => {
+                      void dictationState.getState().claim?.(field.element);
+                    }}
+                  >
+                    <span className="relative flex size-5 items-center">
+                      <AudioLines size={14} />
+                      <ArrowDownToLine size={10} className="absolute -right-0.5 bottom-0" />
+                    </span>
+                  </Button>
+                </TooltipTrigger>
+                <TooltipPopup>{gt`Move dictation here`}</TooltipPopup>
+              </Tooltip>
+            )
+          ) : null}
+        </span>,
+        field.dock ?? field.host ?? document.body,
+        field.id,
+      ),
+    ];
+
+    if (!field.dock) {
+      for (const session of targetSessions) {
+        const banner = (
+          <PlainFieldLivePreviewBanner
+            key={`${field.id}:banner:${session.session}`}
+            field={field}
+            session={session}
+          />
+        );
+        portals.push(banner);
+      }
+    }
+
+    return portals;
   });
 }

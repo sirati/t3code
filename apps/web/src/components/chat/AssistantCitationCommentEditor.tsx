@@ -18,6 +18,7 @@ import { flushSync } from "react-dom";
 
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import {
+  armCitationDictationPendingSend,
   cancelCitationDictationPendingSend,
   markCitationDictationDiscarded,
   markCitationDictationSaved,
@@ -27,7 +28,7 @@ import {
   type CitationDictationTargetConfig,
   type CitationSavedDraftTarget,
 } from "~/lib/dictationCitation";
-import { dictationTargetIdForCitation } from "~/lib/dictationState";
+import { dictationState, dictationTargetIdForCitation } from "~/lib/dictationState";
 import { isMacPlatform } from "~/lib/utils";
 import type { VoiceInputPersistentDraft } from "~/speech/useEnvironmentSpeechInput";
 import {
@@ -241,6 +242,7 @@ export function AssistantCitationCommentEditor({
       citationTargetId,
       {
         textarea,
+        citationText: citation.text,
         getComment: () => liveDictationCallbacksRef.current.getComment(),
         updateComment: (next) => liveDictationCallbacksRef.current.updateComment(next),
         submitComment: (next) => liveDictationCallbacksRef.current.submitComment(next),
@@ -249,7 +251,7 @@ export function AssistantCitationCommentEditor({
       },
       () => liveDictationCallbacksRef.current.captureSavedTarget?.() ?? null,
     );
-  }, [citationTargetId, textareaRef]);
+  }, [citation.text, citationTargetId, textareaRef]);
   const submit = () => {
     markCitationDictationSaved(citationTargetId);
     setSendTooltipOpen(false);
@@ -268,6 +270,22 @@ export function AssistantCitationCommentEditor({
   const submitAndSend = () => {
     if (onSubmitAndSend && !commentTooLong && brokerDictationActive) {
       setSendTooltipOpen(false);
+      const state = dictationState.getState();
+      const capturingSession = state.sessions.find(
+        (session) =>
+          session.targetId === citationTargetId &&
+          session.phase === "capturing" &&
+          session.endIntentSupported,
+      );
+      if (capturingSession && !pendingBrokerSend && state.end) {
+        // Non-optimistic (RFC §6.4): arm pending send ONLY after Broker confirms end.
+        void state.end(capturingSession.session).then((reply) => {
+          if (reply.accepted) {
+            armCitationDictationPendingSend(citationTargetId);
+          }
+        });
+        return;
+      }
       toggleCitationDictationPendingSend(citationTargetId);
       return;
     }

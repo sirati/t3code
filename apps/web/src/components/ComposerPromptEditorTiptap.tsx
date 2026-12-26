@@ -71,7 +71,7 @@ import {
 import { EditorContent, useEditor } from "@tiptap/react";
 import type { CitationDictationTargetConfig } from "../lib/dictationCitation";
 import { dictationTargetIdForCitation } from "../lib/dictationState";
-import { registerDictationTiptap } from "../lib/dictationTiptap";
+import { ComposerDictationPreviewExtension, registerDictationTiptap } from "../lib/dictationTiptap";
 
 import {
   clampCollapsedComposerCursor,
@@ -1411,6 +1411,7 @@ function createComposerExtensions(richText: boolean) {
     ComposerContextReferenceExtension,
     ComposerChipSelectionExtension,
     ComposerImeSelectAll,
+    ComposerDictationPreviewExtension,
     ...(richText
       ? [
           ComposerMarkdownSourceExtension,
@@ -1544,6 +1545,8 @@ function ComposerPromptEditorTiptapInner(
   const lastKeydownRef = useRef({ code: "", shiftKey: false });
   const readCallbacks = useStableCallback(() => ({
     captureDictationDraft: props.captureDictationDraft,
+    skills,
+    ariaLabel,
     onChange,
     onVisibleSelectionChange,
     onCommandKeyDown,
@@ -2353,6 +2356,14 @@ function ComposerPromptEditorTiptapInner(
         };
       },
       props.dictationDraftKey ?? draftKey,
+      () => {
+        const callbacks = readCallbacks();
+        return {
+          fieldKind: "prompt",
+          location: callbacks.ariaLabel ?? null,
+          vocabulary: callbacks.skills.map((skill) => skill.name),
+        };
+      },
     );
   }, [editor, readCallbacks, props.dictationDraftKey, draftKey]);
 

@@ -59,8 +59,9 @@ The **Model** line downloads the selected model. To pick another, open **Advance
 
 ## System dictation broker (desktop)
 
-The desktop app also accepts dictation from a [dictation-api](https://github.com/sirati/dictation-api) broker running in your session, so a dictation tool started outside T3 Code can type into it.
+The desktop app also connects to a [dictation-api](https://github.com/sirati/dictation-api) broker (Desktop Dictation Protocol 0.1) running in your session, so a dictation engine started outside T3 Code can dictate directly into it.
 
 - The broker offers each dictation to the focused window. T3 Code binds it to the field and selection that had focus, so the transcript lands there even after you switch threads. If that field is gone, T3 Code reports a failure to the broker instead of inserting the text elsewhere.
-- While the broker records into the composer, the composer shows the voice input capsule with the dictation tool's name and level; its × cancels the dictation at the broker. Other fields offer a button to move the dictation there.
+- When another application has an active dictation and you focus T3 Code, fields display a **Move dictation here** control to claim that session into T3 Code.
+- While the broker records, T3 Code shows coarse frequency bands or voice level, revisable live partial transcripts without mutating the document until final delivery, stall and retry status indicators, a finish control when the engine supports end-of-dictation intent, and an × button to cancel the session.
 - One draft never receives two transcripts at once: in-app voice input waits until a broker dictation ends, and the broker's offers are declined while in-app voice input runs.

@@ -50,6 +50,26 @@ const decodeServerObservabilitySettingsJson = Schema.decodeUnknownOption(
   ServerObservabilitySettingsJson,
 );
 
+export const ANTIGRAVITY_MEMORY_LIMIT_MB_ENV = "T3CODE_ANTIGRAVITY_MEMORY_LIMIT_MB";
+
+/** Resolves the effective Antigravity memory recycle limit (MB), honoring the env override when valid. */
+export function resolveAntigravityMemoryRecycleLimitMb(
+  settings: Pick<ServerSettings, "antigravityMemoryRecycleLimitMb">,
+  env?: Readonly<Record<string, string | undefined>>,
+): number {
+  const raw = env?.[ANTIGRAVITY_MEMORY_LIMIT_MB_ENV];
+  if (raw !== undefined) {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      if (Number.isSafeInteger(parsed) && parsed >= 0) {
+        return parsed;
+      }
+    }
+  }
+  return settings.antigravityMemoryRecycleLimitMb;
+}
+
 export function isModelSelectionProviderEnabled(
   settings: ServerSettings,
   selection: ModelSelection,

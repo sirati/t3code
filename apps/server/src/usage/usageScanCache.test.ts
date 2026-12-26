@@ -4,7 +4,9 @@ import {
   applyScanCacheFileOrder,
   decodeScanCache,
   makeScanCacheWriter,
+  ownRecords,
   scanCacheBase,
+  shareClaudeRecords,
   type CachedFile,
   type ScanCache,
 } from "./usageScanCache.ts";
@@ -354,7 +356,7 @@ describe("scan cache round trip", () => {
     const write = makeScanCacheWriter();
     const cache = cacheWith([
       ["/a.jsonl", 100, [record()]],
-      ["/b.jsonl", 200, [record({ sessionId: "session-b" })]],
+      ["/b.jsonl", 200, [record({ sessionId: "session-b", dedupeKey: "msg_2:" })]],
     ]);
     cache.set("/b.jsonl", { ...cache.get("/b.jsonl")!, malformedRecords: [1, 2] });
     const sources = { "claude\u0000/projects": { dir: "/projects", volumeId: "1:2" } };
@@ -429,5 +431,34 @@ describe("scan cache round trip", () => {
     // Deleting >= 25% of base rows triggers full base compaction.
     const heavilyPruned: ScanCache = new Map([...initial].slice(0, 5));
     expect(base.changes(heavilyPruned)).toBeUndefined();
+  });
+
+  it("shares identical Claude records across forks while preserving per-file sessionId", () => {
+    const pool = new Map<string, UsageRecord>();
+    const original = [record(), record({ dedupeKey: "second" }), record({ dedupeKey: "third" })];
+    const fork = original.map((item, index) => ({
+      ...item,
+      sessionId: "fork",
+      timestampMs: item.timestampMs + (index === 2 ? 1 : 0),
+    }));
+    const files = cacheWith([
+      ["/a", 100, original],
+      ["/b", 200, fork],
+    ]);
+    for (const [filePath, file] of files) {
+      files.set(filePath, { ...file, ...shareClaudeRecords(file.records, [], pool) });
+    }
+    const reloadedPool = new Map<string, UsageRecord>();
+    const restored = decodeScanCache(
+      parse(makeScanCacheWriter()(files, {})),
+      TEST_FORMAT_MAP,
+      reloadedPool,
+    );
+    const restoredOriginal = restored.get("/a")!;
+    const restoredFork = restored.get("/b")!;
+    expect(ownRecords(restoredFork)).toEqual(fork);
+    expect(restoredFork.records[0]).toBe(restoredOriginal.records[0]);
+    expect(restoredFork.records[1]).toBe(restoredOriginal.records[1]);
+    expect(restoredFork.records[2]).not.toBe(restoredOriginal.records[2]);
   });
 });

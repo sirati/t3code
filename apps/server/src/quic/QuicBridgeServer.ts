@@ -14,7 +14,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Ref from "effect/Ref";
+import type * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import { isRemoteReachableHost, loopbackBindAddress } from "../auth/utils.ts";
 import { pendingUpdateHandoffExists } from "../cloud/updateHandoff.ts";
@@ -31,6 +32,7 @@ export class QuicBridgeServer extends Context.Service<
   QuicBridgeServer,
   {
     readonly getAdvertisedTransport: Effect.Effect<QuicTransportCapability | undefined>;
+    readonly advertisedTransportChanges: Stream.Stream<QuicTransportCapability | undefined>;
   }
 >()("t3/quic/QuicBridgeServer") {}
 
@@ -39,6 +41,7 @@ interface ServerReadyMessage {
   readonly listenAddr: string;
   readonly port: number;
   readonly fingerprintSha256: string;
+  readonly webTransportFingerprintSha256?: string;
   readonly alpn: string;
   readonly adaptiveRedundancy: boolean;
   readonly bulkSidecar?: boolean;
@@ -49,6 +52,11 @@ interface ServerReadyMessage {
   readonly protocolVersion?: number;
   readonly reattached?: boolean;
   readonly replaced?: boolean;
+}
+
+interface WebTransportCertRotatedMessage {
+  readonly type: "webTransportCertRotated";
+  readonly webTransportFingerprintSha256: string;
 }
 
 function binaryName(platform: NodeJS.Platform): string {
@@ -216,6 +224,24 @@ function parseServerReadyLine(line: string): ServerReadyMessage | undefined {
   return undefined;
 }
 
+function parseWebTransportCertRotatedLine(
+  line: string,
+): WebTransportCertRotatedMessage | undefined {
+  try {
+    const parsed = JSON.parse(line) as Partial<WebTransportCertRotatedMessage>;
+    if (
+      parsed.type === "webTransportCertRotated" &&
+      typeof parsed.webTransportFingerprintSha256 === "string" &&
+      parsed.webTransportFingerprintSha256.length === 64
+    ) {
+      return parsed as WebTransportCertRotatedMessage;
+    }
+  } catch {
+    // Ignore non-JSON lines.
+  }
+  return undefined;
+}
+
 function formatListenAddr(host: string, port: number): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`;
 }
@@ -273,9 +299,10 @@ const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const path = yield* Path.Path;
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
-  const advertisedRef = yield* Ref.make<QuicTransportCapability | undefined>(undefined);
+  const advertisedRef = yield* SubscriptionRef.make<QuicTransportCapability | undefined>(undefined);
   const service = QuicBridgeServer.of({
-    getAdvertisedTransport: Ref.get(advertisedRef),
+    getAdvertisedTransport: SubscriptionRef.get(advertisedRef),
+    advertisedTransportChanges: SubscriptionRef.changes(advertisedRef),
   });
 
   if (env[QUIC_DISABLED_ENV] === "1") {
@@ -320,49 +347,15 @@ const make = Effect.gen(function* () {
       redundancyMode,
     ];
 
-    const awaitServerReady = (proc: NodeChildProcess.ChildProcess) =>
-      Effect.callback<ServerReadyMessage | undefined>((resume) => {
-        let settled = false;
-        let stdoutBuffer = "";
-        const finish = (value: ServerReadyMessage | undefined) => {
-          if (settled) return;
-          settled = true;
-          resume(Effect.succeed(value));
-        };
-
-        const onData = (chunk: string) => {
-          stdoutBuffer += chunk;
-          let newlineIdx = stdoutBuffer.indexOf("\n");
-          while (newlineIdx !== -1) {
-            const line = stdoutBuffer.slice(0, newlineIdx).trim();
-            stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
-            const parsed = parseServerReadyLine(line);
-            if (parsed !== undefined) {
-              finish(parsed);
-              return;
-            }
-            newlineIdx = stdoutBuffer.indexOf("\n");
-          }
-        };
-        const onStop = () => finish(undefined);
-
-        proc.stdout?.setEncoding("utf8");
-        proc.stdout?.on("data", onData);
-        proc.on("error", onStop);
-        proc.on("exit", onStop);
-
-        return Effect.sync(() => {
-          proc.stdout?.off("data", onData);
-          proc.off("error", onStop);
-          proc.off("exit", onStop);
-        });
-      }).pipe(Effect.timeoutOption("10 seconds"));
-
     let activeChild: NodeChildProcess.ChildProcess | undefined;
+    let detachActiveStdout: (() => void) | undefined;
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
         const proc = activeChild;
+        const detachStdout = detachActiveStdout;
         activeChild = undefined;
+        detachActiveStdout = undefined;
+        detachStdout?.();
         if (proc === undefined) return;
         const updating = yield* pendingUpdateHandoffExists.pipe(Effect.orElseSucceed(() => false));
         if (platform !== "win32" && (updating || keepAliveAcrossRestarts)) {
@@ -382,12 +375,59 @@ const make = Effect.gen(function* () {
         platform,
         useSystemdScope,
       });
+      let stdoutBuffer = "";
+      let readyMessage: ServerReadyMessage | undefined;
+      let latestWtFingerprint: string | undefined;
+      let notifyReady: ((ready: ServerReadyMessage) => void) | undefined;
+
+      const onStdoutData = (chunk: string) => {
+        stdoutBuffer += chunk;
+        let newlineIdx = stdoutBuffer.indexOf("\n");
+        while (newlineIdx !== -1) {
+          const line = stdoutBuffer.slice(0, newlineIdx).trim();
+          stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
+          if (readyMessage === undefined) {
+            const parsed = parseServerReadyLine(line);
+            if (parsed !== undefined) {
+              readyMessage = parsed;
+              if (
+                latestWtFingerprint === undefined &&
+                typeof parsed.webTransportFingerprintSha256 === "string" &&
+                parsed.webTransportFingerprintSha256.length === 64
+              ) {
+                latestWtFingerprint = parsed.webTransportFingerprintSha256;
+              }
+              notifyReady?.(parsed);
+              newlineIdx = stdoutBuffer.indexOf("\n");
+              continue;
+            }
+          }
+          const rotated = parseWebTransportCertRotatedLine(line);
+          if (rotated !== undefined) {
+            latestWtFingerprint = rotated.webTransportFingerprintSha256;
+            runFork(
+              SubscriptionRef.update(advertisedRef, (current) =>
+                current === undefined || latestWtFingerprint === undefined
+                  ? current
+                  : {
+                      ...current,
+                      webTransportFingerprintSha256: latestWtFingerprint,
+                    },
+              ),
+            );
+          }
+          newlineIdx = stdoutBuffer.indexOf("\n");
+        }
+      };
+
       const proc = yield* Effect.sync(() => {
         const spawned = NodeChildProcess.spawn(spec.command, spec.args, {
           stdio: ["pipe", "pipe", "pipe"],
           detached: platform !== "win32",
           windowsHide: true,
         });
+        spawned.stdout?.setEncoding("utf8");
+        spawned.stdout?.on("data", onStdoutData);
         let stderrBuffer = "";
         spawned.stderr?.setEncoding("utf8");
         spawned.stderr?.on("data", (chunk: string) => {
@@ -408,15 +448,57 @@ const make = Effect.gen(function* () {
           }
         });
         activeChild = spawned;
+        detachActiveStdout = () => spawned.stdout?.off("data", onStdoutData);
         return spawned;
       });
-      const ready = Option.getOrUndefined(yield* awaitServerReady(proc));
+
+      const ready = Option.getOrUndefined(
+        yield* Effect.callback<ServerReadyMessage | undefined>((resume) => {
+          if (readyMessage !== undefined) {
+            resume(Effect.succeed(readyMessage));
+            return Effect.void;
+          }
+          let settled = false;
+          const finish = (value: ServerReadyMessage | undefined) => {
+            if (settled) return;
+            settled = true;
+            notifyReady = undefined;
+            resume(Effect.succeed(value));
+          };
+          const onStop = () => finish(undefined);
+          notifyReady = finish;
+          proc.on("error", onStop);
+          proc.on("exit", onStop);
+          return Effect.sync(() => {
+            notifyReady = undefined;
+            proc.off("error", onStop);
+            proc.off("exit", onStop);
+          });
+        }).pipe(Effect.timeoutOption("10 seconds")),
+      );
+
       if (ready !== undefined) {
-        return { child: proc, ready, scoped: spec.scoped };
+        return {
+          child: proc,
+          ready,
+          scoped: spec.scoped,
+          getLatestWtFingerprint: () => latestWtFingerprint,
+          detachStdout: () => proc.stdout?.off("data", onStdoutData),
+        };
       }
-      if (activeChild === proc) activeChild = undefined;
+      proc.stdout?.off("data", onStdoutData);
+      if (activeChild === proc) {
+        activeChild = undefined;
+        detachActiveStdout = undefined;
+      }
       yield* Effect.sync(() => stopChildProcess(proc));
-      return { child: undefined, ready: undefined, scoped: spec.scoped };
+      return {
+        child: undefined,
+        ready: undefined,
+        scoped: spec.scoped,
+        getLatestWtFingerprint: () => undefined,
+        detachStdout: () => {},
+      };
     });
 
     let started = yield* trySpawn(true);
@@ -434,11 +516,15 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    const { child, ready, scoped } = started;
+    const { child, ready, scoped, getLatestWtFingerprint, detachStdout } = started;
+    const initialWtFingerprint = getLatestWtFingerprint();
 
-    yield* Ref.set(advertisedRef, {
+    yield* SubscriptionRef.set(advertisedRef, {
       port: ready.port,
       fingerprintSha256: ready.fingerprintSha256,
+      ...(initialWtFingerprint !== undefined
+        ? { webTransportFingerprintSha256: initialWtFingerprint }
+        : {}),
       alpn: ready.alpn,
       adaptiveRedundancy: ready.adaptiveRedundancy,
       ...(typeof ready.bulkSidecar === "boolean" ? { bulkSidecar: ready.bulkSidecar } : {}),
@@ -447,8 +533,9 @@ const make = Effect.gen(function* () {
         : {}),
       ...(ready.quicRpcStreams === true ? { quicRpcStreams: true } : {}),
     });
-    child.on("exit", () => {
-      runFork(Ref.set(advertisedRef, undefined));
+    child.once("exit", () => {
+      detachStdout();
+      runFork(SubscriptionRef.set(advertisedRef, undefined));
     });
     yield* Effect.logInfo(
       ready.reattached

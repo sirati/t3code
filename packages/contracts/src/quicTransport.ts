@@ -61,6 +61,9 @@ export const T3_QUIC_BULK_ACTIVE_HEADER = "x-t3-quic-bulk" as const;
 /** Logical RPC lane stamped on `POST /api/rpc/quic` requests over `STREAM_KIND_RPC_STREAM`. */
 export const T3_RPC_LANE_HEADER = "x-t3-rpc-lane" as const;
 export const QUIC_RPC_STREAM_PATH = "/api/rpc/quic" as const;
+export const WEBTRANSPORT_ALPN = "h3" as const;
+export const WEBTRANSPORT_PATH = "/t3-wt" as const;
+export const QUIC_RPC_TICKET_HEADER = "x-t3-rpc-ticket" as const;
 
 export const DEDICATED_TERMINAL_WS_PATH = "/api/terminals/ws" as const;
 export const TERMINAL_HISTORY_ROUTE_PREFIX = "/api/terminals" as const;

@@ -7,7 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { HttpBody, HttpServerResponse } from "effect/http";
 
-export const DEFAULT_MCP_SHUTDOWN_DRAIN_TIMEOUT = Duration.millis(3_000);
+const DEFAULT_MCP_SHUTDOWN_DRAIN_TIMEOUT = Duration.millis(3_000);
 
 export interface McpRequestDrainShape {
   /** Tracks an in-flight MCP HTTP response (including streaming bodies) until completion. */

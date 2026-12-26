@@ -50,6 +50,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Stream from "effect/Stream";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 import { mSource, msg, type M, type Msg } from "gt-i18n";
@@ -65,15 +66,28 @@ import {
 } from "./optimisticSyncedSettings.ts";
 import { createEnvironmentRpcCommand, createEnvironmentSubscriptionAtomFamily } from "./runtime.ts";
 
-type ActiveWorkspaceIdResolver = (environmentId: EnvironmentId) => T3WorkspaceProfileId | undefined;
+interface CommandWorkspaceContext {
+  readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
+  readonly defaultWorkspaceId: T3WorkspaceProfileId;
+  readonly activeWorkspaceId: T3WorkspaceProfileId;
+  readonly statesForThread?:
+    | ((threadId: ThreadId) => ReadonlyArray<ThreadWorkspaceStateEntry>)
+    | undefined;
+}
 
-let activeWorkspaceIdResolver: ActiveWorkspaceIdResolver | null = null;
+type CommandWorkspaceContextResolver = (
+  environmentId: EnvironmentId,
+) => CommandWorkspaceContext | undefined;
 
-function registerActiveWorkspaceIdResolver(resolver: ActiveWorkspaceIdResolver): () => void {
-  activeWorkspaceIdResolver = resolver;
+let commandWorkspaceContextResolver: CommandWorkspaceContextResolver | null = null;
+
+function registerCommandWorkspaceContextResolver(
+  resolver: CommandWorkspaceContextResolver,
+): () => void {
+  commandWorkspaceContextResolver = resolver;
   return () => {
-    if (activeWorkspaceIdResolver === resolver) {
-      activeWorkspaceIdResolver = null;
+    if (commandWorkspaceContextResolver === resolver) {
+      commandWorkspaceContextResolver = null;
     }
   };
 }
@@ -82,7 +96,384 @@ export function resolveCommandWorkspaceProfileId(
   environmentId: EnvironmentId,
   explicitWorkspaceId?: T3WorkspaceProfileId,
 ): T3WorkspaceProfileId | undefined {
-  return explicitWorkspaceId ?? activeWorkspaceIdResolver?.(environmentId);
+  return explicitWorkspaceId ?? commandWorkspaceContextResolver?.(environmentId)?.activeWorkspaceId;
+}
+
+interface OptimisticThreadWorkspaceRecord {
+  readonly id: number;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly workspaceId: T3WorkspaceProfileId;
+  readonly kind: "create" | "activate";
+  readonly entry: ThreadWorkspaceStateEntry;
+  readonly sentFromWorkspaceId: T3WorkspaceProfileId | null;
+  rpcSettled: boolean;
+  settledAtSnapshotCount: number | null;
+}
+
+export interface OptimisticThreadWorkspaceHandle {
+  readonly confirm: () => void;
+  readonly rollback: () => void;
+}
+
+const NOOP_OPTIMISTIC_THREAD_WORKSPACE_HANDLE: OptimisticThreadWorkspaceHandle = {
+  confirm: () => {},
+  rollback: () => {},
+};
+
+const EMPTY_OPTIMISTIC_THREAD_WORKSPACE_RECORDS: ReadonlyArray<OptimisticThreadWorkspaceRecord> =
+  [];
+
+let nextOptimisticThreadWorkspaceRecordId = 1;
+const optimisticThreadWorkspaceRecordsByEnv = new Map<
+  EnvironmentId,
+  ReadonlyArray<OptimisticThreadWorkspaceRecord>
+>();
+const optimisticThreadWorkspaceListenersByEnv = new Map<EnvironmentId, Set<() => void>>();
+const optimisticThreadWorkspaceSnapshotCountByEnv = new Map<EnvironmentId, number>();
+const lastKnownDefaultConcreteWorkspaceIdByEnv = new Map<EnvironmentId, T3WorkspaceProfileId>();
+
+function readOptimisticThreadWorkspaceRecords(
+  environmentId: EnvironmentId,
+): ReadonlyArray<OptimisticThreadWorkspaceRecord> {
+  return (
+    optimisticThreadWorkspaceRecordsByEnv.get(environmentId) ??
+    EMPTY_OPTIMISTIC_THREAD_WORKSPACE_RECORDS
+  );
+}
+
+function notifyOptimisticThreadWorkspaceListeners(environmentId: EnvironmentId): void {
+  const listeners = optimisticThreadWorkspaceListenersByEnv.get(environmentId);
+  if (!listeners || listeners.size === 0) return;
+  for (const listener of Array.from(listeners)) {
+    listener();
+  }
+}
+
+function subscribeOptimisticThreadWorkspaceRecords(
+  environmentId: EnvironmentId,
+  listener: () => void,
+): () => void {
+  let listeners = optimisticThreadWorkspaceListenersByEnv.get(environmentId);
+  if (!listeners) {
+    listeners = new Set();
+    optimisticThreadWorkspaceListenersByEnv.set(environmentId, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = optimisticThreadWorkspaceListenersByEnv.get(environmentId);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      optimisticThreadWorkspaceListenersByEnv.delete(environmentId);
+    }
+  };
+}
+
+function setOptimisticThreadWorkspaceRecords(
+  environmentId: EnvironmentId,
+  records: ReadonlyArray<OptimisticThreadWorkspaceRecord>,
+  notify = true,
+): void {
+  if (records.length === 0) {
+    optimisticThreadWorkspaceRecordsByEnv.delete(environmentId);
+  } else {
+    optimisticThreadWorkspaceRecordsByEnv.set(environmentId, records);
+  }
+  if (notify) {
+    notifyOptimisticThreadWorkspaceListeners(environmentId);
+  }
+}
+
+function resolveOptimisticConcreteWorkspaceId(
+  environmentId: EnvironmentId,
+  explicitWorkspaceId?: T3WorkspaceProfileId,
+): T3WorkspaceProfileId | undefined {
+  const context = commandWorkspaceContextResolver?.(environmentId);
+  if (context !== undefined) {
+    const normalized = normalizeWorkspaceProfiles(context.workspaces, context.defaultWorkspaceId);
+    const defaultConcreteId = resolveDefaultConcreteWorkspaceId(
+      normalized.workspaces,
+      normalized.defaultWorkspaceId,
+    );
+    const requested = resolveWorkspaceProfile(
+      normalized.workspaces,
+      explicitWorkspaceId ?? context.activeWorkspaceId,
+      normalized.defaultWorkspaceId,
+    ).id;
+    return isEverythingWorkspaceId(requested) ? defaultConcreteId : requested;
+  }
+  if (explicitWorkspaceId === undefined) return undefined;
+  if (isEverythingWorkspaceId(explicitWorkspaceId)) {
+    return (
+      lastKnownDefaultConcreteWorkspaceIdByEnv.get(environmentId) ?? DEFAULT_WORKSPACE_PROFILE_ID
+    );
+  }
+  return explicitWorkspaceId;
+}
+
+function resolveOptimisticForkConcreteWorkspaceIds(
+  environmentId: EnvironmentId,
+  sourceThreadId: ThreadId,
+  explicitWorkspaceId?: T3WorkspaceProfileId,
+): ReadonlyArray<T3WorkspaceProfileId> {
+  const requested = resolveCommandWorkspaceProfileId(environmentId, explicitWorkspaceId);
+  if (requested !== undefined && isEverythingWorkspaceId(requested)) {
+    const context = commandWorkspaceContextResolver?.(environmentId);
+    const sourceRows = context?.statesForThread?.(sourceThreadId) ?? [];
+    const concreteSourceIds = Array.from(
+      new Set(
+        sourceRows
+          .filter((row) => !isEverythingWorkspaceId(row.workspaceId) && row.archivedAt === null)
+          .map((row) => row.workspaceId),
+      ),
+    );
+    if (concreteSourceIds.length > 0) return concreteSourceIds;
+  }
+  const concrete = resolveOptimisticConcreteWorkspaceId(environmentId, explicitWorkspaceId);
+  return concrete === undefined ? [] : [concrete];
+}
+
+export function beginOptimisticThreadWorkspaceOwnership(input: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly workspaceProfileId?: T3WorkspaceProfileId | undefined;
+  readonly sourceThreadIdForFork?: ThreadId | undefined;
+  readonly group?: ThreadGroup | null | undefined;
+  readonly kind?: "create" | "activate" | undefined;
+  readonly sentFromWorkspaceId?: T3WorkspaceProfileId | null | undefined;
+}): OptimisticThreadWorkspaceHandle {
+  const kind = input.kind ?? "create";
+  const concreteWorkspaceIds =
+    input.sourceThreadIdForFork !== undefined
+      ? resolveOptimisticForkConcreteWorkspaceIds(
+          input.environmentId,
+          input.sourceThreadIdForFork,
+          input.workspaceProfileId,
+        )
+      : (() => {
+          const id = resolveOptimisticConcreteWorkspaceId(
+            input.environmentId,
+            input.workspaceProfileId,
+          );
+          return id === undefined ? [] : [id];
+        })();
+  if (concreteWorkspaceIds.length === 0) {
+    return NOOP_OPTIMISTIC_THREAD_WORKSPACE_HANDLE;
+  }
+
+  const now = IsoDateTime.make(DateTime.formatIso(DateTime.nowUnsafe()));
+  const createdIds = new Set<number>();
+  const additions: OptimisticThreadWorkspaceRecord[] = [];
+  for (const workspaceId of concreteWorkspaceIds) {
+    if (isEverythingWorkspaceId(workspaceId)) continue;
+    const rawSentFrom = input.sentFromWorkspaceId ?? null;
+    const sentFromWorkspaceId =
+      rawSentFrom !== null && !isEverythingWorkspaceId(rawSentFrom) && rawSentFrom !== workspaceId
+        ? rawSentFrom
+        : null;
+    const id = nextOptimisticThreadWorkspaceRecordId++;
+    createdIds.add(id);
+    additions.push({
+      id,
+      environmentId: input.environmentId,
+      threadId: input.threadId,
+      workspaceId,
+      kind,
+      sentFromWorkspaceId,
+      rpcSettled: false,
+      settledAtSnapshotCount: null,
+      entry: {
+        threadId: input.threadId,
+        workspaceId,
+        seenAt: now,
+        lastSentAt: kind === "create" ? now : null,
+        sentFromWorkspaceId,
+        settledAt: null,
+        archivedAt: null,
+        pinnedAt: null,
+        group: input.group ?? null,
+      },
+    });
+  }
+  if (additions.length === 0) {
+    return NOOP_OPTIMISTIC_THREAD_WORKSPACE_HANDLE;
+  }
+
+  const current = readOptimisticThreadWorkspaceRecords(input.environmentId);
+  setOptimisticThreadWorkspaceRecords(input.environmentId, [...current, ...additions]);
+
+  let finalized = false;
+  return {
+    confirm: () => {
+      if (finalized) return;
+      finalized = true;
+      const existing = readOptimisticThreadWorkspaceRecords(input.environmentId);
+      const snapshotCount =
+        optimisticThreadWorkspaceSnapshotCountByEnv.get(input.environmentId) ?? 0;
+      for (const record of existing) {
+        if (createdIds.has(record.id)) {
+          record.rpcSettled = true;
+          record.settledAtSnapshotCount = snapshotCount;
+        }
+      }
+    },
+    rollback: () => {
+      if (finalized) return;
+      finalized = true;
+      const existing = readOptimisticThreadWorkspaceRecords(input.environmentId);
+      if (existing.length === 0) return;
+      const remaining = existing.filter((record) => !createdIds.has(record.id));
+      if (remaining.length !== existing.length) {
+        setOptimisticThreadWorkspaceRecords(input.environmentId, remaining);
+      }
+    },
+  };
+}
+
+function isActiveServerEntry(entry: ThreadWorkspaceStateEntry): boolean {
+  return entry.archivedAt === null && entry.settledAt === null;
+}
+
+function reconcileOptimisticThreadWorkspaceStates(
+  environmentId: EnvironmentId,
+  event: WorkspaceThreadStateStreamEvent,
+): boolean {
+  if (event.kind === "snapshot") {
+    if (!isEverythingWorkspaceId(event.defaultWorkspaceId)) {
+      lastKnownDefaultConcreteWorkspaceIdByEnv.set(environmentId, event.defaultWorkspaceId);
+    }
+    const nextSnapshotCount =
+      (optimisticThreadWorkspaceSnapshotCountByEnv.get(environmentId) ?? 0) + 1;
+    optimisticThreadWorkspaceSnapshotCountByEnv.set(environmentId, nextSnapshotCount);
+
+    const existing = readOptimisticThreadWorkspaceRecords(environmentId);
+    if (existing.length === 0) return false;
+    const serverByPair = new Map<string, ThreadWorkspaceStateEntry>();
+    for (const entry of event.states) {
+      serverByPair.set(`${entry.threadId}\0${entry.workspaceId}`, entry);
+    }
+    const remaining = existing.filter((record) => {
+      const serverEntry = serverByPair.get(`${record.threadId}\0${record.workspaceId}`);
+      if (serverEntry !== undefined) {
+        if (record.kind === "create") return false;
+        if (isActiveServerEntry(serverEntry)) return false;
+      }
+      if (
+        record.rpcSettled &&
+        record.settledAtSnapshotCount !== null &&
+        nextSnapshotCount > Math.max(record.settledAtSnapshotCount, 1)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (remaining.length === existing.length) return false;
+    setOptimisticThreadWorkspaceRecords(environmentId, remaining, false);
+    return true;
+  }
+
+  const existing = readOptimisticThreadWorkspaceRecords(environmentId);
+  if (existing.length === 0) return false;
+
+  let remaining: ReadonlyArray<OptimisticThreadWorkspaceRecord>;
+  switch (event.kind) {
+    case "upsert": {
+      if (event.entries.length === 0) return false;
+      const serverByPair = new Map<string, ThreadWorkspaceStateEntry>();
+      for (const entry of event.entries) {
+        serverByPair.set(`${entry.threadId}\0${entry.workspaceId}`, entry);
+      }
+      remaining = existing.filter((record) => {
+        const serverEntry = serverByPair.get(`${record.threadId}\0${record.workspaceId}`);
+        if (serverEntry === undefined) return true;
+        if (record.kind === "create") return false;
+        return !isActiveServerEntry(serverEntry) && !record.rpcSettled;
+      });
+      break;
+    }
+    case "thread.states.replaced": {
+      const serverByWorkspace = new Map<T3WorkspaceProfileId, ThreadWorkspaceStateEntry>();
+      for (const entry of event.entries) {
+        serverByWorkspace.set(entry.workspaceId, entry);
+      }
+      remaining = existing.filter((record) => {
+        if (record.threadId !== event.threadId) return true;
+        if (event.entries.length === 0) return false;
+        const serverEntry = serverByWorkspace.get(record.workspaceId);
+        if (serverEntry !== undefined) {
+          if (record.kind === "create") return false;
+          return !isActiveServerEntry(serverEntry) && !record.rpcSettled;
+        }
+        return !record.rpcSettled;
+      });
+      break;
+    }
+    case "thread.deleted": {
+      remaining = existing.filter((record) => record.threadId !== event.threadId);
+      break;
+    }
+    case "workspace.deleted": {
+      remaining = existing.filter((record) => record.workspaceId !== event.workspaceId);
+      break;
+    }
+  }
+
+  if (remaining.length === existing.length) return false;
+  setOptimisticThreadWorkspaceRecords(environmentId, remaining, false);
+  return true;
+}
+
+function mergeOptimisticThreadWorkspaceStates(
+  serverStates: EnvironmentWorkspaceThreadStates,
+  optimisticRecords: ReadonlyArray<OptimisticThreadWorkspaceRecord>,
+): EnvironmentWorkspaceThreadStates {
+  if (optimisticRecords.length === 0) return serverStates;
+  let nextMap: Map<ThreadId, ReadonlyArray<ThreadWorkspaceStateEntry>> | null = null;
+  for (const record of optimisticRecords) {
+    const map = nextMap ?? serverStates.statesByThreadId;
+    const existing = map.get(record.threadId) ?? [];
+    const idx = existing.findIndex((item) => item.workspaceId === record.workspaceId);
+    if (idx === -1) {
+      if (nextMap === null) nextMap = new Map(serverStates.statesByThreadId);
+      nextMap.set(record.threadId, [...existing, record.entry]);
+      continue;
+    }
+    if (record.kind !== "activate") {
+      continue;
+    }
+    const current = existing[idx]!;
+    if (
+      current.archivedAt === null &&
+      current.settledAt === null &&
+      current.sentFromWorkspaceId === record.sentFromWorkspaceId
+    ) {
+      continue;
+    }
+    if (nextMap === null) nextMap = new Map(serverStates.statesByThreadId);
+    const updated = [...existing];
+    updated[idx] = {
+      ...current,
+      sentFromWorkspaceId: record.sentFromWorkspaceId,
+      settledAt: null,
+      archivedAt: null,
+    };
+    nextMap.set(record.threadId, updated);
+  }
+  return nextMap === null ? serverStates : { ...serverStates, statesByThreadId: nextMap };
+}
+
+export function resetOptimisticThreadWorkspaceStatesForTests(): void {
+  const affectedEnvs = new Set<EnvironmentId>([
+    ...optimisticThreadWorkspaceRecordsByEnv.keys(),
+    ...optimisticThreadWorkspaceListenersByEnv.keys(),
+  ]);
+  optimisticThreadWorkspaceRecordsByEnv.clear();
+  optimisticThreadWorkspaceSnapshotCountByEnv.clear();
+  lastKnownDefaultConcreteWorkspaceIdByEnv.clear();
+  for (const envId of affectedEnvs) {
+    notifyOptimisticThreadWorkspaceListeners(envId);
+  }
 }
 
 export function resolveActiveWorkspaceForEnvironment(
@@ -2020,7 +2411,7 @@ export function createWorkspaceProfileEnvironmentAtoms<R, E>(
 ) {
   const statesSubscription = createEnvironmentSubscriptionAtomFamily(runtime, {
     label: "environment-data:subscriptions:workspace-profiles:thread-states",
-    subscribe: () =>
+    subscribe: (_input, environmentId) =>
       subscribe(
         WS_METHODS.workspaceProfilesSubscribeThreadStates,
         {},
@@ -2039,7 +2430,11 @@ export function createWorkspaceProfileEnvironmentAtoms<R, E>(
       ).pipe(
         Stream.scan(
           () => EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
-          applyWorkspaceThreadStateStreamEvent,
+          (current, event) => {
+            const pruned = reconcileOptimisticThreadWorkspaceStates(environmentId, event);
+            const next = applyWorkspaceThreadStateStreamEvent(current, event);
+            return pruned && next === current ? { ...next } : next;
+          },
         ),
       ),
   });
@@ -2048,14 +2443,37 @@ export function createWorkspaceProfileEnvironmentAtoms<R, E>(
     statesSubscription({ environmentId, input: {} }),
   );
 
+  const optimisticVersionAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      let version = 0;
+      get.addFinalizer(
+        subscribeOptimisticThreadWorkspaceRecords(environmentId, () => {
+          version += 1;
+          get.setSelf(version);
+        }),
+      );
+      return version;
+    }).pipe(Atom.withLabel(`workspace-profiles:optimistic-thread-states:${environmentId}`)),
+  );
+
   const statesAtom = Atom.family((environmentId: EnvironmentId) =>
-    Atom.make((get) =>
-      AsyncResult.getOrElse(
+    Atom.make((get) => {
+      get(optimisticVersionAtom(environmentId));
+      const serverStates = AsyncResult.getOrElse(
         get(statesResultAtom(environmentId)),
         () => EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
-      ),
-    ).pipe(Atom.withLabel(`workspace-profiles:thread-states:${environmentId}`)),
+      );
+      return mergeOptimisticThreadWorkspaceStates(
+        serverStates,
+        readOptimisticThreadWorkspaceRecords(environmentId),
+      );
+    }).pipe(Atom.withLabel(`workspace-profiles:thread-states:${environmentId}`)),
   );
+
+  const visibilityHandlesByInput = new WeakMap<
+    WorkspaceProfileSetThreadVisibilityInput,
+    Array<OptimisticThreadWorkspaceHandle>
+  >();
 
   return {
     statesResultAtom,
@@ -2079,6 +2497,33 @@ export function createWorkspaceProfileEnvironmentAtoms<R, E>(
     setThreadVisibility: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:commands:workspace-profiles:set-thread-visibility",
       tag: WS_METHODS.workspaceProfilesSetThreadVisibility,
+      onStart: ({ environmentId, input }) => {
+        if (!input.visible || isEverythingWorkspaceId(input.workspaceId)) return;
+        const handle = beginOptimisticThreadWorkspaceOwnership({
+          environmentId,
+          threadId: input.threadId,
+          workspaceProfileId: input.workspaceId,
+          kind: "activate",
+          sentFromWorkspaceId: input.sentFromWorkspaceId ?? null,
+        });
+        const stack = visibilityHandlesByInput.get(input);
+        if (stack) stack.push(handle);
+        else visibilityHandlesByInput.set(input, [handle]);
+      },
+      onSettled: ({ input }, _registry, exit) =>
+        Effect.sync(() => {
+          const stack = visibilityHandlesByInput.get(input);
+          const handle = stack?.pop();
+          if (stack && stack.length === 0) {
+            visibilityHandlesByInput.delete(input);
+          }
+          if (!handle) return;
+          if (Exit.isSuccess(exit)) {
+            handle.confirm();
+          } else {
+            handle.rollback();
+          }
+        }),
     }),
   };
 }
@@ -3111,7 +3556,7 @@ export function createWorkspaceProfilesRuntime(config: {
     };
   };
 
-  registerActiveWorkspaceIdResolver((environmentId) => {
+  registerCommandWorkspaceContextResolver((environmentId) => {
     const synced = registry.get(syncedStateAtom);
     const envConfig = registry.get(config.serverConfigsAtom).get(environmentId);
     const workspaces =
@@ -3123,14 +3568,19 @@ export function createWorkspaceProfilesRuntime(config: {
       registry.get(config.sessionStateValueAtom(environmentId))?.workspaceProfileId ?? null;
     const preferred =
       config.readPreferredWorkspaceIdForCommand(environmentId) ?? sessionWorkspaceId;
-    if (
+    const activeWorkspaceId =
       getConcreteWorkspaceProfiles(workspaces).length <= 1 &&
       !isEverythingWorkspaceId(preferred) &&
       !isEverythingWorkspaceId(defaultWorkspaceId)
-    ) {
-      return defaultWorkspaceId;
-    }
-    return resolveWorkspaceProfile(workspaces, preferred, defaultWorkspaceId).id;
+        ? defaultWorkspaceId
+        : resolveWorkspaceProfile(workspaces, preferred, defaultWorkspaceId).id;
+    return {
+      workspaces,
+      defaultWorkspaceId,
+      activeWorkspaceId,
+      statesForThread: (threadId) =>
+        registry.get(config.statesAtom(environmentId)).statesByThreadId.get(threadId) ?? [],
+    };
   });
 
   return {
@@ -3141,6 +3591,9 @@ export function createWorkspaceProfilesRuntime(config: {
     readConnectedWritableEnvironmentIds,
     persistWorkspacesToConnectedEnvironments,
     startSync,
-    resetOptimisticOverlayForTests: () => optimisticOverlay.reset(),
+    resetOptimisticOverlayForTests: () => {
+      optimisticOverlay.reset();
+      resetOptimisticThreadWorkspaceStatesForTests();
+    },
   };
 }

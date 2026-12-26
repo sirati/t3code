@@ -81,11 +81,9 @@ export function HomeRouteScreen() {
   useThreadListOnScreen(
     visible && !searching && (!layout.usesSplitView || Boolean(nativePrimaryColumn)),
   );
-  const rawThreads = useLaunchingThreads(
-    useAtomValueWhileVisible(
-      searching ? searchThreadShellsAtom : steadyNavigationThreadShellsAtom,
-      visible,
-    ),
+  const serverThreads = useAtomValueWhileVisible(
+    searching ? searchThreadShellsAtom : steadyNavigationThreadShellsAtom,
+    visible,
   );
   const {
     workspaces: mobileWorkspaces,
@@ -93,10 +91,11 @@ export function HomeRouteScreen() {
     selectWorkspace: selectMobileWorkspace,
     projectThreadForActiveWorkspace,
   } = useMobileWorkspaces();
-  const threads = useMemo(
-    () => rawThreads.map(projectThreadForActiveWorkspace),
-    [rawThreads, projectThreadForActiveWorkspace],
+  const projectedServerThreads = useMemo(
+    () => serverThreads.map(projectThreadForActiveWorkspace),
+    [serverThreads, projectThreadForActiveWorkspace],
   );
+  const threads = useLaunchingThreads(projectedServerThreads);
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
   const navigation = useNavigation();
   const selectTab = useSelectWorkspaceTab();
@@ -333,6 +332,7 @@ export function HomeRouteScreen() {
         selectedProjectKey={selectedProjectKey}
         selection={effectiveSelection}
         threads={threads}
+        workspaceKeyThreads={projectedServerThreads}
         visible={visible}
       />
     </>

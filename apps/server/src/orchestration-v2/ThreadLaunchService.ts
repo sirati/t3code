@@ -21,6 +21,7 @@ import {
   type OrchestrationV2ThreadLaunchInput,
   type ProviderDriverKind,
   type ProviderInteractionMode,
+  type T3WorkspaceProfileId,
   type ThreadGroup,
   type ThreadToolOverrides,
   ProjectId,
@@ -150,7 +151,9 @@ export interface ThreadLaunchInput {
   readonly subagentParent?: { readonly parentThreadId: ThreadId; readonly rootThreadId: ThreadId };
   /** Spawning thread whose workspace affinity this top-level thread inherits. */
   readonly callerThreadId?: ThreadId | undefined;
-  /** Caller records explicit workspace ownership itself (e.g. WS launchThread). */
+  /** Explicit user workspace ownership recorded immediately after thread commit (`null` uses default concrete workspace). */
+  readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
+  /** Caller records explicit workspace ownership itself. */
   readonly skipWorkspaceAffinity?: boolean | undefined;
 }
 
@@ -1781,30 +1784,56 @@ const make = Effect.gen(function* () {
       }
       if (
         workspaceProfiles !== undefined &&
-        input.reuseExistingThread !== true &&
         input.skipWorkspaceAffinity !== true &&
         input.subagentParent === undefined &&
         input.workflowRun === undefined &&
         input.delegatedFrom === undefined
       ) {
-        const sourceThreadId = input.callerThreadId ?? input.initialMessage?.senderThreadId ?? null;
-        yield* workspaceProfiles
-          .inheritThreadWorkspaces({
-            sourceThreadId,
-            targetThreadId: threadId,
-            group: input.group ?? null,
-          })
-          .pipe(
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.interrupt
-                : Effect.logWarning("Failed to inherit workspace affinity onto launched thread", {
-                    sourceThreadId,
-                    targetThreadId: threadId,
-                    cause,
-                  }),
-            ),
-          );
+        if (input.workspaceProfileId !== undefined) {
+          if (Option.isNone(launchReceipt) && claimed.replayed !== true) {
+            yield* workspaceProfiles
+              .recordThreadCreated({
+                threadId,
+                workspaceProfileId: input.workspaceProfileId ?? undefined,
+                group: input.group ?? null,
+                reuseExistingThread: input.reuseExistingThread,
+              })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.interrupt
+                    : Effect.logWarning(
+                        "Failed to record workspace ownership onto launched thread",
+                        {
+                          threadId,
+                          workspaceProfileId: input.workspaceProfileId,
+                          cause,
+                        },
+                      ),
+                ),
+              );
+          }
+        } else if (input.reuseExistingThread !== true) {
+          const sourceThreadId =
+            input.callerThreadId ?? input.initialMessage?.senderThreadId ?? null;
+          yield* workspaceProfiles
+            .inheritThreadWorkspaces({
+              sourceThreadId,
+              targetThreadId: threadId,
+              group: input.group ?? null,
+            })
+            .pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning("Failed to inherit workspace affinity onto launched thread", {
+                      sourceThreadId,
+                      targetThreadId: threadId,
+                      cause,
+                    }),
+              ),
+            );
+        }
       }
       let runId: RunId | null = null;
       let messageSequence: number | undefined;

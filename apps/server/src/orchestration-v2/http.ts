@@ -35,6 +35,7 @@ import {
   failEnvironmentInternal,
   failEnvironmentInvalidRequest,
   failEnvironmentNotFound,
+  requireAnyEnvironmentScope,
   requireEnvironmentScope,
 } from "../auth/http.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -52,6 +53,7 @@ import {
   OLDER_THREAD_USER_TURN_LIMIT,
   type DeferredWorkMode,
 } from "./threadHistoryPaging.ts";
+import * as EmergencyService from "./EmergencyService.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -119,6 +121,7 @@ export const layer = HttpApiBuilder.group(
     const checkpointDiffQueryOption = yield* Effect.serviceOption(
       CheckpointDiffQuery.CheckpointDiffQuery,
     );
+    const emergencyServiceOption = yield* Effect.serviceOption(EmergencyService.EmergencyService);
     const digest = yield* Digest.Digest;
     const workspaceProfilesOption = yield* Effect.serviceOption(
       WorkspaceProfileService.WorkspaceProfileService,
@@ -352,6 +355,57 @@ export const layer = HttpApiBuilder.group(
           if (result.kind === "unavailable")
             return yield* failEnvironmentInvalidRequest("thread_not_sendable");
           return result.receipt;
+        }),
+      )
+      .handle(
+        "triggerEmergency",
+        Effect.fn("environment.orchestration.triggerEmergency")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthThreadNotifyScope);
+          if (Option.isNone(emergencyServiceOption)) {
+            return yield* failEnvironmentInternal("orchestration_emergency_failed");
+          }
+          return yield* emergencyServiceOption.value
+            .trigger(args.params.threadId, args.payload)
+            .pipe(
+              Effect.catchTags({
+                EmergencyThreadNotFoundError: () => failEnvironmentNotFound("thread_not_found"),
+              }),
+            );
+        }),
+      )
+      .handle(
+        "ackEmergency",
+        Effect.fn("environment.orchestration.ackEmergency")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthThreadNotifyScope);
+          if (Option.isNone(emergencyServiceOption)) {
+            return yield* failEnvironmentInternal("orchestration_emergency_failed");
+          }
+          return yield* emergencyServiceOption.value
+            .acknowledge(args.params.emergencyId, args.payload)
+            .pipe(
+              Effect.catchTags({
+                EmergencyNotFoundError: () => failEnvironmentNotFound("emergency_not_found"),
+                EmergencyForbiddenError: (error) =>
+                  failEnvironmentInternal("orchestration_emergency_failed", error),
+              }),
+            );
+        }),
+      )
+      .handle(
+        "getEmergency",
+        Effect.fn("environment.orchestration.getEmergency")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireAnyEnvironmentScope([AuthThreadNotifyScope, AuthOrchestrationReadScope]);
+          if (Option.isNone(emergencyServiceOption)) {
+            return yield* failEnvironmentInternal("orchestration_emergency_failed");
+          }
+          return yield* emergencyServiceOption.value.getStatus(args.params.emergencyId).pipe(
+            Effect.catchTags({
+              EmergencyNotFoundError: () => failEnvironmentNotFound("emergency_not_found"),
+            }),
+          );
         }),
       )
       .handle(

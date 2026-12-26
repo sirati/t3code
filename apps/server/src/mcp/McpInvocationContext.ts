@@ -211,6 +211,8 @@ export interface McpInvocationScope {
         readonly ownerThreadId?: ThreadId | undefined;
       }
     | undefined;
+  /** Set when the calling thread has an active unacknowledged emergency (owning thread or worker). */
+  readonly emergencyActive?: boolean | undefined;
 }
 
 /**
@@ -287,6 +289,13 @@ export const postboxTriageOnly = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.thread !== undefined && scope.postboxTriage !== undefined;
+};
+
+/** `McpSchema.EnabledWhen` for emergency acknowledgment tools, visible only to threads handling an active emergency. */
+export const emergencyActiveOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.emergencyActive === true;
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */

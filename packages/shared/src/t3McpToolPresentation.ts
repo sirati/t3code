@@ -509,6 +509,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Post", "Posting", "Posted", "reminder update to chat"],
     "send-to-user",
   ),
+  t3_emergency_ack: tool(
+    ["Acknowledge", "Acknowledging", "Acknowledged", "an emergency"],
+    "thread-send",
+  ),
   t3_project_list: tool(["List", "Listing", "Listed", "projects"], "project-list"),
   t3_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),
   t3_project_create: tool(["Register", "Registering", "Registered", "a project"], "project-create"),

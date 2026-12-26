@@ -111,6 +111,12 @@ import {
   OrchestrationV2ThreadTranscript,
 } from "./orchestrationV2.ts";
 import {
+  EmergencyAckInput,
+  EmergencyAckResult,
+  EmergencyStatus,
+  EmergencyTriggerInput,
+} from "./emergency.ts";
+import {
   OrchestratorMcpClientRequestId,
   OrchestratorMcpThreadSendResult,
 } from "./orchestratorMcp.ts";
@@ -205,6 +211,7 @@ export const EnvironmentInternalErrorReason = Schema.Literals([
   "project_snapshot_failed",
   "project_mutation_failed",
   "orchestration_notification_failed",
+  "orchestration_emergency_failed",
   "orchestration_thread_title_failed",
   "orchestration_snapshot_failed",
   "orchestration_thread_snapshot_failed",
@@ -330,7 +337,10 @@ export class EnvironmentInternalError extends Schema.TaggedError<EnvironmentInte
   }
 }
 
-export const EnvironmentResourceNotFoundReason = Schema.Literals(["thread_not_found"]);
+export const EnvironmentResourceNotFoundReason = Schema.Literals([
+  "thread_not_found",
+  "emergency_not_found",
+]);
 export type EnvironmentResourceNotFoundReason = typeof EnvironmentResourceNotFoundReason.Type;
 
 export class EnvironmentResourceNotFoundError extends Schema.TaggedError<EnvironmentResourceNotFoundError>()(
@@ -814,6 +824,10 @@ const EnvironmentOrchestrationThreadSnapshotParams = Schema.Struct({
   threadId: ThreadId,
 });
 
+const EnvironmentOrchestrationEmergencyParams = Schema.Struct({
+  emergencyId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+});
+
 export const EnvironmentOrchestrationShellSnapshotQuery = Schema.Struct({
   omitIdleSubagents: Schema.optionalKey(Schema.String),
   omitOlderSettled: Schema.optionalKey(Schema.String),
@@ -904,6 +918,32 @@ class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
       payload: ThreadNotification,
       success: OrchestratorMcpThreadSendResult,
       error: EnvironmentOrchestrationThreadHistoryErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("triggerEmergency", "/api/orchestration/threads/:threadId/emergency", {
+      headers: OptionalBearerHeaders,
+      params: EnvironmentOrchestrationThreadSnapshotParams,
+      payload: EmergencyTriggerInput,
+      success: EmergencyStatus,
+      error: EnvironmentOrchestrationThreadHistoryErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("ackEmergency", "/api/orchestration/emergency/:emergencyId/ack", {
+      headers: OptionalBearerHeaders,
+      params: EnvironmentOrchestrationEmergencyParams,
+      payload: EmergencyAckInput,
+      success: EmergencyAckResult,
+      error: EnvironmentOrchestrationThreadHistoryErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("getEmergency", "/api/orchestration/emergency/:emergencyId", {
+      headers: OptionalBearerHeaders,
+      params: EnvironmentOrchestrationEmergencyParams,
+      success: EmergencyStatus,
+      error: EnvironmentOrchestrationThreadSnapshotErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

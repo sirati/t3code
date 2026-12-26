@@ -643,7 +643,9 @@ describe("SERVER_SETTINGS_DEFAULTS_DIGEST", () => {
       defaults: encodedDefaults,
       nested: [
         "agentFeedback",
+        "busyForkPolicy",
         "cloudSpeechCredentials",
+        "emergency",
         "observability",
         "sourceControlWritingStyle",
         "storageCleanup",

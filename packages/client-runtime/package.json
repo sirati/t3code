@@ -540,6 +540,10 @@
       "types": "./src/state/sharedSettings.ts",
       "default": "./src/state/sharedSettings.ts"
     },
+    "./state/emergency-settings": {
+      "types": "./src/state/emergencySettings.ts",
+      "default": "./src/state/emergencySettings.ts"
+    },
     "./state/synced-setting-convergence": {
       "types": "./src/state/syncedSettingConvergence.ts",
       "default": "./src/state/syncedSettingConvergence.ts"

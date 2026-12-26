@@ -2,6 +2,11 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 
 import {
+  DEFAULT_EMERGENCY_ACK_TIMEOUT_SECS,
+  DEFAULT_EMERGENCY_GPU_SWITCH_SOCKET_PATH,
+  EmergencyTriggerInput,
+} from "./emergency.ts";
+import {
   DEFAULT_BUSY_FORK_MAX_AGE_MS,
   DEFAULT_BUSY_FORK_MAX_NEW_TOKENS,
   DEFAULT_BUSY_FORK_POLICY,
@@ -16,6 +21,7 @@ import {
 import {
   ClientSettingsSchema,
   ClaudeSettings,
+  DEFAULT_EMERGENCY_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
   decodeSparseServerSettings,
   encodeSparseServerSettings,
@@ -532,6 +538,114 @@ describe("ServerSettings busyForkPolicy", () => {
     ).toThrow();
     expect(() =>
       decodeServerSettingsPatch({ busyForkPolicy: { maxNewTokensForDirectFork: -1 } }),
+    ).toThrow();
+  });
+});
+
+describe("ServerSettings emergency", () => {
+  it("decodes defaults, partial settings, worker entries, sparse diffs, and validates bounds", () => {
+    const decoded = decodeServerSettings({});
+    expect(decoded.emergency).toEqual(DEFAULT_EMERGENCY_SETTINGS);
+    expect(decoded.emergency).toEqual({
+      workers: [],
+      gpuSwitchSocketPath: DEFAULT_EMERGENCY_GPU_SWITCH_SOCKET_PATH,
+      defaultAckTimeoutSecs: DEFAULT_EMERGENCY_ACK_TIMEOUT_SECS,
+    });
+
+    const partialDecoded = decodeServerSettings({
+      emergency: {
+        defaultAckTimeoutSecs: 120,
+        workers: [
+          {
+            id: "worker-1",
+            modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          },
+          {
+            id: "local-ninfer",
+            modelSelection: { instanceId: "opencode", model: "local-qwen" },
+            localNinferFallback: true,
+          },
+        ],
+      },
+    });
+    expect(partialDecoded.emergency).toEqual({
+      gpuSwitchSocketPath: "/run/gpu-switch/host.sock",
+      defaultAckTimeoutSecs: 120,
+      workers: [
+        {
+          id: "worker-1",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          enabled: true,
+        },
+        {
+          id: "local-ninfer",
+          modelSelection: { instanceId: ProviderInstanceId.make("opencode"), model: "local-qwen" },
+          enabled: true,
+          localNinferFallback: true,
+        },
+      ],
+    });
+
+    const patch = decodeServerSettingsPatch({
+      emergency: {
+        gpuSwitchSocketPath: "/tmp/custom-gpu-switch.sock",
+        defaultAckTimeoutSecs: 45,
+      },
+    });
+    expect(patch).toEqual({
+      emergency: {
+        gpuSwitchSocketPath: "/tmp/custom-gpu-switch.sock",
+        defaultAckTimeoutSecs: 45,
+      },
+    });
+
+    const sparse = encodeSparseServerSettings({
+      ...DEFAULT_SERVER_SETTINGS,
+      emergency: {
+        ...DEFAULT_SERVER_SETTINGS.emergency,
+        defaultAckTimeoutSecs: 180,
+      },
+    });
+    expect(sparse).toEqual({ emergency: { defaultAckTimeoutSecs: 180 } });
+    expect(decodeSparseServerSettings(sparse).emergency).toEqual({
+      workers: [],
+      gpuSwitchSocketPath: "/run/gpu-switch/host.sock",
+      defaultAckTimeoutSecs: 180,
+    });
+
+    expect(() => decodeServerSettingsPatch({ emergency: { defaultAckTimeoutSecs: 14 } })).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ emergency: { defaultAckTimeoutSecs: 601 } }),
+    ).toThrow();
+
+    const decodeTrigger = Schema.decodeUnknownSync(EmergencyTriggerInput);
+    expect(
+      decodeTrigger({
+        emergencyId: "emg-1",
+        source: "gpu-switch",
+        reason: "job_watchdog_escalation",
+        message: "Stop GPU job immediately.",
+        ackTimeoutSecs: 90,
+        metadata: { jobId: "42" },
+      }),
+    ).toMatchObject({ emergencyId: "emg-1", ackTimeoutSecs: 90 });
+    expect(() =>
+      decodeTrigger({
+        emergencyId: "emg-1",
+        source: "gpu-switch",
+        reason: "too_many_meta",
+        message: "msg",
+        metadata: Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`k${i}`, "v"])),
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeTrigger({
+        emergencyId: "emg-1",
+        source: "gpu-switch",
+        reason: "value_too_long",
+        message: "msg",
+        metadata: { k: "x".repeat(2_049) },
+      }),
     ).toThrow();
   });
 });

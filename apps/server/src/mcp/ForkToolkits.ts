@@ -1,4 +1,5 @@
 import {
+  EMERGENCY_ACK_TOOL_NAME_SET,
   SCHEDULED_REMINDER_TOOL_NAME_SET,
   TURN_COMPLETION_VERIFIER_TOOL_NAME_SET,
   type ThreadId,
@@ -9,6 +10,7 @@ import * as Option from "effect/Option";
 
 import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import { POSTBOX_TRIAGE_THREAD_ID_PREFIX } from "../agentCity/PostboxVanillaProjection.ts";
+import * as EmergencyService from "../orchestration-v2/EmergencyService.ts";
 import * as TurnCompletionVerifierService from "../orchestration-v2/TurnCompletionVerifierService.ts";
 import * as ScheduledReminderForkService from "../scheduledTasks/ScheduledReminderForkService.ts";
 import type { ServedToolkitRegistration } from "./McpHttpServer.ts";
@@ -20,6 +22,8 @@ import {
   POSTBOX_TRIAGE_TOOL_NAME_SET,
   PostboxTriageToolkit,
 } from "./toolkits/agentCity/tools.ts";
+import * as EmergencyHandlers from "./toolkits/emergency/handlers.ts";
+import { EmergencyAckToolkit } from "./toolkits/emergency/tools.ts";
 import * as ScheduledReminderHandlers from "./toolkits/scheduledReminder/handlers.ts";
 import { ScheduledReminderToolkit } from "./toolkits/scheduledReminder/tools.ts";
 import * as SelfForkHandlers from "./toolkits/selfFork/handlers.ts";
@@ -51,6 +55,7 @@ export function makeForkToolkits(register: ServedToolkitRegistration) {
     PostboxTriageToolkit,
     AgentCityHandlers.layerPostboxTriage,
   );
+  const layerEmergencyAckToolkit = register(EmergencyAckToolkit, EmergencyHandlers.layer);
 
   return {
     layerTools: Layer.mergeAll(
@@ -63,10 +68,12 @@ export function makeForkToolkits(register: ServedToolkitRegistration) {
       layerTurnCompletionVerifierToolkit,
       layerScheduledReminderToolkit,
       layerPostboxTriageToolkit,
+      layerEmergencyAckToolkit,
     ),
     layerTurnCompletionVerifierToolkit,
     layerScheduledReminderToolkit,
     layerPostboxTriageToolkit,
+    layerEmergencyAckToolkit,
   };
 }
 
@@ -79,6 +86,7 @@ export const makeForkScopeResolver = Effect.gen(function* () {
     ScheduledReminderForkService.ScheduledReminderForkService,
   );
   const agentCity = yield* Effect.serviceOption(AgentCityService.AgentCityService);
+  const emergencyService = yield* Effect.serviceOption(EmergencyService.EmergencyService);
 
   // Untraced: called inside `McpHttpServer.authenticateRequest`, which already owns the span.
   return Effect.fnUntraced(function* (threadId: ThreadId | undefined) {
@@ -94,6 +102,9 @@ export const makeForkScopeResolver = Effect.gen(function* () {
       : threadId.startsWith(POSTBOX_TRIAGE_THREAD_ID_PREFIX)
         ? { forkThreadId: threadId }
         : undefined;
+    const emergencyActive = Option.isNone(emergencyService)
+      ? false
+      : yield* emergencyService.value.hasActiveEmergencyForThread(threadId);
     return {
       ...(verifierSession === undefined
         ? {}
@@ -112,9 +123,10 @@ export const makeForkScopeResolver = Effect.gen(function* () {
             },
           }),
       ...(postboxTriageSession === undefined ? {} : { postboxTriage: postboxTriageSession }),
+      ...(emergencyActive ? { emergencyActive: true as const } : {}),
     } satisfies Pick<
       McpInvocationContext.McpInvocationScope,
-      "turnCompletionVerifier" | "scheduledReminderFork" | "postboxTriage"
+      "turnCompletionVerifier" | "scheduledReminderFork" | "postboxTriage" | "emergencyActive"
     >;
   });
 });
@@ -137,6 +149,9 @@ export function isEagerlyListedScopedForkTool(
     return true;
   }
   if (scopeValue?.postboxTriage !== undefined && POSTBOX_TRIAGE_TOOL_NAME_SET.has(target)) {
+    return true;
+  }
+  if (scopeValue?.emergencyActive === true && EMERGENCY_ACK_TOOL_NAME_SET.has(target)) {
     return true;
   }
   return false;

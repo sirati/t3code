@@ -711,6 +711,7 @@ export interface RunExecutionAdoptedState {
   readonly openRootToolCallIds: ReadonlyArray<TurnItemId>;
   readonly activeBackgroundTurnItemIds: ReadonlyArray<TurnItemId>;
   readonly rootSnapshotPendingWork: boolean;
+  readonly keptOpenSubagents?: ProviderAdapter.ProviderAdapterTurnInput["keptOpenSubagents"];
 }
 
 export interface RunExecutionServiceV2StartRootRunInput {
@@ -2721,6 +2722,10 @@ export const layer: Layer.Layer<
                 restartContinuationOfRunId: input.run.restartContinuationOfRunId,
               }),
           ...(input.adopted === undefined ? {} : { keptHandover: true as const }),
+          ...(input.adopted?.keptOpenSubagents === undefined ||
+          input.adopted.keptOpenSubagents.length === 0
+            ? {}
+            : { keptOpenSubagents: input.adopted.keptOpenSubagents }),
           attemptId: input.attemptId,
           rootNodeId: input.rootNode.id,
           providerThread: input.providerThread,

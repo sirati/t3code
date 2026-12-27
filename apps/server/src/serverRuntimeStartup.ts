@@ -726,8 +726,16 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
               consumer.providerThreadId,
             );
             if (orphan !== undefined) yield* orphan.release;
+            const orphanIdle = keeper.reattachedIdleConsumer?.(
+              keptSession.providerSessionId,
+              consumer.providerThreadId,
+            );
+            if (orphanIdle !== undefined) yield* orphanIdle.release;
           }
-          if (!keptSession.continueRun) {
+          if (
+            !keptSession.continueRun ||
+            consumers.some((consumer) => consumer.continueRun === false)
+          ) {
             keeper.releaseIdleReattach?.(keptSession.providerSessionId);
           }
         } else if (adoptedThreadIds.length > 0 || reattachedIdleThreadIds.length > 0) {

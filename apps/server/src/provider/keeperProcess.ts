@@ -209,7 +209,9 @@ export const keeperBackedHandle = Effect.fn("SessionKeeper.keeperBackedHandle")(
             input.reattach.nativeTurnIds,
             input.reattach.consumers ?? [{ ...input.reattach, nativeTurnIds: [] }],
           )
-        : input.keeper.holdReattached(input.providerSessionId, [], [], { idle: true });
+        : input.keeper.holdReattached(input.providerSessionId, [], input.reattach.consumers ?? [], {
+            idle: true,
+          });
   const stdout =
     released === undefined
       ? tracked

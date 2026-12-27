@@ -11764,6 +11764,129 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
           assert.equal(lateAwait.unmatchedKind, "finished");
         }).pipe(Effect.provide(layerAdapterTest)),
     );
+
+    it.effect(
+      "preserves running Claude native subagents across smooth reload so task_notification settles them",
+      () =>
+        Effect.gen(function* () {
+          const h1 = yield* makeClaudeHarness({
+            threadId: ThreadId.make("thread-claude-subagent-reload-1"),
+          });
+          yield* h1.startTurn("Launch a subagent");
+          yield* h1.claude.emitAndWait(
+            F.assistantToolUse({
+              id: "toolu_reload_agent",
+              name: "Agent",
+              input: {
+                description: "Audit parser",
+                prompt: "Check parser edge cases",
+              },
+            }),
+          );
+          yield* h1.claude.emitAndWait(
+            F.taskStarted({
+              taskId: "task-claude-reload-1",
+              toolUseId: "toolu_reload_agent",
+              description: "Audit parser",
+              isBackgrounded: true,
+              taskType: "local_agent",
+            }),
+          );
+          yield* h1.harness.awaitEventOf(
+            "subagent.updated",
+            (e) =>
+              e.subagent.nativeTaskRef?.nativeId === "task-claude-reload-1" &&
+              e.subagent.status === "running",
+          );
+
+          const activityEffect = h1.claude.openedInputs().at(-1)?.activity;
+          assert.isDefined(activityEffect);
+          const detachedActivity = yield* activityEffect!;
+          assert.isDefined(detachedActivity);
+          assert.equal(detachedActivity?.continueRun, true);
+          assert.lengthOf(detachedActivity?.claudeSubagents ?? [], 1);
+          assert.equal(detachedActivity?.claudeSubagents?.[0]?.taskId, "task-claude-reload-1");
+
+          const releaseGate = yield* Deferred.make<void>();
+          let handedOver = false;
+          const fakeKeeper: SessionKeeperShape = {
+            keeperPath: "/fake/keeper",
+            socketFor: () => "/fake/socket",
+            register: () => () => {},
+            takeReattach: () => undefined,
+            detachBusy: Effect.succeed(new Set()),
+            keptThreadIds: () => new Set(),
+            resumeKept: Effect.void,
+            holdReattached: async () => {},
+            whenReattached: () => undefined,
+            reattachedTurns: (_sid, providerThreadId) => {
+              if (handedOver || providerThreadId === undefined) return undefined;
+              handedOver = true;
+              return {
+                nativeTurnIds: [],
+                consumer: {
+                  threadId: ThreadId.make("thread-claude-subagent-reload-2"),
+                  providerThreadId,
+                  nativeTurnIds: [],
+                  ...(detachedActivity?.claudeTurn === undefined
+                    ? {}
+                    : { claudeTurn: detachedActivity.claudeTurn }),
+                  ...(detachedActivity?.claudeSubagents === undefined
+                    ? {}
+                    : { claudeSubagents: detachedActivity.claudeSubagents }),
+                },
+                release: Deferred.succeed(releaseGate, undefined).pipe(Effect.asVoid),
+              };
+            },
+            isSessionAlive: () => Effect.succeed(true),
+          };
+
+          const h2 = yield* makeClaudeHarness({
+            threadId: ThreadId.make("thread-claude-subagent-reload-2"),
+          }).pipe(Effect.provideService(SessionKeeper, fakeKeeper));
+          yield* h2.harness.session.startTurn({
+            appThread: h2.thread.appThread,
+            threadId: h2.thread.threadId,
+            runId: RunId.make("run-claude-reload-2"),
+            runOrdinal: 1,
+            nativeThreadHasTurns: true,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("attempt-claude-reload-2"),
+            rootNodeId: NodeId.make("node-claude-reload-2"),
+            providerThread: h2.providerThread,
+            message: AdapterHarness.turnMessage("Launch a subagent"),
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+            keptHandover: true,
+          });
+          yield* Deferred.await(releaseGate);
+
+          yield* h2.claude.emitAll([
+            F.taskNotification({
+              taskId: "task-claude-reload-1",
+              toolUseId: "toolu_reload_agent",
+              status: "completed",
+              summary: "CLAUDE_SUBAGENT_DONE",
+            }),
+            F.result({ result: "All done" }),
+          ]);
+          yield* h2.awaitTerminal(1);
+
+          const settledSubagent = h2.harness
+            .eventsOf("subagent.updated")
+            .findLast((e) => e.subagent.nativeTaskRef?.nativeId === "task-claude-reload-1");
+          assert.equal(settledSubagent?.subagent.status, "completed");
+          assert.equal(settledSubagent?.subagent.result, "CLAUDE_SUBAGENT_DONE");
+          const settledTurnItem = h2.harness
+            .eventsOf("turn_item.updated")
+            .findLast(
+              (e) =>
+                e.turnItem.type === "subagent" &&
+                e.turnItem.nativeItemRef?.nativeId === "task-claude-reload-1",
+            );
+          assert.equal(settledTurnItem?.turnItem.status, "completed");
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
   });
 
   describe("CLIProxy soft-account affinity headers and bound-account resolver", () => {

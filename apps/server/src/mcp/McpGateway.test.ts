@@ -1537,6 +1537,54 @@ function attach(sockPath) {
       assert.notInclude(persistedRaw, "super-secret-stdio-val");
       assert.notInclude(persistedRaw, "session-a");
 
+      // Create an unrecorded orphan stdio keeper socket to prove crashed boots never reap it.
+      const orphanSock = gateway1.stdioSocketFor!("~orphan");
+      const orphanChild = spawnNative(
+        keeperScript,
+        [
+          "launch",
+          orphanSock,
+          "--",
+          keeperScript,
+          "serve",
+          orphanSock,
+          "--",
+          process.execPath,
+          "-e",
+          stdioScript,
+        ],
+        { detached: true, stdio: ["pipe", "pipe", "ignore"] },
+      );
+      const orphanConn = connectStdio(orphanChild, () => {}, { socket: orphanSock, unit: null });
+      yield* Effect.promise(() =>
+        orphanConn.ask({ jsonrpc: "2.0", id: 99, method: "initialize", params: {} }),
+      );
+      assert.isTrue(yield* Effect.promise(() => orphanConn.detach!()));
+      assert.isTrue(NodeFS.existsSync(orphanSock));
+
+      // Simulate two repeated crashed boots (scope builds McpGateway then closes BEFORE hydrateKept / reapOrphanKeepers).
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const crashedCtx = yield* Layer.build(makeInstance());
+            const crashedGateway = Context.get(crashedCtx, McpGateway.McpGateway);
+            assert.isTrue(crashedGateway.hasPendingKept?.());
+          }),
+        );
+        assert.isTrue(
+          NodeFS.existsSync(persistedPath),
+          `attempt ${attempt} must preserve mcp-gateway.json across boot crash`,
+        );
+        assert.isTrue(
+          NodeFS.existsSync(sock1),
+          `attempt ${attempt} must keep live stdio keeper socket alive`,
+        );
+        assert.isTrue(
+          NodeFS.existsSync(orphanSock),
+          `attempt ${attempt} must not reap sockets during make`,
+        );
+      }
+
       const services2 = yield* Layer.build(makeInstance());
       yield* seedThreads.pipe(Effect.provide(services2));
       const gateway2 = Context.get(services2, McpGateway.McpGateway);
@@ -1551,6 +1599,11 @@ function attach(sockPath) {
         body: rpc("tools/call", 3, { name: "echo" }),
       });
       assert.strictEqual(httpAfterReload.status, 200);
+
+      // Post-startup orphan reaping consumes mcp-gateway.json and stops ONLY the unrecorded orphan socket.
+      yield* gateway2.reapOrphanKeepers!;
+      assert.isFalse(NodeFS.existsSync(persistedPath));
+      assert.isFalse(NodeFS.existsSync(orphanSock));
 
       // Kept agent calls stdio MCP with pre-restart MCP-Session-Id -> 200 on the EXACT SAME subprocess PID!
       const stdioAfterReload = yield* call(handler2, "/mcp/up/~local", {

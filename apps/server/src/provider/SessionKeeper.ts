@@ -448,6 +448,8 @@ export interface SessionKeeperShape {
   readonly forgetKeptThread?: (threadId: ThreadId, providerSessionId?: ProviderSessionId) => void;
   /** Clears startup kept-thread protection once all kept sessions have been reattached. */
   readonly clearStartupKept?: () => void;
+  /** Removes stale startup record files and stops genuine unrecorded orphan keeper sockets after startup completes. */
+  readonly reapOrphanKeepers?: Effect.Effect<void>;
   /** Unblocks any thread waiters without clearing startup kept protection (e.g. on shutdown interrupt). */
   readonly releasePendingReattachWaiters?: () => void;
   /** Waits until a thread's background startup reattach completes, or returns immediately if none is pending. */
@@ -539,6 +541,19 @@ export const stopKeeperSocket = (keeperPath: string, socket: string) =>
 const isAlive = isKeeperSocketAlive;
 const stopKeeper = stopKeeperSocket;
 
+const safeRemoveSync = (filePath: string) => {
+  try {
+    NodeFS.rmSync(filePath, { force: true });
+  } catch {}
+};
+
+const writeRecordAtomicSync = (dirPath: string, filePath: string, content: string) => {
+  NodeFS.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  const tmpFile = `${filePath}.${process.pid}.${NodeCrypto.randomBytes(4).toString("hex")}.tmp`;
+  NodeFS.writeFileSync(tmpFile, content, { mode: 0o600 });
+  NodeFS.renameSync(tmpFile, filePath);
+};
+
 const DETACH_DRAIN_GRACE_MS = 500;
 
 const keptSessionThreadIds = (session: Pick<KeptSession, "threadId" | "consumers">) =>
@@ -588,13 +603,21 @@ const make = Effect.gen(function* () {
   const recordsDir = NodePath.join(config.stateDir, "kept-sessions");
   const socketDir = environment.XDG_RUNTIME_DIR || recordsDir;
   const socketPrefix = `t3-keeper-${hash(config.stateDir)}-`;
+  const issuedSockets = new Set<string>();
+  let shuttingDown = false;
+  let orphanReapCompleted = false;
   // Each fresh launch gets its own socket so replacement runtimes and rapid reopenings never
   // collide with a previous keeper finishing teardown; reattach uses KeptSession.socket.
-  const socketFor = (providerSessionId: ProviderSessionId) =>
-    NodePath.join(
+  const socketFor = (providerSessionId: ProviderSessionId) => {
+    const socket = NodePath.join(
       socketDir,
       `${socketPrefix}${hash(providerSessionId).slice(0, 8)}-${NodeCrypto.randomBytes(4).toString("hex")}.sock`,
     );
+    if (!orphanReapCompleted) {
+      issuedSockets.add(socket);
+    }
+    return socket;
+  };
   const sessions = new Map<ProviderSessionId, KeeperBackedSession>();
   const reattached = new Map<
     ProviderSessionId,
@@ -610,6 +633,10 @@ const make = Effect.gen(function* () {
   >();
   const kept = new Map<ProviderSessionId, KeptSession>();
   const pendingResume = new Map<ProviderSessionId, KeptSession>();
+  const startupKeptRecords = new Map<ProviderSessionId, KeptSession>();
+  const recordFilesBySessionId = new Map<ProviderSessionId, Set<string>>();
+  const staleStartupRecordFiles = new Set<string>();
+  const startupClientTerminalSocketsBySession = new Map<ProviderSessionId, Set<string>>();
   const keptCredentials: Array<PersistedMcpCredential> = [];
   const awaitingTurn = new Map<ProviderSessionId, Promise<void>>();
   const startupKeptThreads = new Set<ThreadId>();
@@ -622,6 +649,19 @@ const make = Effect.gen(function* () {
   const shutdownKeptThreads = new Set<ThreadId>();
   const shutdownKeptMcpThreads = new Set<ThreadId>();
   const shutdownKeptSessionIds = new Set<ProviderSessionId>();
+
+  const unlinkSessionRecordFiles = (providerSessionId: ProviderSessionId, keepPath?: string) => {
+    const files = recordFilesBySessionId.get(providerSessionId);
+    if (files === undefined) return;
+    for (const file of files) {
+      if (keepPath !== undefined && file === keepPath) continue;
+      safeRemoveSync(file);
+      files.delete(file);
+    }
+    if (files.size === 0) {
+      recordFilesBySessionId.delete(providerSessionId);
+    }
+  };
 
   const registerPendingReattachThread = (threadId: ThreadId) => {
     if (pendingReattachByThread.has(threadId)) return;
@@ -651,29 +691,48 @@ const make = Effect.gen(function* () {
     resolvePendingReattachThread(threadId);
   };
 
-  // Sessions the previous server kept wait here; keepers nobody recorded end like on a restart.
+  // Load kept session records into memory without unlinking files or stopping sockets.
+  // Consumed files and orphan sockets are cleaned up only after startup and reattach succeed,
+  // so a boot crash (e.g. MigrationError or port conflict) never wipes live keepers.
   if (keeperPath !== undefined) {
     yield* Effect.promise(async () => {
       NodeFS.mkdirSync(recordsDir, { recursive: true, mode: 0o700 });
-      const recorded = new Set<string>();
       const seenCredentialHashes = new Set<string>();
       for (const name of NodeFS.readdirSync(recordsDir)) {
         if (!name.endsWith(".json") || RESERVED_KEPT_STATE_FILES.has(name)) continue;
         const file = NodePath.join(recordsDir, name);
-        const session = Option.getOrUndefined(decodeKeptSession(NodeFS.readFileSync(file, "utf8")));
-        NodeFS.rmSync(file, { force: true });
+        let session: KeptSession | undefined;
+        try {
+          session = Option.getOrUndefined(decodeKeptSession(NodeFS.readFileSync(file, "utf8")));
+        } catch {
+          staleStartupRecordFiles.add(file);
+          continue;
+        }
         if (session !== undefined && (await isAlive(session.socket))) {
           kept.set(session.providerSessionId, session);
           pendingResume.set(session.providerSessionId, session);
+          startupKeptRecords.set(session.providerSessionId, session);
+          let files = recordFilesBySessionId.get(session.providerSessionId);
+          if (files === undefined) {
+            files = new Set();
+            recordFilesBySessionId.set(session.providerSessionId, files);
+          }
+          files.add(file);
           startupKeptSessionIds.add(session.providerSessionId);
           const sessionThreads = new Set(keptSessionThreadIds(session));
           startupThreadsBySession.set(session.providerSessionId, sessionThreads);
           for (const threadId of sessionThreads) {
             startupKeptThreads.add(threadId);
           }
-          recorded.add(session.socket);
+          const clientTerminalSockets = new Set<string>();
           for (const terminal of session.acpBackground?.clientTerminals ?? []) {
-            if (terminal.socket != null) recorded.add(terminal.socket);
+            if (terminal.socket != null) clientTerminalSockets.add(terminal.socket);
+          }
+          if (clientTerminalSockets.size > 0) {
+            startupClientTerminalSocketsBySession.set(
+              session.providerSessionId,
+              clientTerminalSockets,
+            );
           }
           if (session.mcpCredentials !== undefined) {
             for (const credential of session.mcpCredentials) {
@@ -682,12 +741,8 @@ const make = Effect.gen(function* () {
               keptCredentials.push(credential);
             }
           }
-        }
-      }
-      for (const name of NodeFS.existsSync(socketDir) ? NodeFS.readdirSync(socketDir) : []) {
-        const socket = NodePath.join(socketDir, name);
-        if (name.startsWith(socketPrefix) && !recorded.has(socket)) {
-          await stopKeeper(keeperPath, socket);
+        } else {
+          staleStartupRecordFiles.add(file);
         }
       }
     });
@@ -700,6 +755,7 @@ const make = Effect.gen(function* () {
   // Runs before anything else in shutdown: detach EVERY live registered session with a valid
   // route (busy OR idle) so live processes, background commands, daemons, and state survive reload.
   const detachBusyNow = () => {
+    shuttingDown = true;
     for (const session of sessions.values()) {
       if (detaching.has(session.providerSessionId)) continue;
       // Runs inside a signal listener, so one session failing must not stop the others or the exit.
@@ -811,7 +867,8 @@ const make = Effect.gen(function* () {
       ...(mcpCredentials.length === 0 ? {} : { mcpCredentials }),
     };
     const file = NodePath.join(recordsDir, `${hash(session.providerSessionId)}.json`);
-    NodeFS.writeFileSync(file, encodeKeptSession(record), { mode: 0o600 });
+    writeRecordAtomicSync(recordsDir, file, encodeKeptSession(record));
+    unlinkSessionRecordFiles(session.providerSessionId, file);
     return { providerSessionId: session.providerSessionId, threadIds, mcpThreadIds };
   });
 
@@ -854,6 +911,86 @@ const make = Effect.gen(function* () {
     };
   };
 
+  const reapOrphanKeepers: NonNullable<SessionKeeperShape["reapOrphanKeepers"]> = Effect.promise(
+    async () => {
+      if (keeperPath === undefined || shuttingDown) return;
+      for (const file of staleStartupRecordFiles) {
+        if (shuttingDown) return;
+        safeRemoveSync(file);
+        staleStartupRecordFiles.delete(file);
+      }
+      for (const [sessionId, files] of recordFilesBySessionId) {
+        if (shuttingDown) return;
+        if (kept.has(sessionId) || pendingResume.has(sessionId)) continue;
+        for (const file of files) {
+          safeRemoveSync(file);
+          files.delete(file);
+        }
+        if (files.size === 0) {
+          recordFilesBySessionId.delete(sessionId);
+        }
+      }
+      if (shuttingDown) return;
+
+      const addActiveOwnedSockets = (target: Set<string>) => {
+        for (const socket of issuedSockets) target.add(socket);
+        for (const session of sessions.values()) {
+          target.add(session.socket);
+          const restoredTerminals = startupClientTerminalSocketsBySession.get(
+            session.providerSessionId,
+          );
+          if (restoredTerminals !== undefined) {
+            for (const sock of restoredTerminals) target.add(sock);
+          }
+          try {
+            const act = session.activity();
+            for (const terminal of act?.acpBackground?.clientTerminals ?? []) {
+              if (terminal.socket != null) target.add(terminal.socket);
+            }
+          } catch {}
+        }
+        for (const session of kept.values()) {
+          target.add(session.socket);
+          for (const terminal of session.acpBackground?.clientTerminals ?? []) {
+            if (terminal.socket != null) target.add(terminal.socket);
+          }
+        }
+      };
+
+      const protectedSockets = new Set<string>();
+      addActiveOwnedSockets(protectedSockets);
+      if (NodeFS.existsSync(recordsDir)) {
+        for (const name of NodeFS.readdirSync(recordsDir)) {
+          if (!name.endsWith(".json") || RESERVED_KEPT_STATE_FILES.has(name)) continue;
+          try {
+            const decoded = Option.getOrUndefined(
+              decodeKeptSession(NodeFS.readFileSync(NodePath.join(recordsDir, name), "utf8")),
+            );
+            if (decoded === undefined) continue;
+            protectedSockets.add(decoded.socket);
+            for (const terminal of decoded.acpBackground?.clientTerminals ?? []) {
+              if (terminal.socket != null) protectedSockets.add(terminal.socket);
+            }
+          } catch {}
+        }
+      }
+
+      for (const name of NodeFS.existsSync(socketDir) ? NodeFS.readdirSync(socketDir) : []) {
+        if (shuttingDown) return;
+        if (!name.startsWith(socketPrefix)) continue;
+        const socket = NodePath.join(socketDir, name);
+        if (protectedSockets.has(socket)) continue;
+        // Re-check live ownership right before stopping so concurrent spawns are never killed.
+        const currentOwned = new Set<string>();
+        addActiveOwnedSockets(currentOwned);
+        if (currentOwned.has(socket)) continue;
+        await stopKeeper(keeperPath, socket);
+      }
+      orphanReapCompleted = true;
+      issuedSockets.clear();
+    },
+  ).pipe(Effect.withSpan("SessionKeeper.reapOrphanKeepers"));
+
   return SessionKeeper.of({
     keeperPath,
     socketFor,
@@ -872,6 +1009,7 @@ const make = Effect.gen(function* () {
     },
     peekReattach: (providerSessionId) => kept.get(providerSessionId),
     detachBusy: Effect.gen(function* () {
+      shuttingDown = true;
       releasePendingReattachWaiters();
       if (keeperPath === undefined) return new Set<ThreadId>();
       detachBusyNow();
@@ -886,11 +1024,21 @@ const make = Effect.gen(function* () {
       }
       // Carry forward any kept sessions from the previous server that were not yet reattached
       // before this server shut down, so multi-hop restarts never drop or kill them.
-      for (const unattached of kept.values()) {
-        if (detaching.has(unattached.providerSessionId)) continue;
+      const unattachedById = new Map<ProviderSessionId, KeptSession>(kept);
+      for (const [id, record] of startupKeptRecords) {
+        if (!unattachedById.has(id)) unattachedById.set(id, record);
+      }
+      for (const unattached of unattachedById.values()) {
+        if (
+          detaching.has(unattached.providerSessionId) ||
+          sessions.has(unattached.providerSessionId)
+        ) {
+          continue;
+        }
         if (!(yield* Effect.promise(() => isAlive(unattached.socket)))) continue;
         const file = NodePath.join(recordsDir, `${hash(unattached.providerSessionId)}.json`);
-        NodeFS.writeFileSync(file, encodeKeptSession(unattached), { mode: 0o600 });
+        writeRecordAtomicSync(recordsDir, file, encodeKeptSession(unattached));
+        unlinkSessionRecordFiles(unattached.providerSessionId, file);
         shutdownKeptSessionIds.add(unattached.providerSessionId);
         for (const threadId of keptSessionThreadIds(unattached)) {
           shutdownKeptThreads.add(threadId);
@@ -922,8 +1070,12 @@ const make = Effect.gen(function* () {
     },
     markSessionReattached: (providerSessionId, threadIds) => {
       startupKeptSessionIds.delete(providerSessionId);
+      startupKeptRecords.delete(providerSessionId);
       const tracked = startupThreadsBySession.get(providerSessionId);
       startupThreadsBySession.delete(providerSessionId);
+      if (!shuttingDown) {
+        unlinkSessionRecordFiles(providerSessionId);
+      }
       const toCheck = new Set<ThreadId>([...(tracked ?? []), ...(threadIds ?? [])]);
       for (const threadId of toCheck) {
         clearStartupThreadIfUnreferenced(threadId);
@@ -941,8 +1093,12 @@ const make = Effect.gen(function* () {
         // Only drop session-level protection once no tracked threads remain on this shared session.
         if (tracked === undefined || tracked.size === 0) {
           startupKeptSessionIds.delete(providerSessionId);
+          startupKeptRecords.delete(providerSessionId);
           kept.delete(providerSessionId);
           pendingResume.delete(providerSessionId);
+          if (!shuttingDown) {
+            unlinkSessionRecordFiles(providerSessionId);
+          }
         }
         clearStartupThreadIfUnreferenced(threadId);
       } else {
@@ -956,6 +1112,7 @@ const make = Effect.gen(function* () {
       startupThreadsBySession.clear();
       releasePendingReattachWaiters();
     },
+    reapOrphanKeepers,
     releasePendingReattachWaiters,
     awaitThreadReattached: Effect.fn("SessionKeeper.awaitThreadReattached")(function* (threadId) {
       const entry = pendingReattachByThread.get(threadId);

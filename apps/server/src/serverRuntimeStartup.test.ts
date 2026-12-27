@@ -36,6 +36,7 @@ import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderTurnStartServiceTestkit from "../testkit/ProviderTurnStartFixtures.ts";
+import * as AsyncInboxService from "./agentCity/AsyncInboxService.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -50,6 +51,7 @@ import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as Keybindings from "./keybindings.ts";
+import * as McpGateway from "./mcp/McpGateway.ts";
 import * as McpSessionRegistryTestkit from "./mcp/McpSessionRegistry.testkit.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
@@ -83,6 +85,7 @@ import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as SourceControlProviderRegistry from "./sourceControl/SourceControlProviderRegistry.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
+import * as TerminalManager from "./terminal/Manager.ts";
 import * as TextGeneration from "./textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
@@ -922,6 +925,253 @@ it.effect(
         ),
         Effect.provideService(ServerActivation, Deferred.await(activation)),
       );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "never hydrates, restores, or reaps handover keepers when startup fails before activation",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3code-failed-startup-no-reap-",
+      });
+      const events: Array<string> = [];
+
+      const dependencies = Layer.merge(
+        layerStartupDependencies({
+          cwd,
+          config: { mode: "web", autoBootstrapProjectFromCwd: true },
+          wrapProjectService: (base) =>
+            Effect.succeed(
+              ProjectService.ProjectService.of({
+                ...base,
+                bootstrap: () => Effect.die("simulated startup failure before activation"),
+              }),
+            ),
+        }),
+        Layer.mergeAll(
+          Layer.succeed(
+            SessionKeeper.SessionKeeper,
+            SessionKeeper.SessionKeeper.of({
+              keeperPath: "/usr/bin/t3-session-keeper",
+              socketFor: () => "/tmp/unused.sock",
+              register: () => () => {},
+              takeReattach: () => undefined,
+              detachBusy: Effect.succeed(new Set()),
+              keptThreadIds: () => new Set(),
+              keptProviderSessionIds: () => new Set(),
+              takePendingResumeSessions: () => [],
+              clearStartupKept: () => {},
+              reapOrphanKeepers: Effect.sync(() => {
+                events.push("sessionKeeper.reapOrphanKeepers");
+              }),
+              resumeKept: Effect.void,
+              holdReattached: () => Promise.resolve(),
+              whenReattached: () => undefined,
+              reattachedTurns: () => undefined,
+              isSessionAlive: () => Effect.succeed(true),
+            }),
+          ),
+          Layer.succeed(McpGateway.McpGateway, {
+            hasPendingKept: () => true,
+            hydrateKept: () =>
+              Effect.sync(() => {
+                events.push("mcpGateway.hydrateKept");
+              }),
+            detachForReload: () =>
+              Effect.sync(() => {
+                events.push("mcpGateway.detachForReload");
+              }),
+            reapOrphanKeepers: Effect.sync(() => {
+              events.push("mcpGateway.reapOrphanKeepers");
+            }),
+          } as unknown as McpGateway.McpGateway["Service"]),
+          Layer.succeed(TerminalManager.TerminalManager, {
+            restoreKeptTerminals: Effect.sync(() => {
+              events.push("terminalManager.restoreKeptTerminals");
+            }),
+            reapOrphanKeepers: Effect.sync(() => {
+              events.push("terminalManager.reapOrphanKeepers");
+            }),
+          } as unknown as TerminalManager.TerminalManager["Service"]),
+          Layer.succeed(AsyncInboxService.AsyncInboxService, {
+            finalizeStartupKept: Effect.sync(() => {
+              events.push("asyncInbox.finalizeStartupKept");
+            }),
+          } as unknown as AsyncInboxService.AsyncInboxService["Service"]),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+        yield* startup.markHttpListening;
+        const ready = yield* Effect.exit(startup.awaitCommandReady);
+        assert.isTrue(Exit.isFailure(ready));
+      }).pipe(
+        Effect.provide(ServerRuntimeStartup.layerWithOptions().pipe(Layer.provide(dependencies))),
+        Effect.provideService(ServerActivation, Effect.never),
+      );
+
+      assert.deepStrictEqual(events, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "orders handover restore before activation and orphan reaping strictly after activation and reattach",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3code-healthy-startup-handover-order-",
+      });
+      const activation = yield* Deferred.make<void>();
+      const sessionReaped = yield* Deferred.make<void>();
+      const mcpReaped = yield* Deferred.make<void>();
+      const terminalReaped = yield* Deferred.make<void>();
+      const asyncInboxFinalized = yield* Deferred.make<void>();
+      const events: Array<string> = [];
+
+      const keptThreadId = ThreadId.make("thread-order-check");
+      const keptSessionId = ProviderSessionId.make("session-order-check");
+      const keptSession: SessionKeeper.KeptSession = {
+        providerSessionId: keptSessionId,
+        driver: ProviderDriverKind.make("antigravity"),
+        threadId: keptThreadId,
+        providerThreadId: ProviderThreadId.make("pthread-order-check"),
+        socket: "/tmp/kept-order.sock",
+        unit: null,
+        pending: [],
+        nativeTurnIds: ["turn-1"],
+        continueRun: true,
+      };
+      let pendingList: ReadonlyArray<SessionKeeper.KeptSession> = [keptSession];
+
+      const dependencies = Layer.merge(
+        layerStartupDependencies({
+          cwd,
+          config: { mode: "web" },
+        }),
+        Layer.mergeAll(
+          Layer.succeed(
+            SessionKeeper.SessionKeeper,
+            SessionKeeper.SessionKeeper.of({
+              keeperPath: "/usr/bin/t3-session-keeper",
+              socketFor: () => "/tmp/unused.sock",
+              register: () => () => {},
+              takeReattach: () => undefined,
+              detachBusy: Effect.succeed(new Set()),
+              keptThreadIds: () => new Set([keptThreadId]),
+              keptProviderSessionIds: () => new Set([keptSessionId]),
+              takePendingResumeSessions: () => {
+                const out = pendingList;
+                pendingList = [];
+                return out;
+              },
+              markSessionReattached: () => {
+                events.push("sessionKeeper.markSessionReattached");
+              },
+              clearStartupKept: () => {
+                events.push("sessionKeeper.clearStartupKept");
+              },
+              reapOrphanKeepers: Effect.sync(() => {
+                events.push("sessionKeeper.reapOrphanKeepers");
+                Deferred.doneUnsafe(sessionReaped, Exit.void);
+              }),
+              resumeKept: Effect.void,
+              holdReattached: () => Promise.resolve(),
+              whenReattached: () => undefined,
+              reattachedTurns: () => undefined,
+              isSessionAlive: () => Effect.succeed(true),
+            }),
+          ),
+          Layer.succeed(
+            ProviderTurnStartService.ProviderTurnStartServiceV2,
+            ProviderTurnStartService.ProviderTurnStartServiceV2.of({
+              start: () => Effect.void,
+              failStartingRun: () => Effect.void,
+              reattachKept: (session) =>
+                Effect.sync(() => {
+                  events.push("providerTurnStart.reattachKept");
+                  return {
+                    adoptedThreadIds: [session.threadId],
+                    reattachedIdleThreadIds: [],
+                    failedThreadIds: [],
+                    legacyFallbackConsumers: [],
+                  };
+                }),
+            }),
+          ),
+          Layer.succeed(McpGateway.McpGateway, {
+            hasPendingKept: () => true,
+            hydrateKept: () =>
+              Effect.sync(() => {
+                events.push("mcpGateway.hydrateKept");
+              }),
+            reapOrphanKeepers: Effect.sync(() => {
+              events.push("mcpGateway.reapOrphanKeepers");
+              Deferred.doneUnsafe(mcpReaped, Exit.void);
+            }),
+          } as unknown as McpGateway.McpGateway["Service"]),
+          Layer.succeed(TerminalManager.TerminalManager, {
+            restoreKeptTerminals: Effect.sync(() => {
+              events.push("terminalManager.restoreKeptTerminals");
+            }),
+            reapOrphanKeepers: Effect.sync(() => {
+              events.push("terminalManager.reapOrphanKeepers");
+              Deferred.doneUnsafe(terminalReaped, Exit.void);
+            }),
+          } as unknown as TerminalManager.TerminalManager["Service"]),
+          Layer.succeed(AsyncInboxService.AsyncInboxService, {
+            finalizeStartupKept: Effect.sync(() => {
+              events.push("asyncInbox.finalizeStartupKept");
+              Deferred.doneUnsafe(asyncInboxFinalized, Exit.void);
+            }),
+          } as unknown as AsyncInboxService.AsyncInboxService["Service"]),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+        yield* startup.markHttpListening;
+        yield* startup.awaitCommandReady;
+        yield* Effect.all([
+          Deferred.await(sessionReaped),
+          Deferred.await(mcpReaped),
+          Deferred.await(terminalReaped),
+          Deferred.await(asyncInboxFinalized),
+        ]);
+      }).pipe(
+        Effect.provide(
+          ServerRuntimeStartup.layerWithOptions({
+            activate: Effect.sync(() => {
+              events.push("activate");
+            }).pipe(Effect.andThen(Deferred.succeed(activation, undefined)), Effect.asVoid),
+          }).pipe(Layer.provide(dependencies)),
+        ),
+        Effect.provideService(ServerActivation, Deferred.await(activation)),
+      );
+
+      const activateIndex = events.indexOf("activate");
+      assert.isAtLeast(activateIndex, 0);
+      assert.isBelow(events.indexOf("mcpGateway.hydrateKept"), activateIndex);
+      assert.isBelow(events.indexOf("terminalManager.restoreKeptTerminals"), activateIndex);
+      assert.isAbove(events.indexOf("providerTurnStart.reattachKept"), activateIndex);
+      assert.isAbove(
+        events.indexOf("sessionKeeper.markSessionReattached"),
+        events.indexOf("providerTurnStart.reattachKept"),
+      );
+      assert.isAbove(
+        events.indexOf("sessionKeeper.clearStartupKept"),
+        events.indexOf("sessionKeeper.markSessionReattached"),
+      );
+      assert.isAbove(
+        events.indexOf("sessionKeeper.reapOrphanKeepers"),
+        events.indexOf("sessionKeeper.clearStartupKept"),
+      );
+      assert.isAbove(events.indexOf("mcpGateway.reapOrphanKeepers"), activateIndex);
+      assert.isAbove(events.indexOf("terminalManager.reapOrphanKeepers"), activateIndex);
+      assert.isAbove(events.indexOf("asyncInbox.finalizeStartupKept"), activateIndex);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

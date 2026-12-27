@@ -350,8 +350,15 @@ it.layer(services, { excludeTestServices: true })(
             runtimeDir: socketDir,
             agentScope: AgentScope.defaultValue(),
           });
+          const stoppedSockets: Array<string> = [];
           const mockAdapter: KeeperPtyAdapter.KeeperPtyAdapterService = {
-            keeper: baseAdapter.keeper,
+            keeper: {
+              ...baseAdapter.keeper,
+              stopSocket: (sock) =>
+                Effect.sync(() => {
+                  stoppedSockets.push(sock);
+                }),
+            },
             spawn: () => baseAdapter.keeper.attach({ socket: mockSocketPath, unit: "mock.scope" }),
           };
 
@@ -387,6 +394,32 @@ it.layer(services, { excludeTestServices: true })(
           // Buffer output while detached across server restart.
           heldChunks.push(Buffer.from("REPLAY_AFTER_RELOAD\n", "utf8"));
 
+          // Place an unrecorded orphan terminal keeper socket in socketDir.
+          const orphanSocketPath = path.join(
+            socketDir,
+            `${baseAdapter.keeper.socketPrefix}orphan0001.sock`,
+          );
+          NodeFS.writeFileSync(orphanSocketPath, "");
+
+          // Simulate two repeated crashed boots (constructing TerminalManager without restoreKeptTerminals / reapOrphanKeepers).
+          for (let attempt = 1; attempt <= 2; attempt += 1) {
+            const crashedScope = yield* Scope.make();
+            yield* TerminalManager.makeWithOptions({
+              logsDir,
+              ptyAdapter: mockAdapter,
+              shellResolver: () => "/bin/sh",
+              subprocessInspector: () =>
+                Effect.succeed({ hasRunningSubprocess: false, childCommand: null, processIds: [] }),
+            }).pipe(Scope.provide(crashedScope));
+            yield* Scope.close(crashedScope, Exit.void);
+            assert.isTrue(detached, `attempt ${attempt} must leave PTY keeper detached`);
+            expect(
+              NodeFS.readdirSync(baseAdapter.keeper.recordsDir).filter((f) => f.endsWith(".json")),
+            ).toHaveLength(1);
+            expect(receivedSignals).toEqual([]);
+            expect(stoppedSockets).toEqual([]);
+          }
+
           const scope2 = yield* Scope.make();
           const mgr2 = yield* TerminalManager.makeWithOptions({
             logsDir,
@@ -395,6 +428,13 @@ it.layer(services, { excludeTestServices: true })(
             subprocessInspector: () =>
               Effect.succeed({ hasRunningSubprocess: false, childCommand: null, processIds: [] }),
           }).pipe(Scope.provide(scope2));
+          yield* mgr2.restoreKeptTerminals!;
+          expect(stoppedSockets).toEqual([]);
+          yield* mgr2.reapOrphanKeepers!;
+          expect(
+            NodeFS.readdirSync(baseAdapter.keeper.recordsDir).filter((f) => f.endsWith(".json")),
+          ).toHaveLength(0);
+          expect(stoppedSockets).toEqual([orphanSocketPath]);
 
           const seen2 = yield* waitForOutput(
             mgr2,
@@ -661,6 +701,8 @@ if (PTY_KEEPER_BIN !== undefined) {
                     };
               }),
             );
+            yield* server2.manager.restoreKeptTerminals!;
+            yield* server2.manager.reapOrphanKeepers!;
 
             const meta2 = yield* server2.manager.listMetadata;
             expect(meta2).toEqual([
@@ -749,6 +791,8 @@ if (PTY_KEEPER_BIN !== undefined) {
             yield* waitForFile(done2);
 
             const server3 = yield* createReloadableManager();
+            yield* server3.manager.restoreKeptTerminals!;
+            yield* server3.manager.reapOrphanKeepers!;
             const meta3 = yield* server3.manager.listMetadata;
             expect(meta3).toEqual([
               expect.objectContaining({
@@ -825,13 +869,18 @@ if (PTY_KEEPER_BIN !== undefined) {
           yield* Effect.promise(() => orphanProc.detach());
           assert.isTrue((yield* adapter.keeper.probe(orphanProc.keeperSocket)).alive);
 
-          // Starting TerminalManager must stop the unrecorded orphan socket.
+          // Constructing TerminalManager alone must NOT reap sockets before startup completes.
           const scope = yield* Scope.make();
-          yield* TerminalManager.makeWithOptions({
+          const manager = yield* TerminalManager.makeWithOptions({
             logsDir,
             ptyAdapter: adapter,
             shellResolver: () => "/bin/sh",
           }).pipe(Scope.provide(scope));
+          assert.isTrue((yield* adapter.keeper.probe(orphanProc.keeperSocket)).alive);
+
+          // Post-startup orphan cleanup stops the unrecorded orphan socket.
+          yield* manager.restoreKeptTerminals!;
+          yield* manager.reapOrphanKeepers!;
 
           yield* waitForSocketRemoved(orphanProc.keeperSocket);
           assert.isFalse((yield* adapter.keeper.probe(orphanProc.keeperSocket)).alive);
@@ -903,6 +952,8 @@ if (PTY_KEEPER_BIN !== undefined) {
               subprocessInspector: () =>
                 Effect.succeed({ hasRunningSubprocess: false, childCommand: null, processIds: [] }),
             }).pipe(Scope.provide(scope2));
+            yield* mgr2.restoreKeptTerminals!;
+            yield* mgr2.reapOrphanKeepers!;
 
             const exitedDeferred = yield* Deferred.make<{
               readonly history: string;

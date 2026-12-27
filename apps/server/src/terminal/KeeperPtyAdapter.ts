@@ -139,6 +139,7 @@ export interface TerminalKeeperController {
   }) => Effect.Effect<KeeperPtyProcess, PtyAdapter.PtySpawnError>;
   readonly probe: (socket: string) => Effect.Effect<TerminalKeeperProbeResult>;
   readonly stopSocket: (socket: string) => Effect.Effect<void>;
+  readonly isIssuedSocket?: (socket: string) => boolean;
 }
 
 export type KeeperPtyAdapterService = PtyAdapter.PtyAdapter["Service"] & {
@@ -429,9 +430,13 @@ class KeeperPtyProcessImpl implements KeeperPtyProcess {
 const connectKeeperPtySocket = (input: {
   readonly socketPath: string;
   readonly unit: string | undefined;
+  readonly onClose?: () => void;
 }): Promise<KeeperPtyProcess> =>
   new Promise((resolve, reject) => {
     const socket = NodeNet.createConnection(input.socketPath);
+    if (input.onClose !== undefined) {
+      socket.once("close", input.onClose);
+    }
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -653,6 +658,7 @@ export const makeKeeperPtyAdapter = (
   const socketDir =
     runtimeDir !== undefined && runtimeDir.length > 0 ? runtimeDir : NodeOS.tmpdir();
   const socketPrefix = `t3-term-keeper-${stateHash(options.stateDir)}-`;
+  const issuedSockets = new Set<string>();
 
   const attach: TerminalKeeperController["attach"] = Effect.fn("KeeperPtyAdapter.attach")(
     function* (input) {
@@ -710,6 +716,7 @@ export const makeKeeperPtyAdapter = (
         survivesRestart: true,
       });
 
+      issuedSockets.add(socketPath);
       yield* Effect.tryPromise({
         try: () =>
           startKeeperDaemon({
@@ -726,13 +733,17 @@ export const makeKeeperPtyAdapter = (
             shell: input.shell,
             cause,
           }),
-      });
+      }).pipe(
+        Effect.onError(() => Effect.sync(() => void issuedSockets.delete(socketPath))),
+        Effect.onInterrupt(() => Effect.sync(() => void issuedSockets.delete(socketPath))),
+      );
 
       return yield* Effect.tryPromise({
         try: () =>
           connectKeeperPtySocket({
             socketPath,
             unit: scoped.unit,
+            onClose: () => void issuedSockets.delete(socketPath),
           }),
         catch: (cause) =>
           new PtyAdapter.PtySpawnError({
@@ -741,8 +752,16 @@ export const makeKeeperPtyAdapter = (
             cause,
           }),
       }).pipe(
-        Effect.onError(() => stopSocket(socketPath)),
-        Effect.onInterrupt(() => stopSocket(socketPath)),
+        Effect.onError(() =>
+          Effect.sync(() => void issuedSockets.delete(socketPath)).pipe(
+            Effect.andThen(stopSocket(socketPath)),
+          ),
+        ),
+        Effect.onInterrupt(() =>
+          Effect.sync(() => void issuedSockets.delete(socketPath)).pipe(
+            Effect.andThen(stopSocket(socketPath)),
+          ),
+        ),
       );
     },
   );
@@ -757,6 +776,7 @@ export const makeKeeperPtyAdapter = (
       attach,
       probe,
       stopSocket,
+      isIssuedSocket: (socket) => issuedSockets.has(socket),
     },
   };
 };

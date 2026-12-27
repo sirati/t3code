@@ -335,6 +335,12 @@ export class TerminalManager extends Context.Service<
     readonly subscribeMetadata: (
       listener: (event: TerminalMetadataStreamEvent) => Effect.Effect<void>,
     ) => Effect.Effect<() => void>;
+
+    /** Reattaches surviving keeper-backed PTY terminals after startup has validated runtime state. */
+    readonly restoreKeptTerminals?: Effect.Effect<void>;
+
+    /** Removes consumed/stale kept-terminal records and stops unrecorded orphan terminal keepers after startup completes. */
+    readonly reapOrphanKeepers?: Effect.Effect<void>;
   }
 >()("t3/terminal/Manager/TerminalManager") {}
 
@@ -4083,6 +4089,14 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return { snapshotSucceeded, queryElapsedMs };
   });
 
+  let shuttingDown = false;
+  let keptRestoreAttempted = false;
+  const keptRestoreLock = yield* Semaphore.make(1);
+  const startupRecordFilesBySessionKey = new Map<string, Set<string>>();
+  const consumedStartupRecordFiles = new Set<string>();
+  const staleStartupRecordFiles = new Set<string>();
+  const staleStartupSockets = new Set<string>();
+
   const detachAndPersistSession = Effect.fn("terminal.detachAndPersistSession")(function* (
     session: TerminalSessionState,
     keeperProcess: KeeperPtyProcess,
@@ -4168,6 +4182,19 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         mode: 0o600,
       });
       yield* fileSystem.rename(tempPath, targetPath);
+      const priorFiles = startupRecordFilesBySessionKey.get(sessionKey);
+      if (priorFiles !== undefined) {
+        for (const priorPath of priorFiles) {
+          if (priorPath === targetPath) continue;
+          yield* fileSystem
+            .remove(priorPath, { force: true })
+            .pipe(Effect.orElseSucceed(() => undefined));
+          priorFiles.delete(priorPath);
+        }
+        if (priorFiles.size === 0) {
+          startupRecordFilesBySessionKey.delete(sessionKey);
+        }
+      }
       return true;
     }).pipe(
       Effect.catch((error) =>
@@ -4187,177 +4214,255 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return true;
   });
 
-  const restoreKeptTerminals = Effect.fn("terminal.restoreKeptTerminals")(function* (
-    activeKeeper: TerminalKeeperController,
-  ) {
-    yield* fileSystem
-      .makeDirectory(activeKeeper.recordsDir, { recursive: true, mode: 0o700 })
-      .pipe(Effect.orElseSucceed(() => undefined));
-    yield* fileSystem
-      .chmod(activeKeeper.recordsDir, 0o700)
-      .pipe(Effect.orElseSucceed(() => undefined));
+  const restoreKeptTerminals = Effect.gen(function* () {
+    if (keeper === undefined || shuttingDown) return;
+    const activeKeeper = keeper;
+    yield* keptRestoreLock.withPermits(1)(
+      Effect.gen(function* () {
+        if (keptRestoreAttempted || shuttingDown) return;
+        keptRestoreAttempted = true;
+        yield* fileSystem
+          .makeDirectory(activeKeeper.recordsDir, { recursive: true, mode: 0o700 })
+          .pipe(Effect.orElseSucceed(() => undefined));
+        yield* fileSystem
+          .chmod(activeKeeper.recordsDir, 0o700)
+          .pipe(Effect.orElseSucceed(() => undefined));
 
-    const recordFiles = yield* fileSystem
-      .readDirectory(activeKeeper.recordsDir)
-      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+        const recordFiles = yield* fileSystem
+          .readDirectory(activeKeeper.recordsDir)
+          .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
 
-    const recordedSockets = new Set<string>();
-    const records: Array<KeptTerminalRecord> = [];
+        const records: Array<{ readonly filePath: string; readonly record: KeptTerminalRecord }> =
+          [];
 
-    for (const name of recordFiles) {
-      if (!name.endsWith(".json")) continue;
-      const filePath = path.join(activeKeeper.recordsDir, name);
-      const raw = yield* fileSystem
-        .readFileString(filePath)
-        .pipe(Effect.orElseSucceed(() => undefined));
+        // Read kept-terminal records without deleting them; record unlinking and orphan socket
+        // reaping happen only in reapOrphanKeepers after startup completes.
+        for (const name of recordFiles) {
+          if (!name.endsWith(".json")) continue;
+          const filePath = path.join(activeKeeper.recordsDir, name);
+          const raw = yield* fileSystem
+            .readFileString(filePath)
+            .pipe(Effect.orElseSucceed(() => undefined));
+          if (raw === undefined) {
+            staleStartupRecordFiles.add(filePath);
+            continue;
+          }
+          const decoded = Option.getOrUndefined(decodeKeptTerminalRecord(raw));
+          if (decoded === undefined) {
+            staleStartupRecordFiles.add(filePath);
+            continue;
+          }
+          records.push({ filePath, record: decoded });
+        }
+
+        const reattachRecord = Effect.fn("terminal.reattachKeptTerminal")(function* ({
+          filePath,
+          record,
+        }: {
+          readonly filePath: string;
+          readonly record: KeptTerminalRecord;
+        }) {
+          if (shuttingDown) return;
+          const probe = yield* activeKeeper.probe(record.socket);
+          if (!probe.alive) {
+            staleStartupRecordFiles.add(filePath);
+            staleStartupSockets.add(record.socket);
+            return;
+          }
+
+          const attached = yield* activeKeeper
+            .attach({
+              socket: record.socket,
+              unit: record.unit ?? undefined,
+            })
+            .pipe(
+              Effect.asSome,
+              Effect.catch((error) =>
+                Effect.logWarning("failed to reattach kept terminal", {
+                  threadId: record.threadId,
+                  terminalId: record.terminalId,
+                  error,
+                }).pipe(Effect.as(Option.none<KeeperPtyProcess>())),
+              ),
+            );
+          if (Option.isNone(attached)) {
+            staleStartupRecordFiles.add(filePath);
+            return;
+          }
+
+          const ptyProcess = attached.value;
+          const processPid = ptyProcess.pid;
+          const inherited = yield* readHistory(record.threadId, record.terminalId).pipe(
+            Effect.orElseSucceed(
+              () => new BoundedTerminalHistory(historyLineLimit, "", historyByteLimit),
+            ),
+          );
+          const history = new BoundedTerminalHistory(
+            historyLineLimit,
+            inherited.value(),
+            historyByteLimit,
+          );
+          const sessionKey = toSessionKey(record.threadId, record.terminalId);
+          const session: TerminalSessionState = {
+            threadId: record.threadId,
+            terminalId: record.terminalId,
+            cwd: record.cwd,
+            worktreePath: record.worktreePath,
+            status: "running",
+            pid: processPid,
+            history,
+            sessionGeneration: record.sessionGeneration,
+            outputDeltas: [],
+            outputDeltaHead: 0,
+            outputDeltaBytes: 0,
+            outputDeltaBaseSequence: record.eventSequence,
+            outputDeltaEvictedThroughSequence: record.eventSequence,
+            outputDeltaBasePending: record.outputDeltaBasePending,
+            outputDeltaTrailingHighSurrogate: false,
+            pendingHistoryControlSequence: "",
+            omittedQueries: [],
+            pendingProcessEvents: [],
+            pendingProcessEventIndex: 0,
+            processEventDrainRunning: false,
+            exitCode: null,
+            exitSignal: null,
+            createdAt: record.createdAt,
+            updatedAt: record.updatedAt,
+            eventSequence: record.eventSequence,
+            inputCount: 0,
+            cols: record.cols,
+            rows: record.rows,
+            process: ptyProcess,
+            shell: record.shell,
+            shellArgs: [...record.args],
+            unsubscribeData: null,
+            unsubscribeExit: null,
+            hasRunningSubprocess: record.hasRunningSubprocess ?? false,
+            childCommandLabel: record.childCommandLabel ?? null,
+            runtimeEnv: null,
+            runtimeUnsetEnv: [],
+            restoredRuntimeEnvHash: record.runtimeEnvHash,
+            stopOnSettle: record.stopOnSettle,
+            startupError: null,
+          };
+
+          let eventsActivated = false;
+          yield* modifyManagerState((state) => {
+            const sessions = new Map(state.sessions);
+            sessions.set(sessionKey, session);
+            closedSessionKeys.delete(sessionKey);
+            liveHistories.set(session.history, Deferred.makeUnsafe<void>());
+            session.unsubscribeData = ptyProcess.onData((data) => {
+              if (!enqueueProcessEvent(session, processPid, { type: "output", data })) {
+                return;
+              }
+              if (eventsActivated) runFork(drainProcessEvents(session, processPid));
+            });
+            session.unsubscribeExit = ptyProcess.onExit((event) => {
+              if (!enqueueProcessEvent(session, processPid, { type: "exit", event })) {
+                return;
+              }
+              if (eventsActivated) runFork(drainProcessEvents(session, processPid));
+            });
+            return [undefined, { ...state, sessions }] as const;
+          });
+
+          consumedStartupRecordFiles.add(filePath);
+          let sessionFiles = startupRecordFilesBySessionKey.get(sessionKey);
+          if (sessionFiles === undefined) {
+            sessionFiles = new Set();
+            startupRecordFilesBySessionKey.set(sessionKey, sessionFiles);
+          }
+          sessionFiles.add(filePath);
+
+          eventsActivated = true;
+          sessionStarted.openUnsafe();
+          if (session.processEventDrainRunning) {
+            yield* drainProcessEvents(session, processPid);
+          }
+        });
+
+        yield* Effect.forEach(records, reattachRecord, { concurrency: 8, discard: true });
+      }),
+    );
+  }).pipe(Effect.withSpan("terminal.restoreKeptTerminals"));
+
+  const reapOrphanKeepers = Effect.gen(function* () {
+    if (keeper === undefined || shuttingDown) return;
+    const activeKeeper = keeper;
+    for (const filePath of [...consumedStartupRecordFiles, ...staleStartupRecordFiles]) {
+      if (shuttingDown) return;
       yield* fileSystem
         .remove(filePath, { force: true })
         .pipe(Effect.orElseSucceed(() => undefined));
+      consumedStartupRecordFiles.delete(filePath);
+      staleStartupRecordFiles.delete(filePath);
+    }
+    for (const staleSocket of staleStartupSockets) {
+      if (shuttingDown) return;
+      yield* fileSystem
+        .remove(staleSocket, { force: true })
+        .pipe(Effect.orElseSucceed(() => undefined));
+      staleStartupSockets.delete(staleSocket);
+    }
+    if (shuttingDown) return;
+
+    const state = yield* readManagerState;
+    const protectedSockets = new Set<string>();
+    for (const session of state.sessions.values()) {
+      if (session.process !== null && isKeeperPtyProcess(session.process)) {
+        protectedSockets.add(session.process.keeperSocket);
+      }
+    }
+    const remainingRecords = yield* fileSystem
+      .readDirectory(activeKeeper.recordsDir)
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+    for (const name of remainingRecords) {
+      if (!name.endsWith(".json")) continue;
+      const raw = yield* fileSystem
+        .readFileString(path.join(activeKeeper.recordsDir, name))
+        .pipe(Effect.orElseSucceed(() => undefined));
       if (raw === undefined) continue;
       const decoded = Option.getOrUndefined(decodeKeptTerminalRecord(raw));
-      if (decoded === undefined) continue;
-      recordedSockets.add(decoded.socket);
-      records.push(decoded);
+      if (decoded !== undefined) {
+        protectedSockets.add(decoded.socket);
+      }
     }
-
-    const reattachRecord = Effect.fn("terminal.reattachKeptTerminal")(function* (
-      record: KeptTerminalRecord,
-    ) {
-      const probe = yield* activeKeeper.probe(record.socket);
-      if (!probe.alive) {
-        yield* fileSystem
-          .remove(record.socket, { force: true })
-          .pipe(Effect.orElseSucceed(() => undefined));
-        return;
-      }
-
-      const attached = yield* activeKeeper
-        .attach({
-          socket: record.socket,
-          unit: record.unit ?? undefined,
-        })
-        .pipe(
-          Effect.asSome,
-          Effect.catch((error) =>
-            Effect.logWarning("failed to reattach kept terminal", {
-              threadId: record.threadId,
-              terminalId: record.terminalId,
-              error,
-            }).pipe(Effect.as(Option.none<KeeperPtyProcess>())),
-          ),
-        );
-      if (Option.isNone(attached)) {
-        yield* activeKeeper.stopSocket(record.socket);
-        return;
-      }
-
-      const ptyProcess = attached.value;
-      const processPid = ptyProcess.pid;
-      const inherited = yield* readHistory(record.threadId, record.terminalId).pipe(
-        Effect.orElseSucceed(
-          () => new BoundedTerminalHistory(historyLineLimit, "", historyByteLimit),
-        ),
-      );
-      const history = new BoundedTerminalHistory(
-        historyLineLimit,
-        inherited.value(),
-        historyByteLimit,
-      );
-      const sessionKey = toSessionKey(record.threadId, record.terminalId);
-      const session: TerminalSessionState = {
-        threadId: record.threadId,
-        terminalId: record.terminalId,
-        cwd: record.cwd,
-        worktreePath: record.worktreePath,
-        status: "running",
-        pid: processPid,
-        history,
-        sessionGeneration: record.sessionGeneration,
-        outputDeltas: [],
-        outputDeltaHead: 0,
-        outputDeltaBytes: 0,
-        outputDeltaBaseSequence: record.eventSequence,
-        outputDeltaEvictedThroughSequence: record.eventSequence,
-        outputDeltaBasePending: record.outputDeltaBasePending,
-        outputDeltaTrailingHighSurrogate: false,
-        pendingHistoryControlSequence: "",
-        omittedQueries: [],
-        pendingProcessEvents: [],
-        pendingProcessEventIndex: 0,
-        processEventDrainRunning: false,
-        exitCode: null,
-        exitSignal: null,
-        createdAt: record.createdAt,
-        updatedAt: record.updatedAt,
-        eventSequence: record.eventSequence,
-        inputCount: 0,
-        cols: record.cols,
-        rows: record.rows,
-        process: ptyProcess,
-        shell: record.shell,
-        shellArgs: [...record.args],
-        unsubscribeData: null,
-        unsubscribeExit: null,
-        hasRunningSubprocess: record.hasRunningSubprocess ?? false,
-        childCommandLabel: record.childCommandLabel ?? null,
-        runtimeEnv: null,
-        runtimeUnsetEnv: [],
-        restoredRuntimeEnvHash: record.runtimeEnvHash,
-        stopOnSettle: record.stopOnSettle,
-        startupError: null,
-      };
-
-      let eventsActivated = false;
-      yield* modifyManagerState((state) => {
-        const sessions = new Map(state.sessions);
-        sessions.set(sessionKey, session);
-        closedSessionKeys.delete(sessionKey);
-        liveHistories.set(session.history, Deferred.makeUnsafe<void>());
-        session.unsubscribeData = ptyProcess.onData((data) => {
-          if (!enqueueProcessEvent(session, processPid, { type: "output", data })) {
-            return;
-          }
-          if (eventsActivated) runFork(drainProcessEvents(session, processPid));
-        });
-        session.unsubscribeExit = ptyProcess.onExit((event) => {
-          if (!enqueueProcessEvent(session, processPid, { type: "exit", event })) {
-            return;
-          }
-          if (eventsActivated) runFork(drainProcessEvents(session, processPid));
-        });
-        return [undefined, { ...state, sessions }] as const;
-      });
-
-      eventsActivated = true;
-      sessionStarted.openUnsafe();
-      if (session.processEventDrainRunning) {
-        yield* drainProcessEvents(session, processPid);
-      }
-    });
-
-    yield* Effect.forEach(records, reattachRecord, { concurrency: 8, discard: true });
 
     const socketEntries = yield* fileSystem
       .readDirectory(activeKeeper.socketDir)
       .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
     const orphanSockets = socketEntries
-      .filter(
-        (name) =>
-          name.startsWith(activeKeeper.socketPrefix) &&
-          name.endsWith(".sock") &&
-          !recordedSockets.has(path.join(activeKeeper.socketDir, name)),
-      )
+      .filter((name) => {
+        if (!name.startsWith(activeKeeper.socketPrefix) || !name.endsWith(".sock")) {
+          return false;
+        }
+        const socket = path.join(activeKeeper.socketDir, name);
+        return !protectedSockets.has(socket) && !activeKeeper.isIssuedSocket?.(socket);
+      })
       .map((name) => path.join(activeKeeper.socketDir, name));
 
-    yield* Effect.forEach(orphanSockets, (socket) => activeKeeper.stopSocket(socket), {
-      concurrency: 8,
-      discard: true,
-    });
-  });
-
-  if (keeper !== undefined) {
-    yield* restoreKeptTerminals(keeper);
-  }
+    yield* Effect.forEach(
+      orphanSockets,
+      (socket) =>
+        Effect.gen(function* () {
+          if (shuttingDown) return;
+          const current = yield* readManagerState;
+          for (const session of current.sessions.values()) {
+            if (
+              session.process !== null &&
+              isKeeperPtyProcess(session.process) &&
+              session.process.keeperSocket === socket
+            ) {
+              return;
+            }
+          }
+          if (activeKeeper.isIssuedSocket?.(socket)) return;
+          yield* activeKeeper.stopSocket(socket);
+        }),
+      { concurrency: 8, discard: true },
+    );
+  }).pipe(Effect.withSpan("terminal.reapOrphanKeepers"));
 
   let subprocessSnapshotFailureCount = 0;
   yield* Effect.forever(
@@ -4384,6 +4489,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
+      shuttingDown = true;
       const [sessions, pendingKills] = yield* modifyManagerState(
         (state) =>
           [
@@ -5550,6 +5656,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     subscribe,
     listMetadata,
     subscribeMetadata,
+    restoreKeptTerminals,
+    reapOrphanKeepers,
   });
 });
 

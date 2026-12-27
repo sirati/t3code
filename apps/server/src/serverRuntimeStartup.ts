@@ -30,6 +30,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
+import * as AsyncInboxService from "./agentCity/AsyncInboxService.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
@@ -62,6 +63,7 @@ import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { getServerOwners } from "./telemetry/Identify.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as TerminalManager from "./terminal/Manager.ts";
 import { headlessServeOutput, resolveLocalOrigin } from "./startupAccess.ts";
 
 export class ServerRuntimeStartupError extends Schema.TaggedError<ServerRuntimeStartupError>()(
@@ -524,6 +526,12 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
   );
   const mcpGateway = Option.getOrUndefined(yield* Effect.serviceOption(McpGateway.McpGateway));
+  const terminalManager = Option.getOrUndefined(
+    yield* Effect.serviceOption(TerminalManager.TerminalManager),
+  );
+  const asyncInbox = Option.getOrUndefined(
+    yield* Effect.serviceOption(AsyncInboxService.AsyncInboxService),
+  );
   const projectionStore = Option.getOrUndefined(
     yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
   );
@@ -533,6 +541,8 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const httpListening = yield* Deferred.make<void>();
   const effectWorkerFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
   const reattachKeptFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
+  const handoverCleanupFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
+  let mcpGatewayHydrated = false;
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
@@ -548,10 +558,17 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       if (reattachFiber !== null) {
         yield* Fiber.interrupt(reattachFiber).pipe(Effect.ignore);
       }
+      const cleanupFiber = yield* Ref.getAndSet(handoverCleanupFiber, null);
+      if (cleanupFiber !== null) {
+        yield* Fiber.interrupt(cleanupFiber).pipe(Effect.ignore);
+      }
       // Before anything stops or interrupts turns: busy and live idle sessions keep running in their keepers.
       if (sessionKeeper !== undefined) {
         const keptThreads = yield* sessionKeeper.detachBusy;
-        if (mcpGateway?.detachForReload !== undefined) {
+        if (
+          mcpGateway?.detachForReload !== undefined &&
+          (mcpGatewayHydrated || mcpGateway.hasPendingKept?.() !== true)
+        ) {
           const keptMcpThreads = new Set<ThreadId>([
             ...keptThreads,
             ...(sessionKeeper.keptMcpThreadIds?.() ?? []),
@@ -624,29 +641,6 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         ),
       ),
     );
-
-    if (mcpGateway?.hydrateKept !== undefined && mcpGateway.hasPendingKept?.() === true) {
-      yield* runStartupPhase(
-        "mcp-gateway.hydrate-kept",
-        Effect.gen(function* () {
-          const currentSettings = yield* serverSettings.getSettings;
-          yield* mcpGateway.hydrateKept!({
-            settings: currentSettings,
-            getThreadShell: (threadId) =>
-              projectionStore !== undefined
-                ? projectionStore.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null))
-                : Effect.succeed(null),
-            env: hostEnv,
-          });
-        }).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Failed to hydrate kept MCP gateway bindings", {
-              cause: Cause.pretty(cause),
-            }),
-          ),
-        ),
-      );
-    }
 
     const welcomeBase = yield* resolveWelcomeBase;
     const environment = yield* serverEnvironment.getDescriptor;
@@ -792,12 +786,20 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
 
     const scheduleKeptSessionReattach = Effect.gen(function* () {
       if (sessionKeeper === undefined) return;
+      const reapOrphans = (sessionKeeper.reapOrphanKeepers ?? Effect.void).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to reap orphan session keepers after startup", {
+            cause: Cause.pretty(cause),
+          }),
+        ),
+      );
       const reattach = providerTurnStart?.reattachKept;
       if (reattach === undefined) {
         const fiber = yield* runStartupPhase(
           "orchestration-v2.kept-sessions.resume",
           sessionKeeper.resumeKept.pipe(
             Effect.andThen(Effect.sync(() => sessionKeeper.clearStartupKept?.())),
+            Effect.andThen(reapOrphans),
             Effect.onInterrupt(() =>
               Effect.sync(() => sessionKeeper.releasePendingReattachWaiters?.()),
             ),
@@ -813,6 +815,13 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       const keptSessions = sessionKeeper.takePendingResumeSessions?.() ?? [];
       if (keptSessions.length === 0) {
         sessionKeeper.clearStartupKept?.();
+        if (sessionKeeper.reapOrphanKeepers !== undefined) {
+          const fiber = yield* runStartupPhase(
+            "orchestration-v2.kept-sessions.reap-orphans",
+            reapOrphans.pipe(Effect.ensuring(Ref.set(reattachKeptFiber, null))),
+          ).pipe(forkParkedFiber);
+          yield* Ref.set(reattachKeptFiber, fiber);
+        }
         return;
       }
       const fiber = yield* runStartupPhase(
@@ -823,6 +832,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           { concurrency: 8, discard: true },
         ).pipe(
           Effect.andThen(Effect.sync(() => sessionKeeper.clearStartupKept?.())),
+          Effect.andThen(reapOrphans),
           Effect.onInterrupt(() =>
             Effect.sync(() => sessionKeeper.releasePendingReattachWaiters?.()),
           ),
@@ -959,6 +969,43 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
 
     const updateOutcome = yield* launcher.prepareTrial({ baseDir: serverConfig.baseDir });
 
+    if (mcpGateway?.hydrateKept !== undefined && mcpGateway.hasPendingKept?.() === true) {
+      yield* runStartupPhase(
+        "mcp-gateway.hydrate-kept",
+        Effect.gen(function* () {
+          const currentSettings = yield* serverSettings.getSettings;
+          yield* mcpGateway.hydrateKept!({
+            settings: currentSettings,
+            getThreadShell: (threadId) =>
+              projectionStore !== undefined
+                ? projectionStore.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null))
+                : Effect.succeed(null),
+            env: hostEnv,
+          });
+          mcpGatewayHydrated = true;
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to hydrate kept MCP gateway bindings", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        ),
+      );
+    }
+
+    if (terminalManager?.restoreKeptTerminals !== undefined) {
+      yield* runStartupPhase(
+        "terminals.restore-kept",
+        terminalManager.restoreKeptTerminals.pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to restore kept PTY terminals", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        ),
+      );
+    }
+
     yield* Effect.logDebug("startup phase: publishing welcome event", {
       environmentId: environment.environmentId,
       cwd: welcomeBase.cwd,
@@ -996,6 +1043,38 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       }),
     );
     yield* Effect.logDebug("startup phase: complete");
+    const postStartupCleanup = Effect.all(
+      [
+        (mcpGateway?.reapOrphanKeepers ?? Effect.void).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to reap orphan MCP stdio keepers after startup", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        ),
+        (terminalManager?.reapOrphanKeepers ?? Effect.void).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to reap orphan terminal keepers after startup", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        ),
+        (asyncInbox?.finalizeStartupKept ?? Effect.void).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to finalize async inbox startup state", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        ),
+      ],
+      { concurrency: "unbounded", discard: true },
+    );
+    const cleanupFiber = yield* Effect.forkScoped(
+      runStartupPhase("handover.finalize-and-reap", postStartupCleanup).pipe(
+        Effect.ensuring(Ref.set(handoverCleanupFiber, null)),
+      ),
+    );
+    yield* Ref.set(handoverCleanupFiber, cleanupFiber);
     yield* flushCompileCache;
   }).pipe(
     Effect.withSpan("server.startup", {

@@ -7,6 +7,8 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import * as DesktopLifecycle from "../../app/DesktopLifecycle.ts";
+import * as DesktopExternalUpdates from "../../updates/DesktopExternalUpdates.ts";
 import * as DesktopUpdates from "../../updates/DesktopUpdates.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
@@ -54,6 +56,27 @@ export const installUpdate = DesktopIpc.makeIpcMethod({
     if (expectedVersion === undefined) return yield* updates.install;
     const { accepted, completed, state } = yield* updates.installPrepared(expectedVersion);
     return { accepted, completed, state };
+  }),
+});
+
+export const applyExternalUpdate = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.UPDATE_APPLY_EXTERNAL_CHANNEL,
+  payload: Schema.Void,
+  result: DesktopUpdateActionResultSchema,
+  handler: Effect.fn("desktop.ipc.updates.applyExternal")(function* () {
+    const updates = yield* DesktopUpdates.DesktopUpdates;
+    const externalUpdates = yield* DesktopExternalUpdates.DesktopExternalUpdates;
+    const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
+    const lifecycleContext =
+      yield* Effect.context<DesktopLifecycle.DesktopLifecycleRuntimeServices>();
+    const result = yield* externalUpdates.apply((reason) =>
+      lifecycle.relaunch(reason).pipe(Effect.provideContext(lifecycleContext)),
+    );
+    return {
+      accepted: result.accepted,
+      completed: result.completed,
+      state: yield* updates.getState,
+    };
   }),
 });
 

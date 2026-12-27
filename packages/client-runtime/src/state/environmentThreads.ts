@@ -194,6 +194,14 @@ function snapshotToPersist(
   return { snapshotSequence, projection };
 }
 
+export type SaveLatestThreadPageOutcome =
+  | "saved"
+  | "already-fresh"
+  | "held"
+  | "missing"
+  | "unsupported"
+  | "unavailable";
+
 function shouldPersistThread(
   thread: OrchestrationV2ThreadProjection,
   history: ThreadHistoryMeta,
@@ -206,6 +214,26 @@ function shouldPersistThread(
   return !thread.runs.some(
     (run) => run.status === "preparing" || run.status === "starting" || run.status === "running",
   );
+}
+
+function shouldPersistBackgroundSnapshot(
+  thread: OrchestrationV2ThreadProjection,
+  history: ThreadHistoryMeta,
+): boolean {
+  if (history.expanded) {
+    return false;
+  }
+  if (hasMissingPendingQuestionCard(thread)) {
+    return false;
+  }
+  if (shouldPersistThread(thread, history)) {
+    return true;
+  }
+  // Explicit background fetches run once per freshness change (not per streaming delta).
+  // Persisting bounded snapshots for active runs (such as paused approval/question/secret
+  // requests or requeued working mailbox threads) lets opening paint immediately while
+  // catching up via `afterSequence`, matching what closing a running thread view persists.
+  return true;
 }
 
 // Only still-active local copies take the server's item: events applied meanwhile win,
@@ -326,23 +354,30 @@ export const saveLatestThreadPage = Effect.fn("EnvironmentThreads.saveLatestThre
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const session = yield* SubscriptionRef.get(supervisor.session);
   const prepared = yield* SubscriptionRef.get(supervisor.prepared);
-  if (Option.isNone(session) || Option.isNone(prepared)) return;
+  if (Option.isNone(session) || Option.isNone(prepared)) return "unavailable" as const;
   const config = yield* Effect.option(session.value.initialConfig);
+  if (Option.isNone(config)) return "unavailable" as const;
   // A server that does not page snapshots would answer with the whole thread.
-  if (!Option.exists(config, (value) => value.threadSnapshotPagination === true)) return;
+  if (config.value.threadSnapshotPagination !== true) return "unsupported" as const;
   const result = yield* services.snapshotLoader.load(
     prepared.value,
     threadId,
     services.historyGap ? { historyGap: true } : undefined,
   );
-  if (result._tag !== "present" || result.history === undefined) return;
+  if (result._tag === "missing") return "missing" as const;
+  if (result._tag === "unavailable") return "unavailable" as const;
+  if (result.history === undefined) return "unsupported" as const;
   const history = historyMetaFromSnapshot({ ...result.snapshot, ...result.history });
-  if (!shouldPersistThread(result.snapshot.projection, history)) return;
-  yield* services.cache.saveThreadIfNewer(
+  if (!shouldPersistBackgroundSnapshot(result.snapshot.projection, history)) {
+    return "unsupported" as const;
+  }
+  const saved = yield* services.cache.saveThreadIfNewer(
     supervisor.target.environmentId,
     snapshotToPersist(result.snapshot.snapshotSequence, result.snapshot.projection, history, true),
     unheld,
   );
+  if (saved) return "saved" as const;
+  return unheld() ? ("already-fresh" as const) : ("held" as const);
 });
 
 export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make")(function* (
@@ -1963,7 +1998,7 @@ export class EnvironmentThreads extends Context.Service<
      * its resume snapshot seeds the next open, not the saved copy, and that reader saves
      * without a sequence check when it leaves. Failures are logged.
      */
-    readonly saveLatestPage: (ref: ScopedThreadRef) => Effect.Effect<void>;
+    readonly saveLatestPage: (ref: ScopedThreadRef) => Effect.Effect<SaveLatestThreadPageOutcome>;
   }
 >()("@t3tools/client-runtime/state/environmentThreads") {}
 
@@ -2086,13 +2121,17 @@ const make = Effect.gen(function* () {
     }),
     saveLatestPage: Effect.fn("EnvironmentThreads.saveLatestPage")(function* (ref) {
       const key = threadKey(ref);
+      // Without the history controller a client cannot page past a saved bounded window.
+      if (Option.isNone(historyController)) return "unsupported" as const;
+      if (!SubscriptionRef.getUnsafe(registry.entries).has(ref.environmentId)) {
+        return "unavailable" as const;
+      }
       // A resume entry outlives its readers by the idle TTL, so it covers both.
+      if (activeResumes.get(ref.environmentId)?.has(key) === true) return "held" as const;
       const unheld = () =>
         activeResumes.get(ref.environmentId)?.has(key) !== true &&
         SubscriptionRef.getUnsafe(registry.entries).has(ref.environmentId);
-      // Without the history controller a client cannot page past a saved bounded window.
-      if (Option.isNone(historyController) || !unheld()) return;
-      yield* registry
+      return yield* registry
         .run(
           ref.environmentId,
           saveLatestThreadPage(ref.threadId, unheld, { cache, snapshotLoader, historyGap }),
@@ -2101,6 +2140,7 @@ const make = Effect.gen(function* () {
           Effect.catch((error) =>
             Effect.logWarning("Could not save the thread's latest page.").pipe(
               Effect.annotateLogs({ ...ref, ...safeErrorLogAttributes(error) }),
+              Effect.as("unavailable" as const),
             ),
           ),
         );

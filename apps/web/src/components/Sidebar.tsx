@@ -43,7 +43,14 @@ import {
   isThreadWorking,
 } from "@t3tools/client-runtime/state/thread-inbox";
 import {
+  createMailboxThreadPrefetcher,
+  mailboxPrefetchOutcomeFromSaveResult,
+  selectMailboxPrefetchTargets,
+  type MailboxThreadPrefetcher,
+} from "@t3tools/client-runtime/state/mailbox-prefetch";
+import {
   collectMailboxAdvanceCandidates,
+  collectMailboxQueueThreads,
   createMemoizedSettledThreadSorter,
   deriveThreadListShelves,
   isThreadHiddenInView,
@@ -135,6 +142,7 @@ import { type AnyRouter, type HistoryState, useMatches, useRouter } from "@tanst
 
 import {
   isAtomCommandInterrupted,
+  runAtomCommand,
   settlePromise,
   squashAtomCommandFailure,
   type AtomCommandResult,
@@ -2364,6 +2372,62 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     () => registerAdvanceToNextMailboxThread(planNextMailboxThreadStable),
     [planNextMailboxThreadStable],
   );
+
+  const mailboxPrefetchTargets = isMailboxViewMode
+    ? selectMailboxPrefetchTargets({
+        mailboxQueueThreads: collectMailboxQueueThreads({
+          pinnedThreads,
+          activeThreads,
+          now: snoozeNow,
+          deferrals: mailboxQueueDeferrals,
+          urgentThreads,
+          sentFromThreadKeys,
+        }),
+        mailboxSnoozedThreads,
+        currentThreadKey: routeRowThreadKey,
+      })
+    : [];
+  const mailboxPrefetcherRef = useRef<MailboxThreadPrefetcher | null>(null);
+  const previousConnectedEnvironmentIdsRef = useRef<ReadonlySet<EnvironmentId>>(new Set());
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- manages the background mailbox snapshot prefetcher lifecycle and disposes retry timers on unmount
+  useEffect(() => {
+    const prefetcher = createMailboxThreadPrefetcher({
+      isEnvironmentReady: (environmentId) => isWebEnvironmentConnectedForMailbox(environmentId),
+      prefetch: async (target) => {
+        const result = await runAtomCommand(
+          appAtomRegistry,
+          threadEnvironment.saveLatestPage,
+          { environmentId: target.ref.environmentId, input: { threadId: target.ref.threadId } },
+          { reportFailure: false },
+        );
+        if (result._tag !== "Success") {
+          return "retry";
+        }
+        return mailboxPrefetchOutcomeFromSaveResult(result.value);
+      },
+    });
+    mailboxPrefetcherRef.current = prefetcher;
+    return () => {
+      mailboxPrefetcherRef.current = null;
+      previousConnectedEnvironmentIdsRef.current = new Set();
+      prefetcher.dispose();
+    };
+  }, []);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retries skipped or backed-off mailbox prefetches when an environment connects or reconnects
+  useEffect(() => {
+    const nextConnected = new Set(connectedEnvironmentIds);
+    const previousConnected = previousConnectedEnvironmentIdsRef.current;
+    previousConnectedEnvironmentIdsRef.current = nextConnected;
+    for (const environmentId of nextConnected) {
+      if (!previousConnected.has(environmentId)) {
+        mailboxPrefetcherRef.current?.invalidateEnvironment(environmentId);
+      }
+    }
+  }, [connectedEnvironmentIds]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- feeds the latest ordered top-3 mailbox targets into the background prefetcher
+  useEffect(() => {
+    mailboxPrefetcherRef.current?.update(mailboxPrefetchTargets);
+  }, [mailboxPrefetchTargets]);
   const planParkNavigation = (
     threadRef: ScopedThreadRef,
     coParkingKeys?: ReadonlySet<string>,

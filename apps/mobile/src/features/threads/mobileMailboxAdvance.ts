@@ -1,4 +1,8 @@
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import {
+  selectMailboxPrefetchTargets,
+  type MailboxPrefetchTarget,
+} from "@t3tools/client-runtime/state/mailbox-prefetch";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   resolveEffectiveGroupMode,
@@ -40,7 +44,7 @@ export function resolveThreadViewProjectRefs(view: ThreadView): ReadonlyArray<{
   });
 }
 
-export interface PlanMobileMailboxAdvanceInput {
+export interface ResolveMobileMailboxQueueInput {
   readonly activeView: ThreadView;
   readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
@@ -54,21 +58,15 @@ export interface PlanMobileMailboxAdvanceInput {
   readonly sentFromThreadKeys: ReadonlySet<string>;
   readonly queuedThreadKeys: ReadonlySet<string>;
   readonly inboxReturnAt?: (thread: EnvironmentThreadShell) => number | undefined;
-  readonly threadRef: ScopedThreadRef;
-  readonly excludeKeys?: ReadonlySet<string> | undefined;
-  readonly onClearSearch?: (() => void) | undefined;
-  readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
 }
 
-/**
- * Plans a mailbox-mode advance against the unfiltered FIFO mailbox queue (ignoring any active
- * search query). Executing the returned callback closes/clears search first and then navigates
- * to the top remaining thread, or returns false at inbox zero.
- */
-export function planMobileMailboxAdvanceTarget(
-  input: PlanMobileMailboxAdvanceInput,
-): () => boolean {
-  if (input.activeView.mode !== "mailbox") return () => false;
+export function resolveMobileMailboxQueue(input: ResolveMobileMailboxQueueInput): {
+  readonly mailboxQueueThreads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly mailboxSnoozedThreads: ReadonlyArray<EnvironmentThreadShell>;
+} {
+  if (input.activeView.mode !== "mailbox") {
+    return { mailboxQueueThreads: [], mailboxSnoozedThreads: [] };
+  }
 
   const layout = buildThreadListItems({
     threads: input.threads.filter((thread) => thread.archivedAt === null),
@@ -96,10 +94,54 @@ export function planMobileMailboxAdvanceTarget(
     inboxReturnAt: input.inboxReturnAt,
   });
 
+  return {
+    mailboxQueueThreads: layout.mailboxQueueThreads ?? [],
+    mailboxSnoozedThreads: layout.mailboxSnoozedThreads ?? [],
+  };
+}
+
+export interface SelectMobileMailboxPrefetchTargetsInput extends ResolveMobileMailboxQueueInput {
+  readonly currentThreadKey: string | null;
+  readonly excludeKeys?: ReadonlySet<string> | undefined;
+  readonly count?: number | undefined;
+}
+
+export function selectMobileMailboxPrefetchTargets(
+  input: SelectMobileMailboxPrefetchTargetsInput,
+): ReadonlyArray<MailboxPrefetchTarget> {
+  if (input.activeView.mode !== "mailbox") return [];
+  const { mailboxQueueThreads, mailboxSnoozedThreads } = resolveMobileMailboxQueue(input);
+  return selectMailboxPrefetchTargets({
+    mailboxQueueThreads,
+    mailboxSnoozedThreads,
+    currentThreadKey: input.currentThreadKey,
+    excludeKeys: input.excludeKeys,
+    count: input.count,
+  });
+}
+
+export interface PlanMobileMailboxAdvanceInput extends ResolveMobileMailboxQueueInput {
+  readonly threadRef: ScopedThreadRef;
+  readonly excludeKeys?: ReadonlySet<string> | undefined;
+  readonly onClearSearch?: (() => void) | undefined;
+  readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
+}
+
+/**
+ * Plans a mailbox-mode advance against the unfiltered FIFO mailbox queue (ignoring any active
+ * search query). Executing the returned callback closes/clears search first and then navigates
+ * to the top remaining thread, or returns false at inbox zero.
+ */
+export function planMobileMailboxAdvanceTarget(
+  input: PlanMobileMailboxAdvanceInput,
+): () => boolean {
+  if (input.activeView.mode !== "mailbox") return () => false;
+
+  const { mailboxQueueThreads, mailboxSnoozedThreads } = resolveMobileMailboxQueue(input);
   const currentKey = scopedThreadKey(input.threadRef.environmentId, input.threadRef.threadId);
   const nextThread =
-    resolveNextMailboxThread(layout.mailboxQueueThreads ?? [], currentKey, input.excludeKeys) ??
-    resolveNextMailboxThread(layout.mailboxSnoozedThreads ?? [], currentKey, input.excludeKeys);
+    resolveNextMailboxThread(mailboxQueueThreads, currentKey, input.excludeKeys) ??
+    resolveNextMailboxThread(mailboxSnoozedThreads, currentKey, input.excludeKeys);
 
   return () => {
     input.onClearSearch?.();

@@ -2275,9 +2275,95 @@ describe("EnvironmentThreads", () => {
       const unpaged = yield* makeHarness({ httpSnapshot: latestPage, completionMarker: true });
       yield* awaitSubscriptionCount(unpaged, 1);
       const unpagedLoads = yield* Ref.get(unpaged.loaderCalls);
-      yield* unpaged.saveLatestThreadPage(() => true);
+      expect(yield* unpaged.saveLatestThreadPage(() => true)).toBe("unsupported");
       expect(yield* Ref.get(unpaged.loaderCalls)).toBe(unpagedLoads);
     }),
+  );
+
+  it.effect(
+    "persists active pending-request snapshots during background prefetch without opening live subscriptions, while skipping missing question cards",
+    () =>
+      Effect.gen(function* () {
+        const runningRun = {
+          id: RunId.make("run-paused"),
+          threadId: THREAD_ID,
+          ordinal: 1,
+          providerInstanceId: BASE_PROJECTION.thread.providerInstanceId,
+          modelSelection: BASE_PROJECTION.thread.modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message-paused"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "running" as const,
+          requestedAt: v2Now,
+          startedAt: v2Now,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        };
+        const pendingApproval = {
+          ...PENDING_QUESTION,
+          id: RuntimeRequestId.make("approval-1"),
+          kind: "command" as const,
+        };
+        const approvalPage: ThreadSnapshotLoadResult = {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 12,
+            projection: {
+              ...BASE_PROJECTION,
+              runs: [runningRun],
+              runtimeRequests: [pendingApproval],
+            },
+          },
+          history: { historyCursor: null, hasMoreHistory: false },
+        };
+        const questionWithCardPage: ThreadSnapshotLoadResult = {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 13,
+            projection: {
+              ...PROJECTION_WITH_QUESTION,
+              runs: [runningRun],
+            },
+          },
+          history: { historyCursor: null, hasMoreHistory: false },
+        };
+        const questionMissingCardPage: ThreadSnapshotLoadResult = {
+          _tag: "present",
+          snapshot: {
+            snapshotSequence: 14,
+            projection: {
+              ...PROJECTION_WITH_QUESTION,
+              runs: [runningRun],
+              turnItems: [],
+            },
+          },
+          history: { historyCursor: null, hasMoreHistory: false },
+        };
+        const harness = yield* makeHarness({
+          socketSnapshots: true,
+          httpSnapshots: [
+            approvalPage,
+            questionWithCardPage,
+            questionMissingCardPage,
+            { _tag: "unavailable" },
+          ],
+        });
+        yield* awaitSubscriptionCount(harness, 1);
+        const subscriptionsBefore = yield* SubscriptionRef.get(harness.subscriptionCount);
+
+        expect(yield* harness.saveLatestThreadPage(() => true)).toBe("saved");
+        expect(yield* harness.saveLatestThreadPage(() => true)).toBe("saved");
+        expect(yield* harness.saveLatestThreadPage(() => true)).toBe("unsupported");
+        expect(yield* harness.saveLatestThreadPage(() => true)).toBe("unavailable");
+
+        expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(subscriptionsBefore);
+        const saved = yield* Ref.get(harness.backgroundSaves);
+        expect(saved.map((entry) => entry.snapshotSequence)).toEqual([12, 13]);
+        expect(saved[0]?.projection.runtimeRequests[0]?.kind).toBe("command");
+        expect(saved[1]?.projection.runtimeRequests[0]?.kind).toBe("user_input");
+      }),
   );
 
   it.effect("falls back to the socket when the HTTP snapshot is only unavailable", () =>

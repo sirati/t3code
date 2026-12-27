@@ -771,6 +771,7 @@ it.live(
         if ((yield* HostProcess.Platform) === "win32") return;
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
         const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-shared-forget-" });
         const socket = path.join(root, "shared-codex.sock");
         yield* Effect.acquireRelease(
@@ -886,10 +887,22 @@ it.live(
           assert.isFalse(keeper.keptThreadIds().has(threadB));
           assert.isTrue(keeper.keptThreadIds().has(threadA));
           assert.isTrue(keeper.keptProviderSessionIds!().has(sharedSessionId));
+          assert.isAbove(
+            (yield* fs.readDirectory(path.join(config.stateDir, "kept-sessions"))).filter((f) =>
+              f.endsWith(".json"),
+            ).length,
+            0,
+          );
 
           keeper.forgetKeptThread!(threadA, sharedSessionId);
           assert.isFalse(keeper.keptThreadIds().has(threadA));
           assert.isFalse(keeper.keptProviderSessionIds!().has(sharedSessionId));
+          assert.lengthOf(
+            (yield* fs.readDirectory(path.join(config.stateDir, "kept-sessions"))).filter((f) =>
+              f.endsWith(".json"),
+            ),
+            0,
+          );
         }).pipe(
           Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
           Effect.provideService(HostProcess.Environment, env),
@@ -898,6 +911,194 @@ it.live(
     ).pipe(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-shared-forget-config-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.live(
+  "preserves kept-session records and never stops keeper sockets across repeated boot crashes before post-startup reap",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-boot-crash-" });
+        const stateHash = NodeCrypto.createHash("sha256")
+          .update(config.stateDir)
+          .digest("hex")
+          .slice(0, 12);
+        const socketPrefix = `t3-keeper-${stateHash}-`;
+        const liveSocket = path.join(root, `${socketPrefix}live0001-aaaa.sock`);
+        const orphanSocket = path.join(root, `${socketPrefix}orph0002-bbbb.sock`);
+        const deadSocket = path.join(root, `${socketPrefix}dead0003-cccc.sock`);
+        const stopLogPath = path.join(root, "stop-calls.log");
+        const fakeKeeperPath = path.join(root, "fake-keeper.sh");
+
+        yield* fs.writeFileString(
+          fakeKeeperPath,
+          `#!/bin/sh\nif [ "$1" = "stop" ]; then\n  printf '%s\\n' "$2" >> "${stopLogPath}"\nfi\nexit 0\n`,
+        );
+        yield* fs.chmod(fakeKeeperPath, 0o755);
+
+        const listenProbeServer = (sockPath: string) =>
+          Effect.acquireRelease(
+            Effect.promise(async () => {
+              const server = NodeNet.createServer((client) =>
+                client.once("data", () => client.end(Buffer.from([8, 0, 0, 0, 0]))),
+              );
+              await new Promise<void>((resolve, reject) => {
+                server.once("error", reject);
+                server.listen(sockPath, resolve);
+              });
+              return server;
+            }),
+            (server) =>
+              Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+          );
+
+        yield* listenProbeServer(liveSocket);
+        yield* listenProbeServer(orphanSocket);
+
+        const sessionId = ProviderSessionId.make("surviving-agent-session");
+        const threadId = ThreadId.make("thread-surviving-agent");
+        const providerThreadId = ProviderThreadId.make("pthread-surviving-agent");
+        const recordsDir = path.join(config.stateDir, "kept-sessions");
+        yield* fs.makeDirectory(recordsDir, { recursive: true });
+        const liveRecordPath = path.join(recordsDir, "live-session.json");
+        const deadRecordPath = path.join(recordsDir, "dead-session.json");
+        const corruptRecordPath = path.join(recordsDir, "corrupt-session.json");
+
+        yield* fs.writeFileString(
+          liveRecordPath,
+          JSON.stringify({
+            providerSessionId: sessionId,
+            driver: "antigravity",
+            threadId,
+            providerThreadId,
+            socket: liveSocket,
+            unit: "t3code-surviving.scope",
+            pending: [],
+            nativeTurnIds: ["turn-1"],
+            continueRun: true,
+          }),
+        );
+        yield* fs.writeFileString(
+          deadRecordPath,
+          JSON.stringify({
+            providerSessionId: ProviderSessionId.make("dead-agent-session"),
+            driver: "antigravity",
+            threadId: ThreadId.make("thread-dead-agent"),
+            providerThreadId: ProviderThreadId.make("pthread-dead-agent"),
+            socket: deadSocket,
+            unit: null,
+            pending: [],
+            nativeTurnIds: [],
+            continueRun: false,
+          }),
+        );
+        yield* fs.writeFileString(corruptRecordPath, "{not valid json");
+
+        const env = {
+          T3CODE_KEEP_SESSIONS: "1",
+          T3CODE_SESSION_KEEPER_PATH: fakeKeeperPath,
+          XDG_RUNTIME_DIR: root,
+        };
+        const readStopCalls = () =>
+          fs
+            .exists(stopLogPath)
+            .pipe(
+              Effect.flatMap((exists) =>
+                exists
+                  ? fs
+                      .readFileString(stopLogPath)
+                      .pipe(Effect.map((raw) => raw.split("\n").filter(Boolean)))
+                  : Effect.succeed([] as ReadonlyArray<string>),
+              ),
+            );
+
+        // Attempt #1 & Attempt #2: SessionKeeper boots, then startup fails BEFORE markSessionReattached / reapOrphanKeepers.
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          yield* Effect.gen(function* () {
+            const keeper = yield* SessionKeeper.SessionKeeper;
+            assert.isTrue(keeper.keptProviderSessionIds?.().has(sessionId));
+            assert.isTrue(keeper.keptThreadIds().has(threadId));
+          }).pipe(
+            Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+            Effect.provideService(HostProcess.Environment, env),
+          );
+
+          assert.isTrue(
+            yield* fs.exists(liveRecordPath),
+            `attempt ${attempt} must keep live record on disk`,
+          );
+          assert.isTrue(
+            yield* fs.exists(deadRecordPath),
+            `attempt ${attempt} must keep dead record untouched during make`,
+          );
+          assert.isTrue(
+            yield* fs.exists(corruptRecordPath),
+            `attempt ${attempt} must keep corrupt record untouched during make`,
+          );
+          assert.deepEqual(
+            yield* readStopCalls(),
+            [],
+            `attempt ${attempt} must never stop keeper sockets during make`,
+          );
+        }
+
+        // Attempt #3 (healthy boot): still sees live kept session, consumes its record on markSessionReattached,
+        // and reaps only stale/corrupt records and unrecorded orphan sockets when reapOrphanKeepers runs.
+        yield* Effect.gen(function* () {
+          const keeper = yield* SessionKeeper.SessionKeeper;
+          const pending = keeper.takePendingResumeSessions?.() ?? [];
+          assert.lengthOf(pending, 1);
+          assert.equal(pending[0]?.providerSessionId, sessionId);
+
+          const reattach = keeper.takeReattach(sessionId);
+          assert.isDefined(reattach);
+          assert.equal(reattach?.socket, liveSocket);
+          // Record remains on disk until markSessionReattached settles the session.
+          assert.isTrue(yield* fs.exists(liveRecordPath));
+
+          const unregister = keeper.register({
+            providerSessionId: sessionId,
+            driver: ProviderDriverKind.make("antigravity"),
+            pid: process.pid,
+            socket: liveSocket,
+            unit: "t3code-surviving.scope",
+            pending: undefined,
+            activity: () => undefined,
+            exited: new Promise<void>(() => {}),
+          });
+
+          // Simulate a concurrent fresh session socket allocated before reapOrphanKeepers runs.
+          const newlyAllocatedSocket = keeper.socketFor(ProviderSessionId.make("fresh-session"));
+          yield* fs.writeFileString(newlyAllocatedSocket, "");
+
+          keeper.markSessionReattached?.(sessionId, [threadId]);
+          assert.isFalse(yield* fs.exists(liveRecordPath));
+          // Stale/corrupt files and orphan sockets wait for post-startup reapOrphanKeepers.
+          assert.isTrue(yield* fs.exists(deadRecordPath));
+          assert.isTrue(yield* fs.exists(corruptRecordPath));
+          assert.deepEqual(yield* readStopCalls(), []);
+
+          yield* keeper.reapOrphanKeepers!;
+          assert.isFalse(yield* fs.exists(deadRecordPath));
+          assert.isFalse(yield* fs.exists(corruptRecordPath));
+          assert.deepEqual(yield* readStopCalls(), [orphanSocket]);
+          unregister();
+        }).pipe(
+          Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+          Effect.provideService(HostProcess.Environment, env),
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-boot-crash-config-" }).pipe(
           Layer.provideMerge(NodeServices.layer),
         ),
       ),

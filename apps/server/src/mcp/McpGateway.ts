@@ -106,11 +106,9 @@ function safeRemoveSync(filePath: string) {
   } catch {}
 }
 
-function readAndConsumeSync(filePath: string): string | undefined {
+function safeReadFileSync(filePath: string): string | undefined {
   try {
-    const raw = NodeFS.readFileSync(filePath, "utf8");
-    NodeFS.rmSync(filePath, { force: true });
-    return raw;
+    return NodeFS.readFileSync(filePath, "utf8");
   } catch {
     return undefined;
   }
@@ -239,6 +237,8 @@ export class McpGateway extends Context.Service<
     readonly hydrateKept?: (input: HydrateKeptMcpGatewayInput) => Effect.Effect<void>;
     /** Detaches keeper-backed stdio servers and persists non-secret gateway bindings for reload. */
     readonly detachForReload?: (keptThreadIds: ReadonlySet<ThreadId>) => Effect.Effect<void>;
+    /** Removes consumed startup gateway state and stops unrecorded orphan stdio keeper sockets after startup completes. */
+    readonly reapOrphanKeepers?: Effect.Effect<void>;
   }
 >()("t3/mcp/McpGateway") {}
 
@@ -285,16 +285,30 @@ const make = Effect.gen(function* () {
   const stdioSocketPrefix =
     stateDir === undefined ? undefined : `t3-mcp-stdio-${hashKey(stateDir)}-`;
 
+  const issuedStdioSockets = new Set<string>();
+  const hydratedStdioSockets = new Set<string>();
+  const staleStartupStdioEntries: Array<{
+    readonly socket: string | null;
+    readonly unit: string | null;
+  }> = [];
+  let hasStartupGatewayFile = false;
+  let detachedForReload = false;
+  let orphanReapCompleted = false;
+
   const stdioSocketFor =
     socketDir !== undefined && stdioSocketPrefix !== undefined
       ? (key: string) => {
           try {
             NodeFS.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
           } catch {}
-          return NodePath.join(
+          const sock = NodePath.join(
             socketDir,
             `${stdioSocketPrefix}${hashKey(key).slice(0, 8)}-${NodeCrypto.randomBytes(4).toString("hex")}.sock`,
           );
+          if (!orphanReapCompleted) {
+            issuedStdioSockets.add(sock);
+          }
+          return sock;
         }
       : undefined;
 
@@ -331,11 +345,12 @@ const make = Effect.gen(function* () {
     }
   });
 
-  // Load and consume any persisted gateway bindings from a prior smooth reload, then clean up orphan stdio sockets.
+  // Read persisted gateway bindings into memory without deleting mcp-gateway.json or stopping
+  // stdio keeper sockets. File removal and orphan reaping run only after startup succeeds.
   if (gatewayFile !== undefined && socketDir !== undefined && stdioSocketPrefix !== undefined) {
-    const referencedSockets = new Set<string>();
-    const raw = readAndConsumeSync(gatewayFile);
+    const raw = safeReadFileSync(gatewayFile);
     if (raw !== undefined) {
+      hasStartupGatewayFile = true;
       const decoded = Option.getOrUndefined(decodePersistedState(raw));
       if (decoded !== undefined) {
         for (const entry of decoded.bindings) {
@@ -344,11 +359,13 @@ const make = Effect.gen(function* () {
             if (stdioEntry.socket !== null) {
               const alive = yield* Effect.promise(() => isKeeperSocketAlive(stdioEntry.socket!));
               if (alive) {
-                referencedSockets.add(stdioEntry.socket);
                 liveStdio.push(stdioEntry);
                 continue;
               }
-              yield* stopPersistedStdio(stdioEntry);
+              staleStartupStdioEntries.push({
+                socket: stdioEntry.socket,
+                unit: stdioEntry.unit,
+              });
               if (stdioEntry.server.fromClaude || !stdioEntry.initialized) continue;
               liveStdio.push({ ...stdioEntry, socket: null, unit: null });
               continue;
@@ -362,15 +379,6 @@ const make = Effect.gen(function* () {
           }
         }
       }
-    }
-    for (const file of safeReaddirSync(socketDir)) {
-      if (!file.startsWith(stdioSocketPrefix) || !file.endsWith(".sock")) continue;
-      const sock = NodePath.join(socketDir, file);
-      if (referencedSockets.has(sock)) continue;
-      if (keeperPath !== undefined) {
-        yield* Effect.promise(() => stopKeeperSocket(keeperPath, sock));
-      }
-      safeUnlinkSync(sock);
     }
   }
 
@@ -432,9 +440,13 @@ const make = Effect.gen(function* () {
       for (const binding of [...active, ...kept]) {
         binding.stdio.closeWhere(() => true);
       }
-      for (const pending of pendingKeptBindings.values()) {
-        for (const stdioEntry of pending.stdio) {
-          yield* stopPersistedStdio(stdioEntry);
+      // Only stop unhydrated pending stdio keepers if reload handover ran; on a boot crash
+      // before startup completes, leave them alive for the next healthy server.
+      if (detachedForReload) {
+        for (const pending of pendingKeptBindings.values()) {
+          for (const stdioEntry of pending.stdio) {
+            yield* stopPersistedStdio(stdioEntry);
+          }
         }
       }
       pendingKeptBindings.clear();
@@ -792,6 +804,9 @@ const make = Effect.gen(function* () {
                 ...(attach === undefined ? {} : { attach }),
               },
             );
+            if (socket !== null) {
+              hydratedStdioSockets.add(socket);
+            }
             stdio.set(persistedRoute.id, restoredRoute);
           }
           if (routed.size === 0 && stdio.size === 0 && candidates.size === 0) continue;
@@ -817,6 +832,7 @@ const make = Effect.gen(function* () {
   const detachForReload = Effect.fn("McpGateway.detachForReload")(function* (
     keptThreadIds: ReadonlySet<ThreadId>,
   ) {
+    detachedForReload = true;
     const byCredential = new Map<string, ThreadBinding>();
     for (const binding of (yield* Ref.get(bindings)).values()) {
       byCredential.set(binding.credentialId, binding);
@@ -882,6 +898,7 @@ const make = Effect.gen(function* () {
       }
     }
     if (recordsDir !== undefined && gatewayFile !== undefined) {
+      hasStartupGatewayFile = false;
       if (persistedBindings.length === 0) {
         safeRemoveSync(gatewayFile);
       } else {
@@ -893,6 +910,47 @@ const make = Effect.gen(function* () {
       }
     }
   });
+
+  const reapOrphanKeepers = Effect.gen(function* () {
+    if (detachedForReload) return;
+    if (gatewayFile !== undefined && hasStartupGatewayFile && pendingKeptBindings.size === 0) {
+      hasStartupGatewayFile = false;
+      safeRemoveSync(gatewayFile);
+    }
+    while (staleStartupStdioEntries.length > 0) {
+      if (detachedForReload) return;
+      const stale = staleStartupStdioEntries.pop()!;
+      yield* stopPersistedStdio(stale);
+    }
+    if (socketDir === undefined || stdioSocketPrefix === undefined || detachedForReload) return;
+    const isProtectedSocket = (sock: string): boolean => {
+      if (
+        issuedStdioSockets.has(sock) ||
+        hydratedStdioSockets.has(sock) ||
+        preservedSockets.has(sock)
+      ) {
+        return true;
+      }
+      for (const pending of pendingKeptBindings.values()) {
+        for (const stdioEntry of pending.stdio) {
+          if (stdioEntry.socket === sock) return true;
+        }
+      }
+      return false;
+    };
+    for (const file of safeReaddirSync(socketDir)) {
+      if (detachedForReload) return;
+      if (!file.startsWith(stdioSocketPrefix) || !file.endsWith(".sock")) continue;
+      const sock = NodePath.join(socketDir, file);
+      if (isProtectedSocket(sock)) continue;
+      if (keeperPath !== undefined) {
+        yield* Effect.promise(() => stopKeeperSocket(keeperPath, sock));
+      }
+      safeUnlinkSync(sock);
+    }
+    orphanReapCompleted = true;
+    issuedStdioSockets.clear();
+  }).pipe(Effect.withSpan("McpGateway.reapOrphanKeepers"));
 
   return McpGateway.of({
     route,
@@ -948,6 +1006,7 @@ const make = Effect.gen(function* () {
     hasPendingKept: () => pendingKeptBindings.size > 0,
     hydrateKept,
     detachForReload,
+    reapOrphanKeepers,
   });
 });
 

@@ -76,11 +76,9 @@ const encodePersistedAsyncInbox = Schema.encodeSync(
   Schema.fromJsonString(PersistedAsyncInboxState),
 );
 
-function readAndConsumeAsyncInboxFile(filePath: string): string | undefined {
+function readAsyncInboxFile(filePath: string): string | undefined {
   try {
-    const raw = NodeFS.readFileSync(filePath, "utf8");
-    NodeFS.rmSync(filePath, { force: true });
-    return raw;
+    return NodeFS.readFileSync(filePath, "utf8");
   } catch {
     return undefined;
   }
@@ -462,6 +460,8 @@ export interface AsyncInboxServiceShape {
   readonly unregisterThread: (threadId: ThreadId) => Effect.Effect<void>;
   /** Persists active listener token hashes for smooth reload and signals active waiters with HTTP 503. */
   readonly prepareForReload?: Effect.Effect<void>;
+  /** Removes the consumed startup reload file once the server has completed startup. */
+  readonly finalizeStartupKept?: Effect.Effect<void>;
 }
 
 export class AsyncInboxService extends Context.Service<AsyncInboxService, AsyncInboxServiceShape>()(
@@ -566,6 +566,8 @@ const make = Effect.gen(function* () {
   let started = false;
   let reloading = false;
   let persistedForShutdown = false;
+  let hasStartupStateFile = false;
+  let startupRestoreCompleted = false;
 
   const notifyWaiterDrainedIfEmpty = () => {
     if (activeWaitersByListenerId.size > 0) return;
@@ -697,6 +699,7 @@ const make = Effect.gen(function* () {
     if (persistedForShutdown) return;
     persistedForShutdown = true;
     if (Option.isNone(serverConfigOpt)) return;
+    if (!startupRestoreCompleted) return;
     const active = Array.from(sessionsByListenerId.values())
       .filter((session) => !session.revoked)
       .map((session) => ({
@@ -709,6 +712,8 @@ const make = Effect.gen(function* () {
     const recordsDir = NodePath.join(serverConfigOpt.value.stateDir, "kept-sessions");
     const filePath = NodePath.join(recordsDir, ASYNC_INBOX_STATE_FILE);
     if (active.length === 0) {
+      // Never delete an unconsumed startup reload file on a crashed boot before startup completed.
+      if (hasStartupStateFile) return;
       try {
         NodeFS.rmSync(filePath, { force: true });
       } catch {}
@@ -721,8 +726,24 @@ const make = Effect.gen(function* () {
         mode: 0o600,
       });
       NodeFS.renameSync(tmpPath, filePath);
+      hasStartupStateFile = false;
     } catch {}
   };
+
+  const finalizeStartupKept: NonNullable<AsyncInboxServiceShape["finalizeStartupKept"]> =
+    Effect.sync(() => {
+      if (reloading || persistedForShutdown || !hasStartupStateFile) return;
+      if (Option.isNone(serverConfigOpt)) return;
+      hasStartupStateFile = false;
+      const filePath = NodePath.join(
+        serverConfigOpt.value.stateDir,
+        "kept-sessions",
+        ASYNC_INBOX_STATE_FILE,
+      );
+      try {
+        NodeFS.rmSync(filePath, { force: true });
+      } catch {}
+    });
 
   const prepareForReload: NonNullable<AsyncInboxServiceShape["prepareForReload"]> = Effect.gen(
     function* () {
@@ -753,9 +774,6 @@ const make = Effect.gen(function* () {
       );
     },
   ).pipe(Effect.withSpan("AsyncInboxService.prepareForReload"));
-
-  // Persist active listener metadata and wake any open HTTP long-poll waiters with retryable 503 on shutdown.
-  yield* Effect.addFinalizer(() => prepareForReload);
 
   const loadRunInspection = Effect.fn("AsyncInboxService.loadRunInspection")(function* (
     threadId: ThreadId,
@@ -807,15 +825,17 @@ const make = Effect.gen(function* () {
     };
   });
 
-  // Restore active listener token hashes saved by the previous server across a smooth reload.
+  // Restore active listener token hashes saved by the previous server across a smooth reload
+  // without deleting async-inbox.json until startup completes (finalizeStartupKept).
   if (Option.isSome(serverConfigOpt)) {
     const filePath = NodePath.join(
       serverConfigOpt.value.stateDir,
       "kept-sessions",
       ASYNC_INBOX_STATE_FILE,
     );
-    const raw = readAndConsumeAsyncInboxFile(filePath);
+    const raw = readAsyncInboxFile(filePath);
     if (raw !== undefined) {
+      hasStartupStateFile = true;
       const decoded = Option.getOrUndefined(decodePersistedAsyncInbox(raw));
       if (decoded !== undefined) {
         for (const entry of decoded.listeners) {
@@ -847,6 +867,10 @@ const make = Effect.gen(function* () {
       }
     }
   }
+  startupRestoreCompleted = true;
+
+  // Persist active listener metadata and wake any open HTTP long-poll waiters with retryable 503 on shutdown.
+  yield* Effect.addFinalizer(() => prepareForReload);
 
   const checkSessionAllowedForRoot = Effect.fn("AsyncInboxService.checkSessionAllowedForRoot")(
     function* (
@@ -1471,6 +1495,7 @@ const make = Effect.gen(function* () {
     handleWaitRequest,
     unregisterThread,
     prepareForReload,
+    finalizeStartupKept,
   });
 });
 

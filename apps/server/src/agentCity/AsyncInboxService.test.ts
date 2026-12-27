@@ -933,9 +933,29 @@ describe("AsyncInboxService", () => {
           expect(persistedRaw).toContain(minted!.listenerId);
           expect(persistedRaw).not.toContain(minted!.token);
 
-          // Server 2: restores active listener token hash, consumes the file, and accepts the pre-restart token.
+          // Simulate a crashed boot whose run inspection fails/sees no active runs before finalizeStartupKept.
+          const emptyHarness = makeHarness();
+          const crashedLayer = asyncInboxLayer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                NodeCrypto.layer,
+                Layer.succeed(
+                  ThreadManagement.ThreadManagementService,
+                  emptyHarness.threadManagement,
+                ),
+                Layer.succeed(ServerConfig.ServerConfig, config),
+              ),
+            ),
+          );
+          yield* Effect.scoped(Layer.build(crashedLayer));
+          expect(NodeFS.existsSync(persistedPath)).toBe(true);
+
+          // Server 2: restores active listener token hash without deleting the file during make,
+          // removes async-inbox.json only on finalizeStartupKept, and accepts the pre-restart token.
           const server2 = yield* Layer.build(layerWithConfig);
           const service2 = Context.get(server2, AsyncInboxService);
+          expect(NodeFS.existsSync(persistedPath)).toBe(true);
+          yield* service2.finalizeStartupKept!;
           expect(NodeFS.existsSync(persistedPath)).toBe(false);
 
           const waitAfterReload = yield* Effect.forkChild(

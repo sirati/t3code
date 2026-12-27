@@ -13,6 +13,7 @@ import {
   latestProviderTurnForAttempt,
   type CheckpointId,
   type MessageId,
+  type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
@@ -4393,24 +4394,38 @@ export const layer: Layer.Layer<
           consumer.continueRun === true ||
           consumer.runId !== undefined ||
           consumer.nativeTurnIds.length > 0);
-      // Adopt active runs first on shared sessions so idle consumers never block or starve them.
+      const hasPreservedSubagents = (consumer: SessionKeeper.KeptConsumer): boolean =>
+        (consumer.codexSubagents?.length ?? 0) > 0 || (consumer.claudeSubagents?.length ?? 0) > 0;
+      // Adopt active runs first on shared sessions, then idle consumers with preserved subagents,
+      // so truly idle consumers never block or starve active work.
       const consumers = [
         ...rawConsumers.filter(isActiveConsumer),
-        ...rawConsumers.filter((consumer) => !isActiveConsumer(consumer)),
+        ...rawConsumers.filter(
+          (consumer) => !isActiveConsumer(consumer) && hasPreservedSubagents(consumer),
+        ),
+        ...rawConsumers.filter(
+          (consumer) => !isActiveConsumer(consumer) && !hasPreservedSubagents(consumer),
+        ),
       ];
       const isMultiConsumer = consumers.length > 1;
       const consumerTimeout = options?.consumerTimeout ?? DEFAULT_REATTACH_CONSUMER_TIMEOUT;
       let sessionOpened = false;
       let sessionAttachLost = false;
 
-      const releaseOrphanConsumer = (providerThreadId: ProviderThreadId) =>
-        Effect.suspend(() => {
-          const orphan = sessionKeeper?.reattachedTurns(
-            keptSession.providerSessionId,
-            providerThreadId,
-          );
-          return orphan === undefined ? Effect.void : orphan.release;
-        });
+      const releaseOrphanConsumer = Effect.fnUntraced(function* (
+        providerThreadId: ProviderThreadId,
+      ) {
+        const orphan = sessionKeeper?.reattachedTurns(
+          keptSession.providerSessionId,
+          providerThreadId,
+        );
+        if (orphan !== undefined) yield* orphan.release;
+        const orphanIdle = sessionKeeper?.reattachedIdleConsumer?.(
+          keptSession.providerSessionId,
+          providerThreadId,
+        );
+        if (orphanIdle !== undefined) yield* orphanIdle.release;
+      });
 
       const openKeptSession = Effect.fnUntraced(function* (
         input: Parameters<typeof providerSessions.open>[0],
@@ -4487,6 +4502,7 @@ export const layer: Layer.Layer<
               return "legacy" as const;
             }
             const hasPendingBackgroundWork =
+              hasPreservedSubagents(consumer) ||
               (providerThread.pendingBackgroundTasks?.length ?? 0) > 0 ||
               providerThread.goal?.status === "active" ||
               (baseProjection.runtimeRequests ?? []).some(
@@ -4542,7 +4558,10 @@ export const layer: Layer.Layer<
                   importedNativeSession: false,
                 });
               }
-              sessionKeeper?.releaseIdleReattach?.(keptSession.providerSessionId);
+              sessionKeeper?.releaseIdleReattach?.(
+                keptSession.providerSessionId,
+                providerThread.id,
+              );
             }
             yield* recoverOrphanedIdleRun({
               threadId: consumer.threadId,
@@ -4692,17 +4711,37 @@ export const layer: Layer.Layer<
           ]);
           const openChildNodes: Array<OrchestrationV2ExecutionNode> = [];
           const openChildTurnItems: Array<OrchestrationV2TurnItem> = [];
+          const childThreadById = new Map<
+            ThreadId,
+            {
+              readonly thread: OrchestrationV2AppThread;
+              readonly providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>;
+              readonly nodes: ReadonlyArray<OrchestrationV2ExecutionNode>;
+            }
+          >();
           for (const childThreadId of childThreadIds) {
             const childRecords = yield* projectionStore
-              .getThreadRecords(childThreadId, ["nodes", "turnItems"], {
+              .getThreadRecords(childThreadId, ["nodes", "turnItems", "providerThreads"], {
                 turnItemStatuses: ["pending", "running", "waiting"],
               })
               .pipe(
                 Effect.catchTags({
                   ProjectionStoreThreadNotFoundError: () =>
-                    Effect.succeed({ nodes: [], turnItems: [] }),
+                    Effect.succeed({
+                      thread: undefined,
+                      nodes: [],
+                      turnItems: [],
+                      providerThreads: [],
+                    }),
                 }),
               );
+            if (childRecords.thread !== undefined) {
+              childThreadById.set(childThreadId, {
+                thread: childRecords.thread,
+                providerThreads: childRecords.providerThreads ?? [],
+                nodes: childRecords.nodes,
+              });
+            }
             for (const node of childRecords.nodes) {
               if (
                 (node.runId === null || node.runId === activeRun.id) &&
@@ -4767,6 +4806,37 @@ export const layer: Layer.Layer<
             worktreePath: projection.thread.worktreePath,
             inheritedBackgroundTurnItems,
           });
+          const openSubagentTurnItemBySubagentId = new Map(
+            openSubagentTurnItems.map((item) => [item.subagentId, item] as const),
+          );
+          const keptOpenSubagents =
+            consumer.codexSubagents === undefined && consumer.claudeSubagents === undefined
+              ? openSubagents.flatMap((subagent) => {
+                  if (subagent.origin !== "provider_native" || subagent.childThreadId === null) {
+                    return [];
+                  }
+                  const turnItem = openSubagentTurnItemBySubagentId.get(subagent.id);
+                  const child = childThreadById.get(subagent.childThreadId);
+                  if (turnItem === undefined || child === undefined) return [];
+                  const childProviderThread =
+                    subagent.providerThreadId === null
+                      ? null
+                      : (child.providerThreads.find(
+                          (candidate) => candidate.id === subagent.providerThreadId,
+                        ) ?? null);
+                  const childRootNodeId =
+                    child.nodes.find((node) => node.kind === "root_turn")?.id ?? null;
+                  return [
+                    {
+                      subagent,
+                      turnItem,
+                      childThread: child.thread,
+                      childProviderThread,
+                      childRootNodeId,
+                    },
+                  ];
+                })
+              : [];
           yield* runExecution.startRootRun({
             commandId: CommandId.make(`command:kept-handover:${activeRun.id}`),
             appThread: projection.thread,
@@ -4817,6 +4887,7 @@ export const layer: Layer.Layer<
               openRootToolCallIds,
               activeBackgroundTurnItemIds,
               rootSnapshotPendingWork: (providerThread.pendingBackgroundTasks?.length ?? 0) > 0,
+              ...(keptOpenSubagents.length === 0 ? {} : { keptOpenSubagents }),
             },
           });
           return "adopted" as const;
@@ -4864,7 +4935,7 @@ export const layer: Layer.Layer<
         options?.onConsumerSettled?.({ threadId: consumer.threadId, outcome });
       }
 
-      if (!keptSession.continueRun) {
+      if (!keptSession.continueRun || consumers.some((consumer) => !isActiveConsumer(consumer))) {
         sessionKeeper?.releaseIdleReattach?.(keptSession.providerSessionId);
       }
 

@@ -13,7 +13,9 @@ import * as NodePath from "node:path";
 
 import {
   NodeId,
+  OrchestrationV2AppThread,
   OrchestrationV2PendingBackgroundTask,
+  OrchestrationV2ProviderThread,
   OrchestrationV2Subagent,
   ProviderDriverKind,
   ProviderSessionId,
@@ -245,6 +247,70 @@ const KeptCodexTurnSnapshot = Schema.Struct({
 });
 export type KeptCodexTurnSnapshot = typeof KeptCodexTurnSnapshot.Type;
 
+const JsonOrchestrationV2ProviderThread = Schema.toCodecJson(OrchestrationV2ProviderThread);
+const JsonOrchestrationV2AppThread = Schema.toCodecJson(OrchestrationV2AppThread);
+const JsonOrchestrationV2Subagent = Schema.toCodecJson(OrchestrationV2Subagent);
+
+const KeptCodexParentTurnRef = Schema.Struct({
+  nativeTurnId: Schema.String,
+  providerTurnId: ProviderTurnId,
+  providerTurnOrdinal: Schema.Number,
+  rootNodeId: NodeId,
+  itemParentNodeId: NodeId,
+  runId: Schema.NullOr(RunId),
+  attemptId: RunAttemptId,
+});
+
+const KeptCodexSubagentActiveTurnSnapshot = Schema.Struct({
+  turn: KeptCodexTurnSnapshot,
+  providerTurnId: ProviderTurnId,
+  providerTurnOrdinal: Schema.Number,
+  providerNodeId: NodeId,
+  providerNodeStartedAt: Schema.NullOr(Schema.String),
+  startedAt: Schema.String,
+});
+
+const KeptCodexSubagentSnapshot = Schema.Struct({
+  nativeThreadId: Schema.String,
+  parentNativeThreadId: Schema.NullOr(Schema.String),
+  parentTurn: Schema.optionalKey(KeptCodexParentTurnRef),
+  providerThread: JsonOrchestrationV2ProviderThread,
+  childThread: JsonOrchestrationV2AppThread,
+  subagentNodeId: NodeId,
+  childRootNodeId: NodeId,
+  childThreadId: ThreadId,
+  nativeTurnIds: Schema.Array(Schema.String),
+  startedAt: Schema.String,
+  turnItemId: TurnItemId,
+  turnItemOrdinal: Schema.Number,
+  task: JsonOrchestrationV2Subagent,
+  activeTurn: Schema.optionalKey(KeptCodexSubagentActiveTurnSnapshot),
+});
+export type KeptCodexSubagentSnapshot = typeof KeptCodexSubagentSnapshot.Type;
+
+const KeptClaudeSubagentSnapshot = Schema.Struct({
+  taskId: Schema.String,
+  task: JsonOrchestrationV2Subagent,
+  nativeTaskType: Schema.optionalKey(Schema.String),
+  rootNodeId: NodeId,
+  childThreadId: ThreadId,
+  childThread: Schema.NullOr(JsonOrchestrationV2AppThread),
+  childRootNodeId: NodeId,
+  turnItemId: TurnItemId,
+  turnItemOrdinal: Schema.Number,
+  providerTurnId: ProviderTurnId,
+  runToolUseId: Schema.NullOr(Schema.String),
+  effort: Schema.optionalKey(Schema.String),
+  nextChildItemOrdinal: Schema.Number,
+  resultNativeItemId: Schema.String,
+  resultItemOrdinal: Schema.NullOr(Schema.Number),
+  lastAssistantText: Schema.NullOr(Schema.String),
+  lastAssistantMessageId: Schema.NullOr(Schema.String),
+  inActiveTurn: Schema.optionalKey(Schema.Boolean),
+  backgrounded: Schema.optionalKey(Schema.Boolean),
+});
+export type KeptClaudeSubagentSnapshot = typeof KeptClaudeSubagentSnapshot.Type;
+
 /** What a busy session needs to continue on the next server. */
 const KeptConsumer = Schema.Struct({
   threadId: ThreadId,
@@ -257,7 +323,9 @@ const KeptConsumer = Schema.Struct({
   continueRun: Schema.optionalKey(Schema.Boolean),
   acpTurn: Schema.optionalKey(KeptAcpTurnSnapshot),
   claudeTurn: Schema.optionalKey(KeptClaudeTurnSnapshot),
+  claudeSubagents: Schema.optionalKey(Schema.Array(KeptClaudeSubagentSnapshot)),
   codexTurn: Schema.optionalKey(KeptCodexTurnSnapshot),
+  codexSubagents: Schema.optionalKey(Schema.Array(KeptCodexSubagentSnapshot)),
 });
 export type KeptConsumer = typeof KeptConsumer.Type;
 
@@ -295,7 +363,7 @@ const KeptAcpSubagentSnapshot = Schema.Struct({
   childSessionId: Schema.NullOr(Schema.String),
   workerIds: Schema.optionalKey(Schema.Array(Schema.String)),
   assistantText: Schema.optionalKey(Schema.String),
-  task: OrchestrationV2Subagent,
+  task: JsonOrchestrationV2Subagent,
 });
 
 const KeptAcpClientTerminal = Schema.Struct({
@@ -385,7 +453,9 @@ export interface SessionActivity {
   readonly providerTurnOrdinal?: number;
   readonly acpTurn?: KeptAcpTurnSnapshot;
   readonly claudeTurn?: KeptClaudeTurnSnapshot;
+  readonly claudeSubagents?: ReadonlyArray<KeptClaudeSubagentSnapshot>;
   readonly codexTurn?: KeptCodexTurnSnapshot;
+  readonly codexSubagents?: ReadonlyArray<KeptCodexSubagentSnapshot>;
   readonly acpRunningBackgroundTaskIds?: ReadonlyArray<string>;
   readonly acpBackground?: KeptAcpBackgroundSnapshot;
   /** False when no active turn is in flight (e.g. idle or background work between turns). */
@@ -477,10 +547,23 @@ export interface SessionKeeperShape {
     },
   ) => Promise<void>;
   /** Releases held output for a session reattached between turns (no active turn). */
-  readonly releaseIdleReattach?: (providerSessionId: ProviderSessionId) =>
+  readonly releaseIdleReattach?: (
+    providerSessionId: ProviderSessionId,
+    providerThreadId?: ProviderThreadId,
+  ) =>
     | {
         readonly acpRunningBackgroundTaskIds?: ReadonlyArray<string>;
         readonly acpBackground?: KeptAcpBackgroundSnapshot;
+      }
+    | undefined;
+  /** Takes a reattached idle consumer with preserved subagents and its hold release, once. */
+  readonly reattachedIdleConsumer?: (
+    providerSessionId: ProviderSessionId,
+    providerThreadId?: ProviderThreadId,
+  ) =>
+    | {
+        readonly consumer: KeptConsumer;
+        readonly release: Effect.Effect<void>;
       }
     | undefined;
   /** Settles once a reattached session's continuation turn is attached; undefined otherwise. */
@@ -561,10 +644,17 @@ const keptSessionThreadIds = (session: Pick<KeptSession, "threadId" | "consumers
     ? session.consumers.map((consumer) => consumer.threadId)
     : [session.threadId];
 
+const hasPreservedSubagents = (consumer: KeptConsumer): boolean =>
+  (consumer.codexSubagents?.length ?? 0) > 0 || (consumer.claudeSubagents?.length ?? 0) > 0;
+
 const consumersFromActivity = (
   activity: SessionActivity,
 ): ReadonlyArray<KeptConsumer> | undefined => {
   if (activity.consumers !== undefined) return activity.consumers;
+  const hasClaudeSubagents =
+    activity.claudeSubagents !== undefined && activity.claudeSubagents.length > 0;
+  const hasCodexSubagents =
+    activity.codexSubagents !== undefined && activity.codexSubagents.length > 0;
   if (
     activity.runId === undefined &&
     activity.attemptId === undefined &&
@@ -572,7 +662,9 @@ const consumersFromActivity = (
     activity.providerTurnOrdinal === undefined &&
     activity.acpTurn === undefined &&
     activity.claudeTurn === undefined &&
-    activity.codexTurn === undefined
+    activity.codexTurn === undefined &&
+    !hasClaudeSubagents &&
+    !hasCodexSubagents
   ) {
     return undefined;
   }
@@ -581,6 +673,7 @@ const consumersFromActivity = (
       threadId: activity.threadId,
       providerThreadId: activity.providerThreadId,
       nativeTurnIds: activity.nativeTurnIds ?? [],
+      ...(activity.continueRun === false ? { continueRun: false } : {}),
       ...(activity.runId === undefined ? {} : { runId: activity.runId }),
       ...(activity.attemptId === undefined ? {} : { attemptId: activity.attemptId }),
       ...(activity.providerTurnId === undefined ? {} : { providerTurnId: activity.providerTurnId }),
@@ -589,7 +682,9 @@ const consumersFromActivity = (
         : { providerTurnOrdinal: activity.providerTurnOrdinal }),
       ...(activity.acpTurn === undefined ? {} : { acpTurn: activity.acpTurn }),
       ...(activity.claudeTurn === undefined ? {} : { claudeTurn: activity.claudeTurn }),
+      ...(hasClaudeSubagents ? { claudeSubagents: activity.claudeSubagents } : {}),
       ...(activity.codexTurn === undefined ? {} : { codexTurn: activity.codexTurn }),
+      ...(hasCodexSubagents ? { codexSubagents: activity.codexSubagents } : {}),
     },
   ];
 };
@@ -622,6 +717,17 @@ const make = Effect.gen(function* () {
   const reattached = new Map<
     ProviderSessionId,
     Map<ProviderThreadId | undefined, ReattachedKeptTurns>
+  >();
+  const reattachedIdle = new Map<
+    ProviderSessionId,
+    Map<
+      ProviderThreadId,
+      {
+        readonly consumer: KeptConsumer;
+        readonly release: Effect.Effect<void>;
+        readonly releaseSync: () => void;
+      }
+    >
   >();
   const idleReleases = new Map<
     ProviderSessionId,
@@ -897,12 +1003,30 @@ const make = Effect.gen(function* () {
 
   const releaseIdleReattach: NonNullable<SessionKeeperShape["releaseIdleReattach"]> = (
     providerSessionId,
+    providerThreadId,
   ) => {
+    if (providerThreadId !== undefined) {
+      const idleMap = reattachedIdle.get(providerSessionId);
+      if (idleMap !== undefined) {
+        const target = idleMap.get(providerThreadId);
+        if (target !== undefined) {
+          idleMap.delete(providerThreadId);
+          target.releaseSync();
+        }
+        return undefined;
+      }
+      if (reattached.has(providerSessionId)) {
+        return undefined;
+      }
+    }
     const entry = idleReleases.get(providerSessionId);
     if (entry === undefined) return undefined;
     idleReleases.delete(providerSessionId);
-    awaitingTurn.delete(providerSessionId);
+    reattachedIdle.delete(providerSessionId);
     entry.release();
+    if (!reattached.has(providerSessionId)) {
+      awaitingTurn.delete(providerSessionId);
+    }
     return {
       ...(entry.acpRunningBackgroundTaskIds === undefined
         ? {}
@@ -1127,13 +1251,64 @@ const make = Effect.gen(function* () {
         release = resolve;
       });
       awaitingTurn.set(providerSessionId, released);
-      const activeConsumers = consumers?.filter((consumer) => consumer.continueRun !== false);
+      const activeConsumers =
+        options?.idle === true
+          ? []
+          : consumers?.filter((consumer) => consumer.continueRun !== false);
+      const idleSubagentConsumers =
+        consumers?.filter(
+          (consumer) =>
+            (options?.idle === true || consumer.continueRun === false) &&
+            hasPreservedSubagents(consumer),
+        ) ?? [];
       if (
         options?.idle === true ||
         (consumers !== undefined && consumers.length > 0 && activeConsumers?.length === 0)
       ) {
+        if (idleSubagentConsumers.length === 0) {
+          idleReleases.set(providerSessionId, {
+            release,
+            ...(options?.acpRunningBackgroundTaskIds === undefined
+              ? {}
+              : { acpRunningBackgroundTaskIds: options.acpRunningBackgroundTaskIds }),
+            ...(options?.acpBackground === undefined
+              ? {}
+              : { acpBackground: options.acpBackground }),
+          });
+          return released;
+        }
+        const pendingIdle = new Set(
+          idleSubagentConsumers.map((consumer) => consumer.providerThreadId),
+        );
+        const releaseAllIdle = () => {
+          pendingIdle.clear();
+          reattachedIdle.delete(providerSessionId);
+          idleReleases.delete(providerSessionId);
+          awaitingTurn.delete(providerSessionId);
+          release();
+        };
+        reattachedIdle.set(
+          providerSessionId,
+          new Map(
+            idleSubagentConsumers.map((consumer) => {
+              const releaseSync = () => {
+                pendingIdle.delete(consumer.providerThreadId);
+                if (pendingIdle.size > 0) return;
+                releaseAllIdle();
+              };
+              return [
+                consumer.providerThreadId,
+                {
+                  consumer,
+                  releaseSync,
+                  release: Effect.sync(releaseSync),
+                },
+              ];
+            }),
+          ),
+        );
         idleReleases.set(providerSessionId, {
-          release,
+          release: releaseAllIdle,
           ...(options?.acpRunningBackgroundTaskIds === undefined
             ? {}
             : { acpRunningBackgroundTaskIds: options.acpRunningBackgroundTaskIds }),
@@ -1141,9 +1316,24 @@ const make = Effect.gen(function* () {
         });
         return released;
       }
-      const pending = new Set(
+      const pendingActive = new Set(
         activeConsumers?.map((consumer) => consumer.providerThreadId) ?? [undefined],
       );
+      const pendingIdle = new Set(
+        idleSubagentConsumers.map((consumer) => consumer.providerThreadId),
+      );
+      const maybeRelease = () => {
+        if (pendingActive.size === 0) {
+          reattached.delete(providerSessionId);
+        }
+        if (pendingIdle.size === 0) {
+          reattachedIdle.delete(providerSessionId);
+          idleReleases.delete(providerSessionId);
+        }
+        if (pendingActive.size > 0 || pendingIdle.size > 0) return;
+        awaitingTurn.delete(providerSessionId);
+        release();
+      };
       const entries: ReadonlyArray<
         readonly [ProviderThreadId | undefined, ReadonlyArray<string>, KeptConsumer | undefined]
       > = activeConsumers?.map(
@@ -1161,24 +1351,66 @@ const make = Effect.gen(function* () {
                 ? {}
                 : { acpBackground: options.acpBackground }),
               release: Effect.sync(() => {
-                pending.delete(id);
-                if (pending.size > 0) return;
-                reattached.delete(providerSessionId);
-                awaitingTurn.delete(providerSessionId);
-                release();
+                pendingActive.delete(id);
+                maybeRelease();
               }),
             },
           ]),
         ),
       );
-      if (pending.size === 0) {
-        reattached.delete(providerSessionId);
-        awaitingTurn.delete(providerSessionId);
-        release();
+      if (idleSubagentConsumers.length > 0) {
+        reattachedIdle.set(
+          providerSessionId,
+          new Map(
+            idleSubagentConsumers.map((consumer) => {
+              const releaseSync = () => {
+                pendingIdle.delete(consumer.providerThreadId);
+                maybeRelease();
+              };
+              return [
+                consumer.providerThreadId,
+                {
+                  consumer,
+                  releaseSync,
+                  release: Effect.sync(releaseSync),
+                },
+              ];
+            }),
+          ),
+        );
+        idleReleases.set(providerSessionId, {
+          release: () => {
+            pendingIdle.clear();
+            maybeRelease();
+          },
+          ...(options?.acpRunningBackgroundTaskIds === undefined
+            ? {}
+            : { acpRunningBackgroundTaskIds: options.acpRunningBackgroundTaskIds }),
+          ...(options?.acpBackground === undefined ? {} : { acpBackground: options.acpBackground }),
+        });
+      }
+      if (pendingActive.size === 0 && pendingIdle.size === 0) {
+        maybeRelease();
       }
       return released;
     },
     releaseIdleReattach,
+    reattachedIdleConsumer: (providerSessionId, providerThreadId) => {
+      const idleConsumers = reattachedIdle.get(providerSessionId);
+      if (idleConsumers === undefined) return undefined;
+      if (providerThreadId !== undefined) {
+        const entry = idleConsumers.get(providerThreadId);
+        if (entry === undefined) return undefined;
+        idleConsumers.delete(providerThreadId);
+        return { consumer: entry.consumer, release: entry.release };
+      }
+      if (idleConsumers.size === 1) {
+        const [key, entry] = [...idleConsumers.entries()][0]!;
+        idleConsumers.delete(key);
+        return { consumer: entry.consumer, release: entry.release };
+      }
+      return undefined;
+    },
     whenReattached: (providerSessionId) => awaitingTurn.get(providerSessionId),
     reattachedTurns: (providerSessionId, providerThreadId) => {
       const consumers = reattached.get(providerSessionId);
@@ -1193,9 +1425,10 @@ const make = Effect.gen(function* () {
           consumers.delete(key);
           return turns;
         }
+        return undefined;
       }
       // If a turn starts on an idle-reattached session before explicit idle release, unblock it.
-      releaseIdleReattach(providerSessionId);
+      releaseIdleReattach(providerSessionId, providerThreadId);
       return undefined;
     },
     isSessionAlive: Effect.fn("SessionKeeper.isSessionAlive")(function* (

@@ -685,6 +685,14 @@ export interface ProviderAdapterTurnInput {
   readonly resume?: true;
   /** Reattaching in place to an active turn whose provider process survived a server restart. */
   readonly keptHandover?: true;
+  /** Open native subagents from the projection when adopting a pre-upgrade kept session without adapter snapshots. */
+  readonly keptOpenSubagents?: ReadonlyArray<{
+    readonly subagent: OrchestrationV2Subagent;
+    readonly turnItem: Extract<OrchestrationV2TurnItem, { readonly type: "subagent" }>;
+    readonly childThread: OrchestrationV2AppThread;
+    readonly childProviderThread: OrchestrationV2ProviderThread | null;
+    readonly childRootNodeId: NodeId | null;
+  }>;
   readonly attemptId: RunAttemptId;
   readonly rootNodeId: NodeId;
   readonly providerThread: OrchestrationV2ProviderThread;

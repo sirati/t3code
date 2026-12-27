@@ -3,14 +3,19 @@ import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
+  NodeId,
+  ProjectId,
   ProviderDriverKind,
+  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -1099,6 +1104,388 @@ it.live(
     ).pipe(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-boot-crash-config-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.live(
+  "decodes legacy records without subagents and holds mixed/idle consumers with codexSubagents until restored",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const config = yield* ServerConfig.ServerConfig;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-subagent-keeper-" });
+        const legacySocket =
+          platform === "win32"
+            ? `\\\\.\\pipe\\t3-legacy-${NodeCrypto.randomUUID()}`
+            : path.join(root, "legacy.sock");
+        const modernSocket =
+          platform === "win32"
+            ? `\\\\.\\pipe\\t3-modern-${NodeCrypto.randomUUID()}`
+            : path.join(root, "modern.sock");
+        for (const sock of [legacySocket, modernSocket]) {
+          yield* Effect.acquireRelease(
+            Effect.promise(async () => {
+              const server = NodeNet.createServer((client) =>
+                client.once("data", () => client.end("alive")),
+              );
+              await new Promise<void>((resolve, reject) => {
+                server.once("error", reject);
+                server.listen(sock, resolve);
+              });
+              return server;
+            }),
+            (server) =>
+              Effect.promise(() => new Promise<void>((resolve) => server.close(() => resolve()))),
+          );
+        }
+
+        const now = DateTime.makeUnsafe("2026-12-27T12:00:00.000Z");
+        const childThreadId = ThreadId.make("app-sub-child");
+        const childProviderThreadId = ProviderThreadId.make("provider-sub-child");
+        const subagentNodeId = NodeId.make("node-sub-1");
+        const childRootNodeId = NodeId.make("node-sub-root-1");
+        const turnItemId = TurnItemId.make("item-sub-1");
+        const idleProviderThreadId = ProviderThreadId.make("provider-idle-with-sub");
+        const sampleCodexSubagent: SessionKeeper.KeptCodexSubagentSnapshot = {
+          nativeThreadId: "native-sub-1",
+          parentNativeThreadId: null,
+          parentTurn: {
+            nativeTurnId: "root-turn-1",
+            providerTurnId: ProviderTurnId.make("provider-turn-root-1"),
+            providerTurnOrdinal: 1,
+            rootNodeId: NodeId.make("root-node-1"),
+            itemParentNodeId: NodeId.make("root-node-1"),
+            runId: RunId.make("run-root-1"),
+            attemptId: RunAttemptId.make("attempt-root-1"),
+          },
+          providerThread: {
+            id: childProviderThreadId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            providerSessionId: ProviderSessionId.make("modern-codex"),
+            appThreadId: childThreadId,
+            ownerNodeId: null,
+            nativeThreadRef: {
+              driver: ProviderDriverKind.make("codex"),
+              nativeId: "native-sub-1",
+              strength: "strong",
+            },
+            nativeConversationHeadRef: null,
+            status: "active",
+            firstRunOrdinal: null,
+            lastRunOrdinal: null,
+            handoffIds: [],
+            forkedFrom: null,
+            pendingBackgroundTasks: [],
+            contextUsage: null,
+            nativeMetadata: null,
+            goal: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+          childThread: {
+            id: childThreadId,
+            projectId: ProjectId.make("proj-1"),
+            title: "Worker 1",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5.4",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: childProviderThreadId,
+            lineage: {
+              parentThreadId: ThreadId.make("app-idle-with-sub"),
+              relationshipToParent: "subagent",
+              rootThreadId: ThreadId.make("app-idle-with-sub"),
+            },
+            forkedFrom: null,
+            createdBy: "agent",
+            creationSource: "provider",
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          subagentNodeId,
+          childRootNodeId,
+          childThreadId,
+          nativeTurnIds: ["child-turn-1"],
+          startedAt: DateTime.formatIso(now),
+          turnItemId,
+          turnItemOrdinal: 101,
+          task: {
+            id: subagentNodeId,
+            threadId: ThreadId.make("app-idle-with-sub"),
+            runId: RunId.make("run-root-1"),
+            parentNodeId: NodeId.make("root-node-1"),
+            origin: "provider_native",
+            createdBy: "agent",
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            providerThreadId: childProviderThreadId,
+            childThreadId,
+            nativeTaskRef: {
+              driver: ProviderDriverKind.make("codex"),
+              nativeId: "item-spawn:native-sub-1",
+              strength: "strong",
+            },
+            prompt: "Work",
+            title: "/root/worker",
+            model: "gpt-5.4",
+            status: "running",
+            result: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+          },
+        };
+
+        const records = path.join(config.stateDir, "kept-sessions");
+        yield* fs.makeDirectory(records, { recursive: true });
+        // Legacy record with no codexSubagents or claudeSubagents keys.
+        const legacySessionId = ProviderSessionId.make("legacy-codex-session");
+        yield* fs.writeFileString(
+          path.join(records, "legacy.json"),
+          JSON.stringify({
+            providerSessionId: legacySessionId,
+            driver: "codex",
+            threadId: ThreadId.make("app-legacy"),
+            providerThreadId: ProviderThreadId.make("provider-legacy"),
+            socket: legacySocket,
+            unit: null,
+            pending: [],
+            nativeTurnIds: ["turn-legacy"],
+            consumers: [
+              {
+                threadId: ThreadId.make("app-legacy"),
+                providerThreadId: ProviderThreadId.make("provider-legacy"),
+                nativeTurnIds: ["turn-legacy"],
+              },
+            ],
+            continueRun: true,
+          }),
+        );
+
+        yield* Effect.gen(function* () {
+          const keeper = yield* SessionKeeper.SessionKeeper;
+          // 1. Legacy record decodes cleanly without codexSubagents.
+          const legacyRecord = keeper.takeReattach(legacySessionId);
+          assert.isDefined(legacyRecord);
+          assert.isUndefined(legacyRecord?.consumers?.[0]?.codexSubagents);
+
+          // 2. Mixed session (active + idle-with-subagents + idle-without-subagents):
+          // output stays held until BOTH active consumer AND idle-with-subagents consumer release.
+          const mixedId = ProviderSessionId.make("mixed-codex-subagents");
+          const activeThread = ProviderThreadId.make("provider-active");
+          const plainIdleThread = ProviderThreadId.make("provider-idle-plain");
+          const mixedReleased = yield* Deferred.make<void>();
+          const waiting = keeper.holdReattached(
+            mixedId,
+            ["turn-active"],
+            [
+              {
+                threadId: ThreadId.make("app-active"),
+                providerThreadId: activeThread,
+                nativeTurnIds: ["turn-active"],
+              },
+              {
+                threadId: ThreadId.make("app-idle-with-sub"),
+                providerThreadId: idleProviderThreadId,
+                nativeTurnIds: [],
+                continueRun: false,
+                codexSubagents: [sampleCodexSubagent],
+              },
+              {
+                threadId: ThreadId.make("app-idle-plain"),
+                providerThreadId: plainIdleThread,
+                nativeTurnIds: [],
+                continueRun: false,
+              },
+            ],
+          );
+          const mixedWait = yield* Effect.promise(() => waiting).pipe(
+            Effect.andThen(Deferred.succeed(mixedReleased, undefined)),
+            Effect.forkScoped,
+          );
+          const activeTurn = keeper.reattachedTurns(mixedId, activeThread);
+          assert.isDefined(activeTurn);
+          yield* activeTurn!.release;
+          // Plain idle consumer release must not unblock the idle consumer that still needs subagents restored.
+          keeper.releaseIdleReattach?.(mixedId, plainIdleThread);
+          assert.isTrue(Option.isNone(yield* Deferred.poll(mixedReleased)));
+          const idleHandover = keeper.reattachedIdleConsumer?.(mixedId, idleProviderThreadId);
+          assert.isDefined(idleHandover);
+          assert.equal(idleHandover?.consumer.codexSubagents?.[0]?.nativeThreadId, "native-sub-1");
+          yield* idleHandover!.release;
+          yield* Fiber.join(mixedWait);
+
+          // 3. Pure idle session with 2 idle subagent consumers holds until both release.
+          const pureIdleId = ProviderSessionId.make("idle-multi-subagents");
+          const idleB = ProviderThreadId.make("provider-idle-b");
+          const idleC = ProviderThreadId.make("provider-idle-c");
+          const pureIdleReleased = yield* Deferred.make<void>();
+          const idleWaiting = keeper.holdReattached(
+            pureIdleId,
+            [],
+            [
+              {
+                threadId: ThreadId.make("app-idle-b"),
+                providerThreadId: idleB,
+                nativeTurnIds: [],
+                continueRun: false,
+                codexSubagents: [sampleCodexSubagent],
+              },
+              {
+                threadId: ThreadId.make("app-idle-c"),
+                providerThreadId: idleC,
+                nativeTurnIds: [],
+                continueRun: false,
+                codexSubagents: [{ ...sampleCodexSubagent, nativeThreadId: "native-sub-2" }],
+              },
+            ],
+            { idle: true },
+          );
+          const idleWait = yield* Effect.promise(() => idleWaiting).pipe(
+            Effect.andThen(Deferred.succeed(pureIdleReleased, undefined)),
+            Effect.forkScoped,
+          );
+          const handoverB = keeper.reattachedIdleConsumer?.(pureIdleId, idleB);
+          assert.isDefined(handoverB);
+          yield* handoverB!.release;
+          assert.isTrue(Option.isNone(yield* Deferred.poll(pureIdleReleased)));
+          const handoverC = keeper.reattachedIdleConsumer?.(pureIdleId, idleC);
+          assert.isDefined(handoverC);
+          yield* handoverC!.release;
+          yield* Fiber.join(idleWait);
+
+          // 4. End-to-end JSON encode + decode round-trip through detachBusy for both codexSubagents and claudeSubagents.
+          const proc = yield* Effect.acquireRelease(
+            Effect.promise(
+              () =>
+                new Promise<{
+                  readonly child: NodeChildProcess.ChildProcess;
+                  readonly exited: Promise<void>;
+                }>((resolve, reject) => {
+                  const child = NodeChildProcess.spawn(
+                    process.execPath,
+                    [
+                      "-e",
+                      'process.on("SIGUSR1", () => process.exit(75)); process.stdout.write("ready\\n"); setInterval(() => {}, 1000);',
+                    ],
+                    { stdio: ["ignore", "pipe", "ignore"] },
+                  );
+                  const exited = new Promise<void>((res) => {
+                    child.once("exit", () => res());
+                  });
+                  child.once("error", reject);
+                  child.stdout?.once("data", () => resolve({ child, exited }));
+                }),
+            ),
+            ({ child }) =>
+              Effect.sync(() => {
+                try {
+                  child.kill("SIGKILL");
+                } catch {}
+              }),
+          );
+          const roundTripSessionId = ProviderSessionId.make("roundtrip-subagents");
+          const sampleClaudeSubagent: SessionKeeper.KeptClaudeSubagentSnapshot = {
+            taskId: "claude-task-1",
+            task: {
+              ...sampleCodexSubagent.task,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              providerThreadId: null,
+            },
+            rootNodeId: NodeId.make("root-node-1"),
+            childThreadId,
+            childThread: sampleCodexSubagent.childThread,
+            childRootNodeId,
+            turnItemId,
+            turnItemOrdinal: 102,
+            providerTurnId: ProviderTurnId.make("provider-turn-claude-1"),
+            runToolUseId: "toolu_1",
+            nextChildItemOrdinal: 100,
+            resultNativeItemId: "task:claude-task-1:result",
+            resultItemOrdinal: null,
+            lastAssistantText: null,
+            lastAssistantMessageId: null,
+            inActiveTurn: true,
+          };
+          keeper.register({
+            providerSessionId: roundTripSessionId,
+            driver: ProviderDriverKind.make("codex"),
+            pid: proc.child.pid!,
+            socket: modernSocket,
+            unit: undefined,
+            pending: undefined,
+            activity: () => ({
+              busy: true,
+              continueRun: false,
+              threadId: ThreadId.make("app-idle-with-sub"),
+              providerThreadId: idleProviderThreadId,
+              consumers: [
+                {
+                  threadId: ThreadId.make("app-idle-with-sub"),
+                  providerThreadId: idleProviderThreadId,
+                  nativeTurnIds: [],
+                  continueRun: false,
+                  codexSubagents: [sampleCodexSubagent],
+                  claudeSubagents: [sampleClaudeSubagent],
+                },
+              ],
+            }),
+            exited: proc.exited,
+          });
+          const detached = yield* keeper.detachBusy;
+          assert.isTrue(detached.has(ThreadId.make("app-idle-with-sub")));
+        }).pipe(
+          Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+          Effect.provideService(HostProcess.Environment, {
+            T3CODE_KEEP_SESSIONS: "1",
+            T3CODE_SESSION_KEEPER_PATH: "/unused",
+            XDG_RUNTIME_DIR: root,
+          }),
+        );
+
+        // Fresh SessionKeeper boots and decodes the persisted codexSubagents + claudeSubagents JSON cleanly.
+        yield* Effect.gen(function* () {
+          const keeper2 = yield* SessionKeeper.SessionKeeper;
+          const decoded = keeper2.takeReattach(ProviderSessionId.make("roundtrip-subagents"));
+          assert.isDefined(decoded);
+          assert.equal(
+            decoded?.consumers?.[0]?.codexSubagents?.[0]?.nativeThreadId,
+            "native-sub-1",
+          );
+          assert.equal(
+            decoded?.consumers?.[0]?.codexSubagents?.[0]?.parentTurn?.nativeTurnId,
+            "root-turn-1",
+          );
+          assert.equal(decoded?.consumers?.[0]?.claudeSubagents?.[0]?.taskId, "claude-task-1");
+        }).pipe(
+          Effect.provide(Layer.merge(SessionKeeper.layer, ProviderContinuationRequests.layer)),
+          Effect.provideService(HostProcess.Environment, {
+            T3CODE_KEEP_SESSIONS: "1",
+            T3CODE_SESSION_KEEPER_PATH: "/unused",
+            XDG_RUNTIME_DIR: root,
+          }),
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-subagent-keeper-config-" }).pipe(
           Layer.provideMerge(NodeServices.layer),
         ),
       ),

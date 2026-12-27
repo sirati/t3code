@@ -66,6 +66,10 @@ import {
   type ServerProviderCompatibilityAdvisory,
   type ServerProviderModel,
   isDelegatedAppThread,
+  MessageId,
+  NodeId,
+  RunAttemptId,
+  RunId,
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
@@ -76,6 +80,8 @@ import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { trackAgentProcess, AgentScope } from "@t3tools/shared/AgentScope";
 import {
   SessionKeeper,
+  type KeptCodexSubagentSnapshot,
+  type KeptCodexTurnSnapshot,
   type KeptConsumer,
   type SessionActivity,
 } from "../../provider/SessionKeeper.ts";
@@ -2399,6 +2405,69 @@ const decodeCodexChildThread = Schema.decodeUnknownEffect(
     }),
   }),
 );
+
+const CodexSubagentReconcileTurnItem = Schema.Struct({
+  type: Schema.String,
+  text: Schema.optionalKey(Schema.String),
+  phase: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+const CodexSubagentReconcileThreadRead = Schema.Struct({
+  thread: Schema.Struct({
+    id: Schema.String,
+    status: Schema.Struct({ type: Schema.String }),
+    turns: Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        status: Schema.String,
+        completedAt: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+        items: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+      }),
+    ),
+  }),
+});
+const decodeCodexSubagentReconcileThreadRead = Schema.decodeUnknownEffect(
+  CodexSubagentReconcileThreadRead,
+);
+const decodeCodexSubagentReconcileItem = Schema.decodeUnknownOption(CodexSubagentReconcileTurnItem);
+const CODEX_SUBAGENT_RECONCILE_CONCURRENCY = 4;
+const CODEX_SUBAGENT_RECONCILE_TIMEOUT = "5 seconds";
+
+function extractCodexReconcileFinalText(
+  items: ReadonlyArray<unknown> | undefined,
+): string | undefined {
+  if (items === undefined || items.length === 0) return undefined;
+  let latestFinal: string | undefined;
+  let latestAny: string | undefined;
+  for (const raw of items) {
+    const decoded = Option.getOrUndefined(decodeCodexSubagentReconcileItem(raw));
+    if (decoded === undefined || decoded.type !== "agentMessage") continue;
+    const text = decoded.text;
+    if (text === undefined || text.trim().length === 0) continue;
+    latestAny = text;
+    if (decoded.phase == null || decoded.phase === "final_answer") {
+      latestFinal = text;
+    }
+  }
+  return latestFinal ?? latestAny;
+}
+
+function syntheticRootAppThreadFromChild(
+  rootThreadId: ThreadId,
+  providerThread: OrchestrationV2ProviderThread,
+  childThread: OrchestrationV2AppThread,
+): OrchestrationV2AppThread {
+  return {
+    ...childThread,
+    id: rootThreadId,
+    activeProviderThreadId: providerThread.id,
+    lineage: {
+      parentThreadId: null,
+      relationshipToParent: null,
+      rootThreadId,
+    },
+    forkedFrom: null,
+  };
+}
 
 // Without a deadline the spawner waits indefinitely for a process that ignores SIGTERM.
 const CODEX_APP_SERVER_FORCE_KILL_AFTER = "2 seconds";
@@ -8748,6 +8817,51 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             );
         });
 
+        const keptRestoredRootTurns = new Set<string>();
+        let reconcileKeptSubagents = (
+          _nativeThreadIds: ReadonlyArray<string>,
+        ): Effect.Effect<void> => Effect.void;
+
+        const maybeOfferSubagentContinuation = Effect.fnUntraced(function* (
+          subagent: CodexSubagentThreadContext,
+          status: OrchestrationV2ProviderTurn["status"],
+        ) {
+          // Codex does not wake a completed parent turn, leaving child results unread.
+          // Only direct children wake an idle root turn; grandchildren report to their
+          // own parent, and running root turns receive results natively.
+          const parent = subagent.parentContext;
+          const parentNativeThreadId = parent.providerThread.nativeThreadRef?.nativeId;
+          if (
+            continuationRequests !== undefined &&
+            parent.subagent === null &&
+            (status === "completed" || status === "failed") &&
+            !(yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(parent.nativeTurnId) &&
+            (parentNativeThreadId == null || !turnContinuations.has(parentNativeThreadId)) &&
+            ![...(yield* Ref.get(activeTurns)).values()].some(
+              (active) =>
+                active.subagent === null && active.providerThread.id === parent.providerThread.id,
+            )
+          ) {
+            const task = subagent.task;
+            yield* continuationRequests.offer({
+              threadId: parent.projectionThreadId,
+              providerThreadId: parent.providerThread.id,
+              driver: CODEX_PROVIDER,
+              detail: codexNativeSubagentDetail(task),
+              // The detail is the whole wake; Codex buffers no output for it.
+              delivery: "message_text",
+              notification: backgroundWorkNotification([
+                {
+                  kind: "subagent",
+                  label: codexNativeSubagentLabel(task),
+                  outcome: status,
+                  childThreadId: subagent.childThreadId,
+                },
+              ]),
+            });
+          }
+        });
+
         const finalizeCodexTurn = (input: {
           readonly context: ActiveCodexTurnContext;
           readonly nativeTurnId: string;
@@ -8758,6 +8872,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           readonly failureErrorInfo?: CodexErrorInfo;
           readonly continueRun?: boolean;
           readonly reportedAgentItemIds?: ReadonlySet<string>;
+          readonly subagentResult?: string;
           readonly stalledRetry?: {
             readonly state: ActiveCodexProviderRetry;
             readonly failure: NonNullable<ActiveCodexTurnContext["latestProviderFailure"]>;
@@ -8969,42 +9084,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   subagent: input.context.subagent,
                   status: input.status,
                   completedAt: input.completedAt,
+                  ...(input.subagentResult === undefined ? {} : { result: input.subagentResult }),
                 });
-                // Codex does not wake a completed parent turn, leaving child results unread.
-                // Only direct children wake an idle root turn; grandchildren report to their
-                // own parent, and running root turns receive results natively.
-                const parent = input.context.subagent.parentContext;
-                const parentNativeThreadId = parent.providerThread.nativeThreadRef?.nativeId;
-                if (
-                  continuationRequests !== undefined &&
-                  parent.subagent === null &&
-                  (input.status === "completed" || input.status === "failed") &&
-                  !(yield* Ref.get(terminalizedNonCompletedNativeTurns)).has(parent.nativeTurnId) &&
-                  (parentNativeThreadId == null || !turnContinuations.has(parentNativeThreadId)) &&
-                  ![...(yield* Ref.get(activeTurns)).values()].some(
-                    (active) =>
-                      active.subagent === null &&
-                      active.providerThread.id === parent.providerThread.id,
-                  )
-                ) {
-                  const task = input.context.subagent.task;
-                  yield* continuationRequests.offer({
-                    threadId: parent.projectionThreadId,
-                    providerThreadId: parent.providerThread.id,
-                    driver: CODEX_PROVIDER,
-                    detail: codexNativeSubagentDetail(task),
-                    // The detail is the whole wake; Codex buffers no output for it.
-                    delivery: "message_text",
-                    notification: backgroundWorkNotification([
-                      {
-                        kind: "subagent",
-                        label: codexNativeSubagentLabel(task),
-                        outcome: input.status,
-                        childThreadId: input.context.subagent.childThreadId,
-                      },
-                    ]),
-                  });
-                }
+                yield* maybeOfferSubagentContinuation(input.context.subagent, input.status);
               }
               if (input.status === "interrupted" || input.status === "failed") {
                 yield* terminalizeRunningCommandItems(
@@ -9107,6 +9189,39 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 updated.delete(input.nativeTurnId);
                 return updated;
               });
+              if (
+                input.context.subagent === null &&
+                !input.continueRun &&
+                keptRestoredRootTurns.delete(input.nativeTurnId) &&
+                input.status === "completed"
+              ) {
+                const registeredSubagents = yield* Ref.get(subagentThreads);
+                const remainingActiveTurns = yield* Ref.get(activeTurns);
+                const activeSubagentRefs = new Set<CodexSubagentThreadContext>();
+                for (const turn of remainingActiveTurns.values()) {
+                  if (turn.subagent !== null) activeSubagentRefs.add(turn.subagent);
+                }
+                const stillActiveSubagentNativeThreadIds: Array<string> = [];
+                for (const [childNativeId, subagent] of registeredSubagents) {
+                  if (
+                    rootCodexTurn(subagent.parentContext).owner.providerThread.id !==
+                    input.context.providerThread.id
+                  ) {
+                    continue;
+                  }
+                  if (
+                    isOrchestrationV2WorkActive(subagent.task.status) ||
+                    activeSubagentRefs.has(subagent)
+                  ) {
+                    stillActiveSubagentNativeThreadIds.push(childNativeId);
+                  }
+                }
+                if (stillActiveSubagentNativeThreadIds.length > 0) {
+                  yield* reconcileKeptSubagents(stillActiveSubagentNativeThreadIds).pipe(
+                    Effect.forkIn(scope),
+                  );
+                }
+              }
               if (input.context.nativeStartReady !== undefined) {
                 yield* Deferred.succeed(input.context.nativeStartReady, undefined);
               }
@@ -10025,9 +10140,720 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           );
         });
 
+        const snapshotCodexTurn = Effect.fnUntraced(function* (
+          context: ActiveCodexTurnContext,
+        ): Effect.fn.Return<KeptCodexTurnSnapshot> {
+          const agentMessages = yield* agentMessageDeltas.snapshotTurn(context.nativeTurnId);
+          const reasoningBuffered = new Map(
+            (yield* reasoningDeltas.snapshotTurn(context.nativeTurnId)).map((entry) => [
+              entry.itemId,
+              entry.text,
+            ]),
+          );
+          const savedReasoningParts = [...reasoningParts.entries()].flatMap(([key, part]) => {
+            if (part.turnId !== context.nativeTurnId) return [];
+            const text = reasoningBuffered.get(key) ?? "";
+            return text.length === 0
+              ? []
+              : [
+                  {
+                    key,
+                    nativeItemId: part.nativeItemId,
+                    stream: part.stream,
+                    index: part.index,
+                    text,
+                  },
+                ];
+          });
+          const planItems = yield* planDeltas.snapshotTurn(context.nativeTurnId);
+          return {
+            nativeTurnId: context.nativeTurnId,
+            agentMessages: [...agentMessages],
+            reasoningParts: savedReasoningParts,
+            planItems: [...planItems],
+            itemPositions: [...context.itemPositions.entries()].map(
+              ([nativeItemId, position]) =>
+                [
+                  nativeItemId,
+                  {
+                    ordinal: position.ordinal,
+                    startedAt: DateTime.formatIso(position.startedAt),
+                  },
+                ] as const,
+            ),
+          };
+        });
+
+        const restoreCodexTurnSnapshot = Effect.fnUntraced(function* (
+          context: ActiveCodexTurnContext,
+          saved: KeptCodexTurnSnapshot,
+        ) {
+          for (const [nativeItemId, position] of saved.itemPositions) {
+            context.itemPositions.set(nativeItemId, {
+              ordinal: position.ordinal,
+              startedAt: DateTime.makeUnsafe(position.startedAt),
+            });
+          }
+          for (const msg of saved.agentMessages) {
+            yield* agentMessageDeltas.seed({
+              turnId: context.nativeTurnId,
+              itemId: msg.itemId,
+              text: msg.text,
+            });
+          }
+          for (const part of saved.reasoningParts) {
+            reasoningParts.set(part.key, {
+              turnId: context.nativeTurnId,
+              nativeItemId: part.nativeItemId,
+              stream: part.stream,
+              index: part.index,
+            });
+            yield* reasoningDeltas.seed({
+              turnId: context.nativeTurnId,
+              itemId: part.key,
+              text: part.text,
+            });
+          }
+          for (const plan of saved.planItems) {
+            yield* planDeltas.seed({
+              turnId: context.nativeTurnId,
+              itemId: plan.itemId,
+              text: plan.text,
+            });
+          }
+        });
+
+        const serializeSubagentsForRoot = Effect.fnUntraced(function* (serializeInput: {
+          readonly ownerProviderThreadId: ProviderThreadId;
+          readonly primaryRootTurn: ActiveCodexTurnContext | undefined;
+          readonly activeSubagentTurnByNativeThread: ReadonlyMap<string, ActiveCodexTurnContext>;
+          readonly registeredSubagents: ReadonlyMap<string, CodexSubagentThreadContext>;
+        }): Effect.fn.Return<ReadonlyArray<KeptCodexSubagentSnapshot>> {
+          const nativeThreadIdBySubagent = new Map<CodexSubagentThreadContext, string>();
+          for (const [nativeThreadId, subagent] of serializeInput.registeredSubagents) {
+            nativeThreadIdBySubagent.set(subagent, nativeThreadId);
+          }
+          const needed = new Map<string, CodexSubagentThreadContext>();
+          for (const [nativeThreadId, subagent] of serializeInput.registeredSubagents) {
+            if (
+              rootCodexTurn(subagent.parentContext).owner.providerThread.id !==
+              serializeInput.ownerProviderThreadId
+            ) {
+              continue;
+            }
+            const isActive =
+              isOrchestrationV2WorkActive(subagent.task.status) ||
+              serializeInput.activeSubagentTurnByNativeThread.has(nativeThreadId);
+            if (!isActive) continue;
+            let cursor: CodexSubagentThreadContext | null = subagent;
+            let cursorNativeThreadId: string | undefined = nativeThreadId;
+            const visited = new Set<CodexSubagentThreadContext>();
+            while (cursor !== null && !visited.has(cursor)) {
+              visited.add(cursor);
+              const resolvedNativeId =
+                cursorNativeThreadId ??
+                nativeThreadIdBySubagent.get(cursor) ??
+                cursor.providerThread.nativeThreadRef?.nativeId;
+              if (resolvedNativeId != null) {
+                needed.set(resolvedNativeId, cursor);
+              }
+              cursor = cursor.parentContext.subagent;
+              cursorNativeThreadId = undefined;
+            }
+          }
+          if (needed.size === 0) return [];
+          const subagentDepth = (subagent: CodexSubagentThreadContext): number => {
+            let depth = 0;
+            let cursor = subagent.parentContext.subagent;
+            const seen = new Set<CodexSubagentThreadContext>([subagent]);
+            while (cursor !== null && !seen.has(cursor)) {
+              seen.add(cursor);
+              depth += 1;
+              cursor = cursor.parentContext.subagent;
+            }
+            return depth;
+          };
+          const ordered = [...needed.entries()].toSorted(
+            ([, a], [, b]) => subagentDepth(a) - subagentDepth(b),
+          );
+          const snapshots: Array<KeptCodexSubagentSnapshot> = [];
+          for (const [nativeThreadId, subagent] of ordered) {
+            const parentCtx = subagent.parentContext;
+            const parentSubagent = parentCtx.subagent;
+            const parentNativeThreadId =
+              parentSubagent === null
+                ? null
+                : (nativeThreadIdBySubagent.get(parentSubagent) ??
+                  parentSubagent.providerThread.nativeThreadRef?.nativeId ??
+                  null);
+            const matchesPrimaryRoot =
+              parentSubagent === null &&
+              serializeInput.primaryRootTurn !== undefined &&
+              parentCtx.nativeTurnId === serializeInput.primaryRootTurn.nativeTurnId;
+            const matchesParentActiveTurn =
+              parentNativeThreadId !== null &&
+              serializeInput.activeSubagentTurnByNativeThread.get(parentNativeThreadId)
+                ?.nativeTurnId === parentCtx.nativeTurnId;
+            const parentTurn =
+              matchesPrimaryRoot || matchesParentActiveTurn
+                ? undefined
+                : {
+                    nativeTurnId: parentCtx.nativeTurnId,
+                    providerTurnId: parentCtx.providerTurnId,
+                    providerTurnOrdinal: parentCtx.providerTurnOrdinal,
+                    rootNodeId: parentCtx.rootNodeId,
+                    itemParentNodeId: parentCtx.itemParentNodeId,
+                    runId: parentCtx.projectionRunId,
+                    attemptId: parentCtx.input.attemptId,
+                  };
+            const subActiveTurn =
+              serializeInput.activeSubagentTurnByNativeThread.get(nativeThreadId);
+            const activeTurn =
+              subActiveTurn === undefined
+                ? undefined
+                : {
+                    turn: yield* snapshotCodexTurn(subActiveTurn),
+                    providerTurnId: subActiveTurn.providerTurnId,
+                    providerTurnOrdinal: subActiveTurn.providerTurnOrdinal,
+                    providerNodeId: subActiveTurn.providerNodeId,
+                    providerNodeStartedAt:
+                      subActiveTurn.providerNodeStartedAt === null
+                        ? null
+                        : DateTime.formatIso(subActiveTurn.providerNodeStartedAt),
+                    startedAt: DateTime.formatIso(subActiveTurn.startedAt),
+                  };
+            snapshots.push({
+              nativeThreadId,
+              parentNativeThreadId,
+              ...(parentTurn === undefined ? {} : { parentTurn }),
+              providerThread: subagent.providerThread,
+              childThread: subagent.childThread,
+              subagentNodeId: subagent.subagentNodeId,
+              childRootNodeId: subagent.childRootNodeId,
+              childThreadId: subagent.childThreadId,
+              nativeTurnIds: [...subagent.nativeTurnIds],
+              startedAt: DateTime.formatIso(subagent.startedAt),
+              turnItemId: subagent.turnItemId,
+              turnItemOrdinal: subagent.turnItemOrdinal,
+              task: subagent.task,
+              ...(activeTurn === undefined ? {} : { activeTurn }),
+            });
+          }
+          return snapshots;
+        });
+
+        const restoreKeptCodexSubagents = Effect.fn("CodexAdapter.restoreKeptSubagents")(
+          function* (restoreInput: {
+            readonly savedSubagents: ReadonlyArray<KeptCodexSubagentSnapshot>;
+            readonly rootContext: ActiveCodexTurnContext | undefined;
+            readonly fallbackRoot: {
+              readonly providerThread: OrchestrationV2ProviderThread;
+              readonly appThread: OrchestrationV2AppThread;
+              readonly modelSelection: ModelSelection;
+              readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
+            };
+          }) {
+            if (restoreInput.savedSubagents.length === 0) return [] as ReadonlyArray<string>;
+            const byNativeId = new Map(
+              restoreInput.savedSubagents.map((entry) => [entry.nativeThreadId, entry] as const),
+            );
+            const ordered: Array<KeptCodexSubagentSnapshot> = [];
+            const visited = new Set<string>();
+            const visit = (entry: KeptCodexSubagentSnapshot) => {
+              if (visited.has(entry.nativeThreadId)) return;
+              visited.add(entry.nativeThreadId);
+              if (entry.parentNativeThreadId !== null) {
+                const parent = byNativeId.get(entry.parentNativeThreadId);
+                if (parent !== undefined) visit(parent);
+              }
+              ordered.push(entry);
+            };
+            for (const entry of restoreInput.savedSubagents) visit(entry);
+
+            const syntheticRootParents = new Map<string, ActiveCodexTurnContext>();
+            const makeSyntheticRootParent = (
+              parentTurn: NonNullable<KeptCodexSubagentSnapshot["parentTurn"]>,
+              startedAt: DateTime.Utc,
+            ): ActiveCodexTurnContext => {
+              const cached = syntheticRootParents.get(parentTurn.nativeTurnId);
+              if (cached !== undefined) return cached;
+              const rootProviderThread =
+                restoreInput.rootContext?.providerThread ??
+                restoreInput.fallbackRoot.providerThread;
+              const rootAppThread =
+                restoreInput.rootContext?.projectionAppThread ??
+                restoreInput.fallbackRoot.appThread;
+              const syntheticInput: ProviderAdapter.ProviderAdapterTurnInput = restoreInput
+                .rootContext?.input ?? {
+                appThread: rootAppThread,
+                threadId: rootAppThread.id,
+                runId: parentTurn.runId ?? RunId.make(`reattach:${input.providerSessionId}`),
+                runOrdinal: 1,
+                providerTurnOrdinal: parentTurn.providerTurnOrdinal,
+                keptHandover: true,
+                attemptId: parentTurn.attemptId,
+                rootNodeId: parentTurn.rootNodeId,
+                providerThread: rootProviderThread,
+                message: {
+                  messageId: MessageId.make(`reattach:${parentTurn.nativeTurnId}`),
+                  text: "",
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "provider",
+                },
+                modelSelection: restoreInput.fallbackRoot.modelSelection,
+                runtimePolicy: restoreInput.fallbackRoot.runtimePolicy,
+              };
+              const created: ActiveCodexTurnContext = {
+                input: syntheticInput,
+                projectionAppThread: rootAppThread,
+                projectionThreadId: rootAppThread.id,
+                projectionRunId: parentTurn.runId,
+                nativeTurnId: parentTurn.nativeTurnId,
+                providerThread: rootProviderThread,
+                providerTurnId: parentTurn.providerTurnId,
+                providerTurnOrdinal: parentTurn.providerTurnOrdinal,
+                providerNodeId: parentTurn.rootNodeId,
+                providerNodeStartedAt: startedAt,
+                itemParentNodeId: parentTurn.itemParentNodeId,
+                rootNodeId: parentTurn.rootNodeId,
+                subagent: null,
+                startedAt,
+                itemPositions: new Map(),
+                fileChangeKindsByItem: new Map(),
+                messagePhases: new Map(),
+                asyncMessageIds: new Set(),
+                compactionStartUsage: new Map(),
+                runningWebSearchItems: new Map(),
+                runningFileChangeItems: new Map(),
+              };
+              syntheticRootParents.set(parentTurn.nativeTurnId, created);
+              return created;
+            };
+
+            const makeSyntheticSubagentParent = (
+              parentSubagent: CodexSubagentThreadContext,
+              parentTurn: NonNullable<KeptCodexSubagentSnapshot["parentTurn"]>,
+            ): ActiveCodexTurnContext => ({
+              input: parentSubagent.parentContext.input,
+              projectionAppThread: parentSubagent.childThread,
+              projectionThreadId: parentSubagent.childThreadId,
+              projectionRunId: null,
+              nativeTurnId: parentTurn.nativeTurnId,
+              providerThread: parentSubagent.providerThread,
+              providerTurnId: parentTurn.providerTurnId,
+              providerTurnOrdinal: parentTurn.providerTurnOrdinal,
+              providerNodeId: parentTurn.rootNodeId,
+              providerNodeStartedAt: parentSubagent.startedAt,
+              itemParentNodeId: parentTurn.itemParentNodeId,
+              rootNodeId: parentTurn.rootNodeId,
+              subagent: parentSubagent,
+              startedAt: parentSubagent.startedAt,
+              itemPositions: new Map(),
+              fileChangeKindsByItem: new Map(),
+              messagePhases: new Map(),
+              asyncMessageIds: new Set(),
+              compactionStartUsage: new Map(),
+              runningWebSearchItems: new Map(),
+              runningFileChangeItems: new Map(),
+            });
+
+            const existingSubagents = yield* Ref.get(subagentThreads);
+            const restoredSubagents = new Map<string, CodexSubagentThreadContext>();
+            const restoredTurnsByNativeThread = new Map<string, ActiveCodexTurnContext>();
+            const activeRestoredNativeThreadIds: Array<string> = [];
+
+            for (const saved of ordered) {
+              const startedAt = DateTime.makeUnsafe(saved.startedAt);
+              let parentContext: ActiveCodexTurnContext;
+              if (saved.parentNativeThreadId === null) {
+                if (
+                  restoreInput.rootContext !== undefined &&
+                  (saved.parentTurn === undefined ||
+                    saved.parentTurn.nativeTurnId === restoreInput.rootContext.nativeTurnId)
+                ) {
+                  parentContext = restoreInput.rootContext;
+                } else if (saved.parentTurn !== undefined) {
+                  parentContext = makeSyntheticRootParent(saved.parentTurn, startedAt);
+                } else {
+                  const fallbackTurnId = `reattach:${saved.nativeThreadId}`;
+                  parentContext = makeSyntheticRootParent(
+                    {
+                      nativeTurnId: fallbackTurnId,
+                      providerTurnId: idAllocator.derive.providerTurn({
+                        driver: CODEX_PROVIDER,
+                        nativeTurnId: fallbackTurnId,
+                      }),
+                      providerTurnOrdinal: 1,
+                      rootNodeId:
+                        saved.task.parentNodeId ?? NodeId.make(`reattach:${saved.nativeThreadId}`),
+                      itemParentNodeId:
+                        saved.task.parentNodeId ?? NodeId.make(`reattach:${saved.nativeThreadId}`),
+                      runId: saved.task.runId,
+                      attemptId: RunAttemptId.make(`reattach:${input.providerSessionId}`),
+                    },
+                    startedAt,
+                  );
+                }
+              } else {
+                const parentSubagent =
+                  restoredSubagents.get(saved.parentNativeThreadId) ??
+                  existingSubagents.get(saved.parentNativeThreadId);
+                if (parentSubagent === undefined) {
+                  if (restoreInput.rootContext !== undefined) {
+                    parentContext = restoreInput.rootContext;
+                  } else if (saved.parentTurn !== undefined) {
+                    parentContext = makeSyntheticRootParent(saved.parentTurn, startedAt);
+                  } else {
+                    continue;
+                  }
+                } else {
+                  const parentActiveTurn = restoredTurnsByNativeThread.get(
+                    saved.parentNativeThreadId,
+                  );
+                  if (
+                    parentActiveTurn !== undefined &&
+                    (saved.parentTurn === undefined ||
+                      saved.parentTurn.nativeTurnId === parentActiveTurn.nativeTurnId)
+                  ) {
+                    parentContext = parentActiveTurn;
+                  } else if (saved.parentTurn !== undefined) {
+                    parentContext = makeSyntheticSubagentParent(parentSubagent, saved.parentTurn);
+                  } else {
+                    parentContext = parentActiveTurn ?? parentSubagent.parentContext;
+                  }
+                }
+              }
+
+              const providerThread: OrchestrationV2ProviderThread = {
+                ...saved.providerThread,
+                providerSessionId: input.providerSessionId,
+                providerInstanceId: adapterOptions.instanceId,
+              };
+              const subagent: CodexSubagentThreadContext = {
+                parentContext,
+                providerThread,
+                childThread: saved.childThread,
+                subagentNodeId: saved.subagentNodeId,
+                childRootNodeId: saved.childRootNodeId,
+                childThreadId: saved.childThreadId,
+                nativeTurnIds: new Set(saved.nativeTurnIds),
+                startedAt,
+                turnItemId: saved.turnItemId,
+                turnItemOrdinal: saved.turnItemOrdinal,
+                task: saved.task,
+              };
+              restoredSubagents.set(saved.nativeThreadId, subagent);
+              yield* Ref.update(subagentThreads, (current) =>
+                new Map(current).set(saved.nativeThreadId, subagent),
+              );
+              if (saved.task.modelSelection !== undefined) {
+                const { instanceId: _instanceId, ...selection } = saved.task.modelSelection;
+                subagentSelections.set(saved.nativeThreadId, selection);
+              }
+              const maxTurnOrdinal = Math.max(
+                saved.activeTurn?.providerTurnOrdinal ?? 0,
+                saved.nativeTurnIds.length,
+              );
+              if (maxTurnOrdinal > 0) {
+                yield* Ref.update(nextProviderTurnOrdinals, (current) => {
+                  const key = String(providerThread.id);
+                  const prev = current.get(key) ?? 0;
+                  return prev >= maxTurnOrdinal
+                    ? current
+                    : new Map(current).set(key, maxTurnOrdinal);
+                });
+              }
+              if (saved.activeTurn !== undefined) {
+                const turnStartedAt = DateTime.makeUnsafe(saved.activeTurn.startedAt);
+                const activeContext: ActiveCodexTurnContext = {
+                  input: parentContext.input,
+                  projectionAppThread: subagent.childThread,
+                  projectionThreadId: subagent.childThreadId,
+                  projectionRunId: null,
+                  nativeTurnId: saved.activeTurn.turn.nativeTurnId,
+                  providerThread: subagent.providerThread,
+                  providerTurnId: saved.activeTurn.providerTurnId,
+                  providerTurnOrdinal: saved.activeTurn.providerTurnOrdinal,
+                  providerNodeId: saved.activeTurn.providerNodeId,
+                  providerNodeStartedAt:
+                    saved.activeTurn.providerNodeStartedAt === null
+                      ? null
+                      : DateTime.makeUnsafe(saved.activeTurn.providerNodeStartedAt),
+                  itemParentNodeId: saved.activeTurn.providerNodeId,
+                  rootNodeId: saved.activeTurn.providerNodeId,
+                  subagent,
+                  startedAt: turnStartedAt,
+                  itemPositions: new Map(),
+                  fileChangeKindsByItem: new Map(),
+                  messagePhases: new Map(),
+                  asyncMessageIds: new Set(),
+                  compactionStartUsage: new Map(),
+                  runningWebSearchItems: new Map(),
+                  runningFileChangeItems: new Map(),
+                };
+                yield* restoreCodexTurnSnapshot(activeContext, saved.activeTurn.turn);
+                subagent.nativeTurnIds.add(activeContext.nativeTurnId);
+                beginTurnTokenUsage(activeContext);
+                yield* Ref.update(activeTurns, (current) =>
+                  new Map(current).set(activeContext.nativeTurnId, activeContext),
+                );
+                restoredTurnsByNativeThread.set(saved.nativeThreadId, activeContext);
+              }
+              const pendingTurns = yield* Ref.modify(pendingSubagentTurns, (current) => {
+                const pending = current.get(saved.nativeThreadId);
+                if (pending === undefined) return [[], current] as const;
+                const updated = new Map(current);
+                updated.delete(saved.nativeThreadId);
+                return [pending, updated] as const;
+              });
+              for (const pendingTurn of pendingTurns) {
+                yield* emitSubagentProviderTurnStarted(subagent, pendingTurn);
+              }
+              if (
+                isOrchestrationV2WorkActive(subagent.task.status) ||
+                saved.activeTurn !== undefined
+              ) {
+                activeRestoredNativeThreadIds.push(saved.nativeThreadId);
+              }
+            }
+            return activeRestoredNativeThreadIds;
+          },
+        );
+
+        const restorePreUpgradeCodexSubagents = Effect.fn(
+          "CodexAdapter.restorePreUpgradeSubagents",
+        )(function* (restoreInput: {
+          readonly openSubagents: NonNullable<
+            ProviderAdapter.ProviderAdapterTurnInput["keptOpenSubagents"]
+          >;
+          readonly rootContext: ActiveCodexTurnContext;
+        }) {
+          const restoredNativeThreadIds: Array<string> = [];
+          const now = yield* DateTime.now;
+          for (const entry of restoreInput.openSubagents) {
+            if (
+              entry.subagent.origin !== "provider_native" ||
+              entry.subagent.driver !== CODEX_PROVIDER
+            ) {
+              continue;
+            }
+            const childProviderThread = entry.childProviderThread;
+            const nativeThreadId = childProviderThread?.nativeThreadRef?.nativeId;
+            if (childProviderThread === null || nativeThreadId == null) continue;
+            if ((yield* Ref.get(subagentThreads)).has(nativeThreadId)) {
+              restoredNativeThreadIds.push(nativeThreadId);
+              continue;
+            }
+            const providerThread: OrchestrationV2ProviderThread = {
+              ...childProviderThread,
+              providerSessionId: input.providerSessionId,
+              providerInstanceId: adapterOptions.instanceId,
+            };
+            const childRootNodeId =
+              entry.childRootNodeId ??
+              idAllocator.derive.nodeFromProviderItem({
+                driver: CODEX_PROVIDER,
+                nativeItemId: `${entry.subagent.nativeTaskRef?.nativeId ?? String(entry.subagent.id)}:thread-root`,
+              });
+            const subagent: CodexSubagentThreadContext = {
+              parentContext: restoreInput.rootContext,
+              providerThread,
+              childThread: entry.childThread,
+              subagentNodeId: entry.subagent.id,
+              childRootNodeId,
+              childThreadId: entry.childThread.id,
+              nativeTurnIds: new Set<string>(),
+              startedAt: entry.subagent.startedAt ?? now,
+              turnItemId: entry.turnItem.id,
+              turnItemOrdinal: entry.turnItem.ordinal,
+              task: entry.subagent,
+            };
+            yield* Ref.update(subagentThreads, (current) =>
+              new Map(current).set(nativeThreadId, subagent),
+            );
+            if (entry.subagent.modelSelection !== undefined) {
+              const { instanceId: _instanceId, ...selection } = entry.subagent.modelSelection;
+              subagentSelections.set(nativeThreadId, selection);
+            }
+            restoredNativeThreadIds.push(nativeThreadId);
+          }
+          return restoredNativeThreadIds;
+        });
+
+        reconcileKeptSubagents = Effect.fn("CodexAdapter.reconcileSubagents")(function* (
+          nativeThreadIds: ReadonlyArray<string>,
+        ) {
+          if (nativeThreadIds.length === 0) return;
+          const pendingReattach = sessionKeeper?.whenReattached(input.providerSessionId);
+          if (pendingReattach !== undefined) {
+            yield* Effect.promise(() => pendingReattach);
+          }
+          const uniqueNativeThreadIds = [...new Set(nativeThreadIds)];
+          yield* Effect.forEach(
+            uniqueNativeThreadIds,
+            (nativeThreadId) =>
+              Effect.gen(function* () {
+                const subagent = (yield* Ref.get(subagentThreads)).get(nativeThreadId);
+                if (subagent === undefined) return;
+                const activeSubTurn = [...(yield* Ref.get(activeTurns)).values()].find(
+                  (turn) => turn.subagent === subagent,
+                );
+                if (
+                  !isOrchestrationV2WorkActive(subagent.task.status) &&
+                  activeSubTurn === undefined
+                ) {
+                  return;
+                }
+                const response = yield* client.raw
+                  .request("thread/read", { threadId: nativeThreadId, includeTurns: true })
+                  .pipe(
+                    Effect.flatMap(decodeCodexSubagentReconcileThreadRead),
+                    Effect.timeout(CODEX_SUBAGENT_RECONCILE_TIMEOUT),
+                    Effect.catch((cause) =>
+                      Effect.logDebug("orchestration-v2.codex-subagent-reconcile-failed", {
+                        nativeThreadId,
+                        cause,
+                      }).pipe(Effect.as(undefined)),
+                    ),
+                  );
+                if (response === undefined || response.thread.id !== nativeThreadId) return;
+                if (response.thread.status.type === "active") return;
+                if (response.thread.turns.length === 0) return;
+                if (response.thread.turns.some((turn) => turn.status === "inProgress")) return;
+                const latestTurn = response.thread.turns.at(-1)!;
+                const currentSubagent = (yield* Ref.get(subagentThreads)).get(nativeThreadId);
+                if (currentSubagent !== subagent) return;
+                const currentActiveSubTurn = [...(yield* Ref.get(activeTurns)).values()].find(
+                  (turn) => turn.subagent === subagent,
+                );
+                if (
+                  currentActiveSubTurn !== undefined &&
+                  !response.thread.turns.some(
+                    (turn) => turn.id === currentActiveSubTurn.nativeTurnId,
+                  )
+                ) {
+                  return;
+                }
+                const matchingTurn =
+                  currentActiveSubTurn !== undefined
+                    ? (response.thread.turns.find(
+                        (turn) => turn.id === currentActiveSubTurn.nativeTurnId,
+                      ) ?? latestTurn)
+                    : latestTurn;
+                if (
+                  matchingTurn.status !== "completed" &&
+                  matchingTurn.status !== "interrupted" &&
+                  matchingTurn.status !== "failed"
+                ) {
+                  return;
+                }
+                const status: "completed" | "interrupted" | "failed" = matchingTurn.status;
+                const finalText =
+                  subagent.task.result === null
+                    ? extractCodexReconcileFinalText(matchingTurn.items)
+                    : undefined;
+                const completedAt =
+                  matchingTurn.completedAt != null
+                    ? codexTimestamp(matchingTurn.completedAt)
+                    : yield* DateTime.now;
+                if (currentActiveSubTurn !== undefined) {
+                  yield* finalizeCodexTurn({
+                    context: currentActiveSubTurn,
+                    nativeTurnId: currentActiveSubTurn.nativeTurnId,
+                    status,
+                    completedAt,
+                    ...(finalText === undefined ? {} : { subagentResult: finalText }),
+                  });
+                  return;
+                }
+                yield* turnTerminalizationPermit.withPermits(1)(
+                  Effect.gen(function* () {
+                    const latestSubagent = (yield* Ref.get(subagentThreads)).get(nativeThreadId);
+                    if (
+                      latestSubagent !== subagent ||
+                      !isOrchestrationV2WorkActive(subagent.task.status)
+                    ) {
+                      return;
+                    }
+                    if (
+                      [...(yield* Ref.get(activeTurns)).values()].some(
+                        (turn) => turn.subagent === subagent,
+                      )
+                    ) {
+                      return;
+                    }
+                    yield* emitProviderEvent({
+                      type: "provider_thread.updated",
+                      driver: CODEX_PROVIDER,
+                      providerThread: {
+                        ...subagent.providerThread,
+                        status: "idle",
+                        updatedAt: completedAt,
+                      },
+                    });
+                    yield* emitProviderEvent({
+                      type: "node.updated",
+                      driver: CODEX_PROVIDER,
+                      node: {
+                        id: subagent.childRootNodeId,
+                        threadId: subagent.childThreadId,
+                        runId: null,
+                        parentNodeId: null,
+                        rootNodeId: subagent.childRootNodeId,
+                        kind: "root_turn",
+                        status,
+                        countsForRun: false,
+                        providerThreadId: subagent.providerThread.id,
+                        providerTurnId: null,
+                        nativeItemRef: subagent.task.nativeTaskRef,
+                        runtimeRequestId: null,
+                        checkpointScopeId: null,
+                        startedAt: subagent.startedAt,
+                        completedAt,
+                      },
+                    });
+                    yield* emitProviderEvent({
+                      type: "node.updated",
+                      driver: CODEX_PROVIDER,
+                      node: {
+                        id: subagent.subagentNodeId,
+                        threadId: subagent.parentContext.projectionThreadId,
+                        runId: subagent.parentContext.projectionRunId,
+                        parentNodeId: subagent.parentContext.itemParentNodeId,
+                        rootNodeId: subagent.parentContext.rootNodeId,
+                        kind: "subagent",
+                        status,
+                        countsForRun: false,
+                        providerThreadId: subagent.providerThread.id,
+                        providerTurnId: subagent.parentContext.providerTurnId,
+                        nativeItemRef: subagent.task.nativeTaskRef,
+                        runtimeRequestId: null,
+                        checkpointScopeId: null,
+                        startedAt: subagent.startedAt,
+                        completedAt,
+                      },
+                    });
+                    yield* emitSubagentTaskUpdate({
+                      subagent,
+                      status,
+                      completedAt,
+                      ...(finalText === undefined ? {} : { result: finalText }),
+                    });
+                    yield* maybeOfferSubagentContinuation(subagent, status);
+                  }),
+                );
+              }),
+            { concurrency: CODEX_SUBAGENT_RECONCILE_CONCURRENCY, discard: true },
+          );
+        });
+
         // A session kept across a restart already runs this turn; it is registered, not started.
-        const resumeKeptTurn = Effect.fn("CodexAdapter.resumeKeptTurn")(
-          function* (turnInput: ProviderAdapter.ProviderAdapterTurnInput, kept: KeptCodexTurns) {
+        const resumeKeptTurn = Effect.fn("CodexAdapter.resumeKeptTurn")(function* (
+          turnInput: ProviderAdapter.ProviderAdapterTurnInput,
+          kept: KeptCodexTurns,
+        ) {
+          const restored = yield* Effect.gen(function* () {
             // Older records mixed turns from different conversations in one list.
             const nativeTurnId =
               kept.nativeTurnIds[0] ??
@@ -10057,43 +10883,38 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             });
             const savedCodexTurn = kept.consumer?.codexTurn;
             if (savedCodexTurn !== undefined && savedCodexTurn.nativeTurnId === nativeTurnId) {
-              for (const [nativeItemId, position] of savedCodexTurn.itemPositions) {
-                context.itemPositions.set(nativeItemId, {
-                  ordinal: position.ordinal,
-                  startedAt: DateTime.makeUnsafe(position.startedAt),
-                });
-              }
-              for (const msg of savedCodexTurn.agentMessages) {
-                yield* agentMessageDeltas.seed({
-                  turnId: nativeTurnId,
-                  itemId: msg.itemId,
-                  text: msg.text,
-                });
-              }
-              for (const part of savedCodexTurn.reasoningParts) {
-                reasoningParts.set(part.key, {
-                  turnId: nativeTurnId,
-                  nativeItemId: part.nativeItemId,
-                  stream: part.stream,
-                  index: part.index,
-                });
-                yield* reasoningDeltas.seed({
-                  turnId: nativeTurnId,
-                  itemId: part.key,
-                  text: part.text,
-                });
-              }
-              for (const plan of savedCodexTurn.planItems) {
-                yield* planDeltas.seed({
-                  turnId: nativeTurnId,
-                  itemId: plan.itemId,
-                  text: plan.text,
-                });
-              }
+              yield* restoreCodexTurnSnapshot(context, savedCodexTurn);
             }
-          },
-          (effect, _turnInput, kept) => effect.pipe(Effect.ensuring(kept.release)),
-        );
+            const savedSubagents = kept.consumer?.codexSubagents;
+            const restoredNativeThreadIds =
+              savedSubagents !== undefined && savedSubagents.length > 0
+                ? yield* restoreKeptCodexSubagents({
+                    savedSubagents,
+                    rootContext: context,
+                    fallbackRoot: {
+                      providerThread: turnInput.providerThread,
+                      appThread: turnInput.appThread,
+                      modelSelection: turnInput.modelSelection,
+                      runtimePolicy: turnInput.runtimePolicy,
+                    },
+                  })
+                : savedSubagents === undefined &&
+                    turnInput.keptOpenSubagents !== undefined &&
+                    turnInput.keptOpenSubagents.length > 0
+                  ? yield* restorePreUpgradeCodexSubagents({
+                      openSubagents: turnInput.keptOpenSubagents,
+                      rootContext: context,
+                    })
+                  : [];
+            return { nativeTurnId, restoredNativeThreadIds };
+          }).pipe(Effect.ensuring(kept.release));
+          keptRestoredRootTurns.add(restored.nativeTurnId);
+          if (restored.restoredNativeThreadIds.length > 0) {
+            yield* reconcileKeptSubagents(restored.restoredNativeThreadIds).pipe(
+              Effect.forkIn(scope),
+            );
+          }
+        });
         // Codex reports a thread's goal after it answers the load, so the report can still be in
         // flight. Reading the goal also delivers a turn Codex started before it answers the read.
         // A failed read leaves the goal unknown, and it fails: an unknown goal is not an absent one.
@@ -10477,7 +11298,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           }
           const registeredSubagents = yield* Ref.get(subagentThreads);
           for (const subagent of registeredSubagents.values()) {
-            if (subagent.task.status === "running") {
+            if (isOrchestrationV2WorkActive(subagent.task.status)) {
               return true;
             }
           }
@@ -10520,33 +11341,26 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             pendingSubagents.size > 0 ||
             openRuntimeRequests.size > 0 ||
             (yield* pendingBackgroundWork);
+          const activeSubagentTurnByNativeThread = new Map<string, ActiveCodexTurnContext>();
+          for (const turn of allActiveTurns) {
+            if (turn.subagent !== null) {
+              const childNativeThreadId = turn.providerThread.nativeThreadRef?.nativeId;
+              if (childNativeThreadId != null) {
+                activeSubagentTurnByNativeThread.set(childNativeThreadId, turn);
+              }
+            }
+          }
           const consumers: Array<KeptConsumer> = [];
           for (const id of new Set(roots.map((turn) => turn.providerThread.id))) {
             const turns = roots.filter((turn) => turn.providerThread.id === id);
             const primary = turns.at(-1)!;
-            const agentMessages = yield* agentMessageDeltas.snapshotTurn(primary.nativeTurnId);
-            const reasoningBuffered = new Map(
-              (yield* reasoningDeltas.snapshotTurn(primary.nativeTurnId)).map((entry) => [
-                entry.itemId,
-                entry.text,
-              ]),
-            );
-            const savedReasoningParts = [...reasoningParts.entries()].flatMap(([key, part]) => {
-              if (part.turnId !== primary.nativeTurnId) return [];
-              const text = reasoningBuffered.get(key) ?? "";
-              return text.length === 0
-                ? []
-                : [
-                    {
-                      key,
-                      nativeItemId: part.nativeItemId,
-                      stream: part.stream,
-                      index: part.index,
-                      text,
-                    },
-                  ];
+            const codexTurn = yield* snapshotCodexTurn(primary);
+            const codexSubagents = yield* serializeSubagentsForRoot({
+              ownerProviderThreadId: id,
+              primaryRootTurn: primary,
+              activeSubagentTurnByNativeThread,
+              registeredSubagents,
             });
-            const planItems = yield* planDeltas.snapshotTurn(primary.nativeTurnId);
             consumers.push({
               threadId: primary.projectionThreadId,
               providerThreadId: id,
@@ -10555,34 +11369,30 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               attemptId: primary.input.attemptId,
               providerTurnId: primary.providerTurnId,
               providerTurnOrdinal: primary.providerTurnOrdinal,
-              codexTurn: {
-                nativeTurnId: primary.nativeTurnId,
-                agentMessages: [...agentMessages],
-                reasoningParts: savedReasoningParts,
-                planItems: [...planItems],
-                itemPositions: [...primary.itemPositions.entries()].map(
-                  ([nativeItemId, position]) =>
-                    [
-                      nativeItemId,
-                      {
-                        ordinal: position.ordinal,
-                        startedAt: DateTime.formatIso(position.startedAt),
-                      },
-                    ] as const,
-                ),
-              },
+              codexTurn,
+              ...(codexSubagents.length === 0 ? {} : { codexSubagents }),
             });
           }
           const activeProviderThreadIds = new Set(consumers.map((c) => c.providerThreadId));
           const idlePendingProviderThreadIds = new Set<ProviderThreadId>();
+          const subagentOwnerThreadsById = new Map<
+            ProviderThreadId,
+            { readonly threadId: ThreadId; readonly providerThreadId: ProviderThreadId }
+          >();
           for (const pending of pendingRoots.values()) {
             idlePendingProviderThreadIds.add(pending.turnInput.providerThread.id);
           }
-          for (const subagent of registeredSubagents.values()) {
-            if (subagent.task.status === "running") {
-              idlePendingProviderThreadIds.add(
-                rootCodexTurn(subagent.parentContext).owner.providerThread.id,
-              );
+          for (const [childNativeThreadId, subagent] of registeredSubagents) {
+            if (
+              isOrchestrationV2WorkActive(subagent.task.status) ||
+              activeSubagentTurnByNativeThread.has(childNativeThreadId)
+            ) {
+              const owner = rootCodexTurn(subagent.parentContext).owner;
+              idlePendingProviderThreadIds.add(owner.providerThread.id);
+              subagentOwnerThreadsById.set(owner.providerThread.id, {
+                threadId: owner.projectionThreadId,
+                providerThreadId: owner.providerThread.id,
+              });
             }
           }
           for (const settled of allSettledTurns) {
@@ -10600,11 +11410,35 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               (openRuntimeRequests.size > 0 && loadedConfig.has(nativeThreadId));
             if (!hasPendingState) continue;
             activeProviderThreadIds.add(rootThread.id);
+            const codexSubagents = yield* serializeSubagentsForRoot({
+              ownerProviderThreadId: rootThread.id,
+              primaryRootTurn: undefined,
+              activeSubagentTurnByNativeThread,
+              registeredSubagents,
+            });
             consumers.push({
               threadId: rootThread.appThreadId,
               providerThreadId: rootThread.id,
               nativeTurnIds: [],
               continueRun: false,
+              ...(codexSubagents.length === 0 ? {} : { codexSubagents }),
+            });
+          }
+          for (const [ownerProviderThreadId, route] of subagentOwnerThreadsById) {
+            if (activeProviderThreadIds.has(ownerProviderThreadId)) continue;
+            activeProviderThreadIds.add(ownerProviderThreadId);
+            const codexSubagents = yield* serializeSubagentsForRoot({
+              ownerProviderThreadId,
+              primaryRootTurn: undefined,
+              activeSubagentTurnByNativeThread,
+              registeredSubagents,
+            });
+            consumers.push({
+              threadId: route.threadId,
+              providerThreadId: route.providerThreadId,
+              nativeTurnIds: [],
+              continueRun: false,
+              ...(codexSubagents.length === 0 ? {} : { codexSubagents }),
             });
           }
           if (consumers.length === 0) {
@@ -10656,7 +11490,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           // Idle release can beat delayed subagent resumes: Codex reports them completed between turns with no resume-expected signal.
           hasPendingBackgroundWork: pendingBackgroundWork,
           // Untraced: the run's event stream calls this once per provider event.
-          hasPendingBackgroundWorkForThread: Effect.fnUntraced(function* (providerThread) {
+          hasPendingBackgroundWorkForThread: Effect.fnUntraced(function* (providerThread, options) {
             const contexts = [
               ...(yield* Ref.get(activeTurns)).values(),
               ...(yield* Ref.get(settledTurns)).values(),
@@ -10673,6 +11507,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 (yield* Ref.get(activeTurns)).has(context.nativeTurnId)
               )
                 return true;
+            }
+            if (options?.includeSubagents === true) {
+              for (const subagent of (yield* Ref.get(subagentThreads)).values()) {
+                if (
+                  isOrchestrationV2WorkActive(subagent.task.status) &&
+                  rootCodexTurn(subagent.parentContext).owner.providerThread.id ===
+                    providerThread.id
+                ) {
+                  return true;
+                }
+              }
             }
             return false;
           }),
@@ -10875,7 +11720,41 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               rootProviderThreads.set(nativeThreadId, resumed);
               registerCliproxyResolver(appThreadId, response.thread.id, threadConfig.proxyProvider);
               yield* releaseGoalUpdates(nativeThreadId);
-              sessionKeeper?.releaseIdleReattach?.(input.providerSessionId);
+              const keptIdle = sessionKeeper?.reattachedIdleConsumer?.(
+                input.providerSessionId,
+                threadInput.providerThread.id,
+              );
+              if (keptIdle !== undefined) {
+                const restoredNativeThreadIds = yield* Effect.gen(function* () {
+                  const savedSubagents = keptIdle.consumer.codexSubagents;
+                  if (savedSubagents === undefined || savedSubagents.length === 0) return [];
+                  const fallbackAppThread =
+                    threadInput.appThread ??
+                    syntheticRootAppThreadFromChild(
+                      keptIdle.consumer.threadId,
+                      resumed,
+                      savedSubagents[0]!.childThread,
+                    );
+                  return yield* restoreKeptCodexSubagents({
+                    savedSubagents,
+                    rootContext: undefined,
+                    fallbackRoot: {
+                      providerThread: resumed,
+                      appThread: fallbackAppThread,
+                      modelSelection: threadInput.modelSelection ?? input.modelSelection,
+                      runtimePolicy: threadInput.runtimePolicy ?? input.runtimePolicy,
+                    },
+                  });
+                }).pipe(Effect.ensuring(keptIdle.release));
+                if (restoredNativeThreadIds.length > 0) {
+                  yield* reconcileKeptSubagents(restoredNativeThreadIds).pipe(Effect.forkIn(scope));
+                }
+              } else {
+                sessionKeeper?.releaseIdleReattach?.(
+                  input.providerSessionId,
+                  threadInput.providerThread.id,
+                );
+              }
               return rootProviderThreads.get(nativeThreadId) ?? resumed;
             }).pipe(
               Effect.catch((cause) =>

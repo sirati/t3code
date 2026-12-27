@@ -171,7 +171,7 @@ export function createThreadEnvironmentAtoms<R, E>(
   }) {
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const threads = yield* EnvironmentThreads.EnvironmentThreads;
-    yield* threads.saveLatestPage({
+    return yield* threads.saveLatestPage({
       environmentId: supervisor.target.environmentId,
       threadId: input.threadId,
     });

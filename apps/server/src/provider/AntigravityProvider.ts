@@ -939,9 +939,22 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const onSessionStarted = Effect.fn("AntigravityProvider.onSessionStarted")(function* (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
     cwd?: string,
-    session?: { readonly resumed?: boolean },
+    session?: { readonly resumed?: boolean; readonly localGateway?: boolean },
   ) {
     if (!settings.enabled) return;
+    if (session?.localGateway === true) {
+      const updatedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* SubscriptionRef.update(metadata, (state) => ({
+        ...state,
+        draft: {
+          ...state.draft,
+          installed: true,
+          version: started.initializeResult.agentInfo?.version || state.draft.version,
+          checkedAt: updatedAt,
+        },
+      }));
+      return;
+    }
     const authoritative = session?.resumed !== true;
     const supportsAudioInput =
       started.initializeResult.agentCapabilities?.promptCapabilities?.audio === true;
@@ -1061,8 +1074,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
 
   const onConfigOptionsUpdated = Effect.fn("AntigravityProvider.onConfigOptionsUpdated")(function* (
     configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
-    update?: { readonly fromCatalogProbe?: boolean },
+    update?: { readonly fromCatalogProbe?: boolean; readonly localGateway?: boolean },
   ) {
+    if (update?.localGateway === true) return;
     // Only catalog probes report a model's default level; live sessions carry per-thread overrides.
     const authoritative = update?.fromCatalogProbe === true;
     observeThinkingLevels(configOptions, authoritative);

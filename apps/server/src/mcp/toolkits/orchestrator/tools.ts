@@ -137,14 +137,14 @@ const TaskCancelTool = Tool.make("task_cancel", {
 
 const TaskReparentTool = Tool.make("task_reparent", {
   description:
-    "Move a delegated subagent you own to another parent thread, or pass `targetParentThreadId: null` to promote it to a top-level thread. Pass `taskId` or `childThreadId`; keeps transcript intact.",
+    "Reparent any local thread (subagent or top-level) under `targetParentThreadId` (`null` promotes); keeps transcript. Need explicit user permission unless you spawned it or its spawner handed it over.",
   parameters: OrchestratorMcpTaskReparentInput,
   success: OrchestratorMcpTaskReparentResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
 })
-  .annotate(Tool.Title, "Move delegated subagent to another parent")
+  .annotate(Tool.Title, "Reparent a local thread")
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 

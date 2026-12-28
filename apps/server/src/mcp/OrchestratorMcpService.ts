@@ -4055,6 +4055,7 @@ const make = Effect.gen(function* () {
                   ...(parent.thread.linkOrigin === undefined
                     ? {}
                     : { linkOrigin: parent.thread.linkOrigin }),
+                  spawnedBy: { threadId: parent.thread.id, title: parent.thread.title },
                   ...(initialMessage === undefined ? {} : { initialMessage }),
                 })
                 .pipe(

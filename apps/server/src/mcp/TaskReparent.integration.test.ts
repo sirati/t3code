@@ -1131,14 +1131,14 @@ describe("task_reparent integration", () => {
           assert.strictEqual(ackStatus.status, "completed");
 
           // Guard assertions:
-          // 1. Unauthorized unrelated caller.
-          const unauthExit = yield* Effect.exit(
-            mcpService.reparentTask(scopeFor(tUnrelated), {
+          // 1. Narrow-mode caller cannot reparent a wider-mode thread.
+          const callerEscalationExit = yield* Effect.exit(
+            mcpService.reparentTask(scopeFor(tNarrow), {
               taskId: taskA.id,
               targetParentThreadId: t2,
             }),
           );
-          assert.isTrue(Exit.isFailure(unauthExit));
+          assert.isTrue(Exit.isFailure(callerEscalationExit));
 
           // 2. Self-reparent.
           const selfExit = yield* Effect.exit(
@@ -1167,14 +1167,14 @@ describe("task_reparent integration", () => {
           );
           assert.isTrue(Exit.isFailure(sameExit));
 
-          // 5. Top-level thread (non-subagent).
-          const nonSubagentExit = yield* Effect.exit(
+          // 5. Promoting an already top-level thread fails cleanly.
+          const alreadyTopLevelExit = yield* Effect.exit(
             mcpService.reparentTask(scopeFor(t1), {
-              childThreadId: t1,
-              targetParentThreadId: t2,
+              childThreadId: tUnrelated,
+              targetParentThreadId: null,
             }),
           );
-          assert.isTrue(Exit.isFailure(nonSubagentExit));
+          assert.isTrue(Exit.isFailure(alreadyTopLevelExit));
 
           // 6. Target with zero runs.
           const emptyTargetExit = yield* Effect.exit(
@@ -1561,6 +1561,446 @@ describe("task_reparent integration", () => {
           });
           assert.strictEqual(movedA.targetParentThreadId, tOther);
           assert.deepStrictEqual(yield* workspaceStore.listByThreadId(threadA), []);
+        }).pipe(Effect.provide(makeTestLayer(adapter)));
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "Scenario 4: adopting active and already-completed mcp:launch top-level threads, non-owner reparent, spawnedBy preservation on promote + re-adopt, and structural guards",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("task-reparent-unrestricted");
+        const turns: Array<StartedTurn> = [];
+        const adapter = makeAdapter(cwd, turns, []);
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const mcpService = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const questionReactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+          const workspaceService = yield* WorkspaceProfileService.WorkspaceProfileService;
+          const workspaceStore = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+          const projectId = ProjectId.make("project:reparent-unrestricted");
+          const parentId = ThreadId.make("thread:parent-u");
+          const otherCallerId = ThreadId.make("thread:caller-u");
+          const activeLaunchId = ThreadId.make("mcp:launch:active-1");
+          const doneLaunchId = ThreadId.make("mcp:launch:done-1");
+          const archivedLaunchId = ThreadId.make("mcp:launch:archived-1");
+          const remoteDelegatedId = ThreadId.make("mcp:launch:remote-1");
+          const workflowStepId = ThreadId.make("mcp:launch:workflow-1");
+
+          const work = yield* workspaceService.createWorkspace({
+            name: "UnrestrictedWork",
+            includeExistingThreads: false,
+          });
+
+          const createAndStart = (
+            id: ThreadId,
+            title: string,
+            promptText: string,
+            extra: Partial<
+              Extract<
+                Parameters<typeof orchestrator.dispatch>[0],
+                { readonly type: "thread.create" }
+              >
+            > = {},
+          ) =>
+            Effect.gen(function* () {
+              yield* orchestrator.dispatch({
+                type: "thread.create",
+                commandId: CommandId.make(`cmd:create-${id}`),
+                threadId: id,
+                projectId,
+                title,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: cwd,
+                createdBy: "agent",
+                creationSource: "mcp",
+                ...extra,
+              });
+              const running = yield* waitForDomainEvent(
+                orchestrator,
+                (event) =>
+                  event.threadId === id &&
+                  event.type === "provider-turn.updated" &&
+                  event.payload.status === "running",
+              );
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`cmd:start-${id}`),
+                threadId: id,
+                messageId: MessageId.make(`msg:start-${id}`),
+                text: promptText,
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "agent",
+                creationSource: "mcp",
+              });
+              yield* worker.drain();
+              yield* Fiber.join(running);
+            });
+
+          yield* createAndStart(parentId, "Parent coordinator", "Coordinate work", {
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* createAndStart(otherCallerId, "Other coordinator", "Help coordinate", {
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* createAndStart(activeLaunchId, "Active launched task", "Run active check", {
+            spawnedBy: { threadId: parentId, title: "Parent coordinator" },
+          });
+          yield* createAndStart(doneLaunchId, "Completed launched task", "Run done check", {
+            spawnedBy: { threadId: parentId, title: "Parent coordinator" },
+          });
+          yield* createAndStart(archivedLaunchId, "Archived launched task", "Old task");
+
+          // Record standalone workspace affinity on activeLaunchId to verify adoption clears it.
+          yield* workspaceStore.upsertMany([
+            {
+              threadId: activeLaunchId,
+              workspaceId: work.workspace.id,
+              seenAt: IsoDateTime.make("2026-04-12T10:00:00.000Z"),
+              lastSentAt: null,
+              sentFromWorkspaceId: null,
+              settledAt: null,
+              archivedAt: null,
+              pinnedAt: null,
+              group: null,
+            },
+          ]);
+
+          // Complete doneLaunchId and settle it while still top-level.
+          const doneTurn = turns.find((entry) => entry.turn.threadId === doneLaunchId)!;
+          const doneCompleted = yield* waitForDomainEvent(
+            orchestrator,
+            (event) =>
+              event.threadId === doneLaunchId &&
+              event.type === "run.updated" &&
+              event.payload.status === "completed",
+          );
+          yield* completeTurn(doneTurn, "Completed top-level work cleanly.");
+          yield* Fiber.join(doneCompleted);
+          yield* worker.drain();
+          yield* orchestrator.dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("cmd:settle-done-launch"),
+            threadId: doneLaunchId,
+          });
+
+          // Archive archivedLaunchId so we can verify archived threads remain rejected.
+          yield* orchestrator.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("cmd:archive-launch"),
+            threadId: archivedLaunchId,
+          });
+
+          // Create structurally un-reparentable threads: remote delegated, workflow step, side chat, provider-native subagent.
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd:create-remote-delegated"),
+            threadId: remoteDelegatedId,
+            projectId,
+            title: "Remote delegated",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            linkOrigin: { sessionId: "sess:remote", label: "Laptop", access: "full-access" },
+            delegatedFrom: {
+              environmentId: EnvironmentId.make("env:laptop"),
+              threadId: ThreadId.make("thread:remote-parent"),
+              title: "Remote parent",
+            },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd:create-workflow-step"),
+            threadId: workflowStepId,
+            projectId,
+            title: "Workflow step",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            linkOrigin: { sessionId: "sess:wf", label: "CI", access: "full-access" },
+            workflowRun: {
+              environmentId: EnvironmentId.make("env:ci"),
+              runId: "wf-run-1",
+              workflow: "ci",
+              step: "test",
+            },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const sideChatId = ThreadId.make("thread:side-chat-1");
+          yield* orchestrator.dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make("cmd:create-side-chat"),
+            sourceThreadId: parentId,
+            targetThreadId: sideChatId,
+            title: "Side chat",
+            sideChat: true,
+            sourcePoint: { type: "latest_stable" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const nativeSubagentId = ThreadId.make("thread:provider-native-1");
+          const now = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("event:create-provider-native"),
+                type: "thread.created",
+                threadId: nativeSubagentId,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: {
+                  ...(yield* orchestrator.getThreadProjection(parentId)).thread,
+                  id: nativeSubagentId,
+                  title: "Provider native child",
+                  createdBy: "agent",
+                  creationSource: "provider",
+                  lineage: {
+                    parentThreadId: parentId,
+                    relationshipToParent: "subagent",
+                    rootThreadId: parentId,
+                  },
+                  forkedFrom: { type: "node", nodeId: NodeId.make("node:native-1") },
+                },
+              },
+            ],
+          });
+
+          // 1. Structural guards must still reject cleanly.
+          for (const blockedId of [
+            archivedLaunchId,
+            remoteDelegatedId,
+            workflowStepId,
+            sideChatId,
+            nativeSubagentId,
+          ]) {
+            const exit = yield* Effect.exit(
+              mcpService.reparentTask(scopeFor(parentId), {
+                childThreadId: blockedId,
+                targetParentThreadId: parentId,
+              }),
+            );
+            assert.isTrue(Exit.isFailure(exit), `Thread ${blockedId} must be rejected`);
+          }
+
+          // 2. Adopt already-completed + settled mcp:launch top-level thread quietly (NO unsolicited wake).
+          const adoptedDone = yield* mcpService.reparentTask(scopeFor(parentId), {
+            childThreadId: doneLaunchId,
+            targetParentThreadId: parentId,
+            clientRequestId: "adopt-done-launch",
+          });
+          assert.isNull(adoptedDone.previousParentThreadId);
+          assert.deepStrictEqual(adoptedDone.previousTaskIds, []);
+          assert.strictEqual(adoptedDone.targetParentThreadId, parentId);
+          assert.isNotNull(adoptedDone.taskId);
+          assert.strictEqual(adoptedDone.status, "completed");
+          assert.strictEqual(adoptedDone.workState, "result_available");
+
+          const parentAfterDoneAdopt = yield* orchestrator.getThreadProjection(parentId);
+          const doneTask = parentAfterDoneAdopt.subagents.find((s) => s.id === adoptedDone.taskId)!;
+          assert.strictEqual(doneTask.status, "completed");
+          assert.strictEqual(doneTask.result, "Completed top-level work cleanly.");
+          assert.strictEqual(doneTask.completionDelivery?.state, "delivered");
+          assert.isUndefined(
+            parentAfterDoneAdopt.runs[0]?.delegatedCompletion?.delivery,
+            "Adopting an already-completed thread must not wake the target parent",
+          );
+          const doneChildProj = yield* orchestrator.getThreadProjection(doneLaunchId);
+          assert.strictEqual(doneChildProj.thread.lineage.parentThreadId, parentId);
+          assert.strictEqual(doneChildProj.thread.lineage.relationshipToParent, "subagent");
+          assert.strictEqual(doneChildProj.thread.lineage.rootThreadId, parentId);
+          assert.strictEqual(doneChildProj.runs[0]?.delegatedTaskId, adoptedDone.taskId);
+
+          // 3. Adopt active mcp:launch top-level thread with a pending question -> clears workspace rows,
+          // re-notifies target parent on pending question, and wakes target parent on completion.
+          const activeChildBefore = yield* orchestrator.getThreadProjection(activeLaunchId);
+          const activeChildRun = activeChildBefore.runs[0]!;
+          const pendingQuestionId = RuntimeRequestId.make("req:adopted-question-1");
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("event:adopted-question-1"),
+                type: "runtime-request.updated",
+                threadId: activeLaunchId,
+                runId: activeChildRun.id,
+                nodeId: activeChildRun.rootNodeId!,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: {
+                  id: pendingQuestionId,
+                  nodeId: activeChildRun.rootNodeId!,
+                  providerTurnId: activeChildBefore.providerTurns[0]?.id ?? null,
+                  nativeRequestRef: null,
+                  kind: "user_input",
+                  status: "pending",
+                  responseCapability: {
+                    type: "live",
+                    providerSessionId: ProviderSessionId.make(`provider-session:${activeLaunchId}`),
+                  },
+                  createdAt: now,
+                  resolvedAt: null,
+                },
+              },
+            ],
+          });
+
+          const adoptedActive = yield* mcpService.reparentTask(scopeFor(parentId), {
+            childThreadId: activeLaunchId,
+            targetParentThreadId: parentId,
+            clientRequestId: "adopt-active-launch",
+          });
+          assert.isNull(adoptedActive.previousParentThreadId);
+          assert.deepStrictEqual(adoptedActive.previousTaskIds, []);
+          assert.strictEqual(adoptedActive.targetParentThreadId, parentId);
+          assert.isNotNull(adoptedActive.taskId);
+          assert.strictEqual(adoptedActive.status, "running");
+          assert.deepStrictEqual(
+            yield* workspaceStore.listByThreadId(activeLaunchId),
+            [],
+            "Adopting a top-level thread must clear its standalone workspace affinity rows",
+          );
+
+          // Trigger question reactor for the emitted target_parent subagent.reparented event.
+          const reparentEvents = yield* orchestrator
+            .streamStoredEventsFrom({ threadId: parentId, afterSequence: 0 })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "subagent.reparented" &&
+                  stored.event.payload.childThreadId === activeLaunchId,
+              ),
+              Stream.take(1),
+              Stream.runCollect,
+            );
+          for (const stored of reparentEvents) {
+            yield* questionReactor.handle(stored.event);
+          }
+          const parentAfterQuestion = yield* orchestrator.getThreadProjection(parentId);
+          assert.isDefined(
+            parentAfterQuestion.runs.find(
+              (run) =>
+                run.status === "queued" &&
+                run.userMessageId ===
+                  MessageId.make(
+                    `message:delegated-task-question:${parentId}:${pendingQuestionId}`,
+                  ),
+            ),
+            "Target parent must be woken for a pending question on the adopted thread",
+          );
+
+          // Complete activeLaunchId -> wakes parentId with its result.
+          const activeTurn = turns.find((entry) => entry.turn.threadId === activeLaunchId)!;
+          const parentReceivedActive = yield* waitForDomainEvent(
+            orchestrator,
+            (event) =>
+              event.threadId === parentId &&
+              event.type === "subagent.updated" &&
+              event.payload.id === adoptedActive.taskId &&
+              event.payload.status === "completed",
+          );
+          yield* completeTurn(activeTurn, "Adopted active task finished.");
+          yield* Fiber.join(parentReceivedActive);
+          yield* worker.drain();
+          const parentAfterComplete = yield* orchestrator.getThreadProjection(parentId);
+          const completedActiveTask = parentAfterComplete.subagents.find(
+            (s) => s.id === adoptedActive.taskId,
+          )!;
+          assert.strictEqual(completedActiveTask.result, "Adopted active task finished.");
+          assert.isTrue(
+            parentAfterComplete.runs.some(
+              (run) =>
+                run.delegatedCompletion?.delivery?.taskIds.includes(adoptedActive.taskId!) === true,
+            ),
+            "Target parent must receive a completion wake when an adopted active thread finishes",
+          );
+
+          // 4. Non-owner caller (otherCallerId) reparents doneLaunchId from parentId to otherCallerId.
+          const movedByNonOwner = yield* mcpService.reparentTask(scopeFor(otherCallerId), {
+            childThreadId: doneLaunchId,
+            targetParentThreadId: otherCallerId,
+            clientRequestId: "non-owner-reparent",
+          });
+          assert.strictEqual(movedByNonOwner.previousParentThreadId, parentId);
+          assert.strictEqual(movedByNonOwner.targetParentThreadId, otherCallerId);
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(doneLaunchId)).thread.lineage.parentThreadId,
+            otherCallerId,
+          );
+
+          // 5. Promote a delegated subagent (without prior spawnedBy) -> records spawnedBy from previous parent,
+          // and re-adopting it back works cleanly!
+          const parentRun = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
+          const freshChildStarted = yield* waitForDomainEvent(
+            orchestrator,
+            (event) =>
+              event.threadId !== parentId &&
+              event.type === "provider-turn.updated" &&
+              event.payload.status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make("cmd:delegate-for-promote"),
+            parentThreadId: parentId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            task: "Promotable child",
+            title: "Promotable child",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(freshChildStarted);
+          const promotableTask = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+            (s) => s.title === "Promotable child",
+          )!;
+          const promotableThreadId = promotableTask.childThreadId!;
+
+          const promoted = yield* mcpService.reparentTask(scopeFor(parentId), {
+            taskId: promotableTask.id,
+            targetParentThreadId: null,
+            clientRequestId: "promote-with-spawner",
+          });
+          assert.isNull(promoted.targetParentThreadId);
+          assert.strictEqual(promoted.previousParentThreadId, parentId);
+          const promotedProj = yield* orchestrator.getThreadProjection(promotableThreadId);
+          assert.deepStrictEqual(promotedProj.thread.spawnedBy, {
+            threadId: parentId,
+            title: "Parent coordinator",
+          });
+
+          // Re-adopt the promoted thread back under otherCallerId cleanly.
+          const readopted = yield* mcpService.reparentTask(scopeFor(otherCallerId), {
+            childThreadId: promotableThreadId,
+            targetParentThreadId: otherCallerId,
+            clientRequestId: "readopt-promoted",
+          });
+          assert.isNull(readopted.previousParentThreadId);
+          assert.strictEqual(readopted.targetParentThreadId, otherCallerId);
+          assert.isNotNull(readopted.taskId);
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(promotableThreadId)).thread.lineage
+              .parentThreadId,
+            otherCallerId,
+          );
         }).pipe(Effect.provide(makeTestLayer(adapter)));
       }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );

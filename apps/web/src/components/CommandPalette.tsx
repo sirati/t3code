@@ -192,6 +192,7 @@ import { resolvePastedPath } from "@t3tools/shared/path";
 import {
   dispatchCommandPalette,
   getCommandPaletteReturnFocus,
+  runCommandPaletteAfterClose,
   useCommandPaletteMount,
   useCommandPalettePopupMount,
   useCommandPaletteStore,
@@ -454,6 +455,7 @@ function CommandPaletteDialog(props: {
       data-palette-mode={props.mode}
       data-testid="command-palette"
       finalFocus={() => {
+        if (runCommandPaletteAfterClose()) return false;
         if (restoreWorkspaceFocusFromPalette()) return false;
         const returnFocus = getCommandPaletteReturnFocus();
         if (returnFocus === false) return false;

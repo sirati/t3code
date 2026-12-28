@@ -218,6 +218,46 @@ describe("thread undo shortcut", () => {
   });
 });
 
+describe("thread rename shortcut", () => {
+  it("matches F2 in the composer and non-editable focus, and ignores terminals, previews, and other inputs", () => {
+    const f2 = event({ key: "F2", code: "F2" });
+    assert.strictEqual(
+      resolveShortcutCommand(f2, DEFAULT_RESOLVED_KEYBINDINGS, {
+        platform: "MacIntel",
+        context: { editableFocus: false },
+      }),
+      "thread.rename",
+    );
+    assert.strictEqual(
+      resolveShortcutCommand(f2, DEFAULT_RESOLVED_KEYBINDINGS, {
+        platform: "Win32",
+        context: { editableFocus: true, composerFocus: true },
+      }),
+      "thread.rename",
+    );
+    for (const context of [
+      { editableFocus: true, composerFocus: false },
+      { terminalFocus: true },
+      { previewFocus: true },
+    ]) {
+      assert.isNull(
+        resolveShortcutCommand(f2, DEFAULT_RESOLVED_KEYBINDINGS, {
+          platform: "MacIntel",
+          context,
+        }),
+      );
+    }
+    assert.strictEqual(
+      shortcutLabelForCommand(DEFAULT_RESOLVED_KEYBINDINGS, "thread.rename", "MacIntel"),
+      "F2",
+    );
+    assert.strictEqual(
+      shortcutLabelForCommand(DEFAULT_RESOLVED_KEYBINDINGS, "thread.rename", "Win32"),
+      "F2",
+    );
+  });
+});
+
 describe("split/new/close terminal shortcuts", () => {
   it("supports when expressions", () => {
     const keybindings = compile([

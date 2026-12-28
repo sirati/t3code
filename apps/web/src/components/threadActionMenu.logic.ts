@@ -288,6 +288,7 @@ export const THREAD_ACTION_SHORTCUTS: Partial<Record<ThreadActionMenuId, Keybind
   unsettle: "thread.settle",
   pin: "thread.pin",
   unpin: "thread.pin",
+  rename: "thread.rename",
   "regenerate-title": "thread.regenerateTitle",
 };
 

@@ -17,6 +17,7 @@ export type HardwareKeyboardCommand =
   | "terminal"
   | "review"
   | "copyThreadReference"
+  | "renameThread"
   | "toggleSidebar"
   | "cycleHost";
 

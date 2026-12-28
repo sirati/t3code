@@ -39,6 +39,7 @@ vi.mock(import("../../state/entities"), async (importOriginal) => ({
 }));
 
 import { render } from "../../../test/render";
+import type { ChatHeaderHandle } from "./ChatHeader";
 import { useThreadLifecycle } from "./useThreadLifecycle";
 
 const environmentId = EnvironmentId.make("environment:test");
@@ -105,6 +106,7 @@ function RestoreBranchHarness(props: {
   readonly refreshGitStatus: () => void;
   readonly focusComposer: () => void;
   readonly shell?: EnvironmentThreadShell;
+  readonly chatHeaderRef?: { readonly current: ChatHeaderHandle | null };
   readonly onShortcuts?: (shortcuts: Shortcuts) => void;
   readonly resetLocalDispatch?: () => void;
   readonly setThreadError?: (threadId: ThreadId | null, error: string | null) => void;
@@ -129,6 +131,7 @@ function RestoreBranchHarness(props: {
     activePendingApproval: null as never,
     activePendingUserInput: null as never,
     gitStatusQuery: { refresh: props.refreshGitStatus },
+    chatHeaderRef: props.chatHeaderRef ?? { current: null },
     composerRef: {
       current: {
         focusAtEnd: props.focusComposer,

@@ -1,13 +1,14 @@
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { createRef, type Ref } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
-const persisted = vi.hoisted(() => ({ title: "" }));
+const persisted = vi.hoisted(() => ({ title: "", canOperate: true }));
 const openMenu = vi.hoisted(() => vi.fn());
 vi.mock(import("../../state/session"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useEnvironmentScope: () => true,
-  readEnvironmentScope: () => true,
+  useEnvironmentScope: () => persisted.canOperate,
+  readEnvironmentScope: () => persisted.canOperate,
 }));
 vi.mock(import("../../state/use-orchestration-command"), async (importOriginal) => ({
   ...(await importOriginal()),
@@ -22,16 +23,23 @@ vi.mock(import("~/hooks/useThreadActionMenu"), () => ({
 }));
 
 import { render } from "../../../test/render";
-import { ChatHeader } from "./ChatHeader";
+import { ChatHeader, type ChatHeaderHandle } from "./ChatHeader";
 
-function header(title: string) {
+function header(
+  title: string,
+  options?: {
+    readonly ref?: Ref<ChatHeaderHandle>;
+    readonly isServerThread?: boolean;
+  },
+) {
   return (
     <>
       <ChatHeader
+        ref={options?.ref}
         activeThreadEnvironmentId={EnvironmentId.make("environment")}
         activeThreadId={ThreadId.make("thread")}
         activeThreadTitle={title}
-        isServerThread
+        isServerThread={options?.isServerThread ?? true}
         activeProject={null}
         parentThreadLink={null}
         onOpenThread={() => {}}
@@ -47,6 +55,7 @@ it.each(["blur", "Enter"] as const)(
   "preserves a concurrent title update when an untouched rename ends with %s",
   async (finish) => {
     persisted.title = "New thread";
+    persisted.canOperate = true;
     await using screen = await render(header(persisted.title));
     await screen.getByRole("button", { name: "Thread actions for New thread" }).dblClick();
     const input = screen.getByRole("textbox", { name: "Thread title" });
@@ -85,3 +94,38 @@ it.each(["blur", "Enter"] as const)(
     expect(persisted.title).toBe("My edited title");
   },
 );
+
+it("starts inline rename via ChatHeaderHandle, guards re-entry/draft/read-only, and commits or cancels", async () => {
+  persisted.title = "Initial thread";
+  persisted.canOperate = true;
+  const ref = createRef<ChatHeaderHandle>();
+  await using screen = await render(header(persisted.title, { ref }));
+
+  expect(ref.current?.startRename()).toBe(true);
+  const input = screen.getByRole("textbox", { name: "Thread title" });
+  await expect.element(input).toHaveFocus();
+  await expect.element(input).toHaveValue("Initial thread");
+  const inputElement = input.element() as HTMLInputElement;
+  expect(inputElement.selectionStart).toBe(0);
+  expect(inputElement.selectionEnd).toBe("Initial thread".length);
+  expect(ref.current?.startRename()).toBe(false);
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(input).not.toBeInTheDocument();
+  expect(persisted.title).toBe("Initial thread");
+
+  expect(ref.current?.startRename()).toBe(true);
+  await screen.getByRole("textbox", { name: "Thread title" }).fill("Renamed via F2");
+  await userEvent.keyboard("{Enter}");
+  await expect
+    .element(screen.getByRole("textbox", { name: "Thread title" }))
+    .not.toBeInTheDocument();
+  expect(persisted.title).toBe("Renamed via F2");
+
+  await screen.rerender(header(persisted.title, { ref, isServerThread: false }));
+  expect(ref.current?.startRename()).toBe(false);
+
+  persisted.canOperate = false;
+  await screen.rerender(header(persisted.title, { ref, isServerThread: true }));
+  expect(ref.current?.startRename()).toBe(false);
+});

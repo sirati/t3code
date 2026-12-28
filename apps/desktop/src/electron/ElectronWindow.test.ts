@@ -106,4 +106,35 @@ describe("ElectronWindow", () => {
       assert.isTrue(current._tag === "Some" && current.value === ordinary);
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect("reveals without stealing focus when focus is false", () =>
+    Effect.gen(function* () {
+      const electronWindow = yield* ElectronWindow.ElectronWindow;
+      const hiddenWindow = {
+        id: 1,
+        isDestroyed: () => false,
+        isMinimized: () => false,
+        isVisible: () => false,
+        show: vi.fn(),
+        showInactive: vi.fn(),
+        focus: vi.fn(),
+        restore: vi.fn(),
+      };
+
+      yield* electronWindow.reveal(hiddenWindow as unknown as Electron.BrowserWindow, {
+        focus: false,
+      });
+
+      assert.equal(hiddenWindow.showInactive.mock.calls.length, 1);
+      assert.equal(hiddenWindow.show.mock.calls.length, 0);
+      assert.equal(hiddenWindow.focus.mock.calls.length, 0);
+      assert.equal(appFocusMock.mock.calls.length, 0);
+
+      yield* electronWindow.reveal(hiddenWindow as unknown as Electron.BrowserWindow);
+
+      assert.equal(hiddenWindow.show.mock.calls.length, 1);
+      assert.equal(hiddenWindow.focus.mock.calls.length, 1);
+      assert.deepEqual(appFocusMock.mock.calls, [[{ steal: true }]]);
+    }).pipe(Effect.provide(layerTestFor("darwin"))),
+  );
 });

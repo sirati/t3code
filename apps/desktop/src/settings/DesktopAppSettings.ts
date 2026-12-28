@@ -39,6 +39,7 @@ export interface DesktopSettings {
   readonly linuxPasswordStore: LinuxPasswordStorePreference;
   readonly mainWindowBounds: DesktopWindowBounds | null;
   readonly mainWindowMaximized: boolean;
+  readonly mainWindowFullScreen: boolean;
   readonly serverExposureMode: DesktopServerExposureMode;
   readonly tailscaleServeEnabled: boolean;
   readonly tailscaleServePort: number;
@@ -81,6 +82,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   linuxPasswordStore: DEFAULT_LINUX_PASSWORD_STORE,
   mainWindowBounds: null,
   mainWindowMaximized: false,
+  mainWindowFullScreen: false,
   serverExposureMode: "local-only",
   tailscaleServeEnabled: false,
   tailscaleServePort: DEFAULT_TAILSCALE_SERVE_PORT,
@@ -109,6 +111,7 @@ const DesktopSettingsDocument = Schema.Struct({
   linuxPasswordStore: optionalReadableKey(Schema.Unknown),
   mainWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
   mainWindowMaximized: optionalReadableKey(Schema.Boolean),
+  mainWindowFullScreen: optionalReadableKey(Schema.Boolean),
   serverExposureMode: optionalReadableKey(DesktopServerExposureModeSchema),
   tailscaleServeEnabled: optionalReadableKey(Schema.Boolean),
   tailscaleServePort: optionalReadableKey(Schema.Number),
@@ -171,6 +174,7 @@ export class DesktopAppSettings extends Context.Service<
     readonly setMainWindowBounds: (
       bounds: DesktopWindowBounds,
       isMaximized: boolean,
+      isFullScreen?: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setServerExposureMode: (
       mode: DesktopServerExposureMode,
@@ -242,6 +246,7 @@ function normalizeDesktopSettingsDocument(
     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
     mainWindowBounds,
     mainWindowMaximized: mainWindowBounds !== null && parsed.mainWindowMaximized === true,
+    mainWindowFullScreen: mainWindowBounds !== null && parsed.mainWindowFullScreen === true,
     serverExposureMode:
       parsed.serverExposureMode === "network-accessible" ? "network-accessible" : "local-only",
     tailscaleServeEnabled: parsed.tailscaleServeEnabled === true,
@@ -275,6 +280,9 @@ function toDesktopSettingsDocument(
   }
   if (settings.mainWindowMaximized) {
     document.mainWindowMaximized = true;
+  }
+  if (settings.mainWindowFullScreen) {
+    document.mainWindowFullScreen = true;
   }
   if (settings.serverExposureMode !== defaults.serverExposureMode) {
     document.serverExposureMode = settings.serverExposureMode;
@@ -322,15 +330,18 @@ function setMainWindowBounds(
   settings: DesktopSettings,
   bounds: DesktopWindowBounds,
   isMaximized: boolean,
+  isFullScreen = false,
 ): DesktopSettings {
   return settings.mainWindowBounds !== null &&
     desktopWindowBoundsEquivalence(settings.mainWindowBounds, bounds) &&
-    settings.mainWindowMaximized === isMaximized
+    settings.mainWindowMaximized === isMaximized &&
+    settings.mainWindowFullScreen === isFullScreen
     ? settings
     : {
         ...settings,
         mainWindowBounds: bounds,
         mainWindowMaximized: isMaximized,
+        mainWindowFullScreen: isFullScreen,
       };
 }
 
@@ -565,19 +576,24 @@ export const make = Effect.gen(function* () {
       );
       return yield* SynchronizedRef.setAndGet(settingsRef, settings);
     }).pipe(Effect.withSpan("desktop.settings.load")),
-    setMainWindowBounds: Effect.fn("desktop.settings.setMainWindowBounds")(
-      function* (bounds, isMaximized) {
-        yield* Effect.annotateCurrentSpan({
-          x: bounds.x,
-          y: bounds.y,
-          width: bounds.width,
-          height: bounds.height,
-          isMaximized,
-        });
+    setMainWindowBounds: Effect.fn("desktop.settings.setMainWindowBounds")(function* (
+      bounds,
+      isMaximized,
+      isFullScreen = false,
+    ) {
+      yield* Effect.annotateCurrentSpan({
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+        isMaximized,
+        isFullScreen,
+      });
 
-        return yield* persist((settings) => setMainWindowBounds(settings, bounds, isMaximized));
-      },
-    ),
+      return yield* persist((settings) =>
+        setMainWindowBounds(settings, bounds, isMaximized, isFullScreen),
+      );
+    }),
     setServerExposureMode: Effect.fn("desktop.settings.setServerExposureMode")(function* (mode) {
       yield* Effect.annotateCurrentSpan({ mode });
 
@@ -649,11 +665,15 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
       return DesktopAppSettings.of({
         get: SynchronizedRef.get(settingsRef),
         load: SynchronizedRef.get(settingsRef),
-        setMainWindowBounds: Effect.fn("DesktopAppSettings.setMainWindowBounds")(
-          function (bounds, isMaximized) {
-            return update((settings) => setMainWindowBounds(settings, bounds, isMaximized));
-          },
-        ),
+        setMainWindowBounds: Effect.fn("DesktopAppSettings.setMainWindowBounds")(function (
+          bounds,
+          isMaximized,
+          isFullScreen = false,
+        ) {
+          return update((settings) =>
+            setMainWindowBounds(settings, bounds, isMaximized, isFullScreen),
+          );
+        }),
         setServerExposureMode: Effect.fn("DesktopAppSettings.setServerExposureMode")(
           function (mode) {
             return update((settings) => setServerExposureMode(settings, mode));

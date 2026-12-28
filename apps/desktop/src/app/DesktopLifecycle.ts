@@ -231,12 +231,18 @@ function quitFromSignal(
 
 const make = (quit: QuitState): DesktopLifecycle["Service"] => ({
   relaunch: Effect.fn("desktop.lifecycle.relaunch")(function* (reason, channelSwitch) {
+    const desktopWindow = yield* DesktopWindow.DesktopWindow;
     const electronApp = yield* ElectronApp.ElectronApp;
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const state = yield* DesktopState.DesktopState;
     yield* logLifecycleInfo("desktop relaunch requested", { reason });
     yield* Effect.gen(function* () {
       yield* Effect.yieldNow;
+      yield* desktopWindow.prepareRelaunchHandoff.pipe(
+        Effect.catchCause((cause) =>
+          logLifecycleError("failed to prepare window relaunch handoff", { reason, cause }),
+        ),
+      );
       if (!channelSwitch && quit.phase === "running") yield* startWaitingForShutdown(quit);
       yield* Ref.set(state.quitting, true);
       const shutdown = requestDesktopShutdownAndWait();

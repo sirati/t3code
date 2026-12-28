@@ -412,6 +412,10 @@
       "types": "./src/state/itemSupport.ts",
       "default": "./src/state/itemSupport.ts"
     },
+    "./state/local-model-status": {
+      "types": "./src/state/localModelStatus.ts",
+      "default": "./src/state/localModelStatus.ts"
+    },
     "./state/models": {
       "types": "./src/state/models.ts",
       "default": "./src/state/models.ts"

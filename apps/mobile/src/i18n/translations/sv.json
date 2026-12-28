@@ -3709,6 +3709,8 @@
   "43d4ed1d0f0b2b36": "Öppna överordnad",
   "79439ef13d052933": "Kön är pausad",
   "9df6e76c54408bf3": "Återuppta kön",
+  "0c8ce837097695ac": "Skicka alla",
+  "5762b81c5ebb5adc": ["Kunde inte skicka köade meddelanden. ", ["reason"]],
   "5ac735f4140f3a07": ["Kunde inte skicka köat meddelande. ", ["reason"]],
   "6d49600afc9dede2": "Inga meddelanden väntar i kön.",
   "509a461bc24d0107": "Bilagor",
@@ -13365,8 +13367,20 @@
   "a8a01b8a08fd9401": "Inga meddelanden mottagna än",
   "3be71694b48d9b4d": "Inkommande meddelanden mellan agenter som hanteras av den här brevlådan visas här ett i taget.",
   "660cc8dae49b790d": "Kunde inte skicka köat meddelande",
+  "dda30421d5aadcde": "Kunde inte skicka köade meddelanden",
   "5d10a3131a8d5949": "Automatisering",
   "4fb2612d7b539d95": "Kunde inte återuppta kön",
+  "59a5986fcb74e47f": "Slutför redigeringen innan du skickar alla köade meddelanden",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Skicka ", ["count"], " köat meddelande in i den aktuella omgången"],
+        "other": ["Skicka alla ", ["count"], " köade meddelanden in i den aktuella omgången"]
+      }
+    ]
+  ],
   "88fd7892a67d9bac": "Öppnar meddelandet i inmatningsfältet för redigering",
   "b5e9dcc6e500bf20": ["Skicka nu, köat meddelande ", ["number"]],
   "2ef0a0cae25e2ffd": "Kön är pausad",

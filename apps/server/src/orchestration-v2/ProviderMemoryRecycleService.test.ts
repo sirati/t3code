@@ -407,6 +407,164 @@ describe("Linux /proc and cgroup process inspection parsers", () => {
       });
     }
   });
+
+  it("exempts configured and T3CODE_MCP_SERVER-tagged stdio MCP servers and their descendants while still blocking on real jobs or shell-spawned commands", () => {
+    const agyStatus = "Name:\tagy\nVmRSS:\t 1500000 kB\nVmSwap:\t  600000 kB\n";
+    const keeperProc: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 1001,
+      comm: "t3-session-keep",
+      cmdline: [
+        "/nix/store/abc-t3code-session-keeper/bin/t3-session-keeper",
+        "serve",
+        "/run/x.sock",
+      ],
+    };
+    const agyProc: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 1002,
+      comm: "agy",
+      cmdline: ["agy", "acp", "--disable-telemetry"],
+      statusText: agyStatus,
+    };
+    const configuredMcpServers = [
+      { command: "mayday-mcp-stdio", args: [] },
+      { command: "npx", args: ["-y", "@acme/tools-mcp"] },
+    ];
+
+    // 1. Already-running scope (no T3CODE_MCP_SERVER=1 yet): configured stdio MCP server + wrapper -> child descendant + T3 acp-mcp-bridge.
+    const maydayUntagged: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 1010,
+      ppid: 1002,
+      pgid: 1002,
+      comm: "mayday-mcp-stdi",
+      cmdline: ["/nix/store/xyz-mayday/bin/mayday-mcp-stdio"],
+    };
+    const npxWrapper: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 1011,
+      ppid: 1002,
+      pgid: 1002,
+      comm: "npx",
+      cmdline: ["/usr/bin/npx", "-y", "@acme/tools-mcp", "--port", "0"],
+    };
+    const npxChild: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 1012,
+      ppid: 1011,
+      pgid: 1002,
+      comm: "node",
+      cmdline: ["node", "/home/user/.npm/_npx/acme/bin/tools-mcp.js"],
+    };
+    const acpBridge: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 1013,
+      ppid: 1002,
+      pgid: 1002,
+      comm: "node",
+      cmdline: ["/usr/bin/node", "/opt/t3/bin.mjs", "acp-mcp-bridge"],
+    };
+
+    expect(
+      ProviderMemoryRecycleService.inspectLinuxScopeProcesses(
+        [keeperProc, agyProc, maydayUntagged, npxWrapper, npxChild, acpBridge],
+        { configuredStdioMcpServers: configuredMcpServers },
+      ),
+    ).toEqual({
+      agyPid: 1002,
+      memoryBytes: (1_500_000 + 600_000) * 1024,
+      hasLiveChildProcesses: false,
+    });
+
+    // 2. Tagged stdio MCP server (T3CODE_MCP_SERVER=1 via environText or isMcpServer flag), even without configured list.
+    const taggedMcp: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 1020,
+      ppid: 1002,
+      comm: "custom-mcp",
+      cmdline: ["/opt/custom-mcp"],
+      environText: "PATH=/usr/bin\0T3CODE_MCP_SERVER=1\0",
+    };
+    const taggedMcpChild: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 1021,
+      ppid: 1020,
+      comm: "worker",
+      cmdline: ["worker", "--serve"],
+    };
+    const flagTaggedMcp: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 1022,
+      ppid: 1002,
+      comm: "other-mcp",
+      cmdline: ["/opt/other-mcp"],
+      isMcpServer: true,
+    };
+    expect(
+      ProviderMemoryRecycleService.inspectLinuxScopeProcesses([
+        keeperProc,
+        agyProc,
+        taggedMcp,
+        taggedMcpChild,
+        flagTaggedMcp,
+      ]),
+    ).toEqual({
+      agyPid: 1002,
+      memoryBytes: (1_500_000 + 600_000) * 1024,
+      hasLiveChildProcesses: false,
+    });
+
+    // 3. Configured MCP server + real background job still blocks recycling.
+    const realJob: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 2001,
+      ppid: 1002,
+      comm: "cargo",
+      cmdline: ["cargo", "build", "--release"],
+    };
+    expect(
+      ProviderMemoryRecycleService.inspectLinuxScopeProcesses(
+        [keeperProc, agyProc, maydayUntagged, realJob],
+        { configuredStdioMcpServers: configuredMcpServers },
+      ),
+    ).toEqual({
+      agyPid: 1002,
+      memoryBytes: (1_500_000 + 600_000) * 1024,
+      hasLiveChildProcesses: true,
+    });
+
+    // 4. Safety check: a tool shell running the same binary name outside ppid === agy.pid is NOT exempted.
+    const toolShell: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 2010,
+      ppid: 1002,
+      comm: "bash",
+      cmdline: ["bash", "-c", "mayday-mcp-stdio"],
+    };
+    const shellSpawnedSameName: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 2011,
+      ppid: 2010,
+      comm: "mayday-mcp-stdi",
+      cmdline: ["/nix/store/xyz-mayday/bin/mayday-mcp-stdio"],
+    };
+    expect(
+      ProviderMemoryRecycleService.inspectLinuxScopeProcesses(
+        [keeperProc, agyProc, toolShell, shellSpawnedSameName],
+        { configuredStdioMcpServers: configuredMcpServers },
+      ),
+    ).toEqual({
+      agyPid: 1002,
+      memoryBytes: (1_500_000 + 600_000) * 1024,
+      hasLiveChildProcesses: true,
+    });
+    // Even if the shell exited and reparented the process away from agy (ppid = 1), it is NOT exempted without T3CODE_MCP_SERVER=1.
+    const orphanedSameName: ProviderMemoryRecycleService.LinuxProcessSnapshot = {
+      pid: 2012,
+      ppid: 1,
+      comm: "mayday-mcp-stdi",
+      cmdline: ["/nix/store/xyz-mayday/bin/mayday-mcp-stdio"],
+    };
+    expect(
+      ProviderMemoryRecycleService.inspectLinuxScopeProcesses(
+        [keeperProc, agyProc, orphanedSameName],
+        { configuredStdioMcpServers: configuredMcpServers },
+      ),
+    ).toEqual({
+      agyPid: 1002,
+      memoryBytes: (1_500_000 + 600_000) * 1024,
+      hasLiveChildProcesses: true,
+    });
+  });
 });
 
 describe("ProviderMemoryRecycleService", () => {

@@ -314,6 +314,108 @@ it.effect.each(["startup", "shutdown"] as const)(
     }).pipe(Effect.provide(layerRecoveryTest)),
 );
 
+it.effect.each(["startup", "shutdown"] as const)(
+  "stops stale ready and starting provider session rows on deleted threads during %s reconciliation",
+  (trigger) =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+
+      const deletedDetachedThread = yield* createThread("deleted-detached-session", {
+        deletedAt: now,
+      });
+      const deletedBoundThread = yield* createThread("deleted-bound-session", {
+        deletedAt: now,
+      });
+      const deletedDetachedSessionId = ProviderSessionId.make("session:recovery:deleted-detached");
+      const deletedBoundSessionId = ProviderSessionId.make("session:recovery:deleted-bound");
+
+      yield* projections.apply({
+        id: EventId.make("event:recovery:deleted-detached:attached"),
+        type: "provider-session.attached",
+        threadId: deletedDetachedThread,
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: deletedDetachedSessionId,
+          driver,
+          providerInstanceId,
+          status: "ready",
+          cwd: "/workspace",
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:recovery:deleted-detached:detached"),
+        type: "provider-session.detached",
+        threadId: deletedDetachedThread,
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          providerSessionId: deletedDetachedSessionId,
+          detachedAt: now,
+          reason: "Thread deleted.",
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:recovery:deleted-bound:attached"),
+        type: "provider-session.attached",
+        threadId: deletedBoundThread,
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: deletedBoundSessionId,
+          driver,
+          providerInstanceId,
+          status: "starting",
+          cwd: "/workspace",
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+
+      const summary = yield* recovery.reconcile(trigger);
+      assert.equal(summary.stoppedSessions, 2);
+
+      const rows = yield* sql<{ readonly provider_session_id: string; readonly status: string }>`
+        SELECT provider_session_id, status
+        FROM orchestration_v2_projection_provider_sessions
+        WHERE provider_session_id IN (${deletedDetachedSessionId}, ${deletedBoundSessionId})
+        ORDER BY provider_session_id ASC
+      `;
+      assert.deepEqual(rows, [
+        { provider_session_id: deletedBoundSessionId, status: "stopped" },
+        { provider_session_id: deletedDetachedSessionId, status: "stopped" },
+      ]);
+
+      const remainingBindings = yield* sql<{ readonly count: number }>`
+        SELECT COUNT(*) AS count
+        FROM orchestration_v2_projection_provider_session_bindings
+        WHERE provider_session_id IN (${deletedDetachedSessionId}, ${deletedBoundSessionId})
+      `;
+      assert.equal(remainingBindings[0]?.count, 0);
+
+      // Idempotent on repeat reconciliation.
+      const eventStore = yield* EventStore.EventStoreV2;
+      const sequence = yield* eventStore.latestSequence();
+      const repeat = yield* recovery.reconcile(trigger);
+      assert.equal(repeat.stoppedSessions, 0);
+      assert.equal(yield* eventStore.latestSequence(), sequence);
+    }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
 it.effect("selects unfinished recovery work without reading settled thread histories", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;

@@ -619,6 +619,10 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
                 env,
                 signal: new AbortController().signal,
               });
+              const emitter = child as unknown as { listenerCount?: (event: string) => number };
+              if (typeof emitter.listenerCount === "function") {
+                assert.isAtMost(emitter.listenerCount("exit"), 1);
+              }
               return {
                 initializationResult: async () => ({}),
                 setMcpServers: async () => ({ errors: {} }),

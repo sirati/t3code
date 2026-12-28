@@ -7,6 +7,7 @@ import {
   applyOrchestrationV2ThreadVisit,
   pendingGuestMessageCount,
   ProviderRequestKind,
+  ProviderSessionId,
 } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
@@ -57,6 +58,7 @@ import type {
   OrchestrationV2OlderSettledCount,
   OrchestrationV2OlderSettledCursor,
   OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2ProviderSession,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
@@ -1356,6 +1358,18 @@ export interface ProjectionStoreV2Shape {
       readonly exclude?: ReadonlyArray<string>;
     },
   ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
+  readonly getDeletedThreadStaleProviderSessions?: () => Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: ThreadId;
+      readonly session: OrchestrationV2ProviderSession;
+      readonly hasBinding: boolean;
+    }>,
+    ProjectionStoreV2Error
+  >;
+  readonly getSharedProviderSessionIds?: (
+    sessionIds: ReadonlyArray<ProviderSessionId>,
+    excludingThreadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlySet<ProviderSessionId>, ProjectionStoreV2Error>;
   readonly getUnreadableThreadIds: () => Effect.Effect<
     ReadonlyArray<ThreadId>,
     ProjectionStoreV2Error
@@ -7862,6 +7876,107 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ORDER BY updated_at ASC, thread_id ASC
         `;
         return rows.map((row) => ThreadId.make(row.thread_id));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    const getDeletedThreadStaleProviderSessions = Effect.fn(
+      "ProjectionStore.getDeletedThreadStaleProviderSessions",
+    )(function* () {
+      const rows = yield* sql<{
+        readonly thread_id: string | null;
+        readonly payload_json: string;
+        readonly has_binding: number;
+      }>`
+        SELECT
+          COALESCE(
+            (
+              SELECT bindings.thread_id
+              FROM orchestration_v2_projection_provider_session_bindings AS bindings
+              WHERE bindings.provider_session_id = session.provider_session_id
+              ORDER BY bindings.thread_id ASC
+              LIMIT 1
+            ),
+            session.thread_id
+          ) AS thread_id,
+          session.payload_json,
+          EXISTS (
+            SELECT 1
+            FROM orchestration_v2_projection_provider_session_bindings AS bindings
+            WHERE bindings.provider_session_id = session.provider_session_id
+          ) AS has_binding
+        FROM orchestration_v2_projection_provider_sessions AS session
+        WHERE session.rowid IN (
+          SELECT rowid FROM orchestration_v2_projection_provider_sessions
+            INDEXED BY orchestration_v2_projection_provider_sessions_instance_status_idx
+          WHERE status <> 'stopped'
+        )
+          AND (
+            session.status <> 'error'
+            OR CASE WHEN json_valid(session.payload_json)
+              THEN json_array_length(session.payload_json, '$.extensionStatuses') > 0
+              ELSE 0 END
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM orchestration_v2_projection_provider_session_bindings AS binding
+            JOIN orchestration_v2_projection_threads AS thread
+              ON thread.thread_id = binding.thread_id
+            WHERE binding.provider_session_id = session.provider_session_id
+              AND thread.deleted_at IS NULL
+          )
+          AND NOT (
+            session.thread_id IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_provider_session_bindings AS binding
+              WHERE binding.provider_session_id = session.provider_session_id
+            )
+            AND EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_threads AS thread
+              WHERE thread.thread_id = session.thread_id
+                AND thread.deleted_at IS NULL
+            )
+          )
+        ORDER BY session.updated_at ASC, session.provider_session_id ASC
+      `.pipe(Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })));
+      const results: Array<{
+        readonly threadId: ThreadId;
+        readonly session: OrchestrationV2ProviderSession;
+        readonly hasBinding: boolean;
+      }> = [];
+      for (const row of rows) {
+        if (row.thread_id === null) continue;
+        const threadId = ThreadId.make(row.thread_id);
+        const session = yield* decodeProviderSessionPayload(row.payload_json).pipe(
+          Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
+        );
+        results.push({ threadId, session, hasBinding: row.has_binding === 1 });
+      }
+      return results;
+    });
+
+    const getSharedProviderSessionIds = Effect.fn("ProjectionStore.getSharedProviderSessionIds")(
+      function* (
+        sessionIds: ReadonlyArray<ProviderSessionId>,
+        excludingThreadIds: ReadonlyArray<ThreadId>,
+      ) {
+        if (sessionIds.length === 0) return new Set<ProviderSessionId>();
+        const rows = yield* sql<{ readonly provider_session_id: string }>`
+          SELECT DISTINCT binding.provider_session_id
+          FROM orchestration_v2_projection_provider_session_bindings AS binding
+          JOIN orchestration_v2_projection_threads AS thread
+            ON thread.thread_id = binding.thread_id
+          WHERE binding.provider_session_id IN (
+            SELECT value FROM json_each(${encodeIdList(sessionIds)})
+          )
+            AND thread.deleted_at IS NULL
+            AND binding.thread_id NOT IN (
+              SELECT value FROM json_each(${encodeIdList(excludingThreadIds)})
+            )
+        `;
+        return new Set(rows.map((row) => ProviderSessionId.make(row.provider_session_id)));
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
@@ -15185,6 +15300,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
       getArmedProviderErrorRecoveryThreads: readOnReader(getArmedProviderErrorRecoveryThreads),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
+      getDeletedThreadStaleProviderSessions: readOnReader(getDeletedThreadStaleProviderSessions),
+      getSharedProviderSessionIds: readOnReader(getSharedProviderSessionIds),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),
       getThreadSnapshotWindow: readOnReader(getThreadSnapshotWindow),

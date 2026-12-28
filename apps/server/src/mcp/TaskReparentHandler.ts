@@ -1,5 +1,6 @@
 import {
   isListedThreadLineage,
+  isProviderNativeSubagentThread,
   OrchestratorMcpFailure,
   type CommandId,
   type NodeId,
@@ -79,7 +80,7 @@ export const reparentTask = Effect.fn("TaskReparentHandler.reparentTask")(functi
   if (input.taskId === undefined && input.childThreadId === undefined) {
     return yield* failure(
       "invalid_request",
-      "Pass either `taskId` or `childThreadId` to identify the subagent to reparent.",
+      "Pass either `taskId` or `childThreadId` to identify the thread to reparent.",
     );
   }
 
@@ -106,24 +107,6 @@ export const reparentTask = Effect.fn("TaskReparentHandler.reparentTask")(functi
     return yield* deps.threadManagement
       .getThreadShell(threadId)
       .pipe(Effect.mapError(deps.threadManagementFailure));
-  });
-
-  // Untraced: lineage walk inside reparentTask.
-  const isStrictAncestor = Effect.fnUntraced(function* (
-    ancestorId: ThreadId,
-    descendantId: ThreadId,
-  ) {
-    const seen = new Set<ThreadId>();
-    let current: ThreadId | null = descendantId;
-    while (current !== null && !seen.has(current)) {
-      seen.add(current);
-      const shell: OrchestrationV2ThreadShell | null = yield* getShellOrNull(current);
-      if (shell === null || shell.deletedAt !== null) return false;
-      const parent: ThreadId | null = shell.lineage.parentThreadId;
-      if (parent === ancestorId) return true;
-      current = parent;
-    }
-    return false;
   });
 
   // Untraced: lineage walk inside reparentTask.
@@ -156,7 +139,7 @@ export const reparentTask = Effect.fn("TaskReparentHandler.reparentTask")(functi
     readonly taskId: NodeId | null;
     readonly previousTaskIds: ReadonlyArray<NodeId>;
     readonly childThreadId: ThreadId;
-    readonly previousParentThreadId: ThreadId;
+    readonly previousParentThreadId: ThreadId | null;
     readonly targetParentThreadId: ThreadId | null;
   }) {
     if (moved.targetParentThreadId === null || moved.taskId === null) {
@@ -298,42 +281,39 @@ export const reparentTask = Effect.fn("TaskReparentHandler.reparentTask")(functi
       deps.threadManagement,
       scope,
       resolvedChildThreadId,
-      `Subagent thread ${resolvedChildThreadId} was not found.`,
+      `Thread ${resolvedChildThreadId} was not found.`,
     );
   }
   if (
-    childShell.lineage.relationshipToParent !== "subagent" ||
-    childShell.lineage.parentThreadId === null ||
-    childShell.forkedFrom?.type !== "node"
+    isProviderNativeSubagentThread(childShell) ||
+    childShell.lineage.sideChat === true ||
+    childShell.lineage.workflowStep === true ||
+    childShell.delegatedFrom !== undefined
   ) {
     return yield* failure(
       "invalid_request",
-      `Thread ${resolvedChildThreadId} is not a local delegated subagent and cannot be reparented.`,
+      `Thread ${resolvedChildThreadId} cannot be reparented.`,
     );
   }
-  const previousParentThreadId =
-    resolvedPreviousParentThreadId ?? childShell.lineage.parentThreadId;
+  const isExistingSubagent =
+    childShell.lineage.relationshipToParent === "subagent" &&
+    childShell.lineage.parentThreadId !== null &&
+    childShell.forkedFrom?.type === "node";
+  const previousParentThreadId: ThreadId | null =
+    resolvedPreviousParentThreadId ??
+    (isExistingSubagent ? childShell.lineage.parentThreadId : null);
 
-  const callerOwnsSubagent =
-    previousParentThreadId === scope.thread.threadId ||
-    (yield* isStrictAncestor(scope.thread.threadId, resolvedChildThreadId));
-  if (!callerOwnsSubagent) {
-    return yield* failure(
-      "capability_denied",
-      `Subagent ${resolvedChildThreadId} is owned by thread ${previousParentThreadId}, not ${scope.thread.threadId}. Only its owning parent or an ancestor thread can reparent it.`,
-    );
+  if (previousParentThreadId !== null) {
+    const previousParentShell = yield* getShellOrNull(previousParentThreadId);
+    if (previousParentShell === null || previousParentShell.deletedAt !== null) {
+      return yield* failure(
+        "thread_not_found",
+        `Current parent thread ${previousParentThreadId} was not found.`,
+      );
+    }
+    yield* assertTargetWithinLimits(callerLimits, previousParentShell);
+    yield* assertSameLink(callerLinkContext, previousParentShell);
   }
-
-  const previousParentShell = yield* getShellOrNull(previousParentThreadId);
-  if (previousParentShell === null || previousParentShell.deletedAt !== null) {
-    return yield* failure(
-      "thread_not_found",
-      `Current parent thread ${previousParentThreadId} was not found.`,
-    );
-  }
-
-  yield* assertTargetWithinLimits(callerLimits, previousParentShell);
-  yield* assertSameLink(callerLinkContext, previousParentShell);
   yield* assertTargetWithinLimits(callerLimits, childShell);
   yield* assertSameLink(callerLinkContext, childShell);
 
@@ -365,7 +345,9 @@ export const reparentTask = Effect.fn("TaskReparentHandler.reparentTask")(functi
   }
 
   const formerWorkspaceOwnerThreadId =
-    yield* resolveTopLevelWorkspaceOwnerThreadId(previousParentThreadId);
+    input.targetParentThreadId === null && previousParentThreadId !== null
+      ? yield* resolveTopLevelWorkspaceOwnerThreadId(previousParentThreadId)
+      : null;
 
   const moved = yield* deps.threadManagement
     .reparentDelegatedTask({
@@ -389,27 +371,29 @@ export const reparentTask = Effect.fn("TaskReparentHandler.reparentTask")(functi
         }
         return failure(
           "orchestration_error",
-          `Unable to reparent subagent ${resolvedChildThreadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+          `Unable to reparent thread ${resolvedChildThreadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
         );
       }),
     );
 
   if (deps.workspaceProfiles !== undefined && moved.replayed !== true) {
     if (moved.targetParentThreadId === null) {
-      yield* deps.workspaceProfiles
-        .copyThreadWorkspacesOnPromote({
-          sourceThreadId: formerWorkspaceOwnerThreadId,
-          promotedThreadId: moved.childThreadId,
-        })
-        .pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Failed to copy workspace affinity onto promoted thread", {
-              sourceThreadId: formerWorkspaceOwnerThreadId,
-              promotedThreadId: moved.childThreadId,
-              cause,
-            }),
-          ),
-        );
+      if (formerWorkspaceOwnerThreadId !== null) {
+        yield* deps.workspaceProfiles
+          .copyThreadWorkspacesOnPromote({
+            sourceThreadId: formerWorkspaceOwnerThreadId,
+            promotedThreadId: moved.childThreadId,
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to copy workspace affinity onto promoted thread", {
+                sourceThreadId: formerWorkspaceOwnerThreadId,
+                promotedThreadId: moved.childThreadId,
+                cause,
+              }),
+            ),
+          );
+      }
     } else {
       yield* deps.workspaceProfiles.clearSubthreadWorkspaceStates(moved.childThreadId).pipe(
         Effect.catchCause((cause) =>

@@ -188,10 +188,12 @@ const make = Effect.gen(function* () {
         );
         if (pendingQuestions.length === 0) return;
         if (event.payload.role === "source_parent") {
-          yield* cancelQueuedWakes(
-            event.payload.previousParentThreadId,
-            pendingQuestions.map((request) => request.id),
-          );
+          if (event.payload.previousParentThreadId !== null) {
+            yield* cancelQueuedWakes(
+              event.payload.previousParentThreadId,
+              pendingQuestions.map((request) => request.id),
+            );
+          }
           return;
         }
         if (event.payload.targetParentThreadId === null || event.payload.newTaskId === null) {

@@ -62,6 +62,7 @@ export function makeSubagentChildThread(input: {
   // Nor does a subagent take part in its parent's move, rewind, recovery, or group.
   const {
     delegatedFrom: _delegatedFrom,
+    spawnedBy: _spawnedBy,
     handoff: _handoff,
     group: _group,
     movedSubagentBranches: _movedSubagentBranches,

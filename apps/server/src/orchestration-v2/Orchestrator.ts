@@ -5049,6 +5049,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.linkOrigin === undefined || command.delegatedFrom === undefined
         ? {}
         : { delegatedFrom: command.delegatedFrom }),
+      ...(command.spawnedBy === undefined ? {} : { spawnedBy: command.spawnedBy }),
       ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
       lineage:
         command.subagentParent !== undefined
@@ -21194,6 +21195,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projectionStore,
       threadDispatch,
       runtimeModeCeiling,
+      resolveDriverForProviderInstance: (providerInstanceId) =>
+        providerAdapters.get(providerInstanceId).pipe(
+          Effect.map((adapter) => adapter.driver),
+          Effect.catch(() =>
+            serverSettings.getSettings.pipe(
+              Effect.map(
+                (settings) =>
+                  settings.providerInstances[providerInstanceId]?.driver ??
+                  ProviderDriverKind.make(providerInstanceId),
+              ),
+              Effect.orElseSucceed(() => ProviderDriverKind.make(providerInstanceId)),
+            ),
+          ),
+        ),
       nextTurnItemOrdinal,
       providerTurnForRun,
       syncDelegatedParentTask,

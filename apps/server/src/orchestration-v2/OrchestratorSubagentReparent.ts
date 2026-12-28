@@ -2,6 +2,7 @@ import {
   type CommandId,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
+  latestProviderTurnForAttempt,
   type NodeId,
   type OrchestrationV2Actor,
   type OrchestrationV2AppThread,
@@ -14,11 +15,19 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
   type RunId,
   type ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import {
+  delegatedTaskProgress,
+  subagentHoldsCompletion,
+  subagentResultForRun,
+} from "@t3tools/provider-core/server/subagentProjection";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveT3McpToolDefinition } from "@t3tools/shared/t3McpToolPresentation";
 import { compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
@@ -51,7 +60,7 @@ export interface OrchestratorReparentDelegatedTaskInput {
   readonly commandId: CommandId;
   readonly childThreadId?: ThreadId;
   readonly targetParentThreadId: ThreadId | null;
-  readonly expectedPreviousParentThreadId?: ThreadId;
+  readonly expectedPreviousParentThreadId?: ThreadId | null;
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }
@@ -60,7 +69,7 @@ export interface OrchestratorReparentDelegatedTaskResult {
   readonly taskId: NodeId | null;
   readonly previousTaskIds: ReadonlyArray<NodeId>;
   readonly childThreadId: ThreadId;
-  readonly previousParentThreadId: ThreadId;
+  readonly previousParentThreadId: ThreadId | null;
   readonly targetParentThreadId: ThreadId | null;
   readonly replayed?: true;
 }
@@ -72,6 +81,9 @@ export interface OrchestratorSubagentReparentDeps<SyncError> {
   readonly projectionStore: ProjectionStoreV2["Service"];
   readonly threadDispatch: ThreadCommandExecutor.ThreadCommandExecutor["Service"];
   readonly runtimeModeCeiling: RuntimeModeCeiling | undefined;
+  readonly resolveDriverForProviderInstance: (
+    providerInstanceId: ProviderInstanceId,
+  ) => Effect.Effect<ProviderDriverKind>;
   readonly nextTurnItemOrdinal: (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
       Partial<Pick<OrchestrationV2ThreadProjection, "turnItems">>,
@@ -171,7 +183,7 @@ export const makeReparentDelegatedTask = <SyncError>(
     const earlyReplay = yield* replayExistingReceipt();
     if (earlyReplay !== null) return earlyReplay;
     if (input.childThreadId === undefined) {
-      return yield* reject("Subagent thread id is required.");
+      return yield* reject("Thread id is required.");
     }
     const childThreadId = input.childThreadId;
 
@@ -249,42 +261,66 @@ export const makeReparentDelegatedTask = <SyncError>(
 
         const initialChild = yield* getThreadOrNull(childThreadId);
         if (initialChild === null || initialChild.deletedAt !== null) {
-          return yield* reject(`Subagent thread ${childThreadId} was not found.`);
+          return yield* reject(`Thread ${childThreadId} was not found.`);
         }
         if (initialChild.archivedAt !== null) {
-          return yield* reject(`Subagent thread ${childThreadId} is archived.`);
+          return yield* reject(`Thread ${childThreadId} is archived.`);
         }
         if (
-          initialChild.lineage.relationshipToParent !== "subagent" ||
-          initialChild.lineage.parentThreadId === null ||
-          initialChild.forkedFrom?.type !== "node" ||
-          isProviderNativeSubagentThread(initialChild)
+          initialChild.handoff?.state === "departing" ||
+          initialChild.handoff?.state === "departed"
         ) {
-          return yield* reject(
-            `Thread ${childThreadId} is not a local delegated subagent and cannot be reparented.`,
-          );
+          return yield* reject(`Thread ${childThreadId} is moving to another environment.`);
         }
-        const previousParentThreadId = initialChild.lineage.parentThreadId;
+        if (isProviderNativeSubagentThread(initialChild)) {
+          return yield* reject(`Provider-native subagent ${childThreadId} cannot be reparented.`);
+        }
+        if (initialChild.lineage.sideChat === true) {
+          return yield* reject(`Side chat thread ${childThreadId} cannot be reparented.`);
+        }
+        if (initialChild.lineage.workflowStep === true) {
+          return yield* reject(`Workflow step thread ${childThreadId} cannot be reparented.`);
+        }
+        if (initialChild.delegatedFrom !== undefined) {
+          return yield* reject(`Remote delegated thread ${childThreadId} cannot be reparented.`);
+        }
+
+        const isExistingSubagent =
+          initialChild.lineage.relationshipToParent === "subagent" &&
+          initialChild.lineage.parentThreadId !== null &&
+          initialChild.forkedFrom?.type === "node";
+        const previousParentThreadId: ThreadId | null = isExistingSubagent
+          ? initialChild.lineage.parentThreadId
+          : null;
         if (
           input.expectedPreviousParentThreadId !== undefined &&
           previousParentThreadId !== input.expectedPreviousParentThreadId
         ) {
           return yield* reject(
-            `Subagent ${childThreadId} is now owned by ${previousParentThreadId}, not ${input.expectedPreviousParentThreadId}.`,
+            `Thread ${childThreadId} is now owned by ${previousParentThreadId ?? "none"}, not ${input.expectedPreviousParentThreadId ?? "none"}.`,
           );
         }
         const targetParentThreadId = input.targetParentThreadId;
         if (targetParentThreadId === childThreadId) {
-          return yield* reject("Cannot reparent a subagent under itself.");
+          return yield* reject("Cannot reparent a thread under itself.");
         }
-        if (targetParentThreadId === previousParentThreadId) {
+        if (targetParentThreadId === null) {
+          if (previousParentThreadId === null) {
+            return yield* reject(
+              initialChild.lineage.relationshipToParent !== "subagent"
+                ? `Thread ${childThreadId} is already a top-level thread.`
+                : `Thread ${childThreadId} is not a local delegated subagent and cannot be promoted.`,
+            );
+          }
+        } else if (targetParentThreadId === previousParentThreadId) {
           return yield* reject(
             `Subagent ${childThreadId} is already owned by ${targetParentThreadId}.`,
           );
         }
 
         const descendantIds = yield* subtreeDescendantIds(childThreadId);
-        let parentLockOrder: ReadonlyArray<ThreadId> = [previousParentThreadId];
+        let parentLockOrder: ReadonlyArray<ThreadId> =
+          previousParentThreadId === null ? [] : [previousParentThreadId];
         if (targetParentThreadId !== null) {
           const initialTarget = yield* getThreadOrNull(targetParentThreadId);
           if (initialTarget === null || initialTarget.deletedAt !== null) {
@@ -311,20 +347,24 @@ export const makeReparentDelegatedTask = <SyncError>(
             );
           }
           if (descendantIds.includes(targetParentThreadId)) {
-            return yield* reject("Cannot reparent a subagent under one of its own descendants.");
+            return yield* reject("Cannot reparent a thread under one of its own descendants.");
           }
           const targetAncestors = yield* ancestorChain(targetParentThreadId);
           if (targetAncestors.includes(childThreadId)) {
-            return yield* reject("Cannot reparent a subagent under one of its own descendants.");
+            return yield* reject("Cannot reparent a thread under one of its own descendants.");
           }
-          const previousParentAncestors = yield* ancestorChain(previousParentThreadId);
+          if (previousParentThreadId === null) {
+            parentLockOrder = [targetParentThreadId];
+          } else {
+            const previousParentAncestors = yield* ancestorChain(previousParentThreadId);
 
-          // Order locks ancestors-first so this never inverts withSubagentParentLock or thread.delete.
-          parentLockOrder = targetAncestors.includes(previousParentThreadId)
-            ? [previousParentThreadId, targetParentThreadId]
-            : previousParentAncestors.includes(targetParentThreadId)
-              ? [targetParentThreadId, previousParentThreadId]
-              : [previousParentThreadId, targetParentThreadId].toSorted();
+            // Order locks ancestors-first so this never inverts withSubagentParentLock or thread.delete.
+            parentLockOrder = targetAncestors.includes(previousParentThreadId)
+              ? [previousParentThreadId, targetParentThreadId]
+              : previousParentAncestors.includes(targetParentThreadId)
+                ? [targetParentThreadId, previousParentThreadId]
+                : [previousParentThreadId, targetParentThreadId].toSorted();
+          }
         }
 
         const lockIds: Array<ThreadId> = [];
@@ -338,16 +378,19 @@ export const makeReparentDelegatedTask = <SyncError>(
             return { result: lockedReplay, shouldDeliverToTarget: false };
           }
 
-          const previousParent = yield* mapError(
-            deps.projectionStore.getThreadRecords(previousParentThreadId, [
-              "runs",
-              "subagents",
-              "nodes",
-              "turnItems",
-              "messages",
-              "providerThreads",
-            ]),
-          );
+          const previousParent =
+            previousParentThreadId === null
+              ? null
+              : yield* mapError(
+                  deps.projectionStore.getThreadRecords(previousParentThreadId, [
+                    "runs",
+                    "subagents",
+                    "nodes",
+                    "turnItems",
+                    "messages",
+                    "providerThreads",
+                  ]),
+                );
           const targetParent =
             targetParentThreadId === null
               ? null
@@ -363,8 +406,11 @@ export const makeReparentDelegatedTask = <SyncError>(
               "runs",
               "subagents",
               "providerThreads",
+              "providerTurns",
               "contextTransfers",
               "messages",
+              "turnItems",
+              "runtimeRequests",
             ]),
           );
           const descendants = yield* Effect.forEach(descendantIds, (id) =>
@@ -376,7 +422,7 @@ export const makeReparentDelegatedTask = <SyncError>(
           );
 
           if (
-            previousParent.thread.deletedAt !== null ||
+            (previousParent !== null && previousParent.thread.deletedAt !== null) ||
             (targetParent !== null &&
               (targetParent.thread.deletedAt !== null ||
                 targetParent.thread.archivedAt !== null)) ||
@@ -384,6 +430,12 @@ export const makeReparentDelegatedTask = <SyncError>(
             child.thread.archivedAt !== null
           ) {
             return yield* reject("One of the threads involved in reparenting is no longer active.");
+          }
+          if (
+            child.thread.handoff?.state === "departing" ||
+            child.thread.handoff?.state === "departed"
+          ) {
+            return yield* reject(`Thread ${childThreadId} is moving to another environment.`);
           }
           if (
             targetParent !== null &&
@@ -395,17 +447,39 @@ export const makeReparentDelegatedTask = <SyncError>(
             );
           }
           if (
-            child.thread.lineage.relationshipToParent !== "subagent" ||
-            child.thread.lineage.parentThreadId !== previousParentThreadId ||
-            child.thread.forkedFrom?.type !== "node" ||
-            isProviderNativeSubagentThread(child.thread)
+            targetParent !== null &&
+            (targetParent.thread.lineage.sideChat === true ||
+              targetParent.thread.lineage.workflowStep === true ||
+              isProviderNativeSubagentThread(targetParent.thread))
           ) {
             return yield* reject(
-              `Subagent ${childThreadId} changed ownership before reparenting could commit.`,
+              `Target thread ${targetParentThreadId} cannot own delegated subagents.`,
+            );
+          }
+          if (
+            isProviderNativeSubagentThread(child.thread) ||
+            child.thread.lineage.sideChat === true ||
+            child.thread.lineage.workflowStep === true ||
+            child.thread.delegatedFrom !== undefined
+          ) {
+            return yield* reject(`Thread ${childThreadId} cannot be reparented.`);
+          }
+          const lockedIsExistingSubagent =
+            child.thread.lineage.relationshipToParent === "subagent" &&
+            child.thread.lineage.parentThreadId !== null &&
+            child.thread.forkedFrom?.type === "node";
+          const lockedPreviousParentId = lockedIsExistingSubagent
+            ? child.thread.lineage.parentThreadId
+            : null;
+          if (lockedPreviousParentId !== previousParentThreadId) {
+            return yield* reject(
+              `Thread ${childThreadId} changed ownership before reparenting could commit.`,
             );
           }
 
-          yield* checkCallerModeLimit(previousParent.thread);
+          if (previousParent !== null) {
+            yield* checkCallerModeLimit(previousParent.thread);
+          }
           if (targetParent !== null) {
             yield* checkCallerModeLimit(targetParent.thread);
           }
@@ -425,10 +499,13 @@ export const makeReparentDelegatedTask = <SyncError>(
             }
           }
 
-          const previousTasks = previousParent.subagents.filter(
-            (task) => task.origin === "app_owned" && task.childThreadId === childThreadId,
-          );
-          if (previousTasks.length === 0) {
+          const previousTasks =
+            previousParent === null
+              ? []
+              : previousParent.subagents.filter(
+                  (task) => task.origin === "app_owned" && task.childThreadId === childThreadId,
+                );
+          if (previousParent !== null && previousTasks.length === 0) {
             return yield* reject(
               `No app-owned subagent record for ${childThreadId} exists on ${previousParentThreadId}.`,
             );
@@ -465,19 +542,25 @@ export const makeReparentDelegatedTask = <SyncError>(
               : null;
 
           const latestTask =
-            previousTasks.find(
-              (task) => isOrchestrationV2WorkActive(task.status) || task.result === null,
-            ) ??
-            previousTasks.toSorted((left, right) => {
-              const leftMs = left.startedAt === null ? 0 : DateTime.toEpochMillis(left.startedAt);
-              const rightMs =
-                right.startedAt === null ? 0 : DateTime.toEpochMillis(right.startedAt);
-              return rightMs - leftMs;
-            })[0]!;
+            previousTasks.length === 0
+              ? null
+              : (previousTasks.find(
+                  (task) => isOrchestrationV2WorkActive(task.status) || task.result === null,
+                ) ??
+                previousTasks.toSorted((left, right) => {
+                  const leftMs =
+                    left.startedAt === null ? 0 : DateTime.toEpochMillis(left.startedAt);
+                  const rightMs =
+                    right.startedAt === null ? 0 : DateTime.toEpochMillis(right.startedAt);
+                  return rightMs - leftMs;
+                })[0]!);
 
-          const isTaskActive =
-            isOrchestrationV2WorkActive(latestTask.status) || latestTask.result === null;
-          const hasLiveChildRun = child.runs.some(
+          const nonRolledBackRuns = child.runs
+            .filter((run) => run.status !== "rolled_back")
+            .toSorted((a, b) => a.ordinal - b.ordinal);
+          const earliestChildRun = nonRolledBackRuns[0];
+          const latestChildRun = nonRolledBackRuns.at(-1);
+          const activeChildRuns = child.runs.filter(
             (run) =>
               run.status === "preparing" ||
               run.status === "starting" ||
@@ -485,11 +568,40 @@ export const makeReparentDelegatedTask = <SyncError>(
               run.status === "waiting" ||
               (run.status === "queued" && run.queueHeld !== true),
           );
+          const hasActiveChildRun = activeChildRuns.length > 0;
+          const adoptionProgress =
+            latestTask === null ? delegatedTaskProgress(child, { unsettled: true }) : null;
+          const hasActiveChildSubagents =
+            latestTask === null &&
+            (child.subagents.some(subagentHoldsCompletion) ||
+              child.providerThreads.some((thread) =>
+                backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
+              ));
+          const hasPendingChildQuestion =
+            latestTask === null &&
+            child.runtimeRequests.some(
+              (request) => request.kind === "user_input" && request.status === "pending",
+            );
+          const hasLiveChildWork =
+            hasActiveChildRun ||
+            hasActiveChildSubagents ||
+            hasPendingChildQuestion ||
+            (adoptionProgress !== null &&
+              nonRolledBackRuns.length > 0 &&
+              adoptionProgress.state !== "result_available");
+
+          const isTaskActive =
+            latestTask !== null &&
+            (isOrchestrationV2WorkActive(latestTask.status) || latestTask.result === null);
           const isUndelivered =
-            latestTask.completionDelivery?.state === "pending" ||
-            latestTask.completionDelivery?.state === "claimed";
+            latestTask !== null &&
+            (latestTask.completionDelivery?.state === "pending" ||
+              latestTask.completionDelivery?.state === "claimed");
           const shouldDeliverToTarget =
-            targetParent !== null && (isTaskActive || hasLiveChildRun || isUndelivered);
+            targetParent !== null &&
+            (latestTask !== null
+              ? isTaskActive || hasActiveChildRun || isUndelivered
+              : hasLiveChildWork);
 
           const now = yield* DateTime.now;
           const newTaskId =
@@ -506,37 +618,45 @@ export const makeReparentDelegatedTask = <SyncError>(
             targetParent === null ? childThreadId : targetParent.thread.lineage.rootThreadId;
           const previousTaskIds = previousTasks.map((task) => task.id);
           const previousTaskIdSet = new Set<NodeId>(previousTaskIds);
-          const removedNodeIds = previousParent.nodes
-            .filter((node) => previousTaskIdSet.has(node.id))
-            .map((node) => node.id);
+          const removedNodeIds =
+            previousParent === null
+              ? []
+              : previousParent.nodes
+                  .filter((node) => previousTaskIdSet.has(node.id))
+                  .map((node) => node.id);
 
           const removedTurnItemIdSet = new Set<TurnItemId>();
-          for (const item of previousParent.turnItems) {
-            if (
-              item.type === "subagent" &&
-              (previousTaskIdSet.has(item.subagentId) || item.childThreadId === childThreadId)
-            ) {
-              removedTurnItemIdSet.add(item.id);
-              continue;
-            }
-            if (
-              item.type === "dynamic_tool" &&
-              resolveT3McpToolDefinition(item.toolName)?.summaryAction === "delegate"
-            ) {
-              const output = compactDynamicToolOutput(item.output);
-              if (output?.taskId !== undefined && previousTaskIdSet.has(output.taskId as NodeId)) {
+          if (previousParent !== null) {
+            for (const item of previousParent.turnItems) {
+              if (
+                item.type === "subagent" &&
+                (previousTaskIdSet.has(item.subagentId) || item.childThreadId === childThreadId)
+              ) {
+                removedTurnItemIdSet.add(item.id);
+                continue;
+              }
+              if (
+                item.type === "dynamic_tool" &&
+                resolveT3McpToolDefinition(item.toolName)?.summaryAction === "delegate"
+              ) {
+                const output = compactDynamicToolOutput(item.output);
+                if (
+                  output?.taskId !== undefined &&
+                  previousTaskIdSet.has(output.taskId as NodeId)
+                ) {
+                  removedTurnItemIdSet.add(item.id);
+                }
+                continue;
+              }
+              if (
+                item.type === "notification" &&
+                item.source.kind === "delegated_task" &&
+                (item.source.childThreadId === childThreadId ||
+                  (item.source.taskIds.length > 0 &&
+                    item.source.taskIds.every((id) => previousTaskIdSet.has(id))))
+              ) {
                 removedTurnItemIdSet.add(item.id);
               }
-              continue;
-            }
-            if (
-              item.type === "notification" &&
-              item.source.kind === "delegated_task" &&
-              (item.source.childThreadId === childThreadId ||
-                (item.source.taskIds.length > 0 &&
-                  item.source.taskIds.every((id) => previousTaskIdSet.has(id))))
-            ) {
-              removedTurnItemIdSet.add(item.id);
             }
           }
           const removedTurnItemIds = Array.from(removedTurnItemIdSet);
@@ -556,46 +676,15 @@ export const makeReparentDelegatedTask = <SyncError>(
           });
 
           // 1. Clean previous parent's completion cohorts, queued wakes, background tasks, and records.
-          for (const run of previousParent.runs) {
-            const delivery = run.delegatedCompletion?.delivery;
-            if (
-              run.delegatedCompletion !== undefined &&
-              delivery != null &&
-              delivery.taskIds.some((id) => previousTaskIdSet.has(id))
-            ) {
-              const remaining = delivery.taskIds.filter((id) => !previousTaskIdSet.has(id));
-              yield* pushEvent({
-                type: "run.updated",
-                threadId: previousParentThreadId,
-                runId: run.id,
-                ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
-                providerInstanceId: run.providerInstanceId,
-                occurredAt: now,
-                payload: {
-                  ...run,
-                  delegatedCompletion: {
-                    ...run.delegatedCompletion,
-                    delivery: remaining.length === 0 ? null : { ...delivery, taskIds: remaining },
-                  },
-                },
-              });
-            }
-            if (run.status === "queued" && run.userMessageId !== null) {
-              const userMessage = previousParent.messages.find(
-                (message) => message.id === run.userMessageId,
-              );
-              const staleCompletionWake =
-                userMessage?.delegatedCompletion !== undefined &&
-                userMessage.delegatedCompletion.taskIds.length > 0 &&
-                userMessage.delegatedCompletion.taskIds.every((id) => previousTaskIdSet.has(id));
-              const staleQuestionWake =
-                userMessage?.notification?.source.kind === "delegated_task" &&
-                (userMessage.notification.source.childThreadId === childThreadId ||
-                  (userMessage.notification.source.taskIds.length > 0 &&
-                    userMessage.notification.source.taskIds.every((id) =>
-                      previousTaskIdSet.has(id),
-                    )));
-              if (staleCompletionWake || staleQuestionWake) {
+          if (previousParent !== null && previousParentThreadId !== null) {
+            for (const run of previousParent.runs) {
+              const delivery = run.delegatedCompletion?.delivery;
+              if (
+                run.delegatedCompletion !== undefined &&
+                delivery != null &&
+                delivery.taskIds.some((id) => previousTaskIdSet.has(id))
+              ) {
+                const remaining = delivery.taskIds.filter((id) => !previousTaskIdSet.has(id));
                 yield* pushEvent({
                   type: "run.updated",
                   threadId: previousParentThreadId,
@@ -605,58 +694,91 @@ export const makeReparentDelegatedTask = <SyncError>(
                   occurredAt: now,
                   payload: {
                     ...run,
-                    status: "cancelled",
-                    queuePosition: null,
-                    completedAt: now,
+                    delegatedCompletion: {
+                      ...run.delegatedCompletion,
+                      delivery: remaining.length === 0 ? null : { ...delivery, taskIds: remaining },
+                    },
+                  },
+                });
+              }
+              if (run.status === "queued" && run.userMessageId !== null) {
+                const userMessage = previousParent.messages.find(
+                  (message) => message.id === run.userMessageId,
+                );
+                const staleCompletionWake =
+                  userMessage?.delegatedCompletion !== undefined &&
+                  userMessage.delegatedCompletion.taskIds.length > 0 &&
+                  userMessage.delegatedCompletion.taskIds.every((id) => previousTaskIdSet.has(id));
+                const staleQuestionWake =
+                  userMessage?.notification?.source.kind === "delegated_task" &&
+                  (userMessage.notification.source.childThreadId === childThreadId ||
+                    (userMessage.notification.source.taskIds.length > 0 &&
+                      userMessage.notification.source.taskIds.every((id) =>
+                        previousTaskIdSet.has(id),
+                      )));
+                if (staleCompletionWake || staleQuestionWake) {
+                  yield* pushEvent({
+                    type: "run.updated",
+                    threadId: previousParentThreadId,
+                    runId: run.id,
+                    ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
+                    providerInstanceId: run.providerInstanceId,
+                    occurredAt: now,
+                    payload: {
+                      ...run,
+                      status: "cancelled",
+                      queuePosition: null,
+                      completedAt: now,
+                    },
+                  });
+                }
+              }
+            }
+            for (const providerThread of previousParent.providerThreads) {
+              const pendingTasks = providerThread.pendingBackgroundTasks;
+              if (
+                pendingTasks !== undefined &&
+                pendingTasks.some(
+                  (task) =>
+                    previousTaskIdSet.has(task.taskId as NodeId) ||
+                    (task.kind === "subagent" && task.childThreadId === childThreadId),
+                )
+              ) {
+                yield* pushEvent({
+                  type: "provider-thread.updated",
+                  threadId: previousParentThreadId,
+                  providerInstanceId: providerThread.providerInstanceId,
+                  occurredAt: now,
+                  payload: {
+                    ...providerThread,
+                    pendingBackgroundTasks: pendingTasks.filter(
+                      (task) =>
+                        !previousTaskIdSet.has(task.taskId as NodeId) &&
+                        !(task.kind === "subagent" && task.childThreadId === childThreadId),
+                    ),
+                    updatedAt: now,
                   },
                 });
               }
             }
+            yield* pushEvent({
+              type: "subagent.reparented",
+              threadId: previousParentThreadId,
+              providerInstanceId: previousParent.thread.providerInstanceId,
+              occurredAt: now,
+              payload: {
+                role: "source_parent",
+                childThreadId,
+                previousParentThreadId,
+                targetParentThreadId,
+                previousTaskIds,
+                newTaskId,
+                removedNodeIds,
+                removedTurnItemIds,
+                updatedAt: now,
+              },
+            });
           }
-          for (const providerThread of previousParent.providerThreads) {
-            const pendingTasks = providerThread.pendingBackgroundTasks;
-            if (
-              pendingTasks !== undefined &&
-              pendingTasks.some(
-                (task) =>
-                  previousTaskIdSet.has(task.taskId as NodeId) ||
-                  (task.kind === "subagent" && task.childThreadId === childThreadId),
-              )
-            ) {
-              yield* pushEvent({
-                type: "provider-thread.updated",
-                threadId: previousParentThreadId,
-                providerInstanceId: providerThread.providerInstanceId,
-                occurredAt: now,
-                payload: {
-                  ...providerThread,
-                  pendingBackgroundTasks: pendingTasks.filter(
-                    (task) =>
-                      !previousTaskIdSet.has(task.taskId as NodeId) &&
-                      !(task.kind === "subagent" && task.childThreadId === childThreadId),
-                  ),
-                  updatedAt: now,
-                },
-              });
-            }
-          }
-          yield* pushEvent({
-            type: "subagent.reparented",
-            threadId: previousParentThreadId,
-            providerInstanceId: previousParent.thread.providerInstanceId,
-            occurredAt: now,
-            payload: {
-              role: "source_parent",
-              childThreadId,
-              previousParentThreadId,
-              targetParentThreadId,
-              previousTaskIds,
-              newTaskId,
-              removedNodeIds,
-              removedTurnItemIds,
-              updatedAt: now,
-            },
-          });
 
           // 2. Insert the reparented subagent record, node, and turn item on target parent (when not promoting to top-level).
           if (
@@ -691,31 +813,122 @@ export const makeReparentDelegatedTask = <SyncError>(
               });
             }
 
-            const newTaskStatus: OrchestrationV2Subagent["status"] = shouldDeliverToTarget
-              ? isOrchestrationV2WorkActive(latestTask.status)
-                ? latestTask.status
-                : "running"
-              : latestTask.status;
-            const newTask: OrchestrationV2Subagent = {
-              ...latestTask,
-              id: newTaskId,
-              threadId: targetParentThreadId,
-              runId: targetOwnerRun.id,
-              parentNodeId: targetOwnerRun.rootNodeId,
-              origin: "app_owned",
-              createdBy: input.createdBy,
-              childThreadId,
-              title: child.thread.title,
-              completionWake: "always",
-              completionDelivery: shouldDeliverToTarget
-                ? { state: "pending", observedByRunId: null }
-                : latestTask.completionDelivery,
-              cancelledRunId: undefined,
-              status: newTaskStatus,
-              result: shouldDeliverToTarget ? null : latestTask.result,
-              completedAt: shouldDeliverToTarget ? null : latestTask.completedAt,
-              updatedAt: now,
-            };
+            let newTask: OrchestrationV2Subagent;
+            if (latestTask !== null) {
+              const newTaskStatus: OrchestrationV2Subagent["status"] = shouldDeliverToTarget
+                ? isOrchestrationV2WorkActive(latestTask.status)
+                  ? latestTask.status
+                  : "running"
+                : latestTask.status;
+              newTask = {
+                ...latestTask,
+                id: newTaskId,
+                threadId: targetParentThreadId,
+                runId: targetOwnerRun.id,
+                parentNodeId: targetOwnerRun.rootNodeId,
+                origin: "app_owned",
+                createdBy: input.createdBy,
+                childThreadId,
+                title: child.thread.title,
+                completionWake: "always",
+                completionDelivery: shouldDeliverToTarget
+                  ? { state: "pending", observedByRunId: null }
+                  : latestTask.completionDelivery,
+                cancelledRunId: undefined,
+                status: newTaskStatus,
+                result: shouldDeliverToTarget ? null : latestTask.result,
+                completedAt: shouldDeliverToTarget ? null : latestTask.completedAt,
+                updatedAt: now,
+              };
+            } else {
+              const resolvedDriver =
+                child.providerThreads.find((pt) => pt.id === child.thread.activeProviderThreadId)
+                  ?.driver ??
+                child.providerThreads.at(-1)?.driver ??
+                (yield* deps.resolveDriverForProviderInstance(child.thread.providerInstanceId));
+              const earliestUserMessage = child.messages
+                .filter((message) => message.role === "user" && message.text.trim().length > 0)
+                .toSorted(
+                  (a, b) =>
+                    DateTime.toEpochMillis(a.createdAt) - DateTime.toEpochMillis(b.createdAt),
+                )[0];
+              const prompt = earliestUserMessage?.text ?? child.thread.title;
+              const executedModel =
+                latestChildRun !== undefined
+                  ? latestProviderTurnForAttempt(
+                      child.providerTurns,
+                      latestChildRun.activeAttemptId,
+                    )?.model
+                  : undefined;
+              const startedAt =
+                earliestChildRun?.startedAt ??
+                earliestChildRun?.requestedAt ??
+                child.thread.createdAt;
+              let adoptedStatus: OrchestrationV2Subagent["status"];
+              let adoptedResult: string | null;
+              let adoptedCompletedAt: DateTime.Utc | null;
+              let adoptedDelivery: OrchestrationV2Subagent["completionDelivery"];
+              if (hasLiveChildWork) {
+                const latestActiveRun = activeChildRuns.toSorted(
+                  (a, b) => b.ordinal - a.ordinal,
+                )[0];
+                adoptedStatus =
+                  latestActiveRun?.status === "waiting" ||
+                  (!hasActiveChildRun && hasActiveChildSubagents)
+                    ? "waiting"
+                    : latestActiveRun?.status === "queued" ||
+                        latestActiveRun?.status === "preparing"
+                      ? "pending"
+                      : "running";
+                adoptedResult = null;
+                adoptedCompletedAt = null;
+                adoptedDelivery = { state: "pending", observedByRunId: null };
+              } else {
+                const terminalRun = adoptionProgress?.resultRun ?? latestChildRun;
+                if (
+                  terminalRun !== undefined &&
+                  (terminalRun.status === "completed" ||
+                    terminalRun.status === "failed" ||
+                    terminalRun.status === "cancelled" ||
+                    terminalRun.status === "interrupted")
+                ) {
+                  adoptedStatus = terminalRun.status;
+                  adoptedCompletedAt = terminalRun.completedAt ?? null;
+                  adoptedResult = subagentResultForRun(child, terminalRun).text;
+                  adoptedDelivery = { state: "delivered", observedByRunId: targetOwnerRun.id };
+                } else {
+                  adoptedStatus = "idle";
+                  adoptedCompletedAt = null;
+                  adoptedResult = null;
+                  adoptedDelivery = undefined;
+                }
+              }
+              newTask = {
+                id: newTaskId,
+                threadId: targetParentThreadId,
+                runId: targetOwnerRun.id,
+                parentNodeId: targetOwnerRun.rootNodeId,
+                origin: "app_owned",
+                createdBy: input.createdBy,
+                driver: resolvedDriver,
+                providerInstanceId: child.thread.providerInstanceId,
+                providerThreadId: child.thread.activeProviderThreadId,
+                childThreadId,
+                nativeTaskRef: null,
+                prompt,
+                title: child.thread.title,
+                model: child.thread.modelSelection.model,
+                modelSelection: child.thread.modelSelection,
+                ...(executedModel === undefined ? {} : { executedModel }),
+                completionWake: "always",
+                ...(adoptedDelivery === undefined ? {} : { completionDelivery: adoptedDelivery }),
+                status: adoptedStatus,
+                result: adoptedResult,
+                startedAt,
+                completedAt: adoptedCompletedAt,
+                updatedAt: now,
+              };
+            }
             const newNode: OrchestrationV2ExecutionNode = {
               id: newTaskId,
               threadId: targetParentThreadId,
@@ -815,6 +1028,11 @@ export const makeReparentDelegatedTask = <SyncError>(
               workflowStep: _workflowStep,
               ...promotedLineage
             } = child.thread.lineage;
+            const promotedSpawnedBy =
+              child.thread.spawnedBy ??
+              (previousParent !== null
+                ? { threadId: previousParent.thread.id, title: previousParent.thread.title }
+                : undefined);
             yield* pushEvent({
               type: "thread.metadata-updated",
               threadId: childThreadId,
@@ -822,6 +1040,7 @@ export const makeReparentDelegatedTask = <SyncError>(
               occurredAt: now,
               payload: {
                 ...child.thread,
+                ...(promotedSpawnedBy === undefined ? {} : { spawnedBy: promotedSpawnedBy }),
                 lineage: {
                   ...promotedLineage,
                   parentThreadId: null,
@@ -857,70 +1076,91 @@ export const makeReparentDelegatedTask = <SyncError>(
                 lineage: {
                   ...child.thread.lineage,
                   parentThreadId: targetParentThreadId,
+                  relationshipToParent: "subagent",
                   rootThreadId: newRootThreadId,
                 },
                 forkedFrom: { type: "node", nodeId: newTaskId },
                 updatedAt: now,
               },
             });
-            for (const childRun of child.runs) {
-              if (childRun.delegatedTaskId === latestTask.id) {
-                yield* pushEvent({
-                  type: "run.updated",
-                  threadId: childThreadId,
-                  runId: childRun.id,
-                  ...(childRun.rootNodeId === null ? {} : { nodeId: childRun.rootNodeId }),
-                  providerInstanceId: childRun.providerInstanceId,
-                  occurredAt: now,
-                  payload: { ...childRun, delegatedTaskId: newTaskId },
-                });
+            if (latestTask !== null) {
+              for (const childRun of child.runs) {
+                if (childRun.delegatedTaskId === latestTask.id) {
+                  yield* pushEvent({
+                    type: "run.updated",
+                    threadId: childThreadId,
+                    runId: childRun.id,
+                    ...(childRun.rootNodeId === null ? {} : { nodeId: childRun.rootNodeId }),
+                    providerInstanceId: childRun.providerInstanceId,
+                    occurredAt: now,
+                    payload: { ...childRun, delegatedTaskId: newTaskId },
+                  });
+                }
+              }
+            } else {
+              const attachedRunIds = new Set<RunId>(activeChildRuns.map((run) => run.id));
+              if (latestChildRun !== undefined) attachedRunIds.add(latestChildRun.id);
+              for (const childRun of child.runs) {
+                if (attachedRunIds.has(childRun.id)) {
+                  yield* pushEvent({
+                    type: "run.updated",
+                    threadId: childThreadId,
+                    runId: childRun.id,
+                    ...(childRun.rootNodeId === null ? {} : { nodeId: childRun.rootNodeId }),
+                    providerInstanceId: childRun.providerInstanceId,
+                    occurredAt: now,
+                    payload: { ...childRun, delegatedTaskId: newTaskId },
+                  });
+                }
               }
             }
-            for (const transfer of child.contextTransfers) {
-              if (
-                transfer.type === "subagent_spawn" &&
-                transfer.sourceThreadId === previousParentThreadId &&
-                transfer.targetThreadId === childThreadId &&
-                newTurnItemId !== null
-              ) {
-                yield* pushEvent({
-                  type: "context-transfer.updated",
-                  threadId: childThreadId,
-                  ...(transfer.targetRunId === null ? {} : { runId: transfer.targetRunId }),
-                  providerInstanceId: child.thread.providerInstanceId,
-                  occurredAt: now,
-                  payload: {
-                    ...transfer,
-                    sourceThreadId: targetParentThreadId,
-                    sourcePoint: {
-                      ...transfer.sourcePoint,
-                      threadId: targetParentThreadId,
-                      turnItemId: newTurnItemId,
+            if (previousParentThreadId !== null) {
+              for (const transfer of child.contextTransfers) {
+                if (
+                  transfer.type === "subagent_spawn" &&
+                  transfer.sourceThreadId === previousParentThreadId &&
+                  transfer.targetThreadId === childThreadId &&
+                  newTurnItemId !== null
+                ) {
+                  yield* pushEvent({
+                    type: "context-transfer.updated",
+                    threadId: childThreadId,
+                    ...(transfer.targetRunId === null ? {} : { runId: transfer.targetRunId }),
+                    providerInstanceId: child.thread.providerInstanceId,
+                    occurredAt: now,
+                    payload: {
+                      ...transfer,
+                      sourceThreadId: targetParentThreadId,
+                      sourcePoint: {
+                        ...transfer.sourcePoint,
+                        threadId: targetParentThreadId,
+                        turnItemId: newTurnItemId,
+                      },
+                      updatedAt: now,
                     },
-                    updatedAt: now,
-                  },
-                });
-              } else if (
-                !shouldDeliverToTarget &&
-                transfer.type === "subagent_result" &&
-                transfer.sourceThreadId === childThreadId &&
-                transfer.targetThreadId === previousParentThreadId &&
-                targetParent !== null &&
-                targetOwnerRun !== null
-              ) {
-                yield* pushEvent({
-                  type: "context-transfer.updated",
-                  threadId: targetParentThreadId,
-                  runId: targetOwnerRun.id,
-                  providerInstanceId: targetParent.thread.providerInstanceId,
-                  occurredAt: now,
-                  payload: {
-                    ...transfer,
-                    targetThreadId: targetParentThreadId,
-                    targetRunId: targetOwnerRun.id,
-                    updatedAt: now,
-                  },
-                });
+                  });
+                } else if (
+                  !shouldDeliverToTarget &&
+                  transfer.type === "subagent_result" &&
+                  transfer.sourceThreadId === childThreadId &&
+                  transfer.targetThreadId === previousParentThreadId &&
+                  targetParent !== null &&
+                  targetOwnerRun !== null
+                ) {
+                  yield* pushEvent({
+                    type: "context-transfer.updated",
+                    threadId: targetParentThreadId,
+                    runId: targetOwnerRun.id,
+                    providerInstanceId: targetParent.thread.providerInstanceId,
+                    occurredAt: now,
+                    payload: {
+                      ...transfer,
+                      targetThreadId: targetParentThreadId,
+                      targetRunId: targetOwnerRun.id,
+                      updatedAt: now,
+                    },
+                  });
+                }
               }
             }
           }

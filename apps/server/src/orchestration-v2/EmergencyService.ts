@@ -209,12 +209,17 @@ function evaluateSnapshotAvailability(
       sawUnknown = true;
       continue;
     }
-    const blocked = account.usageLimits.windows.some((window) => {
+    const applicable = account.usageLimits.windows.filter(
+      (window) =>
+        windowLimitsModel(window, model) &&
+        (account.driver !== "antigravity" || antigravityWindowLimitsModel(window, model)),
+    );
+    if (applicable.length === 0) {
+      sawUnknown = true;
+      continue;
+    }
+    const blocked = applicable.some((window) => {
       if (window.usedPercent < 100) return false;
-      if (!windowLimitsModel(window, model)) return false;
-      if (account.driver === "antigravity" && !antigravityWindowLimitsModel(window, model)) {
-        return false;
-      }
       if (window.resetsAt === undefined) return true;
       const resetMs = Date.parse(window.resetsAt);
       return !Number.isFinite(resetMs) || resetMs > nowMs;
@@ -522,7 +527,9 @@ const make = Effect.gen(function* () {
           Effect.orElseSucceed(() => undefined),
         );
       if (checked !== undefined && checked.status !== "unknown") {
-        return checked.status;
+        return checked.status === "available" && checked.budgetConfirmed === false
+          ? "unknown"
+          : checked.status;
       }
     }
 

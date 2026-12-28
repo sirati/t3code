@@ -4,8 +4,12 @@ import {
   UsageLimitSourceConfig,
   type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
+  type ProviderInstanceEnvironment,
+  type ProviderInstanceId,
   type ProviderOptionSelection,
   type RunId,
+  type ServerProvider,
+  type ServerSettings as ServerSettingsValue,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
@@ -17,11 +21,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { cliproxyEndpointMatchesSource } from "../usage/cliproxyApi.ts";
 import * as CliproxyRecovery from "../usage/CliproxyRecovery.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -36,6 +42,139 @@ import {
 const PROXY_RESUME_SPACING_MS = 10_000;
 const PROACTIVE_POLL_INTERVAL_MS = 15 * 60_000;
 const ANTIGRAVITY_EFFORT_SUFFIXES = ["-low", "-medium", "-high", "-xhigh"] as const;
+
+const UNBOUNDED_WAIT_REASONS = new Set([
+  "model_not_supported_by_plan",
+  "no_eligible_credentials",
+  "unverified_credentials",
+  "all_disabled",
+  "auth_error",
+  "routing_stopped",
+  "session_suspended",
+  "local_provider_unreachable",
+]);
+
+function isConfirmedRouteAvailable(result: CliproxyRecovery.RouteAvailabilityResult): boolean {
+  return result.status === "available" && result.budgetConfirmed !== false;
+}
+
+function isDirectGoogleEndpoint(endpoint: string): boolean {
+  const parsed = URL.parse(endpoint);
+  if (parsed === null || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  return (
+    host === "googleapis.com" ||
+    host.endsWith(".googleapis.com") ||
+    host === "google.com" ||
+    host.endsWith(".google.com")
+  );
+}
+
+function configuredEnvEndpoint(
+  driver: string | undefined,
+  environment: ProviderInstanceEnvironment | undefined,
+): string | undefined {
+  if (!driver || !environment) return undefined;
+  const keys =
+    driver === "claudeAgent"
+      ? ["ANTHROPIC_BASE_URL"]
+      : driver === "codex"
+        ? ["OPENAI_BASE_URL"]
+        : driver === "antigravity"
+          ? ["CLOUD_CODE_URL", "USER_INFO_OVERRIDE_URL"]
+          : [];
+  for (const key of keys) {
+    const entry = environment.find((variable) => variable.name.toUpperCase() === key);
+    if (entry && typeof entry.value === "string") {
+      const trimmed = entry.value.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+interface ThreadCliproxyScope {
+  readonly proxiedByCliproxy: boolean;
+  readonly sources: ReadonlyArray<readonly [string, UsageLimitSourceConfig]>;
+  readonly configs: ReadonlyArray<UsageLimitSourceConfig>;
+  readonly sourceScopeKey: string;
+}
+
+function resolveThreadCliproxyScope(input: {
+  readonly thread: ProjectionStore.ProjectionLimitRecoveryCandidate;
+  readonly matchedRecovery: ProjectionStore.ProjectionLimitRecoveryCandidate["limitRecovery"];
+  readonly driver: string | undefined;
+  readonly route: CliproxyRecovery.RouteAvailabilityInput | undefined;
+  readonly allSources: ReadonlyArray<readonly [string, UsageLimitSourceConfig]>;
+  readonly preferences: ServerSettingsValue;
+  readonly providersByInstanceId: ReadonlyMap<ProviderInstanceId, ServerProvider>;
+  readonly hasProviderRegistry: boolean;
+}): ThreadCliproxyScope {
+  const emptyScope = (proxiedByCliproxy: boolean): ThreadCliproxyScope => ({
+    proxiedByCliproxy,
+    sources: [],
+    configs: [],
+    sourceScopeKey: "",
+  });
+  const withSources = (
+    proxiedByCliproxy: boolean,
+    matchedSources: ReadonlyArray<readonly [string, UsageLimitSourceConfig]>,
+  ): ThreadCliproxyScope => ({
+    proxiedByCliproxy,
+    sources: matchedSources,
+    configs: matchedSources.map(([, config]) => config),
+    sourceScopeKey: matchedSources.map(([id]) => id).join(","),
+  });
+
+  const hasExplicitProvenance =
+    Boolean(input.thread.proxyRecoveryId) || input.matchedRecovery?.source === "cliproxy";
+
+  if (input.allSources.length === 0) {
+    return emptyScope(hasExplicitProvenance && input.route !== undefined);
+  }
+  if (input.route === undefined) {
+    return hasExplicitProvenance ? withSources(false, input.allSources) : emptyScope(false);
+  }
+
+  const instanceId = input.thread.providerInstanceId;
+  const provider =
+    instanceId === undefined ? undefined : input.providersByInstanceId.get(instanceId);
+  const instanceConfig =
+    instanceId === undefined ? undefined : input.preferences.providerInstances[instanceId];
+  const envEndpoint = configuredEnvEndpoint(input.driver, instanceConfig?.environment);
+  const endpoint = provider?.auth.endpoint?.trim() || envEndpoint;
+
+  if (input.driver === "antigravity" && !hasExplicitProvenance) {
+    if (provider?.auth.type === "gemini-api-key" || provider?.auth.type === "agent-platform") {
+      return emptyScope(false);
+    }
+    if (envEndpoint !== undefined && isDirectGoogleEndpoint(envEndpoint)) {
+      return emptyScope(false);
+    }
+  }
+
+  if (endpoint !== undefined) {
+    const matched = input.allSources.filter(([, config]) =>
+      cliproxyEndpointMatchesSource(endpoint, config.url),
+    );
+    if (matched.length > 0) {
+      return withSources(true, matched);
+    }
+    return hasExplicitProvenance ? withSources(true, input.allSources) : emptyScope(false);
+  }
+
+  if (hasExplicitProvenance || input.driver === "antigravity") {
+    return withSources(true, input.allSources);
+  }
+
+  if ((input.hasProviderRegistry && provider !== undefined) || instanceConfig !== undefined) {
+    return emptyScope(false);
+  }
+
+  return withSources(true, input.allSources);
+}
 
 export function cliproxyRouteModelFor(
   provider: string,
@@ -72,10 +211,9 @@ export function cliproxyRouteModelFor(
 /** The proxy provider, wire model, and session a thread's turn needs, for drivers the proxy serves. */
 function proxyRouteFor(
   thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
-  providerDrivers: Readonly<Record<string, string | undefined>>,
+  driver: string | undefined,
 ): CliproxyRecovery.RouteAvailabilityInput | undefined {
-  if (thread.providerInstanceId === undefined) return undefined;
-  const driver = providerDrivers[thread.providerInstanceId] ?? thread.providerInstanceId;
+  if (thread.providerInstanceId === undefined || driver === undefined) return undefined;
   const provider =
     driver === "claudeAgent"
       ? "claude"
@@ -94,13 +232,17 @@ function proxyRouteFor(
 
 function routeCacheKey(
   route: CliproxyRecovery.RouteAvailabilityInput,
+  sourceScopeKey: string,
   proxyRecoveryId?: string | undefined,
 ): string {
-  return `${route.provider}\u0000${route.model ?? ""}\u0000${route.sessionId ?? ""}\u0000${proxyRecoveryId ?? ""}`;
+  return `${sourceScopeKey}\u0000${route.provider}\u0000${route.model ?? ""}\u0000${route.sessionId ?? ""}\u0000${proxyRecoveryId ?? ""}`;
 }
 
-function directWatchKey(route: CliproxyRecovery.RouteAvailabilityInput): string {
-  return `${route.provider}\u0000${route.model ?? ""}\u0000${route.sessionId ?? ""}`;
+function directWatchKey(
+  route: CliproxyRecovery.RouteAvailabilityInput,
+  sourceScopeKey: string,
+): string {
+  return `${sourceScopeKey}\u0000${route.provider}\u0000${route.model ?? ""}\u0000${route.sessionId ?? ""}`;
 }
 
 function sameSources(
@@ -123,9 +265,15 @@ function sameSources(
 function nextUnavailableResetAt(
   result: CliproxyRecovery.RouteAvailabilityResult,
   nowMs: number,
-): string {
+): string | null {
   if (result.retryAt !== null && Date.parse(result.retryAt) > nowMs) {
     return result.retryAt;
+  }
+  if (
+    (result.reason !== undefined && UNBOUNDED_WAIT_REASONS.has(result.reason)) ||
+    (result.status === "available" && result.budgetConfirmed === false)
+  ) {
+    return null;
   }
   return DateTime.formatIso(DateTime.makeUnsafe(nowMs + PROACTIVE_POLL_INTERVAL_MS));
 }
@@ -144,6 +292,9 @@ export const makeSweep = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const providerRegistry = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry),
+  );
   const secretResolver = Option.getOrUndefined(
     yield* Effect.serviceOption(SecretResolver.SecretResolver),
   );
@@ -154,6 +305,9 @@ export const makeSweep = Effect.gen(function* () {
     ),
   );
   yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));
+  if (providerRegistry !== undefined) {
+    yield* forkParked(Stream.runForEach(providerRegistry.streamChanges, () => due.invalidate));
+  }
   const recovery = yield* CliproxyRecovery.CliproxyRecovery;
   const scope = yield* Scope.Scope;
   // "fallback": the proxy forgot the ticket, so its account cooldowns are watched instead.
@@ -172,6 +326,7 @@ export const makeSweep = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     resetAt: string | null;
+    source: string | undefined;
     budgetBucket: string | null | undefined;
   }
   const routeWatches = new Map<
@@ -257,8 +412,16 @@ export const makeSweep = Effect.gen(function* () {
     const readVersion = yield* due.version;
     const preferences = yield* settings.getSettings;
     const sources = yield* resolveCliproxySources(preferences.usageLimitSources);
-    const configs = sources.map(([, config]) => config);
-    const hasProxySources = configs.length > 0;
+    const hasProxySources = sources.length > 0;
+    const providers =
+      providerRegistry === undefined
+        ? []
+        : yield* providerRegistry.getProviders.pipe(
+            Effect.orElseSucceed((): ReadonlyArray<ServerProvider> => []),
+          );
+    const providersByInstanceId = new Map(
+      providers.map((provider) => [provider.instanceId, provider] as const),
+    );
     const candidates = yield* projections.getLimitRecoveryCandidates({
       now,
       autoResume: preferences.autoResumeLimitedThreads,
@@ -270,25 +433,27 @@ export const makeSweep = Effect.gen(function* () {
     const activeRouteWatches = new Set<string>();
     const activeRouteSubscribers = new Map<string, Set<string>>();
     const activeEarlyKeys = new Set<string>();
-    let providerDrivers: Record<string, string | undefined> | undefined;
-    const driversOf = () =>
-      (providerDrivers ??= Object.fromEntries(
-        Object.entries(preferences.providerInstances).map(([id, instance]) => [
-          id,
-          instance.driver,
-        ]),
-      ));
+    const driverForInstance = (instanceId: ProviderInstanceId | undefined): string | undefined => {
+      if (instanceId === undefined) return undefined;
+      return (
+        preferences.providerInstances[instanceId]?.driver ??
+        providersByInstanceId.get(instanceId)?.driver ??
+        instanceId
+      );
+    };
 
-    // Deduplicate CLIProxyAPI probes within a single sweep per (provider, model, session, ticket).
+    // Deduplicate CLIProxyAPI probes within a single sweep per (hub-scope, provider, model, session, ticket).
     const probeMemo = new Map<string, CliproxyRecovery.RouteAvailabilityResult>();
     const probeRoute = Effect.fn("UsageLimitRecoveryWorker.probeRoute")(function* (
       route: CliproxyRecovery.RouteAvailabilityInput,
+      threadConfigs: ReadonlyArray<UsageLimitSourceConfig>,
+      sourceScopeKey: string,
       proxyRecoveryId?: string | undefined,
     ) {
-      const key = routeCacheKey(route, proxyRecoveryId);
+      const key = routeCacheKey(route, sourceScopeKey, proxyRecoveryId);
       const cached = probeMemo.get(key);
       if (cached !== undefined) return cached;
-      const result = yield* recovery.checkRouteAvailability(configs, {
+      const result = yield* recovery.checkRouteAvailability(threadConfigs, {
         ...route,
         ...(proxyRecoveryId !== undefined ? { proxyRecoveryId } : {}),
       });
@@ -299,10 +464,14 @@ export const makeSweep = Effect.gen(function* () {
     const ensureDirectRouteWatch = Effect.fn("UsageLimitRecoveryWorker.ensureDirectRouteWatch")(
       function* (
         route: CliproxyRecovery.RouteAvailabilityInput,
+        threadSources: ReadonlyArray<readonly [string, UsageLimitSourceConfig]>,
+        sourceScopeKey: string,
         thread: (typeof candidates)[number],
+        seedSubscribers?: ReadonlyMap<string, DirectWatchSubscriber>,
       ) {
-        if (!hasProxySources || !route.model || !thread.latestRunId) return undefined;
-        const key = directWatchKey(route);
+        if (threadSources.length === 0 || !route.model || !thread.latestRunId) return undefined;
+        const threadConfigs = threadSources.map(([, config]) => config);
+        const key = directWatchKey(route, sourceScopeKey);
         activeRouteWatches.add(key);
         const subKey = `${thread.id}:${thread.latestRunId}`;
         let seenSubs = activeRouteSubscribers.get(key);
@@ -313,42 +482,64 @@ export const makeSweep = Effect.gen(function* () {
         seenSubs.add(subKey);
 
         let entry = routeWatches.get(key);
-        if (entry && !sameSources(entry.sources, sources)) {
+        if (entry && !sameSources(entry.sources, threadSources)) {
           if (entry.fiber) yield* Fiber.interrupt(entry.fiber);
           routeWatches.delete(key);
           entry = undefined;
         }
         if (!entry) {
+          const subscribers = new Map<string, DirectWatchSubscriber>();
+          if (seedSubscribers !== undefined) {
+            for (const [existingKey, existingSub] of seedSubscribers) {
+              subscribers.set(existingKey, { ...existingSub });
+            }
+          }
           const created = {
-            sources,
+            sources: threadSources,
             state: "waiting" as DirectWatchState,
             availableAt: Number.POSITIVE_INFINITY,
-            subscribers: new Map<string, DirectWatchSubscriber>(),
+            subscribers,
             fiber: undefined as Fiber.Fiber<void, never> | undefined,
           };
           routeWatches.set(key, created);
           created.fiber = yield* recovery
-            .watchRouteAvailability(configs, route, (update) =>
+            .watchRouteAvailability(threadConfigs, route, (update) =>
               Effect.gen(function* () {
                 const updateNowMs = DateTime.toEpochMillis(yield* DateTime.now);
                 const nextResetAt =
                   update.retryAt !== null && Date.parse(update.retryAt) > updateNowMs
                     ? update.retryAt
                     : null;
+                const isUnboundedWait =
+                  nextResetAt === null &&
+                  update.reason !== undefined &&
+                  UNBOUNDED_WAIT_REASONS.has(update.reason);
                 for (const subscriber of created.subscribers.values()) {
-                  const targetResetAt = nextResetAt ?? subscriber.resetAt;
+                  const subscriberResetMs =
+                    subscriber.resetAt !== null ? Date.parse(subscriber.resetAt) : Number.NaN;
+                  const subscriberResetStale =
+                    subscriber.resetAt !== null &&
+                    (!Number.isFinite(subscriberResetMs) || subscriberResetMs <= updateNowMs);
+                  const targetResetAt =
+                    nextResetAt !== null
+                      ? nextResetAt
+                      : isUnboundedWait && (created.sources.length === 1 || subscriberResetStale)
+                        ? null
+                        : subscriber.resetAt;
                   const targetBucket =
                     update.budgetBucket !== undefined
                       ? update.budgetBucket
                       : subscriber.budgetBucket;
                   if (
                     targetResetAt === subscriber.resetAt &&
-                    targetBucket === subscriber.budgetBucket
+                    targetBucket === subscriber.budgetBucket &&
+                    !(isUnboundedWait && subscriber.source !== "cliproxy")
                   ) {
                     continue;
                   }
                   subscriber.resetAt = targetResetAt;
                   subscriber.budgetBucket = targetBucket;
+                  subscriber.source = "cliproxy";
                   yield* dispatchEtaUpdate({
                     threadId: subscriber.threadId,
                     runId: subscriber.runId,
@@ -376,6 +567,7 @@ export const makeSweep = Effect.gen(function* () {
           threadId: thread.id,
           runId: thread.latestRunId,
           resetAt: thread.limitRecovery?.resetAt ?? null,
+          source: thread.limitRecovery?.source,
           budgetBucket: thread.limitRecovery?.budgetBucket,
         });
         return entry;
@@ -385,21 +577,50 @@ export const makeSweep = Effect.gen(function* () {
     const ready: Array<{
       readonly thread: (typeof candidates)[number];
       readonly availableAt: number;
-      readonly verifyBeforeResume: boolean;
       readonly earlyKey?: string | undefined;
+      readonly route?: CliproxyRecovery.RouteAvailabilityInput | undefined;
+      readonly threadSources: ReadonlyArray<readonly [string, UsageLimitSourceConfig]>;
+      readonly threadConfigs: ReadonlyArray<UsageLimitSourceConfig>;
+      readonly sourceScopeKey: string;
+      readonly proxiedByCliproxy: boolean;
+      readonly watchKey?: string | undefined;
+      readonly waitKey?: string | undefined;
     }> = [];
     const pollableWaiting: Array<{
       readonly thread: (typeof candidates)[number];
       readonly route: CliproxyRecovery.RouteAvailabilityInput;
+      readonly threadSources: ReadonlyArray<readonly [string, UsageLimitSourceConfig]>;
+      readonly threadConfigs: ReadonlyArray<UsageLimitSourceConfig>;
+      readonly sourceScopeKey: string;
       readonly earlyKey: string;
     }> = [];
 
     for (const thread of candidates) {
       const matchedRecovery = recoveryMatchesLatestRun(thread) ? thread.limitRecovery : null;
-      const route = proxyRouteFor(thread, driversOf());
+      const driver = driverForInstance(thread.providerInstanceId);
+      const route = proxyRouteFor(thread, driver);
+      const threadScope = resolveThreadCliproxyScope({
+        thread,
+        matchedRecovery,
+        driver,
+        route,
+        allSources: sources,
+        preferences,
+        providersByInstanceId,
+        hasProviderRegistry: providerRegistry !== undefined,
+      });
+      const {
+        proxiedByCliproxy,
+        sources: threadSources,
+        configs: threadConfigs,
+        sourceScopeKey,
+      } = threadScope;
+      const hasThreadProxySources = threadConfigs.length > 0;
       const earlyKey = `${thread.id}:${thread.latestRunId ?? ""}`;
+      const watchKey = route !== undefined ? directWatchKey(route, sourceScopeKey) : undefined;
       const armedForProxy =
-        hasProxySources &&
+        proxiedByCliproxy &&
+        hasThreadProxySources &&
         route !== undefined &&
         thread.latestRunId !== null &&
         matchedRecovery?.autoResume === true &&
@@ -410,15 +631,20 @@ export const makeSweep = Effect.gen(function* () {
       // Prefer the direct v8 route availability SSE watch whenever the hub supports it.
       const directWatch =
         armedForProxy && route !== undefined
-          ? yield* ensureDirectRouteWatch(route, thread)
+          ? yield* ensureDirectRouteWatch(route, threadSources, sourceScopeKey, thread)
           : undefined;
       if (directWatch?.state === "available") {
         activeEarlyKeys.add(earlyKey);
         ready.push({
           thread,
           availableAt: directWatch.availableAt,
-          verifyBeforeResume: false,
           earlyKey,
+          route,
+          threadSources,
+          threadConfigs,
+          sourceScopeKey,
+          proxiedByCliproxy,
+          watchKey,
         });
         continue;
       }
@@ -431,16 +657,16 @@ export const makeSweep = Effect.gen(function* () {
         matchedRecovery.autoResume &&
         matchedRecovery.proxyRecoveryId === thread.proxyRecoveryId;
 
-      if (waitingForProxy && thread.proxyRecoveryId) {
+      if (waitingForProxy && thread.proxyRecoveryId && hasThreadProxySources) {
         activeWaits.add(waitKey);
-        if (wait && !sameSources(wait.sources, sources)) {
+        if (wait && !sameSources(wait.sources, threadSources)) {
           if (wait.fiber) yield* Fiber.interrupt(wait.fiber);
           waits.delete(waitKey);
           wait = undefined;
         }
         if (!wait) {
           const entry = {
-            sources,
+            sources: threadSources,
             state: "waiting" as WaitState,
             availableAt: Number.POSITIVE_INFINITY,
             fiber: undefined as
@@ -456,12 +682,12 @@ export const makeSweep = Effect.gen(function* () {
               entry.availableAt = DateTime.toEpochMillis(yield* DateTime.now);
             yield* due.invalidate;
           });
-          entry.fiber = yield* recovery.wait(configs, thread.proxyRecoveryId).pipe(
+          entry.fiber = yield* recovery.wait(threadConfigs, thread.proxyRecoveryId).pipe(
             Effect.flatMap((state) =>
               state === "expired" && route !== undefined
                 ? settle("fallback").pipe(
                     Effect.andThen(
-                      recovery.waitForRoute(configs, {
+                      recovery.waitForRoute(threadConfigs, {
                         provider: route.provider,
                         model: route.model,
                       }),
@@ -476,21 +702,45 @@ export const makeSweep = Effect.gen(function* () {
         }
       }
       if (waitingForProxy && (wait?.state === "waiting" || wait?.state === "fallback")) {
-        if (hasProxySources && route !== undefined && thread.latestRunId) {
-          pollableWaiting.push({ thread, route, earlyKey });
+        if (
+          proxiedByCliproxy &&
+          hasThreadProxySources &&
+          route !== undefined &&
+          thread.latestRunId
+        ) {
+          pollableWaiting.push({
+            thread,
+            route,
+            threadSources,
+            threadConfigs,
+            sourceScopeKey,
+            earlyKey,
+          });
         }
         continue;
       }
-      // The sweep resumes these below, spaced out, with the thread as it is now.
+      // The sweep resumes these below, spaced out and live-verified right before dispatch.
       if (waitingForProxy && wait?.state === "available") {
-        ready.push({ thread, availableAt: wait.availableAt, verifyBeforeResume: false });
+        ready.push({
+          thread,
+          availableAt: wait.availableAt,
+          earlyKey,
+          route,
+          threadSources,
+          threadConfigs,
+          sourceScopeKey,
+          proxiedByCliproxy,
+          watchKey,
+          waitKey,
+        });
         continue;
       }
 
       // Threads whose provider CLI stripped both resetAt and [cliproxy-recovery:...] (e.g. agy)
       // can still be armed directly from CLIProxyAPI route status.
       if (
-        hasProxySources &&
+        proxiedByCliproxy &&
+        hasThreadProxySources &&
         route !== undefined &&
         thread.latestRunId &&
         !thread.usageLimitResetAt &&
@@ -508,10 +758,10 @@ export const makeSweep = Effect.gen(function* () {
           (thread.limitRecovery?.autoResume === true &&
             thread.limitRecovery.runId === thread.refusedContinuationOfRunId);
         if (resumes && nowMs - completedMs <= MAX_OVERDUE_ARM_MS) {
-          const probe = yield* probeRoute(route);
+          const probe = yield* probeRoute(route, threadConfigs, sourceScopeKey);
           if (probe.status === "unavailable" || probe.status === "available") {
-            const resetAt =
-              probe.status === "unavailable" ? nextUnavailableResetAt(probe, nowMs) : null;
+            const confirmedAvailable = isConfirmedRouteAvailable(probe);
+            const resetAt = confirmedAvailable ? null : nextUnavailableResetAt(probe, nowMs);
             const armCommand: OrchestrationV2Command = {
               type: "thread.metadata.update",
               commandId: CommandId.make(`limit-arm:${thread.id}:${thread.latestRunId}:cliproxy`),
@@ -529,7 +779,7 @@ export const makeSweep = Effect.gen(function* () {
               },
             };
             acted = true;
-            if (probe.status === "available") {
+            if (confirmedAvailable) {
               earlyAvailable.set(earlyKey, nowMs);
               activeEarlyKeys.add(earlyKey);
             }
@@ -548,31 +798,69 @@ export const makeSweep = Effect.gen(function* () {
       if (command !== null) {
         if (
           command.type === "message.dispatch" &&
-          hasProxySources &&
+          proxiedByCliproxy &&
           route !== undefined &&
           thread.latestRunId
         ) {
-          const probe = yield* probeRoute(route, thread.proxyRecoveryId ?? undefined);
-          if (probe.status === "unavailable") {
-            const nextResetAt = nextUnavailableResetAt(probe, nowMs);
-            acted = true;
+          if (!hasThreadProxySources) {
             earlyAvailable.delete(earlyKey);
-            yield* dispatchEtaUpdate({
-              threadId: thread.id,
-              runId: thread.latestRunId,
-              resetAt: nextResetAt,
-              ...(probe.budgetBucket !== undefined ? { budgetBucket: probe.budgetBucket } : {}),
-            });
             continue;
           }
-          if (probe.status === "available") {
+          const probe = yield* probeRoute(
+            route,
+            threadConfigs,
+            sourceScopeKey,
+            thread.proxyRecoveryId ?? undefined,
+          );
+          if (isConfirmedRouteAvailable(probe)) {
             const availableAt = earlyAvailable.get(earlyKey) ?? nowMs;
             earlyAvailable.set(earlyKey, availableAt);
             activeEarlyKeys.add(earlyKey);
-            ready.push({ thread, availableAt, verifyBeforeResume: true, earlyKey });
+            ready.push({
+              thread,
+              availableAt,
+              earlyKey,
+              route,
+              threadSources,
+              threadConfigs,
+              sourceScopeKey,
+              proxiedByCliproxy: true,
+              watchKey,
+              waitKey,
+            });
             continue;
           }
-          // status === "unknown": fall back safely to timer-based resume.
+          earlyAvailable.delete(earlyKey);
+          pollableWaiting.push({
+            thread,
+            route,
+            threadSources,
+            threadConfigs,
+            sourceScopeKey,
+            earlyKey,
+          });
+          if (
+            probe.status === "unavailable" ||
+            (probe.status === "available" && probe.budgetConfirmed === false)
+          ) {
+            const nextResetAt = nextUnavailableResetAt(probe, nowMs);
+            if (
+              thread.limitRecovery?.resetAt !== nextResetAt ||
+              thread.limitRecovery?.source !== "cliproxy" ||
+              (probe.budgetBucket !== undefined &&
+                thread.limitRecovery?.budgetBucket !== probe.budgetBucket)
+            ) {
+              acted = true;
+              yield* dispatchEtaUpdate({
+                threadId: thread.id,
+                runId: thread.latestRunId,
+                resetAt: nextResetAt,
+                ...(probe.budgetBucket !== undefined ? { budgetBucket: probe.budgetBucket } : {}),
+              });
+            }
+          }
+          // Fail closed for proxied threads: never fall back to blind timer-based resume on `unknown`.
+          continue;
         }
         acted = true;
         earlyAvailable.delete(earlyKey);
@@ -585,40 +873,82 @@ export const makeSweep = Effect.gen(function* () {
         const queuedAt = earlyAvailable.get(earlyKey);
         if (queuedAt !== undefined) {
           activeEarlyKeys.add(earlyKey);
-          ready.push({ thread, availableAt: queuedAt, verifyBeforeResume: true, earlyKey });
+          ready.push({
+            thread,
+            availableAt: queuedAt,
+            earlyKey,
+            route,
+            threadSources,
+            threadConfigs,
+            sourceScopeKey,
+            proxiedByCliproxy: true,
+            watchKey,
+            waitKey,
+          });
         } else {
-          pollableWaiting.push({ thread, route, earlyKey });
+          pollableWaiting.push({
+            thread,
+            route,
+            threadSources,
+            threadConfigs,
+            sourceScopeKey,
+            earlyKey,
+          });
         }
       }
     }
 
-    // 15-minute proactive poll fallback deduplicated per (provider, model) route across all waiting threads.
-    if (hasProxySources && pollableWaiting.length > 0) {
+    // 15-minute proactive poll fallback deduplicated per (hub-scope, provider, model) route.
+    if (pollableWaiting.length > 0) {
       if (nextProactivePollAt === Number.POSITIVE_INFINITY) {
         nextProactivePollAt = nowMs + PROACTIVE_POLL_INTERVAL_MS;
       } else if (nowMs >= nextProactivePollAt) {
         nextProactivePollAt = nowMs + PROACTIVE_POLL_INTERVAL_MS;
-        for (const { thread, route, earlyKey } of pollableWaiting) {
-          const probe = yield* probeRoute(route);
-          if (probe.status === "available") {
+        for (const {
+          thread,
+          route,
+          threadSources,
+          threadConfigs,
+          sourceScopeKey,
+          earlyKey,
+        } of pollableWaiting) {
+          const probe = yield* probeRoute(route, threadConfigs, sourceScopeKey);
+          if (isConfirmedRouteAvailable(probe)) {
             earlyAvailable.set(earlyKey, nowMs);
             activeEarlyKeys.add(earlyKey);
-            ready.push({ thread, availableAt: nowMs, verifyBeforeResume: true, earlyKey });
-          } else if (
-            probe.status === "unavailable" &&
-            probe.retryAt !== null &&
-            Date.parse(probe.retryAt) > nowMs &&
-            thread.latestRunId &&
-            (thread.limitRecovery?.resetAt !== probe.retryAt ||
-              thread.limitRecovery?.source !== "cliproxy")
-          ) {
-            acted = true;
-            yield* dispatchEtaUpdate({
-              threadId: thread.id,
-              runId: thread.latestRunId,
-              resetAt: probe.retryAt,
-              ...(probe.budgetBucket !== undefined ? { budgetBucket: probe.budgetBucket } : {}),
+            ready.push({
+              thread,
+              availableAt: nowMs,
+              earlyKey,
+              route,
+              threadSources,
+              threadConfigs,
+              sourceScopeKey,
+              proxiedByCliproxy: true,
+              watchKey: directWatchKey(route, sourceScopeKey),
             });
+          } else if (probe.status === "unavailable" && thread.latestRunId) {
+            const targetResetAt =
+              probe.retryAt !== null && Date.parse(probe.retryAt) > nowMs
+                ? probe.retryAt
+                : probe.reason !== undefined && UNBOUNDED_WAIT_REASONS.has(probe.reason)
+                  ? null
+                  : undefined;
+            if (
+              targetResetAt !== undefined &&
+              (thread.limitRecovery?.resetAt !== targetResetAt ||
+                thread.limitRecovery?.source !== "cliproxy" ||
+                (probe.budgetBucket !== undefined &&
+                  thread.limitRecovery?.budgetBucket !== probe.budgetBucket))
+            ) {
+              acted = true;
+              yield* dispatchEtaUpdate({
+                threadId: thread.id,
+                runId: thread.latestRunId,
+                resetAt: targetResetAt,
+                ...(probe.budgetBucket !== undefined ? { budgetBucket: probe.budgetBucket } : {}),
+              });
+            }
           }
         }
       }
@@ -641,42 +971,78 @@ export const makeSweep = Effect.gen(function* () {
       );
       for (const item of ready) {
         const { thread } = item;
-        if (item.verifyBeforeResume && hasProxySources) {
-          const route = proxyRouteFor(thread, driversOf());
-          if (route !== undefined && thread.latestRunId) {
-            const probe = yield* probeRoute(route, thread.proxyRecoveryId ?? undefined);
-            if (probe.status === "unavailable") {
-              if (item.earlyKey !== undefined) earlyAvailable.delete(item.earlyKey);
-              remainingReadyCount -= 1;
-              const nextResetAt = nextUnavailableResetAt(probe, nowMs);
+        if (item.proxiedByCliproxy && item.route !== undefined) {
+          if (!thread.latestRunId || item.threadConfigs.length === 0) {
+            if (item.earlyKey !== undefined) earlyAvailable.delete(item.earlyKey);
+            remainingReadyCount -= 1;
+            continue;
+          }
+          // Fresh unmemoized probe right before dispatching `limit-resume` so stale SSE or
+          // earlier sweep states cannot resume a thread after budget was consumed or changed.
+          const liveProbe = yield* recovery.checkRouteAvailability(item.threadConfigs, {
+            ...item.route,
+            ...(thread.proxyRecoveryId != null ? { proxyRecoveryId: thread.proxyRecoveryId } : {}),
+          });
+          if (!isConfirmedRouteAvailable(liveProbe)) {
+            if (item.earlyKey !== undefined) earlyAvailable.delete(item.earlyKey);
+            remainingReadyCount -= 1;
+            if (item.watchKey !== undefined) {
+              const staleWatch = routeWatches.get(item.watchKey);
+              if (staleWatch?.state === "available") {
+                routeWatches.delete(item.watchKey);
+                if (staleWatch.fiber) yield* Fiber.interrupt(staleWatch.fiber);
+                if (liveProbe.status !== "available" && item.threadSources.length > 0) {
+                  yield* ensureDirectRouteWatch(
+                    item.route,
+                    item.threadSources,
+                    item.sourceScopeKey,
+                    thread,
+                    staleWatch.subscribers,
+                  );
+                }
+              }
+            }
+            if (item.waitKey !== undefined) {
+              const staleWait = waits.get(item.waitKey);
+              if (staleWait?.state === "available") {
+                waits.delete(item.waitKey);
+                acted = true;
+                if (staleWait.fiber) yield* Fiber.interrupt(staleWait.fiber);
+              }
+            }
+            if (item.earlyKey !== undefined) {
+              pollableWaiting.push({
+                thread,
+                route: item.route,
+                threadSources: item.threadSources,
+                threadConfigs: item.threadConfigs,
+                sourceScopeKey: item.sourceScopeKey,
+                earlyKey: item.earlyKey,
+              });
+            }
+            if (
+              liveProbe.status === "unavailable" ||
+              (liveProbe.status === "available" && liveProbe.budgetConfirmed === false)
+            ) {
+              const nextResetAt = nextUnavailableResetAt(liveProbe, nowMs);
               if (
                 thread.limitRecovery?.resetAt !== nextResetAt ||
-                thread.limitRecovery?.source !== "cliproxy"
+                thread.limitRecovery?.source !== "cliproxy" ||
+                (liveProbe.budgetBucket !== undefined &&
+                  thread.limitRecovery?.budgetBucket !== liveProbe.budgetBucket)
               ) {
                 acted = true;
                 yield* dispatchEtaUpdate({
                   threadId: thread.id,
                   runId: thread.latestRunId,
                   resetAt: nextResetAt,
-                  ...(probe.budgetBucket !== undefined ? { budgetBucket: probe.budgetBucket } : {}),
+                  ...(liveProbe.budgetBucket !== undefined
+                    ? { budgetBucket: liveProbe.budgetBucket }
+                    : {}),
                 });
               }
-              continue;
             }
-            if (probe.status === "unknown") {
-              const fallbackCommand = limitRecoveryCommand(
-                thread,
-                preferences.autoResumeLimitedThreads,
-                nowMs,
-                preferences.snoozeLimitedThreads,
-                false,
-              );
-              if (fallbackCommand === null) {
-                if (item.earlyKey !== undefined) earlyAvailable.delete(item.earlyKey);
-                remainingReadyCount -= 1;
-                continue;
-              }
-            }
+            continue;
           }
         }
         const command = limitRecoveryCommand(
@@ -698,6 +1064,10 @@ export const makeSweep = Effect.gen(function* () {
         yield* dispatch(command);
         break;
       }
+    }
+
+    if (pollableWaiting.length > 0 && nextProactivePollAt === Number.POSITIVE_INFINITY) {
+      nextProactivePollAt = nowMs + PROACTIVE_POLL_INTERVAL_MS;
     }
 
     for (const [key, wait] of waits) {
@@ -722,10 +1092,7 @@ export const makeSweep = Effect.gen(function* () {
       remainingReadyCount > 0
         ? lastProxyResumeAt + PROXY_RESUME_SPACING_MS
         : Number.POSITIVE_INFINITY;
-    const pollWakeAt =
-      hasProxySources && pollableWaiting.length > 0
-        ? nextProactivePollAt
-        : Number.POSITIVE_INFINITY;
+    const pollWakeAt = pollableWaiting.length > 0 ? nextProactivePollAt : Number.POSITIVE_INFINITY;
     const dbWakeAt = yield* projections.getLimitRecoveryWakeAt(now);
     const wakeAt = Math.min(dbWakeAt ?? Number.POSITIVE_INFINITY, spacingWakeAt, pollWakeAt);
     yield* due.record(readVersion, wakeAt, nowMs);

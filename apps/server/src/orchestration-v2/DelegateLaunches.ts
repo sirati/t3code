@@ -19,7 +19,7 @@ import {
 import {
   antigravityWindowLimitsModel,
   exhaustedUsageWindow,
-  hubRoutes,
+  hubConfirmedRoutes,
   planUsageWindows,
   windowLimitsModel,
 } from "@t3tools/shared/usageLimits";
@@ -332,7 +332,7 @@ function reconcileHubHold(
   ) {
     return hold;
   }
-  const routes = hubRoutes(matchingSources, driver, model);
+  const routes = hubConfirmedRoutes(matchingSources, driver, model);
   const routingAccounts = matchingSources.flatMap((source) => source.accounts).filter(routes);
   if (routingAccounts.length === 0) return hold;
 
@@ -351,22 +351,27 @@ function reconcileHubHold(
     const hasClaudePlanWindows =
       account.driver === "claudeAgent" &&
       windows.some((window) => window.id === "five_hour" || window.id === "seven_day");
-    const spent = windows.filter(
+    const applicableWindows = windows.filter(
       (window) =>
         !(hasClaudePlanWindows && window.id === "monthly_spend") &&
-        window.usedPercent >= 100 &&
         (typeof hold.model === "object"
           ? window.id === hold.model.id ||
             (hold.model.id.startsWith("seven_day_") && windowLimitsModel(window, null))
           : windowLimitsModel(window, model) &&
             (account.driver !== "antigravity" || antigravityWindowLimitsModel(window, model))),
     );
+    // An account with no observed applicable quota window cannot prove remaining budget.
+    if (applicableWindows.length === 0) {
+      unknownReset = true;
+      continue;
+    }
+    const spent = applicableWindows.filter((window) => window.usedPercent >= 100);
     const futureResets: Array<number> = [];
     let hasUndatedSpent = false;
     for (const window of spent) {
       const reset = Date.parse(window.resetsAt ?? "");
-      if (!Number.isFinite(reset)) hasUndatedSpent = true;
-      else if (reset > now) futureResets.push(reset);
+      if (!Number.isFinite(reset) || reset <= now) hasUndatedSpent = true;
+      else futureResets.push(reset);
     }
     if (futureResets.length === 0 && !hasUndatedSpent) {
       return undefined;

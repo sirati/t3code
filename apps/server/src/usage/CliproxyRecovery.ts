@@ -6,6 +6,7 @@ import {
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -49,6 +50,8 @@ export interface RouteAvailabilityInput extends RecoveryRoute {
 export interface RouteAvailabilityResult {
   readonly status: "available" | "unavailable" | "unknown";
   readonly retryAt: string | null;
+  readonly budgetConfirmed?: boolean | undefined;
+  readonly confirmedAvailableCredentials?: number | undefined;
   readonly budgetBucket?: string | null | undefined;
   readonly reason?: string | undefined;
   readonly eligibleCredentials?: number | undefined;
@@ -244,6 +247,14 @@ function formatRetryAt(earliestMs: number, nowMs: number): string | null {
     : null;
 }
 
+const LEGACY_BLOCKING_REASONS = new Set([
+  "no_eligible_credentials",
+  "unverified_credentials",
+  "model_not_supported_by_plan",
+  "quota_exhausted",
+  "all_disabled",
+]);
+
 /** Parses the JSON body of `GET /v8/management/routing/availability` (and its SSE `data:` payloads). */
 function parseDirectRouteAvailability(
   value: unknown,
@@ -257,7 +268,36 @@ function parseDirectRouteAvailability(
   ) {
     throw new Error("Invalid route availability response");
   }
-  const available = value.available || value.state === "available";
+  const claimedAvailable = value.available || value.state === "available";
+  const reason =
+    typeof value.reason === "string" && value.reason.trim() !== ""
+      ? value.reason.trim()
+      : undefined;
+  const eligibleCredentials =
+    typeof value.eligible_credentials === "number" && Number.isFinite(value.eligible_credentials)
+      ? value.eligible_credentials
+      : undefined;
+  const availableCredentials =
+    typeof value.available_credentials === "number" && Number.isFinite(value.available_credentials)
+      ? value.available_credentials
+      : undefined;
+  const confirmedAvailableCredentials =
+    typeof value.confirmed_available_credentials === "number" &&
+    Number.isFinite(value.confirmed_available_credentials)
+      ? value.confirmed_available_credentials
+      : undefined;
+  const hasBudgetConfirmed = typeof value.budget_confirmed === "boolean";
+  const budgetConfirmed = hasBudgetConfirmed ? (value.budget_confirmed as boolean) : false;
+
+  const available = hasBudgetConfirmed
+    ? claimedAvailable &&
+      budgetConfirmed &&
+      (confirmedAvailableCredentials === undefined || confirmedAvailableCredentials > 0)
+    : claimedAvailable &&
+      (availableCredentials === undefined || availableCredentials > 0) &&
+      (eligibleCredentials === undefined || eligibleCredentials > 0) &&
+      (reason === undefined || !LEGACY_BLOCKING_REASONS.has(reason));
+
   let retryAt: string | null = null;
   if (!available) {
     if (typeof value.retry_at === "string" && value.retry_at.trim() !== "") {
@@ -281,14 +321,6 @@ function parseDirectRouteAvailability(
       : input.provider === "antigravity"
         ? antigravityBudgetBucketForModel(input.model)
         : undefined;
-  const reason =
-    typeof value.reason === "string" && value.reason.trim() !== ""
-      ? value.reason.trim()
-      : undefined;
-  const eligibleCredentials =
-    typeof value.eligible_credentials === "number" && Number.isFinite(value.eligible_credentials)
-      ? value.eligible_credentials
-      : undefined;
   const boundAuthId =
     typeof value.bound_auth_id === "string" && value.bound_auth_id.trim() !== ""
       ? value.bound_auth_id.trim()
@@ -298,6 +330,8 @@ function parseDirectRouteAvailability(
   return {
     status: available ? "available" : "unavailable",
     retryAt,
+    budgetConfirmed,
+    ...(confirmedAvailableCredentials !== undefined ? { confirmedAvailableCredentials } : {}),
     ...(bucket !== undefined ? { budgetBucket: bucket } : {}),
     ...(reason !== undefined ? { reason } : {}),
     ...(eligibleCredentials !== undefined ? { eligibleCredentials } : {}),
@@ -329,8 +363,9 @@ function evaluateAuthFilesRouteAvailability(
   for (const account of enabledProviderAccounts) {
     if (
       route.model !== undefined &&
-      Array.isArray(account.models) &&
-      !accountListsModel(account.models, route.model, route.provider)
+      (!Array.isArray(account.models) ||
+        account.models.length === 0 ||
+        !accountListsModel(account.models, route.model, route.provider))
     ) {
       continue;
     }
@@ -345,21 +380,24 @@ function evaluateAuthFilesRouteAvailability(
     return {
       status: "unavailable",
       retryAt: null,
-      reason: "No eligible CLIProxyAPI account serves this model.",
+      budgetConfirmed: false,
+      reason: "no_eligible_credentials",
+      eligibleCredentials: 0,
       source: "cliproxy",
     };
   }
   return {
     status: "unavailable",
     retryAt: formatRetryAt(Math.min(...blockedUntilTimes), nowMs),
+    budgetConfirmed: false,
     source: "cliproxy",
   };
 }
 
 /**
  * Evaluates Antigravity route availability across `/v0/management/auth-files` and
- * `/v8/management/antigravity/quota`, honoring separate Gemini vs 3P Claude budgets
- * and excluding free-tier accounts or accounts missing the requested model.
+ * `/v8/management/antigravity/quota`, honoring separate Gemini vs 3P Claude budgets,
+ * excluding free-tier accounts, and failing closed when model support or remaining budget is unobserved.
  */
 function evaluateAntigravityRouteAvailability(
   authFilesValue: unknown,
@@ -394,8 +432,11 @@ function evaluateAntigravityRouteAvailability(
         (typeof account.id === "string" && entry.auth_name === account.id) ||
         (typeof account.name === "string" && entry.auth_name === account.name),
     );
+    if (credential === undefined) {
+      continue;
+    }
     const tier = extractAccountTier(account, credential);
-    const modelsRecord = isRecord(credential?.models) ? credential.models : undefined;
+    const modelsRecord = isRecord(credential.models) ? credential.models : undefined;
     const modelItems = Array.isArray(modelsRecord?.items)
       ? modelsRecord.items.filter(isRecord)
       : undefined;
@@ -404,20 +445,20 @@ function evaluateAntigravityRouteAvailability(
     if (route.model !== undefined) {
       if (
         accountModels !== undefined &&
-        !accountListsModel(accountModels, route.model, "antigravity")
+        (accountModels.length === 0 ||
+          !accountListsModel(accountModels, route.model, "antigravity"))
       ) {
         continue;
       }
-      if (modelItems !== undefined && !accountListsModel(modelItems, route.model, "antigravity")) {
+      if (
+        modelItems === undefined ||
+        modelItems.length === 0 ||
+        !accountListsModel(modelItems, route.model, "antigravity")
+      ) {
         continue;
       }
-      if (isFreeTier(tier)) {
-        if (
-          isPaidOnlyAntigravityModel(route.model) ||
-          (modelItems === undefined && accountModels === undefined)
-        ) {
-          continue;
-        }
+      if (isFreeTier(tier) && isPaidOnlyAntigravityModel(route.model)) {
+        continue;
       }
     } else if (isFreeTier(tier)) {
       continue;
@@ -429,45 +470,92 @@ function evaluateAntigravityRouteAvailability(
       blockedUntil = blockedUntil === null ? until : Math.max(blockedUntil, until);
     };
 
-    const summary = isRecord(credential?.summary) ? credential.summary : undefined;
+    const summary = isRecord(credential.summary) ? credential.summary : undefined;
     const groups = Array.isArray(summary?.groups) ? summary.groups.filter(isRecord) : [];
-    for (const group of groups) {
-      const buckets = Array.isArray(group.buckets) ? group.buckets.filter(isRecord) : [];
-      for (const bucket of buckets) {
-        if (bucket.disabled === true) continue;
-        if (typeof bucket.bucket_id !== "string") continue;
-        if (!antigravityWindowLimitsModel({ id: bucket.bucket_id }, route.model ?? null)) continue;
-        const remaining = remainingFraction(bucket);
-        if (remaining === undefined || remaining > 0) continue;
-        const resetMs =
-          typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
-        if (Number.isFinite(resetMs)) {
-          if (resetMs > nowMs) recordBlock(resetMs);
-        } else {
-          recordBlock(Number.POSITIVE_INFINITY);
+    if (groups.length > 0) {
+      let matchedBucketCount = 0;
+      for (const group of groups) {
+        const buckets = Array.isArray(group.buckets) ? group.buckets.filter(isRecord) : [];
+        for (const bucket of buckets) {
+          if (bucket.disabled === true) continue;
+          if (typeof bucket.bucket_id !== "string") continue;
+          if (!antigravityWindowLimitsModel({ id: bucket.bucket_id }, route.model ?? null))
+            continue;
+          matchedBucketCount += 1;
+          const remaining = remainingFraction(bucket);
+          if (remaining === undefined) {
+            recordBlock(Number.POSITIVE_INFINITY);
+            continue;
+          }
+          if (remaining <= 0) {
+            const resetMs =
+              typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
+            if (Number.isFinite(resetMs) && resetMs > nowMs) {
+              recordBlock(resetMs);
+            } else {
+              recordBlock(Number.POSITIVE_INFINITY);
+            }
+          }
         }
+      }
+      if (matchedBucketCount === 0) {
+        recordBlock(Number.POSITIVE_INFINITY);
       }
     }
 
-    if (route.model !== undefined && modelItems !== undefined) {
-      for (const item of modelItems) {
-        if (typeof item.model !== "string" || !antigravityModelMatches(item.model, route.model)) {
+    if (route.model !== undefined) {
+      const targetNoPrefix = stripProviderPrefix(canonicalModel(route.model));
+      const exactMatches = modelItems!.filter(
+        (item) =>
+          typeof item.model === "string" &&
+          stripProviderPrefix(canonicalModel(item.model)) === targetNoPrefix,
+      );
+      const matchingItems =
+        exactMatches.length > 0
+          ? exactMatches
+          : modelItems!.filter(
+              (item) =>
+                typeof item.model === "string" && antigravityModelMatches(item.model, route.model!),
+            );
+      if (matchingItems.length === 0) {
+        recordBlock(Number.POSITIVE_INFINITY);
+      }
+      for (const item of matchingItems) {
+        const remaining = remainingFraction(item);
+        if (remaining === undefined) {
+          recordBlock(Number.POSITIVE_INFINITY);
           continue;
         }
-        const remaining = remainingFraction(item);
-        if (remaining === undefined || remaining > 0) continue;
-        const resetMs =
-          typeof item.reset_time === "string" ? Date.parse(item.reset_time) : Number.NaN;
-        if (Number.isFinite(resetMs)) {
-          if (resetMs > nowMs) recordBlock(resetMs);
-        } else {
-          recordBlock(Number.POSITIVE_INFINITY);
+        if (remaining <= 0) {
+          const resetMs =
+            typeof item.reset_time === "string" ? Date.parse(item.reset_time) : Number.NaN;
+          if (Number.isFinite(resetMs) && resetMs > nowMs) {
+            recordBlock(resetMs);
+          } else {
+            recordBlock(Number.POSITIVE_INFINITY);
+          }
         }
+      }
+    } else if (groups.length === 0) {
+      const hasConfirmedItem =
+        modelItems !== undefined &&
+        modelItems.some((item) => {
+          const remaining = remainingFraction(item);
+          return remaining !== undefined && remaining > 0;
+        });
+      if (!hasConfirmedItem) {
+        recordBlock(Number.POSITIVE_INFINITY);
       }
     }
 
     if (blockedUntil === null) {
-      return { status: "available", retryAt: null, ...bucketField, source: "cliproxy" };
+      return {
+        status: "available",
+        retryAt: null,
+        budgetConfirmed: true,
+        ...bucketField,
+        source: "cliproxy",
+      };
     }
     blockedUntilTimes.push(blockedUntil);
   }
@@ -476,14 +564,17 @@ function evaluateAntigravityRouteAvailability(
     return {
       status: "unavailable",
       retryAt: null,
+      budgetConfirmed: false,
       ...bucketField,
-      reason: "No eligible CLIProxyAPI account serves this model.",
+      reason: "no_eligible_credentials",
+      eligibleCredentials: 0,
       source: "cliproxy",
     };
   }
   return {
     status: "unavailable",
     retryAt: formatRetryAt(Math.min(...blockedUntilTimes), nowMs),
+    budgetConfirmed: false,
     ...bucketField,
     source: "cliproxy",
   };
@@ -521,6 +612,7 @@ function routeAvailabilityUrl(
   const url = managementEndpointUrl(config, "v8/management/routing/availability");
   url.searchParams.set("provider", provider);
   url.searchParams.set("model", model);
+  url.searchParams.set("require_known_budget", "true");
   const sessionId = input.sessionId?.trim();
   if (sessionId) url.searchParams.set("session_id", sessionId);
   const preferredAccount = input.preferredAccount?.trim();
@@ -534,8 +626,12 @@ const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown
 function recoveryState(value: unknown, id: string) {
   if (typeof value !== "object" || value === null || !("id" in value) || value.id !== id)
     throw new Error("Invalid recovery response");
-  if ("state" in value && (value.state === "waiting" || value.state === "available"))
+  if ("state" in value && (value.state === "waiting" || value.state === "available")) {
+    if ("budget_confirmed" in value && value.budget_confirmed === false) {
+      return "waiting" as const;
+    }
     return value.state;
+  }
   throw new Error("Invalid recovery state");
 }
 
@@ -622,7 +718,17 @@ export const make = Effect.gen(function* () {
                     return "expired" as const;
                   }
                   const state = recoveryState(value, id);
-                  if (state !== event) throw new Error("Recovery event state mismatch");
+                  if (
+                    state !== event &&
+                    !(
+                      event === "available" &&
+                      isRecord(value) &&
+                      value.state === "available" &&
+                      value.budget_confirmed === false
+                    )
+                  ) {
+                    throw new Error("Recovery event state mismatch");
+                  }
                   if (state === "available") return state;
                 }
                 event = "";
@@ -818,14 +924,8 @@ export const make = Effect.gen(function* () {
                     try: () => parseDirectRouteAvailability(decodeJson(data), input, nowMs),
                     catch: (cause) => new CliproxyRecoveryError({ operation: "decode", cause }),
                   });
-                  if (event === "available" || parsed.status === "available") {
+                  if (parsed.status === "available") {
                     return "available" as const;
-                  }
-                  if (
-                    parsed.reason === "no_eligible_credentials" &&
-                    parsed.eligibleCredentials === 0
-                  ) {
-                    return "unsupported" as const;
                   }
                   if (onUpdate !== undefined) {
                     yield* onUpdate(parsed);
@@ -902,15 +1002,7 @@ export const make = Effect.gen(function* () {
       input.provider === "antigravity" ? antigravityBudgetBucketForModel(input.model) : undefined;
     const bucketField = budgetBucket !== undefined ? { budgetBucket } : {};
     const direct = yield* probeDirectRouteStatus(source, input, nowMs);
-    if (
-      direct !== undefined &&
-      direct.status !== "unknown" &&
-      !(
-        direct.status === "unavailable" &&
-        direct.reason === "no_eligible_credentials" &&
-        direct.eligibleCredentials === 0
-      )
-    ) {
+    if (direct !== undefined && direct.status !== "unknown") {
       return direct;
     }
 
@@ -932,6 +1024,7 @@ export const make = Effect.gen(function* () {
       return {
         status: "unavailable",
         retryAt: evaluated.retryAt,
+        budgetConfirmed: false,
         ...(evaluated.budgetBucket !== undefined
           ? { budgetBucket: evaluated.budgetBucket }
           : bucketField),
@@ -954,10 +1047,18 @@ export const make = Effect.gen(function* () {
     }
     const nowMs = yield* Clock.currentTimeMillis;
     const unavailable: Array<RouteAvailabilityResult> = [];
+    let unconfirmedAvailable: RouteAvailabilityResult | undefined;
     for (const source of enabled) {
       const result = yield* checkSourceAvailability(source, input, nowMs);
-      if (result.status === "available") return result;
+      if (result.status === "available") {
+        if (result.budgetConfirmed !== false) return result;
+        unconfirmedAvailable ??= result;
+        continue;
+      }
       if (result.status === "unavailable") unavailable.push(result);
+    }
+    if (unconfirmedAvailable !== undefined) {
+      return unconfirmedAvailable;
     }
     if (unavailable.length === 0) {
       return { status: "unknown", retryAt: null, ...bucketField, source: "cliproxy" };
@@ -973,68 +1074,64 @@ export const make = Effect.gen(function* () {
     const reason = unavailable.find((entry) => entry.reason !== undefined)?.reason;
     const resolvedBucket =
       unavailable.find((entry) => entry.budgetBucket !== undefined)?.budgetBucket ?? budgetBucket;
+    const anyBudgetUnconfirmed = unavailable.some((entry) => entry.budgetConfirmed === false);
     return {
       status: "unavailable",
       retryAt: formatRetryAt(earliestRetryMs, nowMs),
+      ...(anyBudgetUnconfirmed ? { budgetConfirmed: false } : {}),
       ...(resolvedBucket !== undefined ? { budgetBucket: resolvedBucket } : {}),
       ...(reason !== undefined ? { reason } : {}),
       source: "cliproxy",
     };
   });
 
-  const watchRouteAvailability = Effect.fn("CliproxyRecovery.watchRouteAvailability")(
-    function* (
-      sources: ReadonlyArray<UsageLimitSourceConfig>,
-      input: RouteAvailabilityInput,
-      onUpdate?: (update: RouteAvailabilityResult) => Effect.Effect<void>,
-    ): Effect.fn.Return<"available" | "unsupported", CliproxyRecoveryError> {
-      const enabled = sources.filter(isEnabledCliproxySource);
-      if (enabled.length === 0 || !input.model?.trim()) return "unsupported" as const;
-      if (enabled.length === 1) {
-        return yield* watchDirectRoute(enabled[0]!, input, onUpdate);
-      }
-      const nowMs = yield* Clock.currentTimeMillis;
-      const probes = yield* Effect.forEach(
-        enabled,
-        (source) =>
-          probeDirectRouteStatus(source, input, nowMs).pipe(
-            Effect.map((result) => ({ source, result })),
-          ),
-        { concurrency: 4 },
+  const watchRouteAvailability = Effect.fn("CliproxyRecovery.watchRouteAvailability")(function* (
+    sources: ReadonlyArray<UsageLimitSourceConfig>,
+    input: RouteAvailabilityInput,
+    onUpdate?: (update: RouteAvailabilityResult) => Effect.Effect<void>,
+  ): Effect.fn.Return<"available" | "unsupported"> {
+    const enabled = sources.filter(isEnabledCliproxySource);
+    if (enabled.length === 0 || !input.model?.trim()) return "unsupported" as const;
+    const watchHub = (source: UsageLimitSourceConfig) =>
+      watchDirectRoute(source, input, onUpdate).pipe(
+        Effect.retry(Schedule.spaced("5 seconds").pipe(Schedule.upTo({ duration: "24 hours" }))),
+        Effect.orElseSucceed(() => "unsupported" as const),
       );
-      if (probes.some(({ result }) => result?.status === "available")) {
-        return "available" as const;
-      }
-      const match = probes.find(
-        ({ result }) =>
-          result !== undefined &&
-          result.status === "unavailable" &&
-          !(result.reason === "no_eligible_credentials" && result.eligibleCredentials === 0),
-      );
-      if (!match || !match.result) {
-        return "unsupported" as const;
-      }
-      if (onUpdate !== undefined) {
-        yield* onUpdate(match.result);
-      }
-      return yield* watchDirectRoute(match.source, input, onUpdate);
-    },
-    Effect.retry(Schedule.spaced("5 seconds").pipe(Schedule.upTo({ duration: "24 hours" }))),
-    Effect.orElseSucceed(() => "unsupported" as const),
-  );
+    if (enabled.length === 1) {
+      return yield* watchHub(enabled[0]!);
+    }
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const settled = yield* Deferred.make<"available" | "unsupported">();
+        let remaining = enabled.length;
+        for (const source of enabled) {
+          yield* watchHub(source).pipe(
+            Effect.flatMap((result) =>
+              result === "available"
+                ? Deferred.succeed(settled, "available")
+                : Effect.suspend(() => {
+                    remaining -= 1;
+                    return remaining === 0 ? Deferred.succeed(settled, "unsupported") : Effect.void;
+                  }),
+            ),
+            Effect.forkScoped,
+          );
+        }
+        return yield* Deferred.await(settled);
+      }),
+    );
+  });
 
   // A ticket lives in the proxy's memory, so a proxy restart or its 24-hour expiry loses it.
-  // The proxy's own account cooldowns and Antigravity quota buckets then tell when the route frees up.
+  // Poll `/v8/management/routing/availability` (with fail-closed fallback on 404) until confirmed.
   const waitForRoute = Effect.fn("CliproxyRecovery.waitForRoute")(function* (
     sources: ReadonlyArray<UsageLimitSourceConfig>,
     route: RecoveryRoute,
   ) {
-    const enabled = sources.filter(isEnabledCliproxySource);
     while (true) {
-      const nowMs = yield* Clock.currentTimeMillis;
-      for (const source of enabled) {
-        const result = yield* checkSourceFallbackAvailability(source, route, nowMs);
-        if (result.status === "available") return "available" as const;
+      const result = yield* checkRouteAvailability(sources, route);
+      if (result.status === "available" && result.budgetConfirmed !== false) {
+        return "available" as const;
       }
       yield* Effect.sleep(ROUTE_POLL_INTERVAL);
     }

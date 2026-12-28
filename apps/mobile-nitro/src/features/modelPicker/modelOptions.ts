@@ -10,6 +10,7 @@ import {
   type ProviderOptionSelection,
   type RuntimeMode,
   type ServerConfig,
+  type ServerProviderLocalModelInfo,
 } from "@t3tools/contracts";
 import { getProviderOptionDescriptors } from "@t3tools/shared/model";
 
@@ -24,6 +25,7 @@ export type ModelOption = {
   readonly isDefault: boolean;
   readonly isLegacy: boolean;
   readonly supportsAudioInput?: boolean;
+  readonly localModel?: ServerProviderLocalModelInfo;
   readonly capabilities: ModelCapabilities | null;
   readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
   readonly selection: ModelSelection;
@@ -167,6 +169,7 @@ function computeModelOptions(
         isDefault: model.isDefault === true,
         isLegacy: model.isLegacy === true,
         supportsAudioInput: model.supportsAudioInput === true,
+        ...(model.localModel ? { localModel: model.localModel } : {}),
         capabilities: model.capabilities,
         supportedRuntimeModes: provider.supportedRuntimeModes,
         selection: { instanceId: provider.instanceId, model: model.slug },

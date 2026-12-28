@@ -90,4 +90,54 @@ describe("buildModelOptions", () => {
       ["codex", null],
     ]);
   });
+
+  it("preserves localModel info across serving, queued, and inactive states", () => {
+    const config = {
+      providers: [
+        {
+          instanceId: "codex",
+          driver: "codex",
+          displayName: "Codex",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated" },
+          models: [
+            {
+              slug: "local-serving",
+              name: "Local Serving",
+              isCustom: false,
+              capabilities: null,
+              localModel: { provider: "ninfer", servingState: "serving" },
+            },
+            {
+              slug: "local-queued",
+              name: "Local Queued",
+              isCustom: false,
+              capabilities: null,
+              localModel: { provider: "ninfer", servingState: "queued" },
+            },
+            {
+              slug: "local-inactive",
+              name: "Local Inactive",
+              isCustom: false,
+              capabilities: null,
+              localModel: { provider: "ninfer", servingState: "inactive" },
+            },
+          ],
+        },
+      ],
+      settings: {
+        providerInstances: {},
+        projectSettingsOverrides: {},
+        providerModelPreferences: {},
+      },
+    } as unknown as ServerConfig;
+
+    const options = buildModelOptions(config, null, null);
+    expect(options.map((o) => [o.selection.model, o.localModel?.servingState])).toEqual([
+      ["local-serving", "serving"],
+      ["local-queued", "queued"],
+      ["local-inactive", "inactive"],
+    ]);
+  });
 });

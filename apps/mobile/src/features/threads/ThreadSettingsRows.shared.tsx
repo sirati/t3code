@@ -1,4 +1,5 @@
-import { useGT } from "gt-react-native";
+import { formatLocalModelServingStateLabel } from "@t3tools/client-runtime/state/local-model-status";
+import { useGT, useMessages } from "gt-react-native";
 import type { ReactNode } from "react";
 import { Pressable, View } from "react-native";
 import { ProviderIcon, ProviderInstanceIcon } from "../../components/ProviderIcon";
@@ -30,7 +31,13 @@ export function ModelRowContent(
     },
 ) {
   const gt = useGT();
+  const messages = useMessages();
   const badge = props.option.providerBadge;
+  const localServingState = props.option.localModel?.servingState;
+  const localServingLabel =
+    localServingState !== undefined
+      ? formatLocalModelServingStateLabel(localServingState, messages)
+      : null;
   const disabled =
     props.option.isUnavailable === true || (props.option.isHidden === true && !props.selected);
   const providerNameLabel = props.showProvider && badge?.showBadge ? badge.displayName : null;
@@ -48,6 +55,7 @@ export function ModelRowContent(
           props.option.label,
           props.showProvider ? props.option.providerLabel : null,
           props.option.subtitle,
+          localServingLabel,
         ]
           .filter(Boolean)
           .join(", ")}
@@ -128,6 +136,29 @@ export function ModelRowContent(
             </Text>
           ) : null}
         </View>
+        {localServingState !== undefined && localServingLabel !== null ? (
+          <View className="shrink-0 flex-row items-center gap-1.5">
+            <View
+              className={cn(
+                "size-1.5 rounded-full",
+                localServingState === "serving" && "bg-adaptive-emerald-600-400",
+                localServingState === "queued" && "bg-adaptive-amber-700-400",
+                localServingState === "inactive" && "bg-foreground-muted",
+              )}
+            />
+            <Text
+              className={cn(
+                "text-2xs font-t3-medium",
+                localServingState === "serving" && "text-adaptive-emerald-700-300",
+                localServingState === "queued" && "text-adaptive-amber-700-300",
+                localServingState === "inactive" && "text-foreground-muted",
+              )}
+              numberOfLines={1}
+            >
+              {localServingLabel}
+            </Text>
+          </View>
+        ) : null}
         {props.trailingSelection}
       </Pressable>
       <Pressable

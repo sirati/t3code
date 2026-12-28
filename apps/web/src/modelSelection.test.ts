@@ -757,4 +757,53 @@ describe("composer fallback to another instance of the same driver", () => {
     expect(traits.promptEffort).toBe("medium");
     expect(traits.modelOptionsForDispatch).toBeUndefined();
   });
+
+  it("carries localModel status onto AppModelOption without marking inactive or queued models unavailable", () => {
+    const instanceId = ProviderInstanceId.make("antigravity");
+    const driver = ProviderDriverKind.make("antigravity");
+    const localProvider = {
+      ...provider({ provider: driver, instanceId, models: [] }),
+      models: [
+        {
+          slug: "local-serving",
+          name: "Local Serving",
+          isCustom: false,
+          capabilities: null,
+          localModel: { provider: "ninfer", servingState: "serving" as const },
+        },
+        {
+          slug: "local-queued",
+          name: "Local Queued",
+          isCustom: false,
+          capabilities: null,
+          localModel: {
+            provider: "ninfer",
+            servingState: "queued" as const,
+            servingDetail: { queuePosition: 1 },
+          },
+        },
+        {
+          slug: "local-inactive",
+          name: "Local Inactive",
+          isCustom: false,
+          capabilities: null,
+          localModel: { provider: "ninfer", servingState: "inactive" as const },
+        },
+      ],
+    };
+    const entry = deriveProviderInstanceEntries([localProvider])[0]!;
+    const options = getAppModelOptionsForInstance(settingsWithProviderInstances(), entry);
+
+    expect(
+      options.map((option) => ({
+        slug: option.slug,
+        servingState: option.localModel?.servingState,
+        isUnavailable: option.isUnavailable,
+      })),
+    ).toEqual([
+      { slug: "local-serving", servingState: "serving", isUnavailable: undefined },
+      { slug: "local-queued", servingState: "queued", isUnavailable: undefined },
+      { slug: "local-inactive", servingState: "inactive", isUnavailable: undefined },
+    ]);
+  });
 });

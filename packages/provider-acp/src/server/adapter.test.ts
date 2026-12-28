@@ -74,6 +74,15 @@ describe("acpMcpContext", () => {
                 headers: [{ name: "Authorization", value: "Bearer session", sensitive: true }],
               },
             },
+            {
+              name: McpServerName.make("mayday"),
+              transport: {
+                type: "stdio",
+                command: "/usr/bin/mayday-mcp-stdio",
+                args: [],
+                env: [{ name: "CUSTOM", value: "ok", sensitive: false }],
+              },
+            },
           ],
           disabledSkills: [],
           fingerprint: "",
@@ -90,8 +99,19 @@ describe("acpMcpContext", () => {
       env: expect.arrayContaining([
         { name: "T3_ACP_MCP_ENDPOINT", value: `${endpoint}/up/notes` },
         { name: "T3_ACP_MCP_AUTHORIZATION", value: "Bearer session" },
+        { name: "T3CODE_MCP_SERVER", value: "1" },
       ]),
     });
+    const stdioServer = context.servers.find((server) => server.name === "mayday");
+    expect(stdioServer).toMatchObject({
+      command: "/usr/bin/mayday-mcp-stdio",
+      env: [
+        { name: "CUSTOM", value: "ok" },
+        { name: "T3CODE_MCP_SERVER", value: "1" },
+      ],
+    });
+    // Agent/terminal process environment must not inherit T3CODE_MCP_SERVER.
+    expect(context.processEnvironment?.T3CODE_MCP_SERVER).toBeUndefined();
     // An agent that takes HTTP gets the gateway address directly.
     expect(context.httpServers.find((server) => server.name === "notes")).toMatchObject({
       type: "http",

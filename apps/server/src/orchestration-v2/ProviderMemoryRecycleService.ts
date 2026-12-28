@@ -27,6 +27,7 @@ import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Hex from "effect/encoding/Hex";
 
+import * as PortScanner from "../preview/PortScanner.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as SessionKeeper from "../provider/SessionKeeper.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -95,12 +96,160 @@ export interface LinuxProcessSnapshot {
   readonly comm: string;
   readonly cmdline: ReadonlyArray<string>;
   readonly statusText?: string | undefined;
+  readonly ppid?: number | undefined;
+  readonly pgid?: number | undefined;
+  readonly environText?: string | undefined;
+  readonly isMcpServer?: boolean | undefined;
 }
+
+interface ConfiguredStdioMcpServer {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+}
+
+interface LinuxScopeInspectionOptions {
+  readonly configuredStdioMcpServers?: ReadonlyArray<ConfiguredStdioMcpServer> | undefined;
+}
+
+const SHEBANG_INTERPRETERS: ReadonlySet<string> = new Set([
+  "bash",
+  "bun",
+  "deno",
+  "env",
+  "node",
+  "perl",
+  "python",
+  "python3",
+  "ruby",
+  "sh",
+]);
 
 function basenameOf(rawPath: string): string {
   const trimmed = rawPath.trim();
   const slashIndex = trimmed.lastIndexOf("/");
   return slashIndex >= 0 ? trimmed.slice(slashIndex + 1) : trimmed;
+}
+
+function normalizeWrappedBasename(name: string): string {
+  if (name.startsWith(".") && name.endsWith("-wrapped")) {
+    return name.slice(1, -"-wrapped".length);
+  }
+  return name;
+}
+
+function hasProcEnvironMcpServer(environText: string | undefined): boolean {
+  if (environText === undefined || environText.length === 0) return false;
+  const expected = `${PortScanner.AGENT_MCP_SERVER_ENV}=1`;
+  return environText.split("\0").some((entry) => entry === expected);
+}
+
+function isT3AcpMcpBridgeProcess(proc: { readonly cmdline: ReadonlyArray<string> }): boolean {
+  return proc.cmdline.length >= 2 && proc.cmdline[proc.cmdline.length - 1] === "acp-mcp-bridge";
+}
+
+function commandTokenMatches(configuredCommand: string, candidateToken: string): boolean {
+  const expected = configuredCommand.trim();
+  const candidate = candidateToken.trim();
+  if (expected.length === 0 || candidate.length === 0) return false;
+  if (expected.includes("/")) {
+    if (candidate === expected) return true;
+    const expectedSlash = expected.lastIndexOf("/");
+    const candidateSlash = candidate.lastIndexOf("/");
+    if (
+      candidateSlash === expectedSlash &&
+      candidate.slice(0, candidateSlash) === expected.slice(0, expectedSlash)
+    ) {
+      return (
+        normalizeWrappedBasename(candidate.slice(candidateSlash + 1)) ===
+        expected.slice(expectedSlash + 1)
+      );
+    }
+    return false;
+  }
+  const candidateBase = basenameOf(candidate);
+  return candidateBase === expected || normalizeWrappedBasename(candidateBase) === expected;
+}
+
+function argsPrefixMatches(
+  cmdline: ReadonlyArray<string>,
+  startIndex: number,
+  expectedArgs: ReadonlyArray<string>,
+): boolean {
+  if (cmdline.length - startIndex < expectedArgs.length) return false;
+  for (let index = 0; index < expectedArgs.length; index += 1) {
+    if (cmdline[startIndex + index] !== expectedArgs[index]) return false;
+  }
+  return true;
+}
+
+function matchesConfiguredStdioMcpServer(
+  proc: { readonly cmdline: ReadonlyArray<string> },
+  server: ConfiguredStdioMcpServer,
+): boolean {
+  const argv0 = proc.cmdline[0];
+  if (argv0 === undefined) return false;
+  if (
+    commandTokenMatches(server.command, argv0) &&
+    argsPrefixMatches(proc.cmdline, 1, server.args)
+  ) {
+    return true;
+  }
+  // Linux shebang scripts rewrite argv[0] to the interpreter and place the script at argv[1].
+  const argv1 = proc.cmdline[1];
+  if (
+    argv1 !== undefined &&
+    !argv1.startsWith("-") &&
+    SHEBANG_INTERPRETERS.has(normalizeWrappedBasename(basenameOf(argv0))) &&
+    commandTokenMatches(server.command, argv1) &&
+    argsPrefixMatches(proc.cmdline, 2, server.args)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function collectConfiguredStdioMcpServers(
+  settings: typeof DEFAULT_SERVER_SETTINGS,
+): ReadonlyArray<ConfiguredStdioMcpServer> {
+  const servers: Array<ConfiguredStdioMcpServer> = [];
+  const seen = new Set<string>();
+  const pushStdio = (
+    transport:
+      | { readonly type: string; readonly command?: string; readonly args?: ReadonlyArray<string> }
+      | undefined,
+  ) => {
+    if (transport?.type !== "stdio" || transport.command === undefined) return;
+    const args = transport.args ?? [];
+    const key = `${transport.command}\0${args.join("\0")}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    servers.push({ command: transport.command, args });
+  };
+  for (const entry of Object.values(settings.mcpServers)) {
+    pushStdio(entry.transport);
+  }
+  for (const override of Object.values(settings.projectSettingsOverrides)) {
+    if (override?.mcpServers === undefined) continue;
+    for (const entry of Object.values(override.mcpServers)) {
+      pushStdio(entry.transport);
+    }
+  }
+  return servers;
+}
+
+function parseLinuxProcStat(
+  statText: string,
+): { readonly ppid: number; readonly pgid: number } | undefined {
+  const closeParen = statText.lastIndexOf(")");
+  if (closeParen < 0) return undefined;
+  const fields = statText
+    .slice(closeParen + 1)
+    .trim()
+    .split(/\s+/);
+  const ppid = Number.parseInt(fields[1] ?? "", 10);
+  const pgid = Number.parseInt(fields[2] ?? "", 10);
+  if (!Number.isSafeInteger(ppid) || !Number.isSafeInteger(pgid)) return undefined;
+  return { ppid, pgid };
 }
 
 function containsAsyncInboxUrl(value: string): boolean {
@@ -194,6 +343,7 @@ export function resolveLinuxCgroupUserServicePrefix(
 /** Classifies processes in an `agy` systemd scope or process tree into memory usage and active child presence. */
 export function inspectLinuxScopeProcesses(
   processes: ReadonlyArray<LinuxProcessSnapshot>,
+  options?: LinuxScopeInspectionOptions | undefined,
 ): InspectedAntigravityProcess | undefined {
   const agy =
     processes.find((proc) => proc.comm === "agy" && proc.cmdline.includes("acp")) ??
@@ -202,11 +352,41 @@ export function inspectLinuxScopeProcesses(
   const memoryBytes = parseLinuxProcStatusMemoryBytes(agy.statusText);
   if (memoryBytes === undefined) return undefined;
 
+  const configuredServers = options?.configuredStdioMcpServers ?? [];
+  const exemptMcpPids = new Set<number>();
+  for (const proc of processes) {
+    if (proc.pid === agy.pid) continue;
+    if (isSessionKeeperProcess(proc) || isPassiveAsyncInboxProcess(proc)) continue;
+    if (
+      proc.isMcpServer === true ||
+      hasProcEnvironMcpServer(proc.environText) ||
+      (proc.ppid === agy.pid &&
+        (isT3AcpMcpBridgeProcess(proc) ||
+          configuredServers.some((server) => matchesConfiguredStdioMcpServer(proc, server))))
+    ) {
+      exemptMcpPids.add(proc.pid);
+    }
+  }
+  if (exemptMcpPids.size > 0) {
+    let added = true;
+    while (added) {
+      added = false;
+      for (const proc of processes) {
+        if (proc.pid === agy.pid || exemptMcpPids.has(proc.pid)) continue;
+        if (proc.ppid !== undefined && exemptMcpPids.has(proc.ppid)) {
+          exemptMcpPids.add(proc.pid);
+          added = true;
+        }
+      }
+    }
+  }
+
   let hasLiveChildProcesses = false;
   for (const proc of processes) {
     if (proc.pid === agy.pid) continue;
     if (isSessionKeeperProcess(proc)) continue;
     if (isPassiveAsyncInboxProcess(proc)) continue;
+    if (exemptMcpPids.has(proc.pid)) continue;
     hasLiveChildProcesses = true;
     break;
   }
@@ -240,8 +420,9 @@ function makeLinuxProcessInspector(input: {
   readonly fileSystem: FileSystem.FileSystem;
   readonly agentScope: (typeof AgentScope)["Service"];
   readonly uid: number | undefined;
+  readonly readConfiguredStdioMcpServers: Effect.Effect<ReadonlyArray<ConfiguredStdioMcpServer>>;
 }): AntigravityProcessInspector {
-  const { fileSystem, agentScope, uid } = input;
+  const { fileSystem, agentScope, uid, readConfiguredStdioMcpServers } = input;
   const cgroupRoot = "/sys/fs/cgroup";
 
   const readFileOptional = (filePath: string) =>
@@ -362,9 +543,25 @@ function makeLinuxProcessInspector(input: {
         const cmdline = parseLinuxCmdline(cmdlineRaw);
         const statusText =
           comm === "agy" ? yield* readFileOptional(`/proc/${pid}/status`) : undefined;
-        snapshots.push({ pid, comm, cmdline, statusText });
+        let ppid: number | undefined;
+        let pgid: number | undefined;
+        let isMcpServer: boolean | undefined;
+        if (
+          comm !== "agy" &&
+          !isSessionKeeperProcess({ comm, cmdline }) &&
+          !isPassiveAsyncInboxProcess({ comm, cmdline })
+        ) {
+          const statRaw = yield* readFileOptional(`/proc/${pid}/stat`);
+          const parsedStat = statRaw === undefined ? undefined : parseLinuxProcStat(statRaw);
+          ppid = parsedStat?.ppid;
+          pgid = parsedStat?.pgid;
+          const environRaw = yield* readFileOptional(`/proc/${pid}/environ`);
+          isMcpServer = hasProcEnvironMcpServer(environRaw);
+        }
+        snapshots.push({ pid, comm, cmdline, statusText, ppid, pgid, isMcpServer });
       }
-      return inspectLinuxScopeProcesses(snapshots);
+      const configuredStdioMcpServers = yield* readConfiguredStdioMcpServers;
+      return inspectLinuxScopeProcesses(snapshots, { configuredStdioMcpServers });
     }),
   };
 }
@@ -372,8 +569,9 @@ function makeLinuxProcessInspector(input: {
 function makeDarwinProcessInspector(input: {
   readonly runner: ProcessRunner.ProcessRunner["Service"] | undefined;
   readonly agentScope: (typeof AgentScope)["Service"];
+  readonly readConfiguredStdioMcpServers: Effect.Effect<ReadonlyArray<ConfiguredStdioMcpServer>>;
 }): AntigravityProcessInspector {
-  const { runner, agentScope } = input;
+  const { runner, agentScope, readConfiguredStdioMcpServers } = input;
   if (runner === undefined) {
     return { inspect: () => Effect.undefined };
   }
@@ -460,6 +658,7 @@ function makeDarwinProcessInspector(input: {
         if (childPs._tag === "None" || childPs.value.code !== 0) {
           hasLiveChildProcesses = true;
         } else {
+          const configuredServers = yield* readConfiguredStdioMcpServers;
           for (const line of childPs.value.stdout.split(/\r?\n/)) {
             const trimmed = line.trim();
             if (trimmed.length === 0) continue;
@@ -467,7 +666,13 @@ function makeDarwinProcessInspector(input: {
             const comm = basenameOf(spaceIdx < 0 ? trimmed : trimmed.slice(0, spaceIdx));
             const argsText = spaceIdx < 0 ? "" : trimmed.slice(spaceIdx + 1).trim();
             const cmdline = argsText.length > 0 ? argsText.split(/\s+/) : [comm];
-            if (!isPassiveAsyncInboxProcess({ comm, cmdline })) {
+            if (
+              !isPassiveAsyncInboxProcess({ comm, cmdline }) &&
+              !isT3AcpMcpBridgeProcess({ cmdline }) &&
+              !configuredServers.some((server) =>
+                matchesConfiguredStdioMcpServer({ cmdline }, server),
+              )
+            ) {
               hasLiveChildProcesses = true;
               break;
             }
@@ -621,12 +826,27 @@ const make = Effect.fn("ProviderMemoryRecycleService.make")(function* (
     ),
   };
 
+  const readConfiguredStdioMcpServers = (
+    Option.isNone(serverSettings)
+      ? Effect.succeed(DEFAULT_SERVER_SETTINGS)
+      : serverSettings.value.getSettings.pipe(Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS))
+  ).pipe(Effect.map(collectConfiguredStdioMcpServers));
+
   const inspector: AntigravityProcessInspector =
     options.inspector ??
     (platform === "linux" && fileSystem !== undefined
-      ? makeLinuxProcessInspector({ fileSystem, agentScope, uid })
+      ? makeLinuxProcessInspector({
+          fileSystem,
+          agentScope,
+          uid,
+          readConfiguredStdioMcpServers,
+        })
       : platform === "darwin"
-        ? makeDarwinProcessInspector({ runner: processRunner, agentScope })
+        ? makeDarwinProcessInspector({
+            runner: processRunner,
+            agentScope,
+            readConfiguredStdioMcpServers,
+          })
         : { inspect: () => Effect.undefined });
 
   const recycledPids = new Map<number, number>();

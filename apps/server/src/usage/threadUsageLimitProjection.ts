@@ -14,6 +14,7 @@ import {
   latestRootProviderFailure,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
+import type { ActiveDelegateQuotaHold } from "../orchestration-v2/DelegateLaunches.ts";
 
 export type UsageLimitProjectionSettings = Pick<
   ServerSettingsValue,
@@ -30,6 +31,33 @@ function resolveProviderDriver(
     return ProviderDriverKind.make(instanceId);
   }
   return undefined;
+}
+
+export function parkedDelegateUsageLimitInfo(input: {
+  readonly runId?: RunId | null | undefined;
+  readonly hold: ActiveDelegateQuotaHold;
+  readonly model?: string | null | undefined;
+  readonly nowMs: number;
+  readonly settings: Pick<ServerSettingsValue, "providerInstances">;
+}): OrchestrationV2UsageLimitInfo {
+  const model = input.model ?? input.hold.model ?? null;
+  const reason =
+    input.hold.scope === "model" && model
+      ? `Queued behind an active usage limit hold for ${model} on ${input.hold.instanceId}.`
+      : `Queued behind an active usage limit hold on ${input.hold.instanceId}.`;
+  return buildUsageLimitInfo({
+    runId: input.runId,
+    resetAt: input.hold.resetAt,
+    stoppedAtMs: input.hold.parkedAtMs,
+    recovery: null,
+    snoozedUntilMs: null,
+    nowMs: input.nowMs,
+    autoResumeEnabled: true,
+    reason,
+    providerInstanceId: input.hold.instanceId,
+    model,
+    driver: resolveProviderDriver(input.hold.instanceId, input.settings),
+  });
 }
 
 export function shellUsageLimitInfo(

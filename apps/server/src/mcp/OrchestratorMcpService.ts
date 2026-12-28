@@ -145,7 +145,12 @@ import {
   isForkedThread,
   resolveForkReadMetadata,
 } from "../orchestration-v2/ephemeralForkRetention.ts";
-import { runUsageLimitInfo, shellUsageLimitInfo } from "../usage/threadUsageLimitProjection.ts";
+import * as DelegateLaunches from "../orchestration-v2/DelegateLaunches.ts";
+import {
+  parkedDelegateUsageLimitInfo,
+  runUsageLimitInfo,
+  shellUsageLimitInfo,
+} from "../usage/threadUsageLimitProjection.ts";
 import { reparentTask } from "./TaskReparentHandler.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
@@ -1131,13 +1136,29 @@ const LIVE_LISTED_THREAD_STATUSES: ReadonlySet<OrchestratorMcpThreadListItem["st
   "waiting",
 ]);
 
+interface ParkedRunHold {
+  readonly runId: RunId;
+  readonly model: string;
+  readonly hold: DelegateLaunches.ActiveDelegateQuotaHold;
+}
+
 function listItemFromShell(
   scope: McpInvocationScope,
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
   settings: Pick<ServerSettingsValue, "autoResumeLimitedThreads" | "providerInstances">,
+  parkedHold?: ParkedRunHold,
 ): OrchestratorMcpThreadListItem {
-  const usageLimit = shellUsageLimitInfo(shell, nowMs, settings);
+  const usageLimit =
+    parkedHold !== undefined
+      ? parkedDelegateUsageLimitInfo({
+          runId: parkedHold.runId,
+          hold: parkedHold.hold,
+          model: parkedHold.model,
+          nowMs,
+          settings,
+        })
+      : shellUsageLimitInfo(shell, nowMs, settings);
   return {
     threadId: shell.id,
     projectId: shell.projectId,
@@ -1145,7 +1166,7 @@ function listItemFromShell(
     link: threadLinkFor(scope, shell.id, shell.title),
     createdBy: shell.createdBy,
     creationSource: shell.creationSource,
-    status: threadStatus(shell),
+    status: parkedHold !== undefined ? "usage_limited" : threadStatus(shell),
     ...(usageLimit === undefined ? {} : { usageLimit }),
     latestRunId: shell.latestRunId,
     providerInstanceId: shell.modelSelection.instanceId,
@@ -1209,11 +1230,21 @@ function threadDetail(
   nowMs: number,
   firstPage: boolean,
   settings: Pick<ServerSettingsValue, "autoResumeLimitedThreads" | "providerInstances">,
+  parkedHold?: ParkedRunHold,
 ): OrchestratorMcpThreadDetail {
   const pendingQuestionRequestIds = liveQuestionRequestIds(projection);
   const backgroundWork = threadBackgroundWork(shell);
   const pendingBackgroundTasks = backgroundWork.pendingBackgroundTasks ?? [];
-  const usageLimit = shellUsageLimitInfo(shell, nowMs, settings);
+  const usageLimit =
+    parkedHold !== undefined
+      ? parkedDelegateUsageLimitInfo({
+          runId: parkedHold.runId,
+          hold: parkedHold.hold,
+          model: parkedHold.model,
+          nowMs,
+          settings,
+        })
+      : shellUsageLimitInfo(shell, nowMs, settings);
   return {
     threadId: projection.thread.id,
     projectId: projection.thread.projectId,
@@ -1221,7 +1252,7 @@ function threadDetail(
     link: threadLinkFor(scope, projection.thread.id, projection.thread.title),
     createdBy: projection.thread.createdBy,
     creationSource: projection.thread.creationSource,
-    status: threadStatus(shell),
+    status: parkedHold !== undefined ? "usage_limited" : threadStatus(shell),
     ...(usageLimit === undefined ? {} : { usageLimit }),
     latestRunId: shell.latestRunId,
     activeRunId: detailActiveRunId(shell, projection),
@@ -1289,9 +1320,19 @@ function threadRun(
   latestRunId: RunId | null,
   nowMs: number,
   settings: Pick<ServerSettingsValue, "autoResumeLimitedThreads" | "providerInstances">,
+  parkedHold?: DelegateLaunches.ActiveDelegateQuotaHold,
 ): OrchestratorMcpThreadRun {
   const executedModel = runExecutedModel(projection, run);
-  const usageLimit = runUsageLimitInfo(projection, run, errorItems, latestRunId, nowMs, settings);
+  const usageLimit =
+    parkedHold !== undefined
+      ? parkedDelegateUsageLimitInfo({
+          runId: run.id,
+          hold: parkedHold,
+          model: run.modelSelection.model,
+          nowMs,
+          settings,
+        })
+      : runUsageLimitInfo(projection, run, errorItems, latestRunId, nowMs, settings);
   return {
     runId: run.id,
     ordinal: run.ordinal,
@@ -1650,6 +1691,29 @@ const make = Effect.gen(function* () {
   const workspaceProfiles = Option.getOrUndefined(
     yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
   );
+  const launches = Option.getOrUndefined(
+    yield* Effect.serviceOption(DelegateLaunches.DelegateLaunches),
+  );
+
+  // Untraced: called per starting shell inside listThreads, which already owns the span.
+  const parkedHoldForShell = Effect.fnUntraced(function* (
+    shell: OrchestrationV2ThreadShell,
+  ): Effect.fn.Return<ParkedRunHold | undefined> {
+    if (launches === undefined || (shell.activityRunStatus ?? shell.status) !== "starting") {
+      return undefined;
+    }
+    const runId = shell.activeRunId ?? shell.latestRunId;
+    if (runId === null) return undefined;
+    const run = yield* threadManagement
+      .getThreadRecords(shell.id, ["runs"], { runIds: [runId] })
+      .pipe(
+        Effect.map(({ runs }) => runs[0]),
+        Effect.orElseSucceed(() => undefined),
+      );
+    if (run?.status !== "starting" || run.activeAttemptId === null) return undefined;
+    const hold = yield* launches.activeQuotaHoldForAttempt(run.activeAttemptId);
+    return hold === null ? undefined : { runId: run.id, model: run.modelSelection.model, hold };
+  });
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -2281,14 +2345,36 @@ const make = Effect.gen(function* () {
           : delegatedTaskAwaitsWork(followupRuns, childControls)
             ? "waiting_for_children"
             : "result_available";
+    const parkedRun =
+      task.result === null && task.cancelledRunId === undefined
+        ? (taskResultRun ?? childRun)
+        : undefined;
+    const parkedHold =
+      launches !== undefined &&
+      parkedRun?.status === "starting" &&
+      parkedRun.activeAttemptId !== null
+        ? yield* launches.activeQuotaHoldForAttempt(parkedRun.activeAttemptId)
+        : null;
+    const parkedUsageLimit =
+      parkedHold !== null && parkedRun !== undefined
+        ? parkedDelegateUsageLimitInfo({
+            runId: parkedRun.id,
+            hold: parkedHold,
+            model: parkedRun.modelSelection.model,
+            nowMs: yield* Clock.currentTimeMillis,
+            settings: yield* serverSettings.getSettings.pipe(Effect.orDie),
+          })
+        : null;
     const usageLimit =
-      task.result === null &&
+      parkedUsageLimit ??
+      (task.result === null &&
       taskWorkState === "result_available" &&
-      task.cancelledRunId === undefined
+      task.cancelledRunId === undefined &&
+      taskResultRun?.status === "failed"
         ? yield* threadManagement
             .delegatedTaskUsageLimit(task.childThreadId, childRun?.delegatedTaskId)
             .pipe(Effect.mapError(threadManagementFailure))
-        : null;
+        : null);
     const heldForRestart =
       usageLimit === null &&
       task.result === null &&
@@ -4194,14 +4280,35 @@ const make = Effect.gen(function* () {
       // What `cursor` counts. A thread with no shell is in here and not in `page`.
       let counted: ReadonlyArray<{ readonly id: ThreadId }>;
       let total: number;
+      const parkedByThreadId = new Map<ThreadId, ParkedRunHold>();
+      // Untraced: shares listThreads' span.
+      const resolveParkedHolds = Effect.fnUntraced(function* (
+        shells: ReadonlyArray<OrchestrationV2ThreadShell>,
+      ) {
+        if (launches === undefined) return;
+        for (const shell of shells) {
+          if (parkedByThreadId.has(shell.id)) continue;
+          const parked = yield* parkedHoldForShell(shell);
+          if (parked !== undefined) parkedByThreadId.set(shell.id, parked);
+        }
+      });
       if (statuses === null && input.snoozed === undefined) {
         total = candidates.length;
         counted = candidates.slice(cursor, cursor + limit);
         page = yield* shellsOf(counted);
+        yield* resolveParkedHolds(page);
       } else {
-        // Status and snooze state are derived from the shell.
-        const filtered = (yield* shellsOf(candidates))
-          .filter((thread) => statuses === null || statuses.has(threadStatus(thread)))
+        // Status and snooze state are derived from the shell and any active parked quota hold.
+        const candidateShells = yield* shellsOf(candidates);
+        yield* resolveParkedHolds(candidateShells);
+        const filtered = candidateShells
+          .filter(
+            (thread) =>
+              statuses === null ||
+              statuses.has(
+                parkedByThreadId.has(thread.id) ? "usage_limited" : threadStatus(thread),
+              ),
+          )
           .filter(
             (thread) => input.snoozed === undefined || isSnoozed(thread, nowMs) === input.snoozed,
           );
@@ -4211,7 +4318,9 @@ const make = Effect.gen(function* () {
       }
       const currentThreadId = parent?.thread.id ?? null;
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-      const rows = page.map((shell) => listItemFromShell(scope, shell, nowMs, settings));
+      const rows = page.map((shell) =>
+        listItemFromShell(scope, shell, nowMs, settings, parkedByThreadId.get(shell.id)),
+      );
       const kept = threadListRowsWithinBudget({ projectId, currentThreadId, total }, rows);
       // A page cut short for size resumes at the first thread left out.
       const leftOut = page.at(kept);
@@ -4312,6 +4421,21 @@ const make = Effect.gen(function* () {
       });
       const nowMs = yield* Clock.currentTimeMillis;
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const parkedHoldsByRunId = new Map<RunId, DelegateLaunches.ActiveDelegateQuotaHold>();
+      if (launches !== undefined) {
+        for (const run of target.runs) {
+          if (run.status !== "starting" || run.activeAttemptId === null) continue;
+          const hold = yield* launches.activeQuotaHoldForAttempt(run.activeAttemptId);
+          if (hold !== null) parkedHoldsByRunId.set(run.id, hold);
+        }
+      }
+      const detailRunId = detailActiveRunId(shell, target) ?? shell.latestRunId;
+      const detailParkedRun =
+        (shell.activityRunStatus ?? shell.status) === "starting" && detailRunId !== null
+          ? target.runs.find((run) => run.id === detailRunId)
+          : undefined;
+      const detailParkedHold =
+        detailParkedRun !== undefined ? parkedHoldsByRunId.get(detailParkedRun.id) : undefined;
       const thread = threadDetail(
         scope,
         target,
@@ -4321,6 +4445,13 @@ const make = Effect.gen(function* () {
         nowMs,
         firstPage,
         settings,
+        detailParkedRun !== undefined && detailParkedHold !== undefined
+          ? {
+              runId: detailParkedRun.id,
+              model: detailParkedRun.modelSelection.model,
+              hold: detailParkedHold,
+            }
+          : undefined,
       );
       const effectiveRunLimit = input.runLimit ?? (firstPage ? DEFAULT_THREAD_RUN_LIMIT : 0);
       const recentRunRecords =
@@ -4343,7 +4474,15 @@ const make = Effect.gen(function* () {
               })
               .pipe(Effect.mapError(threadManagementFailure))).turnItems;
       const recentRuns = recentRunRecords.map((run) =>
-        threadRun(target, run, recentRunErrorItems, shell.latestRunId, nowMs, settings),
+        threadRun(
+          target,
+          run,
+          recentRunErrorItems,
+          shell.latestRunId,
+          nowMs,
+          settings,
+          parkedHoldsByRunId.get(run.id),
+        ),
       );
       const { items, start } = timelineItemsWithinBudget(
         {
@@ -4783,12 +4922,24 @@ const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(threadManagementFailure));
       const rawStatus = result.run === null ? "idle" : runOutcome(result.run);
-      const waitUsageLimit =
-        rawStatus === "failed" && result.run !== null
-          ? yield* threadManagement
-              .delegatedTaskUsageLimit(input.threadId, result.run.delegatedTaskId)
-              .pipe(Effect.orElseSucceed(() => null))
+      const parkedWaitHold =
+        launches !== undefined && rawStatus === "starting" && result.run?.activeAttemptId != null
+          ? yield* launches.activeQuotaHoldForAttempt(result.run.activeAttemptId)
           : null;
+      const waitUsageLimit =
+        parkedWaitHold !== null && result.run !== null
+          ? parkedDelegateUsageLimitInfo({
+              runId: result.run.id,
+              hold: parkedWaitHold,
+              model: result.run.modelSelection.model,
+              nowMs: yield* Clock.currentTimeMillis,
+              settings: yield* serverSettings.getSettings.pipe(Effect.orDie),
+            })
+          : rawStatus === "failed" && result.run !== null
+            ? yield* threadManagement
+                .delegatedTaskUsageLimit(input.threadId, result.run.delegatedTaskId)
+                .pipe(Effect.orElseSucceed(() => null))
+            : null;
       const status: OrchestratorMcpThreadWaitResult["status"] =
         waitUsageLimit !== null ? "usage_limited" : rawStatus;
       // A task's first run carries no task id; the child's untagged runs continue that task
@@ -4830,7 +4981,14 @@ const make = Effect.gen(function* () {
           ? {}
           : { pendingQuestionRequestIds: result.pendingQuestionRequestIds }),
         timedOut: result.timedOut,
-        ...(wakesCaller ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : {}),
+        ...(wakesCaller
+          ? {
+              next:
+                status === "usage_limited"
+                  ? ORCHESTRATOR_MCP_USAGE_LIMITED_TASK_NEXT
+                  : ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+            }
+          : {}),
         ...(result.resultRun === undefined
           ? {}
           : {

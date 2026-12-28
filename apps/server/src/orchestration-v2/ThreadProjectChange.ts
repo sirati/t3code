@@ -128,8 +128,17 @@ export interface ThreadManagementSetProjectInput {
   readonly targetWorkspaceRoot: string;
   readonly allowActiveRunId?: RunId | null | undefined;
   readonly continuationPrompt?: string | undefined;
-  readonly detachLiveSessionsImmediately?: boolean | undefined;
   readonly onMoved?: (() => Effect.Effect<void>) | undefined;
+}
+
+interface PostMoveMessageDispatch {
+  readonly command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
+  readonly failureLogMessage: string;
+  readonly failureLogFields: Readonly<Record<string, unknown>>;
+}
+
+interface SetThreadProjectUnlockedInput extends ThreadManagementSetProjectInput {
+  readonly postMoveDispatch?: PostMoveMessageDispatch | undefined;
 }
 
 export interface ThreadManagementSetProjectResult {
@@ -574,6 +583,16 @@ export const makeThreadProjectChangeController = Effect.fn("ThreadProjectChange.
       );
     });
 
+    const dispatchPostMoveMessage = (postMoveDispatch: PostMoveMessageDispatch) =>
+      deps.dispatch(postMoveDispatch.command).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning(postMoveDispatch.failureLogMessage, {
+            ...postMoveDispatch.failureLogFields,
+            cause,
+          }),
+        ),
+      );
+
     const scheduleStaleSessionDetachAfterRun = (input: {
       readonly threadId: ThreadId;
       readonly projectId: ProjectId;
@@ -581,9 +600,16 @@ export const makeThreadProjectChangeController = Effect.fn("ThreadProjectChange.
       readonly staleSessionIds: ReadonlyArray<ProviderSessionId>;
       readonly fromCwd: string | undefined;
       readonly toCwd: string;
+      readonly postMoveDispatch?: PostMoveMessageDispatch | undefined;
     }) => {
       const needsMigration = input.fromCwd !== undefined && input.fromCwd !== input.toCwd;
-      if (input.staleSessionIds.length === 0 && !needsMigration) return Effect.void;
+      if (
+        input.staleSessionIds.length === 0 &&
+        !needsMigration &&
+        input.postMoveDispatch === undefined
+      ) {
+        return Effect.void;
+      }
       const staleIds = new Set(input.staleSessionIds);
       return Effect.gen(function* () {
         let settled = false;
@@ -602,49 +628,75 @@ export const makeThreadProjectChangeController = Effect.fn("ThreadProjectChange.
           "providerSessions",
           "providerThreads",
         ]);
-        if (projection.runs.some(isActiveRun)) return;
-        const effectiveFromCwd =
-          input.fromCwd ??
-          projection.providerSessions.findLast(
-            (session) =>
+        if (!projection.runs.some(isActiveRun)) {
+          const effectiveFromCwd =
+            input.fromCwd ??
+            projection.providerSessions.findLast(
+              (session) =>
+                !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
+                session.cwd !== input.toCwd,
+            )?.cwd;
+          for (const session of projection.providerSessions) {
+            const isStaleSingleThreadSession =
               !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
-              session.cwd !== input.toCwd,
-          )?.cwd;
-        for (const session of projection.providerSessions) {
-          const isStaleSingleThreadSession =
-            !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
-            session.cwd !== input.toCwd;
-          if (
-            (!staleIds.has(session.id) && !isStaleSingleThreadSession) ||
-            session.status === "stopped" ||
-            session.status === "error"
-          ) {
-            continue;
+              session.cwd !== input.toCwd;
+            if (
+              (!staleIds.has(session.id) && !isStaleSingleThreadSession) ||
+              session.status === "stopped" ||
+              session.status === "error"
+            ) {
+              continue;
+            }
+            yield* deps.orchestrator
+              .dispatch({
+                type: "provider-session.detach",
+                commandId: CommandId.make(`project-change-detach:${input.runId}:${session.id}`),
+                threadId: input.threadId,
+                providerSessionId: session.id,
+                reason: "Project changed.",
+              })
+              .pipe(Effect.ignoreCause({ log: true }));
           }
-          yield* deps.orchestrator
-            .dispatch({
-              type: "provider-session.detach",
-              commandId: CommandId.make(`project-change-detach:${input.runId}:${session.id}`),
-              threadId: input.threadId,
-              providerSessionId: session.id,
-              reason: "Project changed.",
-            })
-            .pipe(Effect.ignoreCause({ log: true }));
+          yield* enqueueWorkspaceMigration({
+            commandId: CommandId.make(`project-change-migrate:${input.runId}`),
+            threadId: input.threadId,
+            providerThreads: projection.providerThreads,
+            fromCwd: effectiveFromCwd,
+            toCwd: input.toCwd,
+          });
         }
-        yield* enqueueWorkspaceMigration({
-          commandId: CommandId.make(`project-change-migrate:${input.runId}`),
-          threadId: input.threadId,
-          providerThreads: projection.providerThreads,
-          fromCwd: effectiveFromCwd,
-          toCwd: input.toCwd,
-        });
+        if (input.postMoveDispatch !== undefined) {
+          yield* dispatchPostMoveMessage(input.postMoveDispatch);
+        }
       }).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(deps.layerScope), Effect.asVoid);
     };
 
     const setThreadProjectUnlocked = Effect.fn("ThreadManagementService.setThreadProjectUnlocked")(
       function* (
-        input: ThreadManagementSetProjectInput,
+        input: SetThreadProjectUnlockedInput,
       ): Effect.fn.Return<ThreadManagementSetProjectResult, ThreadProjectChangeError> {
+        const postMoveDispatch: PostMoveMessageDispatch | undefined =
+          input.postMoveDispatch ??
+          (input.continuationPrompt === undefined
+            ? undefined
+            : {
+                command: {
+                  type: "message.dispatch",
+                  commandId: CommandId.make(`${input.commandId}:continuation`),
+                  threadId: input.threadId,
+                  messageId: MessageId.make(`message:${input.commandId}:continuation`),
+                  text: input.continuationPrompt,
+                  attachments: [],
+                  dispatchMode: { type: "queue_after_active" },
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                },
+                failureLogMessage: "Thread project move continuation failed",
+                failureLogFields: {
+                  threadId: input.threadId,
+                  projectId: input.targetProjectId,
+                },
+              });
         yield* deps.ensureLegacyTranscript(input.threadId).pipe(
           Effect.mapError(
             (cause) =>
@@ -688,6 +740,22 @@ export const makeThreadProjectChangeController = Effect.fn("ThreadProjectChange.
           });
         }
         if (thread.projectId === input.targetProjectId) {
+          if (postMoveDispatch !== undefined) {
+            const activeRunId = latestActiveRun(projection)?.id ?? null;
+            if (activeRunId !== null) {
+              yield* scheduleStaleSessionDetachAfterRun({
+                threadId: input.threadId,
+                projectId: thread.projectId,
+                runId: activeRunId,
+                staleSessionIds: [],
+                fromCwd: undefined,
+                toCwd: thread.worktreePath ?? input.targetWorkspaceRoot,
+                postMoveDispatch,
+              });
+            } else {
+              yield* dispatchPostMoveMessage(postMoveDispatch);
+            }
+          }
           return {
             threadId: thread.id,
             previousProjectId: thread.projectId,
@@ -776,29 +844,8 @@ export const makeThreadProjectChangeController = Effect.fn("ThreadProjectChange.
               ),
             );
           }
-          if (input.continuationPrompt !== undefined) {
-            const messageId = MessageId.make(`message:${input.commandId}:continuation`);
-            yield* deps
-              .dispatch({
-                type: "message.dispatch",
-                commandId: CommandId.make(`${input.commandId}:continuation`),
-                threadId: input.threadId,
-                messageId,
-                text: input.continuationPrompt,
-                attachments: [],
-                dispatchMode: { type: "queue_after_active" },
-                createdBy: "agent",
-                creationSource: "mcp",
-              })
-              .pipe(
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("Thread project move continuation failed", {
-                    threadId: input.threadId,
-                    projectId: input.targetProjectId,
-                    cause,
-                  }),
-                ),
-              );
+          if (postMoveDispatch !== undefined) {
+            yield* dispatchPostMoveMessage(postMoveDispatch);
           }
           return {
             threadId: thread.id,
@@ -953,69 +1000,8 @@ export const makeThreadProjectChangeController = Effect.fn("ThreadProjectChange.
           );
         }
 
-        if (
-          input.continuationPrompt !== undefined ||
-          input.detachLiveSessionsImmediately === true
-        ) {
-          for (const providerSessionId of liveSessionIds) {
-            yield* deps.orchestrator
-              .dispatch({
-                type: "provider-session.detach",
-                commandId: CommandId.make(`${input.commandId}:detach:${providerSessionId}`),
-                threadId: input.threadId,
-                providerSessionId,
-                reason: "Project changed.",
-              })
-              .pipe(Effect.ignoreCause({ log: true }));
-          }
-          const latestProviderThreads = yield* deps.orchestrator
-            .getThreadRecords(input.threadId, ["providerThreads"])
-            .pipe(
-              Effect.map((records) => records.providerThreads),
-              Effect.orElseSucceed(() => projection.providerThreads),
-            );
-          yield* enqueueWorkspaceMigration({
-            commandId: input.commandId,
-            threadId: input.threadId,
-            providerThreads: latestProviderThreads,
-            fromCwd,
-            toCwd: input.targetWorkspaceRoot,
-          });
-          if (input.continuationPrompt !== undefined) {
-            yield* deps
-              .dispatch({
-                type: "message.dispatch",
-                commandId: CommandId.make(`${input.commandId}:continuation`),
-                threadId: input.threadId,
-                messageId: MessageId.make(`message:${input.commandId}:continuation`),
-                text: input.continuationPrompt,
-                attachments: [],
-                dispatchMode: { type: "queue_after_active" },
-                createdBy: "agent",
-                creationSource: "mcp",
-              })
-              .pipe(
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("Thread project move continuation failed", {
-                    threadId: input.threadId,
-                    projectId: input.targetProjectId,
-                    cause,
-                  }),
-                ),
-              );
-          }
-          return {
-            threadId: thread.id,
-            previousProjectId: thread.projectId,
-            projectId: input.targetProjectId,
-            projectTitle: input.targetProjectTitle,
-            cwd: input.targetWorkspaceRoot,
-            worktreePath: null,
-            changed: true,
-            sessionReattachPending: false,
-          };
-        }
-
+        // Defer detach, workspace migration, and follow-up dispatch until the active run settles
+        // so we never terminate a streaming session mid-turn or strand a queued wake behind a crash.
         yield* scheduleStaleSessionDetachAfterRun({
           threadId: input.threadId,
           projectId: input.targetProjectId,
@@ -1023,6 +1009,7 @@ export const makeThreadProjectChangeController = Effect.fn("ThreadProjectChange.
           staleSessionIds: liveSessionIds,
           fromCwd,
           toCwd: input.targetWorkspaceRoot,
+          ...(postMoveDispatch === undefined ? {} : { postMoveDispatch }),
         });
         return {
           threadId: thread.id,
@@ -1479,6 +1466,35 @@ export const makeThreadProjectChangeController = Effect.fn("ThreadProjectChange.
           ),
         );
 
+        const approvedWakeDispatch: PostMoveMessageDispatch = {
+          command: {
+            type: "message.dispatch",
+            commandId: CommandId.make(`project-change-wake:${command.requestId}:approved`),
+            threadId: command.threadId,
+            messageId: MessageId.make(`message:project-change-wake:${command.requestId}:approved`),
+            text: projectChangeApprovedWakeText({
+              fromProjectTitle: pending.fromProjectTitle,
+              toProjectTitle: validated.success.projectTitle,
+              toWorkspaceRoot: validated.success.workspaceRoot,
+              continuationPrompt: pending.continuationPrompt,
+            }),
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            notification: {
+              source: { kind: "system" },
+              outcome: "completed",
+              summary: `Moved thread to "${validated.success.projectTitle}"`,
+            },
+          },
+          failureLogMessage: "Failed to deliver project-change approval wake",
+          failureLogFields: {
+            threadId: command.threadId,
+            requestId: command.requestId,
+          },
+        };
+
         const moveResult = yield* Effect.result(
           setThreadProjectUnlocked({
             commandId: CommandId.make(`${command.commandId}:project-move`),
@@ -1491,8 +1507,8 @@ export const makeThreadProjectChangeController = Effect.fn("ThreadProjectChange.
             targetProjectTitle: validated.success.projectTitle,
             targetWorkspaceRoot: validated.success.workspaceRoot,
             allowActiveRunId: latestActiveRun(projection)?.id ?? null,
-            detachLiveSessionsImmediately: true,
             onMoved: pending.onApproved,
+            postMoveDispatch: approvedWakeDispatch,
           }),
         );
         if (moveResult._tag === "Failure") {
@@ -1533,38 +1549,6 @@ export const makeThreadProjectChangeController = Effect.fn("ThreadProjectChange.
           toWorkspaceRoot: validated.success.workspaceRoot,
           status: "approved",
         });
-
-        yield* deps
-          .dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make(`project-change-wake:${command.requestId}:approved`),
-            threadId: command.threadId,
-            messageId: MessageId.make(`message:project-change-wake:${command.requestId}:approved`),
-            text: projectChangeApprovedWakeText({
-              fromProjectTitle: pending.fromProjectTitle,
-              toProjectTitle: validated.success.projectTitle,
-              toWorkspaceRoot: validated.success.workspaceRoot,
-              continuationPrompt: pending.continuationPrompt,
-            }),
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "agent",
-            creationSource: "server",
-            notification: {
-              source: { kind: "system" },
-              outcome: "completed",
-              summary: `Moved thread to "${validated.success.projectTitle}"`,
-            },
-          })
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to deliver project-change approval wake", {
-                threadId: command.threadId,
-                requestId: command.requestId,
-                cause,
-              }),
-            ),
-          );
 
         const sequence =
           storedEvents.at(-1)?.sequence ??

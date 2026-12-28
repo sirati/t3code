@@ -1753,6 +1753,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         expect(agentLaunch).toBeDefined();
         expect(agentLaunch?.environment.BASH_ENV).toBe(bashEnvPath);
         expect(agentLaunch?.environment.PROMPT_COMMAND).toBe(promptCommand);
+        expect(agentLaunch?.environment.__T3_DEVSHELL_SKIP_EXEC).toBe(agentLaunch?.command);
         const profileDirectory = agentLaunch?.profileDirectory;
         expect(profileDirectory).toBeDefined();
         const projectConfigPath = path.join(

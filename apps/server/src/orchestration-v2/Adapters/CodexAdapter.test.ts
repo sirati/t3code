@@ -9208,6 +9208,10 @@ describe("CodexAdapter dev shell environment", () => {
               spawnedEnv?.PROMPT_COMMAND,
               "host_prompt; . '/t3/dev-shells/agent-shell.sh'",
             );
+            assert.equal(
+              spawnedEnv?.__T3_DEVSHELL_SKIP_EXEC,
+              DEFAULT_CODEX_SETTINGS.binaryPath || "codex",
+            );
 
             yield* client.raw.request("thread/resume", {
               threadId: "native-1",

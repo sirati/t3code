@@ -694,16 +694,17 @@ export const AntigravityDriver: ProviderDriver<
         }),
     });
 
-    const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (
-      cwd: string,
-      baseEnv: NodeJS.ProcessEnv,
-      profileMcpLogFile?: string,
-      targetModel?: string,
-      pinAccount?: string,
-      relayInstance?: string,
-      localGateway?: AntigravityLocalGatewayConfig,
-      isLocalGateway?: boolean,
-    ): Effect.fn.Return<
+    const prepareSpawn = Effect.fn("AntigravityDriver.prepareSpawn")(function* (input: {
+      readonly cwd: string;
+      readonly baseEnv: NodeJS.ProcessEnv;
+      readonly profileMcpLogFile?: string | undefined;
+      readonly targetModel?: string | undefined;
+      readonly pinAccount?: string | undefined;
+      readonly relayInstance?: string | undefined;
+      readonly localGateway?: AntigravityLocalGatewayConfig | undefined;
+      readonly isLocalGateway?: boolean | undefined;
+      readonly includeDevShell?: boolean | undefined;
+    }): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
         readonly spawn: AcpSessionRuntime.AcpSpawnInput;
@@ -712,7 +713,7 @@ export const AntigravityDriver: ProviderDriver<
       AcpErrors.AcpError | ProviderSetupError,
       Scope.Scope
     > {
-      const localGatewayMode = localGateway !== undefined || isLocalGateway === true;
+      const localGatewayMode = input.localGateway !== undefined || input.isLocalGateway === true;
       if (!localGatewayMode && authConfigIssue !== null) {
         return yield* new ProviderSetupError({
           instanceId,
@@ -766,32 +767,38 @@ export const AntigravityDriver: ProviderDriver<
         Effect.orElseSucceed((): ReadonlyArray<string> => []),
       );
       const logFile =
-        profileMcpLogFile === undefined
+        input.profileMcpLogFile === undefined
           ? undefined
           : yield* fileSystem
-              .makeDirectory(path.dirname(profileMcpLogFile), { recursive: true })
+              .makeDirectory(path.dirname(input.profileMcpLogFile), { recursive: true })
               .pipe(
-                Effect.as(profileMcpLogFile),
+                Effect.as(input.profileMcpLogFile),
                 Effect.orElseSucceed(() => undefined),
               );
+      const spawnBaseEnv =
+        input.includeDevShell === true
+          ? mergeDevShellEnvironment(input.baseEnv, devShells?.environment, hostEnvironment, {
+              skipExecutable: executable.executablePath,
+            })
+          : input.baseEnv;
       return {
         executable,
         profileMcpNames,
         spawn: buildAntigravityAcpSpawnInput({
           installation: executable,
           profile,
-          cwd,
-          baseEnv: { ...baseEnv, ...AGENT_SHELL_HISTORY_ENVIRONMENT },
+          cwd: input.cwd,
+          baseEnv: { ...spawnBaseEnv, ...AGENT_SHELL_HISTORY_ENVIRONMENT },
           auth,
           logFile,
           ...(localGatewayMode
-            ? localGateway === undefined
+            ? input.localGateway === undefined
               ? {}
-              : { localGateway }
+              : { localGateway: input.localGateway }
             : {
-                targetModel,
-                pinAccount,
-                relayInstance,
+                targetModel: input.targetModel,
+                pinAccount: input.pinAccount,
+                relayInstance: input.relayInstance,
               }),
         }),
       };
@@ -872,13 +879,10 @@ export const AntigravityDriver: ProviderDriver<
       if (devShells !== undefined) {
         yield* devShells.prepare(runtimeInput.cwd);
       }
-      const mergedBaseEnv = mergeDevShellEnvironment(
+      const threadBaseEnv =
         threadEnvironment === undefined
           ? processEnvironment
-          : { ...processEnvironment, ...threadEnvironment },
-        devShells?.environment,
-        hostEnvironment,
-      );
+          : { ...processEnvironment, ...threadEnvironment };
       const requestedModel = targetModel ?? initialModelSelection?.model;
       let resolvedLocalGateway = explicitLocalGateway;
       if (
@@ -895,7 +899,7 @@ export const AntigravityDriver: ProviderDriver<
           const resolved = yield* resolveAntigravityLocalGatewayFromLaunch({
             instanceId,
             resolved: localLaunch,
-            env: mergedBaseEnv,
+            env: threadBaseEnv,
           });
           resolvedLocalGateway = { gatewayUrl: resolved.gatewayUrl, apiKey: resolved.apiKey };
         }
@@ -912,16 +916,17 @@ export const AntigravityDriver: ProviderDriver<
           (scopedThreadId === undefined ? undefined : pinStore.getPinnedAccount(scopedThreadId));
         resolvedRelayInstance = relayInstance ?? (yield* random.uuidV4());
       }
-      const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
-        runtimeInput.cwd,
-        mergedBaseEnv,
+      const { executable, spawn, profileMcpNames } = yield* prepareSpawn({
+        cwd: runtimeInput.cwd,
+        baseEnv: threadBaseEnv,
         profileMcpLogFile,
-        localGatewayMode ? undefined : requestedModel,
-        resolvedPinAccount,
-        resolvedRelayInstance,
-        resolvedLocalGateway,
-        localGatewayMode,
-      );
+        targetModel: localGatewayMode ? undefined : requestedModel,
+        pinAccount: resolvedPinAccount,
+        relayInstance: resolvedRelayInstance,
+        localGateway: resolvedLocalGateway,
+        isLocalGateway: localGatewayMode,
+        includeDevShell: true,
+      });
       const agentScope = yield* AgentScope;
       const kept =
         sessionKeeper === undefined || keeperPath === undefined || session === undefined
@@ -1064,7 +1069,7 @@ export const AntigravityDriver: ProviderDriver<
               }),
           ),
         );
-      const { spawn } = yield* prepareSpawn(cwd, processEnvironment);
+      const { spawn } = yield* prepareSpawn({ cwd, baseEnv: processEnvironment });
       const failed = (detail: string, cause?: unknown) =>
         new ProviderSetupError({ instanceId, operation: "start", detail, cause });
       // Without a display it prints the link only, instead of opening a browser on this machine.

@@ -2705,15 +2705,16 @@ export const openCodexAppServerClient: (
   const sessionKeeper = Option.getOrUndefined(yield* Effect.serviceOption(SessionKeeper));
   const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
   const scope = yield* Scope.Scope;
+  const binaryPath = input.settings.binaryPath || "codex";
   const environment = {
     ...mergeDevShellEnvironment(
       codexAppServerEnvironment(input.environment),
       devShells?.environment,
       hostEnvironment,
+      { skipExecutable: binaryPath },
     ),
     ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
   };
-  const binaryPath = input.settings.binaryPath || "codex";
   const args = yield* resolveCodexAppServerArgs({
     binaryPath,
     launchArgs: resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),

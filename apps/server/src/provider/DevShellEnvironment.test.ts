@@ -199,6 +199,8 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("dev shell scri
             ["BASH_FUNC_f%%", "() { :; }"],
             ["DIRENV_DIFF", "secret"],
             ["DIRENV_DIR", "-/repo"],
+            ["__T3_DEVSHELL_SKIP_EXEC", "/run/current-system/sw/bin/agy"],
+            ["__T3_DEVSHELL_SKIP_PID", "12345"],
           ]),
         }),
       );
@@ -218,11 +220,11 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("dev shell scri
       // Sourced before every command (even under `set -eu`), so twice must change nothing.
       assert.equal(
         bash(
-          `set -eu; . ${first}; . ${first}; printf '%s|%s|%s|%s|%s|%s' "$QUOTED" "$PROJECT_OUT" "$PYTHONPATH" "$NIX_LDFLAGS" "$PATH" "\${DIRENV_DIFF-unset}"`,
+          `set -eu; . ${first}; . ${first}; printf '%s|%s|%s|%s|%s|%s|%s|%s' "$QUOTED" "$PROJECT_OUT" "$PYTHONPATH" "$NIX_LDFLAGS" "$PATH" "\${DIRENV_DIFF-unset}" "\${__T3_DEVSHELL_SKIP_EXEC-unset}" "\${__T3_DEVSHELL_SKIP_PID-unset}"`,
           env,
           dir,
         ),
-        "it's here|/repo/outputs/out|/repo:/nix/one/lib:/tmp/repo/skip:/repo-other/lib|-rpath /repo/outputs/out/lib -L/nix/one/lib|/repo/node_modules/.bin:/nix/one/bin:/repo-other/bin:/usr/bin:/bin|unset",
+        "it's here|/repo/outputs/out|/repo:/nix/one/lib:/tmp/repo/skip:/repo-other/lib|-rpath /repo/outputs/out/lib -L/nix/one/lib|/repo/node_modules/.bin:/nix/one/bin:/repo-other/bin:/usr/bin:/bin|unset|unset|unset",
       );
 
       // Relocates flake-rooted paths to the active worktree via __t3_root without touching siblings.
@@ -446,18 +448,172 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("dev shell scri
       ...devShell,
     });
 
-    // Explicit per-instance or per-thread overrides are kept untouched.
+    // Explicit per-instance or per-thread overrides are kept untouched, and skipExecutable is
+    // only attached when BASH_ENV was applied from devShellEnv.
     assert.deepEqual(
       mergeDevShellEnvironment(
         { BASH_ENV: "/custom/bash-env.sh", PROMPT_COMMAND: host.PROMPT_COMMAND },
         devShell,
         host,
+        { skipExecutable: "/run/current-system/sw/bin/agy" },
       ),
       {
         BASH_ENV: "/custom/bash-env.sh",
         PROMPT_COMMAND: devShell.PROMPT_COMMAND,
       },
     );
+
+    // When BASH_ENV is applied from devShellEnv, skipExecutable sets __T3_DEVSHELL_SKIP_EXEC.
+    assert.deepEqual(
+      mergeDevShellEnvironment({ ...host, OTHER: "1" }, devShell, host, {
+        skipExecutable: "/run/current-system/sw/bin/agy",
+      }),
+      {
+        ...host,
+        OTHER: "1",
+        ...devShell,
+        __T3_DEVSHELL_SKIP_EXEC: "/run/current-system/sw/bin/agy",
+      },
+    );
+  });
+
+  it("skips waiting and sourcing for bash provider CLI wrappers (exact path, bare name, and chained exec) while child bash shells still load the dev shell", async () => {
+    const dir = tempDir();
+    try {
+      const project = NodePath.join(dir, "project");
+      const binDir = NodePath.join(dir, "bin");
+      const hostTools = minimalToolPath(dir);
+      NodeFS.mkdirSync(project, { recursive: true });
+      NodeFS.mkdirSync(binDir, { recursive: true });
+
+      const devShellFile = NodePath.join(dir, "project.sh");
+      const loadingFile = NodePath.join(dir, "project.loading");
+      const dispatcher = NodePath.join(dir, "agent-shell.sh");
+      NodeFS.writeFileSync(
+        dispatcher,
+        dispatcherScript([{ cwd: project, file: devShellFile, loading: loadingFile }]),
+      );
+
+      const wrapperTwo = NodePath.join(dir, "wrapper-two");
+      NodeFS.writeFileSync(
+        wrapperTwo,
+        [
+          `#!${BASH} -eu`,
+          `set -o pipefail`,
+          `printf 'W2:%s:%s:%s\\n' "\${FROM_DEVSHELL-unset}" "\${__t3_skip-unset}" "$BASH_ENV"`,
+          `"${BASH}" -euo pipefail -c 'printf "CHILD:%s:%s\\n" "\${FROM_DEVSHELL-unset}" "\${__t3_skip-unset}"'`,
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+
+      const wrapperOne = NodePath.join(binDir, "fake-cli");
+      NodeFS.writeFileSync(
+        wrapperOne,
+        [
+          `#!${BASH} -eu`,
+          `printf 'W1:%s:%s\\n' "\${FROM_DEVSHELL-unset}" "\${__t3_skip-unset}"`,
+          `exec "${wrapperTwo}" "$@"`,
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+
+      const runWrapperScenario = (input: {
+        readonly command: string;
+        readonly skipExecutable: string;
+        readonly preSeeded: boolean;
+      }) =>
+        new Promise<{
+          readonly code: number | null;
+          readonly stdout: string;
+          readonly stderr: string;
+        }>((resolve, reject) => {
+          NodeFS.rmSync(devShellFile, { force: true });
+          NodeFS.rmSync(loadingFile, { force: true });
+          if (input.preSeeded) {
+            NodeFS.writeFileSync(devShellFile, `export FROM_DEVSHELL="cached"\n`);
+          } else {
+            NodeFS.writeFileSync(loadingFile, `{"flake":"${project}","cwd":"${project}"}\n`);
+          }
+          const child = NodeChildProcess.spawn(input.command, [], {
+            cwd: project,
+            env: {
+              PATH: `${binDir}:${hostTools}`,
+              BASH_ENV: dispatcher,
+              __T3_DEVSHELL_SKIP_EXEC: input.skipExecutable,
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let stdout = "";
+          let stderr = "";
+          let released = input.preSeeded;
+          child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+            stdout += chunk;
+            // Release the cold loading marker only after BOTH wrappers ran without waiting.
+            if (!released && stdout.includes("W1:") && stdout.includes("W2:")) {
+              released = true;
+              NodeFS.writeFileSync(devShellFile, `export FROM_DEVSHELL="loaded-after-wait"\n`);
+              NodeFS.rmSync(loadingFile, { force: true });
+            }
+          });
+          child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+            stderr += chunk;
+          });
+          child.on("error", reject);
+          child.on("close", (code) => resolve({ code, stdout, stderr }));
+        });
+
+      // Exact path during cold flake loading: both chained wrappers run immediately before
+      // project.sh exists, while the child bash waits and loads the dev shell.
+      const exactCold = await runWrapperScenario({
+        command: wrapperOne,
+        skipExecutable: wrapperOne,
+        preSeeded: false,
+      });
+      assert.equal(exactCold.code, 0, exactCold.stderr);
+      assert.equal(
+        exactCold.stdout,
+        [
+          `W1:unset:unset`,
+          `W2:unset:unset:${dispatcher}`,
+          `CHILD:loaded-after-wait:unset`,
+          "",
+        ].join("\n"),
+      );
+
+      // Bare command name (like `codex`) resolved via PATH during cold flake loading.
+      const bareCold = await runWrapperScenario({
+        command: "fake-cli",
+        skipExecutable: "fake-cli",
+        preSeeded: false,
+      });
+      assert.equal(bareCold.code, 0, bareCold.stderr);
+      assert.equal(
+        bareCold.stdout,
+        [
+          `W1:unset:unset`,
+          `W2:unset:unset:${dispatcher}`,
+          `CHILD:loaded-after-wait:unset`,
+          "",
+        ].join("\n"),
+      );
+
+      // Even when cached, neither wrapper is contaminated by the project's dev shell,
+      // while the child bash still sources it.
+      const exactCached = await runWrapperScenario({
+        command: wrapperOne,
+        skipExecutable: wrapperOne,
+        preSeeded: true,
+      });
+      assert.equal(exactCached.code, 0, exactCached.stderr);
+      assert.equal(
+        exactCached.stdout,
+        [`W1:unset:unset`, `W2:unset:unset:${dispatcher}`, `CHILD:cached:unset`, ""].join("\n"),
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

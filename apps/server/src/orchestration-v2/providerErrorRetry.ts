@@ -44,6 +44,12 @@ const CONTEXT_LENGTH_CODE_PATTERN =
 const CONTEXT_LENGTH_MESSAGE_PATTERN =
   /\b(?:maximum context length|context window (?:exceeded|full|limit)|prompt is too long|input is too long|request is too large|too many tokens)\b/iu;
 
+const MODEL_OR_CREDENTIAL_INELIGIBLE_CODE_PATTERN =
+  /\b(?:model_not_supported(?:_by_plan)?|no_eligible_credentials|unverified_credentials|all_disabled)\b/iu;
+
+const MODEL_OR_CREDENTIAL_INELIGIBLE_MESSAGE_PATTERN =
+  /\b(?:model(?: ['"`][^'"`]+['"`])? is not supported|not supported by (?:your )?plan|no eligible credentials)\b/iu;
+
 export function sampleProviderErrorRetryDelayMicros(
   randomIntFn: (min: number, max: number) => number = NodeCrypto.randomInt,
 ): number {
@@ -65,9 +71,11 @@ export function isQualifyingProviderErrorFailure(
   if (failure.code != null) {
     if (NON_TRANSIENT_FAILURE_CODES.has(failure.code)) return false;
     if (CONTEXT_LENGTH_CODE_PATTERN.test(failure.code)) return false;
+    if (MODEL_OR_CREDENTIAL_INELIGIBLE_CODE_PATTERN.test(failure.code)) return false;
   }
   if (isRequestTooLargeFailureText(failure.message)) return false;
   if (CONTEXT_LENGTH_MESSAGE_PATTERN.test(failure.message)) return false;
+  if (MODEL_OR_CREDENTIAL_INELIGIBLE_MESSAGE_PATTERN.test(failure.message)) return false;
   return true;
 }
 

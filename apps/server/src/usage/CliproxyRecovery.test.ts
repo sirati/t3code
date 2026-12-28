@@ -115,19 +115,24 @@ it.effect("matches the issuing hub and reconnects notifications after transport 
 it("finds a free route in the proxy's account cooldowns", () => {
   const now = Date.parse("2026-11-19T07:00:00Z");
   const route = { provider: "claude", model: "claude-opus-5-5" };
+  const models = ["claude-opus-5-5"];
   const later = "2026-11-19T09:00:00Z";
   const earlier = "2026-11-19T06:00:00Z";
   const listing = (files: ReadonlyArray<unknown>) => ({ files });
   assert.isFalse(
     routeAvailableInAuthFiles(
-      listing([{ provider: "claude", cooldowns: [{ scope: "credential", retry_at: later }] }]),
+      listing([
+        { provider: "claude", models, cooldowns: [{ scope: "credential", retry_at: later }] },
+      ]),
       route,
       now,
     ),
   );
   assert.isTrue(
     routeAvailableInAuthFiles(
-      listing([{ provider: "claude", cooldowns: [{ scope: "credential", retry_at: earlier }] }]),
+      listing([
+        { provider: "claude", models, cooldowns: [{ scope: "credential", retry_at: earlier }] },
+      ]),
       route,
       now,
     ),
@@ -135,7 +140,11 @@ it("finds a free route in the proxy's account cooldowns", () => {
   // A cooldown on another model leaves this one free; one on this model does not.
   const modelCooldown = (model: string) =>
     listing([
-      { provider: "claude", cooldowns: [{ scope: "model", model_key: model, retry_at: later }] },
+      {
+        provider: "claude",
+        models,
+        cooldowns: [{ scope: "model", model_key: model, retry_at: later }],
+      },
     ]);
   assert.isTrue(routeAvailableInAuthFiles(modelCooldown("claude-fable-5-2"), route, now));
   assert.isFalse(routeAvailableInAuthFiles(modelCooldown("claude-opus-5-5"), route, now));
@@ -146,25 +155,40 @@ it("finds a free route in the proxy's account cooldowns", () => {
       now,
     ),
   );
-  // Other providers, disabled and unavailable accounts never count.
+  // Unprobed accounts omitting `models` or listing empty `models: []` fail closed.
   assert.isFalse(
-    routeAvailableInAuthFiles(listing([{ provider: "codex", cooldowns: [] }]), route, now),
+    routeAvailableInAuthFiles(listing([{ provider: "claude", cooldowns: [] }]), route, now),
   );
   assert.isFalse(
     routeAvailableInAuthFiles(
-      listing([{ provider: "claude", disabled: true, cooldowns: [] }]),
+      listing([{ provider: "claude", models: [], cooldowns: [] }]),
+      route,
+      now,
+    ),
+  );
+  // Other providers, disabled and unavailable accounts never count.
+  assert.isFalse(
+    routeAvailableInAuthFiles(listing([{ provider: "codex", models, cooldowns: [] }]), route, now),
+  );
+  assert.isFalse(
+    routeAvailableInAuthFiles(
+      listing([{ provider: "claude", models, disabled: true, cooldowns: [] }]),
       route,
       now,
     ),
   );
   assert.isFalse(
-    routeAvailableInAuthFiles(listing([{ provider: "claude", unavailable: true }]), route, now),
+    routeAvailableInAuthFiles(
+      listing([{ provider: "claude", models, unavailable: true }]),
+      route,
+      now,
+    ),
   );
   assert.isTrue(
     routeAvailableInAuthFiles(
       listing([
-        { provider: "claude", cooldowns: [{ scope: "credential", retry_at: later }] },
-        { provider: "claude", status: "active", cooldowns: [] },
+        { provider: "claude", models, cooldowns: [{ scope: "credential", retry_at: later }] },
+        { provider: "claude", models, status: "active", cooldowns: [] },
       ]),
       route,
       now,
@@ -173,33 +197,46 @@ it("finds a free route in the proxy's account cooldowns", () => {
   assert.throws(() => routeAvailableInAuthFiles({ error: "nope" }, route, now));
 });
 
-it.effect("waits on the account listing once the proxy has forgotten a ticket", () =>
-  Effect.gen(function* () {
-    let reads = 0;
-    const service = yield* make.pipe(
-      Effect.provideService(RecoveryFetch, async (input, init) => {
-        assert.equal(String(input), "https://hub.test/v0/management/auth-files");
-        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-key");
-        reads++;
-        const cooling = reads < 2;
-        return Response.json({
-          files: [
-            {
-              provider: "claude",
-              cooldowns: cooling ? [{ scope: "credential", retry_at: "2999-01-01T00:00:00Z" }] : [],
-            },
-          ],
-        });
-      }),
-    );
-    const fiber = yield* service
-      .waitForRoute([config], { provider: "claude", model: "claude-opus-5-5" })
-      .pipe(Effect.forkChild);
-    yield* Effect.yieldNow;
-    yield* TestClock.adjust("16 seconds");
-    assert.equal(yield* Fiber.join(fiber), "available");
-    assert.equal(reads, 2);
-  }),
+it.effect(
+  "waits on route availability and falls back to auth-files on 404 when ticket is lost",
+  () =>
+    Effect.gen(function* () {
+      let authReads = 0;
+      let availabilityReads = 0;
+      const service = yield* make.pipe(
+        Effect.provideService(RecoveryFetch, async (input, init) => {
+          const url = new URL(String(input));
+          assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-key");
+          if (url.pathname === "/v8/management/routing/availability") {
+            availabilityReads += 1;
+            assert.equal(url.searchParams.get("require_known_budget"), "true");
+            return new Response(null, { status: 404 });
+          }
+          assert.equal(String(input), "https://hub.test/v0/management/auth-files");
+          authReads++;
+          const cooling = authReads < 2;
+          return Response.json({
+            files: [
+              {
+                provider: "claude",
+                models: ["claude-opus-5-5"],
+                cooldowns: cooling
+                  ? [{ scope: "credential", retry_at: "2999-01-01T00:00:00Z" }]
+                  : [],
+              },
+            ],
+          });
+        }),
+      );
+      const fiber = yield* service
+        .waitForRoute([config], { provider: "claude", model: "claude-opus-5-5" })
+        .pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust("16 seconds");
+      assert.equal(yield* Fiber.join(fiber), "available");
+      assert.equal(availabilityReads, 2);
+      assert.equal(authReads, 2);
+    }),
 );
 
 it.effect(
@@ -225,6 +262,8 @@ it.effect(
               switchover: false,
               eligible_credentials: 2,
               available_credentials: 0,
+              budget_confirmed: false,
+              confirmed_available_credentials: 0,
               bound_auth_id: "acct-1",
               bound_available: false,
               checked_at: "2026-12-23T19:00:00Z",
@@ -242,6 +281,8 @@ it.effect(
             switchover: true,
             eligible_credentials: 2,
             available_credentials: 1,
+            budget_confirmed: true,
+            confirmed_available_credentials: 1,
             bound_auth_id: "acct-2",
             bound_available: true,
             checked_at: "2026-12-23T19:00:00Z",
@@ -255,6 +296,8 @@ it.effect(
         preferredAccount: "acct-1",
       });
       assert.equal(gemini.status, "unavailable");
+      assert.equal(gemini.budgetConfirmed, false);
+      assert.equal(gemini.confirmedAvailableCredentials, 0);
       assert.equal(gemini.retryAt, "2026-12-23T20:00:00.000Z");
       assert.equal(gemini.budgetBucket, "gemini-weekly");
       assert.equal(gemini.reason, "pool_exhausted");
@@ -266,11 +309,13 @@ it.effect(
         model: "claude-opus-5-5-high",
       });
       assert.equal(claude.status, "available");
+      assert.equal(claude.budgetConfirmed, true);
+      assert.equal(claude.confirmedAvailableCredentials, 1);
       assert.equal(claude.budgetBucket, "claude");
       assert.isTrue(claude.switchover);
       assert.deepEqual(urls, [
-        "/v8/management/routing/availability?provider=antigravity&model=gemini-4-neon-high&session_id=cascade-123&preferred_account=acct-1",
-        "/v8/management/routing/availability?provider=antigravity&model=claude-opus-5-5-high",
+        "/v8/management/routing/availability?provider=antigravity&model=gemini-4-neon-high&require_known_budget=true&session_id=cascade-123&preferred_account=acct-1",
+        "/v8/management/routing/availability?provider=antigravity&model=claude-opus-5-5-high&require_known_budget=true",
       ]);
     }),
 );
@@ -292,6 +337,7 @@ it.effect(
           assert.equal(url.pathname, "/v8/management/routing/availability");
           assert.equal(url.searchParams.get("provider"), "antigravity");
           assert.equal(url.searchParams.get("model"), "gemini-4-neon-high");
+          assert.equal(url.searchParams.get("require_known_budget"), "true");
           assert.equal(url.searchParams.get("watch"), "true");
           assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-key");
           const body = new ReadableStream<Uint8Array>({
@@ -379,6 +425,7 @@ it.effect(
                   id: "claude-1",
                   provider: "claude",
                   status: "active",
+                  models: ["claude-opus-5-5"],
                   cooldowns: [{ scope: "credential", retry_at: "2026-12-23T20:30:00Z" }],
                 },
               ],
@@ -467,5 +514,428 @@ it.effect(
       });
       assert.equal(unknown.status, "unknown");
       assert.isNull(unknown.retryAt);
+    }),
+);
+
+it.effect(
+  "fails closed on budget_confirmed:false, zero confirmed credentials, and unverified/plan-ineligible reasons without falling through to auth-files",
+  () =>
+    Effect.gen(function* () {
+      const requestedPaths: string[] = [];
+      let payload: Record<string, unknown> = {
+        provider: "antigravity",
+        model: "gemini-4-neon-high",
+        state: "available",
+        available: true,
+        budget_confirmed: false,
+        confirmed_available_credentials: 0,
+        reason: "unverified_credentials",
+        eligible_credentials: 1,
+        available_credentials: 1,
+        retry_at: null,
+      };
+      const service = yield* make.pipe(
+        Effect.provideService(RecoveryFetch, async (input) => {
+          const url = new URL(String(input));
+          requestedPaths.push(url.pathname);
+          assert.equal(url.pathname, "/v8/management/routing/availability");
+          assert.equal(url.searchParams.get("require_known_budget"), "true");
+          return Response.json(payload);
+        }),
+      );
+
+      // budget_confirmed: false overrides available: true / state: "available".
+      const unconfirmed = yield* service.checkRouteAvailability([config], {
+        provider: "antigravity",
+        model: "gemini-4-neon-high",
+      });
+      assert.equal(unconfirmed.status, "unavailable");
+      assert.equal(unconfirmed.budgetConfirmed, false);
+      assert.equal(unconfirmed.confirmedAvailableCredentials, 0);
+      assert.equal(unconfirmed.reason, "unverified_credentials");
+
+      // confirmed_available_credentials: 0 overrides budget_confirmed: true + available: true.
+      payload = {
+        provider: "antigravity",
+        model: "gemini-4-neon-high",
+        state: "available",
+        available: true,
+        budget_confirmed: true,
+        confirmed_available_credentials: 0,
+        retry_at: null,
+      };
+      const zeroConfirmed = yield* service.checkRouteAvailability([config], {
+        provider: "antigravity",
+        model: "gemini-4-neon-high",
+      });
+      assert.equal(zeroConfirmed.status, "unavailable");
+      assert.equal(zeroConfirmed.confirmedAvailableCredentials, 0);
+
+      // no_eligible_credentials (eligible_credentials: 0), model_not_supported_by_plan,
+      // and unverified_credentials are authoritative and NEVER fall through to /v0/management/auth-files.
+      for (const reason of [
+        "no_eligible_credentials",
+        "model_not_supported_by_plan",
+        "unverified_credentials",
+      ] as const) {
+        payload = {
+          provider: "antigravity",
+          model: "gemini-4-neon-high",
+          state: "waiting",
+          available: false,
+          budget_confirmed: false,
+          confirmed_available_credentials: 0,
+          eligible_credentials: 0,
+          available_credentials: 0,
+          reason,
+          retry_at: null,
+        };
+        const res = yield* service.checkRouteAvailability([config], {
+          provider: "antigravity",
+          model: "gemini-4-neon-high",
+          proxyRecoveryId: id,
+        });
+        assert.equal(res.status, "unavailable");
+        assert.equal(res.budgetConfirmed, false);
+        assert.equal(res.reason, reason);
+      }
+
+      // Legacy hub omitting budget_confirmed marks budgetConfirmed: false and rejects blocking reasons.
+      payload = {
+        provider: "antigravity",
+        model: "gemini-4-neon-high",
+        state: "available",
+        available: true,
+        eligible_credentials: 1,
+        available_credentials: 1,
+        reason: "available",
+        retry_at: null,
+      };
+      const legacyAvailable = yield* service.checkRouteAvailability([config], {
+        provider: "antigravity",
+        model: "gemini-4-neon-high",
+      });
+      assert.equal(legacyAvailable.status, "available");
+      assert.equal(legacyAvailable.budgetConfirmed, false);
+
+      payload = {
+        provider: "antigravity",
+        model: "gemini-4-neon-high",
+        state: "available",
+        available: true,
+        eligible_credentials: 1,
+        available_credentials: 1,
+        reason: "unverified_credentials",
+        retry_at: null,
+      };
+      const legacyUnverified = yield* service.checkRouteAvailability([config], {
+        provider: "antigravity",
+        model: "gemini-4-neon-high",
+      });
+      assert.equal(legacyUnverified.status, "unavailable");
+      assert.equal(legacyUnverified.budgetConfirmed, false);
+
+      assert.isTrue(
+        requestedPaths.every((pathname) => pathname === "/v8/management/routing/availability"),
+      );
+    }),
+);
+
+it.effect(
+  "keeps SSE route watch open across no_eligible_credentials/unverified/plan-ineligible/unconfirmed events until budget_confirmed:true",
+  () =>
+    Effect.gen(function* () {
+      let connected!: () => void;
+      const connection = new Promise<void>((resolve) => {
+        connected = resolve;
+      });
+      let controller!: ReadableStreamDefaultController<Uint8Array>;
+      const encoder = new TextEncoder();
+      const observedReasons: Array<string | undefined> = [];
+      const service = yield* make.pipe(
+        Effect.provideService(RecoveryFetch, async (input) => {
+          const url = new URL(String(input));
+          assert.equal(url.pathname, "/v8/management/routing/availability");
+          assert.equal(url.searchParams.get("require_known_budget"), "true");
+          assert.equal(url.searchParams.get("watch"), "true");
+          const body = new ReadableStream<Uint8Array>({
+            start: (value) => {
+              controller = value;
+            },
+          });
+          connected();
+          return new Response(body, { headers: { "content-type": "text/event-stream" } });
+        }),
+      );
+      const fiber = yield* service
+        .watchRouteAvailability(
+          [config],
+          { provider: "antigravity", model: "gemini-4-neon-high" },
+          (update) =>
+            Effect.sync(() => {
+              observedReasons.push(update.reason);
+            }),
+        )
+        .pipe(Effect.forkChild);
+      yield* Effect.promise(() => connection);
+      yield* Effect.sync(() => {
+        controller.enqueue(
+          encoder.encode(
+            'event: waiting\ndata: {"provider":"antigravity","model":"gemini-4-neon-high","state":"waiting","available":false,"budget_confirmed":false,"confirmed_available_credentials":0,"eligible_credentials":0,"reason":"no_eligible_credentials","retry_at":null}\n\n',
+          ),
+        );
+        controller.enqueue(
+          encoder.encode(
+            'event: waiting\ndata: {"provider":"antigravity","model":"gemini-4-neon-high","state":"waiting","available":false,"budget_confirmed":false,"confirmed_available_credentials":0,"eligible_credentials":1,"reason":"unverified_credentials","retry_at":null}\n\n',
+          ),
+        );
+        controller.enqueue(
+          encoder.encode(
+            'event: waiting\ndata: {"provider":"antigravity","model":"gemini-4-neon-high","state":"waiting","available":false,"budget_confirmed":false,"confirmed_available_credentials":0,"eligible_credentials":0,"reason":"model_not_supported_by_plan","retry_at":null}\n\n',
+          ),
+        );
+        // Even an `event: available` with budget_confirmed: false must NOT resolve the watch!
+        controller.enqueue(
+          encoder.encode(
+            'event: available\ndata: {"provider":"antigravity","model":"gemini-4-neon-high","state":"available","available":true,"budget_confirmed":false,"confirmed_available_credentials":0,"reason":"unverified_credentials","retry_at":null}\n\n',
+          ),
+        );
+      });
+      yield* TestClock.adjust("10 seconds");
+      assert.isUndefined(fiber.pollUnsafe());
+
+      // Now emit a genuine budget-confirmed availability event.
+      yield* Effect.sync(() => {
+        controller.enqueue(
+          encoder.encode(
+            'event: available\ndata: {"provider":"antigravity","model":"gemini-4-neon-high","state":"available","available":true,"budget_confirmed":true,"confirmed_available_credentials":1,"reason":"available","retry_at":null}\n\n',
+          ),
+        );
+        controller.close();
+      });
+      assert.equal(yield* Fiber.join(fiber), "available");
+      assert.deepEqual(observedReasons, [
+        "no_eligible_credentials",
+        "unverified_credentials",
+        "model_not_supported_by_plan",
+        "unverified_credentials",
+      ]);
+    }),
+);
+
+it.effect(
+  "watches all supporting hubs concurrently in multi-hub mode even when one starts in no_eligible_credentials",
+  () =>
+    Effect.gen(function* () {
+      const hubA = { ...config, url: "https://hub-a.test" } as const;
+      const hubB = { ...config, url: "https://hub-b.test" } as const;
+      let bConnected!: () => void;
+      const bConnection = new Promise<void>((resolve) => {
+        bConnected = resolve;
+      });
+      let bController!: ReadableStreamDefaultController<Uint8Array>;
+      const encoder = new TextEncoder();
+      const service = yield* make.pipe(
+        Effect.provideService(RecoveryFetch, async (input) => {
+          const url = new URL(String(input));
+          if (url.host === "hub-a.test") {
+            return new Response(null, { status: 404 });
+          }
+          const body = new ReadableStream<Uint8Array>({
+            start: (value) => {
+              bController = value;
+            },
+          });
+          bConnected();
+          return new Response(body, { headers: { "content-type": "text/event-stream" } });
+        }),
+      );
+      const fiber = yield* service
+        .watchRouteAvailability([hubA, hubB], {
+          provider: "antigravity",
+          model: "gemini-4-neon-high",
+        })
+        .pipe(Effect.forkChild);
+      yield* Effect.promise(() => bConnection);
+      yield* Effect.sync(() => {
+        bController.enqueue(
+          encoder.encode(
+            'event: waiting\ndata: {"provider":"antigravity","model":"gemini-4-neon-high","state":"waiting","available":false,"budget_confirmed":false,"confirmed_available_credentials":0,"eligible_credentials":0,"reason":"no_eligible_credentials","retry_at":null}\n\n',
+          ),
+        );
+      });
+      yield* TestClock.adjust("5 seconds");
+      assert.isUndefined(fiber.pollUnsafe());
+      yield* Effect.sync(() => {
+        bController.enqueue(
+          encoder.encode(
+            'event: available\ndata: {"provider":"antigravity","model":"gemini-4-neon-high","state":"available","available":true,"budget_confirmed":true,"confirmed_available_credentials":1,"reason":"available","retry_at":null}\n\n',
+          ),
+        );
+        bController.close();
+      });
+      assert.equal(yield* Fiber.join(fiber), "available");
+
+      // Only returns "unsupported" when ALL hubs return unsupported.
+      const allUnsupported = yield* make.pipe(
+        Effect.provideService(RecoveryFetch, async () => new Response(null, { status: 404 })),
+      );
+      assert.equal(
+        yield* allUnsupported.watchRouteAvailability([hubA, hubB], {
+          provider: "antigravity",
+          model: "gemini-4-neon-high",
+        }),
+        "unsupported",
+      );
+    }),
+);
+
+it.effect(
+  "keeps recovery ticket lookup and SSE watch in waiting when budget_confirmed is false",
+  () =>
+    Effect.gen(function* () {
+      let connected!: () => void;
+      const connection = new Promise<void>((resolve) => {
+        connected = resolve;
+      });
+      let controller!: ReadableStreamDefaultController<Uint8Array>;
+      const encoder = new TextEncoder();
+      const service = yield* make.pipe(
+        Effect.provideService(RecoveryFetch, async (input) => {
+          const url = new URL(String(input));
+          if (!url.search) {
+            return Response.json({
+              id,
+              state: "available",
+              budget_confirmed: false,
+              reason: "unverified_credentials",
+            });
+          }
+          const body = new ReadableStream<Uint8Array>({
+            start: (value) => {
+              controller = value;
+            },
+          });
+          connected();
+          return new Response(body, { headers: { "content-type": "text/event-stream" } });
+        }),
+      );
+
+      assert.equal(yield* service.lookup(config, id), "waiting");
+
+      const watcher = yield* service.watch(config, id).pipe(Effect.forkChild);
+      yield* Effect.promise(() => connection);
+      yield* Effect.sync(() => {
+        controller.enqueue(
+          encoder.encode(
+            `event: available\ndata: {"id":"${id}","state":"available","budget_confirmed":false,"reason":"unverified_credentials"}\n\n`,
+          ),
+        );
+      });
+      yield* TestClock.adjust("5 seconds");
+      assert.isUndefined(watcher.pollUnsafe());
+
+      yield* Effect.sync(() => {
+        controller.enqueue(
+          encoder.encode(
+            `event: available\ndata: {"id":"${id}","state":"available","budget_confirmed":true}\n\n`,
+          ),
+        );
+        controller.close();
+      });
+      assert.equal(yield* Fiber.join(watcher), "available");
+    }),
+);
+
+it.effect(
+  "fails closed in fallback auth-files and antigravity quota evaluation when newly added accounts lack models, quota, or positive remainingFraction",
+  () =>
+    Effect.gen(function* () {
+      const nowMs = Date.parse("2026-12-23T18:00:00Z");
+      yield* TestClock.setTime(nowMs);
+      let files: Array<Record<string, unknown>> = [];
+      let credentials: Array<Record<string, unknown>> = [];
+      const service = yield* make.pipe(
+        Effect.provideService(RecoveryFetch, async (input) => {
+          const url = new URL(String(input));
+          if (url.pathname === "/v8/management/routing/availability") {
+            return new Response(null, { status: 404 });
+          }
+          if (url.pathname === "/v0/management/auth-files") {
+            return Response.json({ files });
+          }
+          if (url.pathname === "/v8/management/antigravity/quota") {
+            return Response.json({ credentials });
+          }
+          return new Response(null, { status: 404 });
+        }),
+      );
+
+      // 1. Newly added Antigravity account missing credential quota entry or missing remaining_fraction -> unavailable.
+      files = [
+        { id: "ag-new", provider: "antigravity", status: "active", cooldowns: [] },
+        { id: "ag-unprobed-frac", provider: "antigravity", status: "active", cooldowns: [] },
+        { id: "ag-stale-zero", provider: "antigravity", status: "active", cooldowns: [] },
+        { id: "ag-bad-bucket", provider: "antigravity", status: "active", cooldowns: [] },
+        { id: "claude-unprobed", provider: "claude", status: "active", cooldowns: [] },
+      ];
+      credentials = [
+        // ag-new is absent from credentials!
+        {
+          auth_index: "idx-2",
+          auth_name: "ag-unprobed-frac",
+          models: {
+            items: [{ model: "gemini-4-neon", remaining_fraction: null, reset_time: null }],
+          },
+        },
+        {
+          auth_index: "idx-3",
+          auth_name: "ag-stale-zero",
+          models: {
+            items: [
+              // Zero remaining with past reset_time must still fail closed.
+              {
+                model: "gemini-4-neon",
+                remaining_fraction: 0,
+                reset_time: "2026-12-23T17:00:00Z",
+              },
+            ],
+          },
+        },
+        {
+          auth_index: "idx-4",
+          auth_name: "ag-bad-bucket",
+          models: {
+            items: [{ model: "gemini-4-neon", remaining_fraction: 0.8 }],
+          },
+          summary: {
+            groups: [
+              {
+                buckets: [
+                  {
+                    bucket_id: "gemini-5h",
+                    remaining_fraction: 0,
+                    reset_time: "2026-12-23T21:00:00Z",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ];
+
+      const agResult = yield* service.checkRouteAvailability([config], {
+        provider: "antigravity",
+        model: "gemini-4-neon-high",
+      });
+      assert.equal(agResult.status, "unavailable");
+      assert.equal(agResult.budgetConfirmed, false);
+
+      const claudeResult = yield* service.checkRouteAvailability([config], {
+        provider: "claude",
+        model: "claude-opus-5-5",
+      });
+      assert.equal(claudeResult.status, "unavailable");
+      assert.equal(claudeResult.budgetConfirmed, false);
     }),
 );

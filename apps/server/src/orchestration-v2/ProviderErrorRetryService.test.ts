@@ -126,6 +126,21 @@ describe("isQualifyingProviderErrorFailure", () => {
         code: "context_length_exceeded",
         message: "Maximum context length exceeded",
       }),
+      makeProviderFailure({
+        class: "provider_error",
+        code: "model_not_supported_by_plan",
+        message: "Model is not supported by your plan",
+      }),
+      makeProviderFailure({
+        class: "provider_error",
+        code: "no_eligible_credentials",
+        message: "No eligible credentials available",
+      }),
+      makeProviderFailure({
+        class: "provider_error",
+        code: "unverified_credentials",
+        message: "Credentials unverified",
+      }),
     ];
     for (const failure of rejected) {
       expect(isQualifyingProviderErrorFailure(failure)).toBe(false);

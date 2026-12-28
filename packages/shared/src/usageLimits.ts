@@ -1388,6 +1388,70 @@ export function hubRoutes(
     account.models ? listed(account) : serving.has(account.driver) || account.driver === driver;
 }
 
+const canonicalHubModel = (model: string): string =>
+  model
+    .trim()
+    .replace(/\[1m\]$/i, "")
+    .replace(/\([^)]*\)$/, "")
+    .trim()
+    .toLowerCase();
+
+const stripHubModelPrefix = (model: string): string => {
+  const slash = model.lastIndexOf("/");
+  return slash === -1 ? model : model.slice(slash + 1);
+};
+
+const stripAntigravityEffortSuffix = (model: string): string =>
+  model.replace(/(?:-(?:low|medium|high|xhigh|max|minimal|thinking))+$/i, "");
+
+function hubAccountListsModel(account: UsageLimitSourceAccount, requestedModel: string): boolean {
+  if (!Array.isArray(account.models) || account.models.length === 0) return false;
+  const targetFull = requestedModel
+    .trim()
+    .replace(/\[1m\]$/i, "")
+    .trim()
+    .toLowerCase();
+  const targetBase = canonicalHubModel(requestedModel);
+  if (!targetBase) return false;
+  const targetNoPrefix = stripHubModelPrefix(targetBase);
+  const targetSuffixless = stripAntigravityEffortSuffix(targetNoPrefix);
+  const isAntigravity = account.driver === "antigravity";
+
+  return account.models.some((candidate) => {
+    const candidateFull = candidate
+      .trim()
+      .replace(/\[1m\]$/i, "")
+      .trim()
+      .toLowerCase();
+    if (!candidateFull) return false;
+    if (candidateFull === targetFull || candidateFull === targetBase) return true;
+    const candidateBase = canonicalHubModel(candidate);
+    if (candidateBase === targetBase) return true;
+    if (isAntigravity) {
+      const candidateNoPrefix = stripHubModelPrefix(candidateBase);
+      if (candidateNoPrefix === targetNoPrefix) return true;
+      if (stripAntigravityEffortSuffix(candidateNoPrefix) === targetSuffixless) return true;
+    }
+    return false;
+  });
+}
+
+/**
+ * Strict model-confirmed hub account matcher for quota holds and pool-reset calculations.
+ * When `model !== null`, only matches accounts whose non-empty `models` list explicitly covers it.
+ */
+export function hubConfirmedRoutes(
+  _sources: UsageLimitSourceSnapshots,
+  driver: ServerProvider["driver"],
+  model: string | null,
+): (account: UsageLimitSourceAccount) => boolean {
+  const trimmed = model?.trim();
+  if (!trimmed) {
+    return (account) => account.driver === driver && account.models?.length !== 0;
+  }
+  return (account) => hubAccountListsModel(account, trimmed);
+}
+
 export function collectProviderUsageLimits(
   instanceId: ProviderInstanceId,
   providers: readonly ServerProvider[],

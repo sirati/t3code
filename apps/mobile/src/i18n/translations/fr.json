@@ -3753,6 +3753,8 @@
   "43d4ed1d0f0b2b36": "Ouvrir le parent",
   "79439ef13d052933": "File d’attente en pause",
   "9df6e76c54408bf3": "Reprendre la file d’attente",
+  "0c8ce837097695ac": "Tout envoyer",
+  "5762b81c5ebb5adc": ["Impossible d’envoyer les messages en file d’attente. ", ["reason"]],
   "5ac735f4140f3a07": ["Impossible d’envoyer le message en file d’attente. ", ["reason"]],
   "6d49600afc9dede2": "Aucun message en attente dans cette file.",
   "509a461bc24d0107": "Pièces jointes",
@@ -13531,8 +13533,20 @@
   "a8a01b8a08fd9401": "Aucun message reçu",
   "3be71694b48d9b4d": "Les messages entrants entre agents traités par cette boîte apparaissent ici un par un.",
   "660cc8dae49b790d": "Impossible d’envoyer le message en file d’attente",
+  "dda30421d5aadcde": "Impossible d’envoyer les messages en file d’attente",
   "5d10a3131a8d5949": "Automatisation",
   "4fb2612d7b539d95": "Impossible de reprendre la file d’attente",
+  "59a5986fcb74e47f": "Terminez la modification avant d’envoyer tous les messages en file d’attente",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Envoyer ", ["count"], " message en file d’attente dans le tour en cours"],
+        "other": ["Envoyer les ", ["count"], " messages en file d’attente dans le tour en cours"]
+      }
+    ]
+  ],
   "88fd7892a67d9bac": "Ouvre ce message dans la zone de saisie pour le modifier",
   "b5e9dcc6e500bf20": ["Envoyer maintenant le message en file d’attente ", ["number"]],
   "2ef0a0cae25e2ffd": "File d’attente en pause",

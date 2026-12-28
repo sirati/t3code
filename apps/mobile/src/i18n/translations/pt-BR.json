@@ -3734,6 +3734,8 @@
   "43d4ed1d0f0b2b36": "Abrir thread pai",
   "79439ef13d052933": "Fila pausada",
   "9df6e76c54408bf3": "Retomar fila",
+  "0c8ce837097695ac": "Enviar tudo",
+  "5762b81c5ebb5adc": ["Não foi possível enviar as mensagens na fila. ", ["reason"]],
   "5ac735f4140f3a07": ["Não foi possível enviar a mensagem na fila. ", ["reason"]],
   "6d49600afc9dede2": "Nenhuma mensagem aguardando nesta fila.",
   "509a461bc24d0107": "Anexos",
@@ -13479,8 +13481,20 @@
   "a8a01b8a08fd9401": "Nenhuma mensagem recebida ainda",
   "3be71694b48d9b4d": "Mensagens recebidas entre agentes tratadas por esta caixa aparecem aqui uma por uma.",
   "660cc8dae49b790d": "Não foi possível enviar a mensagem na fila",
+  "dda30421d5aadcde": "Não foi possível enviar as mensagens na fila",
   "5d10a3131a8d5949": "Automação",
   "4fb2612d7b539d95": "Não foi possível retomar a fila",
+  "59a5986fcb74e47f": "Termine a edição antes de enviar todas as mensagens na fila",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Enviar ", ["count"], " mensagem na fila para o turno atual"],
+        "other": ["Enviar todas as ", ["count"], " mensagens na fila para o turno atual"]
+      }
+    ]
+  ],
   "88fd7892a67d9bac": "Abre esta mensagem no editor de mensagens para edição",
   "b5e9dcc6e500bf20": ["Enviar agora, mensagem da fila ", ["number"]],
   "2ef0a0cae25e2ffd": "Fila pausada",

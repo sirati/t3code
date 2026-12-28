@@ -10621,6 +10621,7 @@
   "ae51240f58f43cb1": "Körs på egen hand",
   "6e213186f9f6f071": "Öppna överordnad",
   "660cc8dae49b790d": "Kunde inte skicka köat meddelande",
+  "dda30421d5aadcde": "Kunde inte skicka köade meddelanden",
   "c2d2854c41d42826": [
     [
       "count",
@@ -10705,12 +10706,24 @@
       }
     ]
   ],
+  "59a5986fcb74e47f": "Slutför redigeringen innan du skickar alla köade meddelanden",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Skicka ", ["count"], " köat meddelande in i den aktuella omgången"],
+        "other": ["Skicka alla ", ["count"], " köade meddelanden in i den aktuella omgången"]
+      }
+    ]
+  ],
   "5d10a3131a8d5949": "Automatisering",
   "5582011065039481": "Agent",
   "d506b798402041ab": "Skicka nu",
   "0a390286be34ef82": "Sparar",
   "aa48b4d278b7fae5": "Redigeras i inmatningsfältet",
   "49414ffb9aed57ab": "Ta bort från kön",
+  "a60b600ef6284961": "Skicka alla",
   "de5c52c3f47ff209": "Skickat av T3 Code",
   "ded43a280aed9f20": "Öppna tråd",
   "7635dd64bbbe10ec": "Öppna automatisering",

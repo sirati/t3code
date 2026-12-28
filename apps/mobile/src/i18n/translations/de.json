@@ -3714,6 +3714,8 @@
   "43d4ed1d0f0b2b36": "Übergeordnetes Element öffnen",
   "79439ef13d052933": "Warteschlange pausiert",
   "9df6e76c54408bf3": "Warteschlange fortsetzen",
+  "0c8ce837097695ac": "Alle senden",
+  "5762b81c5ebb5adc": ["Eingereihte Nachrichten konnten nicht gesendet werden. ", ["reason"]],
   "5ac735f4140f3a07": ["Eingereihte Nachricht konnte nicht gesendet werden. ", ["reason"]],
   "6d49600afc9dede2": "Keine wartenden Nachrichten in dieser Warteschlange.",
   "509a461bc24d0107": "Anhänge",
@@ -13524,8 +13526,24 @@
   "a8a01b8a08fd9401": "Noch keine Nachrichten erhalten",
   "3be71694b48d9b4d": "Eingehende Agenten-Nachrichten dieses Postfachs erscheinen hier einzeln.",
   "660cc8dae49b790d": "Eingereihte Nachricht konnte nicht gesendet werden",
+  "dda30421d5aadcde": "Eingereihte Nachrichten konnten nicht gesendet werden",
   "5d10a3131a8d5949": "Automatisierung",
   "4fb2612d7b539d95": "Warteschlange konnte nicht fortgesetzt werden",
+  "59a5986fcb74e47f": "Beende die Bearbeitung, bevor du alle Nachrichten in der Warteschlange sendest",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Nachricht in der Warteschlange in die aktuelle Runde senden"],
+        "other": [
+          "Alle ",
+          ["count"],
+          " Nachrichten in der Warteschlange in die aktuelle Runde senden"
+        ]
+      }
+    ]
+  ],
   "88fd7892a67d9bac": "Öffnet diese Nachricht zum Bearbeiten im Eingabefeld",
   "b5e9dcc6e500bf20": ["Jetzt senden, eingereihte Nachricht ", ["number"]],
   "2ef0a0cae25e2ffd": "Warteschlange pausiert",

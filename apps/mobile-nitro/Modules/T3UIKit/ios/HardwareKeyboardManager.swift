@@ -54,6 +54,7 @@ public final class T3HardwareKeyboardManager {
     add("terminal", "t", [.command, .shift], "Open Terminal")
     add("review", "r", [.command, .shift], "Open Review")
     add("copyThreadReference", "c", [.command, .shift], "Copy PR Link or Thread")
+    add("renameThread", UIKeyCommand.f2, [], "Rename Thread")
     add("toggleSidebar", "\\", .command, "Toggle Sidebar")
     add("toggleInspector", "i", [.command, .alternate], "Toggle Inspector")
     add("cycleHost", "h", [.command, .shift], "Next Machine")
@@ -69,8 +70,11 @@ public final class T3HardwareKeyboardManager {
     guard listener != nil, let command = sender as? UIKeyCommand,
       let id = command.propertyList as? String, enabledCommands.contains(id)
     else { return false }
+    if id == "renameThread" && keyWindow()?.rootViewController?.presentedViewController != nil {
+      return false
+    }
     if id == "commandPalette" || id == "paletteNext" || id == "palettePrevious"
-      || id == "paletteSubmit" || id == "paletteDismiss",
+      || id == "paletteSubmit" || id == "paletteDismiss" || id == "renameThread",
       let input = activeFirstResponder() as? UITextInput,
       input.markedTextRange != nil
     {
@@ -84,12 +88,15 @@ public final class T3HardwareKeyboardManager {
     listener?.callAndForget(id)
   }
 
-  private func activeFirstResponder() -> UIResponder? {
-    let window = UIApplication.shared.connectedScenes
+  private func keyWindow() -> UIWindow? {
+    UIApplication.shared.connectedScenes
       .compactMap { $0 as? UIWindowScene }
       .flatMap(\.windows)
       .first(where: \.isKeyWindow)
-    return window?.t3FirstResponder
+  }
+
+  private func activeFirstResponder() -> UIResponder? {
+    keyWindow()?.t3FirstResponder
   }
 }
 

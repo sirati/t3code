@@ -106,6 +106,14 @@ describe("buildThreadActionMenuItems", () => {
       "Archive everywhere",
     );
   });
+
+  it("attaches shortcut labels for rename and other thread shortcuts", () => {
+    const items = buildThreadActionMenuItems({
+      ...baseState,
+      shortcutLabel: (command) => (command === "thread.rename" ? "F2" : null),
+    });
+    expect(items.find((item) => item.id === "rename")?.detail).toBe("F2");
+  });
 });
 
 describe("buildSidebarThreadMenuItems", () => {

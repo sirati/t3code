@@ -2002,6 +2002,7 @@ describe("sidebar custom views: pinMode, groupMode, and bulk hide", () => {
     });
 
     let lastMenuItems: ReadonlyArray<ContextMenuItem<string>> = [];
+    let nextMenuAction = "hide-from-view";
     vi.mocked(useProjects).mockReturnValue([proj]);
     vi.mocked(useQuietThreadShells).mockReturnValue(threads);
     vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([proj.environmentId]));
@@ -2010,7 +2011,7 @@ describe("sidebar custom views: pinMode, groupMode, and bulk hide", () => {
       contextMenu: {
         show: vi.fn(async (items: ReadonlyArray<ContextMenuItem<string>>) => {
           lastMenuItems = items;
-          return "hide-in-view:view-bulk";
+          return nextMenuAction;
         }),
         close: vi.fn(async () => undefined),
       },
@@ -2037,11 +2038,38 @@ describe("sidebar custom views: pinMode, groupMode, and bulk hide", () => {
     row0.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
 
     await expect.poll(() => readActiveThreadView().hiddenThreadKeys).toEqual([keys[0], keys[1]]);
-    const hideInViewMenu = lastMenuItems.find((item) => item.id === "hide-in-view");
-    expect(hideInViewMenu?.children?.map((child) => child.id)).toContain("hide-in-view:view-bulk");
+    expect(lastMenuItems.find((item) => item.id === "hide-in-view")).toBeUndefined();
+    expect(lastMenuItems.find((item) => item.id === "hide-from-view")).toBeDefined();
     expect(lastMenuItems.some((item) => item.id === "pin")).toBe(true);
     expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
     await expect.element(screen.getByText("Hidden")).toBeVisible();
+
+    // Single-thread context menu also directly hides in the active view without a submenu.
+    const row2 = screen.container.querySelector<HTMLElement>(`[data-sidebar-row="${keys[2]}"]`)!;
+    row2.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+
+    await expect
+      .poll(() => readActiveThreadView().hiddenThreadKeys)
+      .toEqual([keys[0], keys[1], keys[2]]);
+    expect(lastMenuItems.find((item) => item.id === "hide-in-view")).toBeUndefined();
+    expect(lastMenuItems.find((item) => item.id === "hide-from-view")).toBeDefined();
+
+    // Expanding Hidden and right-clicking a hidden thread directly offers Unhide from view.
+    const hiddenToggle = screen.getByRole("button", { name: /^Hidden\s*3$/ });
+    await expect.element(hiddenToggle).toBeVisible();
+    await act(() => {
+      (hiddenToggle.element() as HTMLButtonElement).click();
+    });
+    await expect.element(screen.getByText("Thread 2")).toBeVisible();
+    nextMenuAction = "unhide-from-view";
+    const hiddenRow2 = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${keys[2]}"]`,
+    )!;
+    hiddenRow2.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+
+    await expect.poll(() => readActiveThreadView().hiddenThreadKeys).toEqual([keys[0], keys[1]]);
+    expect(lastMenuItems.find((item) => item.id === "hide-in-view")).toBeUndefined();
+    expect(lastMenuItems.find((item) => item.id === "unhide-from-view")).toBeDefined();
   });
 
   it("orders mailbox queue strictly FIFO and advances from a middle thread back to the top on advance and settle", async () => {

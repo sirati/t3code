@@ -70,8 +70,6 @@ import {
   THREAD_LIST_SETTLED_INITIAL_COUNT,
   THREAD_LIST_SETTLED_PAGE_COUNT,
   threadViewHiddenKeysSet,
-  buildThreadViewHideEntries,
-  planBulkThreadViewHideToggle,
   threadViewPinnedKeysSet,
   threadViewProjectKeysSet,
   threadViewUnpinnedKeysSet,
@@ -261,7 +259,6 @@ import { cn } from "~/lib/utils";
 import {
   buildDraftActionMenuItems,
   buildGroupMenuItems,
-  buildHideInViewMenuItem,
   buildShowInWorkspaceMenuItem,
   buildSidebarThreadMenuItems,
   canMarkLatestRunUnread,
@@ -3796,26 +3793,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         },
         messages,
       );
-      const bulkHideInViewEntries = buildThreadViewHideEntries({
-        views: threadViews,
-        threadKeys,
-      });
-      const hideInViewMenuItem = buildHideInViewMenuItem(bulkHideInViewEntries, messages);
       const hiddenSelectedThreads = selectedThreads.filter((thread) =>
         isThreadHiddenInView(activeThreadView, threadShellKey(thread)),
       );
       const unhiddenSelectedThreads = selectedThreads.filter(
         (thread) => !isThreadHiddenInView(activeThreadView, threadShellKey(thread)),
       );
-      const hideMenuItems = hideInViewMenuItem
-        ? [hideInViewMenuItem]
-        : buildBulkHideFromViewContextMenuItems(
-            {
-              unhiddenCount: unhiddenSelectedThreads.length,
-              hiddenCount: hiddenSelectedThreads.length,
-            },
-            messages,
-          );
+      const hideMenuItems = buildBulkHideFromViewContextMenuItems(
+        {
+          unhiddenCount: unhiddenSelectedThreads.length,
+          hiddenCount: hiddenSelectedThreads.length,
+        },
+        messages,
+      );
       const bulkWorkspaceEntries = readBulkThreadWorkspaceMenuEntries(selectedThreads);
       const showInWorkspaceMenuItem = buildShowInWorkspaceMenuItem(
         bulkWorkspaceEntries,
@@ -3955,7 +3945,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       const isViewLocalBulkAction =
         clicked.value === "hide-from-view" ||
         clicked.value === "unhide-from-view" ||
-        clicked.value.startsWith("hide-in-view:") ||
         ((clicked.value === "pin" || clicked.value === "unpin") && !activeViewUsesDefaultPins) ||
         ((clicked.value === "group" ||
           clicked.value === "ungroup" ||
@@ -4082,30 +4071,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             }),
           );
         }
-        return;
-      }
-      if (clicked.value.startsWith("hide-in-view:")) {
-        const targetViewId = clicked.value.slice("hide-in-view:".length);
-        const targetView = threadViews.find((view) => view.id === targetViewId);
-        if (!targetView) return;
-        const plan = planBulkThreadViewHideToggle({ view: targetView, threadKeys });
-        if (plan.targetKeys.length === 0) {
-          clearSelection();
-          return;
-        }
-        const hideKeySet = new Set(plan.targetKeys);
-        const advanceAfterHide =
-          plan.hidden &&
-          targetView.id === activeThreadView.id &&
-          isMailboxViewMode &&
-          routeThreadRef !== null &&
-          routeThreadKey !== null &&
-          hideKeySet.has(routeThreadKey)
-            ? planNextMailboxThreadForExclude(routeThreadRef, hideKeySet)
-            : null;
-        setThreadsHiddenInView(targetView.id, plan.targetKeys, plan.hidden);
-        clearSelection();
-        advanceAfterHide?.();
         return;
       }
       if (clicked.value === "hide-from-view") {
@@ -4325,10 +4290,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           messages,
         );
         const workspaceMenuEntries = readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt);
-        const hideInViews = buildThreadViewHideEntries({
-          views: threadViews,
-          threadKeys: [threadKey],
-        });
         const archiveEverywhere = readShouldLabelArchiveEverywhere(
           threadRef,
           thread.archivedAt,
@@ -4352,7 +4313,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 isPinned,
                 isSettled,
                 isHiddenInView: isThreadHiddenInView(activeThreadView, threadKey),
-                ...(hideInViews.length > 1 ? { hideInViews } : {}),
                 isSnoozed,
                 canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
                 isRegeneratingTitle,
@@ -4401,22 +4361,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           !checkThreadOperations([thread], isThreadTriageAction(clicked.value), messages)
         )
           return;
-        if (clicked.value?.startsWith("hide-in-view:")) {
-          const targetViewId = clicked.value.slice("hide-in-view:".length);
-          const targetView = threadViews.find((view) => view.id === targetViewId);
-          if (!targetView) return;
-          const nextHidden = !isThreadHiddenInView(targetView, threadKey);
-          const advanceAfterHide =
-            nextHidden &&
-            targetView.id === activeThreadView.id &&
-            isMailboxViewMode &&
-            threadKey === routeThreadKey
-              ? planNextMailboxThreadStable(threadRef)
-              : null;
-          setThreadHiddenInView(targetView.id, threadKey, nextHidden);
-          advanceAfterHide?.();
-          return;
-        }
         if (clicked.value?.startsWith("workspace:")) {
           const workspaceId = T3WorkspaceProfileId.make(clicked.value.slice("workspace:".length));
           const currentEntry = readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt).find(

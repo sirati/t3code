@@ -1,10 +1,8 @@
 import { createListedThreadGroupsCache } from "@t3tools/client-runtime/state/thread-groups";
 import {
-  buildThreadViewHideEntries,
   deriveThreadViewListCapabilities,
   isThreadHiddenInView,
   isThreadPinnedInView,
-  planBulkThreadViewHideToggle,
   projectThreadsForViewGroups,
 } from "@t3tools/client-runtime/state/thread-list";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
@@ -104,7 +102,6 @@ export function useMobileThreadListViewController(input: {
   } = input.workspaces;
 
   const {
-    views: threadViews,
     activeView: activeThreadView,
     isMailboxMode: isMailboxViewMode,
     mailboxQueueDeferrals,
@@ -370,16 +367,6 @@ export function useMobileThreadListViewController(input: {
     },
   );
 
-  const handleToggleHideInView = useStableCallback(
-    (targetThread: EnvironmentThreadShell, viewId: string, hidden: boolean) => {
-      setThreadHiddenInView(
-        viewId,
-        scopedThreadKey(targetThread.environmentId, targetThread.id),
-        hidden,
-      );
-    },
-  );
-
   const selectionViewProps = {
     actions: viewBulkActions,
     pinningEnabled: capabilities.pinningEnabled,
@@ -416,22 +403,6 @@ export function useMobileThreadListViewController(input: {
         targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
         false,
       );
-    },
-    getHideInViewEntries: (targets: ReadonlyArray<EnvironmentThreadShell>) =>
-      buildThreadViewHideEntries({
-        views: threadViews,
-        threadKeys: targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
-      }),
-    onToggleHideInView: (viewId: string, targets: ReadonlyArray<EnvironmentThreadShell>) => {
-      const targetView = threadViews.find((view) => view.id === viewId);
-      if (!targetView) return;
-      const plan = planBulkThreadViewHideToggle({
-        view: targetView,
-        threadKeys: targets.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
-      });
-      if (plan.targetKeys.length > 0) {
-        setThreadsHiddenInView(targetView.id, plan.targetKeys, plan.hidden);
-      }
     },
     getWorkspaceEntries: getBulkThreadWorkspaceEntries,
     onToggleWorkspaceVisibility: handleBulkToggleWorkspaceVisibility,
@@ -492,11 +463,6 @@ export function useMobileThreadListViewController(input: {
       onUnpinThread: viewUnpinThread,
       isHiddenInView: isThreadHiddenInView(activeThreadView, threadKey),
       onToggleHideFromView: handleToggleHideFromView,
-      hideInViewEntries: buildThreadViewHideEntries({
-        views: threadViews,
-        threadKeys: [threadKey],
-      }),
-      onToggleHideInView: handleToggleHideInView,
       workspaceEntries: getThreadWorkspaceEntries(thread),
       onSetThreadWorkspaceVisibility: handleSetThreadWorkspaceVisibility,
       sentFromLabel: getRowSentFromLabel(thread, messages),

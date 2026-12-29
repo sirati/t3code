@@ -13,10 +13,8 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import { buildHomeListFilterMenuItems } from "../home/home-list-filter-menu";
 import {
-  buildMobileHideInViewMenuAction,
   buildMobileShowInWorkspaceAppBarItem,
   buildMobileShowInWorkspaceMenuAction,
-  parseHideInViewMenuEvent,
   parseShowInWorkspaceMenuEvent,
   workspaceVisibilityEntriesEqual,
 } from "./thread-workspace-menu";
@@ -54,26 +52,6 @@ describe("mobile thread workspace menu & Sent from formatting", () => {
     expect(parseShowInWorkspaceMenuEvent("workspace:work")).toBe("work");
     expect(parseShowInWorkspaceMenuEvent("workspace:")).toBeNull();
     expect(parseShowInWorkspaceMenuEvent("archive")).toBeNull();
-
-    expect(
-      buildMobileHideInViewMenuAction([{ id: "default", name: "Default", hidden: false }]),
-    ).toBeNull();
-    expect(
-      buildMobileHideInViewMenuAction([
-        { id: "default", name: "Default", hidden: false },
-        { id: "inbox", name: "Inbox", hidden: true },
-      ]),
-    ).toEqual({
-      id: "hide-in-view",
-      title: "Hide in view",
-      image: "eye.slash",
-      subactions: [
-        { id: "hide-in-view:default", title: "Default", state: "off" },
-        { id: "hide-in-view:inbox", title: "Inbox", state: "on" },
-      ],
-    });
-    expect(parseHideInViewMenuEvent("hide-in-view:inbox")).toBe("inbox");
-    expect(parseHideInViewMenuEvent("hide-in-view:")).toBeNull();
   });
 
   it("builds AppBar title menu Show in workspace submenu and invokes onToggle", () => {

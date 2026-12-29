@@ -6,6 +6,7 @@ import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
 import {
   createMailboxThreadPrefetcher,
   DEFAULT_MAILBOX_PREFETCH_COUNT,
+  isEnvironmentReadyForMailboxPrefetch,
   mailboxPrefetchFreshnessKey,
   mailboxPrefetchOutcomeFromSaveResult,
   selectMailboxPrefetchTargets,
@@ -239,6 +240,54 @@ describe("mailboxPrefetchFreshnessKey", () => {
     expect(mailboxPrefetchFreshnessKey(replacedApproval)).not.toBe(
       mailboxPrefetchFreshnessKey(newApproval),
     );
+
+    const withSubagent = makeThread("t1", {
+      runningSubagentCount: 1,
+      pendingSubagentRequest: "approval",
+      pendingBackgroundTasks: [
+        { kind: "subagent", taskId: "sub-1", runId: RunId.make("run-t1"), needsUserAction: true },
+      ],
+    });
+    const subagentSettled = makeThread("t1", {
+      runningSubagentCount: 0,
+      pendingSubagentRequest: null,
+      pendingBackgroundTasks: [],
+    });
+    expect(mailboxPrefetchFreshnessKey(withSubagent)).not.toBe(mailboxPrefetchFreshnessKey(base));
+    expect(mailboxPrefetchFreshnessKey(withSubagent)).not.toBe(
+      mailboxPrefetchFreshnessKey(subagentSettled),
+    );
+  });
+
+  it("gates environment readiness on workspace state hydration in multi-workspace mode", () => {
+    expect(
+      isEnvironmentReadyForMailboxPrefetch({
+        isConnected: false,
+        hasMultipleWorkspaces: false,
+        workspaceStatesLoaded: true,
+      }),
+    ).toBe(false);
+    expect(
+      isEnvironmentReadyForMailboxPrefetch({
+        isConnected: true,
+        hasMultipleWorkspaces: false,
+        workspaceStatesLoaded: false,
+      }),
+    ).toBe(true);
+    expect(
+      isEnvironmentReadyForMailboxPrefetch({
+        isConnected: true,
+        hasMultipleWorkspaces: true,
+        workspaceStatesLoaded: false,
+      }),
+    ).toBe(false);
+    expect(
+      isEnvironmentReadyForMailboxPrefetch({
+        isConnected: true,
+        hasMultipleWorkspaces: true,
+        workspaceStatesLoaded: true,
+      }),
+    ).toBe(true);
   });
 
   it("maps saveLatestPage outcomes to prefetch outcomes", () => {
@@ -579,5 +628,52 @@ describe("createMailboxThreadPrefetcher", () => {
     await flushMicrotasks();
     expect(started).toEqual(["t1", "t2", "t3", "t1"]);
     prefetcher.dispose();
+  });
+
+  it("re-warms evicted targets via isTargetWarm without hot-looping missing targets, and notifies onTargetsChange", async () => {
+    const warmKeys = new Set<string>();
+    const started: string[] = [];
+    const targetSnapshots: Array<ReadonlyArray<string>> = [];
+
+    const prefetcher = createMailboxThreadPrefetcher({
+      isTargetWarm: (target) => warmKeys.has(target.key),
+      onTargetsChange: (targets) => {
+        targetSnapshots.push(targets.map((target) => target.ref.threadId));
+      },
+      prefetch: async (target) => {
+        started.push(target.ref.threadId);
+        // Simulate t2 returning "missing" (404): completes without warming RAM.
+        if (target.ref.threadId !== "t2") {
+          warmKeys.add(target.key);
+        }
+        return "completed";
+      },
+    });
+
+    const initial = selectMailboxPrefetchTargets({
+      mailboxQueueThreads: [makeThread("t1"), makeThread("t2")],
+      currentThreadKey: null,
+    });
+    prefetcher.update(initial);
+    await flushMicrotasks();
+
+    expect(started).toEqual(["t1", "t2"]);
+    expect(targetSnapshots).toEqual([["t1", "t2"]]);
+
+    // Identical target keys do not fire onTargetsChange or re-fetch missing t2.
+    prefetcher.update(initial);
+    await flushMicrotasks();
+    expect(started).toEqual(["t1", "t2"]);
+    expect(targetSnapshots).toEqual([["t1", "t2"]]);
+
+    // Evicting t1 from memory invalidates its completed entry so it re-warms on next pump.
+    warmKeys.delete(keyOf("t1"));
+    prefetcher.update(initial);
+    await flushMicrotasks();
+    expect(started).toEqual(["t1", "t2", "t1"]);
+
+    // Dispose clears target holds via onTargetsChange([]).
+    prefetcher.dispose();
+    expect(targetSnapshots).toEqual([["t1", "t2"], []]);
   });
 });

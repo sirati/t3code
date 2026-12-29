@@ -27,8 +27,21 @@ export type MailboxPrefetchThreadInput = Pick<
   readonly hasPendingSecret?: EnvironmentThreadShell["hasPendingSecret"] | undefined;
   readonly pendingUserInputAt?: EnvironmentThreadShell["pendingUserInputAt"] | undefined;
   readonly pendingSecretAt?: EnvironmentThreadShell["pendingSecretAt"] | undefined;
+  readonly pendingSubagentRequest?: EnvironmentThreadShell["pendingSubagentRequest"] | undefined;
   readonly pendingGuestMessageCount?:
     | EnvironmentThreadShell["pendingGuestMessageCount"]
+    | undefined;
+  readonly pendingBackgroundTasks?: EnvironmentThreadShell["pendingBackgroundTasks"] | undefined;
+  readonly runningSubagentCount?: EnvironmentThreadShell["runningSubagentCount"] | undefined;
+  readonly remoteWorking?: EnvironmentThreadShell["remoteWorking"] | undefined;
+  readonly blockedOnThreadWait?: EnvironmentThreadShell["blockedOnThreadWait"] | undefined;
+  readonly runtime?:
+    | Pick<NonNullable<EnvironmentThreadShell["runtime"]>, "status">
+    | null
+    | undefined;
+  readonly handoff?:
+    | Pick<NonNullable<EnvironmentThreadShell["handoff"]>, "state">
+    | null
     | undefined;
   readonly source?: Pick<EnvironmentThreadShell["source"], "pendingRuntimeRequest"> | undefined;
 };
@@ -62,6 +75,15 @@ export function mailboxPrefetchOutcomeFromSaveResult(
  * `opens`, `connectionPhase`, clock ticks) so unchanged threads are not re-downloaded.
  */
 export function mailboxPrefetchFreshnessKey(thread: MailboxPrefetchThreadInput): string {
+  const backgroundTasksKey =
+    thread.pendingBackgroundTasks && thread.pendingBackgroundTasks.length > 0
+      ? thread.pendingBackgroundTasks
+          .map(
+            (task) =>
+              `${task.kind}:${task.taskId}:${task.runId ?? ""}:${task.awaited === true ? "1" : "0"}:${task.needsUserAction === true ? "1" : "0"}:${task.needsUserActionAt ?? ""}`,
+          )
+          .join(",")
+      : "";
   return [
     thread.updatedAt,
     thread.latestRun?.runId ?? "",
@@ -74,12 +96,45 @@ export function mailboxPrefetchFreshnessKey(thread: MailboxPrefetchThreadInput):
     thread.hasPendingSecret === true ? "1" : "0",
     thread.pendingUserInputAt ?? "",
     thread.pendingSecretAt ?? "",
+    thread.pendingSubagentRequest ?? "",
     String(thread.pendingGuestMessageCount ?? 0),
+    String(thread.runningSubagentCount ?? 0),
+    thread.remoteWorking === true ? "1" : "0",
+    thread.blockedOnThreadWait === true ? "1" : "0",
+    thread.runtime?.status ?? "",
+    thread.handoff?.state ?? "",
+    backgroundTasksKey,
     thread.hasActionableProposedPlan ? "1" : "0",
     thread.archivedAt ?? "",
     thread.deletedAt ?? "",
     thread.source?.pendingRuntimeRequest?.id ?? "",
   ].join("\u0000");
+}
+
+/**
+ * In multi-workspace mode, wait until an environment's workspace-thread-state snapshot has
+ * loaded so the prefetcher never wastes requests on threads belonging to other workspaces.
+ */
+export function isEnvironmentReadyForMailboxPrefetch(input: {
+  readonly isConnected: boolean;
+  readonly hasMultipleWorkspaces: boolean;
+  readonly workspaceStatesLoaded: boolean;
+}): boolean {
+  if (!input.isConnected) return false;
+  if (input.hasMultipleWorkspaces && !input.workspaceStatesLoaded) return false;
+  return true;
+}
+
+function mailboxPrefetchTargetKeysEqual(
+  left: ReadonlyArray<MailboxPrefetchTarget>,
+  right: ReadonlyArray<MailboxPrefetchTarget>,
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index]!.key !== right[index]!.key) return false;
+  }
+  return true;
 }
 
 export function mailboxPrefetchTargetsEqual(
@@ -153,6 +208,11 @@ interface SessionScopedFreshnessEntry {
   readonly freshness: string;
 }
 
+interface CompletedFreshnessEntry {
+  readonly freshness: string;
+  readonly checkWarm: boolean;
+}
+
 export interface MailboxThreadPrefetcher {
   readonly update: (targets: ReadonlyArray<MailboxPrefetchTarget>) => void;
   readonly invalidateEnvironment: (environmentId: EnvironmentId) => void;
@@ -162,6 +222,13 @@ export interface MailboxThreadPrefetcher {
 export interface MailboxThreadPrefetcherOptions<TimerHandle = ReturnType<typeof setTimeout>> {
   readonly prefetch: (target: MailboxPrefetchTarget) => Promise<MailboxPrefetchOutcome>;
   readonly isEnvironmentReady?: ((environmentId: EnvironmentId) => boolean) | undefined;
+  /**
+   * Returns whether a previously completed target still holds a warm snapshot in memory.
+   * When false, the completed entry is invalidated so an evicted thread re-warms automatically.
+   */
+  readonly isTargetWarm?: ((target: MailboxPrefetchTarget) => boolean) | undefined;
+  /** Called whenever the ordered set of desired target keys changes, and with `[]` on dispose. */
+  readonly onTargetsChange?: ((targets: ReadonlyArray<MailboxPrefetchTarget>) => void) | undefined;
   readonly maxTrackedEntries?: number | undefined;
   readonly initialRetryDelayMs?: number | undefined;
   readonly maxRetryDelayMs?: number | undefined;
@@ -220,7 +287,7 @@ export function createMailboxThreadPrefetcher<TimerHandle = ReturnType<typeof se
   let disposed = false;
   let running = false;
   let desiredTargets: ReadonlyArray<MailboxPrefetchTarget> = [];
-  const completedFreshness = new Map<string, string>();
+  const completedFreshness = new Map<string, CompletedFreshnessEntry>();
   const unsupportedFreshness = new Map<string, SessionScopedFreshnessEntry>();
   const retryBackoff = new Map<string, RetryBackoffEntry>();
   const envGeneration = new Map<EnvironmentId, number>();
@@ -267,9 +334,16 @@ export function createMailboxThreadPrefetcher<TimerHandle = ReturnType<typeof se
         continue;
       }
       const completed = completedFreshness.get(target.key);
-      if (completed === target.freshness) {
-        touchLru(completedFreshness, target.key, completed);
-        continue;
+      if (completed !== undefined && completed.freshness === target.freshness) {
+        if (
+          !completed.checkWarm ||
+          options.isTargetWarm === undefined ||
+          options.isTargetWarm(target)
+        ) {
+          touchLru(completedFreshness, target.key, completed);
+          continue;
+        }
+        completedFreshness.delete(target.key);
       }
       const unsupported = unsupportedFreshness.get(target.key);
       if (unsupported !== undefined && unsupported.freshness === target.freshness) {
@@ -315,7 +389,15 @@ export function createMailboxThreadPrefetcher<TimerHandle = ReturnType<typeof se
         }
         if (disposed) break;
         if (outcome === "completed") {
-          setBoundedLru(completedFreshness, target.key, target.freshness, maxTrackedEntries);
+          // Only require future warm checks when the completed fetch actually left a warm entry
+          // in memory, so missing (404) threads never hot-loop.
+          const checkWarm = options.isTargetWarm !== undefined && options.isTargetWarm(target);
+          setBoundedLru(
+            completedFreshness,
+            target.key,
+            { freshness: target.freshness, checkWarm },
+            maxTrackedEntries,
+          );
           retryBackoff.delete(target.key);
           unsupportedFreshness.delete(target.key);
         } else if (outcome === "unsupported") {
@@ -384,7 +466,11 @@ export function createMailboxThreadPrefetcher<TimerHandle = ReturnType<typeof se
   return {
     update: (targets) => {
       if (disposed) return;
+      const keysChanged = !mailboxPrefetchTargetKeysEqual(desiredTargets, targets);
       desiredTargets = targets;
+      if (keysChanged) {
+        options.onTargetsChange?.(targets);
+      }
       pump();
     },
     invalidateEnvironment: (environmentId) => {
@@ -404,13 +490,18 @@ export function createMailboxThreadPrefetcher<TimerHandle = ReturnType<typeof se
       pump();
     },
     dispose: () => {
+      if (disposed) return;
       disposed = true;
+      const hadTargets = desiredTargets.length > 0;
       desiredTargets = [];
       clearRetryTimer();
       completedFreshness.clear();
       unsupportedFreshness.clear();
       retryBackoff.clear();
       envGeneration.clear();
+      if (hadTargets) {
+        options.onTargetsChange?.([]);
+      }
     },
   };
 }

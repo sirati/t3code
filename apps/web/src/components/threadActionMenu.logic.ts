@@ -26,8 +26,6 @@ export type ThreadActionMenuId =
   | "mark-unread"
   | "hide-from-view"
   | "unhide-from-view"
-  | "hide-in-view"
-  | `hide-in-view:${string}`
   | "organize"
   | "show-in-workspace"
   | `workspace:${string}`
@@ -114,12 +112,6 @@ export interface ThreadActionMenuWorkspaceEntry {
   readonly disabled?: boolean;
 }
 
-export interface ThreadActionMenuViewHideEntry {
-  readonly id: string;
-  readonly name: string;
-  readonly hidden: boolean;
-}
-
 export interface ThreadActionMenuState {
   readonly canOperate: boolean;
   /** Settle, snooze and their undo stay available until the host denies the operate scope. */
@@ -141,8 +133,6 @@ export interface ThreadActionMenuState {
   readonly isPinned: boolean;
   readonly isSettled: boolean;
   readonly isHiddenInView?: boolean;
-  /** Views available in the active workspace when multiple views exist (`Hide in view` submenu). */
-  readonly hideInViews?: ReadonlyArray<ThreadActionMenuViewHideEntry>;
   readonly autoSettleEnabled: boolean;
   readonly isSnoozed: boolean;
   readonly canSnoozeNow: boolean;
@@ -188,7 +178,6 @@ export type SidebarThreadMenuState = Omit<
  * Hand off are only submenus; their children decide.
  */
 export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean {
-  if (action === "hide-in-view" || action.startsWith("hide-in-view:")) return false;
   return ![
     "find",
     "organize",
@@ -388,23 +377,6 @@ export function buildShowInWorkspaceMenuItem(
   };
 }
 
-/** Submenu listing views with checkmarks for where target thread(s) are hidden. */
-export function buildHideInViewMenuItem(
-  views: ReadonlyArray<ThreadActionMenuViewHideEntry> | undefined,
-  resolve: MessageResolver = mSource,
-): ContextMenuItem<ThreadActionMenuId> | null {
-  if (!views || views.length <= 1) return null;
-  return {
-    id: "hide-in-view",
-    label: resolve(msg("Hide in view")),
-    children: views.map((view) => ({
-      id: `hide-in-view:${view.id}` as const,
-      label: view.name,
-      checked: view.hidden,
-    })),
-  };
-}
-
 /** A submenu, or its only entry shown directly so a single choice needs no extra step. */
 function submenuOrSingle(
   item: ContextMenuItem<ThreadActionMenuId>,
@@ -490,15 +462,13 @@ export function buildSidebarThreadMenuItems(
     ...(state.hasCompletedRun && !state.isRunning
       ? [{ id: "mark-unread" as const, label: resolve(msg("Mark unread")) }]
       : []),
-    ...(state.hideInViews && state.hideInViews.length > 1
-      ? [buildHideInViewMenuItem(state.hideInViews, resolve)!]
-      : state.isHiddenInView !== undefined
-        ? [
-            state.isHiddenInView
-              ? { id: "unhide-from-view" as const, label: resolve(msg("Unhide from view")) }
-              : { id: "hide-from-view" as const, label: resolve(msg("Hide from view")) },
-          ]
-        : []),
+    ...(state.isHiddenInView !== undefined
+      ? [
+          state.isHiddenInView
+            ? { id: "unhide-from-view" as const, label: resolve(msg("Unhide from view")) }
+            : { id: "hide-from-view" as const, label: resolve(msg("Hide from view")) },
+        ]
+      : []),
   ];
   const organize: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
     ...(state.grouped !== undefined

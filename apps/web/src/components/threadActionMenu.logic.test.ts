@@ -169,32 +169,41 @@ describe("buildSidebarThreadMenuItems", () => {
     ]);
   });
 
-  it("exposes 'Hide in view' submenu when multiple views exist and allows unchecking workspaces when visible in multiple", () => {
+  it("directly exposes Hide/Unhide from view without a submenu and allows unchecking workspaces when visible in multiple", () => {
     const items = buildSidebarThreadMenuItems({
       ...baseState,
       confirmsDelete: false,
-      hideInViews: [
-        { id: "default", name: "Default", hidden: false },
-        { id: "inbox", name: "Inbox", hidden: true },
-      ],
+      isHiddenInView: false,
       workspaces: [
         { id: "personal", name: "Personal", visible: true },
         { id: "work", name: "Work", visible: true },
       ],
     });
     expect(items.find((item) => item.id === "organize")).toBeUndefined();
-    const hideInView = items.find((item) => item.id === "hide-in-view");
-    expect(hideInView?.label).toBe("Hide in view");
-    expect(hideInView?.children).toEqual([
-      { id: "hide-in-view:default", label: "Default", checked: false },
-      { id: "hide-in-view:inbox", label: "Inbox", checked: true },
-    ]);
+    expect(items.find((item) => item.id === "hide-from-view")).toEqual({
+      id: "hide-from-view",
+      label: "Hide from view",
+    });
+    expect(items.some((item) => item.children?.some((c) => c.id.startsWith("hide-in-view")))).toBe(
+      false,
+    );
     const showInWorkspace = items.find((item) => item.id === "show-in-workspace");
     expect(showInWorkspace?.label).toBe("Show in workspace");
     expect(showInWorkspace?.children).toEqual([
       { id: "workspace:personal", label: "Personal", checked: true },
       { id: "workspace:work", label: "Work", checked: true },
     ]);
+
+    const hiddenItems = buildSidebarThreadMenuItems({
+      ...baseState,
+      confirmsDelete: false,
+      isHiddenInView: true,
+    });
+    expect(hiddenItems.find((item) => item.id === "unhide-from-view")).toEqual({
+      id: "unhide-from-view",
+      label: "Unhide from view",
+    });
+    expect(hiddenItems.find((item) => item.id === "hide-from-view")).toBeUndefined();
   });
 
   it("includes 'Show in workspace' in the header thread action menu when multiple workspaces exist", () => {

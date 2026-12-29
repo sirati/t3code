@@ -1,33 +1,115 @@
 import type {
   EnvironmentId as EnvironmentIdType,
+  ScopedThreadRef,
   ThreadId as ThreadIdType,
 } from "@t3tools/contracts";
+import type * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import { parseThreadKey, threadKey } from "./entities.ts";
 import * as EnvironmentThreads from "./environmentThreads.ts";
-import { EMPTY_ENVIRONMENT_THREAD_STATE } from "./threadState.ts";
+import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./threadState.ts";
 
 export function createEnvironmentThreadStateAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentThreads.EnvironmentThreads | R, E>,
 ) {
+  const pendingPrefetchByRegistry = new WeakMap<
+    AtomRegistry.AtomRegistry,
+    {
+      refs: ReadonlyArray<ScopedThreadRef>;
+      unsubscribe: () => void;
+    }
+  >();
+
   const family = Atom.family((key: string) => {
     const ref = parseThreadKey(key);
-    return runtime
+    const streamAtom = runtime
       .atom(
         Stream.unwrap(
           Effect.map(EnvironmentThreads.EnvironmentThreads, (threads) => threads.changes(ref)),
         ),
-        { initialValue: EMPTY_ENVIRONMENT_THREAD_STATE },
       )
-      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-state:${key}`));
+      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-state-stream:${key}`));
+
+    return Atom.make(
+      (get): AsyncResult.AsyncResult<EnvironmentThreadState, E | Cause.NoSuchElementError> => {
+        const result = get(streamAtom);
+        if (!AsyncResult.isInitial(result)) {
+          return result;
+        }
+        const runtimeResult = get(runtime);
+        const warm = AsyncResult.isSuccess(runtimeResult)
+          ? Context.get(runtimeResult.value, EnvironmentThreads.EnvironmentThreads).peekWarmState(
+              ref,
+            )
+          : undefined;
+        return AsyncResult.success(warm ?? EMPTY_ENVIRONMENT_THREAD_STATE, { waiting: true });
+      },
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-state:${key}`));
   });
+
+  const peekWarmState = (
+    registry: AtomRegistry.AtomRegistry,
+    ref: ScopedThreadRef,
+  ): EnvironmentThreadState | undefined => {
+    const runtimeResult = registry.get(runtime);
+    if (!AsyncResult.isSuccess(runtimeResult)) return undefined;
+    return Context.get(runtimeResult.value, EnvironmentThreads.EnvironmentThreads).peekWarmState(
+      ref,
+    );
+  };
+
+  const setPrefetchedThreads = (
+    registry: AtomRegistry.AtomRegistry,
+    refs: ReadonlyArray<ScopedThreadRef>,
+  ): void => {
+    const runtimeResult = registry.get(runtime);
+    if (AsyncResult.isSuccess(runtimeResult)) {
+      const pending = pendingPrefetchByRegistry.get(registry);
+      if (pending !== undefined) {
+        pending.unsubscribe();
+        pendingPrefetchByRegistry.delete(registry);
+      }
+      Effect.runForkWith(runtimeResult.value)(
+        Context.get(
+          runtimeResult.value,
+          EnvironmentThreads.EnvironmentThreads,
+        ).setPrefetchedThreads(refs),
+      );
+      return;
+    }
+    const existing = pendingPrefetchByRegistry.get(registry);
+    if (existing !== undefined) {
+      existing.refs = refs;
+      return;
+    }
+    const entry: { refs: ReadonlyArray<ScopedThreadRef>; unsubscribe: () => void } = {
+      refs,
+      unsubscribe: () => {},
+    };
+    pendingPrefetchByRegistry.set(registry, entry);
+    entry.unsubscribe = registry.subscribe(runtime, (next) => {
+      if (!AsyncResult.isSuccess(next)) return;
+      entry.unsubscribe();
+      if (pendingPrefetchByRegistry.get(registry) === entry) {
+        pendingPrefetchByRegistry.delete(registry);
+      }
+      Effect.runForkWith(next.value)(
+        Context.get(next.value, EnvironmentThreads.EnvironmentThreads).setPrefetchedThreads(
+          entry.refs,
+        ),
+      );
+    });
+  };
 
   return {
     stateAtom: (environmentId: EnvironmentIdType, threadId: ThreadIdType) =>
       family(threadKey({ environmentId, threadId })),
+    peekWarmState,
+    setPrefetchedThreads,
   };
 }
 

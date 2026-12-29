@@ -1,10 +1,16 @@
+import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import {
+  createMailboxThreadPrefetcher,
+  isEnvironmentReadyForMailboxPrefetch,
+  mailboxPrefetchTargetsEqual,
   selectMailboxPrefetchTargets,
+  type MailboxPrefetchOutcome,
   type MailboxPrefetchTarget,
 } from "@t3tools/client-runtime/state/mailbox-prefetch";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
+  resolveActiveThreadView,
   resolveEffectiveGroupMode,
   resolveEffectivePinMode,
   resolveNextMailboxThread,
@@ -13,16 +19,29 @@ import {
   threadViewProjectKeysSet,
   threadViewUnpinnedKeysSet,
 } from "@t3tools/client-runtime/state/thread-list";
+import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
+import {
+  EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
+  createWorkspaceProfileQueryHelpers,
+  type EnvironmentWorkspaceThreadStates,
+} from "@t3tools/client-runtime/state/workspace-profiles";
 import {
   DEFAULT_THREAD_VIEW_ID,
   EnvironmentId,
   ProjectId,
+  getConcreteWorkspaceProfiles,
+  normalizeWorkspaceProfiles,
   type MailboxQueueDeferral,
   type ScopedThreadRef,
+  type ServerConfig,
+  type T3WorkspaceProfile,
+  type T3WorkspaceProfileId,
   type ThreadView,
 } from "@t3tools/contracts";
+import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import { scopedThreadKey } from "../../lib/scopedEntities";
+import { parseActiveThreadPath } from "../keyboard/hardwareKeyboardCommands";
 import { buildThreadListItems } from "./threadList";
 
 export function resolveThreadViewProjectRefs(view: ThreadView): ReadonlyArray<{
@@ -150,5 +169,245 @@ export function planMobileMailboxAdvanceTarget(
       return true;
     }
     return false;
+  };
+}
+
+export interface MobileMailboxListScope {
+  readonly environmentId: EnvironmentId | null;
+  readonly fallbackProjectRefs: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+  }> | null;
+}
+
+const EMPTY_PREFETCH_TARGETS: ReadonlyArray<MailboxPrefetchTarget> = [];
+const EMPTY_ENVIRONMENT_IDS: ReadonlySet<EnvironmentId> = new Set();
+
+interface MobileMailboxPrefetchState {
+  readonly targets: ReadonlyArray<MailboxPrefetchTarget>;
+  readonly readyEnvironmentIds: ReadonlySet<EnvironmentId>;
+}
+
+const EMPTY_PREFETCH_STATE: MobileMailboxPrefetchState = {
+  targets: EMPTY_PREFETCH_TARGETS,
+  readyEnvironmentIds: EMPTY_ENVIRONMENT_IDS,
+};
+
+function sameEnvironmentIdSets(
+  left: ReadonlySet<EnvironmentId>,
+  right: ReadonlySet<EnvironmentId>,
+): boolean {
+  if (left === right) return true;
+  if (left.size !== right.size) return false;
+  for (const id of left) {
+    if (!right.has(id)) return false;
+  }
+  return true;
+}
+
+function sameMobileMailboxPrefetchState(
+  left: MobileMailboxPrefetchState,
+  right: MobileMailboxPrefetchState,
+): boolean {
+  return (
+    mailboxPrefetchTargetsEqual(left.targets, right.targets) &&
+    sameEnvironmentIdSets(left.readyEnvironmentIds, right.readyEnvironmentIds)
+  );
+}
+
+export function resolveActiveMobileThreadKeyFromPathname(pathname: string): string | null {
+  const activeThread = parseActiveThreadPath(pathname);
+  return activeThread === null
+    ? null
+    : scopedThreadKey(activeThread.environmentId, activeThread.threadId);
+}
+
+interface MobileMailboxPrefetchRuntimeDeps {
+  readonly registry: AtomRegistry.AtomRegistry;
+  readonly preferencesAtom: Atom.Atom<
+    AsyncResult.AsyncResult<{ readonly activeThreadViewId?: string | null | undefined }, unknown>
+  >;
+  readonly effectiveThreadViewsAtom: Atom.Atom<{
+    readonly threadViews: ReadonlyArray<ThreadView>;
+    readonly mailboxQueueDeferrals: ReadonlyArray<MailboxQueueDeferral>;
+  }>;
+  readonly liveNavigationThreadShellsAtom: Atom.Atom<ReadonlyArray<EnvironmentThreadShell>>;
+  readonly quietThreadShellsAtom: Atom.Atom<ReadonlyArray<EnvironmentThreadShell>>;
+  readonly threadShellAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadShell | null>;
+  readonly syncedWorkspacesAtom: Atom.Atom<{
+    readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
+    readonly defaultWorkspaceId: T3WorkspaceProfileId;
+    readonly activeWorkspace: T3WorkspaceProfile;
+  }>;
+  readonly serverConfigsAtom: Atom.Atom<ReadonlyMap<EnvironmentId, ServerConfig>>;
+  readonly workspaceStatesByEnvironmentAtom: Atom.Atom<
+    ReadonlyMap<EnvironmentId, EnvironmentWorkspaceThreadStates>
+  >;
+  readonly connectedEnvironmentIdsAtom: Atom.Atom<ReadonlyArray<EnvironmentId>>;
+  readonly queuedThreadKeysAtom: Atom.Atom<ReadonlySet<string>>;
+  readonly activeThreadKeyAtom: Atom.Atom<string | null>;
+  readonly listScopeAtom: Atom.Atom<MobileMailboxListScope>;
+  readonly inboxReturnsVersionAtom: Atom.Atom<number>;
+  readonly inboxReturnAt: (thread: EnvironmentThreadShell) => number | undefined;
+  readonly subscribeInboxReturns: (listener: () => void) => () => void;
+  readonly bumpInboxReturnsVersion: () => void;
+  readonly isTargetWarm: (target: MailboxPrefetchTarget) => boolean;
+  readonly setPrefetchedThreads: (refs: ReadonlyArray<ScopedThreadRef>) => void;
+  readonly prefetchTarget: (target: MailboxPrefetchTarget) => Promise<MailboxPrefetchOutcome>;
+}
+
+export function createMobileMailboxPrefetchInstaller(deps: MobileMailboxPrefetchRuntimeDeps) {
+  const stateAtom = Atom.make((get): MobileMailboxPrefetchState => {
+    const preferencesResult = get(deps.preferencesAtom);
+    const preferences = AsyncResult.isSuccess(preferencesResult) ? preferencesResult.value : {};
+    const effective = get(deps.effectiveThreadViewsAtom);
+    const activeView = resolveActiveThreadView(
+      effective.threadViews,
+      preferences.activeThreadViewId,
+    );
+    if (activeView.mode !== "mailbox") {
+      return EMPTY_PREFETCH_STATE;
+    }
+
+    get(deps.inboxReturnsVersionAtom);
+    const liveRawThreads = get(deps.liveNavigationThreadShellsAtom);
+    if (liveRawThreads.length === 0) {
+      return EMPTY_PREFETCH_STATE;
+    }
+
+    const syncedWorkspaces = get(deps.syncedWorkspacesAtom);
+    const hasMultipleWorkspaces =
+      getConcreteWorkspaceProfiles(syncedWorkspaces.workspaces).length > 1;
+    const serverConfigs = get(deps.serverConfigsAtom);
+    const statesByEnvironment = get(deps.workspaceStatesByEnvironmentAtom);
+    const connectedIds = get(deps.connectedEnvironmentIdsAtom);
+    const readyEnvironmentIds = new Set<EnvironmentId>();
+    for (const environmentId of connectedIds) {
+      if (
+        isEnvironmentReadyForMailboxPrefetch({
+          isConnected: true,
+          hasMultipleWorkspaces,
+          workspaceStatesLoaded: statesByEnvironment.get(environmentId)?.loaded === true,
+        })
+      ) {
+        readyEnvironmentIds.add(environmentId);
+      }
+    }
+
+    const workspaceHelpers = createWorkspaceProfileQueryHelpers({
+      workspaces: syncedWorkspaces.workspaces,
+      statesByEnvironment,
+      lookupThreadShell: (ref) =>
+        ref.environmentId === undefined
+          ? null
+          : get(
+              deps.threadShellAtom({
+                environmentId: ref.environmentId,
+                threadId: ref.threadId,
+              }),
+            ),
+      resolveEnvContext: (environmentId) => {
+        const envSettings = serverConfigs.get(environmentId)?.settings;
+        const normalizedEnv = normalizeWorkspaceProfiles(
+          syncedWorkspaces.workspaces.length > 0
+            ? syncedWorkspaces.workspaces
+            : envSettings?.workspaces,
+          envSettings?.defaultWorkspaceId ?? syncedWorkspaces.defaultWorkspaceId,
+        );
+        return {
+          workspaces: normalizedEnv.workspaces,
+          defaultWorkspaceId: normalizedEnv.defaultWorkspaceId,
+          activeWorkspace: syncedWorkspaces.activeWorkspace,
+          statesForEnv:
+            statesByEnvironment.get(environmentId) ?? EMPTY_ENVIRONMENT_WORKSPACE_THREAD_STATES,
+        };
+      },
+    });
+
+    const otherWorkspaceThreadKeys = new Set<string>();
+    const sentFromThreadKeys = new Set<string>();
+    for (const thread of liveRawThreads) {
+      const key = scopedThreadKey(thread.environmentId, thread.id);
+      if (workspaceHelpers.isThreadInOtherWorkspaces(thread)) {
+        otherWorkspaceThreadKeys.add(key);
+      } else if (workspaceHelpers.getRowSentFromLabel(thread) !== null) {
+        sentFromThreadKeys.add(key);
+      }
+    }
+    const liveThreads = liveRawThreads.map(workspaceHelpers.projectThreadForActiveWorkspace);
+
+    const rawActiveThreadKey = get(deps.activeThreadKeyAtom);
+    let currentThreadKey = rawActiveThreadKey;
+    if (rawActiveThreadKey !== null) {
+      const isListed = liveRawThreads.some(
+        (thread) => scopedThreadKey(thread.environmentId, thread.id) === rawActiveThreadKey,
+      );
+      if (!isListed) {
+        const parsed = parseScopedThreadKey(rawActiveThreadKey);
+        if (parsed !== null) {
+          const rowRef = resolveListedAncestorThreadRef(parsed, get(deps.quietThreadShellsAtom));
+          currentThreadKey = scopedThreadKey(rowRef.environmentId, rowRef.threadId);
+        }
+      }
+    }
+
+    const listScope = get(deps.listScopeAtom);
+    const viewProjectRefs = resolveThreadViewProjectRefs(activeView);
+    const queuedThreadKeys = get(deps.queuedThreadKeysAtom);
+
+    const targets = selectMobileMailboxPrefetchTargets({
+      activeView,
+      mailboxQueueDeferrals: effective.mailboxQueueDeferrals,
+      threads: liveThreads,
+      environmentId: listScope.environmentId,
+      projectRefs: viewProjectRefs ?? listScope.fallbackProjectRefs,
+      now: new Date().toISOString(),
+      otherWorkspaceThreadKeys,
+      sentFromThreadKeys,
+      queuedThreadKeys,
+      inboxReturnAt: deps.inboxReturnAt,
+      currentThreadKey,
+    });
+
+    return { targets, readyEnvironmentIds };
+  }).pipe(
+    Atom.withEquality(sameMobileMailboxPrefetchState),
+    Atom.withLabel("mobile:mailbox-prefetch:state"),
+  );
+
+  return (): (() => void) => {
+    let readyIds: ReadonlySet<EnvironmentId> = EMPTY_ENVIRONMENT_IDS;
+
+    const prefetcher = createMailboxThreadPrefetcher({
+      isEnvironmentReady: (environmentId) => readyIds.has(environmentId),
+      isTargetWarm: deps.isTargetWarm,
+      onTargetsChange: (targets) => {
+        deps.setPrefetchedThreads(targets.map((target) => target.ref));
+      },
+      prefetch: deps.prefetchTarget,
+    });
+
+    const unsubInboxReturns = deps.subscribeInboxReturns(deps.bumpInboxReturnsVersion);
+
+    const unsubState = deps.registry.subscribe(
+      stateAtom,
+      (next) => {
+        const previousReady = readyIds;
+        readyIds = next.readyEnvironmentIds;
+        prefetcher.update(next.targets);
+        for (const environmentId of next.readyEnvironmentIds) {
+          if (!previousReady.has(environmentId)) {
+            prefetcher.invalidateEnvironment(environmentId);
+          }
+        }
+      },
+      { immediate: true },
+    );
+
+    return () => {
+      unsubState();
+      unsubInboxReturns();
+      prefetcher.dispose();
+    };
   };
 }

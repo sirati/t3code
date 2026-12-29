@@ -44,6 +44,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-inbox";
 import {
   createMailboxThreadPrefetcher,
+  isEnvironmentReadyForMailboxPrefetch,
   mailboxPrefetchOutcomeFromSaveResult,
   selectMailboxPrefetchTargets,
   type MailboxThreadPrefetcher,
@@ -230,7 +231,11 @@ import {
 import { environmentPresentations } from "../state/presentation";
 import { primaryServerKeybindingsAtom, urgentThreadsAtom } from "../state/server";
 import { environmentProjects, projectIconFallbacksByKeyAtom } from "../state/projects";
-import { threadEnvironment } from "../state/threads";
+import {
+  isEnvironmentThreadWarm,
+  setPrefetchedEnvironmentThreads,
+  threadEnvironment,
+} from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { useThreadSearch } from "../state/queries";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -1286,6 +1291,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
   const {
     activeWorkspace: activeWorkspaceProfile,
+    hasMultipleWorkspaces,
+    statesByEnvironment: workspaceStatesByEnvironment,
     isThreadInOtherWorkspaces,
     projectThreadForActiveWorkspace,
     getSentFromLabel,
@@ -2387,16 +2394,36 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         currentThreadKey: routeRowThreadKey,
       })
     : [];
+  const readyMailboxEnvironmentIds = new Set<EnvironmentId>();
+  if (isMailboxViewMode) {
+    for (const environmentId of connectedEnvironmentIds) {
+      if (
+        isEnvironmentReadyForMailboxPrefetch({
+          isConnected: true,
+          hasMultipleWorkspaces,
+          workspaceStatesLoaded: workspaceStatesByEnvironment.get(environmentId)?.loaded === true,
+        })
+      ) {
+        readyMailboxEnvironmentIds.add(environmentId);
+      }
+    }
+  }
   const mailboxPrefetcherRef = useRef<MailboxThreadPrefetcher | null>(null);
-  const previousConnectedEnvironmentIdsRef = useRef<ReadonlySet<EnvironmentId>>(new Set());
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- manages the background mailbox snapshot prefetcher lifecycle and disposes retry timers on unmount
+  const readyMailboxEnvironmentIdsRef = useRef<ReadonlySet<EnvironmentId>>(new Set());
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- manages the background mailbox snapshot prefetcher lifecycle and disposes retry timers and memory holds on unmount
   useEffect(() => {
     const prefetcher = createMailboxThreadPrefetcher({
-      isEnvironmentReady: (environmentId) => isWebEnvironmentConnectedForMailbox(environmentId),
+      isEnvironmentReady: (environmentId) =>
+        readyMailboxEnvironmentIdsRef.current.has(environmentId) &&
+        isWebEnvironmentConnectedForMailbox(environmentId),
+      isTargetWarm: (target) => isEnvironmentThreadWarm(target.ref),
+      onTargetsChange: (targets) => {
+        setPrefetchedEnvironmentThreads(targets.map((target) => target.ref));
+      },
       prefetch: async (target) => {
         const result = await runAtomCommand(
           appAtomRegistry,
-          threadEnvironment.saveLatestPage,
+          threadEnvironment.prefetchLatestPage,
           { environmentId: target.ref.environmentId, input: { threadId: target.ref.threadId } },
           { reportFailure: false },
         );
@@ -2409,25 +2436,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     mailboxPrefetcherRef.current = prefetcher;
     return () => {
       mailboxPrefetcherRef.current = null;
-      previousConnectedEnvironmentIdsRef.current = new Set();
+      readyMailboxEnvironmentIdsRef.current = new Set();
       prefetcher.dispose();
     };
   }, []);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retries skipped or backed-off mailbox prefetches when an environment connects or reconnects
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- updates ordered top-3 mailbox targets before invalidating newly ready environments
   useEffect(() => {
-    const nextConnected = new Set(connectedEnvironmentIds);
-    const previousConnected = previousConnectedEnvironmentIdsRef.current;
-    previousConnectedEnvironmentIdsRef.current = nextConnected;
-    for (const environmentId of nextConnected) {
-      if (!previousConnected.has(environmentId)) {
-        mailboxPrefetcherRef.current?.invalidateEnvironment(environmentId);
+    const prefetcher = mailboxPrefetcherRef.current;
+    if (prefetcher === null) return;
+    const previousReady = readyMailboxEnvironmentIdsRef.current;
+    readyMailboxEnvironmentIdsRef.current = readyMailboxEnvironmentIds;
+    prefetcher.update(mailboxPrefetchTargets);
+    for (const environmentId of readyMailboxEnvironmentIds) {
+      if (!previousReady.has(environmentId)) {
+        prefetcher.invalidateEnvironment(environmentId);
       }
     }
-  }, [connectedEnvironmentIds]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- feeds the latest ordered top-3 mailbox targets into the background prefetcher
-  useEffect(() => {
-    mailboxPrefetcherRef.current?.update(mailboxPrefetchTargets);
-  }, [mailboxPrefetchTargets]);
+  }, [mailboxPrefetchTargets, readyMailboxEnvironmentIds]);
   const planParkNavigation = (
     threadRef: ScopedThreadRef,
     coParkingKeys?: ReadonlySet<string>,

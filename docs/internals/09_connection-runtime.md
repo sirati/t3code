@@ -79,14 +79,15 @@ active connections stay manageable without extending the credential's lifetime.
   not advance the cursor past applied data, and an old scope must not overwrite a newer scope's
   cache.
 - Loading a thread nobody is reading must not subscribe to it. The server counts each thread
-  subscriber as a viewer and keeps that thread's provider session loaded for it, so a background
-  load fetches the bounded snapshot over HTTP
-  ([`saveLatestPage`](../../packages/client-runtime/src/state/environmentThreads.ts)).
-- A background load writes the saved copy and nothing else. It never installs its page in memory
-  and skips a thread that has a reader or a resume snapshot: that state, not the saved copy, seeds
-  the next open, and a reader saves it without a sequence check when it leaves, so a page the
-  store refused could be written over a newer copy. The store replaces only an absent or older
-  copy, checked at the write, because another tab can save in between.
+  subscriber as a viewer and keeps that thread's provider session loaded for it, so background
+  loads fetch the bounded snapshot over HTTP
+  ([`saveLatestPage` / `prefetchLatestPage`](../../packages/client-runtime/src/state/environmentThreads.ts)).
+- Background loads skip only threads with an active mounted reader. Idle unmounted resume entries
+  are refreshed in place without regressing sequence. Mailbox prefetch (`prefetchLatestPage`)
+  immediately seeds the in-memory resume cache under a bounded window hold so opening paints on
+  Frame 0, then persists to disk asynchronously via `saveThreadIfNewer`. The store replaces only an
+  absent or older copy checked at the write (and evicts an older copy if the newer snapshot
+  exceeds the disk size cap), because another tab can save in between.
 - Attachment bytes travel on their own HTTP request, so a running upload must outlive a lost socket:
   on a link that drops often, an upload that starts over each time never finishes. Only its start
   needs the connection.

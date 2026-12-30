@@ -3607,6 +3607,18 @@
   "ca61934875e62c42": "Iniciando",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " em ", ["elapsed"]],
+  "88afe7e1069e9b90": "Erro do provedor, tentando novamente agora...",
+  "204992c6f8a96022": [
+    "Erro do provedor, tentando novamente em ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " segundo"],
+        "other": [["seconds"], " segundos"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagente",
   "31dc3f2217048e35": [
     [
@@ -11255,6 +11267,8 @@
       }
     }
   ],
+  "cf7fcb40e40ef0ec": "Não foi possível tentar novamente agora",
+  "677d171f223f5d65": "Não foi possível cancelar a nova tentativa automática",
   "08e4f118ba567126": "Aguardando nova tentativa",
   "46119b67f9a0235a": ["Retoma ", ["time"]],
   "d476966d0432c477": ["Renovado ", ["time"]],
@@ -24188,5 +24202,7 @@
   "c92bbabf1eecd3d7": "Solicitações de entrada no T3 Connect",
   "af82430ae1f4707a": "Mostrar uma notificação quando uma máquina solicitar acesso. Dispensar a notificação ou rejeitar a solicitação silencia novas notificações por 24 horas.",
   "01a419e11bbdf6df": "Adicionar máquina",
-  "db97f5806fa2df30": "Nome informado"
+  "db97f5806fa2df30": "Nome informado",
+  "914b5dcf2dba8acf": "Waiting for provider availability",
+  "6dd3f03aa4b535a7": "Resume when available"
 }

@@ -4273,6 +4273,20 @@
   "ca61934875e62c42": "Uruchamianie",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " za ", ["elapsed"]],
+  "88afe7e1069e9b90": "Błąd dostawcy, ponawianie teraz...",
+  "204992c6f8a96022": [
+    "Błąd dostawcy, ponowna próba za ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " sekundę"],
+        "few": [["seconds"], " sekundy"],
+        "many": [["seconds"], " sekund"],
+        "other": [["seconds"], " sekundy"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagent",
   "31dc3f2217048e35": [
     [
@@ -12249,6 +12263,8 @@
       }
     }
   ],
+  "cf7fcb40e40ef0ec": "Nie udało się ponowić teraz",
+  "677d171f223f5d65": "Nie udało się anulować automatycznego ponawiania",
   "08e4f118ba567126": "Oczekiwanie na ponowną próbę",
   "46119b67f9a0235a": ["Wznawia się ", ["time"]],
   "d476966d0432c477": ["Reset ", ["time"]],
@@ -25886,5 +25902,7 @@
   "c92bbabf1eecd3d7": "Prośby o dołączenie do T3 Connect",
   "af82430ae1f4707a": "Wyświetl powiadomienie, gdy maszyna poprosi o dołączenie. Zamknięcie powiadomienia lub odrzucenie prośby wycisza nowe powiadomienia na 24 godziny.",
   "01a419e11bbdf6df": "Dodaj maszynę",
-  "db97f5806fa2df30": "Zgłoszona nazwa"
+  "db97f5806fa2df30": "Zgłoszona nazwa",
+  "914b5dcf2dba8acf": "Waiting for provider availability",
+  "6dd3f03aa4b535a7": "Resume when available"
 }

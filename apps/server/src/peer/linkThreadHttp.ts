@@ -20,6 +20,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { eventStreamResponse } from "../eventStreamResponse.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as ProxyLimitRecoveryWire from "../orchestration-v2/ProxyLimitRecoveryWire.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { subscribeOrchestrationV2Thread } from "../ws.ts";
@@ -99,9 +100,15 @@ const streamRoute = HttpRouter.add(
     const admitted = yield* admitLink;
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
     const ifSnapshotMatches = admitted.params.get("ifSnapshotMatches");
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const wireCapabilities = ProxyLimitRecoveryWire.readWireCapabilities(
+      request.url,
+      request.headers,
+    );
     const items = yield* subscribeOrchestrationV2Thread({
       threadId: admitted.threadId,
       acceptBoundedSnapshot: true,
+      providerErrorRecovery: wireCapabilities.providerErrorRecovery,
       ...(admitted.params.get("compactTurnItems") === "1" ? { acceptCompactTurnItems: true } : {}),
       ...(admitted.params.get("dedupeBodies") === "1" ? { acceptDedupedBodies: true } : {}),
       ...(admitted.params.get("compactIds") === "1" ? { acceptCompactIds: true } : {}),
@@ -119,9 +126,17 @@ const streamRoute = HttpRouter.add(
           Stream.interruptWhen(admitted.revoked),
         ),
         (item) => {
-          if (!ifSnapshotMatches || item.kind !== "snapshot") return encodeStreamItem(item);
+          const encoded =
+            wireCapabilities.proxyLimitRecovery && wireCapabilities.providerErrorRecovery
+              ? encodeStreamItem(item)
+              : encodeStreamItem(item).pipe(
+                  Effect.map((json) =>
+                    ProxyLimitRecoveryWire.projectWireJson(json, wireCapabilities),
+                  ),
+                );
+          if (!ifSnapshotMatches || item.kind !== "snapshot") return encoded;
           // Compare after the owner's normal projection, compaction and delta seeding.
-          return encodeStreamItem(item).pipe(
+          return encoded.pipe(
             Effect.filterOrElse(
               (json) => linkedSnapshotHash(json) !== ifSnapshotMatches,
               () => encodeStreamItem({ kind: "synchronized" }),

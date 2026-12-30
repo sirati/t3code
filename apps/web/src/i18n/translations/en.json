@@ -3520,6 +3520,18 @@
   "ca61934875e62c42": "Starting",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " in ", ["elapsed"]],
+  "88afe7e1069e9b90": "Provider error, retrying now...",
+  "204992c6f8a96022": [
+    "Provider error, retrying in ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " second"],
+        "other": [["seconds"], " seconds"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagent",
   "31dc3f2217048e35": [
     [
@@ -11054,6 +11066,8 @@
       }
     }
   ],
+  "cf7fcb40e40ef0ec": "Could not retry now",
+  "677d171f223f5d65": "Could not cancel automatic retry",
   "08e4f118ba567126": "Waiting to retry",
   "46119b67f9a0235a": ["Resumes ", ["time"]],
   "d476966d0432c477": ["Reset ", ["time"]],
@@ -23873,5 +23887,7 @@
   "c92bbabf1eecd3d7": "T3 Connect join requests",
   "af82430ae1f4707a": "Show a notification when a machine asks to join. Dismissing or rejecting a request silences new notifications for 24 hours.",
   "01a419e11bbdf6df": "Add machine",
-  "db97f5806fa2df30": "Reported name"
+  "db97f5806fa2df30": "Reported name",
+  "914b5dcf2dba8acf": "Waiting for provider availability",
+  "6dd3f03aa4b535a7": "Resume when available"
 }

@@ -266,6 +266,12 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   | "limitRecovery"
   | "snoozedUntil"
 > & {
+  readonly proxyRecoveryId?: string | null | undefined;
+  /** Where the failed turn ran, so a lost proxy ticket can fall back to account cooldowns. */
+  readonly providerInstanceId?: string | undefined;
+  readonly model?: string | undefined;
+  readonly modelOptions?: OrchestrationV2AppThread["modelSelection"]["options"] | undefined;
+  readonly sessionId?: string | undefined;
   /** Set when the latest run is a continuation the provider refused with no later reset. */
   readonly refusedContinuationOfRunId?: RunId;
 };
@@ -1003,6 +1009,7 @@ export interface ProjectionStoreV2Shape {
     readonly threadId?: ThreadId;
     readonly includePendingResumes?: boolean;
     readonly activeLimitsOnly?: boolean;
+    readonly proxySourcesConfigured?: boolean;
     readonly now: DateTime.Utc;
     readonly autoResume: boolean;
     readonly snooze: boolean;
@@ -1011,6 +1018,10 @@ export interface ProjectionStoreV2Shape {
   readonly getLimitRecoveryWakeAt: (
     now: DateTime.Utc,
   ) => Effect.Effect<number | null, ProjectionStoreV2Error>;
+  readonly getArmedProviderErrorRecoveryThreads: () => Effect.Effect<
+    ReadonlyArray<OrchestrationV2AppThread>,
+    ProjectionStoreV2Error
+  >;
   readonly getSettlementCandidates: (
     threadId?: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ProjectionSettlementCandidate>, ProjectionStoreV2Error>;
@@ -2791,6 +2802,7 @@ type ShellThreadState = {
   readonly lastErrorClass: OrchestrationV2ThreadShell["lastErrorClass"];
   readonly lastErrorCode: OrchestrationV2ThreadShell["lastErrorCode"];
   readonly usageLimitResetAt: OrchestrationV2ThreadShell["usageLimitResetAt"];
+  readonly proxyRecoveryId: OrchestrationV2ThreadShell["proxyRecoveryId"];
   readonly pendingRuntimeRequest: OrchestrationV2PendingRuntimeRequestSummary | null;
   readonly latestUserMessageAt: DateTime.Utc | null;
   readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
@@ -2889,6 +2901,7 @@ function shellFromState(input: {
     lastErrorClass: input.state.lastErrorClass,
     lastErrorCode: input.state.lastErrorCode,
     usageLimitResetAt: input.state.usageLimitResetAt,
+    proxyRecoveryId: input.state.proxyRecoveryId,
     pendingRuntimeRequest: input.state.pendingRuntimeRequest,
     pendingGuestMessageCount: pendingGuestMessageCount(input.state.thread.guestShare),
     latestVisibleMessage: null,
@@ -7185,10 +7198,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           readonly continuation_of_run_id: string | null;
           readonly refusals: number;
           readonly run_model: string;
+          readonly native_session_id: string | null;
           readonly last_error: string | null;
         }>`
           SELECT t.payload_json, r.run_id, r.completed_at, r.requested_at,
             json_extract(r.payload_json, '$.modelSelection.model') AS run_model,
+            (
+              SELECT json_extract(pt.payload_json, '$.nativeThreadRef.nativeId')
+              FROM orchestration_v2_projection_provider_threads pt
+              WHERE pt.provider_thread_id = COALESCE(
+                r.provider_thread_id,
+                json_extract(t.payload_json, '$.activeProviderThreadId')
+              )
+              LIMIT 1
+            ) AS native_session_id,
             item.payload_json AS failure_payload_json,
             json_extract(r.payload_json, '$.usageLimitContinuationOfRunId') AS continuation_of_run_id,
             CASE WHEN ${refusedContinuation}
@@ -7253,19 +7276,36 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ? sql`(julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)})
                   OR (json_extract(item.payload_json, '$.failure.resetAt') IS NULL
                       AND julianday(r.completed_at) > julianday(${DateTime.formatIso(options.now)}, '-7 days')))`
-                : sql`(${laterReset} OR (${refusedContinuation} AND c3.run_id IS NULL))
+                : sql`(
+              ${laterReset}
+              OR json_extract(item.payload_json, '$.failure.proxyRecoveryId') IS NOT NULL
+              OR (${refusedContinuation} AND c3.run_id IS NULL)
+              OR (
+                json_extract(t.payload_json, '$.limitRecovery.runId') IS r.run_id
+                AND json_extract(t.payload_json, '$.limitRecovery.source') = 'cliproxy'
+              )
+              OR (
+                ${booleanInt(options.proxySourcesConfigured === true)}
+                AND json_extract(item.payload_json, '$.failure.resetAt') IS NULL
+                AND julianday(COALESCE(r.completed_at, r.requested_at)) >= julianday(${DateTime.formatIso(options.now)}, '-1 day')
+              )
+            )
             AND t.archived_at IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
             AND (
               (
                 json_extract(t.payload_json, '$.limitRecovery.runId') IS r.run_id
                 AND (
-                  json_extract(t.payload_json, '$.limitRecovery.resetAt') IS json_extract(item.payload_json, '$.failure.resetAt')
-                  OR NOT ${laterReset}
+                  json_extract(t.payload_json, '$.limitRecovery.source') = 'cliproxy'
+                  OR json_extract(t.payload_json, '$.limitRecovery.resetAt') IS json_extract(item.payload_json, '$.failure.resetAt')
+                  OR (NOT ${laterReset} AND json_extract(item.payload_json, '$.failure.proxyRecoveryId') IS NULL)
                 )
+                AND json_extract(t.payload_json, '$.limitRecovery.proxyRecoveryId') IS json_extract(item.payload_json, '$.failure.proxyRecoveryId')
                 AND json_extract(t.payload_json, '$.limitRecovery.autoResume') = 1
                 AND (
                   ${booleanInt(options.includePendingResumes === true)}
+                  OR ${booleanInt(options.proxySourcesConfigured === true)}
+                  OR json_extract(item.payload_json, '$.failure.proxyRecoveryId') IS NOT NULL
                   OR (
                     julianday(json_extract(t.payload_json, '$.limitRecovery.resetAt')) <= julianday(${DateTime.formatIso(options.now)})
                     AND (
@@ -7278,9 +7318,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               OR (
                 (
                   json_extract(t.payload_json, '$.limitRecovery.runId') IS NOT r.run_id
+                  OR json_extract(t.payload_json, '$.limitRecovery.proxyRecoveryId') IS NOT json_extract(item.payload_json, '$.failure.proxyRecoveryId')
                   OR (
-                    json_extract(t.payload_json, '$.limitRecovery.resetAt') IS NOT json_extract(item.payload_json, '$.failure.resetAt')
-                    AND ${laterReset}
+                    json_extract(t.payload_json, '$.limitRecovery.source') IS NOT 'cliproxy'
+                    AND json_extract(t.payload_json, '$.limitRecovery.resetAt') IS NOT json_extract(item.payload_json, '$.failure.resetAt')
+                    AND (${laterReset} OR json_extract(item.payload_json, '$.failure.proxyRecoveryId') IS NOT NULL)
                   )
                 )
                 AND (
@@ -7322,11 +7364,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             row.last_error,
           );
           if (summary.lastErrorClass !== "usage_limit") continue;
+          const proxyRecoveryId =
+            item.type === "error" && item.failure.proxyRecoveryId
+              ? item.failure.proxyRecoveryId
+              : undefined;
           const refusedSource =
-            !options.activeLimitsOnly && row.refusals > 0 ? row.continuation_of_run_id : null;
+            !options.activeLimitsOnly && proxyRecoveryId === undefined && row.refusals > 0
+              ? row.continuation_of_run_id
+              : null;
           candidates.push({
             id: thread.id,
-            providerInstanceId: thread.providerInstanceId,
             status: "failed",
             lastErrorClass: summary.lastErrorClass,
             usageLimitResetAt:
@@ -7336,6 +7383,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     row.refusals,
                   )
                 : summary.usageLimitResetAt,
+            ...(proxyRecoveryId ? { proxyRecoveryId } : {}),
             ...(refusedSource === null
               ? {}
               : { refusedContinuationOfRunId: RunId.make(refusedSource) }),
@@ -7352,6 +7400,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             pendingRuntimeRequest: null,
             limitRecovery: thread.limitRecovery ?? null,
             snoozedUntil: thread.snoozedUntil ?? null,
+            providerInstanceId: thread.providerInstanceId,
+            model: thread.modelSelection.model,
+            ...(thread.modelSelection.options !== undefined
+              ? { modelOptions: thread.modelSelection.options }
+              : {}),
+            ...(row.native_session_id ? { sessionId: row.native_session_id } : {}),
           });
         }
         return candidates;
@@ -7378,12 +7432,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             FROM orchestration_v2_projection_threads
             WHERE deleted_at IS NULL
               AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.autoResume') END = 1
+              AND COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.source') END, '') <> 'provider_error'
           )
         `;
         const wakes = [rows[0]?.reset_ms, rows[0]?.snooze_ms].filter(
           (value): value is number => value != null,
         );
         return wakes.length === 0 ? null : Math.round(Math.min(...wakes));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    const getArmedProviderErrorRecoveryThreads = Effect.fn(
+      "ProjectionStore.getArmedProviderErrorRecoveryThreads",
+    )(
+      function* () {
+        const rows = yield* sql<PayloadRow>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_threads
+          WHERE deleted_at IS NULL
+            AND archived_at IS NULL
+            AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.autoResume') END = 1
+            AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.source') END = 'provider_error'
+          ORDER BY thread_id
+        `;
+        return yield* Effect.forEach(rows, (row) => decodeThreadPayload(row.payload_json));
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
@@ -14495,6 +14568,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getProviderControlContext: readOnReader(getProviderControlContext),
       getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
+      getArmedProviderErrorRecoveryThreads: readOnReader(getArmedProviderErrorRecoveryThreads),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),

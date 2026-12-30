@@ -3942,6 +3942,8 @@
   "9993eae2878cea04": "Compacting context",
   "c00fece8b9e39d92": "Loading earlier activity…",
   "98445e1881643eb7": "Load earlier activity",
+  "1b3f4fcbec06c407": "Could not retry now.",
+  "c4e7f26e0f83c86c": "Could not cancel automatic retry.",
   "f583165987358d39": "Waiting to retry.",
   "d78f456d2f703d4b": ["Resumes ", ["date"], "."],
   "d9bd02973d2041d5": ["Reset ", ["date"], "."],
@@ -8011,6 +8013,18 @@
   "ca61934875e62c42": "Starting",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " in ", ["elapsed"]],
+  "88afe7e1069e9b90": "Provider error, retrying now...",
+  "204992c6f8a96022": [
+    "Provider error, retrying in ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " second"],
+        "other": [["seconds"], " seconds"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagent",
   "9f2be60c5c4088af": "command",
   "3edf35ec15da6fc2": [
@@ -14689,5 +14703,7 @@
   "35191466396e93e0": ["+", ["percent"], "% now"],
   "eb1790e015a8b351": ["+", ["percent"], "% Resets momentarily"],
   "8e371011c030c973": ["+", ["percent"], "% in ", ["duration"]],
-  "69b9a667f6add019": ["Reference in ", ["source"]]
+  "69b9a667f6add019": ["Reference in ", ["source"]],
+  "0965c262072e3576": "Waiting for provider availability.",
+  "6dd3f03aa4b535a7": "Resume when available"
 }

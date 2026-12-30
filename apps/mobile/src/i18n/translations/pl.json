@@ -4129,6 +4129,8 @@
   "9993eae2878cea04": "Kompaktowanie kontekstu",
   "c00fece8b9e39d92": "Ładowanie wcześniejszej aktywności…",
   "98445e1881643eb7": "Wczytaj wcześniejszą aktywność",
+  "1b3f4fcbec06c407": "Nie udało się ponowić teraz.",
+  "c4e7f26e0f83c86c": "Nie udało się anulować automatycznego ponawiania.",
   "f583165987358d39": "Oczekiwanie na ponowną próbę.",
   "d78f456d2f703d4b": ["Wznawia ", ["date"], "."],
   "d9bd02973d2041d5": ["Resetuj ", ["date"], "."],
@@ -8906,6 +8908,20 @@
   "ca61934875e62c42": "Uruchamianie",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " w ", ["elapsed"]],
+  "88afe7e1069e9b90": "Błąd dostawcy, ponawianie teraz...",
+  "204992c6f8a96022": [
+    "Błąd dostawcy, ponowna próba za ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " sekundę"],
+        "few": [["seconds"], " sekundy"],
+        "many": [["seconds"], " sekund"],
+        "other": [["seconds"], " sekundy"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagent",
   "9f2be60c5c4088af": "polecenie",
   "3edf35ec15da6fc2": [
@@ -16048,5 +16064,7 @@
   "35191466396e93e0": ["+", ["percent"], "% teraz"],
   "eb1790e015a8b351": ["+", ["percent"], "% resetuje się za chwilę"],
   "8e371011c030c973": ["+", ["percent"], "% za ", ["duration"]],
-  "69b9a667f6add019": ["Odwołanie w ", ["source"]]
+  "69b9a667f6add019": ["Odwołanie w ", ["source"]],
+  "0965c262072e3576": "Waiting for provider availability.",
+  "6dd3f03aa4b535a7": "Resume when available"
 }

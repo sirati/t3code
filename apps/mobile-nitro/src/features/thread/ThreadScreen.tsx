@@ -12,7 +12,8 @@ import {
   threadHandoffClosesComposer,
 } from "@t3tools/client-runtime/state/peerLinks";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { resolveThreadSpawner } from "@t3tools/client-runtime/state/thread-spawner";
 import {
   finishThreadMessageJump,
   pendingThreadMessageJump,
@@ -65,7 +66,7 @@ import {
 } from "@t3tools/client-runtime/work-log/thread-feed";
 import { resolveUserMessageGrouping } from "@t3tools/client-runtime/user-message";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
-import type { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ThreadGuestMessage } from "@t3tools/contracts/guestShare";
 import { isProviderNativeSubagentThread } from "@t3tools/contracts/orchestrationV2";
@@ -77,6 +78,7 @@ import { videoMimeType } from "@t3tools/shared/video";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { msg, part, plural } from "gt-i18n";
 import {
   memo,
@@ -145,6 +147,7 @@ import { useIOSChromePosture } from "../../ui/chromePosture.ts";
 import { appearanceTypographyAtom } from "../../ui/fonts.ts";
 import { KeyboardInset } from "../../ui/KeyboardInset.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
+import { Pressable } from "../../ui/Pressable.tsx";
 import { useBottomInset } from "../../ui/bottomInsets.ts";
 import { useSafeArea } from "../../ui/safeArea.ts";
 import { type Theme, useTheme } from "../../ui/theme.ts";
@@ -178,6 +181,7 @@ import { LinkedThreadScreen } from "./LinkedThreadScreen.tsx";
 import { threadLinkStep } from "./messageLinks.ts";
 import { ProviderSubagentBar } from "./ProviderSubagentBar.tsx";
 import { PendingApprovalCard } from "./RequestCards.tsx";
+import { ThreadContextDivider } from "./ThreadHandoffRow.tsx";
 import {
   ThreadAgentsScreen,
   ThreadInlineWorkflowCards,
@@ -280,11 +284,63 @@ function entryCellType(entry: TimelineRow["entry"]): EntryCellType {
 
 type Rows = { [Type in EntryCellType]: TimelineRow } & {
   history: { readonly loading: boolean; readonly error: string | null; readonly hasMore: boolean };
+  spawner: {
+    readonly title: string;
+    readonly environmentLabel: string | null;
+    readonly targetEnvironmentId: EnvironmentId | null;
+    readonly targetThreadId: ThreadId | null;
+  };
   worktreeSetup: { readonly setup: WorktreeSetupCardProps | null; readonly chipCarried: boolean };
   pendingGuest: { readonly guestName: string; readonly message: ThreadGuestMessage };
   mergeBack: null;
   lifecycle: { readonly threadRef: ScopedThreadRef; readonly lifecycle: ThreadLifecycle };
 };
+
+const NO_SPAWNER_SHELL_ATOM = Atom.make<null>(null);
+const NO_SPAWNER_PRESENTATIONS_ATOM: typeof environmentPresentations.presentationsAtom = Atom.make(
+  new Map(),
+);
+const selectSpawnerShellTitle = (shell: { readonly title: string } | null) => shell?.title ?? null;
+
+function ThreadSpawnerRow(props: Rows["spawner"]) {
+  const theme = useTheme();
+  const m = useMessages();
+  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const detail = props.environmentLabel
+    ? m(msg`${{ title: props.title }} on ${{ environment: props.environmentLabel }}`)
+    : props.title;
+  return (
+    <ThreadContextDivider
+      icon="robot"
+      label={m(
+        msg({
+          context: "divider label; the spawning thread title follows as a link",
+        })`Spawned by`,
+      )}
+    >
+      {props.targetEnvironmentId !== null && props.targetThreadId !== null ? (
+        <Pressable
+          onPress={() =>
+            navigation.push("Thread", {
+              environmentId: props.targetEnvironmentId!,
+              threadId: props.targetThreadId!,
+              title: props.title,
+              subtitle: "",
+            })
+          }
+        >
+          <Text fontSize={12} fontWeight="medium" color={theme.foreground} numberOfLines={2}>
+            {detail}
+          </Text>
+        </Pressable>
+      ) : (
+        <Text fontSize={12} color={theme.muted} numberOfLines={2}>
+          {detail}
+        </Text>
+      )}
+    </ThreadContextDivider>
+  );
+}
 
 const renderEntry = ({ item }: { readonly item: { readonly data: TimelineRow } }) => (
   <TimelineEntry row={item.data} />
@@ -312,6 +368,15 @@ const sameHistoryRow = (
   left.data.error === right.data.error &&
   left.data.hasMore === right.data.hasMore;
 
+const sameSpawnerRow = (
+  left: { readonly data: Rows["spawner"] },
+  right: { readonly data: Rows["spawner"] },
+) =>
+  left.data.title === right.data.title &&
+  left.data.environmentLabel === right.data.environmentLabel &&
+  left.data.targetEnvironmentId === right.data.targetEnvironmentId &&
+  left.data.targetThreadId === right.data.targetThreadId;
+
 const sameWorktreeSetupRow = (
   left: { readonly data: Rows["worktreeSetup"] },
   right: { readonly data: Rows["worktreeSetup"] },
@@ -332,6 +397,9 @@ const renderers = {
   >),
   history: ({ item }: { readonly item: { readonly data: Rows["history"] } }) => (
     <LoadEarlier {...item.data} />
+  ),
+  spawner: ({ item }: { readonly item: { readonly data: Rows["spawner"] } }) => (
+    <ThreadSpawnerRow {...item.data} />
   ),
   worktreeSetup: ({ item }: { readonly item: { readonly data: Rows["worktreeSetup"] } }) =>
     item.data.setup === null ? (
@@ -596,6 +664,15 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
   }, [environmentId, projectId]);
 
   const projection = thread?.projection ?? null;
+  const threadSpawner = resolveThreadSpawner(
+    projection?.thread ?? shell?.source,
+    projection?.messages,
+  );
+  const spawnerThreadId = threadSpawner?.threadId ?? null;
+  const spawnerEnvironmentId = threadSpawner?.environmentId ?? null;
+  const spawnerFallbackTitle = threadSpawner?.fallbackTitle ?? null;
+  const spawnerLinkOriginLabel =
+    (projection?.thread.linkOrigin ?? shell?.source.linkOrigin)?.label ?? null;
   const promptSuggestion = usePromptSuggestion(environmentId, shell, projection?.runs ?? []);
   const isProviderSubagent = shell !== null && isProviderNativeSubagentThread(shell.source);
   const handoffClosesComposer = shell !== null && threadHandoffClosesComposer(shell.handoff);
@@ -1442,6 +1519,10 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
         />
         <ThreadTimelinePane
           threadRef={threadRef}
+          spawnerThreadId={spawnerThreadId}
+          spawnerEnvironmentId={spawnerEnvironmentId}
+          spawnerFallbackTitle={spawnerFallbackTitle}
+          spawnerLinkOriginLabel={spawnerLinkOriginLabel}
           guestShare={guestShare}
           shellPreparing={shell?.runtime?.status === "preparing"}
           hasWorktree={shell?.worktreePath != null}
@@ -1538,6 +1619,10 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
 
 interface ThreadTimelinePaneProps {
   readonly threadRef: ScopedThreadRef;
+  readonly spawnerThreadId: ThreadId | null;
+  readonly spawnerEnvironmentId: EnvironmentId | null;
+  readonly spawnerFallbackTitle: string | null;
+  readonly spawnerLinkOriginLabel: string | null;
   readonly guestShare: ReturnType<typeof useThreadGuestShare>;
   readonly shellPreparing: boolean;
   readonly hasWorktree: boolean;
@@ -1562,6 +1647,10 @@ interface ThreadTimelinePaneProps {
 const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelinePaneProps) {
   const {
     threadRef,
+    spawnerThreadId,
+    spawnerEnvironmentId,
+    spawnerFallbackTitle,
+    spawnerLinkOriginLabel,
     guestShare,
     shellPreparing,
     hasWorktree,
@@ -1610,6 +1699,42 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
     (p) => p.openThreadsAtLastUserMessage,
   );
   const childThreadInputs = useAtomValue(environmentThreadShells.childThreadInputsAtom(threadRef));
+  const spawnerRef = useMemo(
+    () =>
+      spawnerThreadId === null
+        ? null
+        : scopeThreadRef(spawnerEnvironmentId ?? environmentId, spawnerThreadId),
+    [environmentId, spawnerEnvironmentId, spawnerThreadId],
+  );
+  const spawnerShellTitle = useAtomValue(
+    spawnerRef ? environmentThreadShells.quietThreadShellAtom(spawnerRef) : NO_SPAWNER_SHELL_ATOM,
+    selectSpawnerShellTitle,
+  );
+  const spawnerLinkedEnvLabel = useAtomValue(
+    spawnerEnvironmentId !== null
+      ? environmentPresentations.presentationsAtom
+      : NO_SPAWNER_PRESENTATIONS_ATOM,
+    (presentations) =>
+      spawnerEnvironmentId !== null
+        ? (presentations.get(spawnerEnvironmentId)?.entry.target.label ?? null)
+        : null,
+  );
+  const spawnerTitle =
+    spawnerThreadId === null
+      ? null
+      : (spawnerShellTitle ?? spawnerFallbackTitle ?? m(msg("Parent thread")));
+  const spawnerEnvLabel =
+    spawnerThreadId === null || spawnerEnvironmentId === null
+      ? null
+      : (spawnerLinkedEnvLabel ?? spawnerLinkOriginLabel ?? "");
+  const spawnerTargetEnvId =
+    spawnerRef !== null && (spawnerEnvironmentId === null || spawnerLinkedEnvLabel !== null)
+      ? spawnerRef.environmentId
+      : null;
+  const spawnerTargetThreadId =
+    spawnerRef !== null && (spawnerEnvironmentId === null || spawnerLinkedEnvLabel !== null)
+      ? spawnerRef.threadId
+      : null;
   const pendingGuestMessages = useMemo(
     () => guestShare?.messages.filter((message) => message.status === "pending") ?? [],
     [guestShare],
@@ -1667,6 +1792,7 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
             typeof sameEntryRow
           >),
           history: sameHistoryRow,
+          spawner: sameSpawnerRow,
           worktreeSetup: sameWorktreeSetupRow,
           pendingGuest: samePendingGuestRow,
           mergeBack: () => true,
@@ -1893,6 +2019,18 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
         });
       }
     }
+    if (spawnerTitle !== null) {
+      listed.unshift({
+        type: "spawner",
+        key: "spawner",
+        data: {
+          title: spawnerTitle,
+          environmentLabel: spawnerEnvLabel,
+          targetEnvironmentId: spawnerTargetEnvId,
+          targetThreadId: spawnerTargetThreadId,
+        },
+      });
+    }
     if (hasMoreHistory || historyError !== null) {
       listed.unshift({
         type: "history",
@@ -2050,6 +2188,13 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
             !sameHistoryRow(previous, item)
           );
         }
+        if (previous.type === "spawner" || item.type === "spawner") {
+          return (
+            previous.type !== "spawner" ||
+            item.type !== "spawner" ||
+            !sameSpawnerRow(previous, item)
+          );
+        }
         if (previous.type === "worktreeSetup" || item.type === "worktreeSetup") {
           return (
             previous.type !== "worktreeSetup" ||
@@ -2129,6 +2274,10 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
     rows,
     runlessWorkStartedAt,
     setupTurnStarted,
+    spawnerEnvLabel,
+    spawnerTargetEnvId,
+    spawnerTargetThreadId,
+    spawnerTitle,
     syncingMessages,
     theme,
     threadId,

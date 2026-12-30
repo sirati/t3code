@@ -60,7 +60,9 @@ t3 usage cost --since 2026-09-01 --until 2026-09-26
 
 ## Connect a CLIProxyAPI hub
 
-Open **Settings → Providers → Usage providers → Add hub**, choose the environment, and enter the hub URL and management key. Pools Codex, Claude, and Grok accounts under **Usage → Limits** (including Codex **Use reset**). Configure the provider's endpoint to the same URL if you want threads to display that hub's limits.
+Open **Settings → Providers → Usage providers → Add hub**, choose the environment, and enter the hub URL and management key. Pools Codex, Claude, Grok, and Antigravity accounts under **Usage → Limits** (including Codex **Use reset**). Configure the provider's endpoint to the same URL if you want threads to display that hub's limits.
+
+For Antigravity hubs, **Refresh limits** asks CLIProxyAPI to run `agy usage --json` for each eligible account through its relay. Automatic checks read the last reported quota. If the hub cannot refresh an account, check the reading's timestamp. Older hubs can still show cached readings.
 
 ## Connect an HTTP quota source
 

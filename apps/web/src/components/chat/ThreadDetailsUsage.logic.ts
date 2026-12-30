@@ -6,20 +6,27 @@ import {
   type UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
 import {
+  antigravityWindowLimitsModel,
   collectLimitAccounts,
   collectLimitPools,
   collectProviderUsageLimits,
   displayLimitWindows,
   hubRoutes,
   instanceHubs,
+  sortHttpQuotaAccounts,
   sortUsageWindows,
+  type LimitPool,
   type LimitPoolWindow,
 } from "@t3tools/shared/usageLimits";
 import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 
 export type ThreadDetailsLimits =
   | { readonly kind: "instance"; readonly limits: ServerProviderUsageLimits }
-  | { readonly kind: "pool"; readonly windows: readonly LimitPoolWindow[] };
+  | {
+      readonly kind: "pool";
+      readonly pools: readonly LimitPool[];
+      readonly windows: readonly LimitPoolWindow[];
+    };
 
 // collectLimitAccounts keys its input by environment; the card reads one, so any id serves.
 const CARD_ENVIRONMENT = EnvironmentId.make("thread-details");
@@ -55,18 +62,20 @@ export function resolveThreadDetailsLimits(
 export function resolveThreadHttpQuotas(
   providerInstanceId: ProviderInstanceId | null,
   sources: UsageLimitSourceSnapshots,
+  now = 0,
 ) {
   if (providerInstanceId === null) return [];
   return sources.flatMap((source) =>
     source.kind === "http"
-      ? (source.quotaAccounts ?? []).flatMap((account) =>
-          account.providerInstanceId === providerInstanceId
-            ? account.windows.map((window) => ({
-                key: JSON.stringify([source.id, account.id, window.id]),
-                accountLabel: account.label,
-                window,
-              }))
-            : [],
+      ? sortHttpQuotaAccounts(source.quotaAccounts ?? [], source.checkedAt, now).flatMap(
+          (account) =>
+            account.providerInstanceId === providerInstanceId
+              ? account.windows.map((window) => ({
+                  key: JSON.stringify([source.id, account.id, window.id]),
+                  accountLabel: account.label,
+                  window,
+                }))
+              : [],
         )
       : [],
   );
@@ -89,7 +98,19 @@ function hubPool(
   const routes = hubRoutes(sources, driver, model);
   const routed = sources.map((source) => ({
     ...source,
-    accounts: source.accounts.filter(routes),
+    accounts: source.accounts.filter(routes).map((account) =>
+      account.driver === "antigravity"
+        ? {
+            ...account,
+            usageLimits: {
+              ...account.usageLimits,
+              windows: account.usageLimits.windows.filter((window) =>
+                antigravityWindowLimitsModel(window, model),
+              ),
+            },
+          }
+        : account,
+    ),
   }));
   const readable = routed
     .flatMap((source) => source.accounts)
@@ -115,7 +136,9 @@ function hubPool(
     ],
   ]);
   const pools = collectLimitPools(collectLimitAccounts(presentations), now);
-  return pools.length > 0 ? { kind: "pool", windows: pools.flatMap(displayLimitWindows) } : null;
+  return pools.length > 0
+    ? { kind: "pool", pools, windows: pools.flatMap(displayLimitWindows) }
+    : null;
 }
 
 export function poolSources(window: Pick<LimitPoolWindow, "members">) {

@@ -1089,6 +1089,36 @@ describe("DesktopUpdates", () => {
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
+
+  it.effect(
+    "prepares window relaunch handoff before quitAndInstall without blocking on defects",
+    () => {
+      const order: string[] = [];
+      const harness = makeHarness({
+        prepareRelaunchHandoff: Effect.sync(() => {
+          order.push("prepareRelaunchHandoff");
+        }).pipe(Effect.andThen(Effect.die("handoff write failed"))),
+        quitAndInstall: Effect.sync(() => {
+          order.push("quitAndInstall");
+        }),
+      });
+
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          harness.emit("update-downloaded", { version: "1.2.4" });
+          yield* flushCallbacks;
+
+          const result = yield* updates.install;
+          assert.isTrue(result.accepted);
+          assert.equal(harness.handoffCount(), 1);
+          assert.equal(harness.quitAndInstalls(), 1);
+          assert.deepEqual(order, ["prepareRelaunchHandoff", "quitAndInstall"]);
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    },
+  );
 });
 
 describe("describeUpdateErrorCause", () => {

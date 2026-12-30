@@ -1,8 +1,10 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -61,6 +63,18 @@ import { copyContextMenuImage } from "./ContextMenuImage.ts";
 import { installMainWindowRemoteRequestHeaderPolicy } from "./RemoteRequestHeaders.ts";
 import { resolveSpellCheckerLanguages } from "./SpellCheckerLanguages.ts";
 import { holdBackgroundThrottlingOff } from "./backgroundThrottling.ts";
+import {
+  consumeWindowRelaunchHandoff,
+  displayMatching,
+  findMatchingDisplayGeometry,
+  resolveHandoffInitialWindowBounds,
+  resolveInitialMainWindowBounds,
+  windowFitsWithinDisplay,
+  writeWindowRelaunchHandoff,
+  type DesktopWindowHandoff,
+  type DisplayBounds,
+  type DisplayGeometry,
+} from "./DesktopWindowHandoff.ts";
 import { renderHtml } from "../DesktopHtml.ts";
 import connectingTemplate from "./connecting.html?raw";
 
@@ -155,6 +169,7 @@ export class DesktopWindow extends Context.Service<
     readonly handleBackendReady: (httpBaseUrl: URL) => Effect.Effect<void, DesktopWindowError>;
     readonly handleBackendNotReady: Effect.Effect<void>;
     readonly flushMainWindowBounds: Effect.Effect<void>;
+    readonly prepareRelaunchHandoff: Effect.Effect<void>;
     readonly prepareCaptureReveal: Effect.Effect<void>;
     readonly dispatchMenuAction: (
       action: string,
@@ -194,45 +209,7 @@ function getInitialWindowBackgroundColor(shouldUseDarkColors: boolean): string {
   return shouldUseDarkColors ? "#000000" : "#ffffff";
 }
 
-type DisplayBounds = Pick<Electron.Rectangle, "x" | "y" | "width" | "height">;
-
-// A window snapped to a display edge can be reported 1px past that edge.
-const SAVED_BOUNDS_EDGE_TOLERANCE_PX = 1;
-
-function windowFitsWithinDisplay(
-  windowBounds: DesktopAppSettings.DesktopWindowBounds,
-  displayBounds: DisplayBounds,
-): boolean {
-  const tolerance = SAVED_BOUNDS_EDGE_TOLERANCE_PX;
-  return (
-    windowBounds.x >= displayBounds.x - tolerance &&
-    windowBounds.y >= displayBounds.y - tolerance &&
-    windowBounds.x + windowBounds.width <= displayBounds.x + displayBounds.width + tolerance &&
-    windowBounds.y + windowBounds.height <= displayBounds.y + displayBounds.height + tolerance
-  );
-}
-
-function overlapArea(left: DisplayBounds, right: DisplayBounds): number {
-  const width = Math.min(left.x + left.width, right.x + right.width) - Math.max(left.x, right.x);
-  const height = Math.min(left.y + left.height, right.y + right.height) - Math.max(left.y, right.y);
-  return width > 0 && height > 0 ? width * height : 0;
-}
-
-function displayMatching<Display extends DisplayBounds>(
-  bounds: DisplayBounds,
-  displays: readonly Display[],
-): Display | undefined {
-  let match: Display | undefined;
-  let matchArea = 0;
-  for (const display of displays) {
-    const area = overlapArea(bounds, display);
-    if (area > matchArea) {
-      match = display;
-      matchArea = area;
-    }
-  }
-  return match;
-}
+export { resolveInitialMainWindowBounds };
 
 // Normal bounds of a maximized window can sit on, or straddle into, another display than the window.
 function normalBoundsOnWindowDisplay(
@@ -296,6 +273,21 @@ function readDisplayBoundsOrEmpty(): readonly (DisplayBounds & Pick<Electron.Dis
   }
 }
 
+function normalizeRoundedBounds(
+  bounds: DisplayBounds,
+): DesktopAppSettings.DesktopWindowBounds | null {
+  return DesktopAppSettings.normalizeMainWindowBounds({
+    x: Math.round(bounds.x),
+    y: Math.round(bounds.y),
+    width: Math.round(bounds.width),
+    height: Math.round(bounds.height),
+  });
+}
+
+function isWindowSimpleFullScreen(window: Electron.BrowserWindow): boolean {
+  return typeof window.isSimpleFullScreen === "function" && window.isSimpleFullScreen();
+}
+
 function windowBoundsEqual(
   left: DesktopAppSettings.DesktopWindowBounds,
   right: DesktopAppSettings.DesktopWindowBounds,
@@ -311,21 +303,14 @@ function windowBoundsEqual(
 type WindowState = {
   readonly bounds: DesktopAppSettings.DesktopWindowBounds;
   readonly isMaximized: boolean;
+  readonly isFullScreen: boolean;
   /** Known only while the window is maximized or fullscreen. */
   readonly displayId?: number | undefined;
 };
 
-export function resolveInitialMainWindowBounds(
-  persistedBounds: DesktopAppSettings.DesktopWindowBounds | null,
-  displays: readonly DisplayBounds[],
-): DesktopAppSettings.DesktopWindowBounds | typeof DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE {
-  if (
-    persistedBounds !== null &&
-    displays.some((display) => windowFitsWithinDisplay(persistedBounds, display))
-  ) {
-    return persistedBounds;
-  }
-  return DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE;
+interface RetainedNormalBounds {
+  readonly normalBounds: DesktopAppSettings.DesktopWindowBounds;
+  readonly maximizedBounds: DesktopAppSettings.DesktopWindowBounds;
 }
 
 function restoredOnAnotherDisplay(
@@ -341,13 +326,27 @@ function restoredOnAnotherDisplay(
   );
 }
 
-// Remembers the last state seen while the window was not minimized.
+// Remembers the last state seen while the window was not minimized, and retains saved normal
+// bounds for macOS windows created directly at their maximized workArea frame.
 function makeWindowStateReader(
   window: Electron.BrowserWindow,
   initialState: WindowState | null,
-): () => WindowState | null {
+  retainedNormal?: RetainedNormalBounds,
+): {
+  readonly read: () => WindowState | null;
+  readonly readLastLiveBounds: () => DesktopAppSettings.DesktopWindowBounds | null;
+  readonly readLastSimpleFullScreen: () => boolean;
+  readonly clearRetainedNormal: () => void;
+} {
   let lastState = initialState;
-  return () => {
+  let activeRetainedNormal: DesktopAppSettings.DesktopWindowBounds | null =
+    retainedNormal?.normalBounds ?? null;
+  let unmaximized = false;
+  let lastLiveBounds: DesktopAppSettings.DesktopWindowBounds | null =
+    retainedNormal?.maximizedBounds ?? initialState?.bounds ?? null;
+  let lastSimpleFullScreen = false;
+
+  const read = () => {
     if (window.isDestroyed()) {
       return null;
     }
@@ -356,23 +355,55 @@ function makeWindowStateReader(
     if (window.isMinimized()) {
       return lastState;
     }
+    const isFullScreen = window.isFullScreen();
+    const isSimpleFullScreen = isWindowSimpleFullScreen(window);
+    lastSimpleFullScreen = isSimpleFullScreen;
     const isMaximized = window.isMaximized();
-    let bounds = window.getBounds();
-    let displayId: number | undefined;
-    if (window.isFullScreen() || isMaximized) {
-      const displays = readDisplayBoundsOrEmpty();
-      displayId = displayMatching(bounds, displays)?.id;
-      bounds = normalBoundsOnWindowDisplay(window.getNormalBounds(), bounds, displays);
+    const liveBounds = window.getBounds();
+    const roundedLiveBounds = normalizeRoundedBounds(liveBounds);
+    if (roundedLiveBounds !== null) {
+      lastLiveBounds = roundedLiveBounds;
     }
-    const normalizedBounds = DesktopAppSettings.normalizeMainWindowBounds({
-      x: Math.round(bounds.x),
-      y: Math.round(bounds.y),
-      width: Math.round(bounds.width),
-      height: Math.round(bounds.height),
-    });
+
+    if (isFullScreen || isSimpleFullScreen || isMaximized) {
+      const displays = readDisplayBoundsOrEmpty();
+      const displayId = displayMatching(liveBounds, displays)?.id;
+      const sourceNormalBounds = activeRetainedNormal ?? window.getNormalBounds();
+      const bounds = normalBoundsOnWindowDisplay(sourceNormalBounds, liveBounds, displays);
+      const normalizedBounds = normalizeRoundedBounds(bounds);
+      lastState =
+        normalizedBounds === null
+          ? null
+          : { bounds: normalizedBounds, isMaximized, isFullScreen, displayId };
+      return lastState;
+    }
+
+    if (
+      activeRetainedNormal !== null &&
+      retainedNormal !== undefined &&
+      !unmaximized &&
+      roundedLiveBounds !== null &&
+      windowBoundsEqual(roundedLiveBounds, retainedNormal.maximizedBounds)
+    ) {
+      return lastState;
+    }
+
+    activeRetainedNormal = null;
     lastState =
-      normalizedBounds === null ? null : { bounds: normalizedBounds, isMaximized, displayId };
+      roundedLiveBounds === null
+        ? null
+        : { bounds: roundedLiveBounds, isMaximized: false, isFullScreen: false };
     return lastState;
+  };
+
+  return {
+    read,
+    readLastLiveBounds: () => lastLiveBounds,
+    readLastSimpleFullScreen: () => lastSimpleFullScreen,
+    clearRetainedNormal: () => {
+      unmaximized = true;
+      activeRetainedNormal = null;
+    },
   };
 }
 
@@ -560,6 +591,8 @@ function bindFirstRevealTrigger(
 /** @public */
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const random = yield* SecureRandom.SecureRandom;
   const env = yield* HostProcess.Environment;
   const isWsl = environment.platform === "linux" && (env.WSL_DISTRO_NAME || env.WSL_INTEROP);
   const desktopState = yield* DesktopState.DesktopState;
@@ -589,6 +622,12 @@ export const make = Effect.gen(function* () {
     Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
   );
   let flushMainWindowBounds: Effect.Effect<void> = Effect.void;
+  let handoffConsumed = false;
+  const handoffSnapshotReaders = new WeakMap<
+    Electron.BrowserWindow,
+    () => Omit<DesktopWindowHandoff, "version" | "capturedAtMs"> | null
+  >();
+  const pendingRestoreZoomLevels = new WeakMap<Electron.BrowserWindow, number>();
   let remoteRequestHeaderOwner: Electron.BrowserWindow | null = null;
   // A thread pop-out is an empty window the main renderer draws into, so it shares that page's
   // process and state. One IPC call from the app's top frame buys one window with that name.
@@ -620,6 +659,7 @@ export const make = Effect.gen(function* () {
     window: Electron.BrowserWindow,
     direction: MainWindowZoomDirection,
   ) {
+    pendingRestoreZoomLevels.delete(window);
     const webContents = window.webContents;
     webContents.setZoomLevel(
       direction === "reset" ? 0 : webContents.getZoomLevel() + (direction === "in" ? 0.5 : -0.5),
@@ -645,26 +685,113 @@ export const make = Effect.gen(function* () {
     shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
     const persistedSettings = yield* desktopSettings.get;
     const persistedBounds = persistedSettings.mainWindowBounds;
-    const displayBoundsResult = yield* Effect.sync(() => {
+    const relaunchHandoff = handoffConsumed
+      ? Option.none<DesktopWindowHandoff>()
+      : yield* consumeWindowRelaunchHandoff({
+          fileSystem,
+          path: environment.path,
+          baseDir: environment.baseDir,
+        }).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              handoffConsumed = true;
+            }),
+          ),
+        );
+    const displaysResult = yield* Effect.sync(() => {
       try {
         return {
           _tag: "Success" as const,
-          bounds: Electron.screen.getAllDisplays().map((display) => display.bounds),
+          displays: Electron.screen.getAllDisplays().map((display) => ({
+            bounds: display.bounds,
+            workArea: display.workArea ?? display.bounds,
+          })),
         };
       } catch (cause) {
         return { _tag: "Failure" as const, cause };
       }
     });
-    const displayBounds =
-      displayBoundsResult._tag === "Success"
-        ? displayBoundsResult.bounds
+    const displays =
+      displaysResult._tag === "Success"
+        ? displaysResult.displays
         : yield* logWindowWarning("failed to read connected displays; using defaults", {
-            cause: displayBoundsResult.cause,
-          }).pipe(Effect.as<readonly Electron.Rectangle[]>([]));
-    const initialBounds = resolveInitialMainWindowBounds(persistedBounds, displayBounds);
-    const restoredPersistedBounds = persistedBounds !== null && initialBounds === persistedBounds;
-    if (persistedBounds !== null && initialBounds === DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE) {
-      yield* logWindowWarning("saved main window bounds could not be restored; using defaults");
+            cause: displaysResult.cause,
+          }).pipe(Effect.as<readonly DisplayGeometry[]>([]));
+    const displayBounds = displays.map((display) => display.bounds);
+
+    const handoff = Option.getOrUndefined(relaunchHandoff);
+    const restoreMaximized = handoff?.isMaximized ?? persistedSettings.mainWindowMaximized;
+    const restoreFullScreen = handoff?.isFullScreen ?? persistedSettings.mainWindowFullScreen;
+    const restoreSimpleFullScreen =
+      environment.platform === "darwin" && (handoff?.isSimpleFullScreen ?? false);
+    const restoreMinimized = handoff?.isMinimized ?? false;
+    const restoreFocused = handoff?.isFocused ?? true;
+    const restoreZoomLevel = handoff?.zoomLevel ?? 0;
+
+    let initialBounds:
+      | DesktopAppSettings.DesktopWindowBounds
+      | typeof DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE;
+    let restoredInitialBounds = false;
+    let initialPersistableState: WindowState | null = null;
+    let retainedNormal: RetainedNormalBounds | undefined;
+
+    if (handoff !== undefined) {
+      initialBounds = resolveHandoffInitialWindowBounds(handoff, displays, environment.platform);
+      restoredInitialBounds = initialBounds !== DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE;
+      if (restoredInitialBounds) {
+        initialPersistableState = {
+          bounds: handoff.normalBounds,
+          isMaximized: restoreMaximized,
+          isFullScreen: restoreFullScreen,
+        };
+        if (
+          environment.platform === "darwin" &&
+          restoreMaximized &&
+          !restoreFullScreen &&
+          !restoreSimpleFullScreen &&
+          "x" in initialBounds
+        ) {
+          retainedNormal = {
+            normalBounds: handoff.normalBounds,
+            maximizedBounds: initialBounds,
+          };
+        }
+      } else {
+        yield* logWindowWarning("handoff main window bounds could not be restored; using defaults");
+      }
+    } else {
+      const resolvedPersistedBounds = resolveInitialMainWindowBounds(
+        persistedBounds,
+        displayBounds,
+      );
+      initialBounds = resolvedPersistedBounds;
+      if (persistedBounds !== null && resolvedPersistedBounds === persistedBounds) {
+        restoredInitialBounds = true;
+        initialPersistableState = {
+          bounds: persistedBounds,
+          isMaximized: restoreMaximized,
+          isFullScreen: restoreFullScreen,
+        };
+        if (
+          environment.platform === "darwin" &&
+          restoreMaximized &&
+          !restoreFullScreen &&
+          !restoreSimpleFullScreen
+        ) {
+          const matchingDisplay = findMatchingDisplayGeometry(persistedBounds, displays);
+          const workAreaBounds =
+            matchingDisplay === undefined ? null : normalizeRoundedBounds(matchingDisplay.workArea);
+          if (workAreaBounds !== null) {
+            initialBounds = workAreaBounds;
+            retainedNormal = {
+              normalBounds: persistedBounds,
+              maximizedBounds: workAreaBounds,
+            };
+          }
+        }
+      } else if (persistedBounds !== null) {
+        yield* logWindowWarning("saved main window bounds could not be restored; using defaults");
+      }
     }
     if (yield* Ref.get(desktopState.quitting)) return Option.none();
     const window = yield* electronWindow.create({
@@ -705,19 +832,22 @@ export const make = Effect.gen(function* () {
     }
     let boundsPersistFiber: Fiber.Fiber<void, never> | undefined;
     let pendingBoundsPersistFiber: Fiber.Fiber<void, never> | undefined;
-    let boundsPersistenceEnabled = persistedBounds === null || restoredPersistedBounds;
-    const readPersistableState = makeWindowStateReader(
+    let concealingForQuit = false;
+    let boundsPersistenceEnabled =
+      (handoff === undefined && persistedBounds === null) || restoredInitialBounds;
+    const windowStateReader = makeWindowStateReader(
       window,
-      restoredPersistedBounds
-        ? { bounds: persistedBounds, isMaximized: persistedSettings.mainWindowMaximized }
-        : null,
+      initialPersistableState,
+      retainedNormal,
     );
+    const readPersistableState = windowStateReader.read;
     const fallbackWindowBounds = boundsPersistenceEnabled
       ? null
       : (readPersistableState()?.bounds ?? null);
-    const fallbackWindowMaximized = persistedSettings.mainWindowMaximized;
+    const fallbackWindowMaximized = restoreMaximized;
+    const fallbackWindowFullScreen = restoreFullScreen;
     const persistCurrentBounds = (): Fiber.Fiber<void, never> | undefined => {
-      if (!boundsPersistenceEnabled) {
+      if (!boundsPersistenceEnabled || concealingForQuit) {
         return pendingBoundsPersistFiber;
       }
       const state = readPersistableState();
@@ -725,19 +855,24 @@ export const make = Effect.gen(function* () {
         return pendingBoundsPersistFiber;
       }
       pendingBoundsPersistFiber = runFork(
-        desktopSettings.setMainWindowBounds(state.bounds, state.isMaximized).pipe(
-          Effect.asVoid,
-          Effect.catch((error) =>
-            logWindowWarning("failed to persist main window bounds", {
-              message: error.message,
-            }),
+        desktopSettings
+          .setMainWindowBounds(state.bounds, state.isMaximized, state.isFullScreen)
+          .pipe(
+            Effect.asVoid,
+            Effect.catch((error) =>
+              logWindowWarning("failed to persist main window bounds", {
+                message: error.message,
+              }),
+            ),
           ),
-        ),
       );
       return pendingBoundsPersistFiber;
     };
     let lastDisplayId: number | undefined;
     const scheduleBoundsPersist = () => {
+      if (concealingForQuit) {
+        return;
+      }
       const state = readPersistableState();
       lastDisplayId = state?.displayId;
       if (
@@ -745,7 +880,8 @@ export const make = Effect.gen(function* () {
         (state === null ||
           (fallbackWindowBounds !== null &&
             windowBoundsEqual(state.bounds, fallbackWindowBounds) &&
-            state.isMaximized === fallbackWindowMaximized))
+            state.isMaximized === fallbackWindowMaximized &&
+            state.isFullScreen === fallbackWindowFullScreen))
       ) {
         return;
       }
@@ -783,6 +919,37 @@ export const make = Effect.gen(function* () {
       ),
     );
     flushMainWindowBounds = flushBoundsPersist;
+    handoffSnapshotReaders.set(window, () => {
+      if (window.isDestroyed()) {
+        return null;
+      }
+      const state = readPersistableState();
+      const isMinimized = window.isMinimized();
+      const liveBounds = isMinimized
+        ? (windowStateReader.readLastLiveBounds() ?? state?.bounds ?? null)
+        : (normalizeRoundedBounds(window.getBounds()) ?? state?.bounds ?? null);
+      const normalBounds = state?.bounds ?? liveBounds;
+      if (liveBounds === null || normalBounds === null) {
+        return null;
+      }
+      const isSimpleFullScreen = isMinimized
+        ? windowStateReader.readLastSimpleFullScreen()
+        : environment.platform === "darwin" && isWindowSimpleFullScreen(window);
+      const isFocused =
+        !isMinimized && (typeof window.isFocused === "function" ? window.isFocused() : true);
+      const rawZoomLevel = window.webContents.isDestroyed() ? 0 : window.webContents.getZoomLevel();
+      const zoomLevel = Number.isFinite(rawZoomLevel) ? rawZoomLevel : 0;
+      return {
+        bounds: liveBounds,
+        normalBounds,
+        isMaximized: state?.isMaximized ?? false,
+        isFullScreen: state?.isFullScreen ?? false,
+        isSimpleFullScreen,
+        isMinimized,
+        isFocused,
+        zoomLevel,
+      };
+    });
 
     yield* previewManager.setMainWindow(window);
     if (yield* Ref.get(desktopState.quitting)) {
@@ -1031,6 +1198,10 @@ export const make = Effect.gen(function* () {
       },
       // Hold focus until shortcut release so remaining repeats cannot reach the next app.
       concealWindow: () => {
+        // Flush before exiting fullscreen to conceal, so hold-to-quit preserves fullscreen state.
+        clearBoundsPersist();
+        void persistCurrentBounds();
+        concealingForQuit = true;
         concealPendingQuitWindow(window);
         for (const popout of threadPopouts.values()) {
           concealPendingQuitWindow(popout);
@@ -1084,13 +1255,13 @@ export const make = Effect.gen(function* () {
         });
       }
       if (environment.platform === "win32") {
-        const readPopoutState = makeWindowStateReader(popout, null);
-        readPopoutState();
-        popout.on("resize", readPopoutState);
-        popout.on("move", readPopoutState);
-        popout.on("maximize", readPopoutState);
-        popout.on("unmaximize", readPopoutState);
-        returnToDisplayAfterRestore(popout, readPopoutState);
+        const popoutStateReader = makeWindowStateReader(popout, null);
+        popoutStateReader.read();
+        popout.on("resize", popoutStateReader.read);
+        popout.on("move", popoutStateReader.read);
+        popout.on("maximize", popoutStateReader.read);
+        popout.on("unmaximize", popoutStateReader.read);
+        returnToDisplayAfterRestore(popout, popoutStateReader.read);
       }
       popout.webContents.setWindowOpenHandler(openWebLink);
       installWindowInputHandlers(popout);
@@ -1209,7 +1380,12 @@ export const make = Effect.gen(function* () {
     window.on("resize", scheduleBoundsPersist);
     window.on("move", scheduleBoundsPersist);
     window.on("maximize", scheduleBoundsPersist);
-    window.on("unmaximize", scheduleBoundsPersist);
+    window.on("unmaximize", () => {
+      windowStateReader.clearRetainedNormal();
+      scheduleBoundsPersist();
+    });
+    window.on("enter-full-screen", scheduleBoundsPersist);
+    window.on("leave-full-screen", scheduleBoundsPersist);
     const shouldHideOnClose = Effect.gen(function* () {
       if (yield* Ref.get(desktopState.quitting)) return false;
       return yield* Ref.get(desktopState.closeToTray);
@@ -1324,6 +1500,12 @@ export const make = Effect.gen(function* () {
       return retryInMs;
     };
 
+    if (Number.isFinite(restoreZoomLevel) && restoreZoomLevel !== 0) {
+      pendingRestoreZoomLevels.set(window, restoreZoomLevel);
+      window.webContents.setZoomLevel(restoreZoomLevel);
+      if (environment.platform === "darwin") syncMacosWindowButtons(window);
+    }
+
     window.webContents.on("did-finish-load", () => {
       if (
         environment.isDevelopment &&
@@ -1336,6 +1518,11 @@ export const make = Effect.gen(function* () {
       }
       clearDevelopmentLoadRetry();
       developmentLoadRetryIndex = 0;
+      const pendingZoomLevel = pendingRestoreZoomLevels.get(window);
+      if (pendingZoomLevel !== undefined) {
+        pendingRestoreZoomLevels.delete(window);
+        window.webContents.setZoomLevel(pendingZoomLevel);
+      }
       if (environment.platform === "darwin") syncMacosWindowButtons(window);
     });
     window.webContents.on(
@@ -1429,8 +1616,24 @@ export const make = Effect.gen(function* () {
       firstRevealComplete = true;
       pendingMainReveals.delete(window);
       window.webContents.setBackgroundThrottling(true);
-      if (persistedSettings.mainWindowMaximized) window.maximize();
-      yield* electronWindow.reveal(window);
+      if (restoreMinimized) {
+        window.minimize();
+      } else if (environment.platform === "darwin") {
+        yield* electronWindow.reveal(window, { focus: restoreFocused });
+        if (restoreSimpleFullScreen) {
+          window.setSimpleFullScreen(true);
+        } else if (restoreFullScreen) {
+          window.setFullScreen(true);
+        } else if (restoreMaximized && !window.isMaximized()) {
+          window.maximize();
+        }
+      } else if (restoreFullScreen) {
+        yield* electronWindow.reveal(window, { focus: restoreFocused });
+        window.setFullScreen(true);
+      } else {
+        if (restoreMaximized) window.maximize();
+        yield* electronWindow.reveal(window, { focus: restoreFocused });
+      }
       yield* dismissConnectingSplash;
     });
     pendingMainReveals.set(window, revealWhenReady);
@@ -1668,6 +1871,40 @@ export const make = Effect.gen(function* () {
     flushMainWindowBounds: Effect.suspend(() => flushMainWindowBounds).pipe(
       Effect.withSpan("desktop.window.flushMainWindowBounds"),
     ),
+    prepareRelaunchHandoff: Effect.gen(function* () {
+      yield* Effect.suspend(() => flushMainWindowBounds).pipe(
+        Effect.catchCause((cause) =>
+          logWindowWarning("failed to flush main window bounds before relaunch", { cause }),
+        ),
+      );
+      const mainWindow = yield* electronWindow.main;
+      if (Option.isNone(mainWindow) || mainWindow.value.isDestroyed()) {
+        return;
+      }
+      const snapshotReader = handoffSnapshotReaders.get(mainWindow.value);
+      const snapshot = snapshotReader?.() ?? null;
+      if (snapshot === null) {
+        return;
+      }
+      const capturedAtMs = yield* Clock.currentTimeMillis;
+      yield* writeWindowRelaunchHandoff({
+        fileSystem,
+        path: environment.path,
+        random,
+        baseDir: environment.baseDir,
+        handoff: {
+          version: 1,
+          capturedAtMs,
+          ...snapshot,
+        },
+      }).pipe(
+        Effect.catch((error) =>
+          logWindowWarning("failed to write window relaunch handoff", {
+            message: error.message,
+          }),
+        ),
+      );
+    }).pipe(Effect.withSpan("desktop.window.prepareRelaunchHandoff")),
     dispatchMenuAction: Effect.fn("desktop.window.dispatchMenuAction")(function* (action, options) {
       yield* Effect.annotateCurrentSpan({ action });
       yield* dispatchRendererEvent(MENU_ACTION_CHANNEL, action, options);

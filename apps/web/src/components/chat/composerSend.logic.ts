@@ -1,4 +1,5 @@
 import type { EnvironmentId, ThreadContextRecord } from "@t3tools/contracts";
+import { shouldAdvanceMailboxOnSend } from "@t3tools/client-runtime/state/composer-dispatch";
 import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
 import { collectInlineContextIds } from "@t3tools/client-runtime/composer-editor/inline-context-references";
@@ -141,4 +142,16 @@ export function approvalRedirectNotice(
     return resolve(msg("Another approval arrived, so your message wasn't sent."));
   }
   return null;
+}
+
+export function shouldAdvanceWebMailboxOnSend(input: {
+  readonly isLocalDraftThread: boolean;
+  readonly isMailboxMode: boolean;
+  readonly stayInThread?: boolean | undefined;
+}): boolean {
+  return shouldAdvanceMailboxOnSend({
+    draftMode: input.isLocalDraftThread,
+    isMailboxMode: input.isMailboxMode,
+    stayInThread: input.stayInThread,
+  });
 }

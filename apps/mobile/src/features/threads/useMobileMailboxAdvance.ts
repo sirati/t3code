@@ -1,0 +1,66 @@
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentId, ProjectId, ScopedThreadRef } from "@t3tools/contracts";
+import { useEffect } from "react";
+
+import { useStableCallback } from "../../lib/useStableCallback";
+import { appAtomRegistry } from "../../state/atom-registry";
+import {
+  effectiveMobileThreadViewsAtom,
+  readActiveMobileThreadView,
+  registerMobileMailboxAdvance,
+} from "../../state/threadViews";
+import { environmentThreadShells } from "../../state/threads";
+import {
+  planMobileMailboxAdvanceTarget,
+  resolveThreadViewProjectRefs,
+} from "./mobileMailboxAdvance";
+import { threadListInboxReturns } from "./threadList";
+
+export function useMobileMailboxAdvanceRegistration(input: {
+  readonly fallbackThreads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly environmentId: EnvironmentId | null;
+  readonly fallbackProjectRefs: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+  }> | null;
+  readonly queuedThreadKeys: ReadonlySet<string>;
+  readonly onClearSearch?: (() => void) | undefined;
+  readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
+}) {
+  const planMobileMailboxAdvanceStable = useStableCallback(
+    (threadRef: ScopedThreadRef, excludeKeys?: ReadonlySet<string>) => {
+      const liveActiveView = readActiveMobileThreadView();
+      if (liveActiveView.mode !== "mailbox") return () => false;
+      const liveEffective = appAtomRegistry.get(effectiveMobileThreadViewsAtom);
+      // Read live shells instead of the list's props so covered Home lists and active search
+      // queries never plan against frozen or search-filtered thread state.
+      const liveRawThreads = appAtomRegistry.get(
+        environmentThreadShells.liveNavigationThreadShellsAtom,
+      );
+      const liveThreads = liveRawThreads.length > 0 ? liveRawThreads : input.fallbackThreads;
+      const viewProjectRefs = resolveThreadViewProjectRefs(liveActiveView);
+      return planMobileMailboxAdvanceTarget({
+        activeView: liveActiveView,
+        mailboxQueueDeferrals: liveEffective.mailboxQueueDeferrals,
+        threads: liveThreads,
+        environmentId: input.environmentId,
+        projectRefs: viewProjectRefs ?? input.fallbackProjectRefs,
+        now: new Date().toISOString(),
+        queuedThreadKeys: input.queuedThreadKeys,
+        inboxReturnAt: threadListInboxReturns.returnedAt,
+        threadRef,
+        excludeKeys,
+        onClearSearch: input.onClearSearch,
+        onSelectThread: input.onSelectThread,
+      });
+    },
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the active mailbox queue planner for ThreadDetailScreen and ThreadHeader auto-advance
+  useEffect(
+    () => registerMobileMailboxAdvance(planMobileMailboxAdvanceStable),
+    [planMobileMailboxAdvanceStable],
+  );
+
+  return planMobileMailboxAdvanceStable;
+}

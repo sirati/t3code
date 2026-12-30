@@ -44,10 +44,20 @@ export interface HomeListFilterMenuProject {
   readonly label: string;
 }
 
+export interface HomeListFilterMenuView {
+  readonly id: string;
+  readonly name: string;
+  readonly mailbox: boolean;
+}
+
 export function buildHomeListFilterMenuItems(
   props: {
     readonly environments: ReadonlyArray<HomeListFilterMenuEnvironment>;
     readonly projects: ReadonlyArray<HomeListFilterMenuProject>;
+    readonly views?: ReadonlyArray<HomeListFilterMenuView>;
+    readonly activeViewId?: string;
+    readonly onSelectView?: (viewId: string) => void;
+    readonly onManageViews?: () => void;
     readonly selectedEnvironmentId: EnvironmentId | null;
     readonly selectedProjectKey: string | null;
     readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
@@ -57,6 +67,33 @@ export function buildHomeListFilterMenuItems(
   resolve: MessageResolver = mSource,
 ): AppBarMenuItem[] {
   const items: AppBarMenuItem[] = [
+    ...(props.views && props.views.length > 0 && props.onSelectView
+      ? [
+          {
+            id: "views",
+            title: resolve(msg({ context: "filter menu heading" })`View`),
+            items: [
+              ...props.views.map((view) => ({
+                id: `view:${view.id}`,
+                title: view.name,
+                icon: view.mailbox ? ("envelope.badge" as const) : ("square.grid.2x2" as const),
+                selected: props.activeViewId === view.id,
+                onPress: () => props.onSelectView?.(view.id),
+              })),
+              ...(props.onManageViews
+                ? [
+                    {
+                      id: "view:manage",
+                      title: resolve(msg("Manage views…")),
+                      icon: "plus" as const,
+                      onPress: props.onManageViews,
+                    },
+                  ]
+                : []),
+            ],
+          },
+        ]
+      : []),
     ...(props.onSelectThreads
       ? [
           {

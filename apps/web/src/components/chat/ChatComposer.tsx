@@ -265,7 +265,11 @@ import {
 import { rememberCopiedComposerAttachments } from "~/lib/copiedComposerAttachments";
 import { useThreadContextDrop, threadContextDropTargetProps } from "./threadContextDrag";
 import { droppedThreadContextRecord } from "./threadContextDrop.logic";
-import { readThreadMessages, readThreadShell } from "~/state/entities";
+import {
+  readEnvironmentServerConfigLoaded,
+  readThreadMessages,
+  readThreadShell,
+} from "~/state/entities";
 import { useLinkedEnvironments } from "~/state/peerLinks";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import type {
@@ -341,9 +345,13 @@ import type { PendingApproval, PendingUserInput } from "../../session-logic";
 import {
   composerRunsDraftLocally,
   resolveComposerDispatchMode,
+  resolveComposerSendOptions,
+  resolveMailboxMarkReadVisitedAt,
   type ComposerDispatchMode,
+  type ComposerSendOption,
   type ForkLatest,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import { useComposerSendOptionsPopover } from "./ComposerSendOptionsPopover";
 import { parseCodexFeedbackCommand } from "@t3tools/client-runtime/state/threads";
 import {
   providerSkillHasFile,
@@ -376,8 +384,10 @@ import { usePanelAnimationSettings } from "../../panelAnimations";
 import { readHostEnvironmentId } from "../../state/primaryEnvironment";
 import {
   readEnvironmentScope,
+  readEnvironmentScopeDenied,
   readPreparedConnection,
   useEnvironmentScope,
+  useEnvironmentScopeDenied,
   usePreparedConnection,
 } from "../../state/session";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
@@ -416,6 +426,17 @@ import { ComposerControlsBar } from "./ComposerControlsBar";
 import { composerCommandKeyHandler } from "./composerCommandKey";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
+import { useThreadViews } from "../../hooks/useThreadViews";
+import { isWebEnvironmentConnectedForMailbox } from "../../state/threadViews";
+import { useMarkThreadVisited } from "../../hooks/useThreadActions";
+import { planAdvanceToNextMailboxThread } from "../../advanceToNextThread";
+import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import { buildMailboxDeferralOptions } from "@t3tools/client-runtime/state/thread-list";
+import { environmentThreadDetails } from "../../state/threads";
+import {
+  findLastUserMessageAnchor,
+  type MailboxUserMessageAnchor,
+} from "./MailboxWorkingReminderBanner";
 
 function consumePasteAsTextShortcut(deadline: { current: number }): boolean {
   const armed = Date.now() <= deadline.current;
@@ -536,6 +557,7 @@ export interface ChatComposerProps {
   activeThread: Thread | undefined;
   activeThreadRuns: ReadonlyArray<OrchestrationV2Run>;
   readPromptHistory: () => ComposerPromptHistory;
+  readLastUserMessageForMailbox?: (() => MailboxUserMessageAnchor | null) | undefined;
   forceExpandedOnMobile: boolean;
   projectSelectionRequired: boolean;
 
@@ -630,6 +652,17 @@ export interface ChatComposerProps {
     e?: { preventDefault: () => void },
     dispatchMode?: ComposerDispatchMode,
     submissionIntent?: ComposerSubmissionIntent,
+    directAnnotation?: {
+      annotation: PreviewAnnotationPayload;
+      image: ComposerImageAttachment | null;
+    },
+    detachedOverride?: {
+      readonly prompt: string;
+      readonly sendContext: ReturnType<ChatComposerHandle["getSendContext"]>;
+    },
+    sendOptions?: {
+      readonly stayInThread?: boolean;
+    },
   ) => void;
   onSteerNextQueuedMessage: () => boolean;
   captureDetachedSend?: () => (
@@ -643,6 +676,9 @@ export interface ChatComposerProps {
     detachedOverride?: {
       readonly prompt: string;
       readonly sendContext: ReturnType<ChatComposerHandle["getSendContext"]>;
+    },
+    sendOptions?: {
+      readonly stayInThread?: boolean;
     },
   ) => void;
   onResume: () => void;
@@ -855,6 +891,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     supportsQuestionAttachments,
   });
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const {
+    activeView,
+    isMailboxMode,
+    deferThreadInMailbox,
+    snoozeThreadInMailbox,
+    clearThreadDeferral,
+  } = useThreadViews();
+  const markThreadVisited = useMarkThreadVisited();
   const composerDraftTargetKey = composerTargetKey(composerDraftTarget);
   const {
     heldRequestIds,
@@ -1170,6 +1214,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const [savingKeys, setSavingKeys] = useState(false);
   const savingRef = useRef(false);
+  const operateThreadScopeDenied = useEnvironmentScopeDenied(
+    environmentId,
+    AuthOrchestrationOperateScope,
+  );
+  const canQueueOffline =
+    environmentUnavailable !== null &&
+    !operateThreadScopeDenied &&
+    !activePendingProgress &&
+    !isEditingQueuedMessage &&
+    !projectSelectionRequired;
   const attachmentBlockReason =
     (keys.length
       ? duplicateNames
@@ -1181,7 +1235,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (composerImages.length > 0 || composerFiles.length > 0)
       ? gt`Update this server to send files with question answers`
       : null) ??
-    fileCapabilityBlockReason ??
+    (canQueueOffline && !attachmentUploadsCapabilityKnown ? null : fileCapabilityBlockReason) ??
     (supportsAttachmentUploads
       ? needsReattachFileCount > 0
         ? needsReattachFileCount === 1
@@ -1381,7 +1435,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? attachmentBlockReason
       : (attachmentBlockReason ??
         runtimeModeCeilingDenial ??
-        (multipleModelSelections === null ? providerSendBlockReason : null)));
+        (multipleModelSelections === null && !canQueueOffline ? providerSendBlockReason : null)));
   const isSendDisabled = sendDisabledReason !== null;
   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
   const selectedProviderSkills = selectedProviderStatus
@@ -1693,9 +1747,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isSendBusy ||
     composerSendHeld ||
     isSendDisabled ||
-    noProviderAvailable ||
+    (!canQueueOffline && (noProviderAvailable || environmentUnavailable !== null)) ||
     projectSelectionRequired ||
-    environmentUnavailable !== null ||
+    (showResumeAction && environmentUnavailable !== null) ||
     (!hasMessageToSend && !showResumeAction);
   const collapsedComposerPrimaryActionLabel = composerSendHeld
     ? gt`Sending when ready`
@@ -2525,7 +2579,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const submissionTarget = activePendingProgress ? "pending-user-input" : "provider-turn";
   const submissionBlocked = isComposerSubmissionBlocked({
     submissionTarget,
-    noProviderAvailable,
+    noProviderAvailable: canQueueOffline ? false : noProviderAvailable,
     sendDisabledReason,
     attachmentBlockReason,
     environmentUnavailable: environmentUnavailable !== null,
@@ -2543,9 +2597,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const primaryActionSendDisabledReason =
     (activePendingProgress ? attachmentBlockReason : sendDisabledReason) ??
     (speechInput.preparing ? gt`Preparing voice input` : null);
-  const primaryActionEnvironmentUnavailable =
-    environmentUnavailable !== null ||
-    (!activePendingProgress && (noProviderAvailable || projectSelectionRequired));
+  const primaryActionEnvironmentUnavailable = activePendingProgress
+    ? environmentUnavailable !== null
+    : showResumeAction
+      ? environmentUnavailable !== null || noProviderAvailable || projectSelectionRequired
+      : canQueueOffline
+        ? false
+        : environmentUnavailable !== null || noProviderAvailable || projectSelectionRequired;
   const composerSuggestionsVisible =
     composerMenuOpen && !hiddenThread && !speechInput.freezesEditor;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
@@ -2982,7 +3040,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (
       dispatchMode?: ComposerDispatchMode,
       submissionIntent?: ComposerSubmissionIntent,
-      options?: { readonly afterDictation?: boolean },
+      options?: { readonly afterDictation?: boolean; readonly stayInThread?: boolean },
     ) => void
   >(() => {});
   const submitComposer = (
@@ -2993,8 +3051,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       readonly afterDictation?: boolean;
       readonly fromShortcut?: boolean;
       readonly ctrlEnter?: boolean;
+      readonly stayInThread?: boolean;
     },
   ) => {
+    const stayInThreadOption = options?.stayInThread ? { stayInThread: true } : undefined;
     if (brokerDictationCanEnd && brokerDictationSession && !options?.afterDictation) {
       event?.preventDefault();
       const state = dictationState.getState();
@@ -3012,7 +3072,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         if (!composerMountedRef.current || attachmentTargetKeyRef.current !== queuedOwnerKey) {
           return;
         }
-        submitComposerRef.current(dispatchMode, submissionIntent, { afterDictation: true });
+        submitComposerRef.current(dispatchMode, submissionIntent, {
+          afterDictation: true,
+          ...stayInThreadOption,
+        });
       });
       return false;
     }
@@ -3039,7 +3102,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         const stillLive =
           composerMountedRef.current && attachmentTargetKeyRef.current === queuedOwnerKey;
         if (stillLive) {
-          submitComposerRef.current(dispatchMode, submissionIntent, { afterDictation: true });
+          submitComposerRef.current(dispatchMode, submissionIntent, {
+            afterDictation: true,
+            ...stayInThreadOption,
+          });
           return;
         }
         if (!capturedDetachedSend || !capturedSendContext) return;
@@ -3067,34 +3133,45 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           submissionTarget: capturedSubmissionTarget,
           event: undefined,
           onSend: (sendEvent) => {
-            capturedDetachedSend(sendEvent, resolvedDispatchMode, submissionIntent, undefined, {
-              prompt: transcribedText,
-              sendContext: {
-                ...capturedSendContext,
-                ...(latestDraft
-                  ? {
-                      images: latestDraft.images,
-                      files: latestDraft.files,
-                      terminalContexts: latestDraft.terminalContexts,
-                      previewAnnotations: latestDraft.previewAnnotations,
-                      reviewComments: latestDraft.reviewComments,
-                      threadContexts: latestDraft.threadContexts,
-                      environmentContexts: latestDraft.environmentContexts,
-                    }
-                  : {}),
+            capturedDetachedSend(
+              sendEvent,
+              resolvedDispatchMode,
+              submissionIntent,
+              undefined,
+              {
                 prompt: transcribedText,
+                sendContext: {
+                  ...capturedSendContext,
+                  ...(latestDraft
+                    ? {
+                        images: latestDraft.images,
+                        files: latestDraft.files,
+                        terminalContexts: latestDraft.terminalContexts,
+                        previewAnnotations: latestDraft.previewAnnotations,
+                        reviewComments: latestDraft.reviewComments,
+                        threadContexts: latestDraft.threadContexts,
+                        environmentContexts: latestDraft.environmentContexts,
+                      }
+                    : {}),
+                  prompt: transcribedText,
+                },
               },
-            });
+              stayInThreadOption,
+            );
             return true;
           },
         });
       });
       return false;
     }
+    const canOperateForSubmit =
+      readEnvironmentScope(environmentId, AuthOrchestrationOperateScope) ||
+      (canQueueOffline &&
+        !readEnvironmentScopeDenied(environmentId, AuthOrchestrationOperateScope));
     if (
       (activePendingProgress?.isLastQuestion && otherQuestionVoiceActive) ||
       submissionBlocked ||
-      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+      !canOperateForSubmit
     ) {
       event?.preventDefault();
       return false;
@@ -3107,7 +3184,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (
       activeThreadId &&
       questionAttachmentTarget &&
-      submitAfterPreparingImages(() => submitComposerRef.current(dispatchMode, submissionIntent))
+      submitAfterPreparingImages(() =>
+        submitComposerRef.current(dispatchMode, submissionIntent, stayInThreadOption),
+      )
     ) {
       event?.preventDefault();
       return false;
@@ -3159,6 +3238,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               canSteer,
             }),
           submissionIntent,
+          undefined,
+          undefined,
+          stayInThreadOption,
         );
         return !providerInputRejectedRef.current;
       },
@@ -3222,6 +3304,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     );
   };
   const handleSubmitMessageStable = useStableCallback(handleSubmitMessage);
+  const handleSubmitSendOption = (option: ComposerSendOption) => {
+    const running = phase === "running" || phase === "connecting";
+    const dispatchMode: ComposerDispatchMode =
+      option.followUp ??
+      resolveComposerDispatchMode({
+        running,
+        alternateModifier: false,
+        activeTurnDefault: followUpBehavior,
+        canSteer,
+      });
+    submitComposer(
+      undefined,
+      dispatchMode,
+      option.isAlternateFollowUp ? "alternate" : undefined,
+      option.stayInThread ? { stayInThread: true } : undefined,
+    );
+  };
+  const handleSubmitSendOptionStable = useStableCallback(handleSubmitSendOption);
   const submitCitationAndSend = () => {
     return submitComposer(
       undefined,
@@ -3335,6 +3435,81 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       composerEditorRef.current?.isCaretOnVisualEdge(edge) === true,
   );
 
+  const readIsComposerEmptyForMailbox = () =>
+    promptRef.current.trim().length === 0 &&
+    composerImagesRef.current.length === 0 &&
+    composerFilesRef.current.length === 0 &&
+    composerTerminalContextsRef.current.length === 0 &&
+    composerPreviewAnnotations.length === 0 &&
+    composerReviewComments.length === 0 &&
+    (editingQueuedAttachments?.length ?? 0) === 0;
+
+  const advanceMailboxFromComposer = () => {
+    const advance = planAdvanceToNextMailboxThread(routeThreadRef);
+    if (advance) {
+      advance();
+      return;
+    }
+    void navigate({ to: "/" });
+  };
+
+  const handleMailboxDefer = () => {
+    const shell = readThreadShell(routeThreadRef);
+    const threadIsWorking =
+      phase === "running" || phase === "connecting" || (shell !== null && isThreadWorking(shell));
+    const lastUserMessage = threadIsWorking
+      ? (props.readLastUserMessageForMailbox?.() ??
+        findLastUserMessageAnchor({
+          visibleTurnItems: appAtomRegistry.get(
+            environmentThreadDetails.quietVisibleTurnItemsAtom(routeThreadRef),
+          ),
+        }))
+      : null;
+    const applied = deferThreadInMailbox(
+      {
+        environmentId: routeThreadRef.environmentId,
+        id: routeThreadRef.threadId,
+        latestRun: shell?.latestRun ?? activeThread?.latestRun ?? null,
+      },
+      undefined,
+      buildMailboxDeferralOptions({
+        isWorking: threadIsWorking,
+        anchorMessage: lastUserMessage,
+      }),
+    );
+    if (applied) {
+      advanceMailboxFromComposer();
+    }
+  };
+
+  const handleMailboxMarkRead = () => {
+    if (
+      readEnvironmentServerConfigLoaded(routeThreadRef.environmentId) &&
+      !isWebEnvironmentConnectedForMailbox(routeThreadRef.environmentId)
+    ) {
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const shell = readThreadShell(routeThreadRef);
+    const visitedAt = resolveMailboxMarkReadVisitedAt(shell, nowIso);
+    const threadKey = scopedThreadKey(routeThreadRef);
+    markThreadVisited(routeThreadRef, visitedAt);
+    clearThreadDeferral(threadKey);
+    advanceMailboxFromComposer();
+  };
+
+  const handleMailboxSnooze4h = () => {
+    const shell = readThreadShell(routeThreadRef);
+    const applied = snoozeThreadInMailbox(activeView.id, {
+      environmentId: routeThreadRef.environmentId,
+      id: routeThreadRef.threadId,
+      latestRun: shell?.latestRun ?? activeThread?.latestRun ?? null,
+    });
+    if (applied) {
+      advanceMailboxFromComposer();
+    }
+  };
+
   const onComposerCommandKey = (key: string, event: KeyboardEvent, isTaskItem?: boolean) => {
     if (key === "Escape" && composerSendHeld && !event.isComposing) {
       cancelHeldSend();
@@ -3385,6 +3560,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }),
       promptSuggestion: offeredPromptSuggestion,
       dismissPromptSuggestion,
+      mailboxMode: isMailboxMode,
+      isComposerEmpty: readIsComposerEmptyForMailbox(),
+      isMac: isMacPlatform(navigator.platform),
+      onMailboxDefer: handleMailboxDefer,
+      onMailboxMarkRead: handleMailboxMarkRead,
+      onMailboxSnooze: handleMailboxSnooze4h,
     })(key, event, isTaskItem);
   };
 
@@ -3561,6 +3742,35 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     holdsNoAttachedContext &&
     parseCodexFeedbackCommand(composerSendState.trimmedPrompt) !== null;
   const draftRunsLocally = commandRunsLocally || feedbackRunsLocally;
+  const isMailboxAdvanceEligible =
+    routeKind === "server" && isMailboxMode && !draftRunsLocally && pendingPrimaryAction === null;
+  const collapsedSendNeedsExpand = props.resumeCompactionTokens !== null && !props.keepFullHistory;
+  const collapsedSendOptions =
+    showResumeAction || collapsedSendNeedsExpand
+      ? []
+      : resolveComposerSendOptions({
+          editingQueuedMessage: isEditingQueuedMessage,
+          running:
+            (phase === "running" || phase === "connecting") &&
+            !draftRunsLocally &&
+            !canQueueOffline,
+          canSteer: canSteer && !canQueueOffline,
+          followUpBehavior,
+          isMailboxMode,
+          isMailboxAdvanceEligible,
+          deliveryDeferred: canQueueOffline,
+        });
+  const {
+    attachTrigger: attachCollapsedSendTrigger,
+    handlePointerDown: handleCollapsedSendPointerDown,
+    handleContextMenu: handleCollapsedSendContextMenu,
+    consumeSuppressedClick: consumeCollapsedSendSuppressedClick,
+    popover: collapsedSendPopover,
+  } = useComposerSendOptionsPopover({
+    options: collapsedSendOptions,
+    disabled: collapsedComposerPrimaryActionDisabled,
+    onSelectOption: handleSubmitSendOptionStable,
+  });
   const replyBannerItems: readonly ComposerBannerStackItem[] = replyTo
     ? [
         {
@@ -5216,14 +5426,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   stopRef={collapsedStopRef}
                 >
                   <button
+                    ref={attachCollapsedSendTrigger}
                     type="button"
                     data-chat-composer-transition-actions="true"
                     className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground hover:bg-message-action-hover disabled:opacity-64"
                     disabled={collapsedComposerPrimaryActionDisabled}
                     aria-label={collapsedComposerPrimaryActionLabel}
                     aria-busy={composerSendHeld || isSendBusy || undefined}
-                    onPointerDown={(event) => event.preventDefault()}
+                    onPointerDown={(event) => {
+                      event.preventDefault();
+                      handleCollapsedSendPointerDown(event);
+                    }}
+                    onContextMenu={handleCollapsedSendContextMenu}
                     onClick={(event) => {
+                      if (consumeCollapsedSendSuppressedClick(event)) return;
                       event.stopPropagation();
                       if (showResumeAction) onResume();
                       else if (props.resumeCompactionTokens !== null && !props.keepFullHistory)
@@ -5575,6 +5791,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     runId={activeThread?.runtime?.activeRunId ?? null}
                     followUpBehavior={followUpBehavior}
                     canSteer={canSteer}
+                    isMailboxMode={isMailboxMode}
+                    isMailboxAdvanceEligible={isMailboxAdvanceEligible}
                     alternateShortcutLabel={alternateSendShortcutLabel}
                     stopShortcutLabel={stopShortcutLabel}
                     voiceInputActive={voiceInputActive}
@@ -5582,6 +5800,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     isSendHeld={composerSendHeld}
                     sendDisabledReason={primaryActionSendDisabledReason}
                     isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
+                    isOffline={canQueueOffline}
                     isPreparingWorktree={isPreparingWorktree}
                     hasSendableContent={
                       hasMessageToSend || voiceInputActive || brokerDictationCanEnd
@@ -5590,6 +5809,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     preserveComposerFocusOnPointerDown={isMobileViewport}
                     isEditingQueuedMessage={isEditingQueuedMessage}
                     onSubmitMessage={handleSubmitMessageStable}
+                    onSubmitOption={handleSubmitSendOptionStable}
                     onResume={onResume}
                     onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
                     onInterrupt={handleInterruptPrimaryActionStable}
@@ -5648,6 +5868,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   return (
     <>
       {composerForm}
+      {collapsedSendPopover}
       {addingSecret ? (
         <AddSecretDialog
           environmentId={environmentId}

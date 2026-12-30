@@ -334,7 +334,9 @@ const CommandPaletteResultRow = memo(function CommandPaletteResultRow(props: {
       {...(props.index === undefined ? {} : { index: props.index })}
       value={props.item.value}
       active={props.isActive}
+      dimmed={props.item.staleSettled}
       aria-busy={props.isPending || undefined}
+      data-stale-settled={props.item.staleSettled ? "true" : undefined}
       {...(props.item.kind === "action" && props.item.checked !== undefined
         ? { "aria-checked": props.item.checked }
         : {})}

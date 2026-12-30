@@ -544,6 +544,18 @@
       "types": "./src/state/sharedSettings.ts",
       "default": "./src/state/sharedSettings.ts"
     },
+    "./state/synced-setting-convergence": {
+      "types": "./src/state/syncedSettingConvergence.ts",
+      "default": "./src/state/syncedSettingConvergence.ts"
+    },
+    "./state/optimistic-synced-settings": {
+      "types": "./src/state/optimisticSyncedSettings.ts",
+      "default": "./src/state/optimisticSyncedSettings.ts"
+    },
+    "./state/thread-views-sync": {
+      "types": "./src/state/threadViewsSync.ts",
+      "default": "./src/state/threadViewsSync.ts"
+    },
     "./state/shell": {
       "types": "./src/state/shell.ts",
       "default": "./src/state/shell.ts"

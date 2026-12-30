@@ -31,6 +31,20 @@ const shellCacheReadAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make((get) => shellCacheRead(get(environmentShell.stateValueAtom(environmentId)))),
 );
 
+const shellLiveAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make((get) => shellSynced(get(environmentShell.stateValueAtom(environmentId)))),
+);
+
+export const liveShellEnvironmentIdsAtom = Atom.make((get): ReadonlySet<EnvironmentId> => {
+  const catalog = get(environmentCatalog.catalogValueAtom);
+  if (!catalog.isReady) return new Set();
+  const ids = new Set<EnvironmentId>();
+  for (const environmentId of enabledEnvironmentIds(catalog)) {
+    if (get(shellLiveAtom(environmentId))) ids.add(environmentId);
+  }
+  return ids;
+}).pipe(Atom.withLabel("mobile-live-shell-environment-ids"));
+
 /**
  * True once every enabled environment has read its cached shell. A list that paints before
  * then gets the cached rows of one environment at a time.

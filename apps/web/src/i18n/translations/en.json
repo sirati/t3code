@@ -3690,77 +3690,6 @@
   "8d962e28492f3fd6": [["minutes"], "m"],
   "410d2dafa1c24692": [["hours"], "h"],
   "82e06f1c9780e8ed": [["days"], "d"],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Subagent needs approval",
-              "input": "Subagent needs input",
-              "other": "Subagent needs you"
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Side chat needs approval",
-              "input": "Side chat needs input",
-              "other": "Side chat needs you"
-            }
-          ]
-        ]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [["count"], " threads need approval"],
-              "input": [["count"], " threads need input"],
-              "other": [["count"], " threads need you"]
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [["count"], " side chats need approval"],
-              "input": [["count"], " side chats need input"],
-              "other": [["count"], " side chats need you"]
-            }
-          ]
-        ],
-        "subagent": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [["count"], " subagents need approval"],
-              "input": [["count"], " subagents need input"],
-              "other": [["count"], " subagents need you"]
-            }
-          ]
-        ]
-      }
-    ]
-  ],
   "435de8cfdaf4f8f6": [
     [
       "total",
@@ -17772,7 +17701,6 @@
       "c": "More info"
     }
   ],
-  "b98758fde5f1896b": "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open.",
   "8f3543ce0f2efc8f": "Notifications need a supported browser over HTTPS, or the desktop app. Sound only is still available.",
   "ef17f1556922239b": "Notifications are unavailable in this browser. Sound only is still available.",
   "9ee6f063bf6f5ed6": "Allow notifications in your browser or system settings, then choose this option again. Sound only is still available.",
@@ -19212,8 +19140,6 @@
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Latest",
-  "80a5a5cada75eaa6": "Approvals, questions and failures. Finished turns stay quiet.",
-  "cbf6a6bbc17e75e1": "Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.",
   "83ca942c7163904f": "Combine matching repositories across environments.",
   "609da998ca13521e": "Order of projects in the sidebar project picker and command palette.",
   "b4c541137a76b351": "Fold working and monitoring threads into a Working section. They return to the top of the inbox when they need you. The boring sidebar in Labs has no Working section.",
@@ -23788,5 +23714,92 @@
   "c92bbabf1eecd3d7": "T3 Connect join requests",
   "af82430ae1f4707a": "Show a notification when a machine asks to join. Dismissing or rejecting a request silences new notifications for 24 hours.",
   "01a419e11bbdf6df": "Add machine",
-  "db97f5806fa2df30": "Reported name"
+  "db97f5806fa2df30": "Reported name",
+  "0c75cfc80c3a6f31": "Show a toast when another thread finishes, fails, or needs a secret or approval while this app has focus.",
+  "35060ccd7fbb0494": "Needs secret",
+  "3bb3c3d5825fa17a": "Needs secret",
+  "66ddde73c98f8b5b": "Approvals, secrets and failures. Finished turns stay quiet.",
+  "79b6844df5fa8ef0": "needs secret",
+  "82b017dc68eb9865": "System alerts when a thread finishes, fails, or needs a secret or approval. Applies to this device while T3 Code is open.",
+  "9a9d7c945e7e2c30": "needs secret",
+  "a1ab537100fd5734": "Secret",
+  "a60ffc8b207cd701": "Awaiting Secret",
+  "c48b9620cac2f1b7": "Secret needed",
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Subagent needs approval",
+              "input": "Subagent needs input",
+              "other": "Subagent needs you",
+              "secret": "Subagent needs secret"
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Side chat needs approval",
+              "input": "Side chat needs input",
+              "other": "Side chat needs you",
+              "secret": "Side chat needs secret"
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "edf39dbbbbdea018": "Open secret",
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [["count"], " threads need approval"],
+              "input": [["count"], " threads need input"],
+              "other": [["count"], " threads need you"],
+              "secret": [["count"], " threads need secret"]
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [["count"], " side chats need approval"],
+              "input": [["count"], " side chats need input"],
+              "other": [["count"], " side chats need you"],
+              "secret": [["count"], " side chats need secret"]
+            }
+          ]
+        ],
+        "subagent": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [["count"], " subagents need approval"],
+              "input": [["count"], " subagents need input"],
+              "other": [["count"], " subagents need you"],
+              "secret": [["count"], " subagents need secret"]
+            }
+          ]
+        ]
+      }
+    ]
+  ]
 }

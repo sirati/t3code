@@ -158,6 +158,11 @@ describe("resolveThreadStatusPill", () => {
       resolveThreadStatusPill({ thread: { ...thread, hasPendingApprovals: true } })?.label,
     ).toBe("Pending Approval");
     expect(
+      resolveThreadStatusPill({
+        thread: { ...thread, hasPendingSecret: true, hasPendingUserInput: true },
+      })?.label,
+    ).toBe("Awaiting Secret");
+    expect(
       resolveThreadStatusPill({ thread: { ...thread, hasPendingUserInput: true } })?.label,
     ).toBe("Awaiting Input");
     for (const status of ["failed", "completed", "cancelled", "interrupted", "idle"] as const) {

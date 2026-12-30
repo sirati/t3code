@@ -35,7 +35,7 @@ export interface IntentCatalog {
 
 /** Siri and Shortcuts list these; more than this is noise in a picker. */
 const MAX_THREADS = 50;
-const NEEDS_YOU = new Set(["approval", "input", "request", "action"]);
+const NEEDS_YOU = new Set(["approval", "secret", "input", "request", "action"]);
 const RUNNING = new Set(["working", "preparing"]);
 
 export interface IntentCatalogSource {

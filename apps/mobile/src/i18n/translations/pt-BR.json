@@ -2525,7 +2525,6 @@
   "abc04b5094bd38d5": "Mostrar agentes em execução e aprovações pendentes na Tela Bloqueada e na Dynamic Island",
   "1d8d992f311ad550": "Atividade dos agentes",
   "4bc673fc6e560b1e": "Notificações do dispositivo",
-  "cf478ef4da4e52df": "Aprovações, perguntas e trabalho concluído de todos os ambientes da sua conta",
   "e23d70029f516309": "Desativar preferência de Live Activity",
   "3282ec1a1be28f04": "Configurações de Live Updates",
   "e9d767f444ae7a87": "Não foi possível abrir as configurações",
@@ -8321,77 +8320,6 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], "h"],
   "82e06f1c9780e8ed": [["days"], "d"],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "O subagente precisa de aprovação",
-              "input": "O subagente precisa de uma resposta",
-              "other": "O subagente precisa de você"
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "O chat paralelo precisa de aprovação",
-              "input": "O chat paralelo precisa de uma resposta",
-              "other": "O chat paralelo precisa de você"
-            }
-          ]
-        ]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [["count"], " threads precisam de aprovação"],
-              "input": [["count"], " threads precisam de uma resposta"],
-              "other": [["count"], " threads precisam de você"]
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [["count"], " chats paralelos precisam de aprovação"],
-              "input": [["count"], " chats paralelos precisam de uma resposta"],
-              "other": [["count"], " chats paralelos precisam de você"]
-            }
-          ]
-        ],
-        "subagent": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [["count"], " subagentes precisam de aprovação"],
-              "input": [["count"], " subagentes precisam de uma resposta"],
-              "other": [["count"], " subagentes precisam de você"]
-            }
-          ]
-        ]
-      }
-    ]
-  ],
   "435de8cfdaf4f8f6": [
     [
       "total",
@@ -14575,7 +14503,6 @@
   "308d0f4d21435be5": [["target"], " não está online no T3 Code."],
   "8b02d3cdb4d6ac64": "Inicie o T3 Code lá e reconecte para vincular sem um código de pareamento.",
   "652e3e4292197762": "Só quando uma thread precisar de você",
-  "c484a6192b725afd": "Aprovações, perguntas e falhas. Turnos concluídos ficam em silêncio.",
   "733b1f24386eec96": "Não foi possível atualizar as notificações",
   "4c4d9a8e710982ea": [
     "Sua escolha foi salva, mas este dispositivo não conseguiu acessar o ",
@@ -14810,5 +14737,90 @@
   "35191466396e93e0": ["+", ["percent"], "% agora"],
   "eb1790e015a8b351": ["+", ["percent"], "% Renova em instantes"],
   "8e371011c030c973": ["+", ["percent"], "% em ", ["duration"]],
-  "69b9a667f6add019": ["Referência em ", ["source"]]
+  "69b9a667f6add019": ["Referência em ", ["source"]],
+  "412d9915cc66759e": "Segredo",
+  "24a977787dd3ae37": "Segredo",
+  "0b63797c4e206ea0": "Aprovações, segredos e trabalho concluído de todos os ambientes da sua conta",
+  "3bb3c3d5825fa17a": "Precisa de segredo",
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "O subagente precisa de aprovação",
+              "input": "O subagente precisa de uma resposta",
+              "other": "O subagente precisa de você",
+              "secret": "O subagente precisa de um segredo"
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "O chat paralelo precisa de aprovação",
+              "input": "O chat paralelo precisa de uma resposta",
+              "other": "O chat paralelo precisa de você",
+              "secret": "O chat paralelo precisa de um segredo"
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [["count"], " threads precisam de aprovação"],
+              "input": [["count"], " threads precisam de uma resposta"],
+              "other": [["count"], " threads precisam de você"],
+              "secret": [["count"], " threads precisam de um segredo"]
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [["count"], " chats paralelos precisam de aprovação"],
+              "input": [["count"], " chats paralelos precisam de uma resposta"],
+              "other": [["count"], " chats paralelos precisam de você"],
+              "secret": [["count"], " chats paralelos precisam de um segredo"]
+            }
+          ]
+        ],
+        "subagent": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [["count"], " subagentes precisam de aprovação"],
+              "input": [["count"], " subagentes precisam de uma resposta"],
+              "other": [["count"], " subagentes precisam de você"],
+              "secret": [["count"], " subagentes precisam de um segredo"]
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "c48b9620cac2f1b7": "Segredo necessário",
+  "a6be6438300524a5": "Abrir segredo",
+  "752cc590300999e5": ["Abrir segredo de ", ["title"]],
+  "485f36675aac6af5": ["Abrir chat paralelo ", ["title"], ", precisa de segredo"],
+  "c9528d65ccbcd973": "Aprovações, segredos e falhas. Turnos concluídos ficam em silêncio."
 }

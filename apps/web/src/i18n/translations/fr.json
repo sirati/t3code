@@ -3800,77 +3800,6 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], " h"],
   "82e06f1c9780e8ed": [["days"], " j"],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Le sous-agent attend une approbation",
-              "input": "Le sous-agent attend une réponse",
-              "other": "Le sous-agent a besoin de vous"
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "La discussion annexe attend une approbation",
-              "input": "La discussion annexe attend une réponse",
-              "other": "La discussion annexe a besoin de vous"
-            }
-          ]
-        ]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [["count"], " fils attendent une approbation"],
-              "input": [["count"], " fils attendent une réponse"],
-              "other": [["count"], " fils ont besoin de vous"]
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [["count"], " discussions annexes attendent une approbation"],
-              "input": [["count"], " discussions annexes attendent une réponse"],
-              "other": [["count"], " discussions annexes ont besoin de vous"]
-            }
-          ]
-        ],
-        "subagent": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [["count"], " sous-agents attendent une approbation"],
-              "input": [["count"], " sous-agents attendent une réponse"],
-              "other": [["count"], " sous-agents ont besoin de vous"]
-            }
-          ]
-        ]
-      }
-    ]
-  ],
   "435de8cfdaf4f8f6": [
     [
       "total",
@@ -18074,7 +18003,6 @@
       "c": "En savoir plus"
     }
   ],
-  "b98758fde5f1896b": "Alertes système quand un fil se termine, échoue ou attend une réponse ou une approbation. S’applique à cet appareil tant que T3 Code est ouvert.",
   "8f3543ce0f2efc8f": "Les notifications nécessitent un navigateur compatible via HTTPS, ou l’app de bureau. Le son seul reste disponible.",
   "ef17f1556922239b": "Les notifications ne sont pas disponibles dans ce navigateur. Le son seul reste disponible.",
   "9ee6f063bf6f5ed6": "Autorisez les notifications dans les paramètres de votre navigateur ou de votre système, puis choisissez à nouveau cette option. Le son seul reste disponible.",
@@ -19536,8 +19464,6 @@
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Dernière",
-  "80a5a5cada75eaa6": "Approbations, questions et échecs. Les tours terminés restent silencieux.",
-  "cbf6a6bbc17e75e1": "Affiche une notification quand un autre fil se termine, échoue ou attend une réponse ou une approbation pendant que l’app est active.",
   "83ca942c7163904f": "Regroupe les dépôts identiques de tous les environnements.",
   "609da998ca13521e": "Ordre des projets dans le sélecteur de la barre latérale et dans la palette de commandes.",
   "b4c541137a76b351": "Regroupe les fils en cours et en surveillance dans une section En cours. Ils reviennent en haut de la boîte de réception quand ils ont besoin de vous. La barre latérale classique de Labs n’a pas de section En cours.",
@@ -24202,5 +24128,92 @@
   "c92bbabf1eecd3d7": "Demandes d’accès à T3 Connect",
   "af82430ae1f4707a": "Afficher une notification lorsqu’une machine demande à rejoindre T3 Connect. Fermer la notification ou refuser la demande suspend les notifications pendant 24 heures.",
   "01a419e11bbdf6df": "Ajouter une machine",
-  "db97f5806fa2df30": "Nom déclaré"
+  "db97f5806fa2df30": "Nom déclaré",
+  "0c75cfc80c3a6f31": "Affiche une notification quand un autre fil se termine, échoue ou attend un secret ou une approbation pendant que l’app est active.",
+  "35060ccd7fbb0494": "Secret requis",
+  "3bb3c3d5825fa17a": "Secret requis",
+  "66ddde73c98f8b5b": "Approbations, secrets et échecs. Les tours terminés restent silencieux.",
+  "79b6844df5fa8ef0": "secret requis",
+  "82b017dc68eb9865": "Alertes système quand un fil se termine, échoue ou attend un secret ou une approbation. S’applique à cet appareil tant que T3 Code est ouvert.",
+  "9a9d7c945e7e2c30": "secret requis",
+  "a1ab537100fd5734": "Secret",
+  "a60ffc8b207cd701": "Secret attendu",
+  "c48b9620cac2f1b7": "Secret requis",
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Le sous-agent attend une approbation",
+              "input": "Le sous-agent attend une réponse",
+              "other": "Le sous-agent a besoin de vous",
+              "secret": "Le sous-agent attend un secret"
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "La discussion annexe attend une approbation",
+              "input": "La discussion annexe attend une réponse",
+              "other": "La discussion annexe a besoin de vous",
+              "secret": "La discussion annexe attend un secret"
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "edf39dbbbbdea018": "Ouvrir le secret",
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [["count"], " fils attendent une approbation"],
+              "input": [["count"], " fils attendent une réponse"],
+              "other": [["count"], " fils ont besoin de vous"],
+              "secret": [["count"], " fils attendent un secret"]
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [["count"], " discussions annexes attendent une approbation"],
+              "input": [["count"], " discussions annexes attendent une réponse"],
+              "other": [["count"], " discussions annexes ont besoin de vous"],
+              "secret": [["count"], " discussions annexes attendent un secret"]
+            }
+          ]
+        ],
+        "subagent": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [["count"], " sous-agents attendent une approbation"],
+              "input": [["count"], " sous-agents attendent une réponse"],
+              "other": [["count"], " sous-agents ont besoin de vous"],
+              "secret": [["count"], " sous-agents attendent un secret"]
+            }
+          ]
+        ]
+      }
+    ]
+  ]
 }

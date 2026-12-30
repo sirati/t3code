@@ -30,6 +30,8 @@ export interface SubagentRequestAwareness {
   readonly updatedAt: DateTime.Utc;
   /** A card only the user can answer, rather than an approval. */
   readonly waitsForInput?: boolean;
+  /** A pending secret request only the user can answer. */
+  readonly waitsForSecret?: boolean;
 }
 
 /**
@@ -54,7 +56,11 @@ export function subagentUserWait(
     | "pendingBackgroundTasks"
     | "pendingRuntimeRequest"
   >,
-): { readonly id: string; readonly waitsForInput: boolean } | null {
+): {
+  readonly id: string;
+  readonly waitsForInput: boolean;
+  readonly waitsForSecret?: boolean;
+} | null {
   const subagent =
     thread.lineage.relationshipToParent === "subagent" && !isProviderNativeSubagentThread(thread);
   if (!subagent && thread.lineage.sideChat !== true) return null;
@@ -63,12 +69,15 @@ export function subagentUserWait(
     subagent &&
     request !== null &&
     request.kind !== "auth_refresh" &&
-    (request.kind !== "user_input" || request.userOnly === true) &&
+    (request.kind !== "user_input" || request.secret === true) &&
     // The activity run stays set when a follow-up is queued behind a blocked run.
-    // A link card still asks the user after the run that posted it ends.
-    (thread.activityRunStatus != null || request.kind === "user_input")
+    (thread.activityRunStatus != null || request.secret === true)
   ) {
-    return { id: request.id, waitsForInput: request.kind === "user_input" };
+    return {
+      id: request.id,
+      waitsForInput: request.kind === "user_input",
+      ...(request.secret === true ? { waitsForSecret: true } : {}),
+    };
   }
   // The newest mark wins, ties by task id, so roster order never changes the wait. The mark time
   // is in the id so a re-mark alerts again; undated marks keep their older id.
@@ -137,10 +146,11 @@ export function projectThreadAwarenessV2(
   const { environmentId, project, thread } = input;
   if (!isListedThreadLineage(thread.lineage)) return null;
   const subagentRequest = input.pendingSubagentRequest ?? null;
-  const phase = resolveThreadAwarenessPhaseV2(thread, subagentRequest);
-  if (phase === null) {
+  const resolved = resolveThreadAwarenessPhaseV2(thread, subagentRequest);
+  if (resolved === null) {
     return null;
   }
+  const { phase, secret } = resolved;
   // A stopped run, or a scheduled check that said nothing, has no result to announce.
   if (
     phase === "completed" &&
@@ -175,7 +185,7 @@ export function projectThreadAwarenessV2(
     projectTitle: project.title,
     threadTitle: thread.title,
     phase,
-    headline: headlineForPhase(phase),
+    headline: secret ? WAITING_FOR_SECRET_HEADLINE : headlineForPhase(phase),
     ...(detail === undefined ? {} : { detail }),
     modelTitle: thread.modelSelection.model,
     // A child's request leaves the parent's own timestamp alone. Alerts are
@@ -189,39 +199,55 @@ export function projectThreadAwarenessV2(
   };
 }
 
+export const WAITING_FOR_SECRET_HEADLINE = "Waiting for secret";
+
 function resolveThreadAwarenessPhaseV2(
   thread: ProjectThreadAwarenessV2Input["thread"],
   subagentRequest: SubagentRequestAwareness | null,
-): AgentAwarenessPhase | null {
-  if (thread.pendingRuntimeRequest?.kind === "user_input") return "waiting_for_input";
+): { readonly phase: AgentAwarenessPhase; readonly secret?: boolean } | null {
+  if (
+    thread.pendingRuntimeRequest?.kind === "user_input" &&
+    thread.pendingRuntimeRequest.secret === true
+  ) {
+    return { phase: "waiting_for_input", secret: true };
+  }
   if (
     thread.pendingRuntimeRequest !== null &&
+    thread.pendingRuntimeRequest.kind !== "user_input" &&
     thread.pendingRuntimeRequest.kind !== "auth_refresh"
   ) {
-    return "waiting_for_approval";
+    return { phase: "waiting_for_approval" };
   }
   if (backgroundWorkNeedsUserAction(thread.pendingBackgroundTasks ?? [])) {
-    return "waiting_for_input";
+    return { phase: "waiting_for_input" };
   }
   // The parent can finish its own turn while a delegated child keeps working,
   // so a child's request outranks the parent's run status.
   if (subagentRequest !== null) {
-    return subagentRequest.waitsForInput === true ? "waiting_for_input" : "waiting_for_approval";
+    if (subagentRequest.waitsForSecret === true) {
+      return { phase: "waiting_for_input", secret: true };
+    }
+    return {
+      phase: subagentRequest.waitsForInput === true ? "waiting_for_input" : "waiting_for_approval",
+    };
   }
   switch (thread.activityRunStatus ?? thread.status) {
     case "preparing":
     case "starting":
-      return "starting";
+      return { phase: "starting" };
     case "running":
     case "waiting":
-      return "running";
+      return { phase: "running" };
     case "completed":
-      return backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) ||
-        monitorHoldsWakeCompletion(thread)
-        ? "running"
-        : "completed";
+      return {
+        phase:
+          backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) ||
+          monitorHoldsWakeCompletion(thread)
+            ? "running"
+            : "completed",
+      };
     case "failed":
-      return "failed";
+      return { phase: "failed" };
     case "idle":
     case "queued":
     case "interrupted":

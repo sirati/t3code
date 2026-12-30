@@ -54,6 +54,7 @@ import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
+import { classifyAcpNativeSessionUnusableError } from "@t3tools/provider-acp/server/adapter";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -119,6 +120,7 @@ import {
   ContextHandoffBackgroundWorkError,
   knownProviderFailureMessage,
   makeProviderFailure,
+  structuredCauseFailure,
 } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -370,6 +372,9 @@ const isProviderAdapterTurnStartError = Schema.is(ProviderAdapter.ProviderAdapte
 const isProviderAdapterOpenSessionError = Schema.is(
   ProviderAdapter.ProviderAdapterOpenSessionError,
 );
+const isProviderAdapterResumeThreadError = Schema.is(
+  ProviderAdapter.ProviderAdapterResumeThreadError,
+);
 
 /**
  * Claude refuses these before it reads the prompt: replacing a process running background work,
@@ -401,25 +406,64 @@ const outcomeUnknown = (error: unknown): boolean =>
   (Predicate.hasProperty(error, "cause") && outcomeUnknown(error.cause));
 
 // An ACP agent that restarted under a loaded thread reloads its session when the turn starts, before
-// any prompt. A failed reload is a failed resume that surfaced after the run began.
-const NATIVE_SESSION_LOAD_METHODS: ReadonlySet<unknown> = new Set([
-  "session/load",
-  "session/resume",
-]);
-
+// any prompt. Only a demonstrably unusable native session (never transient/timeout/auth/quota errors)
+// may abandon the live session and recover in a fresh one.
 const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
 
-// A lost connection names no method; startTurn fails before the prompt, so the reload never finished.
-const ACP_CONNECTION_LOST_TAGS = [
-  "AcpTransportError",
-  "AcpProcessExitedError",
-  "AcpInputStreamEndedError",
-] as const;
+const errorRequiresSignIn = (error: unknown): boolean => {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 16 && current != null && !seen.has(current); depth++) {
+    seen.add(current);
+    if (Cause.isCause(current)) {
+      current = Cause.squash(current);
+      continue;
+    }
+    if (
+      (isProviderAdapterOpenSessionError(current) && current.requiresSignIn === true) ||
+      (isProviderAdapterResumeThreadError(current) && current.requiresSignIn === true) ||
+      (isAcpRequestError(current) && current.code === -32000)
+    ) {
+      return true;
+    }
+    if (typeof current === "object" && "cause" in current) {
+      current = (current as Record<string, unknown>).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+};
 
-const nativeSessionLoadFailed = (error: unknown): boolean =>
-  (isAcpRequestError(error) && NATIVE_SESSION_LOAD_METHODS.has(error.method)) ||
-  ACP_CONNECTION_LOST_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
-  (Predicate.hasProperty(error, "cause") && nativeSessionLoadFailed(error.cause));
+const skipStartRetry = (error: unknown): boolean => {
+  if (errorRequiresSignIn(error) || Predicate.isTagged(error, "ProviderWorkspaceMissingError")) {
+    return true;
+  }
+  const structured = structuredCauseFailure(error);
+  return structured?.class === "usage_limit" || structured?.retryable === false;
+};
+
+const nativeSessionUnusableReason = (
+  error: unknown,
+): ProviderAdapter.ProviderAdapterNativeSessionUnusableReason | undefined => {
+  if (errorRequiresSignIn(error) || structuredCauseFailure(error)?.class === "usage_limit") {
+    return undefined;
+  }
+  return classifyAcpNativeSessionUnusableError(error, { requireLoadOrResumeMethod: true });
+};
+
+const canRecoverResumeFailureInFreshSession = (
+  error: ProviderAdapter.ProviderAdapterError,
+): ProviderAdapter.ProviderAdapterNativeSessionUnusableReason | undefined => {
+  if (error._tag === "ProviderAdapterThreadInUseError" || outcomeUnknown(error)) {
+    return undefined;
+  }
+  if (!isProviderAdapterResumeThreadError(error)) return undefined;
+  if (error.requiresSignIn === true || structuredCauseFailure(error)?.class === "usage_limit") {
+    return undefined;
+  }
+  return error.nativeSessionUnusable;
+};
 
 /**
  * Whether a non-truncating provider's native session lost the conversation kept before `run`.
@@ -1466,6 +1510,12 @@ export const layer: Layer.Layer<
           readonly message?: string;
           readonly code?: string;
         }) {
+          const failure = makeProviderFailure({
+            cause: failed.error,
+            message: failed.message ?? startFailureMessage(failed.error),
+            class: "provider_error",
+            code: failed.code,
+          });
           yield* writeBeforeStart({
             run,
             rootNode,
@@ -1478,13 +1528,8 @@ export const layer: Layer.Layer<
             itemProviderThreadId: providerThread.id,
             item: {
               type: "error",
-              title: failed.title,
-              failure: makeProviderFailure({
-                cause: failed.error,
-                message: failed.message ?? startFailureMessage(failed.error),
-                class: "provider_error",
-                code: failed.code,
-              }),
+              title: failure.class === "usage_limit" ? "Usage limit reached" : failed.title,
+              failure,
             },
           });
         },
@@ -1942,12 +1987,10 @@ export const layer: Layer.Layer<
       );
       if (sessionResult._tag === "Failure") {
         const failure = sessionResult.failure;
-        const requiresSignIn =
-          "cause" in failure &&
-          isProviderAdapterOpenSessionError(failure.cause) &&
-          failure.cause.requiresSignIn === true;
         const workspaceMissing = failure._tag === "ProviderWorkspaceMissingError";
-        if (input.willRetry === true && !requiresSignIn && !workspaceMissing) return yield* failure;
+        if (input.willRetry === true && !skipStartRetry(failure) && !workspaceMissing) {
+          return yield* failure;
+        }
         yield* settleStartFailure({
           signal: "provider-session-open-failure",
           title: "Provider session failed to open",
@@ -2156,7 +2199,11 @@ export const layer: Layer.Layer<
       ) {
         const loaded = yield* Effect.result(load);
         if (loaded._tag === "Success") return loaded.success;
-        if (input.willRetry === true && !outcomeUnknown(loaded.failure)) {
+        if (
+          input.willRetry === true &&
+          !outcomeUnknown(loaded.failure) &&
+          !skipStartRetry(loaded.failure)
+        ) {
           return yield* loaded.failure;
         }
         yield* settleStartFailure({
@@ -3258,14 +3305,20 @@ export const layer: Layer.Layer<
         resumedHandoffContext = undefined;
         resumedRetryHandoff = undefined;
         if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
-        // Another client is still writing to the native thread, the provider may have resumed it
-        // without answering, or it is an import with nothing to carry over. A fresh session would
-        // split the conversation.
+        const syntheticResumeRecovery =
+          uncertainDelivery || nativeSessionLacksKeptTurns || rejectedHistory;
+        const resumeUnusableReason =
+          resumed._tag === "Failure" && !syntheticResumeRecovery
+            ? canRecoverResumeFailureInFreshSession(resumed.failure)
+            : undefined;
+        // Keep the live native session intact on transient, quota, auth, timeout, startup,
+        // or in-use failures (or when an import requires its existing session) so the next
+        // retry resumes the warm native session instead of replacing it with a same-model
+        // context handoff.
         if (
           resumed._tag === "Failure" &&
-          (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
-            requireExistingSession ||
-            outcomeUnknown(resumed.failure))
+          (requireExistingSession ||
+            (!syntheticResumeRecovery && resumeUnusableReason === undefined))
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
         }
@@ -3283,6 +3336,9 @@ export const layer: Layer.Layer<
                 : resumed._tag === "Success"
                   ? "handoff_budget_exhausted"
                   : "resume_failed",
+          ...(resumeUnusableReason === undefined
+            ? {}
+            : { nativeSessionUnusable: resumeUnusableReason }),
           errorTag: resumed._tag === "Failure" ? resumed.failure._tag : "ContextHandoffBudgetError",
         });
         // Until a replacement starts, a retry must not resume or prompt the abandoned native
@@ -3889,9 +3945,9 @@ export const layer: Layer.Layer<
                   ...(bareCommand === undefined ? {} : { bareCommand }),
                 });
           yield* operation.pipe(
-            // Clear pending handoff markers for refused prompts so the next turn retains the native session.
+            // Clear pending handoff markers for refused prompts or lost-session loads so the next turn retains them.
             Effect.tapError((error) =>
-              refusedBeforePrompt(error) || nativeSessionLoadFailed(error)
+              refusedBeforePrompt(error) || nativeSessionUnusableReason(error) !== undefined
                 ? Effect.all(
                     [
                       delivery.unsent,
@@ -3975,10 +4031,11 @@ export const layer: Layer.Layer<
           turnInput: ProviderAdapter.ProviderAdapterTurnInput,
           error: ProviderAdapter.ProviderAdapterError,
         ) {
+          const unusableReason = nativeSessionUnusableReason(error);
           if (
             resumeFellBack ||
             requireExistingSession ||
-            !nativeSessionLoadFailed(error) ||
+            unusableReason === undefined ||
             outcomeUnknown(error) ||
             !(yield* isCurrentAttemptInStatus("running")) ||
             (yield* hasPendingWork(runningProviderThread))
@@ -3989,6 +4046,7 @@ export const layer: Layer.Layer<
             providerThreadId: providerThread.id,
             runId,
             reason: "native_session_lost_on_start",
+            nativeSessionUnusable: unusableReason,
             errorTag: error._tag,
           });
           const replacement = yield* session.ensureThread({

@@ -877,7 +877,8 @@ export const AntigravityDriver: ProviderDriver<
         threadEnvironment === undefined
           ? processEnvironment
           : { ...processEnvironment, ...threadEnvironment };
-      const relayConfigured = hasAntigravityRelayUrl(threadBaseEnv);
+      const relayConfigured =
+        auth.authMethod === "oauth-personal" && hasAntigravityRelayUrl(threadBaseEnv);
       const scopedThreadId = yield* AgentScopeThreadId;
       const pinStore = yield* CliproxyAccountPinStore;
       const resolvedPinAccount = relayConfigured
@@ -927,6 +928,7 @@ export const AntigravityDriver: ProviderDriver<
         })
           ? splitSessionEnvironment(spawn.env ?? {}, processEnvironment)
           : undefined;
+      const isSharedProcess = shared !== undefined && !relayConfigured;
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
         authMethod: auth.authMethod,
@@ -991,6 +993,7 @@ export const AntigravityDriver: ProviderDriver<
       return {
         ...runtime,
         profileMcpLogFile: sharedLogFile,
+        isSharedProcess,
         setMode: (modeId: string) =>
           runtime.getModeState.pipe(
             Effect.flatMap((modeState) =>

@@ -197,6 +197,7 @@ export const ProviderSessionReleaseReason = Schema.Literals([
   "idle_timeout",
   "runtime_error",
   "manual_shutdown",
+  "memory_recycle",
   "server_shutdown",
 ]);
 export type ProviderSessionReleaseReason = typeof ProviderSessionReleaseReason.Type;
@@ -293,8 +294,17 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 ]);
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
+export interface LiveAntigravitySessionInfo {
+  readonly providerSessionId: ProviderSessionId;
+  readonly attachedThreadIds: ReadonlyArray<ThreadId>;
+  readonly hasPendingBackgroundWork: boolean;
+  readonly isSharedProcess?: boolean;
+}
+
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
+  /** Snapshot of live Antigravity sessions and whether each currently reports pending background work. */
+  readonly listLiveAntigravitySessions?: Effect.Effect<ReadonlyArray<LiveAntigravitySessionInfo>>;
   readonly open: (input: {
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
@@ -468,7 +478,9 @@ function releaseStatusFor(
 function releasedRuntimeRequestStatusFor(
   reason: ProviderSessionReleaseReason,
 ): OrchestrationV2RuntimeRequest["status"] {
-  return reason === "manual_shutdown" || reason === "server_shutdown" ? "cancelled" : "expired";
+  return reason === "manual_shutdown" || reason === "memory_recycle" || reason === "server_shutdown"
+    ? "cancelled"
+    : "expired";
 }
 
 function sessionKey(providerSessionId: ProviderSessionId): string {
@@ -3288,6 +3300,13 @@ export const layerWithOptions = (
           get providerSession() {
             return runtime.providerSession;
           },
+          ...(runtime.isSharedProcess === undefined
+            ? {}
+            : {
+                get isSharedProcess() {
+                  return runtime.isSharedProcess === true;
+                },
+              }),
           subscribeEvents,
           events: Stream.unwrap(
             subscribeEvents().pipe(Effect.map((subscription) => subscription.events)),
@@ -4135,6 +4154,28 @@ export const layerWithOptions = (
 
       return ProviderSessionManagerV2.of({
         shutdown,
+        listLiveAntigravitySessions: Effect.gen(function* () {
+          const current = yield* Ref.get(sessions);
+          const live: Array<LiveAntigravitySessionInfo> = [];
+          for (const entry of current.values()) {
+            if (entry.runtime.driver !== "antigravity") continue;
+            const hasPendingRuntimeWork =
+              entry.runtime.hasPendingBackgroundWork === undefined
+                ? false
+                : yield* entry.runtime.hasPendingBackgroundWork.pipe(
+                    // Fail safe: if probing pending work fails, treat as pending so background jobs are never killed.
+                    Effect.catchCause(() => Effect.succeed(true)),
+                  );
+            const hasPreparingCompactions = (yield* Ref.get(entry.preparingCompactions)) > 0;
+            live.push({
+              providerSessionId: entry.runtime.providerSessionId,
+              attachedThreadIds: [...entry.attachedThreadIds],
+              hasPendingBackgroundWork: hasPendingRuntimeWork || hasPreparingCompactions,
+              isSharedProcess: entry.runtime.isSharedProcess === true,
+            });
+          }
+          return live;
+        }).pipe(Effect.withSpan("ProviderSessionManagerV2.listLiveAntigravitySessions")),
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
           const live = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
           yield* checkDriver(input, live?.runtime.driver ?? (yield* lookupAdapter(input)).driver);

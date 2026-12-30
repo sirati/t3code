@@ -36,6 +36,7 @@ import {
   GitForkIcon,
   MessagesSquareIcon,
   PencilIcon,
+  RefreshCwIcon,
   XIcon,
 } from "lucide-react";
 import * as DateTime from "effect/DateTime";
@@ -669,14 +670,21 @@ function QueuedMessage(props: {
   const bodyVisible = fold === null || expanded;
 
   if (attribution === "fork-disruption" && presentation?.forkDisruption !== undefined) {
-    const forkLabel = m(forkDisruptionQueuedLabelKey(presentation.forkDisruption.kind));
+    const forkLabel = m(
+      forkDisruptionQueuedLabelKey(
+        presentation.forkDisruption.kind,
+        presentation.forkDisruption.reason,
+      ),
+    );
+    const DisruptionIcon =
+      presentation.forkDisruption.reason === "memory-recycle" ? RefreshCwIcon : GitForkIcon;
     return (
       <>
         <div
           data-fork-disruption-queued={presentation.forkDisruption.kind}
           className="flex min-w-0 items-center gap-1.5 rounded-full border border-dashed border-muted-foreground/30 px-2.5 py-1 text-xs text-muted-foreground"
         >
-          <GitForkIcon aria-hidden="true" className="size-3.5 shrink-0 text-icon-muted" />
+          <DisruptionIcon aria-hidden="true" className="size-3.5 shrink-0 text-icon-muted" />
           <span>{forkLabel}</span>
         </div>
         <div className="flex items-center gap-0.5 pe-1 text-xs text-muted-foreground">

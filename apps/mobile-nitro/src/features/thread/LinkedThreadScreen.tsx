@@ -75,13 +75,14 @@ function LinkedThreadEntry(props: {
       presentation.forkDisruption !== undefined
     ) {
       const kind = presentation.forkDisruption.kind;
+      const reason = presentation.forkDisruption.reason;
       const continued =
         kind === "yield" &&
         props.forkDisruptionState.byYieldMessageId.get(entry.message.id)?.continued === true;
       return (
         <ThreadContextDivider
-          icon="arrow.triangle.branch"
-          label={m(forkDisruptionTimelineLabelKey({ kind, continued, active: false }))}
+          icon={reason === "memory-recycle" ? "arrow.clockwise" : "arrow.triangle.branch"}
+          label={m(forkDisruptionTimelineLabelKey({ kind, reason, continued, active: false }))}
         />
       );
     }

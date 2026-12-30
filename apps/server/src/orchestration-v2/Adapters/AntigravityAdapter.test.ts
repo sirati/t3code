@@ -5329,5 +5329,71 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
           );
         }).pipe(Effect.provide(layerSession)),
     );
+
+    it.effect("plumbs isSharedProcess from Antigravity runtime to session runtime", () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const instanceId = ProviderInstanceId.make("antigravity-shared-flag");
+        const modelSelection: ModelSelection = { instanceId, model: "gemini-test-low" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+
+        const makeAdapterWithFlag = (isSharedProcess: boolean | undefined) =>
+          makeAntigravityAdapter({
+            instanceId,
+            selfInvocation,
+            withProcess: (_stop, task) => task,
+            defaultModel: Effect.undefined,
+            makeRuntime: (runtimeInput) =>
+              Effect.gen(function* () {
+                const fake = yield* makeFakeAcpRuntime({
+                  sessionId: SESSION_ID,
+                  initializeResult: agyInit(),
+                  configOptions: agyConfigOptions(),
+                  modes: agyModes(),
+                  models: agyModels(),
+                  onPrompt: () => Effect.succeed(END_TURN),
+                });
+                yield* Effect.addFinalizer(() => fake.controller.close());
+                const attached = fake.attach(runtimeInput);
+                return isSharedProcess === undefined ? attached : { ...attached, isSharedProcess };
+              }),
+          });
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const sharedAdapter = yield* makeAdapterWithFlag(true);
+            const sharedSession = yield* sharedAdapter.openSession({
+              threadId: ThreadId.make("thread-agy-shared-true"),
+              providerSessionId: ProviderSessionId.make("provider-session-agy-shared-true"),
+              modelSelection,
+              runtimePolicy,
+            });
+            assert.equal(sharedSession.isSharedProcess, true);
+
+            const dedicatedAdapter = yield* makeAdapterWithFlag(false);
+            const dedicatedSession = yield* dedicatedAdapter.openSession({
+              threadId: ThreadId.make("thread-agy-shared-false"),
+              providerSessionId: ProviderSessionId.make("provider-session-agy-shared-false"),
+              modelSelection,
+              runtimePolicy,
+            });
+            assert.equal(dedicatedSession.isSharedProcess, false);
+
+            const omittedAdapter = yield* makeAdapterWithFlag(undefined);
+            const omittedSession = yield* omittedAdapter.openSession({
+              threadId: ThreadId.make("thread-agy-shared-omitted"),
+              providerSessionId: ProviderSessionId.make("provider-session-agy-shared-omitted"),
+              modelSelection,
+              runtimePolicy,
+            });
+            assert.equal(omittedSession.isSharedProcess, false);
+          }),
+        );
+      }).pipe(Effect.provide(layerSession)),
+    );
   });
 });

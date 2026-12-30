@@ -4,6 +4,9 @@
     "modules": ["T3QuicTunnelModule"]
   },
   "android": {
-    "modules": ["expo.modules.t3quictunnel.T3QuicTunnelModule"]
+    "modules": [
+      "expo.modules.t3quictunnel.T3QuicTunnelModule",
+      "expo.modules.t3quictunnel.T3AndroidSelfUpdateModule"
+    ]
   }
 }

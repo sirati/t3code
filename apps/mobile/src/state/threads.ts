@@ -4,6 +4,8 @@ import {
   createEnvironmentThreadDetailAtoms,
   createEnvironmentThreadShellAtoms,
   createEnvironmentThreadStateAtoms,
+  EMPTY_ENVIRONMENT_THREAD_STATE,
+  type EnvironmentThreadState,
   startIdleThreadPageSaver,
   createOlderSettledThreadAtoms,
   createThreadEnvironmentAtoms,
@@ -15,6 +17,8 @@ import {
   createSteadyShellAtoms,
 } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 
 import { environmentCatalog } from "../connection/catalog";
@@ -156,6 +160,79 @@ export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({
 // Long enough for the opened screen to subscribe; its subscription keeps the thread after this.
 const OPENING_THREAD_HOLD_MS = 3_000;
 
+const activeObservedThreads = new Map<
+  string,
+  { readonly environmentId: EnvironmentId; readonly threadId: ThreadId; count: number }
+>();
+
+function retainObservedThread(environmentId: EnvironmentId, threadId: ThreadId): () => void {
+  const key = scopedThreadKey(environmentId, threadId);
+  const existing = activeObservedThreads.get(key);
+  if (existing) {
+    existing.count += 1;
+  } else {
+    activeObservedThreads.set(key, { environmentId, threadId, count: 1 });
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const entry = activeObservedThreads.get(key);
+    if (!entry) return;
+    entry.count -= 1;
+    if (entry.count <= 0) {
+      activeObservedThreads.delete(key);
+    }
+  };
+}
+
+export const observedThreadMountAtom = Atom.family((key: string) =>
+  Atom.make((get) => {
+    const idx = key.indexOf("\0");
+    if (idx <= 0) return null;
+    const environmentId = key.slice(0, idx) as EnvironmentId;
+    const threadId = key.slice(idx + 1) as ThreadId;
+    const release = retainObservedThread(environmentId, threadId);
+    get.addFinalizer(release);
+    return null;
+  }).pipe(Atom.withLabel(`mobile-observed-thread:${key}`)),
+);
+
+/** Keeps `(environmentId, threadId)` in `activeObservedThreads` for the caller's mount lifetime. */
+export function useObserveEnvironmentThread(ref: ScopedThreadRef | null): void {
+  useAtomMount(
+    ref !== null ? observedThreadMountAtom(`${ref.environmentId}\0${ref.threadId}`) : noViewAtom,
+  );
+}
+
+/**
+ * Counts currently opened or opening threads that are still loading their snapshot or history.
+ * Used by background tasks (such as Android APK pre-download) to yield while a thread loads.
+ */
+export function getLoadingThreadCount(): number {
+  let count = 0;
+  for (const { environmentId, threadId } of activeObservedThreads.values()) {
+    const result = appAtomRegistry.get(environmentThreads.stateAtom(environmentId, threadId));
+    if (AsyncResult.isInitial(result)) {
+      count += 1;
+      continue;
+    }
+    const state = AsyncResult.getOrElse(
+      result,
+      () => EMPTY_ENVIRONMENT_THREAD_STATE,
+    ) as EnvironmentThreadState;
+    if (
+      state.status === "empty" ||
+      state.status === "cached" ||
+      state.status === "synchronizing" ||
+      state.history.loading
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 /**
  * Starts loading a thread being opened before its screen renders and subscribes, which
  * otherwise waits for navigation to commit.
@@ -172,8 +249,12 @@ export function startOpeningEnvironmentThread(environmentId: EnvironmentId, thre
     outcomes: appAtomRegistry.get(pendingThreadCreationOutcomesAtom),
   });
   if (detailRef === null) return;
-  const release = appAtomRegistry.mount(environmentThreads.stateAtom(environmentId, threadId));
-  setTimeout(release, OPENING_THREAD_HOLD_MS);
+  const releaseMount = appAtomRegistry.mount(environmentThreads.stateAtom(environmentId, threadId));
+  const releaseObserved = retainObservedThread(environmentId, threadId);
+  setTimeout(() => {
+    releaseMount();
+    releaseObserved();
+  }, OPENING_THREAD_HOLD_MS);
 }
 
 /** Saves each listed thread's latest page as it stops working, whatever screen shows. */

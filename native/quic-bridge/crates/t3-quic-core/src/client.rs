@@ -33,10 +33,10 @@ use crate::bulk::{
 };
 use crate::bulk_dcid::BulkDcidRegistration;
 use crate::http_proxy::{
-    DirectDownloadProgress, DirectDownloadProgressSnapshot, DirectFileDownloadResult,
-    QuicClientSession, ReconnectPrefetchCache, ReconnectPrefetchRequest, STREAM_KIND_CONTROL,
-    SessionRefreshFn, bridge_quic_and_tcp_metered, bridge_tcp_to_direct,
-    client_download_file_to_path_with_progress, client_read_reconnect_prefetch,
+    DirectDownloadProgress, DirectDownloadProgressSnapshot, DirectFileDownloadOptions,
+    DirectFileDownloadResult, QuicClientSession, ReconnectPrefetchCache, ReconnectPrefetchRequest,
+    STREAM_KIND_CONTROL, SessionRefreshFn, bridge_quic_and_tcp_metered, bridge_tcp_to_direct,
+    client_download_file_to_path, client_read_reconnect_prefetch,
     client_write_reconnect_prefetch, handle_client_tcp_v2,
 };
 use crate::preview_video::{
@@ -53,6 +53,7 @@ use crate::transport::{
     DEFAULT_ALPN, LEGACY_ALPN, build_bulk_client_config, build_bulk_client_tls,
     build_endpoint_config, build_interactive_client_config, build_interactive_client_tls,
 };
+use crate::update_profile::{TransferProfile, TransferProfileStore};
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 3_500;
 const BULK_SIDECAR_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -116,6 +117,7 @@ pub struct TunnelEnsureRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TunnelEnsureResult {
+    pub tunnel_key: String,
     pub local_http_base_url: String,
     pub local_ws_base_url: String,
     pub remote_addr: String,
@@ -192,6 +194,7 @@ struct SessionHandle {
     is_v2: bool,
     bulk: Option<Arc<BulkPlane>>,
     video_router: Option<Arc<PreviewVideoRouter>>,
+    socket: Arc<AdaptiveRedundancySocket>,
 }
 
 enum TunnelActorMsg {
@@ -260,17 +263,31 @@ impl Drop for ActiveDownloadGuard {
 pub struct QuicClientManager {
     tx: mpsc::Sender<ManagerMsg>,
     active_downloads: Arc<std::sync::Mutex<HashMap<String, Arc<DirectDownloadProgress>>>>,
+    profile_store: Arc<TransferProfileStore>,
 }
 
 impl QuicClientManager {
     /// Spawn the manager actor on the given Tokio runtime handle.
     pub fn spawn(handle: &tokio::runtime::Handle) -> Self {
         let (tx, rx) = mpsc::channel(128);
-        handle.spawn(run_manager_actor(rx));
+        let profile_store = Arc::new(TransferProfileStore::default());
+        handle.spawn(run_manager_actor(rx, Arc::clone(&profile_store)));
         Self {
             tx,
             active_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            profile_store,
         }
+    }
+
+    /// Retrieve and remove the last recorded client transfer profile for `transfer_id`
+    /// (populated on both completed and failed Android APK transfers).
+    pub fn take_transfer_profile(&self, transfer_id: &str) -> Option<TransferProfile> {
+        self.profile_store.take(transfer_id)
+    }
+
+    /// Inspect without removing a recorded client transfer profile for `transfer_id`.
+    pub fn peek_transfer_profile(&self, transfer_id: &str) -> Option<TransferProfile> {
+        self.profile_store.peek(transfer_id)
     }
 
     pub async fn ensure_tunnel(
@@ -353,14 +370,14 @@ impl QuicClientManager {
         tunnel_key: Option<String>,
         remote_host: Option<String>,
         op_name: &str,
-    ) -> Result<(quinn::Connection, Arc<BulkPlane>), String> {
+    ) -> Result<(quinn::Connection, Arc<BulkPlane>, Arc<AdaptiveRedundancySocket>), String> {
         let deadline = tokio::time::Instant::now() + BULK_SIDECAR_CONNECT_TIMEOUT;
         loop {
             let session = self
                 .resolve_session(tunnel_key.clone(), remote_host.clone())
                 .await?;
             if let Some(bulk) = session.bulk.filter(|b| b.is_alive()) {
-                return Ok((session.conn, bulk));
+                return Ok((session.conn, bulk, session.socket));
             }
             if !session.is_v2 {
                 return Err(format!(
@@ -397,18 +414,22 @@ impl QuicClientManager {
             key: req.dest_path.clone(),
             entry: Arc::clone(&progress),
         };
-        let (conn, bulk) = self
+        let (conn, bulk, socket) = self
             .resolve_bulk_session(req.tunnel_key, req.remote_host, "direct file download")
             .await?;
         let dest = PathBuf::from(&req.dest_path);
-        client_download_file_to_path_with_progress(
+        client_download_file_to_path(
             &conn,
             &bulk,
             req.path,
             req.headers,
             &dest,
             BulkPriority(req.priority.min(2)),
-            Some(progress),
+            DirectFileDownloadOptions {
+                progress: Some(progress),
+                socket: Some(socket),
+                profile_store: Some(Arc::clone(&self.profile_store)),
+            },
         )
         .await
     }
@@ -709,6 +730,7 @@ async fn spawn_tunnel(
     default_mode: RedundancyMode,
     disabled_classes: Arc<DisabledClassesAtomic>,
     ticket_store: TunnelTicketStore,
+    profile_store: Arc<TransferProfileStore>,
 ) -> Result<ManagedTunnel, String> {
     let direct_fallback_addr = req
         .direct_fallback_addr
@@ -814,6 +836,7 @@ async fn spawn_tunnel(
         .unwrap_or(0);
 
     let result = TunnelEnsureResult {
+        tunnel_key: key.clone(),
         local_http_base_url: local_http_base_url.clone(),
         local_ws_base_url,
         remote_addr: remote_addr.to_string(),
@@ -890,6 +913,7 @@ async fn spawn_tunnel(
     let accept_video_metrics = Arc::clone(&video_metrics);
     let accept_disabled_classes = Arc::clone(&disabled_classes);
     let accept_prefetch_cache = Arc::clone(&prefetch_cache);
+    let accept_profile_store = Arc::clone(&profile_store);
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _peer)) = tcp_listener.accept().await else {
@@ -900,6 +924,7 @@ async fn spawn_tunnel(
             let vid = Arc::clone(&accept_video_metrics);
             let dis = Arc::clone(&accept_disabled_classes);
             let pcache = Arc::clone(&accept_prefetch_cache);
+            let pstore = Arc::clone(&accept_profile_store);
             tokio::spawn(async move {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if tx
@@ -946,6 +971,7 @@ async fn spawn_tunnel(
                                 is_v2: s.is_v2,
                                 bulk: s.bulk,
                                 video_router: s.video_router,
+                                socket: Some(s.socket),
                             })
                         })
                     });
@@ -959,6 +985,8 @@ async fn spawn_tunnel(
                         direct_fallback_addr,
                         Some(pcache),
                         Some(refresh_session),
+                        Some(session.socket),
+                        Some(pstore),
                         tcp,
                     )
                     .await;
@@ -1304,6 +1332,7 @@ async fn spawn_tunnel(
                                     is_v2: current_is_v2,
                                     bulk,
                                     video_router: current_video_router.clone(),
+                                    socket: Arc::clone(&current_socket),
                                 }));
                             } else if backing_off {
                                 let _ = reply.send(Err(last_reconnect_error
@@ -1383,6 +1412,7 @@ async fn spawn_tunnel(
                                             is_v2: current_is_v2,
                                             bulk: None,
                                             video_router: current_video_router.clone(),
+                                            socket: Arc::clone(&current_socket),
                                         }));
                                     }
                                     Err(err) => {
@@ -1400,6 +1430,7 @@ async fn spawn_tunnel(
                                                 is_v2: current_is_v2,
                                                 bulk,
                                                 video_router: current_video_router.clone(),
+                                                socket: Arc::clone(&current_socket),
                                             }));
                                         } else {
                                             let _ = reply.send(Err(err));
@@ -1459,7 +1490,10 @@ async fn spawn_tunnel(
     })
 }
 
-async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
+async fn run_manager_actor(
+    mut rx: mpsc::Receiver<ManagerMsg>,
+    profile_store: Arc<TransferProfileStore>,
+) {
     let mut tunnels: HashMap<String, ManagedTunnel> = HashMap::new();
     let mut ticket_stores: HashMap<String, TunnelTicketStore> = HashMap::new();
     let mut default_mode = RedundancyMode::Auto;
@@ -1537,6 +1571,7 @@ async fn run_manager_actor(mut rx: mpsc::Receiver<ManagerMsg>) {
                     default_mode,
                     Arc::clone(&disabled_classes),
                     ticket_store,
+                    Arc::clone(&profile_store),
                 )
                 .await
                 {

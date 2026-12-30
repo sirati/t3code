@@ -16,7 +16,7 @@ import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchest
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 
-import { environmentThreadDetails } from "./threads";
+import { environmentThreadDetails, useObserveEnvironmentThread } from "./threads";
 import { useThreadSelection } from "./use-thread-selection";
 
 const EMPTY_THREAD_STRUCTURE_ATOM = Atom.make<EnvironmentThreadStructure | null>(null).pipe(
@@ -47,6 +47,7 @@ const EMPTY_THREAD_HISTORY_ATOM = Atom.make<EnvironmentThreadState["history"]>(
 
 export function useSelectedThreadDetailStatus(): EnvironmentThreadState["status"] {
   const { selectedThreadDetailRef } = useThreadSelection();
+  useObserveEnvironmentThread(selectedThreadDetailRef);
   return useAtomValue(
     selectedThreadDetailRef === null
       ? EMPTY_THREAD_STATUS_ATOM

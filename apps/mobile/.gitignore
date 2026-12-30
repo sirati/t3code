@@ -39,3 +39,4 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+/modules/t3-quic-tunnel/android/src/main/jniLibs

@@ -16,7 +16,7 @@ import type { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import {
   antigravityWindowLimitsModel,
-  hubRoutes,
+  hubConfirmedRoutes,
   windowLimitsModel,
 } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
@@ -433,7 +433,7 @@ export const layer = Layer.effect(UsageLimitSources, make).pipe(
   Layer.provide(SecretResolverLayer.layer),
 );
 
-/** A hub returns a usage limit only when every account it routes the model to is spent. */
+/** A hub returns a usage limit only when every confirmed account it routes the model to is spent. */
 export function hubPoolResetAt(
   sources: ReadonlyArray<UsageLimitSourceSnapshot>,
   driver: ProviderDriverKind,
@@ -441,16 +441,17 @@ export function hubPoolResetAt(
   now: number,
 ): string | null {
   let earliest: number | null = null;
-  const routes = hubRoutes(sources, driver, model);
+  const routes = hubConfirmedRoutes(sources, driver, model);
   for (const account of sources.flatMap((source) => source.accounts).filter(routes)) {
     // An unread account may be the one still blocked, so its refill is unknown.
     if (account.usageLimits.unavailable) return null;
-    const spent = account.usageLimits.windows.filter(
+    const applicable = account.usageLimits.windows.filter(
       (window) =>
-        window.usedPercent >= 100 &&
         windowLimitsModel(window, model) &&
         (account.driver !== "antigravity" || antigravityWindowLimitsModel(window, model)),
     );
+    if (applicable.length === 0) return null;
+    const spent = applicable.filter((window) => window.usedPercent >= 100);
     if (spent.length === 0) return null;
     const resets = spent.map((window) => Date.parse(window.resetsAt ?? ""));
     if (resets.some((reset) => !Number.isFinite(reset))) return null;

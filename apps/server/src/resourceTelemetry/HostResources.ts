@@ -1184,15 +1184,21 @@ const make = Effect.fn("makeHostResources")(function* () {
     }));
     const graded = nextPressureLevels(previous, sample);
     // Agents also stall on cache reclaim and huge-page compaction with plenty of memory left. Only
-    // room under every limit rules out a shortage: an ancestor's cap can be tighter than the slice's.
-    const stalledWithRoom =
+    // room under every limit rules out a shortage: an ancestor's cap can be tighter than the slice's,
+    // while an uncapped slice hierarchy falls back to the host headroom already checked above.
+    const agentsCgroupMemory =
       graded.memory !== "none" &&
       agents !== undefined &&
       sample.agentsMemoryFull !== null &&
       sample.memoryAvailableShare !== null &&
-      sample.memoryAvailableShare >= SHORT_MEMORY_SHARE &&
-      ((yield* cgroupMemoryAvailableShare(`${root}${agents.slice}`, root)).availableShare ?? 0) >=
-        SHORT_MEMORY_SHARE;
+      sample.memoryAvailableShare >= SHORT_MEMORY_SHARE
+        ? yield* cgroupMemoryAvailableShare(`${root}${agents.slice}`, root)
+        : null;
+    const stalledWithRoom =
+      agentsCgroupMemory !== null &&
+      (!agentsCgroupMemory.hasLimit ||
+        (agentsCgroupMemory.availableShare !== null &&
+          agentsCgroupMemory.availableShare >= SHORT_MEMORY_SHARE));
     // A dead sidecar or a vanished mount must not leave a warning up long after it ended.
     const next = {
       memory:

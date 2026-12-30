@@ -236,6 +236,7 @@ import {
   DevShellEnvironment,
   mergeDevShellEnvironment,
 } from "../../provider/DevShellEnvironment.ts";
+import { AGENT_SHELL_HISTORY_ENVIRONMENT } from "../../provider/agentShellHistory.ts";
 import * as ProcessRunner from "../../processRunner.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -1914,6 +1915,7 @@ export const makeClaudeQueryRunner = (
             sdkOptions.env ?? hostEnvironment,
             input.threadId,
           ),
+          ...AGENT_SHELL_HISTORY_ENVIRONMENT,
         },
       };
       // The SDK can prepend a scope wrapper to native binaries; script entries run through node.

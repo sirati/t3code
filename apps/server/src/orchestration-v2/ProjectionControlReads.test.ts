@@ -363,6 +363,7 @@ it.effect("controls and replies read only their exact durable targets", () =>
         closeInstance: () => Effect.void,
         release: () => Effect.void,
         detach: () => Effect.void,
+        migrateSessionWorkspace: () => Effect.void,
         otherWorkingThreads: () => Effect.succeed([]),
         releaseUnlessBusy: () => Effect.succeed(true),
         forgetLoadedProviderThread: () => Effect.void,

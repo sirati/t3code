@@ -45,6 +45,7 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import { ThreadSetProjectTool } from "./threadSetProject.ts";
 
 const shared = {
   success: Project,
@@ -260,6 +261,7 @@ const ThreadImportTool = Tool.make("t3_thread_import", {
 export const ProjectToolkit = Toolkit.make(
   ThreadLaunchTool,
   ThreadImportTool,
+  ThreadSetProjectTool,
   ProjectListTool,
   ProjectReadTool,
   ProjectCreateTool,

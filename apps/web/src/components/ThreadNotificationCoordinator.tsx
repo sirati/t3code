@@ -1,15 +1,27 @@
 import { getMessages, msg, mSource } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   type EnvironmentThreadShell,
   type PendingSubagentRequest,
   presentThreadShell,
 } from "@t3tools/client-runtime/state/models";
+import {
+  isAtomCommandInterrupted,
+  runAtomCommand,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import { resolveThreadAlertKinds } from "@t3tools/client-runtime/state/thread-alert-kinds";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
-import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  OrchestrationV2ThreadShell,
+  ProviderApprovalDecision,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
@@ -25,7 +37,12 @@ import { getClientSettings, subscribeClientSettings } from "../hooks/useSettings
 import { isWindowsPlatform } from "../lib/utils";
 import { environmentSummaries } from "../state/presentation";
 import { environmentShell } from "../state/shell";
-import { environmentThreadShells } from "../state/threads";
+import {
+  childThreadApprovalsAtom,
+  environmentThreadDetails,
+  environmentThreadShells,
+  threadEnvironment,
+} from "../state/threads";
 import {
   hasDesktopNotifications,
   hasNotificationSound,
@@ -40,6 +57,13 @@ import {
   type ThreadListStatus,
 } from "@t3tools/client-runtime/state/thread-status";
 import {
+  approvalNotificationId,
+  approvalNotificationStore,
+  isProjectChangeApprovalRequestId,
+  type PendingApprovalNotification,
+} from "./ApprovalNotification.logic";
+import { startApprovalNotificationPortal } from "./ApprovalNotification";
+import {
   createThreadNotificationGate,
   isSnoozedForNotification,
   type ThreadNotificationKind,
@@ -47,6 +71,7 @@ import {
 } from "./ThreadNotificationCoordinator.logic";
 import { isThreadPoppedOut, isThreadPopoutFocused, revealThreadPopout } from "../threadPopoutStore";
 import { toastManager } from "./ui/toast";
+import { stackedThreadToast } from "./ui/toastHelpers";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import {
   buildSidebarProjectSnapshots,
@@ -90,10 +115,194 @@ export function startThreadNotifications(
     }
   >();
   const watched = new Map<EnvironmentId, WatchedEnvironment>();
+  const stopApprovalPortal = startApprovalNotificationPortal(approvalNotificationStore);
   let notificationSequence = 0;
   let scopedProjectKeys: ReadonlySet<string> | null = null;
+  let messagesResolver: MessageResolver = mSource;
+  let disposed = false;
+  void getMessages().then((resolved) => {
+    if (!disposed) {
+      messagesResolver = resolved;
+      syncApprovalNotifications();
+    }
+  });
   const inProjectScope = (environmentId: EnvironmentId, thread: EnvironmentThreadShell) =>
     scopedProjectKeys === null || scopedProjectKeys.has(`${environmentId}:${thread.projectId}`);
+
+  const openThread = (environmentId: EnvironmentId, threadId: ThreadId) => {
+    const threadRef = { environmentId, threadId };
+    if (revealThreadPopout(threadRef)) return;
+    void router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId, threadId },
+    });
+  };
+
+  const respondToPendingApproval = async (input: {
+    readonly notificationId: string;
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly requestId: RuntimeRequestId;
+    readonly decision: ProviderApprovalDecision;
+  }) => {
+    const result = await runAtomCommand(
+      registry,
+      threadEnvironment.respondToApproval,
+      {
+        environmentId: input.environmentId,
+        input: {
+          threadId: input.threadId,
+          requestId: input.requestId,
+          decision: input.decision,
+        },
+      },
+      { reportFailure: false },
+    );
+    if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;
+    const failure = squashAtomCommandFailure(result);
+    const m = await getMessages();
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title:
+          input.decision === "accept"
+            ? m(msg("Could not allow request"))
+            : m(msg("Could not disallow request")),
+        description:
+          thrownErrorMessage(failure, m) ?? m(msg("Failed to submit approval decision.")),
+      }),
+    );
+    if (!disposed) {
+      approvalNotificationStore.reopen(input.notificationId);
+      syncApprovalNotifications();
+    }
+  };
+
+  const resolvePendingApprovalTarget = (
+    environmentId: EnvironmentId,
+    state: NotificationState,
+  ): {
+    readonly targetThreadId: ThreadId;
+    readonly requestId: RuntimeRequestId;
+    readonly detail?: string | undefined;
+    readonly reason?: string | undefined;
+  } | null => {
+    const { thread } = state;
+    const ownPending = thread.source.pendingRuntimeRequest;
+    if (
+      thread.hasPendingApprovals &&
+      ownPending !== null &&
+      ownPending.kind !== "user_input" &&
+      ownPending.kind !== "auth_refresh"
+    ) {
+      let detail: string | undefined;
+      let reason: string | undefined;
+      try {
+        const pendingDetails = registry.get(
+          environmentThreadDetails.pendingRequestsAtom({ environmentId, threadId: thread.id }),
+        );
+        const matched = pendingDetails?.approvals.find((item) => item.requestId === ownPending.id);
+        detail = matched?.detail;
+        reason = matched?.reason;
+      } catch {
+        // Detail stream may be unmounted or mocked in unit tests; fall back to shell metadata.
+      }
+      return {
+        targetThreadId: thread.id,
+        requestId: ownPending.id,
+        detail,
+        reason,
+      };
+    }
+    if (state.subagentRequest === "approval") {
+      try {
+        const childApprovals = registry.get(
+          childThreadApprovalsAtom({ environmentId, threadId: thread.id }),
+        );
+        const liveChild = childApprovals.find(
+          (entry) => entry.approval.responseCapability === "live",
+        );
+        if (liveChild !== undefined) {
+          return {
+            targetThreadId: liveChild.thread.threadId,
+            requestId: liveChild.approval.requestId,
+            detail: liveChild.approval.detail,
+            reason: liveChild.approval.reason,
+          };
+        }
+      } catch {
+        // Ignore unmounted child-thread atoms.
+      }
+    }
+    return null;
+  };
+
+  function syncApprovalNotifications() {
+    const active = activeThread();
+    const hidden = registry.get(environmentThreadShells.hiddenThreadKeysAtom);
+    const activeNotificationIds = new Set<string>();
+    const m = messagesResolver;
+
+    for (const [environmentId, entry] of watched) {
+      for (const state of entry.previous.values()) {
+        const { thread, status } = state;
+        if (status !== "approval" || thread.archivedAt !== null) continue;
+        const threadRef = { environmentId, threadId: thread.id };
+        const key = threadKey(threadRef);
+        if (hidden.has(key) || !inProjectScope(environmentId, thread)) continue;
+        if (isThreadPopoutFocused(threadRef)) continue;
+        if (
+          active.environmentId === environmentId &&
+          active.threadId === thread.id &&
+          !isThreadPoppedOut(threadRef)
+        ) {
+          continue;
+        }
+        const target = resolvePendingApprovalTarget(environmentId, state);
+        if (target === null) continue;
+        const id = approvalNotificationId({
+          environmentId,
+          threadId: target.targetThreadId,
+          requestId: target.requestId,
+        });
+        activeNotificationIds.add(id);
+        const isProjectChange = isProjectChangeApprovalRequestId(target.requestId);
+        const notification: PendingApprovalNotification = {
+          id,
+          environmentId,
+          threadId: thread.id,
+          requestId: target.requestId,
+          threadTitle: thread.title,
+          title: isProjectChange ? m(msg("Project change approval")) : m(msg("Approval needed")),
+          description: thread.title,
+          ...(target.detail === undefined ? {} : { detail: target.detail }),
+          ...(target.reason === undefined ? {} : { reason: target.reason }),
+          isProjectChange,
+          allowLabel: m(msg("Allow")),
+          disallowLabel: m(msg("Disallow")),
+          onAllow: () =>
+            respondToPendingApproval({
+              notificationId: id,
+              environmentId,
+              threadId: target.targetThreadId,
+              requestId: target.requestId,
+              decision: "accept",
+            }),
+          onDisallow: () =>
+            respondToPendingApproval({
+              notificationId: id,
+              environmentId,
+              threadId: target.targetThreadId,
+              requestId: target.requestId,
+              decision: "decline",
+            }),
+          onOpenThread: () => openThread(environmentId, thread.id),
+        };
+        approvalNotificationStore.upsert(notification);
+      }
+    }
+    approvalNotificationStore.reconcilePending(activeNotificationIds);
+  }
 
   const visitedAtMs = (thread: EnvironmentThreadShell) =>
     thread.lastVisitedAt ? Date.parse(thread.lastVisitedAt) : Number.NEGATIVE_INFINITY;
@@ -142,9 +351,12 @@ export function startThreadNotifications(
     };
   const closeOpenedThreadToasts = () => {
     const { environmentId, threadId } = activeThread();
-    if (environmentId === undefined || threadId === undefined) return;
-    const opened = threadKey({ environmentId, threadId });
-    closeToasts((key) => key === opened);
+    if (environmentId !== undefined && threadId !== undefined) {
+      const opened = threadKey({ environmentId, threadId });
+      closeToasts((key) => key === opened);
+      approvalNotificationStore.dismissForThread(environmentId, threadId);
+    }
+    syncApprovalNotifications();
   };
   // A notification shown before the tag filter turned on must not stay on screen. While hiding,
   // one whose thread left the live list (archived) cannot be judged, so it closes too.
@@ -163,6 +375,7 @@ export function startThreadNotifications(
       );
     };
     closeToasts(shouldClose);
+    syncApprovalNotifications();
     const count = pending.size;
     for (const [tag, entry] of pending) {
       if (!shouldClose(threadKey(entry))) continue;
@@ -220,6 +433,19 @@ export function startThreadNotifications(
     const threadRef = { environmentId, threadId: thread.id };
     // A thread watched in its own focused window needs no toast or OS notification.
     if (isThreadPopoutFocused(threadRef)) return;
+    if (
+      status === "approval" &&
+      resolvePendingApprovalTarget(environmentId, state) !== null &&
+      document.visibilityState === "visible" &&
+      document.hasFocus() &&
+      (active.environmentId !== environmentId ||
+        active.threadId !== thread.id ||
+        isThreadPoppedOut(threadRef))
+    ) {
+      // Pending approvals use the persistent ApprovalNotification stack (never auto-dismissed).
+      syncApprovalNotifications();
+      return;
+    }
     if (
       inAppNotificationsEnabled &&
       document.visibilityState === "visible" &&
@@ -373,6 +599,7 @@ export function startThreadNotifications(
     entry.reconnecting = false;
     entry.previous = next;
     entry.gate.retain(new Set(next.keys()));
+    syncApprovalNotifications();
     const now = Date.now();
     for (const [prior, state] of changed) {
       entry.gate.observe(state.thread.id, prior, state, {
@@ -447,10 +674,11 @@ export function startThreadNotifications(
   };
 
   const syncEnvironments = () => {
-    const { notificationMode, inAppNotificationsEnabled } = getClientSettings();
-    const enabled = notificationMode !== "off" || inAppNotificationsEnabled;
-    if (!enabled) closeToasts(() => true);
-    const environmentIds = enabled ? registry.get(environmentSummaries.environmentIdsAtom) : [];
+    const { inAppNotificationsEnabled } = getClientSettings();
+    if (!inAppNotificationsEnabled) closeToasts(() => true);
+    // Keep watching connected environments even when desktop/completion alerts are off so
+    // persistent pending-approval notifications still surface in-app.
+    const environmentIds = registry.get(environmentSummaries.environmentIdsAtom);
     const activeIds = new Set(environmentIds);
     for (const [environmentId, entry] of watched) {
       if (activeIds.has(environmentId)) continue;
@@ -460,6 +688,7 @@ export function startThreadNotifications(
     for (const environmentId of environmentIds) {
       if (!watched.has(environmentId)) watched.set(environmentId, watchEnvironment(environmentId));
     }
+    syncApprovalNotifications();
   };
 
   const pruneRemovedEnvironments = () => {
@@ -557,6 +786,7 @@ export function startThreadNotifications(
   onSettings();
 
   return () => {
+    disposed = true;
     unsubscribeSettings();
     unsubscribeProjectScope();
     for (const unsubscribe of unsubscribeProjects) unsubscribe();
@@ -567,5 +797,7 @@ export function startThreadNotifications(
     watched.clear();
     stopModeListeners();
     closeToasts(() => true);
+    approvalNotificationStore.clear();
+    stopApprovalPortal();
   };
 }

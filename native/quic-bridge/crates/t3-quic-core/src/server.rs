@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use quinn_bulk::CcTelemetryBridge;
 use quinn_flaky::{AdaptiveRedundancySocket, spawn_quinn_loss_feeder};
 use serde::Serialize;
 use tokio::net::TcpStream;
@@ -312,7 +313,10 @@ struct BulkSessionRegistry {
 }
 
 impl BulkSessionRegistry {
-    fn spawn(server_metrics: Arc<BulkMetricsAtomic>) -> Self {
+    fn spawn(
+        server_metrics: Arc<BulkMetricsAtomic>,
+        bulk_cc_bridge: Option<Arc<CcTelemetryBridge>>,
+    ) -> Self {
         let (tx, mut rx) = mpsc::channel::<RegistryMsg>(256);
         tokio::spawn(async move {
             let mut sessions: HashMap<[u8; 16], RegisteredSession> = HashMap::new();
@@ -352,6 +356,7 @@ impl BulkSessionRegistry {
                         let rtt = bulk_conn.rtt();
                         let plane = Arc::new(BulkPlane::new_server(
                             bulk_conn,
+                            bulk_cc_bridge.clone(),
                             rtt,
                             effective,
                             Arc::clone(&server_metrics),
@@ -433,7 +438,7 @@ pub fn start_quic_server(
         .map_err(|e| format!("failed to query bound UDP address: {e}"))?;
 
     let interactive_server_cfg = build_interactive_server_config(&identity, &alpn)?;
-    let (bulk_server_cfg, _bulk_cc_bridge) = build_bulk_server_config(&identity, &socket)?;
+    let (bulk_server_cfg, bulk_cc_bridge) = build_bulk_server_config(&identity, &socket)?;
     let bulk_server_cfg = Arc::new(bulk_server_cfg);
 
     let runtime =
@@ -465,7 +470,7 @@ pub fn start_quic_server(
         shutdown_rx.clone(),
     );
     let server_metrics = Arc::new(BulkMetricsAtomic::default());
-    let registry = BulkSessionRegistry::spawn(server_metrics);
+    let registry = BulkSessionRegistry::spawn(server_metrics, Some(bulk_cc_bridge));
 
     let accept_ep = endpoint.clone();
     let accept_sock = Arc::clone(&socket);
@@ -528,7 +533,7 @@ pub fn start_quic_server(
                                 Err(_) => return,
                             },
                         };
-                        let _feeder = spawn_quinn_loss_feeder(conn.clone(), sock_clone);
+                        let _feeder = spawn_quinn_loss_feeder(conn.clone(), Arc::clone(&sock_clone));
                         let is_legacy = negotiated_alpn(&conn).as_deref() == Some(LEGACY_ALPN);
 
                         if is_legacy {
@@ -588,12 +593,16 @@ pub fn start_quic_server(
                                 STREAM_KIND_HTTP_BULK => {
                                     let conn_upstream = connector.clone();
                                     let bulk = bulk_rx.borrow().clone();
+                                    let primary_conn = conn.clone();
+                                    let flaky_sock = Arc::clone(&sock_clone);
                                     tokio::spawn(async move {
                                         handle_server_http_bulk_stream(
                                             send,
                                             recv,
                                             conn_upstream,
                                             bulk,
+                                            Some(primary_conn),
+                                            Some(flaky_sock),
                                         )
                                         .await;
                                     });
@@ -601,12 +610,16 @@ pub fn start_quic_server(
                                 STREAM_KIND_DIRECT_FILE => {
                                     let conn_upstream = connector.clone();
                                     let bulk = bulk_rx.borrow().clone();
+                                    let primary_conn = conn.clone();
+                                    let flaky_sock = Arc::clone(&sock_clone);
                                     tokio::spawn(async move {
                                         handle_server_direct_file_stream(
                                             send,
                                             recv,
                                             conn_upstream,
                                             bulk,
+                                            Some(primary_conn),
+                                            Some(flaky_sock),
                                         )
                                         .await;
                                     });

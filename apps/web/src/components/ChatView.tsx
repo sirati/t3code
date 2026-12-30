@@ -4,6 +4,7 @@ import {
 } from "@t3tools/client-runtime/composer-shortcut-context";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { resolveThreadSpawner } from "@t3tools/client-runtime/state/thread-spawner";
 import { msg, useGT, useMessages, plural, part as gtPart } from "gt-react";
 import { resolveThreadOrigin } from "@t3tools/client-runtime/thread-origin";
 import { useThreadTitle } from "../state/threadTitles";
@@ -1171,6 +1172,18 @@ export default function ChatView(props: ChatViewProps) {
           messages,
         );
   const delegatedFrom = activeThread?.delegatedFrom ?? null;
+  const threadSpawner = resolveThreadSpawner(activeThread, serverProjection?.messages);
+  const launchedFrom =
+    serverProjection?.thread.launchedFrom ??
+    (threadSpawner === null
+      ? null
+      : {
+          threadId: threadSpawner.threadId,
+          ...(threadSpawner.environmentId === null
+            ? {}
+            : { environmentId: threadSpawner.environmentId }),
+          ...(threadSpawner.fallbackTitle === null ? {} : { title: threadSpawner.fallbackTitle }),
+        });
   const origin = activeThread
     ? resolveThreadOrigin(
         {
@@ -1178,7 +1191,7 @@ export default function ChatView(props: ChatViewProps) {
           forkedFrom: activeThread.forkedFrom,
           delegatedFrom,
           workflowRun: activeThread.workflowRun,
-          launchedFrom: serverProjection?.thread.launchedFrom ?? null,
+          launchedFrom,
         },
         environmentId,
       )

@@ -3939,6 +3939,8 @@
     ]
   ],
   "62f99ca5873199c0": [["open"], " ouvertes · ", ["linked"], " associées"],
+  "efebda9f5ae6d428": [["title"], " sur ", ["environment"]],
+  "5c24409716ccc60f": "Lancé par",
   "e24e37b097fc521a": ["Ouvrir dans ", ["editor"]],
   "6e1ce29c65b7790b": [
     [
@@ -13100,6 +13102,7 @@
   "0cd2f28e806054ac": "Copier le skill",
   "173bb3a942561a0e": "Nouvelle session",
   "e068ab7312d3a55a": "Transfert de contexte en attente",
+  "937287dc8d664646": "Ouvrir le fil d'origine",
   "0eacc25529bfcee6": "Chargement de l’activité ignorée…",
   "b305d7ec9afe74c5": "Charger l’activité ignorée",
   "ded43a280aed9f20": "Ouvrir le fil",
@@ -13424,6 +13427,7 @@
   "c090d9a671e29ce6": "Reconnectez cet environnement pour charger la conversation.",
   "b93a0fc300745519": "Impossible de synchroniser les messages",
   "31bba4f1e8eedc76": "Synchronisation des messages…",
+  "8199deb7ae65312b": "Fil parent",
   "df4264a13829e7f0": "Chargement des messages…",
   "ed12ae36a17a12b7": [
     [

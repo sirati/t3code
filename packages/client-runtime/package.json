@@ -644,6 +644,10 @@
       "types": "./src/state/threadRelationships.ts",
       "default": "./src/state/threadRelationships.ts"
     },
+    "./state/thread-spawner": {
+      "types": "./src/state/threadSpawner.ts",
+      "default": "./src/state/threadSpawner.ts"
+    },
     "./state/thread-checkpoints": {
       "types": "./src/state/threadCheckpoints.ts",
       "default": "./src/state/threadCheckpoints.ts"

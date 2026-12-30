@@ -2,14 +2,18 @@ import {
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   OrchestrationV2ThreadBoundedSnapshot,
+  semanticBulkHeaders,
   type OrchestrationProjectShell,
+  type QuicBulkPriority,
 } from "@t3tools/contracts";
 import { dedupeHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { HttpApiSchemaError } from "effect/http-api/HttpApiError";
@@ -23,6 +27,7 @@ import {
   requireEnvironmentScope,
 } from "../auth/http.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as CheckpointDiffQuery from "../checkpointing/CheckpointDiffQuery.ts";
 import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
 import { matchesIfNoneMatch } from "../httpConditional.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -57,6 +62,20 @@ const encodeBoundedThreadSnapshotJson = Schema.encodeEffect(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot)),
 );
 
+const stampSemanticBulkSnapshot = (priority: QuicBulkPriority) =>
+  HttpEffect.appendPreResponseHandler((_request, response) =>
+    Effect.succeed(
+      HttpServerResponse.setHeaders(
+        response,
+        semanticBulkHeaders({
+          transportClass: "bulk-snapshot",
+          priority,
+          compression: "zstd",
+        }),
+      ),
+    ),
+  );
+
 function isThreadNotFound(error: unknown): boolean {
   return (
     Predicate.hasProperty(error, "cause") &&
@@ -75,6 +94,9 @@ export const layer = HttpApiBuilder.group(
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+    const checkpointDiffQueryOption = yield* Effect.serviceOption(
+      CheckpointDiffQuery.CheckpointDiffQuery,
+    );
     const digest = yield* Digest.Digest;
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
@@ -216,6 +238,7 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* stampSemanticBulkSnapshot("0");
           return yield* answerShellSnapshot(args.query).pipe(
             traceLocalHandlerWork,
             Effect.catch((cause) =>
@@ -246,7 +269,14 @@ export const layer = HttpApiBuilder.group(
             ),
             traceLocalHandlerWork,
           );
-          return HttpServerResponse.stream(body, { contentType: "application/json" });
+          return HttpServerResponse.stream(body, {
+            contentType: "application/json",
+            headers: semanticBulkHeaders({
+              transportClass: "bulk-snapshot",
+              priority: "0",
+              compression: "zstd",
+            }),
+          });
         }),
       )
       .handle(
@@ -254,6 +284,7 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.threadTranscript")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* stampSemanticBulkSnapshot("2");
           return yield* threadManagement.getThreadTranscript(args.params.threadId).pipe(
             Effect.provideService(ServerEnvironment.ServerEnvironmentIdentity, environment),
             traceLocalHandlerWork,
@@ -329,6 +360,11 @@ export const layer = HttpApiBuilder.group(
             headers: {
               etag,
               "cache-control": "private, no-cache",
+              ...semanticBulkHeaders({
+                transportClass: "bulk-snapshot",
+                priority: "0",
+                compression: "zstd",
+              }),
             },
           });
         }),
@@ -338,6 +374,7 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.threadHistoryPage")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* stampSemanticBulkSnapshot("1");
           const decoded = Result.try(() => decodeThreadHistoryCursor(args.query.cursor));
           if (Result.isFailure(decoded)) {
             const cause = decoded.failure;
@@ -387,6 +424,57 @@ export const layer = HttpApiBuilder.group(
                     cause,
                   );
                 }),
+              ),
+            );
+        }),
+      )
+      .handle(
+        "threadDiff",
+        Effect.fn("environment.orchestration.threadDiff")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* stampSemanticBulkSnapshot("1");
+          if (Option.isNone(checkpointDiffQueryOption)) {
+            return yield* failEnvironmentNotFound("thread_not_found");
+          }
+          const toTurnCount = Number(args.query.toTurnCount);
+          if (!Number.isInteger(toTurnCount) || toTurnCount < 0) {
+            return yield* failEnvironmentInvalidRequest("invalid_command");
+          }
+          const ignoreWhitespace = args.query.ignoreWhitespace === "1";
+          if (args.query.fromTurnCount !== undefined) {
+            const fromTurnCount = Number(args.query.fromTurnCount);
+            if (
+              !Number.isInteger(fromTurnCount) ||
+              fromTurnCount < 0 ||
+              fromTurnCount > toTurnCount
+            ) {
+              return yield* failEnvironmentInvalidRequest("invalid_command");
+            }
+            return yield* checkpointDiffQueryOption.value
+              .getTurnDiff({
+                threadId: args.params.threadId,
+                fromTurnCount,
+                toTurnCount,
+                ...(ignoreWhitespace ? { ignoreWhitespace: true } : {}),
+              })
+              .pipe(
+                traceLocalHandlerWork,
+                Effect.catch((cause) =>
+                  failEnvironmentInternal("orchestration_thread_snapshot_failed", cause),
+                ),
+              );
+          }
+          return yield* checkpointDiffQueryOption.value
+            .getFullThreadDiff({
+              threadId: args.params.threadId,
+              toTurnCount,
+              ...(ignoreWhitespace ? { ignoreWhitespace: true } : {}),
+            })
+            .pipe(
+              traceLocalHandlerWork,
+              Effect.catch((cause) =>
+                failEnvironmentInternal("orchestration_thread_snapshot_failed", cause),
               ),
             );
         }),

@@ -121,6 +121,10 @@ When bumping Node, pnpm, or Electron, refresh the checksums in `nix/tools.nix`,
 `nix/pnpm-sources.json`, and `nix/electron.nix` from their official downloads.
 Run `nix flake check` on native builders for each supported Nix system.
 
+When changing `native/quic-bridge/Cargo.lock` or workspace manifests, regenerate
+both `unit2nix` plans from `native/quic-bridge` with `RUSTC_WRAPPER="" unit2nix --workspace -o build-plan.json`
+and `RUSTC_WRAPPER="" unit2nix --workspace --target aarch64-apple-darwin -o build-plan-aarch64-apple-darwin.json`.
+
 ## NixOS and Home Manager services
 
 The flake exports `nixosModules.default` and `homeManagerModules.default`. Import

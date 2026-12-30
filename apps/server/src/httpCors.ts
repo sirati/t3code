@@ -1,4 +1,9 @@
-import { ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts";
+import {
+  ORCHESTRATION_PROTOCOL_HEADER,
+  T3_BULK_COMPRESSION_HEADER,
+  T3_BULK_PRIORITY_HEADER,
+  T3_TRANSPORT_CLASS_HEADER,
+} from "@t3tools/contracts";
 
 export const browserApiCorsAllowedMethods = ["GET", "POST", "OPTIONS"] as const;
 export const browserApiCorsAllowedHeaders = [
@@ -13,8 +18,18 @@ export const browserApiCorsAllowedHeaders = [
   // Disk-image previews probe with a suffix range (`bytes=-512`), which is not CORS-safelisted.
   "range",
   ORCHESTRATION_PROTOCOL_HEADER,
+  T3_TRANSPORT_CLASS_HEADER,
+  T3_BULK_PRIORITY_HEADER,
+  T3_BULK_COMPRESSION_HEADER,
 ] as const;
-export const browserApiCorsExposedHeaders = ["etag", "content-range", "content-encoding"] as const;
+export const browserApiCorsExposedHeaders = [
+  "etag",
+  "content-range",
+  "content-encoding",
+  T3_TRANSPORT_CLASS_HEADER,
+  T3_BULK_PRIORITY_HEADER,
+  T3_BULK_COMPRESSION_HEADER,
+] as const;
 
 export const DESKTOP_RENDERER_ORIGINS = ["t3code://app", "t3code-dev://app"] as const;
 

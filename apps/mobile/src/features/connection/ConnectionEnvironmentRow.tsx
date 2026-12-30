@@ -4,10 +4,12 @@ import * as Dialog from "../../components/ui/Dialog";
 import { ConnectionTraceId } from "./ConnectionTraceId";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { hasSavedBearerRoute, hostFreezeNotice } from "@t3tools/client-runtime/connection";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { type EnvironmentId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { useState } from "react";
 import { Platform, Pressable, View } from "react-native";
@@ -25,6 +27,12 @@ import { ConnectionDiagnosisDetails, useConnectionDiagnosis } from "./Connection
 import { ConnectionFormField } from "./ConnectionFormField";
 import { ConnectionStatusDot } from "./ConnectionStatusDot";
 import { environmentStatusText } from "./environmentStatusText";
+import {
+  matchMobileTunnelsForEnvironment,
+  summarizeMobileQuicTunnel,
+  useMobileQuicTunnels,
+} from "./MobileQuicConnectivitySection";
+import { environmentSession } from "../../state/session";
 import type { MessageResolver } from "../../i18n/messages";
 
 function connectionStatusLabel(
@@ -78,6 +86,25 @@ export function ConnectionEnvironmentRow(props: {
   const presentation = useAtomValue(
     environmentPresentations.presentationAtom(props.environment.environmentId),
   );
+  const prepared = useAtomValue(
+    environmentSession.preparedConnectionValueAtom(props.environment.environmentId),
+  );
+  const quicTunnels = useMobileQuicTunnels(4_000);
+  const quicSummary = (() => {
+    if (!props.environment.isEnabled) return null;
+    const remoteUrls = props.environment.displayUrl.trim()
+      ? (() => {
+          const host = URL.parse(props.environment.displayUrl)?.hostname ?? "";
+          return host && !isLocalLoopbackHost(host) ? [props.environment.displayUrl] : [];
+        })()
+      : [];
+    const matched = matchMobileTunnelsForEnvironment(quicTunnels, {
+      preparedHttpBaseUrl: Option.getOrUndefined(prepared)?.httpBaseUrl ?? null,
+      routeHttpBaseUrls: remoteUrls,
+    });
+    const activeTunnel = matched[0];
+    return activeTunnel ? summarizeMobileQuicTunnel(activeTunnel, gt) : null;
+  })();
   const canRetry = presentation !== null && hasSavedBearerRoute(presentation.entry);
   const { diagnosis } = useConnectionDiagnosis(props.environment.environmentId, presentation);
   const enabled = props.environment.isEnabled && !unsupported;
@@ -175,6 +202,21 @@ export function ConnectionEnvironmentRow(props: {
                   activation="longPress"
                 />
               ) : null}
+            </Text>
+          ) : null}
+          {quicSummary ? (
+            <Text
+              className={cn(
+                "text-xs",
+                quicSummary.tone === "healthy"
+                  ? "text-adaptive-emerald-700-300"
+                  : quicSummary.tone === "offline"
+                    ? "text-danger-foreground"
+                    : "text-warning-foreground",
+              )}
+              numberOfLines={1}
+            >
+              {quicSummary.label}
             </Text>
           ) : null}
           {freeze ? (

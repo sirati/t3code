@@ -248,7 +248,7 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
           threadId,
           snapshot,
         }).pipe(Effect.mapError((cause) => persistenceError("save-thread", cause)));
-        if (Option.isNone(payload)) return false;
+        if (!wanted()) return false;
         const stored = yield* database
           .loadCache(environmentId, "thread", threadId)
           .pipe(Effect.mapError(mapDatabaseError("save-thread")));
@@ -258,6 +258,15 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
           !storedThreadIsOlderThan(Option.getOrUndefined(stored), snapshot.snapshotSequence)
         )
           return false;
+        // Evict an older copy when a newer snapshot exceeds the cache cap so reopen never paints stale.
+        if (Option.isNone(payload)) {
+          if (Option.isSome(stored)) {
+            yield* database
+              .removeCache(environmentId, "thread", threadId)
+              .pipe(Effect.mapError(mapDatabaseError("save-thread")));
+          }
+          return false;
+        }
         yield* database
           .saveCache(
             environmentId,

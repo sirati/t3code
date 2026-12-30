@@ -1,7 +1,7 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ProjectId, ScopedThreadRef } from "@t3tools/contracts";
 import type { M } from "gt-react-native";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useStableCallback } from "../../lib/useStableCallback";
@@ -16,6 +16,7 @@ import {
   planMobileMailboxAdvanceTarget,
   resolveThreadViewProjectRefs,
 } from "./mobileMailboxAdvance";
+import { createMobileMailboxListScopeRegistration } from "./mobileMailboxPrefetch";
 import { threadListInboxReturns } from "./threadList";
 
 export function useMobileMailboxAdvanceRegistration(input: {
@@ -82,6 +83,26 @@ export function useMobileMailboxAdvanceRegistration(input: {
     () => registerMobileMailboxAdvance(planMobileMailboxAdvanceStable),
     [planMobileMailboxAdvanceStable],
   );
+
+  const listScopeRegistrationRef = useRef<ReturnType<
+    typeof createMobileMailboxListScopeRegistration
+  > | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers this list's scope slot once on mount so filter updates never momentarily flash unfiltered scope
+  useEffect(() => {
+    const registration = createMobileMailboxListScopeRegistration();
+    listScopeRegistrationRef.current = registration;
+    return () => {
+      listScopeRegistrationRef.current = null;
+      registration.dispose();
+    };
+  }, []);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the registered mailbox list scope aligned with the active environment and project filters
+  useEffect(() => {
+    listScopeRegistrationRef.current?.update({
+      environmentId: input.environmentId,
+      fallbackProjectRefs: input.fallbackProjectRefs,
+    });
+  }, [input.environmentId, input.fallbackProjectRefs]);
 
   return planMobileMailboxAdvanceStable;
 }

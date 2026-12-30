@@ -8,6 +8,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import { mcpServerVariableRecord } from "@t3tools/contracts/agentTools";
 import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
+import type { AgentScopeShape } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
@@ -136,6 +137,12 @@ join_agent_scope "$2" 2>/dev/null < "/proc/$1/cgroup" >/dev/null || echo unscope
 shift 2
 exec "$@" 2>/dev/null`;
 
+export interface ClaudeStdioKeeper {
+  readonly keeperPath: string;
+  readonly socketFor: (key: string) => string;
+  readonly agentScope?: Pick<AgentScopeShape, "wrap" | "stop"> | undefined;
+}
+
 export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
   function* (input: {
     session: McpProviderSessionConfig;
@@ -148,6 +155,7 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
     pid: () => number | undefined;
     track?: (pid: number) => void | (() => void);
     unscoped?: (pid: number) => void | (() => void);
+    keeper?: ClaudeStdioKeeper | undefined;
   }) {
     const { session, options, routes, directory, unit } = input;
     const { cwd, env, settings = {}, mcpServers } = options;
@@ -189,6 +197,9 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
     if (commands.length === 0) return;
     const source = yield* claudeEnvironment(cwd, env, settings, options.managedSettings);
     if (!source) return;
+    const context = yield* Effect.context<never>();
+    const runFork = Effect.runForkWith(context);
+    const runPromise = Effect.runPromiseWith(context);
     const platform = yield* HostProcess.Platform;
     const startupMs = timeoutMs(source.environment.MCP_TIMEOUT, 30_000);
     const toolMs = timeoutMs(source.environment.MCP_TOOL_TIMEOUT, 100_000_000);
@@ -204,7 +215,48 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
       const command = yield* resolveSpawnCommand(transport.command, transport.args, {
         env: environment,
       });
-      const connect = (push: Parameters<typeof connectStdio>[1]) => {
+      const id = "~" + NodeCrypto.randomUUID();
+      const connect = async (push: Parameters<typeof connectStdio>[1]) => {
+        if (input.keeper !== undefined && platform !== "win32") {
+          const keeper = input.keeper;
+          const socket = keeper.socketFor(`${id}-${NodeCrypto.randomUUID().slice(0, 8)}`);
+          const serveArgs = ["serve", socket, "--", command.command, ...command.args];
+          const wrapped = keeper.agentScope
+            ? await runPromise(
+                keeper.agentScope.wrap({
+                  command: keeper.keeperPath,
+                  args: serveArgs,
+                  name: "mcp-stdio",
+                  env: environment,
+                  survivesRestart: true,
+                  shared: true,
+                }),
+              )
+            : { command: keeper.keeperPath, args: serveArgs, unit: undefined };
+          const child = (input.spawn ?? LaunchedChild.spawnNative)(
+            keeper.keeperPath,
+            ["launch", socket, "--", wrapped.command, ...wrapped.args],
+            {
+              cwd,
+              env: environment,
+              detached: true,
+              stdio: ["pipe", "pipe", "ignore"],
+            },
+          );
+          child.once("spawn", () => {
+            const unregister = child.pid && input.track?.(child.pid);
+            if (unregister) child.once("exit", unregister);
+          });
+          return connectStdio(child, push, {
+            socket,
+            unit: wrapped.unit ?? null,
+            onExit: (detached) => {
+              if (!detached && wrapped.unit !== undefined && keeper.agentScope !== undefined) {
+                runFork(keeper.agentScope.stop(wrapped.unit).pipe(Effect.ignore));
+              }
+            },
+          });
+        }
         const child =
           platform === "win32"
             ? SpawnWorker.spawnPiped(command.command, command.args, {
@@ -246,7 +298,6 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
         });
         return connectStdio(child, push);
       };
-      const id = "~" + NodeCrypto.randomUUID();
       const route = yield* openCatalogRoute({
         server: { name, transport },
         session,

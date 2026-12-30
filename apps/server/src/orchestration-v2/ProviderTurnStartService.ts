@@ -6,9 +6,12 @@ import {
   ThreadId,
   type CheckpointId,
   type MessageId,
+  type ProviderSessionId,
+  type ProviderThreadId,
   type ProviderTurnId,
 } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   WORKSPACE_MISSING_ERROR_CODE,
   missingWorkspaceMessage,
@@ -18,7 +21,9 @@ import {
   isCompactionCommandMessage,
   isDelegatedAppThread,
   isDeliveredProviderTurn,
+  isOrchestrationV2WorkActive,
   parseGoalCommand,
+  type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
@@ -41,6 +46,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -65,6 +71,7 @@ import type * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as SessionKeeper from "../provider/SessionKeeper.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   makeFindRemovedWorktree,
@@ -73,6 +80,7 @@ import {
 } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import { withMessageReferences } from "./NotificationMailbox.ts";
 import {
@@ -501,6 +509,28 @@ const startFailureMessage = (error: Error): string => {
   );
 };
 
+export interface ReattachKeptResult {
+  readonly adoptedThreadIds: ReadonlyArray<ThreadId>;
+  readonly reattachedIdleThreadIds: ReadonlyArray<ThreadId>;
+  readonly failedThreadIds: ReadonlyArray<ThreadId>;
+  readonly legacyFallbackConsumers: ReadonlyArray<{
+    readonly threadId: ThreadId;
+    readonly providerThreadId: ProviderThreadId;
+    readonly providerSessionId: ProviderSessionId;
+    readonly driver: ProviderDriverKind;
+  }>;
+}
+
+interface ReattachKeptOptions {
+  readonly consumerTimeout?: Duration.Input;
+  readonly onConsumerSettled?: (event: {
+    readonly threadId: ThreadId;
+    readonly outcome: "adopted" | "idle" | "legacy" | "failed";
+  }) => void;
+}
+
+const DEFAULT_REATTACH_CONSUMER_TIMEOUT: Duration.Input = "30 seconds";
+
 export interface ProviderTurnStartServiceV2Shape {
   readonly start: (input: {
     readonly threadId: ThreadId;
@@ -508,6 +538,10 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly willRetry?: boolean;
     readonly launchSlot?: DelegateLaunches.LaunchSlot | undefined;
   }) => Effect.Effect<void, ProviderTurnStartError>;
+  readonly reattachKept?: (
+    keptSession: SessionKeeper.KeptSession,
+    options?: ReattachKeptOptions,
+  ) => Effect.Effect<ReattachKeptResult>;
   readonly failStartingRun: (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
@@ -529,6 +563,7 @@ export const layer: Layer.Layer<
   never,
   | BackgroundCompactionService.BackgroundCompactions
   | DelegateLaunches.DelegateLaunches
+  | EffectOutbox.EffectOutboxV2
   | EventSink.EventSinkV2
   | ContextHandoffService.ContextHandoffServiceV2
   | IdAllocator.IdAllocatorV2
@@ -552,6 +587,7 @@ export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
     const launches = yield* DelegateLaunches.DelegateLaunches;
+    const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
     const eventSink = yield* EventSink.EventSinkV2;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
@@ -561,6 +597,9 @@ export const layer: Layer.Layer<
     const path = yield* Path.Path;
     const projects = yield* ProjectStore.ProjectStoreV2;
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
+    const sessionKeeper = Option.getOrUndefined(
+      yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
+    );
     // Optional so the orchestration core keeps running without the provider registry in tests.
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
@@ -4228,6 +4267,9 @@ export const layer: Layer.Layer<
           startingRun = run;
         };
         return yield* Effect.gen(function* () {
+          if (sessionKeeper?.awaitThreadReattached !== undefined) {
+            yield* sessionKeeper.awaitThreadReattached(input.threadId);
+          }
           // Storage cleanup removes worktrees under the same lease. Only startup
           // holds it; the provider turn runs after it is released.
           let { thread } = yield* projectionStore.getThreadRecords(input.threadId, []);
@@ -4363,8 +4405,771 @@ export const layer: Layer.Layer<
           ),
         ),
     );
+    const recoverOrphanedIdleRun = Effect.fn("ProviderTurnStartService.recoverOrphanedIdleRun")(
+      function* (input: {
+        readonly threadId: ThreadId;
+        readonly providerThread: OrchestrationV2ProviderThread;
+        readonly runs: ReadonlyArray<OrchestrationV2Run>;
+      }) {
+        const orphanedStartingRun = input.runs.findLast(
+          (candidate) => candidate.status === "starting" && candidate.startedAt === null,
+        );
+        if (orphanedStartingRun !== undefined) {
+          const hasUnsettledStart =
+            effectOutbox.hasUnsettledStartingEffect === undefined
+              ? false
+              : yield* effectOutbox.hasUnsettledStartingEffect(
+                  input.threadId,
+                  orphanedStartingRun.id,
+                );
+          if (hasUnsettledStart) return;
+          const now = yield* DateTime.now;
+          const nowIso = DateTime.formatIso(now);
+          const commandId = CommandId.make(
+            `command:kept-reattach-start:${orphanedStartingRun.id}:${nowIso}`,
+          );
+          yield* eventSink.writeWithEffects({
+            commandId,
+            events: [],
+            effects: [
+              {
+                id: `effect:kept-reattach-start:${orphanedStartingRun.id}:${orphanedStartingRun.activeAttemptId ?? "none"}:${nowIso}`,
+                commandId,
+                threadId: input.threadId,
+                request: {
+                  type: "provider-turn.start",
+                  runId: orphanedStartingRun.id,
+                },
+              },
+            ],
+          });
+          yield* Effect.logInfo("Re-enqueued orphaned starting run after kept-session reattach", {
+            threadId: input.threadId,
+            runId: orphanedStartingRun.id,
+          });
+          return;
+        }
+
+        const orphanedActiveRun = input.runs.findLast(
+          (candidate) =>
+            candidate.providerThreadId === input.providerThread.id &&
+            (candidate.status === "running" ||
+              (candidate.status === "starting" && candidate.startedAt !== null)),
+        );
+        if (orphanedActiveRun === undefined) return;
+        const hasUnsettledStart =
+          effectOutbox.hasUnsettledStartingEffect === undefined
+            ? false
+            : yield* effectOutbox.hasUnsettledStartingEffect(input.threadId, orphanedActiveRun.id);
+        if (hasUnsettledStart) return;
+
+        const orphanedRecords = yield* projectionStore.getThreadRecords(
+          input.threadId,
+          ["attempts", "nodes", "providerTurns"],
+          {
+            attemptIds:
+              orphanedActiveRun.activeAttemptId === null ? [] : [orphanedActiveRun.activeAttemptId],
+            nodeIds: orphanedActiveRun.rootNodeId === null ? [] : [orphanedActiveRun.rootNodeId],
+            providerTurnAttemptIds:
+              orphanedActiveRun.activeAttemptId === null ? [] : [orphanedActiveRun.activeAttemptId],
+          },
+        );
+        const now = yield* DateTime.now;
+        const commandId = CommandId.make(
+          `command:kept-reattach-recover:${orphanedActiveRun.id}:${DateTime.formatIso(now)}`,
+        );
+        const allocateEventId = () =>
+          idAllocator.allocate.event({ threadId: input.threadId, commandId });
+        const events: Array<OrchestrationV2DomainEvent> = [
+          {
+            id: yield* allocateEventId(),
+            type: "run.updated",
+            threadId: input.threadId,
+            runId: orphanedActiveRun.id,
+            ...(orphanedActiveRun.rootNodeId === null
+              ? {}
+              : { nodeId: orphanedActiveRun.rootNodeId }),
+            providerInstanceId: orphanedActiveRun.providerInstanceId,
+            occurredAt: now,
+            payload: { ...orphanedActiveRun, status: "interrupted", completedAt: now },
+          },
+        ];
+        const activeAttempt = orphanedRecords.attempts.find(
+          (candidate) =>
+            candidate.id === orphanedActiveRun.activeAttemptId &&
+            (candidate.status === "pending" || candidate.status === "running"),
+        );
+        if (activeAttempt !== undefined) {
+          events.push({
+            id: yield* allocateEventId(),
+            type: "run-attempt.updated",
+            threadId: input.threadId,
+            runId: orphanedActiveRun.id,
+            nodeId: activeAttempt.rootNodeId,
+            providerInstanceId: orphanedActiveRun.providerInstanceId,
+            occurredAt: now,
+            payload: { ...activeAttempt, status: "interrupted", completedAt: now },
+          });
+        }
+        const rootNode = orphanedRecords.nodes.find(
+          (candidate) =>
+            candidate.id === orphanedActiveRun.rootNodeId &&
+            (candidate.status === "pending" ||
+              candidate.status === "running" ||
+              candidate.status === "waiting"),
+        );
+        if (rootNode !== undefined) {
+          events.push({
+            id: yield* allocateEventId(),
+            type: "node.updated",
+            threadId: input.threadId,
+            runId: orphanedActiveRun.id,
+            nodeId: rootNode.id,
+            providerInstanceId: orphanedActiveRun.providerInstanceId,
+            occurredAt: now,
+            payload: { ...rootNode, status: "interrupted", completedAt: now },
+          });
+        }
+        for (const providerTurn of orphanedRecords.providerTurns) {
+          if (
+            providerTurn.runAttemptId !== orphanedActiveRun.activeAttemptId ||
+            (providerTurn.status !== "pending" && providerTurn.status !== "running")
+          ) {
+            continue;
+          }
+          events.push({
+            id: yield* allocateEventId(),
+            type: "provider-turn.updated",
+            threadId: input.threadId,
+            runId: orphanedActiveRun.id,
+            nodeId: providerTurn.nodeId,
+            driver: input.providerThread.driver,
+            providerInstanceId: orphanedActiveRun.providerInstanceId,
+            occurredAt: now,
+            payload: { ...providerTurn, status: "interrupted", completedAt: now },
+          });
+        }
+        if (input.providerThread.status === "active") {
+          events.push({
+            id: yield* allocateEventId(),
+            type: "provider-thread.updated",
+            threadId: input.threadId,
+            driver: input.providerThread.driver,
+            providerInstanceId: input.providerThread.providerInstanceId,
+            occurredAt: now,
+            payload: { ...input.providerThread, status: "idle", updatedAt: now },
+          });
+        }
+        // Keep live background items and native subagents intact; Orchestrator reacts to the
+        // interrupted run update and drains any queued run behind it.
+        const committed =
+          orphanedActiveRun.activeAttemptId !== null
+            ? (yield* eventSink.writeIfRunCurrent({
+                commandId,
+                threadId: input.threadId,
+                runId: orphanedActiveRun.id,
+                activeAttemptId: orphanedActiveRun.activeAttemptId,
+                expectedStatus: orphanedActiveRun.status,
+                events,
+                keepStoredContextUsage: true,
+              })).committed
+            : yield* eventSink
+                .writeWithEffects({
+                  commandId,
+                  events,
+                  effects: [],
+                  keepStoredContextUsage: true,
+                })
+                .pipe(Effect.as(true));
+        if (committed) {
+          yield* Effect.logWarning("Recovered orphaned active run on idle kept session", {
+            threadId: input.threadId,
+            runId: orphanedActiveRun.id,
+            previousStatus: orphanedActiveRun.status,
+          });
+        }
+      },
+    );
+
+    const reattachKept: NonNullable<ProviderTurnStartServiceV2Shape["reattachKept"]> = Effect.fn(
+      "ProviderTurnStartService.reattachKept",
+    )(function* (keptSession: SessionKeeper.KeptSession, options?: ReattachKeptOptions) {
+      const adoptedThreadIds: Array<ThreadId> = [];
+      const reattachedIdleThreadIds: Array<ThreadId> = [];
+      const failedThreadIds: Array<ThreadId> = [];
+      const legacyFallbackConsumers: Array<{
+        readonly threadId: ThreadId;
+        readonly providerThreadId: ProviderThreadId;
+        readonly providerSessionId: ProviderSessionId;
+        readonly driver: ProviderDriverKind;
+      }> = [];
+      const rawConsumers: ReadonlyArray<SessionKeeper.KeptConsumer> =
+        keptSession.consumers !== undefined && keptSession.consumers.length > 0
+          ? keptSession.consumers
+          : [
+              {
+                threadId: keptSession.threadId,
+                providerThreadId: keptSession.providerThreadId,
+                nativeTurnIds: keptSession.nativeTurnIds,
+              },
+            ];
+      const isActiveConsumer = (consumer: SessionKeeper.KeptConsumer): boolean =>
+        consumer.continueRun !== false &&
+        (keptSession.continueRun ||
+          consumer.continueRun === true ||
+          consumer.runId !== undefined ||
+          consumer.nativeTurnIds.length > 0);
+      const hasPreservedSubagents = (consumer: SessionKeeper.KeptConsumer): boolean =>
+        (consumer.codexSubagents?.length ?? 0) > 0 || (consumer.claudeSubagents?.length ?? 0) > 0;
+      // Adopt active runs first on shared sessions, then idle consumers with preserved subagents,
+      // so truly idle consumers never block or starve active work.
+      const consumers = [
+        ...rawConsumers.filter(isActiveConsumer),
+        ...rawConsumers.filter(
+          (consumer) => !isActiveConsumer(consumer) && hasPreservedSubagents(consumer),
+        ),
+        ...rawConsumers.filter(
+          (consumer) => !isActiveConsumer(consumer) && !hasPreservedSubagents(consumer),
+        ),
+      ];
+      const isMultiConsumer = consumers.length > 1;
+      const consumerTimeout = options?.consumerTimeout ?? DEFAULT_REATTACH_CONSUMER_TIMEOUT;
+      let sessionOpened = false;
+      let sessionAttachLost = false;
+
+      const releaseOrphanConsumer = Effect.fnUntraced(function* (
+        providerThreadId: ProviderThreadId,
+      ) {
+        const orphan = sessionKeeper?.reattachedTurns(
+          keptSession.providerSessionId,
+          providerThreadId,
+        );
+        if (orphan !== undefined) yield* orphan.release;
+        const orphanIdle = sessionKeeper?.reattachedIdleConsumer?.(
+          keptSession.providerSessionId,
+          providerThreadId,
+        );
+        if (orphanIdle !== undefined) yield* orphanIdle.release;
+      });
+
+      const openKeptSession = Effect.fnUntraced(function* (
+        input: Parameters<typeof providerSessions.open>[0],
+      ) {
+        const hadReattachBeforeOpen =
+          !sessionOpened &&
+          sessionKeeper?.peekReattach?.(keptSession.providerSessionId) !== undefined;
+        return yield* providerSessions.open(input).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              sessionOpened = true;
+            }),
+          ),
+          Effect.onError(() =>
+            Effect.sync(() => {
+              if (
+                hadReattachBeforeOpen &&
+                !sessionOpened &&
+                sessionKeeper?.peekReattach?.(keptSession.providerSessionId) === undefined
+              ) {
+                sessionAttachLost = true;
+              }
+            }),
+          ),
+        );
+      });
+
+      for (const consumer of consumers) {
+        if (sessionAttachLost) {
+          yield* releaseOrphanConsumer(consumer.providerThreadId);
+          failedThreadIds.push(consumer.threadId);
+          options?.onConsumerSettled?.({ threadId: consumer.threadId, outcome: "failed" });
+          continue;
+        }
+
+        const timedOutcome = yield* Effect.gen(function* () {
+          // Load only lightweight routing records first so idle threads never hydrate full
+          // turn-item histories (which can contain tens of thousands of rows per thread).
+          const baseProjection = yield* projectionStore.getThreadRecords(
+            consumer.threadId,
+            ["runs", "providerSessions", "providerThreads", "runtimeRequests", "subagents"],
+            {
+              runtimeRequestStatuses: ["pending"],
+              subagentStatuses: ["pending", "running", "waiting"],
+            },
+          );
+          const providerThread = baseProjection.providerThreads.find(
+            (candidate) => candidate.id === consumer.providerThreadId,
+          );
+          if (providerThread === undefined || providerThread.providerSessionId === null) {
+            return "failed" as const;
+          }
+          const consumerContinueRun = consumer.continueRun ?? keptSession.continueRun;
+          const activeRun = !consumerContinueRun
+            ? undefined
+            : ((consumer.runId === undefined
+                ? undefined
+                : baseProjection.runs.find(
+                    (candidate) =>
+                      candidate.id === consumer.runId && candidate.status === "running",
+                  )) ??
+              baseProjection.runs.findLast(
+                (candidate) =>
+                  candidate.providerThreadId === providerThread.id &&
+                  candidate.status === "running",
+              ));
+          const existingSessionProjection = baseProjection.providerSessions.find(
+            (candidate) => candidate.id === keptSession.providerSessionId,
+          );
+
+          if (activeRun === undefined) {
+            if (consumerContinueRun) {
+              // Legacy pre-upgrade record whose run was cancelled by the old server before restart.
+              return "legacy" as const;
+            }
+            const hasPendingBackgroundWork =
+              hasPreservedSubagents(consumer) ||
+              (providerThread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+              providerThread.goal?.status === "active" ||
+              (baseProjection.runtimeRequests ?? []).some(
+                (request) => request.status === "pending",
+              ) ||
+              (baseProjection.subagents ?? []).some(
+                (subagent) =>
+                  subagent.origin === "provider_native" &&
+                  isOrchestrationV2WorkActive(subagent.status),
+              );
+            // Once a shared session is attached, truly idle completed consumers resume lazily on
+            // their next turn instead of blocking startup with sequential resumeThread RPCs.
+            const needsEagerResume = !sessionOpened || !isMultiConsumer || hasPendingBackgroundWork;
+            if (needsEagerResume) {
+              const latestRun = baseProjection.runs.findLast(
+                (candidate) => candidate.providerThreadId === providerThread.id,
+              );
+              const modelSelection =
+                latestRun?.modelSelection ?? baseProjection.thread.modelSelection;
+              const resolvedRuntimePolicy = yield* runtimePolicy.resolve({
+                thread: baseProjection.thread,
+                modelSelection,
+              });
+              const session = yield* openKeptSession({
+                threadId: baseProjection.thread.id,
+                providerSessionId: keptSession.providerSessionId,
+                modelSelection,
+                runtimePolicy: resolvedRuntimePolicy,
+                expectedDriver: providerThread.nativeThreadRef?.driver ?? providerThread.driver,
+                ...(existingSessionProjection === undefined
+                  ? {}
+                  : { resumeFromSession: existingSessionProjection }),
+                ...(providerThread.nativeThreadRef?.nativeId == null
+                  ? {}
+                  : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
+                ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
+                  ? {}
+                  : {
+                      initialProviderItemIdentityVersion:
+                        providerThread.nativeMetadata.itemIdentityVersion,
+                    }),
+              });
+              if (providerThread.nativeThreadRef !== null) {
+                yield* session.resumeThread({
+                  providerThread,
+                  threadId: baseProjection.thread.id,
+                  appThread: baseProjection.thread,
+                  modelSelection,
+                  runtimePolicy: resolvedRuntimePolicy,
+                  importedNativeSession: false,
+                });
+              }
+              sessionKeeper?.releaseIdleReattach?.(
+                keptSession.providerSessionId,
+                providerThread.id,
+              );
+            }
+            yield* recoverOrphanedIdleRun({
+              threadId: consumer.threadId,
+              providerThread,
+              runs: baseProjection.runs,
+            });
+            return "idle" as const;
+          }
+
+          // Active run reattach only needs the active run's turn items, attempt, and user message.
+          const projection = yield* projectionStore.getThreadRecords(
+            consumer.threadId,
+            [
+              "attempts",
+              "nodes",
+              "providerTurns",
+              "messages",
+              "checkpointScopes",
+              "subagents",
+              "turnItems",
+            ],
+            {
+              ...(activeRun.activeAttemptId === null
+                ? {}
+                : { attemptIds: [activeRun.activeAttemptId] }),
+              messageIds: [activeRun.userMessageId],
+              turnItemRunId: activeRun.id,
+            },
+          );
+
+          const rootNode = projection.nodes.find(
+            (candidate) => candidate.id === activeRun.rootNodeId,
+          );
+          const attempt = projection.attempts.find(
+            (candidate) => candidate.id === activeRun.activeAttemptId,
+          );
+          const checkpointScope = projection.checkpointScopes.find(
+            (candidate) => candidate.id === rootNode?.checkpointScopeId,
+          );
+          const message = projection.messages.find(
+            (candidate) => candidate.id === activeRun.userMessageId,
+          );
+          if (
+            rootNode === undefined ||
+            attempt === undefined ||
+            checkpointScope === undefined ||
+            message === undefined
+          ) {
+            return "failed" as const;
+          }
+          const resolvedRuntimePolicy = yield* runtimePolicy.resolve({
+            thread: projection.thread,
+            modelSelection: activeRun.modelSelection,
+          });
+          const session = yield* openKeptSession({
+            threadId: projection.thread.id,
+            providerSessionId: keptSession.providerSessionId,
+            modelSelection: activeRun.modelSelection,
+            runtimePolicy: resolvedRuntimePolicy,
+            expectedDriver: providerThread.nativeThreadRef?.driver ?? providerThread.driver,
+            ...(existingSessionProjection === undefined
+              ? {}
+              : { resumeFromSession: existingSessionProjection }),
+            ...(providerThread.nativeThreadRef?.nativeId == null
+              ? {}
+              : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
+            ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
+              ? {}
+              : {
+                  initialProviderItemIdentityVersion:
+                    providerThread.nativeMetadata.itemIdentityVersion,
+                }),
+          });
+          const loadedProviderThread =
+            providerThread.nativeThreadRef === null
+              ? yield* session.ensureThread({
+                  threadId: projection.thread.id,
+                  title: projection.thread.title,
+                  modelSelection: activeRun.modelSelection,
+                  runtimePolicy: resolvedRuntimePolicy,
+                  providerSessionId: keptSession.providerSessionId,
+                  existingProviderThread: providerThread,
+                })
+              : yield* session.resumeThread({
+                  providerThread,
+                  threadId: projection.thread.id,
+                  modelSelection: activeRun.modelSelection,
+                  runtimePolicy: resolvedRuntimePolicy,
+                  importedNativeSession: false,
+                });
+          const activeProviderThread: OrchestrationV2ProviderThread = {
+            ...loadedProviderThread,
+            id: providerThread.id,
+            driver: session.driver,
+            providerInstanceId: activeRun.providerInstanceId,
+            providerSessionId: keptSession.providerSessionId,
+            appThreadId: projection.thread.id,
+            ownerNodeId: providerThread.ownerNodeId,
+            firstRunOrdinal: providerThread.firstRunOrdinal,
+            lastRunOrdinal: providerThread.lastRunOrdinal,
+            handoffIds: providerThread.handoffIds,
+            forkedFrom: providerThread.forkedFrom,
+            pendingBackgroundTasks: providerThread.pendingBackgroundTasks,
+            status: "active",
+            createdAt: providerThread.createdAt,
+            updatedAt: providerThread.updatedAt,
+          };
+          const existingRootProviderTurn =
+            (consumer.providerTurnId === undefined
+              ? undefined
+              : projection.providerTurns.find((turn) => turn.id === consumer.providerTurnId)) ??
+            latestProviderTurnForAttempt(projection.providerTurns, attempt.id) ??
+            projection.providerTurns.find((turn) => turn.id === attempt.providerTurnId) ??
+            null;
+          const providerTurnOrdinal =
+            consumer.providerTurnOrdinal ??
+            existingRootProviderTurn?.ordinal ??
+            Math.max(
+              1,
+              ...projection.providerTurns
+                .filter((turn) => turn.providerThreadId === providerThread.id)
+                .map((turn) => turn.ordinal),
+            );
+          const runTurnItems = projection.turnItems.filter((item) => item.runId === activeRun.id);
+          const latestTurnItemOrdinal = Math.max(
+            providerTurnOrdinal * 100,
+            ...runTurnItems.map((item) => item.ordinal),
+          );
+          const openSubagents = projection.subagents.filter(
+            (subagent) =>
+              subagent.runId === activeRun.id && isOrchestrationV2WorkActive(subagent.status),
+          );
+          const openSubagentTurnItems = runTurnItems.filter(
+            (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "subagent" }> =>
+              item.type === "subagent" && isOrchestrationV2WorkActive(item.status),
+          );
+          const childThreadIds = new Set<ThreadId>([
+            ...openSubagents.flatMap((subagent) =>
+              subagent.childThreadId === null ? [] : [subagent.childThreadId],
+            ),
+            ...openSubagentTurnItems.flatMap((item) =>
+              item.childThreadId === null ? [] : [item.childThreadId],
+            ),
+          ]);
+          const openChildNodes: Array<OrchestrationV2ExecutionNode> = [];
+          const openChildTurnItems: Array<OrchestrationV2TurnItem> = [];
+          const childThreadById = new Map<
+            ThreadId,
+            {
+              readonly thread: OrchestrationV2AppThread;
+              readonly providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>;
+              readonly nodes: ReadonlyArray<OrchestrationV2ExecutionNode>;
+            }
+          >();
+          for (const childThreadId of childThreadIds) {
+            const childRecords = yield* projectionStore
+              .getThreadRecords(childThreadId, ["nodes", "turnItems", "providerThreads"], {
+                turnItemStatuses: ["pending", "running", "waiting"],
+              })
+              .pipe(
+                Effect.catchTags({
+                  ProjectionStoreThreadNotFoundError: () =>
+                    Effect.succeed({
+                      thread: undefined,
+                      nodes: [],
+                      turnItems: [],
+                      providerThreads: [],
+                    }),
+                }),
+              );
+            if (childRecords.thread !== undefined) {
+              childThreadById.set(childThreadId, {
+                thread: childRecords.thread,
+                providerThreads: childRecords.providerThreads ?? [],
+                nodes: childRecords.nodes,
+              });
+            }
+            for (const node of childRecords.nodes) {
+              if (
+                (node.runId === null || node.runId === activeRun.id) &&
+                (node.status === "pending" ||
+                  node.status === "running" ||
+                  node.status === "waiting")
+              ) {
+                openChildNodes.push(node);
+              }
+            }
+            for (const item of childRecords.turnItems) {
+              if (item.runId === null || item.runId === activeRun.id) {
+                openChildTurnItems.push(item);
+              }
+            }
+          }
+          const openNodes = [
+            ...projection.nodes.filter(
+              (node) =>
+                node.kind === "subagent" &&
+                node.runId === activeRun.id &&
+                (node.status === "pending" ||
+                  node.status === "running" ||
+                  node.status === "waiting"),
+            ),
+            ...openChildNodes,
+          ];
+          const openRootToolCallIds = runTurnItems
+            .filter(
+              (item) =>
+                (item.type === "command_execution" || item.type === "dynamic_tool") &&
+                isOrchestrationV2WorkActive(item.status),
+            )
+            .map((item) => item.id);
+          const activeBackgroundTurnItemIds = runTurnItems
+            .filter(
+              (item) =>
+                (item.type === "command_execution" ||
+                  item.type === "dynamic_tool" ||
+                  item.type === "subagent") &&
+                isOrchestrationV2WorkActive(item.status),
+            )
+            .map((item) => item.id);
+          const routableSubagents = projection.subagents.filter(
+            (subagent) =>
+              subagent.origin === "provider_native" &&
+              (subagent.runId === activeRun.id || isOrchestrationV2WorkActive(subagent.status)),
+          );
+          const inheritedBackgroundTurnItems = yield* projectionStore
+            .getInheritedBackgroundTurnItems({
+              threadId: projection.thread.id,
+              currentProviderThreadId: providerThread.id,
+              currentRunOrdinal: activeRun.ordinal,
+            })
+            .pipe(Effect.orElseSucceed(() => []));
+          const runControls = makeRunControls({
+            threadId: projection.thread.id,
+            runId: activeRun.id,
+            attemptId: attempt.id,
+            providerThreadId: providerThread.id,
+            runOrdinal: activeRun.ordinal,
+            worktreePath: projection.thread.worktreePath,
+            inheritedBackgroundTurnItems,
+          });
+          const openSubagentTurnItemBySubagentId = new Map(
+            openSubagentTurnItems.map((item) => [item.subagentId, item] as const),
+          );
+          const keptOpenSubagents =
+            consumer.codexSubagents === undefined && consumer.claudeSubagents === undefined
+              ? openSubagents.flatMap((subagent) => {
+                  if (subagent.origin !== "provider_native" || subagent.childThreadId === null) {
+                    return [];
+                  }
+                  const turnItem = openSubagentTurnItemBySubagentId.get(subagent.id);
+                  const child = childThreadById.get(subagent.childThreadId);
+                  if (turnItem === undefined || child === undefined) return [];
+                  const childProviderThread =
+                    subagent.providerThreadId === null
+                      ? null
+                      : (child.providerThreads.find(
+                          (candidate) => candidate.id === subagent.providerThreadId,
+                        ) ?? null);
+                  const childRootNodeId =
+                    child.nodes.find((node) => node.kind === "root_turn")?.id ?? null;
+                  return [
+                    {
+                      subagent,
+                      turnItem,
+                      childThread: child.thread,
+                      childProviderThread,
+                      childRootNodeId,
+                    },
+                  ];
+                })
+              : [];
+          yield* runExecution.startRootRun({
+            commandId: CommandId.make(`command:kept-handover:${activeRun.id}`),
+            appThread: projection.thread,
+            providerSessionId: keptSession.providerSessionId,
+            session,
+            run: activeRun,
+            rootNode,
+            checkpointScope,
+            providerThread: activeProviderThread,
+            attempt,
+            attemptId: attempt.id,
+            loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
+            relatedThreadIds: routableSubagents.flatMap((subagent) =>
+              subagent.childThreadId === null ? [] : [subagent.childThreadId],
+            ),
+            relatedProviderThreadIds: routableSubagents.flatMap((subagent) =>
+              subagent.providerThreadId === null ? [] : [subagent.providerThreadId],
+            ),
+            providerTurnOrdinal,
+            shouldStartProviderTurn: runControls.shouldStartProviderTurn,
+            shouldFinalizeRun: runControls.shouldFinalizeRun,
+            hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
+            loadRunInterruptReason: runControls.loadRunInterruptReason,
+            hasWorkspaceMoved: runControls.hasWorkspaceMoved,
+            loadUnsettledWork: runControls.loadUnsettledWork,
+            message: {
+              messageId: message.id,
+              text: message.text,
+              attachments: message.attachments,
+              createdBy: message.createdBy,
+              creationSource: message.creationSource,
+              ...(message.scheduledTaskId === undefined
+                ? {}
+                : { scheduledTaskId: message.scheduledTaskId }),
+              ...(message.senderThreadId === undefined
+                ? {}
+                : { senderThreadId: message.senderThreadId }),
+            },
+            modelSelection: activeRun.modelSelection,
+            runtimePolicy: resolvedRuntimePolicy,
+            adopted: {
+              rootProviderTurn: existingRootProviderTurn,
+              latestTurnItemOrdinal,
+              openSubagents,
+              openSubagentTurnItems,
+              openChildTurnItems,
+              openNodes,
+              openRootToolCallIds,
+              activeBackgroundTurnItemIds,
+              rootSnapshotPendingWork: (providerThread.pendingBackgroundTasks?.length ?? 0) > 0,
+              ...(keptOpenSubagents.length === 0 ? {} : { keptOpenSubagents }),
+            },
+          });
+          return "adopted" as const;
+        }).pipe(
+          Effect.scoped,
+          Effect.timeoutOption(consumerTimeout),
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : Effect.logWarning("Failed to reattach kept provider session in place", {
+                  threadId: consumer.threadId,
+                  providerSessionId: keptSession.providerSessionId,
+                  providerThreadId: consumer.providerThreadId,
+                  cause: Cause.pretty(cause),
+                }).pipe(Effect.as(Option.some("failed" as const))),
+          ),
+        );
+
+        let outcome: "adopted" | "idle" | "legacy" | "failed";
+        if (Option.isNone(timedOutcome)) {
+          yield* Effect.logWarning("Timed out reattaching kept provider consumer", {
+            threadId: consumer.threadId,
+            providerSessionId: keptSession.providerSessionId,
+            providerThreadId: consumer.providerThreadId,
+          });
+          outcome = "failed";
+        } else {
+          outcome = timedOutcome.value;
+        }
+
+        if (outcome === "adopted") {
+          adoptedThreadIds.push(consumer.threadId);
+        } else if (outcome === "idle") {
+          reattachedIdleThreadIds.push(consumer.threadId);
+        } else if (outcome === "legacy") {
+          legacyFallbackConsumers.push({
+            threadId: consumer.threadId,
+            providerThreadId: consumer.providerThreadId,
+            providerSessionId: keptSession.providerSessionId,
+            driver: keptSession.driver,
+          });
+        } else {
+          yield* releaseOrphanConsumer(consumer.providerThreadId);
+          failedThreadIds.push(consumer.threadId);
+        }
+        options?.onConsumerSettled?.({ threadId: consumer.threadId, outcome });
+      }
+
+      if (!keptSession.continueRun || consumers.some((consumer) => !isActiveConsumer(consumer))) {
+        sessionKeeper?.releaseIdleReattach?.(keptSession.providerSessionId);
+      }
+
+      return {
+        adoptedThreadIds,
+        reattachedIdleThreadIds,
+        failedThreadIds,
+        legacyFallbackConsumers,
+      } satisfies ReattachKeptResult;
+    });
+
     return ProviderTurnStartServiceV2.of({
       start: startWithWorkspaceLease,
+      reattachKept,
       failStartingRun: Effect.fn("ProviderTurnStartService.failStartingRun")(
         function* ({ threadId, runId, attemptId, rootNodeId, message, unreleasedProviderThread }) {
           const projection = yield* projectionStore.getTurnStartContext(threadId, runId);

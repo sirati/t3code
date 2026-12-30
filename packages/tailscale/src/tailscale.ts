@@ -857,6 +857,7 @@ export const manageTailscaleServe = Effect.fn("tailscale.manageTailscaleServe")(
   readonly localPort: number;
   readonly servePort: number;
   readonly localHost?: string;
+  readonly keepRouteOnShutdown?: Effect.Effect<boolean>;
 }): Effect.fn.Return<
   boolean,
   never,
@@ -927,18 +928,30 @@ export const manageTailscaleServe = Effect.fn("tailscale.manageTailscaleServe")(
     }),
     (active) =>
       active && mayOwnRoute
-        ? disableOwnedTailscaleServe({ servePort: active.route.servePort, target }).pipe(
-            // Bound the entire macOS cleanup, including "off". Windows needs longer to start the CLI.
-            platform === "darwin"
-              ? (cleanup) => cleanup.pipe(Effect.interruptible, Effect.timeout("750 millis"))
-              : (cleanup) => cleanup,
-            Effect.catch((cause) =>
-              Effect.logWarning("Failed to disable Tailscale Serve", {
-                cause,
+        ? Effect.gen(function* () {
+            const keepRoute =
+              input.keepRouteOnShutdown !== undefined
+                ? yield* input.keepRouteOnShutdown.pipe(Effect.orElseSucceed(() => false))
+                : false;
+            if (keepRoute) {
+              yield* Effect.logInfo("Tailscale Serve left on for handover", {
                 servePort: active.route.servePort,
-              }),
-            ),
-          )
+              });
+              return;
+            }
+            yield* disableOwnedTailscaleServe({ servePort: active.route.servePort, target }).pipe(
+              // Bound the entire macOS cleanup, including "off". Windows needs longer to start the CLI.
+              platform === "darwin"
+                ? (cleanup) => cleanup.pipe(Effect.interruptible, Effect.timeout("750 millis"))
+                : (cleanup) => cleanup,
+              Effect.catch((cause) =>
+                Effect.logWarning("Failed to disable Tailscale Serve", {
+                  cause,
+                  servePort: active.route.servePort,
+                }),
+              ),
+            );
+          })
         : Effect.void,
   );
 

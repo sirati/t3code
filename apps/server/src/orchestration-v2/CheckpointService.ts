@@ -213,6 +213,8 @@ export interface CheckpointServiceV2Shape {
      * the budget has no baseline this turn.
      */
     readonly thread?: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath">;
+    /** Pre-resolved tracked folders for this turn so baseline capture skips rescanning disk. */
+    readonly workspaceFolders?: ReadonlyArray<WorkspaceFolders.ThreadFolder> | undefined;
   }) => Effect.Effect<void, CheckpointServiceV2Error>;
   readonly materializeBaselineCheckpoint: (input: {
     readonly scope: OrchestrationV2CheckpointScope;
@@ -1062,43 +1064,57 @@ export const layer: Layer.Layer<
       },
     );
 
+    // Untraced: called inside `CheckpointService.repositoryScopes` and `baselineRepositoryScopes`.
+    const scopesFromWorkspaceFolders = Effect.fnUntraced(function* (input: {
+      readonly rootScope: OrchestrationV2CheckpointScope;
+      readonly projectId: ProjectId;
+      readonly worktreePath: string | null;
+      readonly folders: ReadonlyArray<WorkspaceFolders.ThreadFolder>;
+    }) {
+      const submodules = yield* workspaceFolders.submodules({
+        projectId: input.projectId,
+        worktreePath: input.worktreePath,
+        folders: input.folders,
+      });
+      return yield* Effect.forEach(
+        [...input.folders.filter((folder) => folder.isGitRepository), ...submodules],
+        (folder) =>
+          idAllocator.allocate
+            .checkpointScope({
+              threadId: input.rootScope.threadId,
+              name: `repository:${folder.repositoryPath ?? folder.path}`,
+            })
+            .pipe(
+              Effect.map(
+                (id) =>
+                  ({
+                    id,
+                    threadId: input.rootScope.threadId,
+                    runId: input.rootScope.runId,
+                    nodeId: input.rootScope.nodeId,
+                    parentScopeId: input.rootScope.id,
+                    providerThreadId: input.rootScope.providerThreadId,
+                    kind: "manual",
+                    ordinalWithinParent: 1,
+                    advancesAppRunCount: false,
+                    cwd: folder.path,
+                    label: folder.name,
+                    repositoryPath: folder.repositoryPath ?? folder.path,
+                    createdAt: input.rootScope.createdAt,
+                  }) satisfies OrchestrationV2CheckpointScope,
+              ),
+            ),
+      );
+    });
+
     const repositoryScopesIfReadable: CheckpointServiceV2Shape["repositoryScopesIfReadable"] =
       Effect.fn("CheckpointService.repositoryScopes")(
         function* (input) {
           const workspace = yield* workspaceFolders.forThread(input);
-          const submodules = yield* workspaceFolders.submodules({
+          return yield* scopesFromWorkspaceFolders({
             ...input,
             folders: workspace.folders,
           });
-          return yield* Effect.forEach(
-            [...workspace.folders.filter((folder) => folder.isGitRepository), ...submodules],
-            (folder) =>
-              idAllocator.allocate
-                .checkpointScope({
-                  threadId: input.rootScope.threadId,
-                  name: `repository:${folder.repositoryPath ?? folder.path}`,
-                })
-                .pipe(
-                  Effect.map(
-                    (id) =>
-                      ({
-                        id,
-                        threadId: input.rootScope.threadId,
-                        runId: input.rootScope.runId,
-                        nodeId: input.rootScope.nodeId,
-                        parentScopeId: input.rootScope.id,
-                        providerThreadId: input.rootScope.providerThreadId,
-                        kind: "manual",
-                        ordinalWithinParent: 1,
-                        advancesAppRunCount: false,
-                        cwd: folder.path,
-                        label: folder.name,
-                        repositoryPath: folder.repositoryPath ?? folder.path,
-                        createdAt: input.rootScope.createdAt,
-                      }) satisfies OrchestrationV2CheckpointScope,
-                  ),
-                ),
-          );
         },
         (effect, input) =>
           effect.pipe(
@@ -1112,6 +1128,45 @@ export const layer: Layer.Layer<
       );
     const repositoryScopes: CheckpointServiceV2Shape["repositoryScopes"] = (input) =>
       repositoryScopesIfReadable(input).pipe(Effect.map((scopes) => scopes ?? []));
+
+    const baselineRepositoryScopes = Effect.fn("CheckpointService.baselineRepositoryScopes")(
+      function* (input: {
+        readonly rootScope: OrchestrationV2CheckpointScope;
+        readonly projectId: ProjectId;
+        readonly worktreePath: string | null;
+        readonly folders?: ReadonlyArray<WorkspaceFolders.ThreadFolder> | undefined;
+      }) {
+        const resolveScopes =
+          input.folders !== undefined
+            ? scopesFromWorkspaceFolders({
+                rootScope: input.rootScope,
+                projectId: input.projectId,
+                worktreePath: input.worktreePath,
+                folders: input.folders,
+              }).pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("orchestration V2 repository checkpoint scopes unavailable", {
+                    threadId: input.rootScope.threadId,
+                    cause,
+                  }).pipe(Effect.as<ReadonlyArray<OrchestrationV2CheckpointScope>>([])),
+                ),
+              )
+            : repositoryScopes({
+                rootScope: input.rootScope,
+                projectId: input.projectId,
+                worktreePath: input.worktreePath,
+              });
+        const resolved = yield* resolveScopes.pipe(Effect.timeoutOption(BASELINE_CAPTURE_BUDGET));
+        if (Option.isNone(resolved)) {
+          yield* Effect.logWarning(
+            "orchestration V2 repository scope discovery ran out of time; continuing with root baseline only",
+            { threadId: input.rootScope.threadId },
+          );
+          return [];
+        }
+        return resolved.value;
+      },
+    );
 
     const captureRepositoryBaselines = Effect.fn("CheckpointService.captureRepositoryBaselines")(
       function* (input: {
@@ -1286,7 +1341,11 @@ export const layer: Layer.Layer<
       const repositories =
         input.thread === undefined
           ? []
-          : yield* repositoryScopes({ rootScope: input.scope, ...input.thread });
+          : yield* baselineRepositoryScopes({
+              rootScope: input.scope,
+              ...input.thread,
+              ...(input.workspaceFolders === undefined ? {} : { folders: input.workspaceFolders }),
+            });
       if (repositories.length === 0) {
         return yield* captureScopeBaseline({ ...input, excludePaths: undefined });
       }

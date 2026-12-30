@@ -20,6 +20,8 @@ import * as Dialog from "../../components/ui/Dialog";
 import { serverEnvironment } from "../../state/server";
 import { shellEnvironment } from "../../state/shell";
 import { planMobileMailboxAdvance, useMobileThreadViews } from "../../state/threadViews";
+import { resolveExplicitSendSourceWorkspaceId } from "@t3tools/client-runtime/state/workspace-profiles";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import {
   readEnvironmentScope,
   useEnvironmentScope,
@@ -44,6 +46,7 @@ import {
   useThreadGitMenuDefinition,
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
+import { buildMobileShowInWorkspaceAppBarItem } from "./thread-workspace-menu";
 
 export function ThreadHeader(props: {
   readonly thread?: EnvironmentThreadShell;
@@ -90,6 +93,7 @@ export function ThreadHeader(props: {
       }
     }
   };
+  const { activeWorkspace, getThreadWorkspaceEntries, setThreadVisibility } = useMobileWorkspaces();
   const activeViewPinningEnabled = isViewPinningEnabled(activeThreadView);
   const activeViewUsesDefaultPins = usesDefaultViewPins(activeThreadView);
   const [customFor, setCustomFor] = useState<string | null>(null);
@@ -184,6 +188,31 @@ export function ThreadHeader(props: {
         void triage[id](thread);
       },
     });
+    const showInWorkspaceItem = buildMobileShowInWorkspaceAppBarItem(
+      getThreadWorkspaceEntries(thread),
+      (entry) => {
+        const nextVisible = !entry.visible;
+        const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+          activeWorkspaceId: activeWorkspace.id,
+          targetWorkspaceId: entry.id,
+          visible: nextVisible,
+        });
+        void setThreadVisibility({
+          threadRef: { environmentId: thread.environmentId, threadId: thread.id },
+          workspaceId: entry.id,
+          visible: nextVisible,
+          ...(sentFromWorkspaceId !== null ? { sentFromWorkspaceId } : {}),
+        }).then((succeeded) => {
+          if (!succeeded) {
+            Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);
+          }
+        });
+      },
+      m,
+    );
+    if (showInWorkspaceItem !== null) {
+      titleMenu.push(showInWorkspaceItem);
+    }
   }
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });

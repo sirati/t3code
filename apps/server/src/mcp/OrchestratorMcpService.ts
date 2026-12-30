@@ -90,6 +90,7 @@ import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -173,6 +174,7 @@ import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlTo
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -1600,6 +1602,10 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+
+  const workspaceProfiles = Option.getOrUndefined(
+    yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
+  );
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -3773,6 +3779,7 @@ const make = Effect.gen(function* () {
       return yield* reparentTask(
         {
           threadManagement,
+          workspaceProfiles,
           requireCapability,
           requestKey,
           stableCommandId,
@@ -3900,6 +3907,27 @@ const make = Effect.gen(function* () {
                     ),
                   ),
                 );
+              if (workspaceProfiles !== undefined) {
+                yield* workspaceProfiles
+                  .inheritThreadWorkspaces({
+                    sourceThreadId: parent.thread.id,
+                    targetThreadId: threadId,
+                  })
+                  .pipe(
+                    Effect.catchCause((cause) =>
+                      Cause.hasInterruptsOnly(cause)
+                        ? Effect.interrupt
+                        : Effect.logWarning(
+                            "Failed to inherit workspace affinity onto created thread",
+                            {
+                              sourceThreadId: parent.thread.id,
+                              targetThreadId: threadId,
+                              cause,
+                            },
+                          ),
+                    ),
+                  );
+              }
               // A receipt can appear after target resolution; use the committed thread's selection.
               const resolvedModelSelection = (yield* threadManagement
                 .getThreadRecords(threadId, [])

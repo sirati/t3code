@@ -49,6 +49,11 @@ import {
   AuthApproveConnectDeviceResult,
   AuthRevokeConnectDeviceInput,
   AuthRevokeConnectDeviceResult,
+  AuthSetClientSessionWorkspaceParams,
+  AuthSetClientSessionWorkspacePayload,
+  AuthSetClientSessionWorkspaceResult,
+  AuthSetConnectDeviceWorkspaceInput,
+  AuthSetConnectDeviceWorkspaceResult,
   AuthEnvironmentScope,
   AuthTokenExchangeRequest,
   AuthSessionState,
@@ -58,6 +63,7 @@ import {
 } from "./auth.ts";
 import {
   ExecutionEnvironmentDescriptor,
+  CLIENT_CAPABILITIES_HEADER,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
 } from "./environment.ts";
@@ -128,6 +134,7 @@ const OrchestrationProtocolHeaders = Schema.Struct({
   authorization: Schema.optionalKey(Schema.String),
   dpop: Schema.optionalKey(Schema.String),
   [ORCHESTRATION_PROTOCOL_HEADER]: Schema.Literal(ORCHESTRATION_PROTOCOL_VERSION_TEXT),
+  [CLIENT_CAPABILITIES_HEADER]: Schema.optionalKey(Schema.String),
 });
 
 const OptionalDpopProofHeaders = Schema.Struct({
@@ -145,6 +152,7 @@ export const EnvironmentRequestInvalidReason = Schema.Literals([
   "speech_unavailable",
   "speech_busy",
   "session_key_required",
+  "invalid_workspace",
 ]);
 export type EnvironmentRequestInvalidReason = typeof EnvironmentRequestInvalidReason.Type;
 
@@ -184,6 +192,8 @@ export const EnvironmentInternalErrorReason = Schema.Literals([
   "client_session_revoke_failed",
   "connect_device_approve_failed",
   "connect_device_revoke_failed",
+  "client_session_workspace_update_failed",
+  "connect_device_workspace_update_failed",
   "project_snapshot_failed",
   "project_mutation_failed",
   "orchestration_snapshot_failed",
@@ -444,6 +454,11 @@ const EnvironmentPairingCredentialErrors = [
 const EnvironmentSessionRevokeErrors = [
   EnvironmentScopeRequiredError,
   EnvironmentOperationForbiddenError,
+  EnvironmentInternalError,
+] as const;
+const EnvironmentSessionWorkspaceErrors = [
+  EnvironmentRequestInvalidError,
+  EnvironmentScopeRequiredError,
   EnvironmentInternalError,
 ] as const;
 const EnvironmentProjectSnapshotErrors = [
@@ -709,6 +724,23 @@ class EnvironmentAuthHttpApi extends HttpApiGroup.make("auth")
       headers: OptionalBearerHeaders,
       success: AuthOtherClientSessionsRevokeResult,
       error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("setClientSessionWorkspace", "/api/auth/clients/:sessionId/workspace", {
+      headers: OptionalBearerHeaders,
+      params: AuthSetClientSessionWorkspaceParams,
+      payload: AuthSetClientSessionWorkspacePayload,
+      success: AuthSetClientSessionWorkspaceResult,
+      error: EnvironmentSessionWorkspaceErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("setConnectDeviceWorkspace", "/api/auth/connect-devices/workspace", {
+      headers: OptionalBearerHeaders,
+      payload: AuthSetConnectDeviceWorkspaceInput,
+      success: AuthSetConnectDeviceWorkspaceResult,
+      error: EnvironmentSessionWorkspaceErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   ) {}
 

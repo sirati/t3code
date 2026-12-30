@@ -5,6 +5,7 @@ import {
   CommandId,
   EnvironmentId,
   EventId,
+  IsoDateTime,
   MessageId,
   NodeId,
   OrchestratorMcpTaskReparentResult,
@@ -54,6 +55,8 @@ import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
+import * as WorkspaceProfileStore from "../workspaceProfiles/WorkspaceProfileStore.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
@@ -210,6 +213,15 @@ const makeTestLayer = (
       getDescriptor: Effect.succeed(descriptorOf(environmentId, "Task Reparent")),
     }),
   );
+  const layerEnvironmentIdentity = Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+    getEnvironmentId: Effect.succeed(environmentId),
+  });
+  const layerWorkspaceProfileStore = WorkspaceProfileStore.layer.pipe(Layer.provide(layerDatabase));
+  const layerWorkspaceProfileService = WorkspaceProfileService.layer.pipe(
+    Layer.provide(layerWorkspaceProfileStore),
+    Layer.provide(layerSettings),
+    Layer.provide(layerEnvironmentIdentity),
+  );
   const layerSecrets = ServerSecretStore.layer.pipe(
     Layer.provideMerge(layerConfig),
     Layer.provide(layerNode),
@@ -262,6 +274,8 @@ const makeTestLayer = (
   ).pipe(
     Layer.provide(layerAdapters),
     Layer.provide(layerProviderRegistry),
+    Layer.provideMerge(layerWorkspaceProfileService),
+    Layer.provideMerge(layerWorkspaceProfileStore),
     Layer.provideMerge(layerSupport),
   );
 };
@@ -932,9 +946,9 @@ describe("task_reparent integration", () => {
           yield* Fiber.join(t2Received);
           yield* worker.drain();
 
-          const t2After = yield* orchestrator.getThreadProjection(t2);
           assert.isNotNull(moved.taskId);
           const movedTaskId = moved.taskId!;
+          const t2After = yield* orchestrator.getThreadProjection(t2);
           assert.strictEqual(t2After.subagents[0]?.result, "Child A completed for T2.");
           assert.isTrue(
             t2After.runs.some(
@@ -1268,6 +1282,290 @@ describe("task_reparent integration", () => {
   );
 
   it.live(
+    "Scenario 3: promoting a subagent or nested sub-sub-agent to top-level copies all accessible workspaces from its former top-level ancestor and keeps parent-to-parent reparents row-free",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("task-reparent-promote-workspaces");
+        const turns: Array<StartedTurn> = [];
+        const adapter = makeAdapter(cwd, turns, []);
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const mcpServer = yield* McpServer.McpServer;
+          const mcpService = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const workspaceService = yield* WorkspaceProfileService.WorkspaceProfileService;
+          const workspaceStore = yield* WorkspaceProfileStore.WorkspaceProfileStore;
+          const projectId = ProjectId.make("project:reparent-workspaces");
+          const tMulti = ThreadId.make("thread:ws-multi-parent");
+          const tLegacy = ThreadId.make("thread:ws-legacy-parent");
+          const tOther = ThreadId.make("thread:ws-other-parent");
+
+          const invokeMcp = (
+            name: string,
+            args: Record<string, unknown>,
+            callerThreadId: ThreadId,
+          ) =>
+            mcpServer
+              .callTool({ name, arguments: args })
+              .pipe(
+                Effect.provideService(
+                  McpInvocationContext.McpInvocationContext,
+                  scopeFor(callerThreadId),
+                ),
+                Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              );
+
+          // Create two custom workspaces: Work (shared with tMulti) and Side (NOT shared with tMulti).
+          const work = yield* workspaceService.createWorkspace({
+            name: "Work",
+            includeExistingThreads: false,
+          });
+          const side = yield* workspaceService.createWorkspace({
+            name: "Side",
+            includeExistingThreads: false,
+          });
+
+          for (const [id, title] of [
+            [tMulti, "Multi-workspace parent"],
+            [tLegacy, "Legacy unmaterialized parent"],
+            [tOther, "Other parent"],
+          ] as const) {
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`cmd:create-${id}`),
+              threadId: id,
+              projectId,
+              title,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: cwd,
+              createdBy: "user",
+              creationSource: "web",
+            });
+            const running = yield* waitForDomainEvent(
+              orchestrator,
+              (event) =>
+                event.threadId === id &&
+                event.type === "provider-turn.updated" &&
+                event.payload.status === "running",
+            );
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`cmd:start-${id}`),
+              threadId: id,
+              messageId: MessageId.make(`msg:start-${id}`),
+              text: `Run ${title}`,
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* worker.drain();
+            yield* Fiber.join(running);
+          }
+
+          // tMulti accesses default + Work, and has an archived row in Side (must NOT copy Side).
+          yield* workspaceStore.upsertMany([
+            {
+              threadId: tMulti,
+              workspaceId: "default",
+              seenAt: IsoDateTime.make("2026-04-12T09:00:00.000Z"),
+              lastSentAt: IsoDateTime.make("2026-04-12T09:00:00.000Z"),
+              sentFromWorkspaceId: null,
+              settledAt: null,
+              archivedAt: null,
+              pinnedAt: null,
+              group: null,
+            },
+            {
+              threadId: tMulti,
+              workspaceId: work.workspace.id,
+              seenAt: IsoDateTime.make("2026-04-12T09:05:00.000Z"),
+              lastSentAt: null,
+              sentFromWorkspaceId: null,
+              settledAt: IsoDateTime.make("2026-04-12T09:10:00.000Z"),
+              archivedAt: null,
+              pinnedAt: null,
+              group: null,
+            },
+            {
+              threadId: tMulti,
+              workspaceId: side.workspace.id,
+              seenAt: IsoDateTime.make("2026-04-12T09:05:00.000Z"),
+              lastSentAt: null,
+              sentFromWorkspaceId: null,
+              settledAt: null,
+              archivedAt: IsoDateTime.make("2026-04-12T09:15:00.000Z"),
+              pinnedAt: null,
+              group: null,
+            },
+          ]);
+          // tLegacy intentionally has ZERO rows in thread_workspace_state (legacy default fallback).
+          assert.deepStrictEqual(yield* workspaceStore.listByThreadId(tLegacy), []);
+
+          const spawnChild = (cmdSuffix: string, parentId: ThreadId, label: string) =>
+            Effect.gen(function* () {
+              const parentProj = yield* orchestrator.getThreadProjection(parentId);
+              const parentRun = parentProj.runs[0]!;
+              const beforeIds = new Set(parentProj.subagents.map((s) => s.id));
+              const started = yield* waitForDomainEvent(
+                orchestrator,
+                (event) =>
+                  event.threadId !== parentId &&
+                  event.type === "provider-turn.updated" &&
+                  event.payload.status === "running",
+              );
+              yield* orchestrator.dispatch({
+                type: "delegated_task.request",
+                commandId: CommandId.make(`cmd:delegate-${cmdSuffix}`),
+                parentThreadId: parentId,
+                parentRunId: parentRun.id,
+                parentNodeId: parentRun.rootNodeId!,
+                task: label,
+                title: label,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                completionWake: "always",
+                createdBy: "agent",
+                creationSource: "mcp",
+              });
+              yield* worker.drain();
+              yield* Fiber.join(started);
+              return (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+                (s) => !beforeIds.has(s.id),
+              )!;
+            });
+
+          // Multi-workspace tree: tMulti -> childA -> grandchildA1 (nested sub-sub-agent)
+          const taskA = yield* spawnChild("multi-a", tMulti, "Worker A");
+          const threadA = taskA.childThreadId!;
+          const taskA1 = yield* spawnChild("multi-a1", threadA, "Grandchild A1");
+          const threadA1 = taskA1.childThreadId!;
+
+          // Legacy tree: tLegacy -> childB
+          const taskB = yield* spawnChild("legacy-b", tLegacy, "Legacy Worker B");
+          const threadB = taskB.childThreadId!;
+
+          // Neither subagent nor nested sub-sub-agent has workspace rows while delegated.
+          assert.deepStrictEqual(yield* workspaceStore.listByThreadId(threadA), []);
+          assert.deepStrictEqual(yield* workspaceStore.listByThreadId(threadA1), []);
+          assert.deepStrictEqual(yield* workspaceStore.listByThreadId(threadB), []);
+
+          // Subscribe to workspace state stream before promoting grandchildA1.
+          const streamFiber = yield* workspaceService
+            .subscribeThreadStates()
+            .pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
+          yield* Effect.yieldNow;
+
+          // Promote nested grandchild A1 directly into a standalone top-level T3 thread via MCP!
+          const promoteCall = yield* invokeMcp(
+            "task_reparent",
+            {
+              childThreadId: threadA1,
+              targetParentThreadId: null,
+              clientRequestId: "promote-a1-top",
+            },
+            tMulti,
+          );
+          assert.isNotTrue(promoteCall.isError);
+          const promotedA1 = yield* decodeReparentResult(promoteCall.structuredContent);
+          assert.isNull(promotedA1.taskId);
+          assert.isNull(promotedA1.targetParentThreadId);
+          assert.strictEqual(promotedA1.childThreadId, threadA1);
+          assert.strictEqual(promotedA1.previousParentThreadId, threadA);
+          assert.deepStrictEqual(promotedA1.previousTaskIds, [taskA1.id]);
+
+          // Lineage is now standalone top-level and former parent dropped A1 cleanly.
+          const a1Proj = yield* orchestrator.getThreadProjection(threadA1);
+          assert.strictEqual(a1Proj.thread.lineage.parentThreadId, null);
+          assert.strictEqual(a1Proj.thread.lineage.relationshipToParent, null);
+          assert.strictEqual(a1Proj.thread.lineage.rootThreadId, threadA1);
+          assert.isNull(a1Proj.thread.forkedFrom);
+          assert.isTrue(a1Proj.runs.every((run) => run.delegatedTaskId == null));
+          assert.isFalse(
+            (yield* orchestrator.getThreadProjection(threadA)).subagents.some(
+              (s) => s.childThreadId === threadA1,
+            ),
+          );
+
+          // Idempotent retry works even though A1 is now a top-level thread.
+          const replayA1 = yield* mcpService.reparentTask(scopeFor(tMulti), {
+            childThreadId: threadA1,
+            targetParentThreadId: null,
+            clientRequestId: "promote-a1-top",
+          });
+          assert.isNull(replayA1.taskId);
+          assert.isNull(replayA1.targetParentThreadId);
+          assert.strictEqual(replayA1.childThreadId, threadA1);
+
+          // A1 copied ALL concrete accessible workspaces from former top-level ancestor tMulti
+          // (default + Work), excluding archived Side!
+          const a1States = yield* workspaceStore.listByThreadId(threadA1);
+          assert.deepStrictEqual(
+            a1States.map((entry) => entry.workspaceId).toSorted(),
+            ["default", work.workspace.id].toSorted(),
+          );
+          for (const entry of a1States) {
+            assert.isNull(entry.archivedAt);
+            assert.isNull(entry.settledAt);
+            assert.isNull(entry.pinnedAt);
+            assert.isNull(entry.group);
+            assert.isNull(entry.sentFromWorkspaceId);
+          }
+
+          // Connected subscribers received the live workspace upsert for A1!
+          const streamedEvents = Array.from(yield* Fiber.join(streamFiber));
+          assert.strictEqual(streamedEvents[1]?.kind, "upsert");
+          if (streamedEvents[1]?.kind === "upsert") {
+            assert.deepStrictEqual(
+              streamedEvents[1].entries.map((entry) => entry.workspaceId).toSorted(),
+              ["default", work.workspace.id].toSorted(),
+            );
+          }
+
+          // Promote childB from legacy unmaterialized parent tLegacy -> receives default workspace.
+          const promotedB = yield* mcpService.reparentTask(scopeFor(tLegacy), {
+            taskId: taskB.id,
+            targetParentThreadId: null,
+            clientRequestId: "promote-b-top",
+          });
+          assert.isNull(promotedB.targetParentThreadId);
+          const bStates = yield* workspaceStore.listByThreadId(threadB);
+          assert.deepStrictEqual(
+            bStates.map((entry) => entry.workspaceId),
+            ["default"],
+          );
+
+          // Reparenting subagent A under another parent tOther keeps A row-free (cleaning any stray row).
+          yield* workspaceStore.upsertMany([
+            {
+              threadId: threadA,
+              workspaceId: work.workspace.id,
+              seenAt: IsoDateTime.make("2026-04-12T09:30:00.000Z"),
+              lastSentAt: null,
+              sentFromWorkspaceId: null,
+              settledAt: null,
+              archivedAt: null,
+              pinnedAt: null,
+              group: null,
+            },
+          ]);
+          const movedA = yield* mcpService.reparentTask(scopeFor(tMulti), {
+            taskId: taskA.id,
+            targetParentThreadId: tOther,
+            clientRequestId: "move-a-to-other",
+          });
+          assert.strictEqual(movedA.targetParentThreadId, tOther);
+          assert.deepStrictEqual(yield* workspaceStore.listByThreadId(threadA), []);
+        }).pipe(Effect.provide(makeTestLayer(adapter)));
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
     "Scenario 4: adopting active and already-completed mcp:launch top-level threads, non-owner reparent, spawnedBy preservation on promote + re-adopt, and structural guards",
     () =>
       Effect.gen(function* () {
@@ -1281,6 +1579,8 @@ describe("task_reparent integration", () => {
           const eventSink = yield* EventSink.EventSinkV2;
           const mcpService = yield* OrchestratorMcpService.OrchestratorMcpService;
           const questionReactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
+          const workspaceService = yield* WorkspaceProfileService.WorkspaceProfileService;
+          const workspaceStore = yield* WorkspaceProfileStore.WorkspaceProfileStore;
           const projectId = ProjectId.make("project:reparent-unrestricted");
           const parentId = ThreadId.make("thread:parent-u");
           const otherCallerId = ThreadId.make("thread:caller-u");
@@ -1289,6 +1589,11 @@ describe("task_reparent integration", () => {
           const archivedLaunchId = ThreadId.make("mcp:launch:archived-1");
           const remoteDelegatedId = ThreadId.make("mcp:launch:remote-1");
           const workflowStepId = ThreadId.make("mcp:launch:workflow-1");
+
+          const work = yield* workspaceService.createWorkspace({
+            name: "UnrestrictedWork",
+            includeExistingThreads: false,
+          });
 
           const createAndStart = (
             id: ThreadId,
@@ -1354,6 +1659,21 @@ describe("task_reparent integration", () => {
             spawnedBy: { threadId: parentId, title: "Parent coordinator" },
           });
           yield* createAndStart(archivedLaunchId, "Archived launched task", "Old task");
+
+          // Record standalone workspace affinity on activeLaunchId to verify adoption clears it.
+          yield* workspaceStore.upsertMany([
+            {
+              threadId: activeLaunchId,
+              workspaceId: work.workspace.id,
+              seenAt: IsoDateTime.make("2026-04-12T10:00:00.000Z"),
+              lastSentAt: null,
+              sentFromWorkspaceId: null,
+              settledAt: null,
+              archivedAt: null,
+              pinnedAt: null,
+              group: null,
+            },
+          ]);
 
           // Complete doneLaunchId and settle it while still top-level.
           const doneTurn = turns.find((entry) => entry.turn.threadId === doneLaunchId)!;
@@ -1549,6 +1869,11 @@ describe("task_reparent integration", () => {
           assert.strictEqual(adoptedActive.targetParentThreadId, parentId);
           assert.isNotNull(adoptedActive.taskId);
           assert.strictEqual(adoptedActive.status, "running");
+          assert.deepStrictEqual(
+            yield* workspaceStore.listByThreadId(activeLaunchId),
+            [],
+            "Adopting a top-level thread must clear its standalone workspace affinity rows",
+          );
 
           // Trigger question reactor for the emitted target_parent subagent.reparented event.
           const reparentEvents = yield* orchestrator

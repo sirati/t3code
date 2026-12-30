@@ -79,6 +79,8 @@ export type MailQueueThread = Pick<
   | "updatedAt"
 > & {
   readonly lastVisitedAt?: EnvironmentThreadShell["lastVisitedAt"] | undefined;
+  readonly archivedAt?: EnvironmentThreadShell["archivedAt"] | undefined;
+  readonly settledAt?: EnvironmentThreadShell["settledAt"] | undefined;
   readonly blockedOnThreadWait?: EnvironmentThreadShell["blockedOnThreadWait"] | undefined;
   readonly connectionPhase?: EnvironmentThreadShell["connectionPhase"] | undefined;
   readonly pendingBackgroundTasks?: EnvironmentThreadShell["pendingBackgroundTasks"] | undefined;
@@ -808,6 +810,7 @@ export function isThreadInMailQueue(
     readonly deferral?: MailboxQueueDeferral | undefined;
   },
 ): boolean {
+  if (thread.settledOverride === "settled") return false;
   if (isMailboxWorkingRequeueActive(options.deferral)) return true;
   const statusInput: ThreadListRowStatusInput = {
     ...thread,
@@ -1202,15 +1205,18 @@ export function collectMailboxQueueThreads<T extends MailQueueThread>(input: {
   readonly activeThreads: ReadonlyArray<T>;
   readonly now: string;
   readonly deferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+  readonly sentFromThreadKeys?: ReadonlySet<string> | null | undefined;
 }): T[] {
   const deferralByKey =
     input.deferrals && input.deferrals.length > 0
       ? new Map(input.deferrals.map((entry) => [entry.threadKey, entry]))
       : null;
+  const sentFromThreadKeys = input.sentFromThreadKeys?.size ? input.sentFromThreadKeys : undefined;
   const queue: T[] = [];
   for (const thread of input.pinnedThreads) {
     const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
     if (
+      sentFromThreadKeys?.has(key) === true ||
       isThreadInMailQueue(thread, {
         now: input.now,
         deferral: deferralByKey?.get(key),
@@ -1232,12 +1238,14 @@ export function collectMailboxAdvanceCandidates<T extends MailQueueThread>(input
   readonly currentThreadKey: string | null;
   readonly excludeKeys?: ReadonlySet<string> | undefined;
   readonly deferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+  readonly sentFromThreadKeys?: ReadonlySet<string> | null | undefined;
 }): T[] {
   const queue = collectMailboxQueueThreads({
     pinnedThreads: input.pinnedThreads,
     activeThreads: input.activeThreads,
     now: input.now,
     deferrals: input.deferrals,
+    sentFromThreadKeys: input.sentFromThreadKeys,
   });
   const seen = new Set<string>();
   const candidates: T[] = [];

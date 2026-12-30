@@ -2,6 +2,7 @@ import {
   ProjectId,
   type EnvironmentId,
   type MailboxQueueDeferral,
+  type T3WorkspaceProfileId,
   type ThreadId,
   type ThreadViewGroupAssignment,
   type ThreadViewGroupMode,
@@ -56,6 +57,7 @@ export type ThreadListSection =
   | "notSettled"
   | "snoozed"
   | "settled"
+  | "otherWorkspaces"
   | "hidden";
 
 export type VisibleThreadListThread = Pick<
@@ -172,6 +174,7 @@ export function filterVisibleThreadListThreads<T extends VisibleThreadListThread
 }
 
 export function resolveThreadListSection(input: {
+  readonly otherWorkspaces?: boolean | undefined;
   readonly hidden?: boolean | undefined;
   readonly snoozed: boolean;
   readonly settled: boolean;
@@ -179,6 +182,7 @@ export function resolveThreadListSection(input: {
   readonly working?: boolean | undefined;
   readonly notSettled?: boolean | undefined;
 }): ThreadListSection {
+  if (input.otherWorkspaces) return "otherWorkspaces";
   if (input.hidden) return "hidden";
   if (input.snoozed) return "snoozed";
   if (input.settled) return "settled";
@@ -243,6 +247,10 @@ export interface PartitionThreadListInput<T extends PartitionableThread> {
   readonly mailboxMode?: boolean | undefined;
   /** Per-view hidden thread keys (`${environmentId}:${threadId}`) moved into the collapsed Hidden shelf. */
   readonly hiddenThreadKeys?: ReadonlySet<string> | null | undefined;
+  /** Threads belonging to other workspaces (or settled locally while active elsewhere) moved into the Other Workspaces shelf. */
+  readonly otherWorkspaceThreadKeys?: ReadonlySet<string> | null | undefined;
+  /** Threads with an unread explicit `"Sent from <Name>"` status in the active workspace (kept in mailbox queue). */
+  readonly sentFromThreadKeys?: ReadonlySet<string> | null | undefined;
   /** Global mailbox deferrals pushing deferred threads to the back of every mailbox queue. */
   readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
   /** Per-view temporary mailbox snoozes (held out while other unread items remain, auto-returned when queue empties or at `snoozedUntil`). */
@@ -287,6 +295,7 @@ export interface ThreadListPartition<T> {
   readonly mailboxSnoozedThreads: readonly T[];
   readonly snoozedThreads: readonly T[];
   readonly settledThreads: readonly T[];
+  readonly otherWorkspacesThreads: readonly T[];
   readonly hiddenThreads: readonly T[];
   readonly searchableThreads: readonly T[];
   readonly nextSnoozeWakeAt: string | null;
@@ -322,6 +331,10 @@ export function partitionThreadList<T extends PartitionableThread>(
     pinnedThreadOrder: input.pinnedThreadOrder,
   };
   const hiddenThreadKeys = input.hiddenThreadKeys?.size ? input.hiddenThreadKeys : undefined;
+  const otherWorkspaceThreadKeys = input.otherWorkspaceThreadKeys?.size
+    ? input.otherWorkspaceThreadKeys
+    : undefined;
+  const sentFromThreadKeys = input.sentFromThreadKeys?.size ? input.sentFromThreadKeys : undefined;
   const checkWorking = input.isWorking ?? isThreadWorking;
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
   const deferralByKey =
@@ -342,6 +355,7 @@ export function partitionThreadList<T extends PartitionableThread>(
   const notSettled: T[] = [];
   const snoozed: T[] = [];
   const settled: T[] = [];
+  const otherWorkspaces: T[] = [];
   const hidden: T[] = [];
 
   for (const thread of visibleThreads) {
@@ -357,18 +371,25 @@ export function partitionThreadList<T extends PartitionableThread>(
         notSettled,
         snoozed,
         settled,
+        otherWorkspaces,
         hidden,
       );
       continue;
     }
+    const isOtherWorkspace = otherWorkspaceThreadKeys?.has(key) === true;
     const deferral = deferralByKey?.get(key);
     const requeuedWorking = mailboxMode && isMailboxWorkingRequeueActive(deferral);
-    const isHidden = hiddenThreadKeys?.has(key) === true;
-    const isSnoozed = !isHidden && effectiveSnoozed(thread, { now: input.now });
+    const isHidden = !isOtherWorkspace && hiddenThreadKeys?.has(key) === true;
+    const isSnoozed =
+      !isOtherWorkspace && !isHidden && effectiveSnoozed(thread, { now: input.now });
     const isSettled =
-      !isHidden && thread.settledOverride === "settled" && queuedThreadKeys?.has(key) !== true;
+      !isOtherWorkspace &&
+      !isHidden &&
+      thread.settledOverride === "settled" &&
+      queuedThreadKeys?.has(key) !== true;
     const rawPinned = isThreadPinnedWithConfig(thread.pinnedAt, key, pinConfig);
     const rawThreadIsWorking =
+      !isOtherWorkspace &&
       !isHidden &&
       !isSnoozed &&
       !isSettled &&
@@ -376,7 +397,7 @@ export function partitionThreadList<T extends PartitionableThread>(
       (mailboxMode || !thread.group) &&
       checkWorking(thread);
     const isPinned =
-      pinMode === "disabled" || pinnedBehavior === "ignore"
+      isOtherWorkspace || pinMode === "disabled" || pinnedBehavior === "ignore"
         ? false
         : pinnedBehavior === "follow-working"
           ? rawPinned && !rawThreadIsWorking
@@ -384,13 +405,16 @@ export function partitionThreadList<T extends PartitionableThread>(
     const isWorking = !isPinned && rawThreadIsWorking && !requeuedWorking;
     const isNotSettled =
       mailboxMode &&
+      !isOtherWorkspace &&
       !isHidden &&
       !isSnoozed &&
       !isSettled &&
       !isPinned &&
       !isWorking &&
+      sentFromThreadKeys?.has(key) !== true &&
       !isThreadInMailQueue(thread, { now: input.now, deferral });
     const section = resolveThreadListSection({
+      otherWorkspaces: isOtherWorkspace,
       hidden: isHidden,
       snoozed: isSnoozed,
       settled: isSettled,
@@ -405,7 +429,18 @@ export function partitionThreadList<T extends PartitionableThread>(
         continue;
       }
     }
-    pushToSection(section, thread, pinned, active, working, notSettled, snoozed, settled, hidden);
+    pushToSection(
+      section,
+      thread,
+      pinned,
+      active,
+      working,
+      notSettled,
+      snoozed,
+      settled,
+      otherWorkspaces,
+      hidden,
+    );
   }
 
   if (mailboxSnoozedEntries.length > 1) {
@@ -470,6 +505,10 @@ export function partitionThreadList<T extends PartitionableThread>(
   const snoozedThreads = adjacentGroupMembers(snoozedByWake, true);
   // Settled stays in settled order: the shelf pages by thread, then gathers each page's groups.
   const settledThreads = (input.sortSettled ?? sortSettledThreads)(settled);
+  const otherWorkspacesThreads =
+    otherWorkspaces.length === 0
+      ? EMPTY_THREADS
+      : sortActiveThreadsByOrderKey(otherWorkspaces, undefined, visibleThreads);
   const hiddenThreads =
     hidden.length === 0
       ? EMPTY_THREADS
@@ -497,6 +536,7 @@ export function partitionThreadList<T extends PartitionableThread>(
     mailboxSnoozedThreads: heldMailboxSnoozedThreads,
     snoozedThreads,
     settledThreads,
+    otherWorkspacesThreads,
     hiddenThreads,
     searchableThreads: [
       ...pinnedThreads,
@@ -505,6 +545,7 @@ export function partitionThreadList<T extends PartitionableThread>(
       ...notSettledThreads,
       ...snoozedThreads,
       ...settledThreads,
+      ...otherWorkspacesThreads,
       ...hiddenThreads,
     ],
     nextSnoozeWakeAt,
@@ -520,6 +561,7 @@ function pushToSection<T>(
   notSettled: T[],
   snoozed: T[],
   settled: T[],
+  otherWorkspaces: T[],
   hidden: T[],
 ): void {
   switch (section) {
@@ -540,6 +582,9 @@ function pushToSection<T>(
       break;
     case "settled":
       settled.push(thread);
+      break;
+    case "otherWorkspaces":
+      otherWorkspaces.push(thread);
       break;
     case "hidden":
       hidden.push(thread);
@@ -565,11 +610,13 @@ export interface DeriveThreadListShelvesInput<
   readonly notSettledThreads?: readonly T[] | undefined;
   readonly snoozedThreads: readonly T[];
   readonly settledThreads: readonly T[];
+  readonly otherWorkspacesThreads?: readonly T[] | undefined;
   readonly hiddenThreads?: readonly T[] | undefined;
   readonly workingShelfExpanded: boolean;
   readonly notSettledShelfExpanded?: boolean | undefined;
   readonly snoozedShelfExpanded: boolean;
   readonly settledShelfExpanded: boolean;
+  readonly otherWorkspacesShelfExpanded?: boolean | undefined;
   readonly hiddenShelfExpanded?: boolean | undefined;
   readonly hideWorkingShelf?: boolean | undefined;
   readonly workingRouteThreadKey: string | null;
@@ -586,11 +633,13 @@ export interface DerivedThreadListShelves<T> {
   readonly visibleNotSettledThreads: readonly T[];
   readonly visibleSnoozedThreads: readonly T[];
   readonly visibleWorkingThreads: readonly T[];
+  readonly visibleOtherWorkspacesThreads: readonly T[];
   readonly visibleHiddenThreads: readonly T[];
   readonly workingCount: number;
   readonly notSettledCount: number;
   readonly snoozedCount: number;
   readonly settledCount: number;
+  readonly otherWorkspacesCount: number;
   readonly hiddenCount: number;
   readonly hiddenSettledCount: number;
 }
@@ -599,6 +648,7 @@ export function deriveThreadListShelves<
   T extends Pick<EnvironmentThreadShell, "environmentId" | "id" | "group">,
 >(input: DeriveThreadListShelvesInput<T>): DerivedThreadListShelves<T> {
   const notSettledThreads = input.notSettledThreads ?? EMPTY_THREADS;
+  const otherWorkspacesThreads = input.otherWorkspacesThreads ?? EMPTY_THREADS;
   const hiddenThreads = input.hiddenThreads ?? EMPTY_THREADS;
   const listedSettledThreads =
     input.isListedSettled === undefined
@@ -646,6 +696,10 @@ export function deriveThreadListShelves<
       : input.workingShelfExpanded
         ? input.workingThreads
         : routeWorkingThreads;
+  const visibleOtherWorkspacesThreads =
+    input.otherWorkspacesShelfExpanded === true
+      ? otherWorkspacesThreads
+      : routeThreadOnly(otherWorkspacesThreads, input.parkedRouteThreadKey);
   const visibleHiddenThreads =
     input.hiddenShelfExpanded === true
       ? hiddenThreads
@@ -658,12 +712,14 @@ export function deriveThreadListShelves<
     visibleNotSettledThreads,
     visibleSnoozedThreads,
     visibleWorkingThreads,
+    visibleOtherWorkspacesThreads,
     visibleHiddenThreads,
     workingCount:
       input.hideWorkingShelf === true ? routeWorkingThreads.length : input.workingThreads.length,
     notSettledCount: notSettledThreads.length,
     snoozedCount: input.snoozedThreads.length,
     settledCount,
+    otherWorkspacesCount: otherWorkspacesThreads.length,
     hiddenCount: hiddenThreads.length,
     hiddenSettledCount: Math.max(0, settledCount - visibleSettledThreads.length),
   };
@@ -742,10 +798,21 @@ export function resolveOlderSettledScopes(input: {
       }>
     | null
     | undefined;
+  readonly workspaceId?: T3WorkspaceProfileId | null | undefined;
 }): ReadonlyArray<OlderSettledScope> {
-  const { environmentIds, scopedProjectKeys = null, projectRefs = null } = input;
+  const {
+    environmentIds,
+    scopedProjectKeys = null,
+    projectRefs = null,
+    workspaceId = null,
+  } = input;
+  const workspaceField = workspaceId !== null ? { workspaceId } : {};
   if (scopedProjectKeys === null && projectRefs === null) {
-    return environmentIds.map((environmentId) => ({ environmentId, projectIds: null }));
+    return environmentIds.map((environmentId) => ({
+      environmentId,
+      projectIds: null,
+      ...workspaceField,
+    }));
   }
   return environmentIds.flatMap((environmentId): ReadonlyArray<OlderSettledScope> => {
     const projectIds =
@@ -757,7 +824,7 @@ export function resolveOlderSettledScopes(input: {
               key.startsWith(prefix) ? [ProjectId.make(key.slice(prefix.length))] : [],
             );
           })();
-    return projectIds.length === 0 ? [] : [{ environmentId, projectIds }];
+    return projectIds.length === 0 ? [] : [{ environmentId, projectIds, ...workspaceField }];
   });
 }
 

@@ -229,6 +229,7 @@ export type SidebarListMarker =
   | "not-settled-header"
   | "snoozed-header"
   | "settled-header"
+  | "other-workspaces-header"
   | "hidden-header";
 
 export function sidebarMarkerId(marker: SidebarListMarker): string {
@@ -269,6 +270,7 @@ function sectionAtSidebarSlot(items: readonly SidebarListItem[], index: number):
     else if (item.marker === "not-settled-header") section = "notSettled";
     else if (item.marker === "snoozed-header") section = "snoozed";
     else if (item.marker === "settled-header") section = "settled";
+    else if (item.marker === "other-workspaces-header") section = "otherWorkspaces";
     else if (item.marker === "hidden-header") section = "hidden";
   }
   return section;
@@ -346,6 +348,7 @@ export function resolveSidebarDropTarget(
     section === "working" ||
     section === "notSettled" ||
     section === "snoozed" ||
+    section === "otherWorkspaces" ||
     section === "hidden"
   ) {
     return null;
@@ -365,6 +368,7 @@ export function resolveSidebarDropTarget(
         item.marker === "not-settled-header" ||
         item.marker === "snoozed-header" ||
         item.marker === "settled-header" ||
+        item.marker === "other-workspaces-header" ||
         item.marker === "hidden-header"
       )
         break;
@@ -496,6 +500,7 @@ export function resolveSidebarDropVerb(
     to === "working" ||
     to === "notSettled" ||
     to === "snoozed" ||
+    to === "otherWorkspaces" ||
     to === "hidden"
   ) {
     return null;

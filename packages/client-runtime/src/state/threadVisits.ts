@@ -43,6 +43,12 @@ interface VisitedShell {
    * when later than `updatedAt`) so leaving clears Woke cleanly.
    */
   readonly wokeAt?: string | null | undefined;
+  /**
+   * Stable key for an unread explicit workspace send targeting the active workspace
+   * (`<activeWorkspaceId>:<senderWorkspaceId>`). Bypasses the watermark guard so viewing
+   * the thread clears the workspace's `"Sent from <Name>"` status even on an already-read thread.
+   */
+  readonly unseenWorkspaceSendKey?: string | null | undefined;
 }
 
 export interface ThreadVisitTrackerOptions {
@@ -101,6 +107,7 @@ function startThreadVisitTracker(hooks: ThreadVisitTrackerHooks) {
   // rewind leaves updatedAt untouched.
   let lastDispatchedUpdatedAt: string | null = null;
   let lastAcceptedUpdatedAt: string | null = null;
+  let lastDispatchedWorkspaceSendKey: string | null = null;
   let retryPending = false;
   let pendingOpenConfirmation: {
     readonly openedAtBefore: number | null;
@@ -167,7 +174,11 @@ function startThreadVisitTracker(hooks: ThreadVisitTrackerHooks) {
       ((lastAcceptedUpdatedAt !== null && Date.parse(lastAcceptedUpdatedAt) >= visitedAtMs) ||
         (shell.lastVisitedAt != null && Date.parse(shell.lastVisitedAt) >= visitedAtMs));
     const openedAtBefore = shell.opens?.openedAt ?? null;
+    const dispatchedWorkspaceSendKey = shell.unseenWorkspaceSendKey ?? null;
     lastDispatchedUpdatedAt = visitedAt;
+    if (dispatchedWorkspaceSendKey !== null) {
+      lastDispatchedWorkspaceSendKey = dispatchedWorkspaceSendKey;
+    }
     lastDispatchAt = hooks.now();
     lastDispatchGeneration = hooks.sessionGeneration();
     hooks.send(
@@ -185,16 +196,27 @@ function startThreadVisitTracker(hooks: ThreadVisitTrackerHooks) {
           accept(requestVisitedAt);
           return;
         }
+        if (
+          dispatchedWorkspaceSendKey !== null &&
+          lastDispatchedWorkspaceSendKey === dispatchedWorkspaceSendKey
+        ) {
+          lastDispatchedWorkspaceSendKey = null;
+        }
         const currentShell = hooks.shell();
         const baseline = { openedAtBefore, alreadySeenBefore };
         const openConfirmed = !opened || openConfirmedByShell(currentShell, baseline, visitedAtMs);
         const watermarkConfirmed =
           lastAcceptedUpdatedAt !== null && Date.parse(lastAcceptedUpdatedAt) >= visitedAtMs;
         // Keep acceptance across a subsequent mark-unread, even if the ack was lost.
-        if (openConfirmed && watermarkConfirmed) return;
-        if (opened && openAdvanced(currentShell, openedAtBefore) && markedUnread(currentShell))
+        if (openConfirmed && watermarkConfirmed && dispatchedWorkspaceSendKey === null) return;
+        if (
+          opened &&
+          openAdvanced(currentShell, openedAtBefore) &&
+          markedUnread(currentShell) &&
+          dispatchedWorkspaceSendKey === null
+        )
           return;
-        if (lastDispatchedUpdatedAt !== visitedAt) return;
+        if (lastDispatchedUpdatedAt !== visitedAt && dispatchedWorkspaceSendKey === null) return;
         if (opened && !openConfirmed) {
           openPending = true;
           pendingOpenConfirmation = baseline;
@@ -209,6 +231,12 @@ function startThreadVisitTracker(hooks: ThreadVisitTrackerHooks) {
       },
       () => {
         if (!active) return;
+        if (
+          dispatchedWorkspaceSendKey !== null &&
+          lastDispatchedWorkspaceSendKey === dispatchedWorkspaceSendKey
+        ) {
+          lastDispatchedWorkspaceSendKey = null;
+        }
         if (lastDispatchedUpdatedAt !== visitedAt) return;
         lastDispatchedUpdatedAt = null;
         if (opened) {
@@ -286,14 +314,25 @@ function startThreadVisitTracker(hooks: ThreadVisitTrackerHooks) {
       );
       return;
     }
+    const unseenWorkspaceSendKey = shell.unseenWorkspaceSendKey ?? null;
+    if (unseenWorkspaceSendKey === null) {
+      lastDispatchedWorkspaceSendKey = null;
+    }
+    const hasUnseenWorkspaceSend =
+      unseenWorkspaceSendKey !== null && unseenWorkspaceSendKey !== lastDispatchedWorkspaceSendKey;
     const lastVisitedAtMs = shell.lastVisitedAt ? Date.parse(shell.lastVisitedAt) : NaN;
-    if (!Number.isNaN(lastVisitedAtMs) && lastVisitedAtMs >= updatedAtMs) {
+    if (
+      !hasUnseenWorkspaceSend &&
+      !Number.isNaN(lastVisitedAtMs) &&
+      lastVisitedAtMs >= updatedAtMs
+    ) {
       // Already seen, so a later mark-unread stays sticky even when no open was sent.
       if (lastDispatchedUpdatedAt === null || Date.parse(lastDispatchedUpdatedAt) < updatedAtMs)
         lastDispatchedUpdatedAt = visitedAt;
       return;
     }
     if (
+      !hasUnseenWorkspaceSend &&
       !retryPending &&
       lastDispatchedUpdatedAt !== null &&
       Date.parse(lastDispatchedUpdatedAt) >= updatedAtMs
@@ -316,11 +355,17 @@ function startThreadVisitTracker(hooks: ThreadVisitTrackerHooks) {
     const hasUnseenWake = !Number.isNaN(wokeAtMs) && wokeAtMs > wakeSeenAtMs;
     if (
       retryPending ||
+      hasUnseenWorkspaceSend ||
       hasUnseenCompletion ||
       hasUnseenWake ||
       elapsed >= VISIT_DISPATCH_THROTTLE_MS
     ) {
-      dispatch(shell, visitedAt, false);
+      // Avoid advancing a rewound mark-unread watermark when only clearing a workspace send badge.
+      const requestVisitedAt =
+        hasUnseenWorkspaceSend && markedUnread(shell) && shell.lastVisitedAt != null
+          ? shell.lastVisitedAt
+          : visitedAt;
+      dispatch(shell, visitedAt, false, requestVisitedAt);
       return;
     }
     cancelTimer = hooks.schedule(VISIT_DISPATCH_THROTTLE_MS - elapsed, () =>

@@ -1086,34 +1086,37 @@ it.effect("a project read reports the automatic pull that Settings applies", () 
   ),
 );
 
-it.effect("t3_thread_launch records spawnedBy for local caller threads", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const callerId = ThreadId.make("thread:spawn-caller");
-      const launched: ThreadLaunch.ThreadLaunchInput[] = [];
-      const { projectId, call } = yield* clientLaunchHarness({
-        runtimeModeCeiling: "full-access",
-        callerThread: {
-          ...liveThreadShell(callerId),
-          projectId: ProjectId.make("project:client-target"),
-        },
-        launched,
-      });
+it.effect(
+  "t3_thread_launch forwards callerThreadId for workspace affinity even without an initial message",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const callerId = ThreadId.make("thread:workspace-caller");
+        const launched: ThreadLaunch.ThreadLaunchInput[] = [];
+        const { projectId, call } = yield* clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          callerThread: {
+            ...liveThreadShell(callerId),
+            projectId: ProjectId.make("project:client-target"),
+          },
+          launched,
+        });
 
-      const result = yield* call("t3_thread_launch", {
-        projectId,
-        title: "Empty spawned thread",
-      });
+        const result = yield* call("t3_thread_launch", {
+          projectId,
+          title: "Empty spawned thread",
+        });
 
-      expect(result.at(-1)?.result).toMatchObject({ projectId });
-      expect(launched).toHaveLength(1);
-      expect(launched[0]?.spawnedBy).toEqual({
-        threadId: callerId,
-        title: liveThreadShell(callerId).title,
-      });
-      expect(launched[0]?.initialMessage).toBeUndefined();
-    }),
-  ),
+        expect(result.at(-1)?.result).toMatchObject({ projectId });
+        expect(launched).toHaveLength(1);
+        expect(launched[0]?.callerThreadId).toBe(callerId);
+        expect(launched[0]?.spawnedBy).toEqual({
+          threadId: callerId,
+          title: liveThreadShell(callerId).title,
+        });
+        expect(launched[0]?.initialMessage).toBeUndefined();
+      }),
+    ),
 );
 
 it.effect(

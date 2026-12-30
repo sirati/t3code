@@ -75,7 +75,12 @@ const NO_PIN_TARGETS: readonly never[] = [];
 
 /** Pinning promotes snoozed, settled, and hidden threads, so those group headings do not offer it. */
 export function threadGroupPinnable(section: ThreadListSection) {
-  return section !== "snoozed" && section !== "settled" && section !== "hidden";
+  return (
+    section !== "snoozed" &&
+    section !== "settled" &&
+    section !== "otherWorkspaces" &&
+    section !== "hidden"
+  );
 }
 
 /** Every unarchived pinned thread, by group. */
@@ -251,6 +256,7 @@ const threadGroupStartsCollapsed = (section: ThreadListSection) =>
   section === "snoozed" ||
   section === "settled" ||
   section === "notSettled" ||
+  section === "otherWorkspaces" ||
   section === "hidden";
 
 // A saved key is a group toggled away from how its section starts. Pinned and Active cannot

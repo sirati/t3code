@@ -22,6 +22,7 @@ export const QUICK_THREAD_SEARCH_PENALTIES = {
   settled: 10_000,
   hiddenInView: 15_000,
   archived: 20_000,
+  otherWorkspace: 50_000,
 } as const;
 
 export interface QuickThreadSearchViewContext {
@@ -32,6 +33,8 @@ export interface QuickThreadSearchViewContext {
   readonly unpinnedThreadKeys?: ReadonlySet<string> | undefined;
   readonly settledThreadKeys?: ReadonlySet<string>;
   readonly archivedThreadKeys?: ReadonlySet<string>;
+  readonly otherWorkspaceThreadKeys?: ReadonlySet<string>;
+  readonly sentFromLabelByThreadKey?: ReadonlyMap<string, string>;
 }
 
 export interface QuickThreadSearchGroupsResult {
@@ -99,22 +102,37 @@ export function isStaleSettledQuickSearchThread(
   return now - lastInteractionMs > QUICK_THREAD_SEARCH_STALE_SETTLED_MS;
 }
 
-function withQuickSearchDimming(
+function withQuickSearchMetadata(
   item: CommandPaletteActionItem,
   now: number,
   viewContext: QuickThreadSearchViewContext | undefined,
 ): CommandPaletteActionItem {
+  const key = threadKeyForItem(item);
   const staleSettled = isStaleSettledQuickSearchThread(item, now, viewContext);
-  if (staleSettled) {
-    return item.staleSettled ? item : { ...item, staleSettled: true };
+  const isOtherWorkspace =
+    item.otherWorkspace === true || (viewContext?.otherWorkspaceThreadKeys?.has(key) ?? false);
+  const sentFromLabel = item.sentFromLabel ?? viewContext?.sentFromLabelByThreadKey?.get(key);
+  const nextStaleSettled = staleSettled || item.staleSettled === true ? staleSettled : undefined;
+  if (
+    nextStaleSettled === item.staleSettled &&
+    (isOtherWorkspace ? item.otherWorkspace === true : true) &&
+    sentFromLabel === item.sentFromLabel
+  ) {
+    return item;
   }
-  return item.staleSettled ? { ...item, staleSettled: false } : item;
+  return {
+    ...item,
+    ...(nextStaleSettled !== undefined ? { staleSettled: nextStaleSettled } : {}),
+    ...(isOtherWorkspace ? { otherWorkspace: true } : {}),
+    ...(sentFromLabel ? { sentFromLabel } : {}),
+  };
 }
 
 function classifyThreadForView(
   item: CommandPaletteActionItem,
   viewContext: QuickThreadSearchViewContext | undefined,
 ): {
+  readonly isOtherWorkspace: boolean;
   readonly isArchived: boolean;
   readonly isHiddenInView: boolean;
   readonly isSettled: boolean;
@@ -123,7 +141,12 @@ function classifyThreadForView(
   readonly penalty: number;
 } {
   const key = threadKeyForItem(item);
-  const isArchived = item.archived === true || (viewContext?.archivedThreadKeys?.has(key) ?? false);
+  const isOtherWorkspace =
+    item.otherWorkspace === true || (viewContext?.otherWorkspaceThreadKeys?.has(key) ?? false);
+  const isArchived =
+    item.archived === true ||
+    isOtherWorkspace ||
+    (viewContext?.archivedThreadKeys?.has(key) ?? false);
   const isHiddenInView = viewContext?.hiddenThreadKeys.has(key) ?? false;
   const isSettled =
     item.threadSearch?.settled === true || (viewContext?.settledThreadKeys?.has(key) ?? false);
@@ -132,15 +155,17 @@ function classifyThreadForView(
     item.projectKey !== undefined &&
     !viewContext.projectKeys.has(item.projectKey);
   const penalty =
+    (isOtherWorkspace ? QUICK_THREAD_SEARCH_PENALTIES.otherWorkspace : 0) +
     (isArchived ? QUICK_THREAD_SEARCH_PENALTIES.archived : 0) +
     (isHiddenInView ? QUICK_THREAD_SEARCH_PENALTIES.hiddenInView : 0) +
     (isSettled ? QUICK_THREAD_SEARCH_PENALTIES.settled : 0) +
     (outsideViewProject ? QUICK_THREAD_SEARCH_PENALTIES.outsideViewProject : 0);
   return {
+    isOtherWorkspace,
     isArchived,
     isHiddenInView,
     isSettled,
-    isPenalized: isArchived || isHiddenInView || isSettled,
+    isPenalized: isOtherWorkspace || isArchived || isHiddenInView || isSettled,
     outsideViewProject,
     penalty,
   };
@@ -172,7 +197,11 @@ export function buildQuickThreadSearchGroups(
     const nonArchivedCandidates = input.threadItems.filter((item) => {
       if (item.value === (input.activeThreadValue ?? null)) return false;
       const status = classifyThreadForView(item, viewContext);
-      return !status.isArchived && !status.isHiddenInView;
+      return !status.isOtherWorkspace && !status.isArchived && !status.isHiddenInView;
+    });
+    const ownWorkspaceCandidates = input.threadItems.filter((item) => {
+      if (item.value === (input.activeThreadValue ?? null)) return false;
+      return !classifyThreadForView(item, viewContext).isOtherWorkspace;
     });
     const fallbackCandidates = input.threadItems.filter(
       (item) => item.value !== (input.activeThreadValue ?? null),
@@ -180,14 +209,17 @@ export function buildQuickThreadSearchGroups(
     const pool =
       nonArchivedCandidates.length > 0
         ? nonArchivedCandidates
-        : fallbackCandidates.length > 0
-          ? fallbackCandidates
-          : input.threadItems;
+        : ownWorkspaceCandidates.length > 0
+          ? ownWorkspaceCandidates
+          : fallbackCandidates.length > 0
+            ? fallbackCandidates
+            : input.threadItems;
     const recent = pool
       .toSorted((left, right) => {
         const leftStatus = classifyThreadForView(left, viewContext);
         const rightStatus = classifyThreadForView(right, viewContext);
         return (
+          Number(leftStatus.isOtherWorkspace) - Number(rightStatus.isOtherWorkspace) ||
           Number(leftStatus.isPenalized) - Number(rightStatus.isPenalized) ||
           Number(leftStatus.outsideViewProject) - Number(rightStatus.outsideViewProject) ||
           (right.threadSearch ? threadRecentUse(right.threadSearch) : 0) -
@@ -195,7 +227,7 @@ export function buildQuickThreadSearchGroups(
         );
       })
       .slice(0, QUICK_THREAD_SEARCH_RECENT_LIMIT)
-      .map((item) => withQuickSearchDimming(item, now, viewContext));
+      .map((item) => withQuickSearchMetadata(item, now, viewContext));
 
     const groups: CommandPaletteGroup[] = [];
     if (recent.length > 0) {
@@ -263,13 +295,14 @@ export function buildQuickThreadSearchGroups(
     };
   });
 
-  // Prioritize threads in the active view; heavily penalized threads (hidden in current view,
-  // settled, archived) always sort strictly behind unpenalized matches. Within each tier, direct
-  // title matches stay strictly ahead of metadata matches.
+  // Prioritize the active workspace's own threads strictly ahead of other workspaces' threads;
+  // within the same workspace, heavily penalized threads (hidden in current view, settled,
+  // archived) sort strictly behind unpenalized matches.
   const ordered = ranked.toSorted((left, right) => {
     const leftStatus = classifyThreadForView(left.item, viewContext);
     const rightStatus = classifyThreadForView(right.item, viewContext);
     return (
+      Number(leftStatus.isOtherWorkspace) - Number(rightStatus.isOtherWorkspace) ||
       Number(leftStatus.isPenalized) - Number(rightStatus.isPenalized) ||
       Number(right.match.ranges.length > 0) - Number(left.match.ranges.length > 0) ||
       Number(leftStatus.outsideViewProject) - Number(rightStatus.outsideViewProject) ||
@@ -283,7 +316,7 @@ export function buildQuickThreadSearchGroups(
     if (threadMatches.length >= QUICK_THREAD_SEARCH_TITLE_LIMIT) {
       break;
     }
-    const decoratedItem = withQuickSearchDimming(item, now, viewContext);
+    const decoratedItem = withQuickSearchMetadata(item, now, viewContext);
     if (match.ranges.length > 0) {
       titleRangesByValue.set(decoratedItem.value, match.ranges);
       threadMatches.push(decoratedItem);
@@ -300,11 +333,12 @@ export function buildQuickThreadSearchGroups(
       const leftStatus = classifyThreadForView(left, viewContext);
       const rightStatus = classifyThreadForView(right, viewContext);
       return (
+        Number(leftStatus.isOtherWorkspace) - Number(rightStatus.isOtherWorkspace) ||
         Number(leftStatus.isPenalized) - Number(rightStatus.isPenalized) ||
         Number(leftStatus.outsideViewProject) - Number(rightStatus.outsideViewProject)
       );
     })
-    .map((item) => withQuickSearchDimming(item, now, viewContext));
+    .map((item) => withQuickSearchMetadata(item, now, viewContext));
 
   const groups: CommandPaletteGroup[] = [];
   if (matchedViews.length > 0) {

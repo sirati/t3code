@@ -267,6 +267,7 @@
   "1e214b4c22f50149": "Agentenarbeit abgeschlossen",
   "6b2f7deb47aa1b0f": "Agentenstatus veraltet",
   "12e4510bcfeef6b2": "Genehmigung",
+  "412d9915cc66759e": "Geheimnis",
   "7d9704d50fa99df2": "Eingabe",
   "9a26c77caf8469e4": "Keine aktiven Agenten",
   "63765670d612e2c0": [
@@ -1305,6 +1306,7 @@
   "6709f3d2bb833134": "Verbindung wird wiederhergestellt",
   "7ca97056e5a14fad": "Offline",
   "eaea9892f463184a": "Genehmigung",
+  "24a977787dd3ae37": "Geheimnis",
   "6e1d559a3856612e": "Eingabe",
   "9c1bd163f5d267d7": "Anfrage",
   "a7c7e020c4e22e3b": "Wird eingerichtet",
@@ -4031,6 +4033,7 @@
   "abc04b5094bd38d5": "Laufende Agenten und ausstehende Freigaben auf dem Sperrbildschirm und in der Dynamic Island anzeigen",
   "1d8d992f311ad550": "Agentenaktivität",
   "4bc673fc6e560b1e": "Gerätebenachrichtigungen",
+  "0b63797c4e206ea0": "Genehmigungen, Geheimnisse und erledigte Arbeit aus allen Umgebungen deines Kontos",
   "e23d70029f516309": "Live-Aktivitäten-Einstellung ausschalten",
   "3282ec1a1be28f04": "Live-Update-Einstellungen",
   "e9d767f444ae7a87": "Einstellungen konnten nicht geöffnet werden",
@@ -14811,6 +14814,7 @@
   ],
   "f5655e9e3559a718": "Arbeitet",
   "8f87dd57633cf866": "Genehmigung nötig",
+  "3bb3c3d5825fa17a": "Geheimnis nötig",
   "775c4a4f12684201": "Braucht deine Eingabe",
   "7648cd8201317d85": "Fehlgeschlagen",
   "cfc3f175863ddf0f": "Gestoppt",
@@ -15212,6 +15216,142 @@
       "days"
     ],
     " T."
+  ],
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Subagent wartet auf Genehmigung",
+              "input": "Subagent wartet auf Eingabe",
+              "other": "Subagent braucht dich",
+              "secret": "Subagent wartet auf Geheimnis"
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Nebenchat wartet auf Genehmigung",
+              "input": "Nebenchat wartet auf Eingabe",
+              "other": "Nebenchat braucht dich",
+              "secret": "Nebenchat wartet auf Geheimnis"
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " Threads warten auf Genehmigung"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " Threads warten auf Eingabe"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " Threads brauchen dich"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " Threads warten auf Geheimnis"
+              ]
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " Nebenchats warten auf Genehmigung"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " Nebenchats warten auf Eingabe"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " Nebenchats brauchen dich"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " Nebenchats warten auf Geheimnis"
+              ]
+            }
+          ]
+        ],
+        "subagent": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " Subagenten warten auf Genehmigung"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " Subagenten warten auf Eingabe"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " Subagenten brauchen dich"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " Subagenten warten auf Geheimnis"
+              ]
+            }
+          ]
+        ]
+      }
+    ]
   ],
   "435de8cfdaf4f8f6": [
     [
@@ -19424,6 +19564,7 @@
   "25d449961765212f": "Benachrichtigungsberechtigungen konnten nicht gelesen werden.",
   "e2609c7786505d7f": "Benachrichtigungsberechtigungen konnten nicht angefordert werden.",
   "6a23e2b2e563f467": "Agenten-Benachrichtigungen",
+  "c48b9620cac2f1b7": "Geheimnis erforderlich",
   "8483b7ab8af1d10a": "Optionen für archivierte Threads",
   "28c0be74dd5fad3b": "Archivierte Threads aktualisieren",
   "ef5fd3138f95f318": "Nicht alle Archive konnten geladen werden",
@@ -22452,6 +22593,7 @@
   "9a471246c0b75e69": "Subagenten",
   "9aea90dd2673afd1": "Höhe der Befehlsausgabe ändern",
   "a97a2bca7216d622": "Genehmigung öffnen",
+  "a6be6438300524a5": "Geheimnis öffnen",
   "820ab9da43259b4a": "Frage öffnen",
   "c3ae82e703d6e80b": "Im Hintergrund läuft nichts.",
   "67fcf7c0cfe9aba4": "Nutzungslimits nicht verfügbar",
@@ -22528,6 +22670,13 @@
   "53fefcb6e5f1ac2f": "Er hat nicht auf Stopp reagiert. Erzwungenes Stoppen beendet die Runde und beendet die Prozesse des Agenten, sofern andere arbeitende Threads sie nicht mitnutzen.",
   "00a81a460be9ba18": [
     "Genehmigungsanfrage von ",
+    [
+      "title"
+    ],
+    " öffnen"
+  ],
+  "752cc590300999e5": [
+    "Geheimnis von ",
     [
       "title"
     ],
@@ -22862,6 +23011,13 @@
       "title"
     ],
     " öffnen, Genehmigung erforderlich"
+  ],
+  "485f36675aac6af5": [
+    "Nebenchat ",
+    [
+      "title"
+    ],
+    " öffnen, Geheimnis erforderlich"
   ],
   "3ed6c4abd72e6b31": [
     "Nebenchat ",
@@ -25518,6 +25674,7 @@
   ],
   "8b02d3cdb4d6ac64": "Starte T3 Code dort und verbinde dich neu, um ohne Kopplungscode zu verknüpfen.",
   "652e3e4292197762": "Nur wenn ein Thread dich braucht",
+  "c9528d65ccbcd973": "Genehmigungen, Geheimnisse und Fehler. Fertige Durchläufe bleiben still.",
   "733b1f24386eec96": "Benachrichtigungen konnten nicht aktualisiert werden",
   "4c4d9a8e710982ea": [
     "Deine Auswahl ist gespeichert, aber dieses Gerät konnte ",
@@ -25964,124 +26121,7 @@
       }
     ]
   ],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Subagent wartet auf Genehmigung",
-              "input": "Subagent wartet auf Eingabe",
-              "other": "Subagent braucht dich"
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Nebenchat wartet auf Genehmigung",
-              "input": "Nebenchat wartet auf Eingabe",
-              "other": "Nebenchat braucht dich"
-            }
-          ]
-        ]
-      }
-    ]
-  ],
   "76794da30548a51e": "Mailbox",
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " Threads warten auf Genehmigung"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " Threads warten auf Eingabe"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " Threads brauchen dich"
-              ]
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " Nebenchats warten auf Genehmigung"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " Nebenchats warten auf Eingabe"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " Nebenchats brauchen dich"
-              ]
-            }
-          ]
-        ],
-        "subagent": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " Subagenten warten auf Genehmigung"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " Subagenten warten auf Eingabe"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " Subagenten brauchen dich"
-              ]
-            }
-          ]
-        ]
-      }
-    ]
-  ],
-  "c484a6192b725afd": "Genehmigungen, Fragen und Fehler. Fertige Durchläufe bleiben still.",
   "c61cc5c2f6e0f609": [
     "Phase ",
     [
@@ -26104,6 +26144,5 @@
       "count"
     ],
     " abgeschlossen"
-  ],
-  "cf478ef4da4e52df": "Genehmigungen, Fragen und erledigte Arbeit aus allen Umgebungen deines Kontos"
+  ]
 }

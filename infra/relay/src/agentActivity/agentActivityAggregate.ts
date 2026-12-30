@@ -2,6 +2,7 @@ import type {
   RelayAgentActivityAggregateState,
   RelayAgentActivityState,
 } from "@t3tools/contracts/relay";
+import { WAITING_FOR_SECRET_HEADLINE } from "@t3tools/shared/agentAwareness";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import {
@@ -32,6 +33,13 @@ export function statusForPhase(phase: RelayAgentActivityState["phase"]): string 
   }
 }
 
+export function statusForState(state: Pick<RelayAgentActivityState, "phase" | "headline">): string {
+  if (state.phase === "waiting_for_input" && state.headline === WAITING_FOR_SECRET_HEADLINE) {
+    return "Secret";
+  }
+  return statusForPhase(state.phase);
+}
+
 function aggregateRowForState(state: RelayAgentActivityState) {
   return {
     environmentId: state.environmentId,
@@ -40,7 +48,7 @@ function aggregateRowForState(state: RelayAgentActivityState) {
     threadTitle: state.threadTitle,
     modelTitle: state.modelTitle,
     phase: state.phase,
-    status: statusForPhase(state.phase),
+    status: statusForState(state),
     updatedAt: state.updatedAt,
     deepLink: state.deepLink,
   };

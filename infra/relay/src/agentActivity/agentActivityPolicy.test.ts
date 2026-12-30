@@ -192,6 +192,27 @@ describe("shared agent activity policy", () => {
         preferences,
       }),
     ).toEqual({ title: "Blocked thread", body: "Approval: Project" });
+
+    const secretState: RelayAgentActivityState = {
+      ...state,
+      threadId: ThreadId.make("thread-secret"),
+      threadTitle: "Needs token",
+      phase: "waiting_for_input",
+      headline: "Waiting for secret",
+    };
+    const nextWithSecret = aggregate([state, secretState]);
+    expect(nextWithSecret.activities[0]).toMatchObject({
+      threadId: "thread-secret",
+      phase: "waiting_for_input",
+      status: "Secret",
+    });
+    expect(
+      AgentActivityAlerts.alertForAttentionTransition({
+        previousAggregate: base,
+        nextAggregate: nextWithSecret,
+        preferences,
+      }),
+    ).toEqual({ title: "Needs token", body: "Secret: Project" });
     expect(
       AgentActivityAlerts.alertForAttentionTransition({
         previousAggregate: null,

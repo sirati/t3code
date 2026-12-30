@@ -478,6 +478,11 @@ const STATUS_BY_STATUS: Partial<Record<ThreadListStatus, StatusEntry>> = {
     icon: "exclamationmark.shield.fill",
     color: (theme) => theme.warningForeground,
   },
+  secret: {
+    label: msg({ context: "thread status, waiting for a secret" })`Secret`,
+    icon: "lock.fill",
+    color: (theme) => theme.warningForeground,
+  },
   input: {
     label: msg({ context: "thread status, waiting for user input" })`Input`,
     icon: "questionmark.circle.fill",

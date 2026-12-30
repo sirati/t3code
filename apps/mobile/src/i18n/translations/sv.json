@@ -265,6 +265,7 @@
   "1e214b4c22f50149": "Agentens arbete slutfördes",
   "6b2f7deb47aa1b0f": "Agentstatus inaktuell",
   "12e4510bcfeef6b2": "Godkännande",
+  "412d9915cc66759e": "Hemlighet",
   "7d9704d50fa99df2": "Indata",
   "9a26c77caf8469e4": "Inga aktiva agenter",
   "63765670d612e2c0": [
@@ -1300,6 +1301,7 @@
   "6709f3d2bb833134": "Återansluter",
   "7ca97056e5a14fad": "Offline",
   "eaea9892f463184a": "Godkännande",
+  "24a977787dd3ae37": "Hemlighet",
   "6e1d559a3856612e": "Indata",
   "9c1bd163f5d267d7": "Förfrågan",
   "a7c7e020c4e22e3b": "Konfigurerar",
@@ -4061,6 +4063,7 @@
   "abc04b5094bd38d5": "Visa aktiva agenter och väntande godkännanden på låsskärmen och Dynamic Island",
   "1d8d992f311ad550": "Agentaktivitet",
   "4bc673fc6e560b1e": "Enhetsaviseringar",
+  "0b63797c4e206ea0": "Godkännanden, hemligheter och slutfört arbete från alla miljöer på ditt konto",
   "e23d70029f516309": "Stäng av inställningen för liveaktiviteter",
   "3282ec1a1be28f04": "Inställningar för liveuppdateringar",
   "e9d767f444ae7a87": "Kunde inte öppna Inställningar",
@@ -14927,6 +14930,7 @@
   ],
   "f5655e9e3559a718": "Arbetar",
   "8f87dd57633cf866": "Behöver godkännande",
+  "3bb3c3d5825fa17a": "Behöver hemlighet",
   "775c4a4f12684201": "Behöver din input",
   "7648cd8201317d85": "Misslyckades",
   "cfc3f175863ddf0f": "Stoppad",
@@ -15326,6 +15330,142 @@
       "days"
     ],
     " d"
+  ],
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Subagenten behöver godkännande",
+              "input": "Subagenten behöver indata",
+              "other": "Subagenten behöver dig",
+              "secret": "Subagenten behöver en hemlighet"
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": "Sidochatten behöver godkännande",
+              "input": "Sidochatten behöver indata",
+              "other": "Sidochatten behöver dig",
+              "secret": "Sidochatten behöver en hemlighet"
+            }
+          ]
+        ]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " trådar behöver godkännande"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " trådar behöver indata"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " trådar behöver dig"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " trådar behöver en hemlighet"
+              ]
+            }
+          ]
+        ],
+        "sideChat": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " sidochattar behöver godkännande"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " sidochattar behöver indata"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " sidochattar behöver dig"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " sidochattar behöver en hemlighet"
+              ]
+            }
+          ]
+        ],
+        "subagent": [
+          [
+            "need",
+            "select",
+            {
+              "approval": [
+                [
+                  "count"
+                ],
+                " subagenter behöver godkännande"
+              ],
+              "input": [
+                [
+                  "count"
+                ],
+                " subagenter behöver indata"
+              ],
+              "other": [
+                [
+                  "count"
+                ],
+                " subagenter behöver dig"
+              ],
+              "secret": [
+                [
+                  "count"
+                ],
+                " subagenter behöver en hemlighet"
+              ]
+            }
+          ]
+        ]
+      }
+    ]
   ],
   "435de8cfdaf4f8f6": [
     [
@@ -19544,6 +19684,7 @@
   "25d449961765212f": "Kunde inte läsa aviseringsbehörigheter.",
   "e2609c7786505d7f": "Kunde inte begära aviseringsbehörigheter.",
   "6a23e2b2e563f467": "Agentaviseringar",
+  "c48b9620cac2f1b7": "Hemlighet behövs",
   "8483b7ab8af1d10a": "Alternativ för arkiverade trådar",
   "28c0be74dd5fad3b": "Uppdatera arkiverade trådar",
   "ef5fd3138f95f318": "Kunde inte läsa in alla arkiv",
@@ -22497,6 +22638,7 @@
   "9a471246c0b75e69": "Underagenter",
   "9aea90dd2673afd1": "Ändra höjd på kommandots utdata",
   "a97a2bca7216d622": "Öppna godkännande",
+  "a6be6438300524a5": "Öppna hemlighet",
   "820ab9da43259b4a": "Öppna fråga",
   "c3ae82e703d6e80b": "Inget körs i bakgrunden.",
   "67fcf7c0cfe9aba4": "Användningsgränser är inte tillgängliga",
@@ -22574,6 +22716,12 @@
   "53fefcb6e5f1ac2f": "Den har inte svarat på Stoppa. Tvångsstopp avslutar omgången och dödar agentens processer, om inte andra arbetande trådar delar dem.",
   "00a81a460be9ba18": [
     "Öppna godkännande från ",
+    [
+      "title"
+    ]
+  ],
+  "752cc590300999e5": [
+    "Öppna hemlighet från ",
     [
       "title"
     ]
@@ -22902,6 +23050,13 @@
       "title"
     ],
     ", behöver godkännande"
+  ],
+  "485f36675aac6af5": [
+    "Öppna sidochatten ",
+    [
+      "title"
+    ],
+    ", behöver hemlighet"
   ],
   "3ed6c4abd72e6b31": [
     "Öppna sidochatten ",
@@ -25583,6 +25738,7 @@
   ],
   "8b02d3cdb4d6ac64": "Starta T3 Code där och återanslut sedan för att länka utan parkopplingskod.",
   "652e3e4292197762": "Bara när en tråd behöver dig",
+  "c9528d65ccbcd973": "Godkännanden, hemligheter och fel. Avslutade turer förblir tysta.",
   "733b1f24386eec96": "Det gick inte att uppdatera aviseringar",
   "4c4d9a8e710982ea": [
     "Ditt val är sparat, men enheten kunde inte nå ",
@@ -26033,124 +26189,7 @@
       }
     ]
   ],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Subagenten behöver godkännande",
-              "input": "Subagenten behöver indata",
-              "other": "Subagenten behöver dig"
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": "Sidochatten behöver godkännande",
-              "input": "Sidochatten behöver indata",
-              "other": "Sidochatten behöver dig"
-            }
-          ]
-        ]
-      }
-    ]
-  ],
   "76794da30548a51e": "Mailbox",
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " trådar behöver godkännande"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " trådar behöver indata"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " trådar behöver dig"
-              ]
-            }
-          ]
-        ],
-        "sideChat": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " sidochattar behöver godkännande"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " sidochattar behöver indata"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " sidochattar behöver dig"
-              ]
-            }
-          ]
-        ],
-        "subagent": [
-          [
-            "need",
-            "select",
-            {
-              "approval": [
-                [
-                  "count"
-                ],
-                " subagenter behöver godkännande"
-              ],
-              "input": [
-                [
-                  "count"
-                ],
-                " subagenter behöver indata"
-              ],
-              "other": [
-                [
-                  "count"
-                ],
-                " subagenter behöver dig"
-              ]
-            }
-          ]
-        ]
-      }
-    ]
-  ],
-  "c484a6192b725afd": "Godkännanden, frågor och fel. Avslutade turer förblir tysta.",
   "c61cc5c2f6e0f609": [
     "Fasen ",
     [
@@ -26173,6 +26212,5 @@
       "count"
     ],
     " slutförda"
-  ],
-  "cf478ef4da4e52df": "Godkännanden, frågor och slutfört arbete från alla miljöer på ditt konto"
+  ]
 }

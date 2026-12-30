@@ -23,6 +23,7 @@ import { canSnooze, effectiveSnoozed } from "./threadSettled.ts";
 import { isThreadWorking } from "./threadInbox.ts";
 import { filterVisibleThreadListThreads } from "./threadList.ts";
 import { resolveThreadListStatus } from "./threadStatus.ts";
+import { createSecretNotificationTracker } from "./secretNotifications.ts";
 import {
   childThreadInputsTitle,
   createEnvironmentThreadShellAtoms,
@@ -462,7 +463,11 @@ describe("v2 thread shell lists", () => {
     const disposeNavigation = registry.mount(threads.navigationThreadShellsAtom);
     const withRequest = (
       kind: "user_input" | "command",
-      options: { readonly blocking?: boolean } = {},
+      options: {
+        readonly blocking?: boolean;
+        readonly userOnly?: boolean;
+        readonly secret?: true;
+      } = {},
     ) =>
       registry.set(snapshotAtom(environmentId), {
         ...v2ShellSnapshot,
@@ -474,6 +479,8 @@ describe("v2 thread shell lists", () => {
               ...request,
               kind,
               ...(options.blocking === undefined ? {} : { blocking: options.blocking }),
+              ...(options.userOnly === undefined ? {} : { userOnly: options.userOnly }),
+              ...(options.secret === undefined ? {} : { secret: options.secret }),
             },
           },
         ],
@@ -481,10 +488,16 @@ describe("v2 thread shell lists", () => {
 
     withRequest("user_input");
     expect(registry.get(parent)?.pendingSubagentRequest).toBe("user_input");
+    expect(resolveThreadListStatus(registry.get(parent)!)).toBe("input");
     expect(childThreadInputsTitle(registry.get(inputs))).toBe("Side chat needs input");
     expect(registry.get(threads.navigationThreadShellsAtom).map((thread) => thread.id)).toEqual([
       root.id,
     ]);
+
+    withRequest("user_input", { blocking: true, userOnly: true, secret: true });
+    expect(registry.get(parent)?.pendingSubagentRequest).toBe("secret");
+    expect(resolveThreadListStatus(registry.get(parent)!)).toBe("secret");
+    expect(childThreadInputsTitle(registry.get(inputs))).toBe("Side chat needs secret");
 
     withRequest("user_input", { blocking: false });
     expect(registry.get(parent)?.pendingSubagentRequest).toBe("user_input");
@@ -1365,5 +1378,88 @@ describe("runningSubagentCount", () => {
     disposeQuiet();
     disposeLive();
     registry.dispose();
+  });
+});
+
+describe("createSecretNotificationTracker", () => {
+  it("notifies once per secret request id (direct and subagent) and ignores regular user_input", () => {
+    const tracker = createSecretNotificationTracker();
+    const live = new Set([environmentId]);
+    const now = "2026-04-10T12:00:00.000Z";
+    const baseParent = presentThreadShell(environmentId, v2ThreadShell);
+    const parentId = baseParent.id;
+
+    // First live sighting establishes a silent baseline.
+    expect(tracker.observe({ threads: [baseParent], liveEnvironmentIds: live, now })).toEqual([]);
+
+    // Regular non-secret input never fires a notification.
+    const plainInput = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      pendingRuntimeRequest: {
+        id: RuntimeRequestId.make("plain-input-1"),
+        kind: "user_input",
+        createdAt: v2Now,
+      },
+    });
+    expect(tracker.observe({ threads: [plainInput], liveEnvironmentIds: live, now })).toEqual([]);
+
+    // Direct secret fires once per request id and survives offline reconnect without re-alerting.
+    const secret1 = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      pendingRuntimeRequest: {
+        id: RuntimeRequestId.make("secret-1"),
+        kind: "user_input",
+        createdAt: v2Now,
+        userOnly: true,
+        secret: true,
+      },
+    });
+    expect(tracker.observe({ threads: [secret1], liveEnvironmentIds: live, now })).toMatchObject([
+      { environmentId, threadId: parentId, requestKey: "secret:secret-1" },
+    ]);
+    expect(tracker.observe({ threads: [secret1], liveEnvironmentIds: live, now })).toEqual([]);
+    expect(tracker.observe({ threads: [secret1], liveEnvironmentIds: new Set(), now })).toEqual([]);
+    expect(tracker.observe({ threads: [secret1], liveEnvironmentIds: live, now })).toEqual([]);
+
+    // Subagent secret fires once per child secret request id.
+    const childShell = (requestId: string) =>
+      presentThreadShell(environmentId, {
+        ...v2ThreadShell,
+        id: ThreadId.make("sub-1"),
+        lineage: {
+          rootThreadId: parentId,
+          parentThreadId: parentId,
+          relationshipToParent: "subagent",
+        },
+        pendingRuntimeRequest: {
+          id: RuntimeRequestId.make(requestId),
+          kind: "user_input",
+          createdAt: v2Now,
+          userOnly: true,
+          secret: true,
+        },
+      });
+    const parentWithSubagentSecret = presentThreadShell(environmentId, v2ThreadShell, "secret");
+    expect(
+      tracker.observe({
+        threads: [parentWithSubagentSecret, childShell("sub-secret-1")],
+        liveEnvironmentIds: live,
+        now,
+      }),
+    ).toMatchObject([{ environmentId, threadId: parentId, requestKey: "secret:sub-secret-1" }]);
+    expect(
+      tracker.observe({
+        threads: [parentWithSubagentSecret, childShell("sub-secret-1")],
+        liveEnvironmentIds: live,
+        now,
+      }),
+    ).toEqual([]);
+    expect(
+      tracker.observe({
+        threads: [parentWithSubagentSecret, childShell("sub-secret-2")],
+        liveEnvironmentIds: live,
+        now,
+      }),
+    ).toMatchObject([{ environmentId, threadId: parentId, requestKey: "secret:sub-secret-2" }]);
   });
 });

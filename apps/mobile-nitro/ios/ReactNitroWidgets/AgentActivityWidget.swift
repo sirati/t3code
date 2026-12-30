@@ -134,7 +134,12 @@ private struct AgentActivityWidgetView: View {
     }()
 
     let summaryTint: Color = rows.first.map {
-      AgentPhaseStyle.color($0.phase, colorScheme: colorScheme, monochrome: monochrome)
+      AgentPhaseStyle.color(
+        $0.phase,
+        status: $0.status,
+        colorScheme: colorScheme,
+        monochrome: monochrome
+      )
     } ?? .secondary
 
     let emptyMessage = loaded
@@ -171,6 +176,7 @@ private struct AgentActivityWidgetView: View {
                   .foregroundStyle(
                     AgentPhaseStyle.color(
                       row.phase,
+                      status: row.status,
                       colorScheme: colorScheme,
                       monochrome: monochrome
                     )
@@ -193,6 +199,7 @@ private struct AgentActivityWidgetView: View {
                   .foregroundStyle(
                     AgentPhaseStyle.color(
                       row.phase,
+                      status: row.status,
                       colorScheme: colorScheme,
                       monochrome: monochrome
                     )

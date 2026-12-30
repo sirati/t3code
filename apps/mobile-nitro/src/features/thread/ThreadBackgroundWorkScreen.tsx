@@ -232,7 +232,9 @@ function AgentRow(props: {
     request && target
       ? request.hasPendingApprovals
         ? m(msg("Open approval"))
-        : m(msg("Open question"))
+        : request.hasPendingSecret === true
+          ? m(msg("Open secret"))
+          : m(msg("Open question"))
       : info?.statusLabel;
   const body = (
     <View

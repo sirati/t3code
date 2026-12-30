@@ -14,6 +14,7 @@ import {
   toggleThreadSelection,
 } from "@t3tools/client-runtime/state/thread-selection";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
+import { nextThreadActivitySnapshot } from "./threadStatusAnnouncement";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { planPinnedReorder } from "@t3tools/client-runtime/state/thread-sort";
@@ -222,6 +223,27 @@ describe("resolveThreadListStatus", () => {
         hasPendingUserInput: true,
       }),
     ).toBe("approval");
+    expect(
+      resolveThreadListStatus({
+        ...blocked,
+        hasPendingSecret: true,
+        hasPendingUserInput: true,
+      }),
+    ).toBe("secret");
+    expect(resolveThreadListStatus({ ...blocked, pendingSubagentRequest: "secret" })).toBe(
+      "secret",
+    );
+    expect(
+      nextThreadActivitySnapshot(null, {
+        approvalRequestId: null,
+        userInputRequestId: null,
+        shellRequestId: "secret-1",
+        shellPendingSecret: true,
+        shellPendingUserInput: true,
+        working: true,
+        run: null,
+      }).snapshot.status,
+    ).toBe("secret");
     expect(resolveThreadListStatus({ ...blocked, hasPendingUserInput: true })).toBe("input");
     expect(resolveThreadListStatus(blocked)).toBe("waiting");
     expect(resolveThreadListStatus(present({ ...raw, blockedOnThreadWait: false }))).toBe(

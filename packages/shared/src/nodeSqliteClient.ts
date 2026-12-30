@@ -37,6 +37,8 @@ export interface SqliteClientConfig {
   readonly spanAttributes?: Record<string, unknown> | undefined;
   /** Ignored for in-memory databases, which cannot share a second connection. */
   readonly readerWorker?: boolean | undefined;
+  /** Maximum lazy reader workers when `readerWorker` is enabled. Defaults to 4. */
+  readonly readerPoolSize?: number | undefined;
   /** Runs the writer and WAL checkpoints off the event loop. Ignored for in-memory databases. */
   readonly writerWorker?: boolean | undefined;
 }
@@ -220,6 +222,9 @@ try {
     allowExtension: workerData.allowExtension,
   });
   next.exec("PRAGMA busy_timeout = 5000;");
+  next.exec("PRAGMA temp_store = MEMORY;");
+  // Default 2 MiB cache evicts B-tree index pages on large databases; SQLite allocates lazily up to this cap.
+  next.exec(workerData.readOnly ? "PRAGMA cache_size = -32768;" : "PRAGMA cache_size = -65536;");
   // Reads the header, so a file that is not a database fails here rather than on first use.
   const mode = String(next.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase();
   // Without WAL a reader's shared lock blocks the writer's commits, so refuse.
@@ -831,9 +836,8 @@ const CHECKPOINT_FRAMES = 16_384;
 const CHECKPOINT_MAX_AGE_MS = 180_000;
 const CHECKPOINT_NOTIFY_MS = 50;
 // If checkpoints fall behind constant writes, the writer checkpoints itself, delaying writes only.
-// Sized well above CHECKPOINT_FRAMES because PASSIVE runs during active writes leave a tail that
-// grows the WAL across passes until a quiet gap lets it reset.
-const WRITER_BACKSTOP_FRAMES = 20_000;
+// Match the 128 MiB WAL journal_size_limit so burst writes do not stall on mid-burst sync checkpoints.
+const WRITER_BACKSTOP_FRAMES = 32_768;
 
 const checkpointWorkerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -1131,9 +1135,10 @@ const make = Effect.fn("makeWithDatabase")(function* (
     }
   }
   const readerPool = { unavailable: false };
+  const readerPoolSize = Math.max(1, Math.trunc(options.readerPoolSize ?? READER_POOL_SIZE));
   const readers =
     options.readerWorker && isFileDatabase
-      ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
+      ? yield* Effect.forEach(Array.from({ length: readerPoolSize }), () =>
           Effect.map(
             Effect.all([makeReader(options.filename, readerPool), Semaphore.make(1)]),
             ([acquire, lock]) => ({

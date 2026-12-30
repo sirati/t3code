@@ -22,6 +22,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts/baseSchemas";
+import { BusyForkPolicyPatch, BusyForkStrategy } from "@t3tools/contracts/forkCacheMonitor";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Schema from "effect/Schema";
@@ -75,6 +76,8 @@ const ThreadForkHandoffTool = Tool.make("t3_thread_fork_handoff", {
     compactInstructions: Schema.optional(Schema.String),
     sideChat: Schema.optional(Schema.Boolean),
     modelSelection: Schema.optional(ModelSelection),
+    busyForkStrategy: Schema.optional(BusyForkStrategy),
+    busyForkPolicy: Schema.optional(BusyForkPolicyPatch),
   }),
   success: ThreadForkHandoffResult,
   failure: OrchestratorMcpFailure,
@@ -146,6 +149,8 @@ const MailboxTriageTool = Tool.make("t3_mailbox_triage", {
     unclearInstructionRef: Schema.optional(Schema.String),
     reason: Schema.optional(Schema.String),
     replyToSender: Schema.optional(Schema.String),
+    busyForkStrategy: Schema.optional(BusyForkStrategy),
+    busyForkPolicy: Schema.optional(BusyForkPolicyPatch),
   }),
   success: MailboxTriageActionResult,
   failure: OrchestratorMcpFailure,

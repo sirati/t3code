@@ -6,13 +6,14 @@ import {
   queuedRunEditBlockedReason,
 } from "@t3tools/client-runtime/queued-run-edit";
 import { composerModelMentionsToPlainText } from "@t3tools/client-runtime/composer-model-mentions";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { queuedRunMoves } from "@t3tools/client-runtime/state/thread-workflows";
 import {
+  canOpenInterAgentSender,
+  resolveInterAgentSenderTarget,
   resolveUserMessagePresentation,
   withoutVoiceReferences,
 } from "@t3tools/client-runtime/user-message";
@@ -63,6 +64,8 @@ import {
 } from "../../state/queued-run-edit";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useEnvironmentPresentation } from "../../state/presentation";
+import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import {
   REMOVE_QUEUED_MESSAGE_ACCESSIBILITY_LABEL,
   buildCancelQueuedRunCommand,
@@ -98,12 +101,21 @@ function QueuedRunSender(props: {
   readonly message: QueuedRunMessage;
 }) {
   const gt = useGT();
+  const navigation = useNavigation();
+  const openLinkedThread = useOpenLinkedThread();
   const { attribution, scheduledTaskId } = resolveUserMessagePresentation(props.message);
-  const senderThreadId = attribution === "agent" ? props.message.senderThreadId : undefined;
   // A linked environment's agent sent it from a thread there.
-  const linkedSender = attribution === "agent" ? props.message.linkedSender : undefined;
-  const senderShell = useQuietThreadShell(
-    linkedSender ?? (senderThreadId ? scopeThreadRef(props.environmentId, senderThreadId) : null),
+  const agentSender =
+    attribution === "agent"
+      ? resolveInterAgentSenderTarget(props.environmentId, props.message)
+      : null;
+  const senderShell = useQuietThreadShell(agentSender?.ref ?? null);
+  const linkedEnvironment = useEnvironmentPresentation(
+    agentSender?.linked ? agentSender.ref.environmentId : null,
+  );
+  const canOpenAgentSender = canOpenInterAgentSender(
+    agentSender,
+    linkedEnvironment.presentation !== null,
   );
   const tasks = useEnvironmentQuery(
     scheduledTaskId
@@ -120,12 +132,47 @@ function QueuedRunSender(props: {
       : attribution === "agent"
         ? {
             icon: "bubble.left.and.bubble.right" as const,
-            label: senderShell?.title.trim() || linkedSender?.title.trim() || gt`Agent`,
+            label: senderShell?.title.trim() || agentSender?.fallbackTitle || gt`Agent`,
           }
         : attribution === "t3code"
           ? { icon: null, label: gt`Sent by T3 Code` }
           : null;
   if (sender === null) return null;
+  if (canOpenAgentSender) {
+    return (
+      <Pressable
+        accessibilityRole="link"
+        accessibilityLabel={gt`Open ${{ title: sender.label }}`}
+        hitSlop={6}
+        className="self-start flex-row items-center gap-1 active:opacity-70"
+        onPress={(event) => {
+          event.stopPropagation();
+          void Haptics.selectionAsync();
+          navigation.goBack();
+          openLinkedThread({
+            environmentId: String(agentSender.ref.environmentId),
+            threadId: String(agentSender.ref.threadId),
+          });
+        }}
+      >
+        {sender.icon ? (
+          <SymbolView
+            name={sender.icon}
+            size={11}
+            weight="medium"
+            tintColorClassName="accent-foreground-muted"
+            type="monochrome"
+          />
+        ) : null}
+        <Text
+          numberOfLines={1}
+          className="min-w-0 shrink font-t3-medium text-2xs text-foreground-muted underline"
+        >
+          {sender.label}
+        </Text>
+      </Pressable>
+    );
+  }
   return (
     <View className="flex-row items-center gap-1">
       {sender.icon ? (

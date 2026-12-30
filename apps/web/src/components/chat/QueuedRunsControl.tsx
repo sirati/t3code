@@ -28,7 +28,12 @@ import {
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
-import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
+import {
+  canOpenInterAgentSender,
+  resolveInterAgentSenderTarget,
+  resolveUserMessagePresentation,
+} from "@t3tools/client-runtime/user-message";
+import { SideThreadsOpenContext } from "../../hooks/useSideThreadTrigger";
 import { Link } from "@tanstack/react-router";
 import {
   ArrowUpIcon,
@@ -43,7 +48,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
+import { use, useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
 import { threadEnvironment } from "../../state/threads";
@@ -621,14 +626,13 @@ function QueuedMessage(props: {
   readonly onImageExpand: (preview: ExpandedImagePreview) => void;
 }) {
   const gt = useGT();
+  const canOpenThreads = use(SideThreadsOpenContext);
   const presentation = props.message ? resolveUserMessagePresentation(props.message) : null;
   const attribution = presentation?.attribution ?? null;
   const scheduledTaskId = presentation?.scheduledTaskId;
-  const senderThreadId = props.message?.senderThreadId;
   // A linked environment's agent sent it from a thread there.
-  const senderRef =
-    props.message?.linkedSender ??
-    (senderThreadId === undefined ? null : scopeThreadRef(props.environmentId, senderThreadId));
+  const sender = resolveInterAgentSenderTarget(props.environmentId, props.message);
+  const senderRef = sender?.ref ?? null;
   const [expanded, setExpanded] = useState(false);
   const taskTitle = useScheduledTaskTitle(props.environmentId, scheduledTaskId);
   const senderShellTitle = useQuietThreadShellSelector(
@@ -636,8 +640,14 @@ function QueuedMessage(props: {
     selectShellTitle,
   );
   const hasLinkedSenderEnvironment =
-    useEnvironmentLabel(props.message?.linkedSender?.environmentId ?? null) !== null;
-  const senderTitle = senderShellTitle || props.message?.linkedSender?.title.trim();
+    useEnvironmentLabel(sender?.linked ? sender.ref.environmentId : null) !== null;
+  const canOpenSender =
+    attribution === "agent" &&
+    canOpenThreads &&
+    canOpenInterAgentSender(sender, hasLinkedSenderEnvironment);
+  const senderTitle = senderShellTitle || sender?.fallbackTitle;
+  const senderLabel =
+    senderTitle || gt({ context: "fallback name of the agent that sent a message" })`Agent`;
   const summaryText =
     attribution === "automation" || attribution === "agent"
       ? assistantCitationsToPlainText(props.previewText).trim()
@@ -648,15 +658,20 @@ function QueuedMessage(props: {
           icon: CalendarClockIcon,
           label: gt`Automation`,
           fitLabel: true,
+          onOpenLabel: undefined,
+          openLabelTooltip: undefined,
           summary: taskTitle ?? summaryText.split(/\r?\n/, 1)[0] ?? "",
         }
       : attribution === "agent"
         ? {
             icon: MessagesSquareIcon,
-            label:
-              senderTitle ||
-              gt({ context: "fallback name of the agent that sent a message" })`Agent`,
+            label: senderLabel,
             fitLabel: !senderTitle,
+            onOpenLabel:
+              canOpenSender && senderRef
+                ? () => props.onOpenThread(senderRef.threadId, senderRef.environmentId)
+                : undefined,
+            openLabelTooltip: canOpenSender ? gt`Open ${{ title: senderLabel }}` : undefined,
             summary: summaryText.split(/\r?\n/).find((line) => line.trim()) ?? "",
           }
         : null;
@@ -690,6 +705,8 @@ function QueuedMessage(props: {
             icon={fold.icon}
             label={fold.label}
             fitLabel={fold.fitLabel}
+            onOpenLabel={fold.onOpenLabel}
+            openLabelTooltip={fold.openLabelTooltip}
             summary={fold.summary}
             expanded={expanded}
             onToggle={() => setExpanded((value) => !value)}
@@ -740,10 +757,7 @@ function QueuedMessage(props: {
       <div className="flex items-center gap-0.5 pe-1 text-xs text-muted-foreground">
         {props.message ? (
           <span className="me-1 flex items-center gap-2 px-1 opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/queued:opacity-100">
-            {attribution === "agent" &&
-            senderRef &&
-            // Only an environment this client is connected to can open the sender's thread there.
-            (props.message?.linkedSender === undefined || hasLinkedSenderEnvironment) ? (
+            {canOpenSender && senderRef ? (
               <InlineButton
                 tone="muted"
                 onClick={() => props.onOpenThread(senderRef.threadId, senderRef.environmentId)}

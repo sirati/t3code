@@ -593,4 +593,36 @@ describe("mobile SQLite environment cache store", () => {
       }
     }),
   );
+
+  it.effect(
+    "saveThreadIfNewer removes an older cached thread when a newer snapshot exceeds the 4 MiB cache limit",
+    () =>
+      Effect.gen(function* () {
+        const memory = makeDatabase();
+        const store = yield* make().pipe(
+          Effect.provideService(MobileDatabase.MobileDatabase, memory.database),
+        );
+        const id = cacheId(ENVIRONMENT_ID, "thread", THREAD_ID);
+        const base = threadSnapshotWithItems();
+        yield* store.saveThread(ENVIRONMENT_ID, { ...base, snapshotSequence: 10 });
+        expect(memory.values.has(id)).toBe(true);
+
+        const oversized = threadSnapshotWithManyItems(12, "x".repeat(120 * 1024));
+
+        // Ignored when wanted() is false.
+        expect(yield* store.saveThreadIfNewer(ENVIRONMENT_ID, oversized, () => false)).toBe(false);
+        expect(memory.values.has(id)).toBe(true);
+
+        // Removes stale seq 10 when oversized seq 12 is newer.
+        expect(yield* store.saveThreadIfNewer(ENVIRONMENT_ID, oversized, () => true)).toBe(false);
+        expect(memory.values.has(id)).toBe(false);
+
+        // Preserves a newer seq 15 copy when oversized seq 12 is older.
+        yield* store.saveThread(ENVIRONMENT_ID, { ...base, snapshotSequence: 15 });
+        expect(yield* store.saveThreadIfNewer(ENVIRONMENT_ID, oversized, () => true)).toBe(false);
+        expect(
+          Option.getOrThrow(yield* store.loadThread(ENVIRONMENT_ID, THREAD_ID)).snapshotSequence,
+        ).toBe(15);
+      }),
+  );
 });

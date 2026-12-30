@@ -97,6 +97,11 @@ import {
   ThreadViews,
   type ThreadView,
 } from "./threadViews.ts";
+import {
+  DEFAULT_EMERGENCY_ACK_TIMEOUT_SECS,
+  DEFAULT_EMERGENCY_GPU_SWITCH_SOCKET_PATH,
+  EmergencyAckTimeoutSecs,
+} from "./emergency.ts";
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
@@ -1517,6 +1522,38 @@ export function codexMcpToolApprovalKey(approval: CodexMcpToolApproval): string 
   return JSON.stringify([approval.projectId, approval.instanceId, approval.server, approval.tool]);
 }
 
+export const EmergencyWorkerEntry = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  modelSelection: ModelSelection,
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  localNinferFallback: Schema.optionalKey(Schema.Boolean),
+});
+export type EmergencyWorkerEntry = typeof EmergencyWorkerEntry.Type;
+
+export const EmergencySettings = Schema.Struct({
+  workers: Schema.Array(EmergencyWorkerEntry).pipe(
+    Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<EmergencyWorkerEntry>)),
+  ),
+  gpuSwitchSocketPath: TrimmedString.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_EMERGENCY_GPU_SWITCH_SOCKET_PATH)),
+  ),
+  defaultAckTimeoutSecs: EmergencyAckTimeoutSecs.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_EMERGENCY_ACK_TIMEOUT_SECS)),
+  ),
+});
+export type EmergencySettings = typeof EmergencySettings.Type;
+
+export const DEFAULT_EMERGENCY_SETTINGS: EmergencySettings = Schema.decodeSync(EmergencySettings)(
+  {},
+);
+
+export const EmergencySettingsPatch = Schema.Struct({
+  workers: Schema.optionalKey(Schema.Array(EmergencyWorkerEntry)),
+  gpuSwitchSocketPath: Schema.optionalKey(TrimmedString),
+  defaultAckTimeoutSecs: Schema.optionalKey(EmergencyAckTimeoutSecs),
+});
+export type EmergencySettingsPatch = typeof EmergencySettingsPatch.Type;
+
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
@@ -1837,6 +1874,8 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Monotonic ISO timestamp of the latest synced workspace / per-workspace views update. */
   workspacesUpdatedAt: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Emergency escalation hierarchy, ack timeout, and local NInfer gpu-switch socket path. */
+  emergency: EmergencySettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -1873,6 +1912,7 @@ const SPARSE_NESTED_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "cloudSpeechCredentials",
   "observability",
   "sourceControlWritingStyle",
+  "emergency",
 ]);
 
 const LEGACY_PROJECT_OVERRIDE_KEYS = [
@@ -2570,6 +2610,7 @@ export const ServerSettingsPatch = Schema.Struct({
   workspaces: Schema.optionalKey(T3WorkspaceProfiles),
   defaultWorkspaceId: Schema.optionalKey(T3WorkspaceProfileId),
   workspacesUpdatedAt: Schema.optionalKey(Schema.String),
+  emergency: Schema.optionalKey(EmergencySettingsPatch),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

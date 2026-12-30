@@ -30,6 +30,11 @@ export const HTTP_USAGE_LIMIT_SOURCES_CAPABILITY = "httpUsageLimitSources";
  * (`resetAt: null`). Also accepted as a query parameter on HTTP requests.
  */
 export const PROXY_LIMIT_RECOVERY_CAPABILITY = "proxyLimitRecovery";
+/**
+ * A thread's `limitRecovery` may hold a one-time auto-retry after a transient provider error
+ * (`source: "provider_error"`). Clients omitting it receive a vanilla usage-limit projection.
+ */
+export const PROVIDER_ERROR_RECOVERY_CAPABILITY = "providerErrorRecovery";
 /** Client supports workspace profile projection directly; older clients receive default-workspace projection. */
 export const WORKSPACE_PROFILES_CAPABILITY = "workspaceProfiles";
 /** Client renders clickable inter-agent sender links directly in the folded message header. */

@@ -141,6 +141,7 @@ it("clears parent limitRecovery and transient recovery metadata on subagent chil
       requestId: CommandId.make("limit-arm:parent:run-175"),
       runId: RunId.make("run:parent:ordinal:175"),
       resetAt: "2026-12-23T14:56:29.000Z",
+      proxyRecoveryId: "sOoOjhJGnqfCm1Po",
       autoResume: true,
       snooze: false,
     },

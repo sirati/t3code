@@ -89,3 +89,4 @@ export * from "./quicTransport.ts";
 export * from "./androidUpdateProfile.ts";
 export * from "./readAloud.ts";
 export * from "./userMessage.ts";
+export * from "./emergency.ts";

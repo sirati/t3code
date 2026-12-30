@@ -88,6 +88,7 @@ import {
   CLICKABLE_AGENT_SENDER_CAPABILITY,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
+  PROVIDER_ERROR_RECOVERY_CAPABILITY,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -291,6 +292,7 @@ import {
   CurrentClientLinkProfile,
   makeThreadSnapshotLoader,
   withCompactThreadSnapshotPolicy,
+  withSnapshotReplacement,
 } from "./wsLinkProfile.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
@@ -1442,6 +1444,7 @@ function readSettingsClient(url: URL) {
     httpUsageLimitSources: capabilities.includes(HTTP_USAGE_LIMIT_SOURCES_CAPABILITY),
     clickableAgentSender: capabilities.includes(CLICKABLE_AGENT_SENDER_CAPABILITY),
     workspaceProfiles: capabilities.includes(WORKSPACE_PROFILES_CAPABILITY),
+    providerErrorRecovery: capabilities.includes(PROVIDER_ERROR_RECOVERY_CAPABILITY),
   };
 }
 
@@ -1576,6 +1579,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       readonly decorateVanillaAgentSender?: boolean;
       readonly snapshotPolicy?: ThreadHistoryPagePolicy;
       readonly snapshotRowLimit?: number;
+      readonly providerErrorRecovery?: boolean;
     },
     preloadAdapter?: ProviderRegistry.ProviderRegistry["Service"]["preloadAdapter"],
   ) {
@@ -1641,6 +1645,13 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         }),
     });
 
+    const needsSnapshotReplacement = (item: OrchestrationV2ThreadStreamItem) =>
+      (item.kind === "event" && item.event.type === "subagent.reparented") ||
+      (input.providerErrorRecovery !== true &&
+        item.kind === "event" &&
+        item.event.type === "thread.metadata-updated" &&
+        item.event.payload.limitRecovery?.source === "provider_error");
+
     const eventStreamFrom = (afterSequence: number) =>
       threadManagement
         .streamStoredEventsFrom({
@@ -1658,40 +1669,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
                 cause,
               }),
           ),
-          // Subagent reparenting removes/inserts parent records that have no incremental delete
-          // wire event; emit a standard snapshot so vanilla clients replace the projection cleanly.
-          // Preserve chunk boundaries so downstream text-delta coalescing keeps chunking intact.
-          Stream.mapArrayEffect(
-            (
-              items,
-            ): Effect.Effect<
-              Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem>,
-              OrchestrationV2GetThreadProjectionError
-            > =>
-              items.some(
-                (item) => item.kind === "event" && item.event.type === "subagent.reparented",
-              )
-                ? Effect.forEach(
-                    items,
-                    (
-                      item,
-                    ): Effect.Effect<
-                      OrchestrationV2ThreadStreamItem,
-                      OrchestrationV2GetThreadProjectionError
-                    > =>
-                      item.kind === "event" && item.event.type === "subagent.reparented"
-                        ? loadThreadSnapshotItem().pipe(
-                            Effect.map(({ snapshotItem }) => snapshotItem),
-                          )
-                        : Effect.succeed(item),
-                  ).pipe(
-                    Effect.map(
-                      (mapped) =>
-                        mapped as Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem>,
-                    ),
-                  )
-                : Effect.succeed(items),
-          ),
+          // Subagent reparenting and vanilla provider-error recovery need full snapshot replacement.
+          withSnapshotReplacement(loadThreadSnapshotItem, needsSnapshotReplacement),
         );
 
     const loadReplayThrough = (afterSequence: number, throughSequence: number) =>
@@ -3165,6 +3144,7 @@ export const layerOrchestrationReadWsRpcForClient = (
   settingsClient: ServerSettings.SettingsClient = {
     secretReferences: false,
     clickableAgentSender: true,
+    providerErrorRecovery: true,
   },
   currentSessionId?: AuthSessionId,
 ) =>
@@ -3172,6 +3152,7 @@ export const layerOrchestrationReadWsRpcForClient = (
     Effect.gen(function* () {
       const decorateVanillaAgentSender = settingsClient.clickableAgentSender !== true;
       const workspaceProfiles = settingsClient.workspaceProfiles === true;
+      const providerErrorRecovery = settingsClient.providerErrorRecovery === true;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const serverEnvOption = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
@@ -3369,7 +3350,7 @@ export const layerOrchestrationReadWsRpcForClient = (
               const linkProfile = yield* CurrentClientLinkProfile;
               return yield* subscribeOrchestrationV2Thread(
                 withCompactThreadSnapshotPolicy(
-                  { ...input, decorateVanillaAgentSender },
+                  { ...input, decorateVanillaAgentSender, providerErrorRecovery },
                   { linkProfile },
                 ),
                 providers.preloadAdapter,

@@ -259,6 +259,18 @@ export const requireEnvironmentScope = Effect.fn("environment.auth.requireScope"
   return session;
 });
 
+export const requireAnyEnvironmentScope = Effect.fn("environment.auth.requireAnyScope")(function* (
+  scopes: readonly [AuthEnvironmentScope, ...Array<AuthEnvironmentScope>],
+) {
+  const session = yield* EnvironmentAuthenticatedPrincipal;
+  for (const scope of scopes) {
+    if (session.scopes.has(scope)) {
+      return session;
+    }
+  }
+  return yield* failEnvironmentScopeRequired(scopes[0]);
+});
+
 export const layerAuthenticatedAuth = Layer.effect(
   EnvironmentAuthenticatedAuth,
   Effect.gen(function* () {

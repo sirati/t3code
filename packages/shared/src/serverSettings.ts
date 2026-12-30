@@ -494,6 +494,7 @@ export function applyServerSettingsPatch(
     threadViewsUpdatedAt: threadViewsUpdatedAtPatch,
     mailboxQueueDeferrals: mailboxQueueDeferralsPatch,
     mailboxQueueDeferralsUpdatedAt: mailboxQueueDeferralsUpdatedAtPatch,
+    emergency: emergencyPatch,
     ...patchForMerge
   } = patch;
   let codexMcpToolApprovals = current.codexMcpToolApprovals;
@@ -805,6 +806,20 @@ export function applyServerSettingsPatch(
       ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
       : {}),
     ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
+    ...(emergencyPatch !== undefined
+      ? {
+          emergency: {
+            ...current.emergency,
+            ...(emergencyPatch.workers !== undefined ? { workers: emergencyPatch.workers } : {}),
+            ...(emergencyPatch.gpuSwitchSocketPath !== undefined
+              ? { gpuSwitchSocketPath: emergencyPatch.gpuSwitchSocketPath }
+              : {}),
+            ...(emergencyPatch.defaultAckTimeoutSecs !== undefined
+              ? { defaultAckTimeoutSecs: emergencyPatch.defaultAckTimeoutSecs }
+              : {}),
+          },
+        }
+      : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined
       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }
       : {}),

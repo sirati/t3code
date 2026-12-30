@@ -4,6 +4,10 @@ import * as Option from "effect/Option";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import * as EmergencyService from "./EmergencyService.ts";
+import * as GpuSwitchClient from "./GpuSwitchClient.ts";
+import * as CliproxyRecovery from "../usage/CliproxyRecovery.ts";
+import * as ProviderErrorRetryService from "./ProviderErrorRetryService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -469,6 +473,18 @@ export const layer = layerCore.pipe(Layer.provideMerge(layerLeaves));
 
 export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(layerLeaves));
 
+const layerEmergencyServiceProvided = EmergencyService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerThreadManagementProvided,
+      layerThreadLaunchProvided,
+      layerOrchestratorProvided,
+      CliproxyRecovery.layer,
+      GpuSwitchClient.layer,
+    ),
+  ),
+);
+
 export const layerProduction = Layer.mergeAll(
   layerCommandReceiptStoreProvided,
   WorktreeBranchSync.layer.pipe(Layer.provide(layerThreadManagementProvided)),
@@ -477,6 +493,7 @@ export const layerProduction = Layer.mergeAll(
   layerThreadLaunchProvided,
   layerThreadImportProvided,
   layerScheduledTaskProvided,
+  layerEmergencyServiceProvided,
   layerWorkflowsProvided,
   layerUserMessageServiceProvided,
   layerThreadWorkspaceServiceProvided,
@@ -484,6 +501,9 @@ export const layerProduction = Layer.mergeAll(
   layerFeedbackStoreProvided,
   GuestShareService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   UsageLimitRecoveryWorker.layer.pipe(
+    Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
+  ),
+  ProviderErrorRetryService.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
   ),
   layerAgentSessionScannerProvided,

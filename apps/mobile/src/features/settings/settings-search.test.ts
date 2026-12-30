@@ -62,4 +62,11 @@ describe("filterSettingsSections", () => {
   ])("$query", ({ query, expected }) => {
     expect(visible(query)).toEqual(expected);
   });
+
+  it("matches emergency worker settings under Threads", () => {
+    const sections = [{ title: "Agents", rows: [{ id: "SettingsThreads", label: "Threads" }] }];
+    for (const query of ["emergency workers", "local ninfer", "gpu-switch", "ack timeout"]) {
+      expect(filterSettingsSections(sections, query)).toEqual(sections);
+    }
+  });
 });

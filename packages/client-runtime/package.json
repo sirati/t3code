@@ -556,6 +556,10 @@
       "types": "./src/state/threadViewsSync.ts",
       "default": "./src/state/threadViewsSync.ts"
     },
+    "./state/emergency-settings": {
+      "types": "./src/state/emergencySettings.ts",
+      "default": "./src/state/emergencySettings.ts"
+    },
     "./state/shell": {
       "types": "./src/state/shell.ts",
       "default": "./src/state/shell.ts"

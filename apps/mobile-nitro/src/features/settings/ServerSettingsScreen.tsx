@@ -47,6 +47,7 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { prompt } from "../../ui/uikit.ts";
 import { ChoiceRow, Note, SettingsPage, ToggleRow } from "./controls.tsx";
+import { EmergencyWorkersSection } from "./EmergencyWorkersSection.tsx";
 import {
   type SettingsTarget,
   useSettingsEnvironmentMenu,
@@ -768,6 +769,14 @@ export function ServerSettingsScreen() {
                 )}
               </GroupedSection>
             ) : null}
+            {projectSelected ? null : (
+              <EmergencyWorkersSection
+                displayTargets={displayTargets}
+                disabled={disabledFor("emergency")}
+                managedFooter={managed("emergency")}
+                onChange={write}
+              />
+            )}
             {autoSettleRef !== null ? (
               <GroupedSection title={m(msg("Auto-settle"))}>
                 <ToggleRow

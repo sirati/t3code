@@ -4025,4 +4025,162 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
         assert.deepEqual(rootReadStatuses, ["running", "completed"]);
       }).pipe(Effect.provide(layerSession)),
   );
+
+  describe("post-settle continuation outcome checks", () => {
+    const QUOTA_ERROR_STEP =
+      "RESOURCE_EXHAUSTED (code 429): Exhausted quota. Details: [map[reason:QUOTA_EXHAUSTED quotaResetTimeStamp:2030-01-01T00:00:00Z]]";
+
+    it.effect(
+      "fails a post-settle continuation promptly with usage_limit when the error step lands before the continuation turn starts",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-cont-quota-immediate-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openRunningCommand(
+            { IsDaemon: true, WaitMsBeforeAsync: 500 },
+            {
+              profileDirectory: profile.dir,
+              onFollowUpPrompt: ({ send }) =>
+                send(u.msg("Resumed cleanly.")).pipe(
+                  Effect.andThen(send(AGY_USAGE)),
+                  Effect.as(END_TURN),
+                ),
+            },
+          );
+
+          const t1 = yield* agy.thread.turn("start background job");
+          assert.equal(t1.terminal.status, "completed");
+
+          // Background job wakes agy, which writes step_type=17 and emits the quota banner
+          // before T3 starts the continuation turn.
+          yield* profile.appendStep(101, 3, "[Message] background task finished");
+          yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          assert.lengthOf(agy.offers, 1);
+
+          yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+          const cont = yield* agy.thread.startTurn("Background task completed.", agy.continuation);
+          yield* TestClock.adjust("3 seconds");
+          const contTerminal = yield* cont.awaitTerminal();
+          assert.equal(contTerminal.status, "failed");
+          assert.equal(contTerminal.failure?.class, "usage_limit");
+          assert.equal(contTerminal.failure?.resetAt, "2030-01-01T00:00:00.000Z");
+          assert.equal(contTerminal.threadDisposition, "reusable");
+
+          // A later wake on the condemned runtime must not offer another continuation.
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          assert.lengthOf(agy.offers, 1);
+
+          // Auto-resume starts a fresh runtime and completes cleanly.
+          yield* profile.writePlannerStep(5);
+          const resumed = yield* agy.thread.turn("Continue where you left off.");
+          assert.equal(resumed.terminal.status, "completed");
+          assert.equal(agy.spawnCount(), 2);
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "fails a post-settle continuation with usage_limit when quota is exhausted mid-continuation, while letting a slow clean reply finish",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-cont-quota-mid-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openRunningCommand(
+            { IsDaemon: true, WaitMsBeforeAsync: 500 },
+            { profileDirectory: profile.dir },
+          );
+
+          yield* agy.thread.turn("start job");
+          yield* agy.send(u.cmdDone(agy.command));
+          assert.lengthOf(agy.offers, 1);
+
+          yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+          const cont = yield* agy.thread.startTurn("Background task completed.", agy.continuation);
+
+          // A slow open reply with no error step must stay open past the 3s early probe.
+          yield* agy.send(u.msg("Working on the result..."));
+          yield* TestClock.adjust("10 seconds");
+
+          // Now the next planner call inside the continuation hits quota with no usage_update.
+          yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          yield* TestClock.adjust("3 seconds");
+
+          const contTerminal = yield* cont.awaitTerminal();
+          assert.equal(contTerminal.status, "failed");
+          assert.equal(contTerminal.failure?.class, "usage_limit");
+          assert.equal(contTerminal.failure?.resetAt, "2030-01-01T00:00:00.000Z");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "does not offer a phantom post-settle continuation after a usage_limit turn condemns the runtime",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-condemned-no-cont-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openAgyHarness({
+            profileDirectory: profile.dir,
+            runtime: {
+              onPrompt: Effect.fn("quotaFail.onPrompt")(function* (_payload, _opts, ctrl) {
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_bg",
+                  kind: "execute",
+                  title: "sleep 60",
+                  status: "in_progress",
+                  rawInput: { CommandLine: "sleep 60", WaitMsBeforeAsync: 500 },
+                } as EffectAcpSchema.SessionUpdate);
+                yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+                yield* ctrl.emitSessionUpdate(
+                  u.msg("\n⚠ You have exhausted your quota on this model.\n"),
+                );
+                return END_TURN;
+              }),
+            },
+          });
+
+          const t1 = yield* agy.thread.turn("run job");
+          assert.equal(t1.terminal.status, "failed");
+          assert.equal(t1.terminal.failure?.class, "usage_limit");
+
+          // Late background completion + wake from the old process must not overwrite the failed run.
+          yield* agy.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_bg",
+            status: "completed",
+          } as EffectAcpSchema.SessionUpdate);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          assert.lengthOf(agy.offers, 0);
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "fails a deferred-finalize prompt turn when a post-settle wake hits quota before the turn closes",
+      () =>
+        Effect.gen(function* () {
+          const profile = yield* makeAgyProfile("t3-agy-deferred-prompt-quota-");
+          yield* profile.writePlannerStep(1);
+          const agy = yield* openRunningCommand(
+            { WaitMsBeforeAsync: 10000 },
+            { profileDirectory: profile.dir },
+          );
+
+          const t1 = yield* agy.thread.startTurn("run awaited command");
+          yield* agy.awaitPromptSettled();
+
+          // The awaited command finishes inside the same turn, then agy's wake hits quota.
+          yield* agy.send(u.cmdDone(agy.command));
+          yield* profile.appendStep(101, 3, "[Message] command completed");
+          yield* profile.appendStep(17, 3, QUOTA_ERROR_STEP);
+          yield* agy.send(u.msg("\n⚠ You have exhausted your quota on this model.\n"));
+          yield* TestClock.adjust("3 seconds");
+
+          const terminal = yield* t1.awaitTerminal();
+          assert.equal(terminal.status, "failed");
+          assert.equal(terminal.failure?.class, "usage_limit");
+          assert.equal(terminal.failure?.resetAt, "2030-01-01T00:00:00.000Z");
+        }).pipe(Effect.provide(layerSession)),
+    );
+  });
 });

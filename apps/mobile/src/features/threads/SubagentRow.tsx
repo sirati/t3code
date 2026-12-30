@@ -42,6 +42,7 @@ type SubagentRowSubagent = Pick<
   | "remoteChild"
 > & {
   readonly driver?: OrchestrationV2Subagent["driver"] | undefined;
+  readonly usageLimit?: OrchestrationV2Subagent["usageLimit"] | null | undefined;
 };
 
 export function SubagentRow(props: {

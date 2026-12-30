@@ -1,5 +1,10 @@
-import { type ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import {
+  type ProviderDriverKind,
+  type ProviderInstanceId,
+  type ServerProviderLocalModelInfo,
+} from "@t3tools/contracts";
+import { formatLocalModelServingStateLabel } from "@t3tools/client-runtime/state/local-model-status";
+import { T, useGT, useMessages } from "gt-react";
 import { memo } from "react";
 import { CheckIcon, StarIcon } from "lucide-react";
 import { getDisplayModelName } from "./providerIconUtils";
@@ -32,11 +37,14 @@ export const ModelListRow = memo(function ModelListRow(props: {
   providerBadgeText?: string | undefined;
   showNewBadge?: boolean;
   unavailable?: boolean;
+  localModel?: ServerProviderLocalModelInfo | undefined;
   jumpLabel?: string | null;
   disabledReason?: string | null;
   onToggleFavorite: (instanceId: ProviderInstanceId, slug: string) => void;
 }) {
   const gt = useGT();
+  const messages = useMessages();
+  const localServingState = props.localModel?.servingState;
   const model = {
     slug: props.slug,
     name: props.name,
@@ -105,6 +113,27 @@ export const ModelListRow = memo(function ModelListRow(props: {
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
+        {localServingState !== undefined ? (
+          <span
+            className={cn(
+              "inline-flex shrink-0 items-center gap-1 text-2xs font-medium leading-none",
+              localServingState === "serving" && "text-success-foreground",
+              localServingState === "queued" && "text-warning-foreground",
+              localServingState === "inactive" && "text-muted-foreground",
+            )}
+          >
+            <span
+              aria-hidden="true"
+              className={cn(
+                "size-1.5 shrink-0 rounded-full",
+                localServingState === "serving" && "bg-success",
+                localServingState === "queued" && "bg-warning",
+                localServingState === "inactive" && "bg-muted-foreground/60",
+              )}
+            />
+            {formatLocalModelServingStateLabel(localServingState, messages)}
+          </span>
+        ) : null}
         <SharedTooltipTrigger
           render={
             <Button

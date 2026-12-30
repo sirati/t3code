@@ -34,16 +34,20 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  RunAttemptId,
   RunId,
   RuntimeRequestId,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
   type ServerProvider,
 } from "@t3tools/contracts";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -68,6 +72,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as DelegateLaunches from "../orchestration-v2/DelegateLaunches.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
@@ -89,6 +94,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
@@ -5477,6 +5483,292 @@ describe("OrchestratorMcpService thread stop", () => {
           assert.equal(childAfter.runs.find((run) => run.id === sent.runId)?.status, "cancelled");
           assert.isFalse(Orchestrator.threadHasUnfinishedWork(childAfter));
         }).pipe(Effect.provide(layerTest));
+      }),
+  );
+});
+
+it.layer(layerMcpSupportBase)("OrchestratorMcpService parked delegate quota holds", (it) => {
+  it.effect(
+    "surfaces starting delegates parked on a DelegateLaunches quota hold as usage_limited across taskStatus, readThread, and listThreads",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.adjust(Duration.seconds(10));
+        const startMs = yield* Clock.currentTimeMillis;
+        const startAt = DateTime.makeUnsafe(startMs);
+        const startIso = DateTime.formatIso(startAt);
+        const resetIso = DateTime.formatIso(DateTime.makeUnsafe(startMs + 60_000));
+
+        const projectId = ProjectId.make("project:parked-quota-mcp");
+        const parentThreadId = ThreadId.make("thread:parked-quota-parent");
+        const childThreadId = ThreadId.make("thread:parked-quota-child");
+        const taskId = NodeId.make("node:parked-quota-task");
+        const childRunId = RunId.make("run:parked-quota-child");
+        const childAttemptId = RunAttemptId.make("attempt:parked-quota-child");
+        const codexId = ProviderInstanceId.make("codex");
+
+        const proxiedCodex: ServerProvider = {
+          instanceId: codexId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: "0.90.0",
+          status: "ready",
+          auth: {
+            status: "authenticated",
+            type: "apiKey",
+            endpoint: "http://127.0.0.1:8317",
+          },
+          checkedAt: startIso,
+          models: [
+            { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
+          ],
+          slashCommands: [],
+          skills: [],
+          usageLimits: {
+            checkedAt: startIso,
+            unavailable: { reason: "unsupported" },
+            windows: [],
+          },
+        };
+
+        const childRun = makeRun({
+          id: childRunId,
+          threadId: childThreadId,
+          delegatedTaskId: taskId,
+          providerInstanceId: codexId,
+          modelSelection: { instanceId: codexId, model: "gpt-6.3-astra" },
+          activeAttemptId: childAttemptId,
+          status: "starting",
+          requestedAt: startAt,
+        });
+        const parentSubagent = makeSubagent({
+          id: taskId,
+          threadId: parentThreadId,
+          childThreadId,
+          providerInstanceId: codexId,
+          model: "gpt-6.3-astra",
+          status: "running",
+          updatedAt: startAt,
+        });
+        const parentProjection = makeThreadProjection(parentThreadId, {
+          thread: { projectId, title: "Parent thread" },
+          subagents: [parentSubagent],
+        });
+        const childShell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(childThreadId),
+          projectId,
+          title: "Parked child thread",
+          providerInstanceId: codexId,
+          modelSelection: { instanceId: codexId, model: "gpt-6.3-astra" },
+          lineage: {
+            parentThreadId,
+            rootThreadId: parentThreadId,
+            relationshipToParent: "subagent",
+          },
+          latestRunId: childRunId,
+          activeRunId: childRunId,
+          activityRunStatus: "starting",
+          status: "starting",
+          createdAt: startAt,
+          updatedAt: startAt,
+        };
+        const childProjection = makeThreadProjection(childThreadId, {
+          thread: {
+            projectId,
+            title: "Parked child thread",
+            providerInstanceId: codexId,
+            modelSelection: { instanceId: codexId, model: "gpt-6.3-astra" },
+            lineage: {
+              parentThreadId,
+              rootThreadId: parentThreadId,
+              relationshipToParent: "subagent",
+            },
+            activeProviderThreadId: null,
+            createdAt: startAt,
+            updatedAt: startAt,
+          },
+          runs: [childRun],
+        });
+
+        const parentScope: McpInvocationScope = {
+          environmentId: defaultEnvDescriptor.environmentId,
+          requestNamespace: "session:parked-quota-parent",
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+          client: undefined,
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: ProviderSessionId.make("session:parked-quota-parent"),
+            providerInstanceId: codexId,
+          },
+        };
+
+        const codexInstance = {
+          instanceId: codexId,
+          driverKind: proxiedCodex.driver,
+          continuationIdentity: {
+            driverKind: proxiedCodex.driver,
+            continuationKey: `codex:${codexId}`,
+          },
+          displayName: "Codex Proxied",
+          enabled: true,
+          snapshot: {
+            getSnapshot: Effect.succeed(proxiedCodex),
+            isAwaitingFirstCheck: Effect.succeed(false),
+          } as unknown as ProviderInstance["snapshot"],
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {} as ProviderInstance["textGeneration"],
+        } satisfies ProviderInstance;
+
+        const layerLaunches = Layer.fresh(DelegateLaunches.layer).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+                getInstance: (id) => Effect.succeed(id === codexId ? codexInstance : undefined),
+                listInstances: Effect.succeed([codexInstance]),
+                listUnavailable: Effect.succeed([]),
+                streamChanges: Stream.empty,
+                subscribeChanges: Effect.never,
+              }),
+              ProviderRegistryMock.layer([proxiedCodex]),
+            ),
+          ),
+        );
+        const layerService = layerOrchestratorMcp({
+          providers: [proxiedCodex],
+          wrapThreads: (real) => ({
+            ...real,
+            listProjectThreads: () => Effect.succeed([childShell]),
+            getShellSnapshot: () => Effect.succeed(makeShellSnapshot([childShell])),
+            getThreadShell: (id) =>
+              Effect.succeed(
+                id === childThreadId
+                  ? childShell
+                  : id === parentThreadId
+                    ? liveThreadShell(parentThreadId)
+                    : null,
+              ),
+            getThreadRecords: (id) =>
+              Effect.succeed((id === parentThreadId ? parentProjection : childProjection) as never),
+            getProjectThreadRecords: (input) =>
+              Effect.succeed(
+                (input.threadId === parentThreadId ? parentProjection : childProjection) as never,
+              ),
+            getRunCount: () => Effect.succeed(1),
+            getTimelinePage: () =>
+              Effect.succeed({
+                items: [],
+                totalItems: 0,
+                hasMore: false,
+                hasEarlier: false,
+              }),
+          }),
+          wrapProjects: (real) => ({
+            ...real,
+            getById: (id) =>
+              Effect.succeed(
+                id === projectId
+                  ? Option.some(makeProject({ id: projectId, workspaceRoot: "/tmp/parked-quota" }))
+                  : Option.none(),
+              ),
+          }),
+        }).pipe(Layer.provideMerge(layerLaunches));
+
+        yield* Effect.gen(function* () {
+          const launches = yield* DelegateLaunches.DelegateLaunches;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+          yield* launches.observe(
+            codexId,
+            {
+              id: TurnItemId.make("err:parked-quota"),
+              providerThreadId: ProviderThreadId.make("pt:parked-quota"),
+              startedAt: startAt,
+              status: "failed",
+              failure: {
+                class: "usage_limit",
+                code: "usageLimitExceeded",
+                message: "Usage limit exceeded",
+                retryable: false,
+                resetAt: resetIso,
+              },
+              updatedAt: startAt,
+            },
+            { timedRetries: new Map(), model: "gpt-6.3-astra" },
+          );
+
+          const parked = yield* Deferred.make<void>();
+          const acquired = yield* launches
+            .acquire(
+              codexId,
+              parentThreadId,
+              childAttemptId,
+              { capacity: 2, release: Deferred.succeed(parked, undefined) },
+              "gpt-6.3-astra",
+            )
+            .pipe(
+              Effect.flatMap((admission) => admission.valid),
+              Effect.scoped,
+              Effect.forkScoped,
+            );
+          yield* Deferred.await(parked);
+
+          const activeHold = yield* launches.activeQuotaHoldForAttempt(childAttemptId);
+          assert.isNotNull(activeHold);
+          assert.equal(activeHold?.resetAt, resetIso);
+          assert.equal(activeHold?.scope, "model");
+
+          const taskStatus = yield* service.taskStatus(parentScope, taskId);
+          assert.equal(taskStatus.status, "usage_limited");
+          assert.equal(taskStatus.workState, "usage_limited");
+          assert.equal(taskStatus.usageLimit?.resumeAt, resetIso);
+          assert.equal(taskStatus.usageLimit?.model, "gpt-6.3-astra");
+          assert.equal(taskStatus.usageLimit?.providerInstanceId, codexId);
+
+          const threadRead = yield* service.readThread(parentScope, { threadId: childThreadId });
+          assert.equal(threadRead.thread.status, "usage_limited");
+          assert.equal(threadRead.thread.usageLimit?.resumeAt, resetIso);
+          assert.equal(threadRead.recentRuns[0]?.status, "usage_limited");
+          assert.equal(threadRead.recentRuns[0]?.usageLimit?.resumeAt, resetIso);
+
+          const listedAll = yield* service.listThreads(parentScope, { projectId });
+          assert.equal(listedAll.threads[0]?.status, "usage_limited");
+          assert.equal(listedAll.threads[0]?.usageLimit?.resumeAt, resetIso);
+
+          const listedLimited = yield* service.listThreads(parentScope, {
+            projectId,
+            statuses: ["usage_limited"],
+          });
+          assert.deepEqual(
+            listedLimited.threads.map((item) => item.threadId),
+            [childThreadId],
+          );
+
+          const listedStarting = yield* service.listThreads(parentScope, {
+            projectId,
+            statuses: ["starting"],
+          });
+          assert.deepEqual(listedStarting.threads, []);
+
+          // Once the hold expires and the run acquires its slot, status reverts to starting with no usageLimit.
+          yield* TestClock.adjust(Duration.millis(60_001));
+          assert.isTrue(yield* Fiber.join(acquired));
+
+          const taskAfter = yield* service.taskStatus(parentScope, taskId);
+          assert.equal(taskAfter.status, "starting");
+          assert.equal(taskAfter.workState, "working");
+          assert.isUndefined(taskAfter.usageLimit);
+
+          const threadAfter = yield* service.readThread(parentScope, { threadId: childThreadId });
+          assert.equal(threadAfter.thread.status, "starting");
+          assert.isUndefined(threadAfter.thread.usageLimit);
+          assert.equal(threadAfter.recentRuns[0]?.status, "starting");
+          assert.isUndefined(threadAfter.recentRuns[0]?.usageLimit);
+
+          const listAfter = yield* service.listThreads(parentScope, { projectId });
+          assert.equal(listAfter.threads[0]?.status, "starting");
+          assert.isUndefined(listAfter.threads[0]?.usageLimit);
+        }).pipe(Effect.provide(layerService), Effect.scoped);
       }),
   );
 });

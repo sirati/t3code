@@ -14502,6 +14502,31 @@
       }
     ]
   ],
+  "9ce21c0298d47822": "Läuft",
+  "16056f9d47de41a4": "Eingereiht",
+  "6fe3b6c4b603de60": "Inaktiv",
+  "548243cd0183ed09": [
+    "Lokales Modell in der Warteschlange · Platz #",
+    [
+      "position"
+    ]
+  ],
+  "66aafa1ede5970b6": "Lokales Modell in der Warteschlange",
+  "60bfdfa3eb569138": "Dieses Modell steht derzeit in der Warteschlange. Solange es auf die Bereitstellung wartet, gibt es keinen Fortschritt.",
+  "903390f394b6e5d8": [
+    "Dieses Modell steht derzeit in der Warteschlange. Solange es auf die Bereitstellung wartet, gibt es keinen Fortschritt. ",
+    [
+      "reason"
+    ]
+  ],
+  "0a9773624efa035c": "Lokales Modell inaktiv",
+  "56f7f7ec9ca6abb4": "Wartet auf den Start des lokalen Modells. Bis es bereitgestellt wird, gibt es keinen Fortschritt.",
+  "863efd5915fa6148": [
+    "Wartet auf den Start des lokalen Modells. Bis es bereitgestellt wird, gibt es keinen Fortschritt. ",
+    [
+      "reason"
+    ]
+  ],
   "a338ec1b5745c745": [
     [
       "count"
@@ -14781,6 +14806,12 @@
     ],
     " arbeiten"
   ],
+  "0f2b6eaef80ed06f": [
+    [
+      "count"
+    ],
+    " limitiert"
+  ],
   "5cd31e4a180d5252": [
     [
       "count"
@@ -14805,6 +14836,21 @@
     ],
     " inaktiv"
   ],
+  "46119b67f9a0235a": [
+    "Wird ",
+    [
+      "time"
+    ],
+    " fortgesetzt"
+  ],
+  "9d9ae0f46ac61032": [
+    "Nutzungslimit · Wird ",
+    [
+      "time"
+    ],
+    " fortgesetzt"
+  ],
+  "7aaea3d4e704503f": "Nutzungslimit",
   "c9e7bc311a041f09": "Projekt",
   "d842d00ea0b81447": "Branch",
   "b92ed6e2a1ff7185": "Worktree",
@@ -23286,6 +23332,49 @@
   ],
   "f59949f88261d67a": "Klappt den Workflow ein",
   "b176915355b94aa1": "Öffnet die aktuelle Phase",
+  "fb810accb7015d16": [
+    "Phase ",
+    [
+      "title"
+    ],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "abgeschlossen",
+        "failed": "fehlgeschlagen",
+        "limited": "nutzungslimitiert",
+        "other": "eingereiht",
+        "stopped": "gestoppt",
+        "working": "läuft"
+      }
+    ],
+    ", ",
+    [
+      "count"
+    ],
+    " abgeschlossen"
+  ],
+  "46c26ef34789082c": [
+    "Phase ",
+    [
+      "title"
+    ],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "abgeschlossen",
+        "failed": "fehlgeschlagen",
+        "limited": "nutzungslimitiert",
+        "other": "eingereiht",
+        "stopped": "gestoppt",
+        "working": "läuft"
+      }
+    ]
+  ],
   "ad759f5617a56aad": "Sein Thread ist noch nicht verfügbar",
   "2a61b633ec5035a5": "Noch keine Agenten",
   "0ee67c40e79362f8": "Arbeitsordner fehlt",
@@ -26477,46 +26566,5 @@
     [
       "source"
     ]
-  ],
-  "214c1d6ba0c990d9": [
-    "Phase ",
-    [
-      "title"
-    ],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "abgeschlossen",
-        "failed": "fehlgeschlagen",
-        "other": "eingereiht",
-        "stopped": "gestoppt",
-        "working": "läuft"
-      }
-    ]
-  ],
-  "c61cc5c2f6e0f609": [
-    "Phase ",
-    [
-      "title"
-    ],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "abgeschlossen",
-        "failed": "fehlgeschlagen",
-        "other": "eingereiht",
-        "stopped": "gestoppt",
-        "working": "läuft"
-      }
-    ],
-    ", ",
-    [
-      "count"
-    ],
-    " abgeschlossen"
   ]
 }

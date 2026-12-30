@@ -7109,6 +7109,31 @@
       }
     ]
   ],
+  "9ce21c0298d47822": "Körs",
+  "16056f9d47de41a4": "I kö",
+  "6fe3b6c4b603de60": "Inaktiv",
+  "548243cd0183ed09": [
+    "Lokal modell i kö · Kö #",
+    [
+      "position"
+    ]
+  ],
+  "66aafa1ede5970b6": "Lokal modell i kö",
+  "60bfdfa3eb569138": "Den här modellen står i kö just nu. Inga framsteg görs medan den väntar på att börja betjäna.",
+  "903390f394b6e5d8": [
+    "Den här modellen står i kö just nu. Inga framsteg görs medan den väntar på att börja betjäna. ",
+    [
+      "reason"
+    ]
+  ],
+  "0a9773624efa035c": "Lokal modell inaktiv",
+  "56f7f7ec9ca6abb4": "Väntar på att den lokala modellen ska starta. Inga framsteg görs förrän den betjänar.",
+  "863efd5915fa6148": [
+    "Väntar på att den lokala modellen ska starta. Inga framsteg görs förrän den betjänar. ",
+    [
+      "reason"
+    ]
+  ],
   "a338ec1b5745c745": [
     [
       "count"
@@ -7392,6 +7417,12 @@
       "count"
     ],
     " arbetar"
+  ],
+  "0f2b6eaef80ed06f": [
+    [
+      "count"
+    ],
+    " begränsade"
   ],
   "5cd31e4a180d5252": [
     [
@@ -18942,6 +18973,7 @@
   "912e2ec7f0916961": "väntande",
   "ee09132fd00f7052": "körs",
   "c048b6296e3ff6f9": "väntar",
+  "16c2b02293510246": "användningsgräns",
   "3c2aefa4cde218b7": "slutförd",
   "bfec903268f98568": "misslyckad",
   "f89100d54ae622a7": "avbruten",
@@ -20231,6 +20263,13 @@
       "time"
     ]
   ],
+  "9d9ae0f46ac61032": [
+    "Användningsgräns · Återupptas ",
+    [
+      "time"
+    ]
+  ],
+  "7aaea3d4e704503f": "Användningsgräns",
   "d476966d0432c477": [
     "Återställdes ",
     [
@@ -20326,6 +20365,7 @@
   "61ec59d311a6d89f": "I kö",
   "faafe7a671300409": "Körs",
   "38d6f9a6c39ef905": "Väntar",
+  "5c1380c615f92154": "Användningsgräns",
   "e4e61dce3e545e64": "Inaktiv · kan återupptas",
   "3dd89098d00a2a94": "Slutförd",
   "af243337a4545a6c": "Misslyckad",

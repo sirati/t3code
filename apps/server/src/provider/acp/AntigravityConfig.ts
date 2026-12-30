@@ -71,6 +71,89 @@ export function legacyAntigravityFamily(listed: ReadonlyArray<string>, model: st
     .toSorted((left, right) => right.length - left.length)[0];
 }
 
+export const ANTIGRAVITY_THOUGHT_LEVELS = [
+  { id: "minimal", label: "Minimal" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "xhigh", label: "Extra High" },
+  { id: "max", label: "Max" },
+] as const;
+
+export type AntigravityThoughtLevelId = (typeof ANTIGRAVITY_THOUGHT_LEVELS)[number]["id"];
+
+const ANTIGRAVITY_THOUGHT_LEVEL_IDS = new Set<string>(
+  ANTIGRAVITY_THOUGHT_LEVELS.map((level) => level.id),
+);
+const ANTIGRAVITY_THOUGHT_LEVEL_PREFERENCE: ReadonlyArray<AntigravityThoughtLevelId> = [
+  "high",
+  "medium",
+  "xhigh",
+  "low",
+  "minimal",
+  "max",
+];
+// Literal Antigravity ACP model IDs that end in a level word rather than a thinking variant.
+const ANTIGRAVITY_LITERAL_MODEL_SLUGS = new Set<string>(["gpt-oss-120b-medium"]);
+const ANTIGRAVITY_INTERNAL_MODEL_PATTERN = /^(?:chat_|tab_|rev\d+-)/i;
+const ANTIGRAVITY_DISPLAY_NAME_LEVEL_SUFFIX =
+  /\s*\((?:minimal|extra[\s_-]*low|low|medium|high|xhigh|extra[\s_-]*high|extra|max)\)\s*$/i;
+
+export interface ParsedAntigravityModelVariant {
+  readonly canonicalSlug: string;
+  readonly thoughtLevel: AntigravityThoughtLevelId | undefined;
+}
+
+export function isInternalAntigravityCatalogModelId(modelId: string): boolean {
+  return ANTIGRAVITY_INTERNAL_MODEL_PATTERN.test(modelId.trim());
+}
+
+export function parseAntigravityThinkingVariant(
+  rawModelId: string,
+  options?: { readonly preserveExactSlugs?: ReadonlySet<string> | undefined },
+): ParsedAntigravityModelVariant {
+  const trimmed = rawModelId.trim();
+  if (
+    !trimmed ||
+    options?.preserveExactSlugs?.has(trimmed) === true ||
+    ANTIGRAVITY_LITERAL_MODEL_SLUGS.has(trimmed.toLowerCase())
+  ) {
+    return { canonicalSlug: trimmed, thoughtLevel: undefined };
+  }
+  const separator = trimmed.lastIndexOf("-");
+  if (separator <= 0 || separator >= trimmed.length - 1) {
+    return { canonicalSlug: trimmed, thoughtLevel: undefined };
+  }
+  const suffix = trimmed.slice(separator + 1).toLowerCase();
+  if (!ANTIGRAVITY_THOUGHT_LEVEL_IDS.has(suffix)) {
+    return { canonicalSlug: trimmed, thoughtLevel: undefined };
+  }
+  return {
+    canonicalSlug: trimmed.slice(0, separator),
+    thoughtLevel: suffix as AntigravityThoughtLevelId,
+  };
+}
+
+export function cleanAntigravityModelDisplayName(
+  displayName: string | undefined,
+  fallbackSlug: string,
+  strippedThoughtLevel: boolean,
+): string {
+  const trimmed = displayName?.trim() ?? "";
+  if (!trimmed) return fallbackSlug;
+  if (!strippedThoughtLevel) return trimmed;
+  return trimmed.replace(ANTIGRAVITY_DISPLAY_NAME_LEVEL_SUFFIX, "").trim() || trimmed;
+}
+
+export function defaultAntigravityThoughtLevel(
+  levels: ReadonlyArray<AntigravityThoughtLevelId>,
+): AntigravityThoughtLevelId | undefined {
+  for (const preferred of ANTIGRAVITY_THOUGHT_LEVEL_PREFERENCE) {
+    if (levels.includes(preferred)) return preferred;
+  }
+  return levels[0];
+}
+
 export const AntigravityProviderCapabilities = {
   ...AcpProviderCapabilities,
   sessions: {

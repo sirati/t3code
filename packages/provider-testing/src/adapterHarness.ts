@@ -193,6 +193,7 @@ export interface OpenHarnessOptions {
   readonly resumeFromSession?: ProviderAdapter.ProviderAdapterOpenSessionInput["resumeFromSession"];
   readonly initialNativeThreadId?: string;
   readonly initialProviderItemIdentityVersion?: 2;
+  readonly initialNativeMetadata?: ProviderAdapter.ProviderAdapterOpenSessionInput["initialNativeMetadata"];
 }
 
 export interface StartTurnOptions {
@@ -419,6 +420,9 @@ export const open = Effect.fn("AdapterHarness.open")(function* (
     ...(options.initialProviderItemIdentityVersion === undefined
       ? {}
       : { initialProviderItemIdentityVersion: options.initialProviderItemIdentityVersion }),
+    ...(options.initialNativeMetadata === undefined
+      ? {}
+      : { initialNativeMetadata: options.initialNativeMetadata }),
   });
 
   const recorded: Array<ProviderAdapter.ProviderAdapterEvent> = [];

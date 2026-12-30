@@ -14630,6 +14630,31 @@
       }
     ]
   ],
+  "9ce21c0298d47822": "Em serviço",
+  "16056f9d47de41a4": "Na fila",
+  "6fe3b6c4b603de60": "Inativo",
+  "548243cd0183ed09": [
+    "Modelo local na fila · Fila #",
+    [
+      "position"
+    ]
+  ],
+  "66aafa1ede5970b6": "Modelo local na fila",
+  "60bfdfa3eb569138": "Este modelo está na fila no momento. Nenhum progresso acontece enquanto ele aguarda para ser servido.",
+  "903390f394b6e5d8": [
+    "Este modelo está na fila no momento. Nenhum progresso acontece enquanto ele aguarda para ser servido. ",
+    [
+      "reason"
+    ]
+  ],
+  "0a9773624efa035c": "Modelo local inativo",
+  "56f7f7ec9ca6abb4": "Aguardando o modelo local iniciar. Nenhum progresso acontece até que ele seja servido.",
+  "863efd5915fa6148": [
+    "Aguardando o modelo local iniciar. Nenhum progresso acontece até que ele seja servido. ",
+    [
+      "reason"
+    ]
+  ],
   "a338ec1b5745c745": [
     [
       "count"
@@ -14909,6 +14934,12 @@
     ],
     " trabalhando"
   ],
+  "0f2b6eaef80ed06f": [
+    [
+      "count"
+    ],
+    " limitados"
+  ],
   "5cd31e4a180d5252": [
     [
       "count"
@@ -14933,6 +14964,19 @@
     ],
     " ociosos"
   ],
+  "46119b67f9a0235a": [
+    "Retoma ",
+    [
+      "time"
+    ]
+  ],
+  "9d9ae0f46ac61032": [
+    "Limite de uso · Retoma ",
+    [
+      "time"
+    ]
+  ],
+  "7aaea3d4e704503f": "Limite de uso",
   "c9e7bc311a041f09": "Projeto",
   "d842d00ea0b81447": "Branch",
   "b92ed6e2a1ff7185": "Worktree",
@@ -23371,6 +23415,49 @@
   ],
   "f59949f88261d67a": "Recolhe o workflow",
   "b176915355b94aa1": "Abre a fase atual",
+  "fb810accb7015d16": [
+    "Fase ",
+    [
+      "title"
+    ],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "concluída",
+        "failed": "com falha",
+        "limited": "com limite de uso",
+        "other": "na fila",
+        "stopped": "parada",
+        "working": "em andamento"
+      }
+    ],
+    ", ",
+    [
+      "count"
+    ],
+    " concluídas"
+  ],
+  "46c26ef34789082c": [
+    "Fase ",
+    [
+      "title"
+    ],
+    ", ",
+    [
+      "tone",
+      "select",
+      {
+        "completed": "concluída",
+        "failed": "com falha",
+        "limited": "com limite de uso",
+        "other": "na fila",
+        "stopped": "parada",
+        "working": "em andamento"
+      }
+    ]
+  ],
   "ad759f5617a56aad": "A thread dele ainda não está disponível",
   "2a61b633ec5035a5": "Nenhum agente ainda",
   "0ee67c40e79362f8": "Pasta de trabalho ausente",
@@ -26577,46 +26664,5 @@
     [
       "source"
     ]
-  ],
-  "214c1d6ba0c990d9": [
-    "Fase ",
-    [
-      "title"
-    ],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "concluída",
-        "failed": "com falha",
-        "other": "na fila",
-        "stopped": "parada",
-        "working": "em andamento"
-      }
-    ]
-  ],
-  "c61cc5c2f6e0f609": [
-    "Fase ",
-    [
-      "title"
-    ],
-    ", ",
-    [
-      "tone",
-      "select",
-      {
-        "completed": "concluída",
-        "failed": "com falha",
-        "other": "na fila",
-        "stopped": "parada",
-        "working": "em andamento"
-      }
-    ],
-    ", ",
-    [
-      "count"
-    ],
-    " concluídas"
   ]
 }

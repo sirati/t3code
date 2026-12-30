@@ -7024,6 +7024,31 @@
       }
     ]
   ],
+  "9ce21c0298d47822": "Läuft",
+  "16056f9d47de41a4": "Eingereiht",
+  "6fe3b6c4b603de60": "Inaktiv",
+  "548243cd0183ed09": [
+    "Lokales Modell in der Warteschlange · Platz #",
+    [
+      "position"
+    ]
+  ],
+  "66aafa1ede5970b6": "Lokales Modell in der Warteschlange",
+  "60bfdfa3eb569138": "Dieses Modell steht derzeit in der Warteschlange. Solange es auf die Bereitstellung wartet, gibt es keinen Fortschritt.",
+  "903390f394b6e5d8": [
+    "Dieses Modell steht derzeit in der Warteschlange. Solange es auf die Bereitstellung wartet, gibt es keinen Fortschritt. ",
+    [
+      "reason"
+    ]
+  ],
+  "0a9773624efa035c": "Lokales Modell inaktiv",
+  "56f7f7ec9ca6abb4": "Wartet auf den Start des lokalen Modells. Bis es bereitgestellt wird, gibt es keinen Fortschritt.",
+  "863efd5915fa6148": [
+    "Wartet auf den Start des lokalen Modells. Bis es bereitgestellt wird, gibt es keinen Fortschritt. ",
+    [
+      "reason"
+    ]
+  ],
   "a338ec1b5745c745": [
     [
       "count"
@@ -7303,6 +7328,12 @@
       "count"
     ],
     " arbeiten"
+  ],
+  "0f2b6eaef80ed06f": [
+    [
+      "count"
+    ],
+    " limitiert"
   ],
   "5cd31e4a180d5252": [
     [
@@ -18952,6 +18983,7 @@
   "912e2ec7f0916961": "ausstehend",
   "ee09132fd00f7052": "läuft",
   "c048b6296e3ff6f9": "wartet",
+  "16c2b02293510246": "nutzungslimitiert",
   "3c2aefa4cde218b7": "abgeschlossen",
   "bfec903268f98568": "fehlgeschlagen",
   "f89100d54ae622a7": "abgebrochen",
@@ -20281,6 +20313,14 @@
     ],
     " fortgesetzt"
   ],
+  "9d9ae0f46ac61032": [
+    "Nutzungslimit · Wird ",
+    [
+      "time"
+    ],
+    " fortgesetzt"
+  ],
+  "7aaea3d4e704503f": "Nutzungslimit",
   "d476966d0432c477": [
     "Wurde ",
     [
@@ -20378,6 +20418,7 @@
   "61ec59d311a6d89f": "Eingereiht",
   "faafe7a671300409": "Läuft",
   "38d6f9a6c39ef905": "Wartet",
+  "5c1380c615f92154": "Nutzungslimit",
   "e4e61dce3e545e64": "Inaktiv · fortsetzbar",
   "3dd89098d00a2a94": "Abgeschlossen",
   "af243337a4545a6c": "Fehlgeschlagen",

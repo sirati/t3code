@@ -7110,6 +7110,31 @@
       }
     ]
   ],
+  "9ce21c0298d47822": "Em serviço",
+  "16056f9d47de41a4": "Na fila",
+  "6fe3b6c4b603de60": "Inativo",
+  "548243cd0183ed09": [
+    "Modelo local na fila · Fila #",
+    [
+      "position"
+    ]
+  ],
+  "66aafa1ede5970b6": "Modelo local na fila",
+  "60bfdfa3eb569138": "Este modelo está na fila no momento. Nenhum progresso acontece enquanto ele aguarda para ser servido.",
+  "903390f394b6e5d8": [
+    "Este modelo está na fila no momento. Nenhum progresso acontece enquanto ele aguarda para ser servido. ",
+    [
+      "reason"
+    ]
+  ],
+  "0a9773624efa035c": "Modelo local inativo",
+  "56f7f7ec9ca6abb4": "Aguardando o modelo local iniciar. Nenhum progresso acontece até que ele seja servido.",
+  "863efd5915fa6148": [
+    "Aguardando o modelo local iniciar. Nenhum progresso acontece até que ele seja servido. ",
+    [
+      "reason"
+    ]
+  ],
   "a338ec1b5745c745": [
     [
       "count"
@@ -7389,6 +7414,12 @@
       "count"
     ],
     " trabalhando"
+  ],
+  "0f2b6eaef80ed06f": [
+    [
+      "count"
+    ],
+    " limitados"
   ],
   "5cd31e4a180d5252": [
     [
@@ -18948,6 +18979,7 @@
   "912e2ec7f0916961": "pendente",
   "ee09132fd00f7052": "em execução",
   "c048b6296e3ff6f9": "aguardando",
+  "16c2b02293510246": "limite de uso",
   "3c2aefa4cde218b7": "concluído",
   "bfec903268f98568": "com falha",
   "f89100d54ae622a7": "cancelado",
@@ -20235,6 +20267,13 @@
       "time"
     ]
   ],
+  "9d9ae0f46ac61032": [
+    "Limite de uso · Retoma ",
+    [
+      "time"
+    ]
+  ],
+  "7aaea3d4e704503f": "Limite de uso",
   "d476966d0432c477": [
     "Renovado ",
     [
@@ -20330,6 +20369,7 @@
   "61ec59d311a6d89f": "Na fila",
   "faafe7a671300409": "Executando",
   "38d6f9a6c39ef905": "Aguardando",
+  "5c1380c615f92154": "Limite de uso",
   "e4e61dce3e545e64": "Ocioso · pode ser retomado",
   "3dd89098d00a2a94": "Concluído",
   "af243337a4545a6c": "Com falha",

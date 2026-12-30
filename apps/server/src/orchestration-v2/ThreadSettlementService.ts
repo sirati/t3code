@@ -60,6 +60,7 @@ import {
   latestRootProviderFailure,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { hasNewerNonCancelledRun, isQualifyingProviderErrorFailure } from "./providerErrorRetry.ts";
+import { limitRecoveryCommand, recoveryMatchesLatestRun } from "./usageLimitRecovery.ts";
 
 type SettlementPullRequest = Pick<ThreadPullRequestSnapshot, "state" | "closedAt" | "mergedAt">;
 
@@ -441,40 +442,77 @@ export const make = Effect.gen(function* () {
         if (settlesWithoutTimer(thread)) {
           if (isSnoozed(thread, nowMs)) return null;
           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
-          if (
-            isDelegatedAppThread(thread) &&
-            thread.status === "failed" &&
-            thread.latestRunId !== null
-          ) {
-            const records = yield* projections
-              .getThreadRecords(thread.id, ["runs", "turnItems"], {
-                turnItemTypes: ["error"],
-                turnItemRunId: thread.latestRunId,
-              })
-              .pipe(Effect.orElseSucceed(() => null));
-            if (records !== null) {
-              const latest = latestExecutedRun(records.runs);
-              const latestFailure = latestRootProviderFailure(latest, records.turnItems);
-              const armedProviderError =
-                records.thread.limitRecovery?.source === "provider_error" &&
-                records.thread.limitRecovery.autoResume &&
-                records.thread.limitRecovery.runId === thread.latestRunId;
-              const pendingProviderErrorArm =
-                latest?.status === "failed" &&
-                latest.id === thread.latestRunId &&
-                latest.providerErrorRetryOfRunId === undefined &&
-                records.thread.providerInstanceId === latest.providerInstanceId &&
-                !hasNewerNonCancelledRun(records.runs, latest) &&
-                isQualifyingProviderErrorFailure(latestFailure) &&
-                !(
-                  records.thread.limitRecovery?.runId === latest.id &&
-                  !records.thread.limitRecovery.autoResume
-                ) &&
-                !(yield* projections
-                  .hasRunInterruptRequest(thread.id, latest.id)
-                  .pipe(Effect.orElseSucceed(() => true)));
-              if (armedProviderError || pendingProviderErrorArm) {
+          if (isDelegatedAppThread(thread) && thread.status === "failed") {
+            const proxySourcesConfigured = Object.values(settings.usageLimitSources).some(
+              (source) =>
+                source.kind === "cliproxy" &&
+                source.enabled &&
+                (typeof source.managementKey === "string"
+                  ? source.managementKey.trim() !== ""
+                  : Boolean(source.managementKey)),
+            );
+            const decisionNow = yield* DateTime.now;
+            const [recovery] = yield* projections.getLimitRecoveryCandidates({
+              threadId: thread.id,
+              now: decisionNow,
+              autoResume: settings.autoResumeLimitedThreads,
+              snooze: settings.snoozeLimitedThreads,
+              includePendingResumes: true,
+              proxySourcesConfigured,
+            });
+            if (recovery !== undefined) {
+              const armed =
+                recovery.limitRecovery?.autoResume === true && recoveryMatchesLatestRun(recovery);
+              const arm = limitRecoveryCommand(
+                recovery,
+                settings.autoResumeLimitedThreads,
+                DateTime.toEpochMillis(decisionNow),
+                settings.snoozeLimitedThreads,
+              );
+              const proxyPendingArm =
+                proxySourcesConfigured &&
+                settings.autoResumeLimitedThreads &&
+                recovery.usageLimitResetAt == null &&
+                recovery.proxyRecoveryId == null &&
+                recovery.limitRecovery?.runId !== recovery.latestRunId;
+              if (
+                armed ||
+                proxyPendingArm ||
+                (arm?.type === "thread.metadata.update" && arm.limitRecovery?.autoResume === true)
+              ) {
                 return null;
+              }
+            } else if (thread.latestRunId !== null) {
+              const records = yield* projections
+                .getThreadRecords(thread.id, ["runs", "turnItems"], {
+                  turnItemTypes: ["error"],
+                  turnItemRunId: thread.latestRunId,
+                })
+                .pipe(Effect.orElseSucceed(() => null));
+              if (records !== null) {
+                const latest = latestExecutedRun(records.runs);
+                const latestFailure = latestRootProviderFailure(latest, records.turnItems);
+                const armedProviderError =
+                  records.thread.limitRecovery?.source === "provider_error" &&
+                  records.thread.limitRecovery.autoResume &&
+                  records.thread.limitRecovery.runId === thread.latestRunId;
+                const pendingProviderErrorArm =
+                  latest?.status === "failed" &&
+                  latest.id === thread.latestRunId &&
+                  latest.providerErrorRetryOfRunId === undefined &&
+                  records.thread.providerInstanceId === latest.providerInstanceId &&
+                  !hasNewerNonCancelledRun(records.runs, latest) &&
+                  isQualifyingProviderErrorFailure(latestFailure) &&
+                  !(
+                    records.thread.limitRecovery?.runId === latest.id &&
+                    !records.thread.limitRecovery.autoResume
+                  ) &&
+                  !(yield* projections
+                    .hasRunInterruptRequest(thread.id, latest.id)
+                    .pipe(Effect.orElseSucceed(() => true)));
+                if (armedProviderError || pendingProviderErrorArm) {
+                  return null;
+                }
               }
             }
           }

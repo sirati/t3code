@@ -10577,6 +10577,31 @@
       }
     ]
   ],
+  "9ce21c0298d47822": "Działa",
+  "16056f9d47de41a4": "W kolejce",
+  "6fe3b6c4b603de60": "Nieaktywny",
+  "548243cd0183ed09": [
+    "Lokalny model w kolejce · Kolejka #",
+    [
+      "position"
+    ]
+  ],
+  "66aafa1ede5970b6": "Lokalny model w kolejce",
+  "60bfdfa3eb569138": "Ten model jest obecnie w kolejce. Nie ma postępu, dopóki oczekuje na udostępnienie.",
+  "903390f394b6e5d8": [
+    "Ten model jest obecnie w kolejce. Nie ma postępu, dopóki oczekuje na udostępnienie. ",
+    [
+      "reason"
+    ]
+  ],
+  "0a9773624efa035c": "Lokalny model nieaktywny",
+  "56f7f7ec9ca6abb4": "Oczekiwanie na uruchomienie lokalnego modelu. Nie ma postępu, dopóki nie zostanie udostępniony.",
+  "863efd5915fa6148": [
+    "Oczekiwanie na uruchomienie lokalnego modelu. Nie ma postępu, dopóki nie zostanie udostępniony. ",
+    [
+      "reason"
+    ]
+  ],
   "a338ec1b5745c745": [
     [
       "count"
@@ -10932,6 +10957,12 @@
       "count"
     ],
     " pracuje"
+  ],
+  "0f2b6eaef80ed06f": [
+    [
+      "count"
+    ],
+    " z limitem"
   ],
   "5cd31e4a180d5252": [
     [
@@ -23843,6 +23874,7 @@
   "912e2ec7f0916961": "w kolejce",
   "ee09132fd00f7052": "w toku",
   "c048b6296e3ff6f9": "oczekujące",
+  "16c2b02293510246": "limit użycia",
   "3c2aefa4cde218b7": "ukończone",
   "bfec903268f98568": "zakończone niepowodzeniem",
   "f89100d54ae622a7": "anulowane",
@@ -25203,6 +25235,13 @@
       "time"
     ]
   ],
+  "9d9ae0f46ac61032": [
+    "Limit użycia · Wznawia się ",
+    [
+      "time"
+    ]
+  ],
+  "7aaea3d4e704503f": "Limit użycia",
   "d476966d0432c477": [
     "Reset ",
     [
@@ -25298,6 +25337,7 @@
   "61ec59d311a6d89f": "W kolejce",
   "faafe7a671300409": "W toku",
   "38d6f9a6c39ef905": "Oczekiwanie",
+  "5c1380c615f92154": "Limit użycia",
   "e4e61dce3e545e64": "Bezczynne · do wznowienia",
   "3dd89098d00a2a94": "Ukończone",
   "af243337a4545a6c": "Niepowodzenie",

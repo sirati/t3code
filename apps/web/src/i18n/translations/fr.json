@@ -7014,6 +7014,31 @@
       }
     ]
   ],
+  "9ce21c0298d47822": "En service",
+  "16056f9d47de41a4": "En file d’attente",
+  "6fe3b6c4b603de60": "Inactif",
+  "548243cd0183ed09": [
+    "Modèle local en file d’attente · File #",
+    [
+      "position"
+    ]
+  ],
+  "66aafa1ede5970b6": "Modèle local en file d’attente",
+  "60bfdfa3eb569138": "Ce modèle est actuellement en file d’attente. Aucune progression n’a lieu tant qu’il attend d’être servi.",
+  "903390f394b6e5d8": [
+    "Ce modèle est actuellement en file d’attente. Aucune progression n’a lieu tant qu’il attend d’être servi. ",
+    [
+      "reason"
+    ]
+  ],
+  "0a9773624efa035c": "Modèle local inactif",
+  "56f7f7ec9ca6abb4": "En attente du démarrage du modèle local. Aucune progression n’a lieu tant qu’il n’est pas servi.",
+  "863efd5915fa6148": [
+    "En attente du démarrage du modèle local. Aucune progression n’a lieu tant qu’il n’est pas servi. ",
+    [
+      "reason"
+    ]
+  ],
   "a338ec1b5745c745": [
     [
       "count"
@@ -7293,6 +7318,12 @@
       "count"
     ],
     " en cours"
+  ],
+  "0f2b6eaef80ed06f": [
+    [
+      "count"
+    ],
+    " limités"
   ],
   "5cd31e4a180d5252": [
     [
@@ -18813,6 +18844,7 @@
   "912e2ec7f0916961": "en attente",
   "ee09132fd00f7052": "en cours",
   "c048b6296e3ff6f9": "en attente",
+  "16c2b02293510246": "limite d’utilisation",
   "3c2aefa4cde218b7": "terminé",
   "bfec903268f98568": "en échec",
   "f89100d54ae622a7": "annulé",
@@ -20102,6 +20134,13 @@
       "time"
     ]
   ],
+  "9d9ae0f46ac61032": [
+    "Limite d’utilisation · Reprise ",
+    [
+      "time"
+    ]
+  ],
+  "7aaea3d4e704503f": "Limite d’utilisation",
   "d476966d0432c477": [
     "Réinitialisé ",
     [
@@ -20197,6 +20236,7 @@
   "61ec59d311a6d89f": "En file d’attente",
   "faafe7a671300409": "En cours",
   "38d6f9a6c39ef905": "En attente",
+  "5c1380c615f92154": "Limite d’utilisation",
   "e4e61dce3e545e64": "Inactif · peut reprendre",
   "3dd89098d00a2a94": "Terminé",
   "af243337a4545a6c": "Échec",

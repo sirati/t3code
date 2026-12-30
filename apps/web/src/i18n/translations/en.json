@@ -7105,6 +7105,31 @@
       }
     ]
   ],
+  "9ce21c0298d47822": "Serving",
+  "16056f9d47de41a4": "Queued",
+  "6fe3b6c4b603de60": "Inactive",
+  "548243cd0183ed09": [
+    "Local model queued · Queue #",
+    [
+      "position"
+    ]
+  ],
+  "66aafa1ede5970b6": "Local model queued",
+  "60bfdfa3eb569138": "This model is currently queued. No progress is happening while it waits to be served.",
+  "903390f394b6e5d8": [
+    "This model is currently queued. No progress is happening while it waits to be served. ",
+    [
+      "reason"
+    ]
+  ],
+  "0a9773624efa035c": "Local model inactive",
+  "56f7f7ec9ca6abb4": "Waiting for local model to start. No progress is happening until it is served.",
+  "863efd5915fa6148": [
+    "Waiting for local model to start. No progress is happening until it is served. ",
+    [
+      "reason"
+    ]
+  ],
   "a338ec1b5745c745": [
     [
       "count"
@@ -7388,6 +7413,12 @@
       "count"
     ],
     " working"
+  ],
+  "0f2b6eaef80ed06f": [
+    [
+      "count"
+    ],
+    " limited"
   ],
   "5cd31e4a180d5252": [
     [
@@ -18962,6 +18993,7 @@
   "912e2ec7f0916961": "pending",
   "ee09132fd00f7052": "running",
   "c048b6296e3ff6f9": "waiting",
+  "16c2b02293510246": "usage limited",
   "3c2aefa4cde218b7": "completed",
   "bfec903268f98568": "failed",
   "f89100d54ae622a7": "cancelled",
@@ -20255,6 +20287,13 @@
       "time"
     ]
   ],
+  "9d9ae0f46ac61032": [
+    "Usage limited · Resumes ",
+    [
+      "time"
+    ]
+  ],
+  "7aaea3d4e704503f": "Usage limited",
   "d476966d0432c477": [
     "Reset ",
     [
@@ -20350,6 +20389,7 @@
   "61ec59d311a6d89f": "Queued",
   "faafe7a671300409": "Running",
   "38d6f9a6c39ef905": "Waiting",
+  "5c1380c615f92154": "Usage limited",
   "e4e61dce3e545e64": "Idle · resumable",
   "3dd89098d00a2a94": "Completed",
   "af243337a4545a6c": "Failed",

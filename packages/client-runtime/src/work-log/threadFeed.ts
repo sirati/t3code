@@ -604,6 +604,7 @@ function itemLifecycleStatus(item: OrchestrationV2TurnItem): WorkLogToolLifecycl
     case "waiting":
       return "inProgress";
     case "idle":
+    case "usage_limited":
       return "idle";
     case "completed":
       return "completed";

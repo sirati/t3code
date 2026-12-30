@@ -72,12 +72,29 @@ import {
   antigravityAuthConfigIssue,
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
+  antigravityRelayTargetFromEnv,
   buildAntigravityAcpSpawnInput,
+  buildAntigravityGatewayUrl,
+  CliproxyAccountPinStore,
+  discoverAntigravityRelayTargetFromProfileLogs,
   isAntigravitySignInRequiredError,
+  isDirectGoogleAntigravityEnv,
   prepareAntigravityProfile,
+  probeAntigravityRelayStatusAccount,
   resolveAntigravityInstanceDirectories,
+  sanitizeAntigravityRelayPinAccount,
   type AntigravityAuthConfig,
+  type AntigravityLocalGatewayConfig,
 } from "../antigravityAuthSupport.ts";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import {
+  CliproxyProviderModelsFetch,
+  CliproxyProviderModelsLookup,
+  fetchCliproxyProviderModelsFromSettings,
+  makeCliproxyAffinityLookup,
+  mergeLocalModelsIntoProviderModels,
+} from "../../usage/cliproxyApi.ts";
+import * as CliproxyLocalModels from "../../usage/CliproxyLocalModels.ts";
 import type { AntigravityAcpRuntimeInput } from "../acp/AntigravityAcpSupport.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
@@ -87,14 +104,22 @@ import {
 } from "../acp/AntigravitySessionFiles.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import type { AntigravityAdapterRuntimeInput } from "../../orchestration-v2/Adapters/AntigravityAdapter.ts";
+import {
+  antigravityLocalGatewayModeKey,
+  isAntigravityLocalGatewayModeKey,
+  resolveAntigravityLocalGatewayFromLaunch,
+  type AntigravityAdapterRuntimeInput,
+} from "../../orchestration-v2/Adapters/AntigravityAdapter.ts";
 import { ProviderDriverError } from "../Errors.ts";
-import { DevShellEnvironment, mergeDevShellEnvironment } from "../DevShellEnvironment.ts";
 import { makeAcpKeeperSpawner, unscopedAgentScope } from "../acpKeeper.ts";
 import { SessionKeeper } from "../SessionKeeper.ts";
+import { DevShellEnvironment, mergeDevShellEnvironment } from "../DevShellEnvironment.ts";
 import {
   AntigravityProbeIncompatibility,
+  extractAntigravityThinkingConfigFromModel,
   makeAntigravityProvider,
+  type AntigravityCliproxyCatalogResult,
+  type AntigravityThinkingLevels,
 } from "../AntigravityProvider.ts";
 import { makeAntigravityUsageProbe } from "../antigravityUsageLimits.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -422,11 +447,23 @@ export const AntigravityDriver: ProviderDriver<
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
     const currentCatalog = modelCatalog.current(DRIVER);
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-    const hostEnvironment = yield* HostProcess.Environment;
-    const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
     // With the session keeper on, agents outlive a server restart while they work.
     const sessionKeeper = Option.getOrUndefined(yield* Effect.serviceOption(SessionKeeper));
     const keeperPath = sessionKeeper?.keeperPath;
+    const hostEnvironment = yield* HostProcess.Environment;
+    const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
+    const secretResolver = Option.getOrUndefined(
+      yield* Effect.serviceOption(SecretResolver.SecretResolver),
+    );
+    const cliproxyAffinity = yield* makeCliproxyAffinityLookup({
+      getSettings: host.settings.get.pipe(Effect.orElseSucceed(() => undefined)),
+      secretResolver,
+    });
+    const cliproxyLocalModels = Option.getOrUndefined(
+      yield* Effect.serviceOption(CliproxyLocalModels.CliproxyLocalModels),
+    );
+    const capturedCliproxyModelsLookup = yield* CliproxyProviderModelsLookup;
+    const capturedCliproxyModelsFetch = yield* CliproxyProviderModelsFetch;
     const settings = { ...config, enabled } satisfies AntigravitySettings;
     const auth: AntigravityAuthConfig = {
       authMethod: settings.authMethod,
@@ -488,6 +525,17 @@ export const AntigravityDriver: ProviderDriver<
       cachedStatus.driver === DRIVER &&
       cachedStatus.auth.type === auth.authMethod
         ? { version: cachedStatus.version, slashCommands: cachedStatus.slashCommands }
+        : undefined;
+    const rememberedThinkingLevels: AntigravityThinkingLevels | undefined =
+      cachedStatus?.instanceId === instanceId &&
+      cachedStatus.driver === DRIVER &&
+      cachedStatus.auth.type === auth.authMethod
+        ? new Map(
+            cachedStatus.models.flatMap((model) => {
+              const thinking = extractAntigravityThinkingConfigFromModel(model);
+              return thinking === undefined ? [] : ([[model.slug, thinking]] as const);
+            }),
+          )
         : undefined;
     for (const directory of [
       directories.runtimeTemp,
@@ -587,16 +635,30 @@ export const AntigravityDriver: ProviderDriver<
         managedRuntimeState,
         installation.latestVersion,
         updateChecksEnabled,
+        draft.installed && settings.enabled && cliproxyLocalModels !== undefined
+          ? cliproxyLocalModels.getModelsForHarness("antigravity")
+          : Effect.succeed([]),
       ]).pipe(
-        Effect.map(([catalog, state, manifestLatestVersion, checksEnabled]) => {
+        Effect.map(([catalog, state, manifestLatestVersion, checksEnabled, localModels]) => {
           const listed = draft.models.map((model) => model.slug);
-          const snapshot = stampIdentity(
+          const stamped = stampIdentity(
             // The manifest default can be a runtime 1.3 ID; it marks the listed model it belongs to.
             ModelCatalog.applyModelCatalog(draft, catalog, {
               family: (slug) =>
                 listed.includes(slug) ? slug : (legacyAntigravityFamily(listed, slug) ?? slug),
             }),
           );
+          const snapshot =
+            draft.installed && settings.enabled
+              ? {
+                  ...stamped,
+                  models: mergeLocalModelsIntoProviderModels(
+                    "antigravity",
+                    stamped.models,
+                    localModels,
+                  ),
+                }
+              : stamped;
           // A discarded failed check keeps the ready draft, so keep the observation that produced
           // it; an accepted missing-runtime result marks the draft not installed.
           const observation = draft.installed ? activeObservation : undefined;
@@ -636,6 +698,11 @@ export const AntigravityDriver: ProviderDriver<
       readonly cwd: string;
       readonly baseEnv: NodeJS.ProcessEnv;
       readonly profileMcpLogFile?: string | undefined;
+      readonly targetModel?: string | undefined;
+      readonly pinAccount?: string | undefined;
+      readonly relayInstance?: string | undefined;
+      readonly localGateway?: AntigravityLocalGatewayConfig | undefined;
+      readonly isLocalGateway?: boolean | undefined;
       readonly includeDevShell?: boolean | undefined;
     }): Effect.fn.Return<
       {
@@ -646,7 +713,8 @@ export const AntigravityDriver: ProviderDriver<
       AcpErrors.AcpError | ProviderSetupError,
       Scope.Scope
     > {
-      if (authConfigIssue !== null) {
+      const localGatewayMode = input.localGateway !== undefined || input.isLocalGateway === true;
+      if (!localGatewayMode && authConfigIssue !== null) {
         return yield* new ProviderSetupError({
           instanceId,
           operation: "configure",
@@ -723,6 +791,15 @@ export const AntigravityDriver: ProviderDriver<
           baseEnv: { ...spawnBaseEnv, ...AGENT_SHELL_HISTORY_ENVIRONMENT },
           auth,
           logFile,
+          ...(localGatewayMode
+            ? input.localGateway === undefined
+              ? {}
+              : { localGateway: input.localGateway }
+            : {
+                targetModel: input.targetModel,
+                pinAccount: input.pinAccount,
+                relayInstance: input.relayInstance,
+              }),
         }),
       };
     });
@@ -791,6 +868,12 @@ export const AntigravityDriver: ProviderDriver<
         processEnvironment: threadEnvironment,
         profileMcpLogFile,
         session,
+        targetModel,
+        pinAccount,
+        relayInstance,
+        initialModelSelection,
+        localGateway: explicitLocalGateway,
+        isLocalGateway: explicitIsLocalGateway,
         ...runtimeInput
       } = input;
       if (devShells !== undefined) {
@@ -800,10 +883,48 @@ export const AntigravityDriver: ProviderDriver<
         threadEnvironment === undefined
           ? processEnvironment
           : { ...processEnvironment, ...threadEnvironment };
+      const requestedModel = targetModel ?? initialModelSelection?.model;
+      let resolvedLocalGateway = explicitLocalGateway;
+      if (
+        resolvedLocalGateway === undefined &&
+        explicitIsLocalGateway !== true &&
+        requestedModel !== undefined &&
+        cliproxyLocalModels !== undefined
+      ) {
+        const localLaunch = yield* cliproxyLocalModels.resolveLaunchSpec(
+          "antigravity",
+          requestedModel,
+        );
+        if (localLaunch !== undefined) {
+          const resolved = yield* resolveAntigravityLocalGatewayFromLaunch({
+            instanceId,
+            resolved: localLaunch,
+            env: threadBaseEnv,
+          });
+          resolvedLocalGateway = { gatewayUrl: resolved.gatewayUrl, apiKey: resolved.apiKey };
+        }
+      }
+      const localGatewayMode =
+        resolvedLocalGateway !== undefined || explicitIsLocalGateway === true;
+      const scopedThreadId = yield* AgentScopeThreadId;
+      let resolvedPinAccount: string | undefined;
+      let resolvedRelayInstance: string | undefined;
+      if (!localGatewayMode) {
+        const pinStore = yield* CliproxyAccountPinStore;
+        resolvedPinAccount =
+          pinAccount ??
+          (scopedThreadId === undefined ? undefined : pinStore.getPinnedAccount(scopedThreadId));
+        resolvedRelayInstance = relayInstance ?? (yield* random.uuidV4());
+      }
       const { executable, spawn, profileMcpNames } = yield* prepareSpawn({
         cwd: runtimeInput.cwd,
         baseEnv: threadBaseEnv,
         profileMcpLogFile,
+        targetModel: localGatewayMode ? undefined : requestedModel,
+        pinAccount: resolvedPinAccount,
+        relayInstance: resolvedRelayInstance,
+        localGateway: resolvedLocalGateway,
+        isLocalGateway: localGatewayMode,
         includeDevShell: true,
       });
       const agentScope = yield* AgentScope;
@@ -815,7 +936,7 @@ export const AntigravityDriver: ProviderDriver<
               keeper: sessionKeeper,
               keeperPath,
               agentScope,
-              threadId: yield* AgentScopeThreadId,
+              threadId: scopedThreadId,
               providerSessionId: session.providerSessionId,
               driver: DRIVER,
               activity: session.activity,
@@ -825,6 +946,7 @@ export const AntigravityDriver: ProviderDriver<
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
         authMethod: auth.authMethod,
+        ...(localGatewayMode ? { localGateway: true } : {}),
         childProcessSpawner: kept ?? spawner,
         spawn,
         profileMcpNames,
@@ -873,6 +995,7 @@ export const AntigravityDriver: ProviderDriver<
         start: () =>
           startCompatible().pipe(
             Effect.tapError((cause): Effect.Effect<void> =>
+              !localGatewayMode &&
               runtimeInput.onAuthorizationUrl === undefined &&
               isAntigravitySignInRequiredError(cause)
                 ? provider.onAuthRequired
@@ -1170,6 +1293,61 @@ export const AntigravityDriver: ProviderDriver<
       };
     });
 
+    const fetchCliproxyModels = Effect.fn("AntigravityDriver.fetchCliproxyModels")(function* () {
+      if (
+        auth.authMethod !== "oauth-personal" ||
+        isDirectGoogleAntigravityEnv(processEnvironment)
+      ) {
+        return { active: false, catalog: null } satisfies AntigravityCliproxyCatalogResult;
+      }
+      const currentModelsLookup =
+        (yield* CliproxyProviderModelsLookup) ?? capturedCliproxyModelsLookup;
+      const currentModelsFetch = yield* CliproxyProviderModelsFetch;
+      const fetchFn =
+        currentModelsFetch === globalThis.fetch ? capturedCliproxyModelsFetch : currentModelsFetch;
+      const relayTarget =
+        antigravityRelayTargetFromEnv(processEnvironment) ??
+        (yield* discoverAntigravityRelayTargetFromProfileLogs({
+          acpDir: path.join(profileDirectory, "antigravity-acp"),
+          allowLatestLogFallback: true,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        ));
+      const serverSettings = yield* host.settings.get.pipe(Effect.orElseSucceed(() => undefined));
+      const hasEnabledCliproxySource = Object.values(serverSettings?.usageLimitSources ?? {}).some(
+        (source) => source.enabled && source.kind === "cliproxy",
+      );
+      if (currentModelsLookup === undefined && !hasEnabledCliproxySource) {
+        return { active: false, catalog: null } satisfies AntigravityCliproxyCatalogResult;
+      }
+      const catalog = yield* fetchCliproxyProviderModelsFromSettings({
+        getSettings: Effect.succeed(serverSettings),
+        secretResolver,
+        provider: "antigravity",
+        ...(relayTarget === undefined ? {} : { endpointUrl: relayTarget.origin }),
+        fetchFn,
+      }).pipe(Effect.provideService(CliproxyProviderModelsLookup, currentModelsLookup));
+      if (catalog !== null && catalog.models.length > 0) {
+        return { active: true, catalog } satisfies AntigravityCliproxyCatalogResult;
+      }
+      if (relayTarget !== undefined) {
+        return {
+          active: true,
+          catalog: null,
+          transientFailure: true,
+        } satisfies AntigravityCliproxyCatalogResult;
+      }
+      if (catalog !== null && catalog.credentialsEnabled === 0) {
+        return { active: false, catalog: null } satisfies AntigravityCliproxyCatalogResult;
+      }
+      return {
+        active: false,
+        catalog: null,
+        transientFailure: true,
+      } satisfies AntigravityCliproxyCatalogResult;
+    });
+
     const usage = yield* makeAntigravityUsageProbe({
       profileDirectory,
       authMethod: auth.authMethod,
@@ -1187,14 +1365,17 @@ export const AntigravityDriver: ProviderDriver<
       canInstall: installation.supported && settings.binaryPath.trim() === "",
       snapshotInputChanges: Stream.merge(
         Stream.merge(
-          installation.changes.pipe(
-            Stream.changesWith(
-              (previous, next) =>
-                previous.version === next.version &&
-                previous.installedVersion === next.installedVersion,
+          Stream.merge(
+            installation.changes.pipe(
+              Stream.changesWith(
+                (previous, next) =>
+                  previous.version === next.version &&
+                  previous.installedVersion === next.installedVersion,
+              ),
             ),
+            installation.latestVersionChanges.pipe(Stream.changes),
           ),
-          installation.latestVersionChanges.pipe(Stream.changes),
+          cliproxyLocalModels?.streamChanges ?? Stream.empty,
         ),
         host.settings.changes.pipe(
           Stream.map((current) => current.enableProviderUpdateChecks),
@@ -1231,6 +1412,10 @@ export const AntigravityDriver: ProviderDriver<
           Effect.catch(() => Effect.logWarning("Could not save Antigravity permission modes.")),
         ),
       ...(rememberedMetadata ? { rememberedMetadata } : {}),
+      ...(rememberedThinkingLevels && rememberedThinkingLevels.size > 0
+        ? { rememberedThinkingLevels }
+        : {}),
+      fetchCliproxyModels: fetchCliproxyModels(),
       supportsTextGeneration: isAntigravityTextGenerationAvailable(profileDirectory).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -1275,7 +1460,32 @@ export const AntigravityDriver: ProviderDriver<
             },
           })),
         ),
-      planSelectionTransition: (transition) => Effect.succeed(acpSelectionTransition(transition)),
+      planSelectionTransition: Effect.fn("AntigravityDriver.planSelectionTransition")(
+        function* (transition) {
+          if (cliproxyLocalModels !== undefined) {
+            const resolveModeKey = Effect.fnUntraced(function* (model: string) {
+              const target =
+                model === ANTIGRAVITY_DEFAULT_MODEL || model === "default"
+                  ? yield* defaultModel
+                  : model;
+              if (target === undefined) return "subscription";
+              const launch = yield* cliproxyLocalModels.resolveLaunchSpec("antigravity", target);
+              if (launch === undefined) return "subscription";
+              return antigravityLocalGatewayModeKey(
+                buildAntigravityGatewayUrl(launch.hubOrigin, launch.launch.gatewayUrlPath),
+              );
+            });
+            const [currentMode, targetMode] = yield* Effect.all([
+              resolveModeKey(transition.current.model),
+              resolveModeKey(transition.target.model),
+            ]);
+            if (currentMode !== targetMode) {
+              return { type: "create_with_handoff" } as const;
+            }
+          }
+          return acpSelectionTransition(transition);
+        },
+      ),
       loadModule: () =>
         Promise.all([
           import("../../orchestration-v2/Adapters/AntigravityAdapter.ts"),
@@ -1295,13 +1505,51 @@ export const AntigravityDriver: ProviderDriver<
           models: Effect.map(provider.snapshot.getSnapshot, (snapshot) => snapshot.models),
           supportsNativeGoals,
           profileDirectory,
+          processEnvironment,
+          ...(cliproxyLocalModels === undefined ? {} : { cliproxyLocalModels }),
+          resolveRelayAccount: (lookup) => {
+            const mergedEnv =
+              lookup.processEnvironment === undefined
+                ? processEnvironment
+                : { ...processEnvironment, ...lookup.processEnvironment };
+            return Effect.gen(function* () {
+              const fetchFn = yield* cliproxyAffinity.resolveFetch();
+              return yield* probeAntigravityRelayStatusAccount({
+                env: mergedEnv,
+                profileDirectory,
+                profileMcpLogFile: lookup.profileMcpLogFile,
+                relayInstance: lookup.relayInstance,
+                acpSessionId: lookup.acpSessionId,
+                userHome,
+                fetchFn,
+                lookupSessionAffinity: ({ sessionId, endpointUrl }) =>
+                  cliproxyAffinity.lookup({ sessionId, provider: "antigravity", endpointUrl }),
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.filterOrElse(
+                  (probed): probed is string => probed !== undefined,
+                  () => usage.accountEmail.pipe(Effect.map(sanitizeAntigravityRelayPinAccount)),
+                ),
+              );
+            });
+          },
           onSessionStarted: (started, cwd, session) =>
             provider
               .onSessionStarted(started, cwd, session)
-              .pipe(Effect.andThen(authFlow.onSignedInElsewhere)),
-          onSessionEvent: (event, cwd) => {
+              .pipe(
+                Effect.andThen(
+                  session?.localGateway === true ? Effect.void : authFlow.onSignedInElsewhere,
+                ),
+              ),
+          onSessionEvent: (event, cwd, context) => {
             if (event._tag === "ConfigOptionsUpdated") {
-              return provider.onConfigOptionsUpdated(event.configOptions);
+              return provider.onConfigOptionsUpdated(
+                event.configOptions,
+                isAntigravityLocalGatewayModeKey(context?.runtimeModeKey)
+                  ? { localGateway: true }
+                  : {},
+              );
             }
             return event._tag === "AvailableCommandsUpdated"
               ? provider.onAvailableCommands(event.availableCommands, cwd)
@@ -1338,6 +1586,10 @@ export const AntigravityDriver: ProviderDriver<
                 isReattaching: (providerSessionId) =>
                   sessionKeeper.peekReattach?.(providerSessionId) !== undefined ||
                   sessionKeeper.whenReattached(providerSessionId) !== undefined,
+                isReattachingLocalGateway: (providerSessionId) =>
+                  isAntigravityLocalGatewayModeKey(
+                    sessionKeeper.peekReattach?.(providerSessionId)?.acpRuntimeModeKey,
+                  ),
               }),
           nativeLogging: (threadId) =>
             makeNativeLogger({
@@ -1356,10 +1608,11 @@ export const AntigravityDriver: ProviderDriver<
             profileDirectory,
             defaultModel,
             withProcess: authFlow.withProcess,
-            makeRuntime: (cwd) =>
+            makeRuntime: (cwd, targetModel) =>
               makeRuntime({
                 cwd,
                 mcpServers: [],
+                ...(targetModel === undefined ? {} : { targetModel }),
               }),
           }),
         ),

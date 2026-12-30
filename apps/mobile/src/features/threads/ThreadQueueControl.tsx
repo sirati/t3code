@@ -10,7 +10,12 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { queuedRunMoves } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  promoteAllQueuedRuns,
+  queuedRunMoves,
+  resolveSteerableTargetRunId,
+  selectSteerableQueuedRunIds,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import {
   canOpenInterAgentSender,
   resolveInterAgentSenderTarget,
@@ -27,7 +32,7 @@ import {
 import { Atom } from "effect/reactivity";
 import { Image } from "expo-image";
 import * as Haptics from "expo-haptics";
-import { msg, T, useGT, useMessages } from "gt-react-native";
+import { msg, part, plural, T, useGT, useMessages } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
@@ -224,14 +229,19 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   });
   const [resuming, setResuming] = useState(false);
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
+  const [sendingAll, setSendingAll] = useState(false);
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
   const queuedRuns = workflow?.queuedRuns ?? [];
+  const steerableRunIds = selectSteerableQueuedRunIds(workflow);
   const mentionedModels = useModelMentions(
     target.environmentId,
     queuedRuns.map(({ text }) => text).join("\n"),
   );
   const canOperate = useEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope);
+  const isBusy = resuming || busyRunId !== null || sendingAll;
+  const showSendAll = canOperate && !workspaceMissing && steerableRunIds.length >= 2;
+  const sendAllDisabled = isBusy || isSavingEdit || editing !== null;
   const movesFor = (index: number) => (canOperate ? queuedRunMoves(queuedRuns, index, m) : []);
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
@@ -317,6 +327,49 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     }
   };
 
+  const sendAll = async () => {
+    if (
+      busyRef.current ||
+      !canOperate ||
+      workspaceMissing ||
+      isSavingEdit ||
+      isQueuedRunEditSaving(threadKey) ||
+      editing !== null
+    ) {
+      return;
+    }
+    const runIds = selectSteerableQueuedRunIds(workflow);
+    if (runIds.length < 2) return;
+    busyRef.current = true;
+    setSendingAll(true);
+    void Haptics.selectionAsync();
+    const result = await promoteAllQueuedRuns({
+      runIds,
+      readTargetRunId: () =>
+        resolveSteerableTargetRunId(
+          appAtomRegistry.get(environmentThreadDetails.queueWorkflowAtom(target)),
+        ),
+      promote: ({ queuedRunId, targetRunId }) =>
+        promote({
+          ...target,
+          input: {
+            threadId: target.threadId,
+            queuedRunId,
+            targetRunId,
+          },
+        }),
+    });
+    busyRef.current = false;
+    setSendingAll(false);
+    if (result.failure !== undefined && !isAtomCommandInterrupted(result.failure)) {
+      const error = squashAtomCommandFailure(result.failure);
+      Dialog.alert(
+        m(msg("Could not send queued messages")),
+        errorDisplayMessage(error, m) ?? m(msg("Try again.")),
+      );
+    }
+  };
+
   const content = (
     <ScrollView
       nestedScrollEnabled
@@ -333,7 +386,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           </Text>
           <Button
             label={gt`Resume queue`}
-            disabled={workspaceMissing || resuming || busyRunId !== null}
+            disabled={workspaceMissing || isBusy}
             onPress={async () => {
               if (workspaceMissing || busyRef.current) return;
               busyRef.current = true;
@@ -366,6 +419,30 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           />
         </View>
       ) : null}
+      {showSendAll ? (
+        <View className="px-5 py-3">
+          <Button
+            label={gt`Send all`}
+            icon="arrow.up"
+            tone="primary"
+            size="compact"
+            loading={sendingAll}
+            disabled={sendAllDisabled}
+            accessibilityHint={
+              editing !== null || isSavingEdit
+                ? gt`Finish editing before sending all queued messages`
+                : gt`${plural(
+                    { count: steerableRunIds.length },
+                    {
+                      one: part`Send ${{ count: steerableRunIds.length }} queued message into the current turn`,
+                      other: part`Send all ${{ count: steerableRunIds.length }} queued messages into the current turn`,
+                    },
+                  )}`
+            }
+            onPress={() => void sendAll()}
+          />
+        </View>
+      ) : null}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
         <Text className="px-5 py-3 text-sm text-foreground-muted">{editBlockedReason}</Text>
       ) : null}
@@ -376,7 +453,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       ) : null}
       {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
         const controls = resolveThreadQueueRowControls({
-          busy: busyRunId !== null,
+          busy: isBusy,
           canPromoteToSteer:
             !workspaceMissing &&
             (workflow?.canPromoteToSteer ?? false) &&
@@ -397,7 +474,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         return (
           <View key={run.id} className="flex-row items-center bg-sheet">
             <QueueRowSwipeable
-              enabled={busyRunId === null && controls.canDismiss}
+              enabled={!isBusy && controls.canDismiss}
               background={theme["--color-sheet"]}
               onRemove={() => void act(run.id, "remove")}
             >
@@ -422,7 +499,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                       title,
                       image: id === "moveUp" ? "chevron.up" : "chevron.down",
                       attributes: {
-                        disabled: resuming || busyRunId !== null || beforeRunId === undefined,
+                        disabled: isBusy || beforeRunId === undefined,
                       },
                     })),
                     {

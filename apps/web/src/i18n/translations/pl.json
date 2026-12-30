@@ -11393,6 +11393,7 @@
   "ae51240f58f43cb1": "Działa samodzielnie",
   "6e213186f9f6f071": "Otwórz element nadrzędny",
   "660cc8dae49b790d": "Nie udało się wysłać wiadomości z kolejki",
+  "dda30421d5aadcde": "Nie udało się wysłać wiadomości z kolejki",
   "c2d2854c41d42826": [
     [
       "count",
@@ -11432,12 +11433,26 @@
       }
     ]
   ],
+  "59a5986fcb74e47f": "Zakończ edycję przed wysłaniem wszystkich wiadomości w kolejce",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "few": ["Wyślij wszystkie ", ["count"], " wiadomości z kolejki do bieżącej tury"],
+        "many": ["Wyślij wszystkie ", ["count"], " wiadomości z kolejki do bieżącej tury"],
+        "one": ["Wyślij ", ["count"], " wiadomość z kolejki do bieżącej tury"],
+        "other": ["Wyślij wszystkie ", ["count"], " wiadomości z kolejki do bieżącej tury"]
+      }
+    ]
+  ],
   "5d10a3131a8d5949": "Automatyzacja",
   "5582011065039481": "Agent",
   "d506b798402041ab": "Wyślij teraz",
   "0a390286be34ef82": "Zapisywanie",
   "aa48b4d278b7fae5": "Edytowanie w kompozytorze",
   "49414ffb9aed57ab": "Usuń z kolejki",
+  "a60b600ef6284961": "Wyślij wszystkie",
   "de5c52c3f47ff209": "Wysłane przez T3 Code",
   "ded43a280aed9f20": "Otwórz wątek",
   "7635dd64bbbe10ec": "Otwórz automatyzację",

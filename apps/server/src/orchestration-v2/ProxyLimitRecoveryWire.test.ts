@@ -1,4 +1,4 @@
-import { assert, expect, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -150,4 +150,216 @@ it("skips heavy transcript subtrees by reference while still stripping thread li
   expect(output.turnItems).toBe(turnItems);
   expect(output.messages).toBe(messages);
   expect(output.projects).toBe(projects);
+});
+
+describe("providerErrorRecovery vanilla wire projection", () => {
+  const resetAt = "2026-11-26T20:00:30.000Z";
+  const armedRecovery = {
+    runId: "run:err-1",
+    resetAt,
+    source: "provider_error",
+    autoResume: true,
+    snooze: false,
+  };
+  const cancelledRecovery = {
+    ...armedRecovery,
+    autoResume: false,
+  };
+
+  it("projects armed provider_error shells and projections to vanilla usage_limit/backoff and preserves them for capable clients", () => {
+    const shell = {
+      id: "thread:1",
+      status: "failed",
+      latestRunId: "run:err-1",
+      lastErrorClass: "provider_error",
+      usageLimitResetAt: null,
+      limitRecovery: armedRecovery,
+    };
+    const compactShellSnapshot = {
+      compactShell: true,
+      ids: ["thread:1", "run:err-1"],
+      threads: [
+        {
+          id: 0,
+          status: "failed",
+          latestRunId: 1,
+          lastErrorClass: "provider_error",
+          limitRecovery: armedRecovery,
+        },
+      ],
+    };
+    const projection = {
+      thread: { id: "thread:1", limitRecovery: armedRecovery },
+      runs: [{ id: "run:err-1", rootNodeId: "node:1", status: "failed" }],
+      turnItems: [
+        {
+          id: "item:err",
+          type: "error",
+          status: "failed",
+          runId: "run:err-1",
+          nodeId: "node:1",
+          ordinal: 1,
+          updatedAt: "2026-11-26T20:00:00.000Z",
+          failure: {
+            class: "provider_error",
+            message: "Antigravity thought signature ownership could not be verified",
+            code: "ZINVALID_ARGUMENT",
+            retryable: false,
+          },
+        },
+      ],
+      visibleTurnItems: [
+        {
+          item: {
+            id: "item:err",
+            type: "error",
+            status: "failed",
+            runId: "run:err-1",
+            nodeId: "node:1",
+            ordinal: 1,
+            updatedAt: "2026-11-26T20:00:00.000Z",
+            failure: {
+              class: "provider_error",
+              message: "Antigravity thought signature ownership could not be verified",
+              code: "ZINVALID_ARGUMENT",
+              retryable: false,
+            },
+          },
+        },
+      ],
+    };
+    const compactProjectionSnapshot = {
+      kind: "snapshot",
+      ids: ["run:err-1", "node:1", "item:err"],
+      projection: {
+        thread: { id: "thread:1", limitRecovery: armedRecovery },
+        runs: [{ id: 0, rootNodeId: 1, status: "failed" }],
+        turnItems: [
+          {
+            id: 2,
+            type: "error",
+            status: "failed",
+            runId: 0,
+            nodeId: 1,
+            ordinal: 1,
+            updatedAt: "2026-11-26T20:00:00.000Z",
+            failure: { class: "provider_error", message: "Transient" },
+          },
+        ],
+      },
+    };
+
+    const capable = { proxyLimitRecovery: true, providerErrorRecovery: true };
+    const vanilla = { proxyLimitRecovery: false, providerErrorRecovery: false };
+
+    expect(ProxyLimitRecoveryWire.projectWireValue(shell, capable)).toBe(shell);
+    expect(ProxyLimitRecoveryWire.projectWireValue(projection, capable)).toBe(projection);
+
+    expect(ProxyLimitRecoveryWire.projectWireValue(shell, vanilla)).toEqual({
+      ...shell,
+      lastErrorClass: "usage_limit",
+      usageLimitResetAt: resetAt,
+      limitRecovery: { ...armedRecovery, source: "backoff" },
+    });
+
+    const projectedCompactShell = ProxyLimitRecoveryWire.projectWireValue(
+      compactShellSnapshot,
+      vanilla,
+    );
+    expect(projectedCompactShell.threads[0]).toEqual({
+      id: 0,
+      status: "failed",
+      latestRunId: 1,
+      lastErrorClass: "usage_limit",
+      usageLimitResetAt: resetAt,
+      limitRecovery: { ...armedRecovery, source: "backoff" },
+    });
+
+    const projected = ProxyLimitRecoveryWire.projectWireValue(projection, vanilla);
+    expect(projected.thread.limitRecovery).toEqual({ ...armedRecovery, source: "backoff" });
+    expect(projected.turnItems[0]?.failure).toEqual({
+      ...projection.turnItems[0]!.failure,
+      class: "usage_limit",
+      resetAt,
+    });
+    expect(projected.visibleTurnItems[0]?.item.failure).toEqual({
+      ...projection.visibleTurnItems[0]!.item.failure,
+      class: "usage_limit",
+      resetAt,
+    });
+
+    const projectedCompact = ProxyLimitRecoveryWire.projectWireValue(
+      compactProjectionSnapshot,
+      vanilla,
+    );
+    expect(projectedCompact.projection.thread.limitRecovery).toEqual({
+      ...armedRecovery,
+      source: "backoff",
+    });
+    expect(projectedCompact.projection.turnItems[0]?.failure).toEqual({
+      class: "usage_limit",
+      message: "Transient",
+      resetAt,
+    });
+  });
+
+  it("replaces cancelled/disarmed provider_error recoveries with null for vanilla clients", () => {
+    const vanilla = { proxyLimitRecovery: false, providerErrorRecovery: false };
+    const shell = {
+      id: "thread:1",
+      status: "failed",
+      latestRunId: "run:err-1",
+      lastErrorClass: "provider_error",
+      usageLimitResetAt: null,
+      limitRecovery: cancelledRecovery,
+    };
+    const projectedShell = ProxyLimitRecoveryWire.projectWireValue(shell, vanilla);
+    expect(projectedShell).toEqual({
+      ...shell,
+      limitRecovery: null,
+    });
+
+    const json = JSON.stringify({ threads: [shell] });
+    expect(JSON.parse(ProxyLimitRecoveryWire.projectWireJson(json, vanilla))).toEqual({
+      threads: [{ ...shell, limitRecovery: null }],
+    });
+  });
+
+  it.effect(
+    "socket wrapper preserves provider_error only when providerErrorRecovery is declared",
+    () =>
+      Effect.gen(function* () {
+        const sent: Array<unknown> = [];
+        const protocol = {
+          send: (_clientId: number, response: unknown) =>
+            Effect.sync(() => void sent.push(response)),
+        } as unknown as RpcServer.Protocol["Service"];
+        const payload = {
+          id: "thread:1",
+          status: "failed",
+          latestRunId: "run:err-1",
+          lastErrorClass: "provider_error",
+          usageLimitResetAt: null,
+          limitRecovery: armedRecovery,
+        };
+        const chunk = { _tag: "Chunk", requestId: "1", values: [payload] } as const;
+        const send = (url: string) =>
+          ProxyLimitRecoveryWire.forClientUrl(new URL(url), protocol).send(
+            0,
+            chunk as unknown as Parameters<RpcServer.Protocol["Service"]["send"]>[1],
+          );
+
+        yield* send("ws://localhost/ws?clientCapabilities=proxyLimitRecovery");
+        yield* send(
+          "ws://localhost/ws?clientCapabilities=proxyLimitRecovery,providerErrorRecovery",
+        );
+        expect((sent[0] as { values: Array<typeof payload> }).values[0]).toEqual({
+          ...payload,
+          lastErrorClass: "usage_limit",
+          usageLimitResetAt: resetAt,
+          limitRecovery: { ...armedRecovery, source: "backoff" },
+        });
+        expect(sent[1]).toBe(chunk);
+      }),
+  );
 });

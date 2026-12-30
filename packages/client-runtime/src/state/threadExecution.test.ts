@@ -29,9 +29,14 @@ import {
   deriveResumableRunId,
   deriveThreadActivityRun,
   deriveThreadRuntime,
+  deriveUsageLimitNoticeRows,
+  formatProviderErrorRetryStatus,
   formatSelectedEffort,
+  isActiveProviderErrorRecovery,
   isBackgroundWorkStopPending,
+  isProviderErrorRecovery,
   presentRunStop,
+  providerErrorRetryRemainingSeconds,
   threadRuntimeHasInterruptibleRun,
   deriveThreadPendingBackgroundTasks,
 } from "./threadExecution.ts";
@@ -710,5 +715,77 @@ describe("usageLimitNoticeResetAt", () => {
         nowMs: Date.parse(now),
       }),
     ).toBe(expected);
+  });
+
+  it("keeps provider_error recovery resetAt active and does not hide error turn items", () => {
+    const providerErrorRecovery = {
+      runId,
+      resetAt: retryAt,
+      source: "provider_error" as const,
+      autoResume: true,
+      snooze: false,
+    };
+    expect(isProviderErrorRecovery(providerErrorRecovery)).toBe(true);
+    expect(
+      isActiveProviderErrorRecovery({
+        status: "failed",
+        runId,
+        settled: false,
+        recovery: providerErrorRecovery,
+      }),
+    ).toBe(true);
+    expect(
+      providerErrorRetryRemainingSeconds(retryAt, Date.parse("2026-07-28T10:01:30.200Z")),
+    ).toBe(30);
+    expect(
+      providerErrorRetryRemainingSeconds(retryAt, Date.parse("2026-07-28T10:01:59.500Z")),
+    ).toBe(1);
+    expect(providerErrorRetryRemainingSeconds(retryAt, Date.parse(retryAt))).toBe(0);
+    expect(formatProviderErrorRetryStatus(25)).toBe("Provider error, retrying in 25 seconds");
+    expect(formatProviderErrorRetryStatus(1)).toBe("Provider error, retrying in 1 second");
+    expect(formatProviderErrorRetryStatus(0)).toBe("Provider error, retrying now...");
+    expect(
+      usageLimitNoticeResetAt({
+        runId,
+        resetAt: null,
+        stoppedAtMs: Date.parse(stoppedAt),
+        recovery: providerErrorRecovery,
+        snoozedUntilMs: null,
+        nowMs: Date.parse(stoppedAt),
+      }),
+    ).toBe(retryAt);
+
+    const failed = { ...run("limited-run", 1, "failed"), rootNodeId: NodeId.make("root") };
+    const errorItem = {
+      id: TurnItemId.make("err-1"),
+      threadId: v2Projection.thread.id,
+      runId: failed.id,
+      nodeId: failed.rootNodeId,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      type: "error" as const,
+      status: "failed" as const,
+      title: "Provider error",
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      failure: {
+        class: "provider_error" as const,
+        message: "Antigravity thought signature ownership could not be verified",
+        code: "ZINVALID_ARGUMENT",
+        retryable: false,
+      },
+    };
+    expect(
+      deriveUsageLimitNoticeRows({
+        ...v2Projection,
+        thread: { ...v2Projection.thread, limitRecovery: providerErrorRecovery },
+        runs: [failed],
+        turnItems: [errorItem],
+      }),
+    ).toBeNull();
   });
 });

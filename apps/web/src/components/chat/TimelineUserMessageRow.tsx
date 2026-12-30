@@ -76,6 +76,7 @@ import {
   SnapShotAttachmentDetails,
 } from "./SnapShotAttachmentDetails";
 import { GuestMessageName, guestBubbleClassName } from "./guestMessageStyle";
+import { PostboxDeliveredMessageRow } from "./PostboxTimelineRows";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { promptLinkFor } from "../promptLinks/copyPromptLink";
 import { PierreEntryIcon } from "./PierreEntryIcon";
@@ -426,6 +427,8 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
         </>
       ) : presentation.attribution === "automation" ? (
         <AutomationMessageRow row={row} note={note} />
+      ) : presentation.attribution === "postbox" ? (
+        <PostboxDeliveredMessageRow row={row} note={note} />
       ) : presentation.attribution === "fork-disruption" ? (
         <>
           <ForkDisruptionTimelineRow

@@ -9116,6 +9116,18 @@
   "01072a167f10eb08": "Kompaktowanie…",
   "cd7b04b6cf312a8e": "Automatycznie skompaktowano przed wygaśnięciem cache",
   "29996e99c60908c9": "Kontekst skompaktowano przed wysłaniem",
+  "3c90bd1023591977": "Przerywanie wątku w celu forka…",
+  "440adcd81c36ce77": "Przerwano wątek w celu forka",
+  "233b6031315c1deb": "Przerwano wątek w celu forka · Kontynuowano",
+  "c714e1a0864afa51": "Kontynuowano po forku",
+  "f96abb0e50e1c725": "Przerywanie wątku w celu forka",
+  "da8861c624616ffa": "Kontynuowanie po forku",
+  "63f7108725706c92": "Restartowanie harnessa (limit pamięci)…",
+  "086a5448ed2566d8": "Zrestartowano harness",
+  "b0d4e15b5a6376e8": "Zrestartowano harness · Kontynuowano",
+  "639e5a24157c934d": "Kontynuowano po restarcie harnessa",
+  "9bff670421466b1a": "Restartowanie harnessa (limit pamięci)",
+  "07c18b1eab9a9fac": "Kontynuowanie po restarcie harnessa",
   "b4dc01021faf4127": "Powiąż to środowisko z T3 Connect, aby uzyskać publiczny adres URL.",
   "c197c95f5ed66584": "Tylko ten komputer może wywołać ten adres. Powiąż środowisko z T3 Connect, aby uzyskać publiczny adres URL.",
   "656bc2938fa43ab7": "Działa wszędzie tam, gdzie dostępny jest adres tego środowiska, na przykład przez Tailscale lub własne proxy. Powiąż środowisko z T3 Connect, aby uzyskać publiczny adres URL.",
@@ -10626,6 +10638,20 @@
   ],
   "16fdda75ed209332": "Środowisko nie ma sesji.",
   "73697a9ce78c8797": "Środowisko źródłowe nie jest połączone.",
+  "8d716e8197d3250e": "Podsumowanie",
+  "271a28a11cbd06f1": "Cytat",
+  "5b02a4c0121d41a6": "Pełne przekazanie",
+  "d8758957cb098f0d": "Eskalowano",
+  "65976880d4e92766": "Autoodpowiedź",
+  "5adff87de14fc09f": "Wstrzymano",
+  "f60f4ac2a07a3ab4": "Przekierowano",
+  "25a48c0f9fa06098": "Odrzucono",
+  "74fac7764b9c2c47": "Przetwarzanie",
+  "0ff95a3635f1bf8f": "Dostarczono",
+  "b0ae76162f260c5f": "Eskalowano",
+  "bc66e8b2ca2ef064": "Odpowiedziano",
+  "847ef44efef88961": "Wstrzymano",
+  "f66bf5f9f4c9c055": "Odrzucono",
   "a4737907fab5726a": "Folder wątków bez projektu nie dotarł jeszcze na to urządzenie. Spróbuj ponownie.",
   "6a34c0d17c259cc9": "Brak projektu",
   "c4b7304c1507325a": [
@@ -16359,6 +16385,9 @@
   "6e63446be265174c": "Otwórz zgłoszenia",
   "c239ef746faef305": "Użyj T3 Code w innej aplikacji (MCP)",
   "c4a57796810f295b": "Otwórz przepływy pracy",
+  "89ce347cba969bfe": "Launch Agent City",
+  "0cebfdc163c7b120": "Compact thread on demand",
+  "1a36b79ab378008f": "Fork and compact thread",
   "cb786d50180baabf": "Otwórz użycie",
   "43bf8f748f083289": "Przejdź do następnego obszaru workspace",
   "b67bb846c01caafa": "Przejdź do poprzedniego obszaru workspace",
@@ -21322,6 +21351,97 @@
   "516ba3b741c07f77": "Nieprawidłowe dane wejściowe uruchomienia terminala",
   "49413c094f376c9d": "To środowisko nie mogło zgłosić użycia.",
   "78a3c5c5e2ef4710": "To połączenie nie może zmieniać wątków ani projektów.",
+  "07666d7c51844529": "Main",
+  "c88e416e195a76ea": "Research",
+  "80125e1c784cef3b": "Plan PM",
+  "02a71092f364ea98": "Planner",
+  "cc0cbd55cf61be71": "Impl PM",
+  "88ee050e7e709103": "Implementer",
+  "d45dbf3f47299f8e": "Keep-on-Track",
+  "9688a1c251c738d7": "Postbox",
+  "7d4593286ecf3e9f": "Router",
+  "67254b2517c53f7a": "Agent City workers",
+  "f72cec1f7e18e8f7": "Route",
+  "972334b269bdd611": "Compact",
+  "5a71ced2636d3d15": "Fork & compact",
+  "364f3b4d497c9717": "Open Research",
+  "2a519c8b71fbf7db": "Postbox helper",
+  "35e12960e0e466ce": "Could not create Agent City",
+  "8cd0ba354bcac6b9": "Agent City created",
+  "ab57d61205a5686d": "Create a coordinated multi-agent workspace with Main, Open Research, Planning, Implementation, Keep-on-Track, and a lightweight Postbox triage helper.",
+  "24d18b9255dd3a99": "Workspace name",
+  "b70061934dc2071e": "e.g. Core refactor",
+  "f03a94e2b223f732": "Worker roles",
+  "98c053db955c622d": "Initial brief for Main (optional)",
+  "829d81231aff237c": "Describe the high-level goal or context for the Main agent",
+  "b06ae9c59ae3b5f1": "Launching...",
+  "93b6d3ca91615ccf": "Launch city",
+  "f3d1c250a8ce85a3": "Could not compact thread",
+  "fcd86cbbee1cdc94": "Compaction started",
+  "e101cd35ba37b0b7": "Preservation instructions (optional)",
+  "6454cf87cdf56258": "Focus on exact file paths, constraints, open decisions, and test commands",
+  "c82a362adb57f292": "Compacting...",
+  "353f06a88a38cba6": "Compact now",
+  "b0b9c47fe2a32731": "Could not fork thread",
+  "cea30298dabd978f": "Forked and compacted",
+  "124c5fe19c23389d": "Fork and hand off thread",
+  "318435c314e16048": "Fork the current thread with shared context, an explicit role transition prelude, and optional immediate compaction.",
+  "ca22fb6f57fd12ed": "Target role",
+  "b45553cc92a559df": "Source role",
+  "579d953f198bd21f": "Compact immediately after fork",
+  "5649be42f41cc206": "Trim planning noise while keeping orientation details for the new role.",
+  "32dd0d362b624e24": "Ask source model what to preserve first",
+  "69f0cec55dfc3471": "Generates a preservation checklist from the source thread before compacting.",
+  "7d83d55938cceaef": "Compaction focus instructions (optional)",
+  "11589e74aeedbb0e": "Preserve exact files, environment orientation, constraints, and test commands",
+  "313893e8235e4844": "Custom handoff prelude (optional)",
+  "c8837c70a7785fb4": "Defaults to: You just got forked. You are now the implementation agent for the planning agent...",
+  "32b60503e811c35c": "Handoff message (optional)",
+  "1e6d04a247e98a39": "Specific task or plan instructions to start immediately",
+  "98ce5ca35b23880c": "Forking...",
+  "51302663460ee377": "Fork and compact",
+  "c6e9ad8bc6eb72a4": "Fork thread",
+  "c238194107e11203": "Could not send postbox message",
+  "c29919109213d663": "Postbox message delivered",
+  "ee0792bf0e6892a9": "Postbox filtered message",
+  "5b57ba6829d94fb0": "Agent City Postbox",
+  "709532afffc69ff9": "Messages routed through the lightweight Postbox helper. Recipients see short briefs with a UUID reference and can fetch full messages on demand.",
+  "d48e16b54e582c01": "Send through Postbox",
+  "b118c212dc25f416": "Recipient worker",
+  "cb74717a21662ce8": "Subject (optional)",
+  "6c5bdf24ee0ef0b5": "Message body to triage and forward",
+  "10382b74c3a98e4e": "Triaging...",
+  "dcf3c368f5cbe65f": "Send via Postbox",
+  "215f4c461b641c73": "No postbox messages yet.",
+  "e9295133fa37e235": "pending",
+  "371db896212995e8": "No subject",
+  "99edf3e32ce768f4": "Hide original",
+  "1121efeb505dc03b": "View original",
+  "2b453b1e18397e08": "Could not route message",
+  "50b9f3f213229921": "Routed to Open Research",
+  "e19a4da1873e6fb8": "Routed to Main",
+  "8d7d01132789aa27": "Smart route message",
+  "93086206f0cfecac": "Classify whether a message belongs in Main (concrete work and orchestration) or Open Research (open-ended exploration) before sending.",
+  "26cf599190a85430": "Write a prompt to route between Main and Open Research",
+  "2e06b6df5dab4c8e": "Classify only",
+  "465f28f651870ae9": "Routing...",
+  "8e5f54ef7a4f8bd4": "Route and send",
+  "4eb3ad1b2b1c6edc": [
+    "Compact ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " now. Optionally tell the model what details must be preserved."
+  ],
+  "90fac1355cac3163": [
+    "Recent messages (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
   "6299380f954608f7": "Nie udało się dotrzeć do tego środowiska. Spróbuj ponownie.",
   "697606d455431465": "Ten link logowania jest niekompletny",
   "f3232d0fa98c4014": "Zamknij tę stronę i rozpocznij logowanie ponownie ze swojego agenta.",
@@ -21787,6 +21907,7 @@
       "title"
     ]
   ],
+  "c21e35e0d39e40eb": "Agent skrzynki",
   "6776c8c65bce6d94": [
     "Nowy wątek w ",
     {
@@ -21801,6 +21922,21 @@
       "v": "v"
     },
     " przez powiązane środowisko."
+  ],
+  "bab839738500357b": [
+    "Agent skrzynki · ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " w trakcie"
+  ],
+  "13824d87fe73c0fd": [
+    "Agent skrzynki · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
   ],
   "01b498bc46bc79d1": [
     "Podgląd ",
@@ -24693,6 +24829,25 @@
   "70821a606b7a7b4f": "Zatrzymaj cały przepływ pracy",
   "14172f88d51d8511": "Niepowodzenie",
   "2a61b633ec5035a5": "Nie ma jeszcze agentów",
+  "fc3f377d8e7ec0c6": "Szczegóły obsługi",
+  "d512d593ab51caaa": "Otwórz wątek forka triage",
+  "55654a1cd037eb85": "Otwórz przekierowany wątek",
+  "89c50f265bf60c5b": "Sprawdź bazowy wątek skrzynki",
+  "c5d1771a84191f08": "Decyzja",
+  "d4f284fd250db268": "Skierowano",
+  "9b5a40c9d69ae5b6": "Wysłano do agenta",
+  "e7084b0e90a560cb": "Odpowiedź wysłana do nadawcy",
+  "68e638471a3b5b33": "Akcje i narzędzia",
+  "f3b5566f1e7865a2": "Agent skrzynki",
+  "1783ce1e95fcc13c": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " w trakcie"
+  ],
+  "6c355d17103ec3b0": "Brak wiadomości w skrzynce",
+  "ca5ac19283049e58": "Wiadomości obsługiwane przez agenta skrzynki tego wątku pojawiają się tutaj pojedynczo.",
   "46a1f59b084a6fbe": "Rozpoczynanie",
   "9d5919ee08628e3e": "W toku",
   "e5a415ec6e6134ad": "W kolejce",
@@ -24969,6 +25124,20 @@
   "5b30ae788fdc4fd0": "Wysyłanie…",
   "835b802a3c6cb7ef": [
     "Pobierz ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "458beb206bbbc2c0": [
+    "Przerwano o ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "d824d0e996e13cfa": [
+    "Kontynuowano o ",
     {
       "i": 1,
       "v": "v"
@@ -36410,6 +36579,9 @@
   "a9a30551ce8c448f": "Hosty urządzeń Simlock",
   "852caba091be79ab": "Na Macu nowe worktree są klonowane z checkoutu przechowywanego w folderze katalogu domowego T3, zamiast zapisywać każdy plik po kolei. Gdy nie jest to możliwe, używany jest zwykły checkout gita. Wyłączenie usuwa ten cache.",
   "eaa192350a5a77de": "Szybki checkout worktree",
+  "4e835bc2ebfeefb5": "Lightweight model used by Agent City Postbox helpers and the Main vs Open Research router. Includes hidden fast models like gemini-4-hydrogen.",
+  "2042d4dabdf0bd01": "Postbox and router triage model",
+  "a6cff1b03584bd92": "Automatic (lightweight)",
   "d41d7325bf5a8c03": "Adaptive (1x-3x)",
   "0260effd3654982c": "Fixed 1x",
   "ef3eee96e86e6501": "Fixed 2x",
@@ -36421,6 +36593,8 @@
   "894619c1f1ca711a": "Packet duplication mode",
   "c883c4e2a030429c": "Wybrane komputery używają różnych trybów informacji zwrotnej agentów.",
   "81db114dcfa23e26": "Informacje zwrotne agentów",
+  "208d6ea565aaf7af": "Zmniejsz limit pamięci Antigravity",
+  "f980cbd8a645ac81": "Zwiększ limit pamięci Antigravity",
   "ec7623deed751c05": [
     "Udostępnij wątek gościowi, który ogląda go na żywo w przeglądarce i wysyła wiadomości przez Ciebie zatwierdzane. Wymaga T3 Connect: zaloguj się i powiąż ten komputer w",
     " ",
@@ -37161,6 +37335,37 @@
   "6d08f0285e2bbf34": "Dodaj folder",
   "b7820a37d8ff1918": "Repozytoria w tym folderze są częścią projektu, gdy tylko się w nim znajdą. Dodaj folder, aby sprowadzić jeden z innego miejsca.",
   "111a44209dc6e701": "Usuń",
+  "0389d42c86fb02b6": [
+    "Wiadomość ze skrzynki od ",
+    [
+      "sender"
+    ]
+  ],
+  "010c305419bc7cab": "Otwórz wątek nadawcy",
+  "6b3b61d6d46b844d": "Otwórz wątek triage Postbox",
+  "6cea7d53f77a21b4": "Otwórz wątek eskalacji",
+  "d5dccd00d81013e4": "Przetwarzanie przychodzącej wiadomości…",
+  "fd033d0a001c2bc7": "Zwiń podgląd przetwarzania",
+  "10fcc452260d0100": "Rozwiń podgląd przetwarzania",
+  "0e102cf061908c6c": "Otwórz fork triage",
+  "76794da30548a51e": "Skrzynka",
+  "e387d930160bb8cb": [
+    "Postbox eskalował od",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "f31fe921de05bd8c": [
+    "Odebrano wiadomość od",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ": przetwarzanie"
+  ],
   "daafb41c2b3c066f": "W pliku workspace",
   "2c5c798252f91fdc": "Dodaj",
   "7e4d1ce9725c2327": "Śledź repozytorium lub folder w dowolnym miejscu na komputerze tego projektu.",
@@ -39355,6 +39560,12 @@
   "efc2eb36edee473b": "Dziedzicz",
   "2cceb4a0925c8b62": "Wł.",
   "a11352ac52199199": "Wył.",
+  "09ec6170e31ecfc1": [
+    [
+      "limitMb"
+    ],
+    " MB"
+  ],
   "999562c318a5feab": [
     [
       "count",
@@ -39620,6 +39831,7 @@
   "57f49234792f5ab8": "Kontynuuj wątki po restartach",
   "786cf46a0c226dc5": "Aktywność w tle",
   "ed2b58aa84b4ca1c": "Nie usypiaj podczas pracy agentów",
+  "b72a8795a153a31c": "Limit pamięci harnessa Antigravity (MB)",
   "cdc4bd4153a3c440": "Tryb nowego wątku",
   "7977c8bfe083b169": "Nowe worktree zaczynają się od zdalnego repo",
   "31024bdb03ce8c2e": "Dodaj katalog bazowy projektu",
@@ -39780,6 +39992,8 @@
   "2bcccc63d8bf9734": "Zresetuj kontynuowanie wątków po restartach do domyślnego",
   "648e1a87627b7bf8": "Nie pozwalaj komputerowi przechodzić w tryb uśpienia, gdy agenci pracują, i pozwól mu zasnąć po ich zakończeniu. Zamknięcie pokrywy laptopa nadal go usypia.",
   "6c79046ad1a11f7d": "Zresetuj nieusypianie podczas pracy agentów do domyślnego",
+  "94111b87dbd92ba5": "Automatycznie restartuje bezczynne lub przerywalne procesy harnessa Antigravity powyżej tego limitu pamięci (RSS + swap) bez kończenia zadań w tle. 0 wyłącza automatyczne restartowanie.",
+  "ada4356bed96a36a": "Przywróć domyślny limit pamięci harnessa Antigravity",
   "a468efeb1dea3419": "Sprawdzaj procesy, użycie zasobów i logi w tym środowisku.",
   "87cd79254ab0a7e9": "Sprawdzaj procesy, użycie zasobów i logi w jednym środowisku naraz.",
   "191fbce0f977ee6b": "Aplikacja",
@@ -43073,6 +43287,8 @@
   "88a0f175a2ee5030": "beta udostępnianie gość zaproszenie link współpracownik oglądaj t3 connect tunel",
   "250a9fc4b7e8bbda": "beta przepływ pracy trwałe uruchomienia automatyzacja kroki harmonogram webhook folder",
   "ad9c3407cab83d7a": "workflow przepływ pracy historia retencja usuwanie stare pominięte uruchomienia webhook",
+  "51e8db0c46ac9dad": "Postbox & router triage model",
+  "c877fe5c0dd3401e": "agent city postbox mailbox router hydrogen lightweight triage model",
   "ab8f35e31aabf233": "beta kompaktuj kompaktowanie kontekst okno kontekstu podsumowanie przerwa codex claude pi opencode",
   "d2f2aa0fd4e21fc9": "tab complete autouzupełnianie uzupełnianie przewiduj następny prompt wiadomość claude codex tekst widmo",
   "c6fcc247fc1ddb08": "Przywróć domyślne ustawienie sugerowania następnego promptu",
@@ -43121,6 +43337,7 @@
   "dc537c6650e2c7b3": "zainstalowane wersje cli nowsza dostępna codex claude cursor grok fx kiro opencode",
   "e53f6cbec5550e10": "wznów uruchomione aktywne przerwane praca restart ponowne uruchomienie maszyna awaria pulpit aktualizacja automatycznie",
   "613eaeb9848690c9": "caffeinate uśpienie zapobiegaj nie usypiaj zasilanie laptop pokrywa blokuj",
+  "1a58a9f36afeccc1": "antigravity agy harness pamięć rss swap restart recykling limit ram mb",
   "97da9f198299a802": "zrównoważony wydajność oszczędzanie baterii zaawansowane git fetch dostawca zdrowie odśwież host zasilanie monitor bezczynność zasady",
   "2daed4667c7dad3b": "domyślny obszar roboczy tryb szkic lokalny worktree",
   "bc2c491bd598d957": "Submoduły",
@@ -47358,9 +47575,13 @@
   "0419a86dcbff1088": "beta popout odłącz pływające osobne wątek okno",
   "1157f537c401b4c1": "Pokaż subagentów",
   "812a2837be6f89a7": "Ten wątek nie ma jeszcze żadnych subagentów.",
+  "aab973c34a24e03c": "Ten wątek nie ma agenta skrzynki.",
   "af78759c2937cec5": "W tym wątku nie ma jeszcze subagentów.",
+  "9fe7e36819189e11": "Brak agenta skrzynki w tym wątku.",
   "9a471246c0b75e69": "Subagenci",
   "87c43dba480dd8e0": "Obserwuj i otwieraj subagentów działających dla tego wątku.",
+  "c2166dda11a79bd0": "Skrzynka",
+  "5046a4371351f315": "Wyświetl wiadomości odebrane i przetworzone przez agenta skrzynki tego wątku.",
   "37369a29116b293b": "Wróć do subagentów",
   "8d085c9ed0273724": "Zatrzymaj cały przepływ pracy",
   "e7f34f4a3a1ad8ad": "Zatrzymaj subagenta",
@@ -48499,38 +48720,5 @@
   "c92bbabf1eecd3d7": "Prośby o dołączenie do T3 Connect",
   "af82430ae1f4707a": "Wyświetl powiadomienie, gdy maszyna poprosi o dołączenie. Zamknięcie powiadomienia lub odrzucenie prośby wycisza nowe powiadomienia na 24 godziny.",
   "01a419e11bbdf6df": "Dodaj maszynę",
-  "db97f5806fa2df30": "Zgłoszona nazwa",
-  "3c90bd1023591977": "Przerywanie wątku w celu forka…",
-  "440adcd81c36ce77": "Przerwano wątek w celu forka",
-  "233b6031315c1deb": "Przerwano wątek w celu forka · Kontynuowano",
-  "c714e1a0864afa51": "Kontynuowano po forku",
-  "f96abb0e50e1c725": "Przerywanie wątku w celu forka",
-  "da8861c624616ffa": "Kontynuowanie po forku",
-  "458beb206bbbc2c0": [
-    "Przerwano o ",
-    {
-      "i": 1,
-      "v": "v"
-    }
-  ],
-  "d824d0e996e13cfa": [
-    "Kontynuowano o ",
-    {
-      "i": 1,
-      "v": "v"
-    }
-  ],
-  "208d6ea565aaf7af": "Zmniejsz limit pamięci Antigravity",
-  "f980cbd8a645ac81": "Zwiększ limit pamięci Antigravity",
-  "09ec6170e31ecfc1": [["limitMb"], " MB"],
-  "b72a8795a153a31c": "Limit pamięci harnessa Antigravity (MB)",
-  "94111b87dbd92ba5": "Automatycznie restartuje bezczynne lub przerywalne procesy harnessa Antigravity powyżej tego limitu pamięci (RSS + swap) bez kończenia zadań w tle. 0 wyłącza automatyczne restartowanie.",
-  "ada4356bed96a36a": "Przywróć domyślny limit pamięci harnessa Antigravity",
-  "1a58a9f36afeccc1": "antigravity agy harness pamięć rss swap restart recykling limit ram mb",
-  "63f7108725706c92": "Restartowanie harnessa (limit pamięci)…",
-  "086a5448ed2566d8": "Zrestartowano harness",
-  "b0d4e15b5a6376e8": "Zrestartowano harness · Kontynuowano",
-  "639e5a24157c934d": "Kontynuowano po restarcie harnessa",
-  "9bff670421466b1a": "Restartowanie harnessa (limit pamięci)",
-  "07c18b1eab9a9fac": "Kontynuowanie po restarcie harnessa"
+  "db97f5806fa2df30": "Zgłoszona nazwa"
 }

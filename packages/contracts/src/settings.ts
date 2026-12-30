@@ -105,6 +105,12 @@ import {
   EmergencyAckTimeoutSecs,
 } from "./emergency.ts";
 import { DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG } from "./turnCompletionVerifier.ts";
+import { MailboxHarnessConfigMap } from "./agentCity.ts";
+import {
+  BusyForkPolicy,
+  BusyForkPolicyPatch,
+  DEFAULT_BUSY_FORK_POLICY,
+} from "./forkCacheMonitor.ts";
 
 export const DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB = 1536;
 export const AntigravityMemoryRecycleLimitMb = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -1642,6 +1648,10 @@ export const ServerSettings = Schema.Struct({
   speechPostProcessingModelSelection: Schema.NullOr(ModelSelection).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  // Null auto-selects a lightweight triage model (such as gemini-4-hydrogen) for Agent City postboxes and routing.
+  triageModelSelection: Schema.NullOr(ModelSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
   projectAgentBrowserAccessOverrides: Schema.Record(ProjectId, Schema.Boolean).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
@@ -1913,6 +1923,14 @@ export const ServerSettings = Schema.Struct({
   antigravityMemoryRecycleLimitMb: AntigravityMemoryRecycleLimitMb.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB)),
   ),
+  /** Per-harness Agent City mailbox model and quota fallback overrides. */
+  mailboxHarnessConfigs: MailboxHarnessConfigMap.pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Default strategy and freshness thresholds when forking a thread with an active turn. */
+  busyForkPolicy: BusyForkPolicy.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_BUSY_FORK_POLICY)),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -1951,6 +1969,7 @@ const SPARSE_NESTED_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "sourceControlWritingStyle",
   "emergency",
   "turnCompletionVerifier",
+  "busyForkPolicy",
 ]);
 
 const LEGACY_PROJECT_OVERRIDE_KEYS = [
@@ -2489,6 +2508,7 @@ export const ServerSettingsPatch = Schema.Struct({
   speechModelUnloadTimeout: Schema.optionalKey(SpeechModelUnloadTimeout),
   speechProjectCustomWords: Schema.optionalKey(SpeechCustomWords),
   speechPostProcessingModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  triageModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   projectAgentBrowserAccessOverrides: Schema.optionalKey(
     Schema.Record(ProjectId, Schema.NullOr(Schema.Boolean)),
   ),
@@ -2657,6 +2677,8 @@ export const ServerSettingsPatch = Schema.Struct({
   workspacesUpdatedAt: Schema.optionalKey(Schema.String),
   emergency: Schema.optionalKey(EmergencySettingsPatch),
   antigravityMemoryRecycleLimitMb: Schema.optionalKey(AntigravityMemoryRecycleLimitMb),
+  mailboxHarnessConfigs: Schema.optionalKey(MailboxHarnessConfigMap),
+  busyForkPolicy: Schema.optionalKey(BusyForkPolicyPatch),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

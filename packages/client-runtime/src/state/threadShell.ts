@@ -10,6 +10,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import {
+  isImplicitJobForkThreadId,
   isListedThreadLineage,
   isProviderNativeSubagentThread,
   type OrchestrationV2ThreadShell,
@@ -219,9 +220,12 @@ const rolledUpRequest = (
     ? "user_only_input"
     : request;
 
+const isSideChatShell = (thread: OrchestrationV2ThreadShell | undefined): boolean =>
+  thread?.lineage.sideChat === true && !isImplicitJobForkThreadId(thread.id);
+
 /** A side chat asks its user directly, so questions roll up to the parent as well as approvals. */
 function sideChatRequest(thread: OrchestrationV2ThreadShell): PendingSubagentRequest | null {
-  if (thread.lineage.sideChat !== true) return null;
+  if (!isSideChatShell(thread)) return null;
   return requestOf(thread) ?? (waitsOnUser(thread) ? "user_input" : null);
 }
 
@@ -261,14 +265,15 @@ export function pendingSubagentRequestsByThread(
   };
   for (const child of threads) {
     const parentId = child.lineage.parentThreadId;
-    if (child.lineage.sideChat === true) {
+    if (isSideChatShell(child)) {
       const request = sideChatRequest(child);
       if (parentId !== null && request !== null) {
         requests.set(parentId, stronger(requests.get(parentId), request));
       }
       continue;
     }
-    if (child.lineage.relationshipToParent !== "subagent") continue;
+    if (child.lineage.relationshipToParent !== "subagent" && !isImplicitJobForkThreadId(child.id))
+      continue;
     const request = rolledUpRequest(child, subagentRequest(child));
     if (request === null) continue;
     const parent = parentId === null ? undefined : threadOf(parentId);
@@ -680,8 +685,8 @@ export function createEnvironmentThreadShellAtoms(input: {
         const replacedIndex = getShellArrayReplacementIndex(previousThreads, threads);
         if (
           replacedIndex !== undefined &&
-          previousThreads[replacedIndex]?.lineage.sideChat !== true &&
-          threads[replacedIndex]?.lineage.sideChat !== true
+          !isSideChatShell(previousThreads[replacedIndex]) &&
+          !isSideChatShell(threads[replacedIndex])
         ) {
           previousThreads = threads;
           return previous;
@@ -691,7 +696,7 @@ export function createEnvironmentThreadShellAtoms(input: {
       let byParent: Map<ThreadId, OrchestrationV2ThreadShell[]> | undefined;
       for (const thread of threads) {
         const parentId = thread.lineage.parentThreadId;
-        if (thread.lineage.sideChat !== true || parentId === null) continue;
+        if (!isSideChatShell(thread) || parentId === null) continue;
         byParent ??= new Map();
         const siblings = byParent.get(parentId);
         if (siblings) siblings.push(thread);
@@ -1004,7 +1009,9 @@ export function createEnvironmentThreadShellAtoms(input: {
         const parent = thread.lineage.parentThreadId;
         if (
           parent !== null &&
-          (thread.lineage.relationshipToParent === "subagent" || thread.lineage.sideChat === true)
+          (thread.lineage.relationshipToParent === "subagent" ||
+            thread.lineage.sideChat === true ||
+            isImplicitJobForkThreadId(thread.id))
         ) {
           addChild({ environmentId, threadId: parent }, environmentId, thread);
         } else if (thread.delegatedFrom !== undefined) {
@@ -1374,8 +1381,9 @@ export function createEnvironmentThreadShellAtoms(input: {
     const grouped = Atom.make((get) => {
       const next = new Map<ThreadId, OrchestrationV2ThreadShell[]>();
       for (const thread of get(quietThreads)) {
-        if (thread.lineage.relationshipToParent !== "subagent") continue;
-        if (thread.lineage.sideChat === true) continue;
+        const isImplicitJobFork = isImplicitJobForkThreadId(thread.id);
+        if (thread.lineage.relationshipToParent !== "subagent" && !isImplicitJobFork) continue;
+        if (thread.lineage.sideChat === true && !isImplicitJobFork) continue;
         const parentId = thread.lineage.parentThreadId;
         if (parentId === null || parentId === thread.id) continue;
         const existing = next.get(parentId);

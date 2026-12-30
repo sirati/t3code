@@ -12,6 +12,7 @@ import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchRea
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as TurnCompletionVerifierService from "./orchestration-v2/TurnCompletionVerifierService.ts";
 import * as SelfForkService from "./orchestration-v2/SelfForkService.ts";
+import * as AsyncInboxService from "./agentCity/AsyncInboxService.ts";
 import * as ForkCacheMonitor from "./agentCity/ForkCacheMonitor.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
@@ -300,6 +301,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makePersistedServerRuntimeState } from "./serverRuntimeState.ts";
 import { closeNonPrivateNetworkConnections, loopbackUrlHostForAddress } from "./startupAccess.ts";
 import * as OrchestrationHttp from "./orchestration-v2/http.ts";
+import * as PostboxVanillaProjection from "./agentCity/PostboxVanillaProjection.ts";
 import * as ProxyLimitRecoveryWire from "./orchestration-v2/ProxyLimitRecoveryWire.ts";
 import * as ProjectHttp from "./project/http.ts";
 import * as NetService from "@t3tools/shared/Net";
@@ -886,6 +888,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ),
   Layer.effectDiscard(
     Effect.gen(function* () {
+      const service = yield* AsyncInboxService.AsyncInboxService;
+      yield* service.start();
+    }),
+  ),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
       yield* (yield* OrchestrationMilestones.OrchestrationMilestones).start();
     }),
   ).pipe(Layer.provide(OrchestrationMilestones.layer), Layer.provide(ProjectionStoreV2.layer)),
@@ -1066,6 +1074,7 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(WebhookRoute.layer.pipe(Layer.provide(RelayDeliveryProof.layer))),
       Layer.provide(AuthHttp.layerAuthenticatedAuth),
       Layer.provide(ServerHttp.layerApiBodyLimit),
+      Layer.provide(PostboxVanillaProjection.layerApiResponses),
       Layer.provide(ProxyLimitRecoveryWire.layerApiResponses),
     ),
     ServerHttp.layerOtlpTracesProxyRoute,
@@ -1076,6 +1085,7 @@ const layerMakeRoutes = Layer.mergeAll(
     LinkThreadHttp.layer,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
+    AsyncInboxService.routeLayer,
     PreviewTunnel.routeLayer,
     TerminalHttp.routeLayer,
     AndroidApkUpdateRoute.layer,
@@ -1535,11 +1545,17 @@ const layerMakeServer = Layer.unwrap(
       withRootRequestSpans,
       Layer.tap(() =>
         Effect.gen(function* () {
+          const asyncInbox = Option.getOrUndefined(
+            yield* Effect.serviceOption(AsyncInboxService.AsyncInboxService),
+          );
           const mcpDrain = Option.getOrUndefined(
             yield* Effect.serviceOption(McpRequestDrain.McpRequestDrain),
           );
           yield* Effect.addFinalizer(() =>
             Effect.gen(function* () {
+              if (asyncInbox?.prepareForReload !== undefined) {
+                yield* asyncInbox.prepareForReload.pipe(Effect.ignore);
+              }
               if (mcpDrain !== undefined) {
                 yield* mcpDrain.drain().pipe(Effect.ignore);
               }

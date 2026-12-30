@@ -71,6 +71,7 @@ interface RightPanelActionsInput {
   readonly supportsPullRequests: boolean;
   readonly pullRequestsSurfaceAvailable: boolean;
   readonly subagentsSurfaceAvailable: boolean;
+  readonly postboxSurfaceAvailable: boolean;
   readonly gitCwd: string | null;
   readonly activeProjectCwd: string | null;
   readonly onDiffPanelOpen: (() => void) | undefined;
@@ -111,6 +112,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     supportsPullRequests,
     pullRequestsSurfaceAvailable,
     subagentsSurfaceAvailable,
+    postboxSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
     onDiffPanelOpen,
@@ -188,6 +190,20 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     useRightPanelStore.getState().open(activeThreadRef, "subagents");
   };
   const addSubagentsSurfaceStable = useStableCallback(addSubagentsSurface);
+  const addPostboxSurface = () => {
+    if (!activeThreadRef || !postboxSurfaceAvailable) return;
+    useRightPanelStore.getState().open(activeThreadRef, "postbox");
+  };
+  const addPostboxSurfaceStable = useStableCallback(addPostboxSurface);
+  const togglePostboxSurface = () => {
+    if (!activeThreadRef || !postboxSurfaceAvailable) return;
+    if (rightPanelOpen && activeRightPanelSurface?.kind === "postbox") {
+      useRightPanelStore.getState().close(activeThreadRef);
+      return;
+    }
+    useRightPanelStore.getState().open(activeThreadRef, "postbox");
+  };
+  const togglePostboxSurfaceStable = useStableCallback(togglePostboxSurface);
   const addDeviceSurface = () => {
     if (!activeThreadRef) return;
     if (needsDeviceSetup(readLoadedDeviceState(activeThreadRef.environmentId), serverSettings)) {
@@ -367,6 +383,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     addFilesSurfaceStable,
     addPullRequestSurfaceStable,
     addPullRequestsSurfaceStable,
+    addPostboxSurfaceStable,
     addSubagentsSurfaceStable,
     closePreviewPanelStable,
     copyRightPanelFilePathStable,
@@ -379,6 +396,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     onToggleDiffStable,
     openChangesFromThreadPanelStable,
     openFileSurfaceStable,
+    togglePostboxSurfaceStable,
     toggleRightPanelMaximizedStable,
     toggleRightPanelStable,
     toggleThreadPanelStable,

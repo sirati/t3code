@@ -2,6 +2,7 @@ import {
   type AgentFeedbackMode,
   type AuthMcpClientAccess,
   type EnvironmentId,
+  type MailboxMessageId,
   McpCapabilityUnavailableError,
   OrchestratorMcpFailure,
   PreviewAutomationUnavailableError,
@@ -196,6 +197,14 @@ export interface McpInvocationScope {
         readonly parentRunId: RunId;
       }
     | undefined;
+  /** Set when the calling thread is an active forked postbox triage subthread. */
+  readonly postboxTriage?:
+    | {
+        readonly forkThreadId: ThreadId;
+        readonly messageId?: MailboxMessageId | undefined;
+        readonly ownerThreadId?: ThreadId | undefined;
+      }
+    | undefined;
 }
 
 /**
@@ -265,6 +274,13 @@ export const turnCompletionVerifierOnly = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.thread !== undefined && scope.turnCompletionVerifier !== undefined;
+};
+
+/** `McpSchema.EnabledWhen` for tools only an active forked postbox triage subthread sees. */
+export const postboxTriageOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.postboxTriage !== undefined;
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */

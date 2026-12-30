@@ -25,7 +25,14 @@ import {
 import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
 import { T, useGT, useMessages } from "gt-react";
-import { ArrowLeftIcon, ArrowUpRightIcon, SquareIcon, Trash2Icon, XIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowUpRightIcon,
+  MailIcon,
+  SquareIcon,
+  Trash2Icon,
+  XIcon,
+} from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { useClosedViewStore } from "../../closedViewStore";
@@ -42,6 +49,7 @@ import {
   useRightPanelStore,
 } from "../../rightPanelStore";
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
+import { postboxEnvironment } from "../../state/agentCity";
 import { providersIgnoringCheckedAtAtom } from "../../state/server";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentScope } from "../../state/session";
@@ -187,6 +195,9 @@ export default function SideThreadPane(props: {
     unlistedDetail.error,
   );
   const projection = useQuietThreadProjection(threadRef)?.projection;
+  const subagentPostbox = useAtomValue(
+    postboxEnvironment.stateAtom(parentRef.environmentId, threadId),
+  );
   const providers = useAtomValue(providersIgnoringCheckedAtAtom(parentRef.environmentId));
   const thread = shell ?? projection?.thread ?? null;
   // `EnvironmentThreadShell` omits `creationSource`; read the underlying wire shell or projection thread.
@@ -413,6 +424,34 @@ export default function SideThreadPane(props: {
           }
           trailing={
             <>
+              {subagentPostbox?.hasPostbox === true ? (
+                <span className="relative inline-flex shrink-0">
+                  <SharedTooltipTrigger
+                    render={
+                      <Button
+                        variant="ghost-muted"
+                        size="icon-xs"
+                        aria-label={gt`Mailbox agent`}
+                        data-postbox-header-button=""
+                        onClick={() => {
+                          useRightPanelStore.getState().open(threadRef, "postbox");
+                          props.onOpenInMainView?.();
+                        }}
+                      >
+                        <MailIcon className="size-3" />
+                      </Button>
+                    }
+                    label={gt`Mailbox agent`}
+                    side="bottom"
+                  />
+                  {subagentPostbox.processingCount > 0 ? (
+                    <span
+                      className="pointer-events-none absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-info"
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                </span>
+              ) : null}
               {subagentStatus !== null ? (
                 <span className="flex shrink-0 items-center gap-1 text-2xs tabular-nums text-muted-foreground">
                   <span

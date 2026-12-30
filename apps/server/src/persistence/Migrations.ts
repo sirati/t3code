@@ -518,6 +518,11 @@ const migrationEntries = [
     () => import("./Migrations/180_PruneSubthreadWorkspaceStates.ts"),
   ],
   [
+    181,
+    "NormalizeLegacyImplicitJobForks",
+    () => import("./Migrations/181_NormalizeLegacyImplicitJobForks.ts"),
+  ],
+  [
     182,
     "ReconcileWorkspaceStateWithGlobalThreads",
     () => import("./Migrations/182_ReconcileWorkspaceStateWithGlobalThreads.ts"),

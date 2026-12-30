@@ -62,10 +62,19 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
+import * as AgentCityService from "../agentCity/AgentCityService.ts";
+import { POSTBOX_TRIAGE_THREAD_ID_PREFIX } from "../agentCity/PostboxVanillaProjection.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import { makeKeptSessionMcpRebinder } from "./KeptSessionMcpRebind.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as AgentCityHandlers from "./toolkits/agentCity/handlers.ts";
+import {
+  AgentCityMailboxToolkit,
+  AgentCityToolkit,
+  POSTBOX_TRIAGE_TOOL_NAME_SET,
+  PostboxTriageToolkit,
+} from "./toolkits/agentCity/tools.ts";
 import * as McpRequestDrain from "./McpRequestDrain.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
@@ -370,6 +379,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const turnCompletionVerifier = yield* Effect.serviceOption(
     TurnCompletionVerifierService.TurnCompletionVerifierService,
   );
+  const agentCity = yield* Effect.serviceOption(AgentCityService.AgentCityService);
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -504,6 +514,14 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       limited.thread === undefined || Option.isNone(turnCompletionVerifier)
         ? undefined
         : yield* turnCompletionVerifier.value.getVerifierSession(limited.thread.threadId);
+    const postboxTriage =
+      limited.thread === undefined
+        ? undefined
+        : Option.isSome(agentCity)
+          ? yield* agentCity.value.getActiveTriageSession(limited.thread.threadId)
+          : limited.thread.threadId.startsWith(POSTBOX_TRIAGE_THREAD_ID_PREFIX)
+            ? { forkThreadId: limited.thread.threadId }
+            : undefined;
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -526,6 +544,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
               parentRunId: verifierSession.parentRunId,
             },
           }),
+      ...(postboxTriage === undefined ? {} : { postboxTriage }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
@@ -1772,6 +1791,16 @@ export const layerEmergencyAckToolkit = servedToolkitRegistration(
   EmergencyHandlers.layer,
 );
 
+const layerAgentCityToolkit = servedToolkitRegistration(AgentCityToolkit, AgentCityHandlers.layer);
+const layerAgentCityMailboxToolkit = servedToolkitRegistration(
+  AgentCityMailboxToolkit,
+  AgentCityHandlers.layerMailboxTools,
+);
+const layerPostboxTriageToolkit = servedToolkitRegistration(
+  PostboxTriageToolkit,
+  AgentCityHandlers.layerPostboxTriage,
+);
+
 const layerDeviceStandardToolkitRegistration = servedToolkitRegistration(
   DeviceStandardToolkit,
   DeviceHandlers.layerStandard,
@@ -1823,6 +1852,8 @@ export const layerTools = Layer.mergeAll(
   layerThreadToolkit,
   layerWorkflowToolkit,
   layerSelfForkToolkit,
+  layerAgentCityToolkit,
+  layerAgentCityMailboxToolkit,
   layerAttachmentToolkit,
   layerProjectRegistration,
   layerFeedbackToolkit,
@@ -2050,6 +2081,9 @@ const layerDeferredListing = McpServer.visibility(
       ) {
         return true;
       }
+      if (scopeValue?.postboxTriage !== undefined && POSTBOX_TRIAGE_TOOL_NAME_SET.has(target)) {
+        return true;
+      }
       if (
         providerSessionId !== undefined &&
         headers[MCP_DIRECT_TOOLS_HEADER]?.trim() === "1" &&
@@ -2139,6 +2173,7 @@ export const layer = layerMcpTransport(
   Layer.mergeAll(
     layerTools,
     layerTurnCompletionVerifierToolkit,
+    layerPostboxTriageToolkit,
     layerToolSearch,
     layerMilestoneEvents,
   ).pipe(Layer.provide(ToolFailures.layer)),

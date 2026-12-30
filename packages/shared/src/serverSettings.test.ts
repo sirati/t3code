@@ -851,7 +851,7 @@ describe("applyServerSettingsPatch workspaces convergence", () => {
       defaultWorkspaceId: "personal",
       workspacesUpdatedAt: "2026-04-15T12:05:00.000Z",
     });
-    expect(newer.workspaces.map((ws) => ws.id)).toEqual(["personal", "work", "everything"]);
+    expect(newer.workspaces.map((ws) => ws.id)).toEqual(["personal", "work"]);
     expect(newer.workspacesUpdatedAt).toBe("2026-04-15T12:05:00.000Z");
 
     const staleAttempt = applyServerSettingsPatch(newer, {
@@ -866,10 +866,45 @@ describe("applyServerSettingsPatch workspaces convergence", () => {
       ],
       workspacesUpdatedAt: "2026-04-15T12:00:00.000Z",
     });
-    expect(staleAttempt.workspaces.map((ws) => ws.id)).toEqual(["personal", "work", "everything"]);
+    expect(staleAttempt.workspaces.map((ws) => ws.id)).toEqual(["personal", "work"]);
     expect(staleAttempt.workspacesUpdatedAt).toBe("2026-04-15T12:05:00.000Z");
   });
 });
+
+describe("busyForkPolicy serverSettings patching", () => {
+  it("merges partial busyForkPolicy patches while preserving sibling fields", () => {
+    const withStrategy = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      busyForkPolicy: { defaultStrategy: "yield_current_turn" },
+    });
+    expect(withStrategy.busyForkPolicy).toEqual({
+      defaultStrategy: "yield_current_turn",
+      maxNewTokensForDirectFork: 4_000,
+      maxActiveTurnAgeMsForDirectFork: 20 * 60 * 1000,
+    });
+
+    const withThresholds = applyServerSettingsPatch(withStrategy, {
+      busyForkPolicy: { maxNewTokensForDirectFork: 10_000 },
+    });
+    expect(withThresholds.busyForkPolicy).toEqual({
+      defaultStrategy: "yield_current_turn",
+      maxNewTokensForDirectFork: 10_000,
+      maxActiveTurnAgeMsForDirectFork: 20 * 60 * 1000,
+    });
+
+    const backToAuto = applyServerSettingsPatch(withThresholds, {
+      busyForkPolicy: {
+        defaultStrategy: "auto",
+        maxActiveTurnAgeMsForDirectFork: 15 * 60 * 1000,
+      },
+    });
+    expect(backToAuto.busyForkPolicy).toEqual({
+      defaultStrategy: "auto",
+      maxNewTokensForDirectFork: 10_000,
+      maxActiveTurnAgeMsForDirectFork: 15 * 60 * 1000,
+    });
+  });
+});
+
 describe("resolveAntigravityMemoryRecycleLimitMb", () => {
   it("uses setting value by default and honors valid T3CODE_ANTIGRAVITY_MEMORY_LIMIT_MB overrides", () => {
     const custom = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {

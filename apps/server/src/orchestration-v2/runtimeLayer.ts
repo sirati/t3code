@@ -75,6 +75,10 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as WorkflowRuntime from "../workflows/WorkflowRuntime.ts";
 import * as UserMessageService from "../userMessage/UserMessageService.ts";
+import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
+import * as AsyncInboxService from "../agentCity/AsyncInboxService.ts";
+import * as ThreadCompactService from "../agentCity/ThreadCompactService.ts";
+import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
 import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadImportService from "./ThreadImportService.ts";
@@ -375,11 +379,32 @@ const layerUserMessageServiceProvided = UserMessageService.layer.pipe(
     Layer.mergeAll(layerEventSink, layerOrchestratorProvided, layerUserMessageNotifier),
   ),
 );
+const layerThreadCompactProvided = ThreadCompactService.layer.pipe(
+  Layer.provide(Layer.merge(layerThreadManagementProvided, layerSideChatCacheForkProvided)),
+);
+const layerAsyncInboxProvided = AsyncInboxService.layer.pipe(
+  Layer.provide(Layer.mergeAll(layerOrchestratorProvided, layerThreadManagementProvided)),
+);
+const layerAgentCityProvided = AgentCityService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      AgentCityStore.layer,
+      layerOrchestratorProvided,
+      layerThreadLaunchProvided,
+      layerThreadManagementProvided,
+      layerThreadCompactProvided,
+      layerSideChatCacheForkProvided,
+      AsyncInboxService.layerMailboxBrokerBridge.pipe(Layer.provide(layerAsyncInboxProvided)),
+    ),
+  ),
+);
 const layerWorkflowsProvided = WorkflowRuntime.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
+      layerThreadCompactProvided,
+      layerAgentCityProvided,
       ThreadIssueService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
     ).pipe(Layer.provideMerge(layerProjectService)),
   ),
@@ -543,6 +568,10 @@ export const layerProduction = Layer.mergeAll(
   layerTurnCompletionVerifierProvided,
   layerWorkflowsProvided,
   layerUserMessageServiceProvided,
+  layerThreadCompactProvided,
+  layerAsyncInboxProvided,
+  AgentCityStore.layer,
+  layerAgentCityProvided,
   layerThreadWorkspaceServiceProvided,
   layerSecretRequestsProvided,
   layerFeedbackStoreProvided,

@@ -1470,6 +1470,10 @@ const threadSendCommand = Command.make("send", {
             OrchestratorMcpThreadSendResult,
           );
           if (flags.wait) {
+            if (sent.runId === null) {
+              yield* flags.json ? printJson(sent) : Console.log("Queued in postbox.");
+              return;
+            }
             return yield* finishRun(tools, {
               threadId,
               runId: sent.runId,

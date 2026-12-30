@@ -518,11 +518,16 @@ describe("v2 thread shell lists", () => {
       },
       pendingRuntimeRequest: { ...request, kind: "command" as const },
     };
+    const legacyImplicitFork = {
+      ...sideChat,
+      id: ThreadId.make("fork-send:legacy-sidechat"),
+      title: "[Fork] Legacy job",
+    };
     const sideChats = threads.sideChatsAtom(parentRef);
     const disposeSideChats = registry.mount(sideChats);
     registry.set(snapshotAtom(environmentId), {
       ...v2ShellSnapshot,
-      threads: [root, sideChat, helper],
+      threads: [root, sideChat, helper, legacyImplicitFork],
     });
     expect(registry.get(parent)?.pendingSubagentRequest).toBe("approval");
     expect(

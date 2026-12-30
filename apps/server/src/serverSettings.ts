@@ -265,11 +265,13 @@ function withLegacySyncedSettingTimestamps(
 export interface SettingsClient {
   readonly secretReferences: boolean;
   readonly httpUsageLimitSources?: boolean;
+  readonly workspaceProfiles?: boolean;
+  /** Client supports native Postbox UI. */
+  readonly postboxUi?: boolean;
   /** Client renders transient provider-error auto-retry natively instead of vanilla fallback. */
   readonly providerErrorRecovery?: boolean;
   /** Client renders clickable inter-agent sender links directly in the folded message header. */
   readonly clickableAgentSender?: boolean;
-  readonly workspaceProfiles?: boolean;
   /** Session-scoped workspace override for vanilla clients (absent/null uses defaultWorkspaceId). */
   readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
 }

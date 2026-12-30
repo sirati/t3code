@@ -29,13 +29,17 @@ export function useThreadTitleMenu(
   if (!thread || denied || !config) return undefined;
   const menu = threadTitleActions(thread, now);
   if (!menu) return undefined;
-  const pin = {
-    id: menu.pin,
-    title:
-      menu.pin === "pinThread"
-        ? m(msg({ context: "verb, thread action" })`Pin`)
-        : m(msg({ context: "verb, thread action" })`Unpin`),
-  };
+  const pinAction = menu.pin;
+  const pin =
+    pinAction === null
+      ? null
+      : {
+          id: pinAction,
+          title:
+            pinAction === "pinThread"
+              ? m(msg({ context: "verb, thread action" })`Pin`)
+              : m(msg({ context: "verb, thread action" })`Unpin`),
+        };
   const settle = {
     id: "settleThread",
     title: m(msg({ context: "verb, thread action" })`Settle`),
@@ -51,7 +55,7 @@ export function useThreadTitleMenu(
   };
   const snooze = { id: "snooze", title: m(msg("Snooze until")) };
   const items = [
-    pin,
+    ...(pin === null ? [] : [pin]),
     ...(menu.snooze ? [snooze] : []),
     primary,
     ...(menu.settleSnoozed ? [settle] : []),
@@ -59,7 +63,7 @@ export function useThreadTitleMenu(
   return {
     items: items.map(({ id, title }) => ({ id, title, group: "thread", on: false })),
     onSelect: async (id: string) => {
-      if (id === pin.id) return void Actions[pin.id](thread);
+      if (pin !== null && id === pin.id) return void Actions[pin.id](thread);
       if (id === primary.id) return void Actions[primary.id](thread);
       if (id === settle.id) return void Actions.settleThread(thread);
       if (id !== snooze.id || !menu.snooze) return;

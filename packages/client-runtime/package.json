@@ -245,6 +245,7 @@
     "./thread-group-editor": "./src/threadGroupEditor.ts",
     "./state/thread-groups": "./src/state/threadGroups.ts",
     "./state/thread-list": "./src/state/threadList.ts",
+    "./state/workspace-profiles": "./src/state/workspaceProfiles.ts",
     "./state/thread-selection": "./src/state/threadSelection.ts",
     "./state/thread-status": "./src/state/threadStatus.ts",
     "./state/thread-list-environments": "./src/state/threadListEnvironments.ts",

@@ -33,6 +33,8 @@ import {
 } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
+import type { T3WorkspaceProfile } from "@t3tools/contracts/workspaceProfiles";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -57,6 +59,7 @@ import {
 } from "../ui/dialog";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { QRCodeSvg } from "../ui/qr-code";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
@@ -509,6 +512,67 @@ export const PairingLinkListRow = memo(function PairingLinkListRow({
     </div>
   );
 });
+
+const DEFAULT_DEVICE_WORKSPACE_VALUE = "__default__";
+
+export function DeviceWorkspaceSelect({
+  workspaces,
+  defaultWorkspaceId,
+  value,
+  disabled,
+  ariaLabel,
+  testId,
+  onChange,
+}: {
+  readonly workspaces: ReadonlyArray<T3WorkspaceProfile>;
+  readonly defaultWorkspaceId: T3WorkspaceProfileId;
+  readonly value: T3WorkspaceProfileId | null | undefined;
+  readonly disabled: boolean;
+  readonly ariaLabel: string;
+  readonly testId?: string;
+  readonly onChange: (workspaceProfileId: T3WorkspaceProfileId | null) => void;
+}) {
+  const gt = useGT();
+  if (workspaces.length <= 1 && value == null) return null;
+  const defaultWorkspace =
+    workspaces.find((workspace) => workspace.id === defaultWorkspaceId) ?? workspaces[0];
+  const defaultOptionLabel = defaultWorkspace
+    ? gt`Default (${{ name: defaultWorkspace.name }})`
+    : gt`Default`;
+  const selectValue =
+    value != null && workspaces.some((workspace) => workspace.id === value)
+      ? value
+      : DEFAULT_DEVICE_WORKSPACE_VALUE;
+  const selectedLabel =
+    selectValue === DEFAULT_DEVICE_WORKSPACE_VALUE
+      ? defaultOptionLabel
+      : (workspaces.find((workspace) => workspace.id === selectValue)?.name ?? defaultOptionLabel);
+
+  return (
+    <Select
+      value={selectValue}
+      disabled={disabled}
+      onValueChange={(next) => {
+        if (next === null) return;
+        const nextWorkspaceId = next === DEFAULT_DEVICE_WORKSPACE_VALUE ? null : next;
+        if ((value ?? null) === nextWorkspaceId) return;
+        onChange(nextWorkspaceId);
+      }}
+    >
+      <SelectTrigger size="xs" className="w-40" aria-label={ariaLabel} data-testid={testId}>
+        <SelectValue>{selectedLabel}</SelectValue>
+      </SelectTrigger>
+      <SelectPopup align="end" alignItemWithTrigger={false} matchTriggerWidth={false}>
+        <SelectItem value={DEFAULT_DEVICE_WORKSPACE_VALUE}>{defaultOptionLabel}</SelectItem>
+        {workspaces.map((workspace) => (
+          <SelectItem key={workspace.id} value={workspace.id}>
+            {workspace.name}
+          </SelectItem>
+        ))}
+      </SelectPopup>
+    </Select>
+  );
+}
 
 type CreatePairingLinkProps = {
   /** Opens the dialog for a new pairing link right away. */

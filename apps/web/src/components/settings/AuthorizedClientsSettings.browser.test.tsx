@@ -1,18 +1,24 @@
 import { RegistryContext } from "@effect/atom-react";
 import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, IsoDateTime } from "@t3tools/contracts/baseSchemas";
 import {
   managedCapabilityDenial,
   type ManagedPolicySummary,
 } from "@t3tools/contracts/managedPolicy";
+import { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
+import type { T3WorkspaceProfile } from "@t3tools/contracts/workspaceProfiles";
 import type * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { render } from "../../../test/render";
-import { CreatePairingLink, PairingLinkListRow } from "./AuthorizedClientsSettings";
+import {
+  CreatePairingLink,
+  DeviceWorkspaceSelect,
+  PairingLinkListRow,
+} from "./AuthorizedClientsSettings";
 
 const localId = EnvironmentId.make("local");
 const serviceId = EnvironmentId.make("service");
@@ -180,5 +186,57 @@ describe("PairingLinkListRow", () => {
 
     await expect.element(screen.getByRole("button", { name: "Copied" })).toBeVisible();
     expect(execCommand).toHaveBeenCalledWith("copy");
+  });
+
+  it("renders DeviceWorkspaceSelect and invokes onChange when switching workspace", async () => {
+    const personalId = T3WorkspaceProfileId.make("personal");
+    const workId = T3WorkspaceProfileId.make("work");
+    const workspaces: ReadonlyArray<T3WorkspaceProfile> = [
+      {
+        id: personalId,
+        name: "Personal",
+        createdAt: IsoDateTime.make("2026-01-01T00:00:00.000Z"),
+        threadViews: [],
+        mailboxQueueDeferrals: [],
+      },
+      {
+        id: workId,
+        name: "Work",
+        createdAt: IsoDateTime.make("2026-01-02T00:00:00.000Z"),
+        threadViews: [],
+        mailboxQueueDeferrals: [],
+      },
+    ];
+    const onChange = vi.fn();
+
+    await using screen = await render(
+      <>
+        <DeviceWorkspaceSelect
+          workspaces={workspaces}
+          defaultWorkspaceId={personalId}
+          value={null}
+          disabled={false}
+          ariaLabel="Workspace for Laptop"
+          onChange={onChange}
+        />
+        <DeviceWorkspaceSelect
+          workspaces={workspaces}
+          defaultWorkspaceId={personalId}
+          value={workId}
+          disabled={false}
+          ariaLabel="Workspace for Living room iPad"
+          onChange={onChange}
+        />
+      </>,
+    );
+
+    const currentSelect = screen.getByRole("combobox", { name: "Workspace for Laptop" });
+    const otherSelect = screen.getByRole("combobox", { name: "Workspace for Living room iPad" });
+    await expect.element(currentSelect).toBeVisible();
+    await expect.element(otherSelect).toBeVisible();
+
+    await userEvent.click(currentSelect);
+    await userEvent.click(page.getByRole("option", { name: "Work" }));
+    expect(onChange).toHaveBeenCalledWith(workId);
   });
 });

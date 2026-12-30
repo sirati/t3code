@@ -299,6 +299,12 @@ const RPC_AGGREGATES = {
   [WS_METHODS.subscribeServerConfig]: "server",
   [WS_METHODS.subscribeServerLifecycle]: "server",
   [WS_METHODS.subscribeAuthAccess]: "auth",
+  [WS_METHODS.workspaceProfilesCreate]: "workspaceProfiles",
+  [WS_METHODS.workspaceProfilesRename]: "workspaceProfiles",
+  [WS_METHODS.workspaceProfilesDelete]: "workspaceProfiles",
+  [WS_METHODS.workspaceProfilesSetDefault]: "workspaceProfiles",
+  [WS_METHODS.workspaceProfilesSetThreadVisibility]: "workspaceProfiles",
+  [WS_METHODS.workspaceProfilesSubscribeThreadStates]: "workspaceProfiles",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 /** Every RPC method name. A method tag outside this set is not a name from the code. */

@@ -562,6 +562,15 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("usage quota rate limit reset recover continue")],
   },
   {
+    id: "workspaces",
+    targetId: "workspaces",
+    title: msg("Workspaces"),
+    to: "/settings/general",
+    searchTerms: [
+      msg("workspace workspaces profiles default switch workspace create workspace views inbox"),
+    ],
+  },
+  {
     id: "working-shelf",
     title: msg("Working section"),
     to: "/settings/general",

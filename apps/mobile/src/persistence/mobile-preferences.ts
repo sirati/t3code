@@ -34,6 +34,11 @@ import {
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
 } from "@t3tools/contracts/threadViews";
+import { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
+import {
+  T3WorkspaceProfile,
+  normalizeWorkspaceProfiles,
+} from "@t3tools/contracts/workspaceProfiles";
 import type { AndroidNavigationStyle } from "../lib/androidNavigationStyle";
 import type { MobileFontId, MobileMonoFontId } from "../lib/fontFamilies";
 import type { ComposerEnterBehavior } from "../lib/composerEnterBehavior";
@@ -140,6 +145,8 @@ const ThreadProject = Schema.Struct({
 const isThreadProject = Schema.is(ThreadProject);
 const isThreadView = Schema.is(ThreadView);
 const isMailboxQueueDeferral = Schema.is(MailboxQueueDeferral);
+const isWorkspaceProfile = Schema.is(T3WorkspaceProfile);
+const isWorkspaceProfileId = Schema.is(T3WorkspaceProfileId);
 
 export interface Preferences {
   readonly readAloud?: ReadAloudSettings;
@@ -229,7 +236,14 @@ export interface Preferences {
   readonly threadListWorkingShelfExpanded?: boolean;
   readonly threadListNotSettledShelfExpanded?: boolean;
   readonly threadListHiddenShelfExpanded?: boolean;
+  readonly threadListOtherWorkspacesShelfExpanded?: boolean;
   readonly activeThreadViewId?: string;
+  /** Device-local active workspace selection (never synced across devices). */
+  readonly activeWorkspaceId?: T3WorkspaceProfileId;
+  /** Last server-assigned workspaceProfileId observed per environment so offline assignments apply once without overriding later manual switches. */
+  readonly observedSessionWorkspaces?: Readonly<Record<string, T3WorkspaceProfileId | null>>;
+  readonly localWorkspaces?: ReadonlyArray<T3WorkspaceProfile>;
+  readonly localWorkspacesUpdatedAt?: string;
   readonly localThreadViews?: ReadonlyArray<ThreadView>;
   readonly localThreadViewsUpdatedAt?: string | null;
   readonly localMailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
@@ -357,7 +371,12 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     threadListWorkingShelfExpanded?: boolean;
     threadListNotSettledShelfExpanded?: boolean;
     threadListHiddenShelfExpanded?: boolean;
+    threadListOtherWorkspacesShelfExpanded?: boolean;
     activeThreadViewId?: string;
+    activeWorkspaceId?: T3WorkspaceProfileId;
+    observedSessionWorkspaces?: Readonly<Record<string, T3WorkspaceProfileId | null>>;
+    localWorkspaces?: ReadonlyArray<T3WorkspaceProfile>;
+    localWorkspacesUpdatedAt?: string;
     localThreadViews?: ReadonlyArray<ThreadView>;
     localThreadViewsUpdatedAt?: string | null;
     localMailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
@@ -621,6 +640,10 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   if (typeof parsed.threadListHiddenShelfExpanded === "boolean") {
     preferences.threadListHiddenShelfExpanded = parsed.threadListHiddenShelfExpanded;
   }
+  if (typeof parsed.threadListOtherWorkspacesShelfExpanded === "boolean") {
+    preferences.threadListOtherWorkspacesShelfExpanded =
+      parsed.threadListOtherWorkspacesShelfExpanded;
+  }
   if (
     typeof parsed.activeThreadViewId === "string" &&
     parsed.activeThreadViewId.trim().length > 0
@@ -628,6 +651,30 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     preferences.activeThreadViewId = parsed.activeThreadViewId.trim();
   } else if (parsed.activeThreadViewId === DEFAULT_THREAD_VIEW_ID) {
     preferences.activeThreadViewId = DEFAULT_THREAD_VIEW_ID;
+  }
+  if (isWorkspaceProfileId(parsed.activeWorkspaceId)) {
+    preferences.activeWorkspaceId = parsed.activeWorkspaceId;
+  }
+  if (
+    typeof parsed.observedSessionWorkspaces === "object" &&
+    parsed.observedSessionWorkspaces !== null &&
+    !Array.isArray(parsed.observedSessionWorkspaces)
+  ) {
+    preferences.observedSessionWorkspaces = Object.fromEntries(
+      Object.entries(parsed.observedSessionWorkspaces).filter(
+        (entry): entry is [string, T3WorkspaceProfileId | null] =>
+          entry[0].length > 0 && (entry[1] === null || isWorkspaceProfileId(entry[1])),
+      ),
+    );
+  }
+  if (Array.isArray(parsed.localWorkspaces)) {
+    const validWorkspaces = parsed.localWorkspaces.filter(isWorkspaceProfile);
+    if (validWorkspaces.length > 0) {
+      preferences.localWorkspaces = normalizeWorkspaceProfiles(validWorkspaces).workspaces;
+    }
+  }
+  if (typeof parsed.localWorkspacesUpdatedAt === "string") {
+    preferences.localWorkspacesUpdatedAt = parsed.localWorkspacesUpdatedAt;
   }
   if (Array.isArray(parsed.localThreadViews)) {
     preferences.localThreadViews = normalizeThreadViews(

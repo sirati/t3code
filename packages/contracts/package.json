@@ -92,6 +92,8 @@
     "./vcs": "./src/vcs.ts",
     "./workflow": "./src/workflow.ts",
     "./workspaceFolders": "./src/workspaceFolders.ts",
+    "./workspaceProfileId": "./src/workspaceProfileId.ts",
+    "./workspaceProfiles": "./src/workspaceProfiles.ts",
     "./worktreeMcp": "./src/worktreeMcp.ts",
     "./worktreeSetup": "./src/worktreeSetup.ts",
     "./wrapped": "./src/wrapped.ts"

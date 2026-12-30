@@ -2,8 +2,10 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import { threadListInboxReturns } from "@t3tools/client-runtime/state/thread-list";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { M } from "gt-react-native";
 import { useEffect } from "react";
 
+import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useStableCallback } from "../../lib/useStableCallback";
 import { appAtomRegistry } from "../../state/atom-registry";
 import {
@@ -25,6 +27,12 @@ export function useMobileMailboxAdvanceRegistration(input: {
     readonly projectId: ProjectId;
   }> | null;
   readonly queuedThreadKeys: ReadonlySet<string>;
+  readonly projectThreadForActiveWorkspace: (
+    thread: EnvironmentThreadShell,
+  ) => EnvironmentThreadShell;
+  readonly isThreadInOtherWorkspaces: (thread: EnvironmentThreadShell) => boolean;
+  readonly getRowSentFromLabel: (thread: EnvironmentThreadShell, resolve: M) => string | null;
+  readonly resolveMessages: M;
   readonly onClearSearch?: (() => void) | undefined;
   readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
 }) {
@@ -38,7 +46,18 @@ export function useMobileMailboxAdvanceRegistration(input: {
       const liveRawThreads = appAtomRegistry.get(
         environmentThreadShells.liveNavigationThreadShellsAtom,
       );
-      const liveThreads = liveRawThreads.length > 0 ? liveRawThreads : input.fallbackThreads;
+      const sourceThreads = liveRawThreads.length > 0 ? liveRawThreads : input.fallbackThreads;
+      const liveThreads = sourceThreads.map(input.projectThreadForActiveWorkspace);
+      const liveOtherWorkspaceKeys = new Set<string>();
+      const liveSentFromKeys = new Set<string>();
+      for (const thread of liveThreads) {
+        const key = scopedThreadKey(thread.environmentId, thread.id);
+        if (input.isThreadInOtherWorkspaces(thread)) {
+          liveOtherWorkspaceKeys.add(key);
+        } else if (input.getRowSentFromLabel(thread, input.resolveMessages) !== null) {
+          liveSentFromKeys.add(key);
+        }
+      }
       const viewProjectRefs = resolveThreadViewProjectRefs(liveActiveView);
       return planMobileMailboxAdvanceTarget({
         activeView: liveActiveView,
@@ -47,6 +66,8 @@ export function useMobileMailboxAdvanceRegistration(input: {
         environmentId: input.environmentId,
         projectRefs: viewProjectRefs ?? input.fallbackProjectRefs,
         now: new Date().toISOString(),
+        otherWorkspaceThreadKeys: liveOtherWorkspaceKeys,
+        sentFromThreadKeys: liveSentFromKeys,
         queuedThreadKeys: input.queuedThreadKeys,
         inboxReturnAt: threadListInboxReturns.returnedAt,
         threadRef,

@@ -1,12 +1,25 @@
-import { EnvironmentId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  EnvironmentId,
+  IsoDateTime,
+  MessageId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import {
   DEFAULT_THREAD_VIEW,
   DEFAULT_THREAD_VIEW_ID,
   type ThreadView,
 } from "@t3tools/contracts/threadViews";
+import {
+  EVERYTHING_WORKSPACE_PROFILE,
+  type T3WorkspaceProfile,
+  type ThreadWorkspaceStateEntry,
+} from "@t3tools/contracts/workspaceProfiles";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentThreadShell } from "./models.ts";
+import { hasUnseenCompletion } from "./threadStatus.ts";
+import { projectThreadShellForWorkspace } from "./workspaceProfiles.ts";
 import {
   buildMailboxDeferralOptions,
   buildThreadListItems,
@@ -1177,5 +1190,96 @@ describe("per-view 4h mailbox snooze with empty-queue auto-return", () => {
     expect(canShowMailboxComposerRequeue({ ...eligible, dictationActive: true })).toBe(false);
     expect(canShowMailboxComposerRequeue({ ...eligible, pendingInput: true })).toBe(false);
     expect(canShowMailboxComposerRequeue({ ...eligible, interactionLocked: true })).toBe(false);
+  });
+
+  it("places globally settled workspace threads exclusively in settledThreads in Mailbox mode even with unseen completion, working-requeue deferral, mailbox snooze, or sentFrom", () => {
+    const personal: T3WorkspaceProfile = {
+      id: "personal",
+      name: "Personal",
+      createdAt: IsoDateTime.make("2026-04-01T00:00:00.000Z"),
+      threadViews: [],
+      mailboxQueueDeferrals: [],
+    };
+    const workspaces = [personal, EVERYTHING_WORKSPACE_PROFILE];
+    const settledThreadId = ThreadId.make("agent-self-settled");
+    const settledKey = `${ENV_A}:${settledThreadId}`;
+
+    const rawSettled = makeThread("agent-self-settled", {
+      settledOverride: "settled",
+      settledAt: "2026-04-10T11:58:00.000Z",
+      lastVisitedAt: "2026-04-10T11:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T11:57:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const activeUnread = makeThread("still-active", {
+      lastVisitedAt: "2026-04-10T10:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T11:30:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+
+    const staleWorkspaceStates: ThreadWorkspaceStateEntry[] = [
+      {
+        threadId: settledThreadId,
+        workspaceId: "personal",
+        seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+        lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+        sentFromWorkspaceId: "work",
+        settledAt: null,
+        archivedAt: null,
+        pinnedAt: IsoDateTime.make("2026-04-10T10:05:00.000Z"),
+        group: null,
+      },
+    ];
+
+    const deferrals = deferMailboxThread([], rawSettled, "2026-04-10T11:40:00.000Z", {
+      requeuedWhileWorking: true,
+      anchorMessageId: "m-1",
+      anchorMessageText: "finish this up",
+    });
+    const viewsWithSnooze = snoozeThreadInMailboxView(
+      [makeCustomView({ id: "mailbox-settle", name: "Mailbox", mode: "mailbox" })],
+      "mailbox-settle",
+      rawSettled,
+      "2026-04-10T11:45:00.000Z",
+    );
+    const mailboxView = resolveActiveThreadView(viewsWithSnooze, "mailbox-settle");
+
+    for (const activeWorkspace of [personal, EVERYTHING_WORKSPACE_PROFILE]) {
+      const projectedSettled = projectThreadShellForWorkspace(rawSettled, {
+        activeWorkspace,
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: staleWorkspaceStates,
+        statesLoaded: true,
+      });
+
+      expect(projectedSettled.settledOverride).toBe("settled");
+      expect(hasUnseenCompletion(projectedSettled)).toBe(false);
+      expect(hasUnseenCompletion(activeUnread)).toBe(true);
+      expect(
+        isThreadInMailQueue(projectedSettled, {
+          now: NOW,
+          deferral: deferrals[0],
+        }),
+      ).toBe(false);
+
+      const partition = partitionThreadList({
+        threads: [projectedSettled, activeUnread],
+        now: NOW,
+        mailboxMode: true,
+        sentFromThreadKeys: new Set([settledKey]),
+        mailboxQueueDeferrals: deferrals,
+        mailboxSnoozes: mailboxView.mailboxSnoozes,
+      });
+      expect(partition.settledThreads.map((t) => t.id)).toEqual(["agent-self-settled"]);
+      expect(partition.activeThreads.map((t) => t.id)).toEqual(["still-active"]);
+      expect(partition.notSettledThreads).toEqual([]);
+      expect(partition.workingThreads).toEqual([]);
+      expect(partition.mailboxSnoozedThreads).toEqual([]);
+    }
   });
 });

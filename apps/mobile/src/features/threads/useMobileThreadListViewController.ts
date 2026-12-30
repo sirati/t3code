@@ -7,12 +7,20 @@ import {
 } from "@t3tools/client-runtime/state/thread-list";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import {
+  planBulkThreadWorkspaceVisibilityChange,
+  resolveExplicitSendSourceWorkspaceId,
+} from "@t3tools/client-runtime/state/workspace-profiles";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { T3WorkspaceProfileId } from "@t3tools/contracts/workspaceProfileId";
+import { useGT, useMessages } from "gt-react-native";
 import { useMemo, useState } from "react";
 
+import * as Dialog from "../../components/ui/Dialog";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useStableCallback } from "../../lib/useStableCallback";
 import { useMobileThreadViews } from "../../state/threadViews";
+import type { useMobileWorkspaces } from "../../state/workspaceProfiles";
 import type { ThreadListRowItem } from "./threadList";
 import type { BulkThreadListHandlers } from "./ThreadListSelectionBar";
 import { useMobileMailboxAdvanceRegistration } from "./useMobileMailboxAdvance";
@@ -44,14 +52,18 @@ export function appendOlderSettledShowMoreItem(input: {
         ? { state: "failed" as const }
         : {}),
   };
-  const insertIndex = input.items.findIndex((entry) => entry.type === "list-hidden-shelf");
+  const insertIndex = input.items.findIndex(
+    (entry) => entry.type === "list-other-workspaces-shelf" || entry.type === "list-hidden-shelf",
+  );
   return insertIndex < 0
     ? [...input.items, showMoreItem]
     : [...input.items.slice(0, insertIndex), showMoreItem, ...input.items.slice(insertIndex)];
 }
 
 export function useMobileThreadListViewController(input: {
+  readonly workspaces: ReturnType<typeof useMobileWorkspaces>;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly workspaceKeyThreads?: ReadonlyArray<EnvironmentThreadShell>;
   readonly environmentId: EnvironmentId | null;
   readonly fallbackProjectRefs: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
@@ -74,6 +86,22 @@ export function useMobileThreadListViewController(input: {
   readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
   readonly onClearSearch?: (() => void) | undefined;
 }) {
+  const gt = useGT();
+  const messages = useMessages();
+  const {
+    workspaces: mobileWorkspaces,
+    activeWorkspace: activeMobileWorkspace,
+    statesByEnvironment: workspaceStatesByEnvironment,
+    isThreadInOtherWorkspaces,
+    shouldArchiveEverywhere,
+    projectThreadForActiveWorkspace,
+    getVisibleWorkspaceIds,
+    getThreadWorkspaceEntries,
+    getBulkThreadWorkspaceEntries,
+    getRowSentFromLabel,
+    setThreadVisibility,
+  } = input.workspaces;
+
   const {
     activeView: activeThreadView,
     isMailboxMode: isMailboxViewMode,
@@ -83,6 +111,73 @@ export function useMobileThreadListViewController(input: {
     setThreadPinned: setThreadPinnedInView,
     setThreadsPinned: setThreadsPinnedInView,
   } = useMobileThreadViews();
+
+  const workspaceKeyThreads = input.workspaceKeyThreads ?? input.threads;
+  const { otherWorkspaceThreadKeys, sentFromThreadKeys } = useMemo(() => {
+    const other = new Set<string>();
+    const sentFrom = new Set<string>();
+    for (const thread of workspaceKeyThreads) {
+      const key = scopedThreadKey(thread.environmentId, thread.id);
+      if (isThreadInOtherWorkspaces(thread)) {
+        other.add(key);
+      } else if (getRowSentFromLabel(thread, messages) !== null) {
+        sentFrom.add(key);
+      }
+    }
+    return { otherWorkspaceThreadKeys: other, sentFromThreadKeys: sentFrom };
+  }, [workspaceKeyThreads, isThreadInOtherWorkspaces, getRowSentFromLabel, messages]);
+
+  const handleSetThreadWorkspaceVisibility = useStableCallback(
+    (targetThread: EnvironmentThreadShell, workspaceId: T3WorkspaceProfileId, visible: boolean) => {
+      const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+        activeWorkspaceId: activeMobileWorkspace.id,
+        targetWorkspaceId: workspaceId,
+        visible,
+      });
+      void setThreadVisibility({
+        threadRef: { environmentId: targetThread.environmentId, threadId: targetThread.id },
+        workspaceId,
+        visible,
+        ...(sentFromWorkspaceId !== null ? { sentFromWorkspaceId } : {}),
+      }).then((succeeded) => {
+        if (!succeeded) {
+          Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);
+        }
+      });
+    },
+  );
+
+  const handleBulkToggleWorkspaceVisibility = useStableCallback(
+    (workspaceId: T3WorkspaceProfileId, targets: ReadonlyArray<EnvironmentThreadShell>) => {
+      const plan = planBulkThreadWorkspaceVisibilityChange({
+        workspaceId,
+        items: targets.map((thread) => ({
+          item: thread,
+          visibleWorkspaceIds: getVisibleWorkspaceIds(thread),
+        })),
+      });
+      if (plan.targets.length === 0) return;
+      const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+        activeWorkspaceId: activeMobileWorkspace.id,
+        targetWorkspaceId: workspaceId,
+        visible: plan.visible,
+      });
+      void Promise.all(
+        plan.targets.map((thread) =>
+          setThreadVisibility({
+            threadRef: { environmentId: thread.environmentId, threadId: thread.id },
+            workspaceId,
+            visible: plan.visible,
+            ...(sentFromWorkspaceId !== null ? { sentFromWorkspaceId } : {}),
+          }),
+        ),
+      ).then((results) => {
+        if (results.some((ok) => !ok)) {
+          Dialog.alert(gt`Could not update workspace visibility`, gt`Try again.`);
+        }
+      });
+    },
+  );
 
   const capabilities = useMemo(
     () => deriveThreadViewListCapabilities(activeThreadView, input.globalWorkingShelfEnabled),
@@ -104,6 +199,10 @@ export function useMobileThreadListViewController(input: {
     environmentId: input.environmentId,
     fallbackProjectRefs: input.fallbackProjectRefs,
     queuedThreadKeys: input.queuedThreadKeys,
+    projectThreadForActiveWorkspace,
+    isThreadInOtherWorkspaces,
+    getRowSentFromLabel,
+    resolveMessages: messages,
     onClearSearch: input.onClearSearch,
     onSelectThread: input.onSelectThread,
   });
@@ -306,6 +405,8 @@ export function useMobileThreadListViewController(input: {
         false,
       );
     },
+    getWorkspaceEntries: getBulkThreadWorkspaceEntries,
+    onToggleWorkspaceVisibility: handleBulkToggleWorkspaceVisibility,
   };
 
   const threadListViewArgs = {
@@ -314,6 +415,9 @@ export function useMobileThreadListViewController(input: {
     hideWorkingShelf: capabilities.hideWorkingShelf,
     mailboxMode: isMailboxViewMode,
     hiddenThreadKeys: capabilities.hiddenThreadKeys,
+    activeWorkspaceId: activeMobileWorkspace.id,
+    otherWorkspaceThreadKeys,
+    sentFromThreadKeys,
     mailboxQueueDeferrals,
     mailboxSnoozes: activeThreadView.mailboxSnoozes,
     pinnedBehavior: activeThreadView.pinnedBehavior,
@@ -350,6 +454,7 @@ export function useMobileThreadListViewController(input: {
         (capabilities.usesDefaultGroups ? rowPermissions.canGroupThreads : true),
       threadGroups: listedThreadGroups,
       isPinnedInView: isThreadPinnedInView(activeThreadView, threadKey, thread.pinnedAt),
+      archiveEverywhere: shouldArchiveEverywhere(thread),
       onSettleThread: viewSettleThread,
       pinningSupported:
         capabilities.pinningEnabled &&
@@ -359,6 +464,9 @@ export function useMobileThreadListViewController(input: {
       onUnpinThread: viewUnpinThread,
       isHiddenInView: isThreadHiddenInView(activeThreadView, threadKey),
       onToggleHideFromView: handleToggleHideFromView,
+      workspaceEntries: getThreadWorkspaceEntries(thread),
+      onSetThreadWorkspaceVisibility: handleSetThreadWorkspaceVisibility,
+      sentFromLabel: getRowSentFromLabel(thread, messages),
     };
   };
 
@@ -371,6 +479,9 @@ export function useMobileThreadListViewController(input: {
     getRowViewProps,
     extraData: {
       activeThreadView,
+      mobileWorkspaces,
+      activeMobileWorkspace,
+      workspaceStatesByEnvironment,
       listedThreadGroups,
     },
   };

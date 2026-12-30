@@ -57,6 +57,7 @@ import { WorkspaceListEmptyDetail } from "../layout/workspace/WorkspaceListEmpty
 import { WorkspaceListHeader } from "../layout/workspace/WorkspaceListHeader";
 import { buildHomeListFilterMenuItems, homeListFilterEnvironments } from "./home-list-filter-menu";
 import { openThreadViewSwitcher, useMobileThreadViews } from "../../state/threadViews";
+import { useMobileWorkspaces } from "../../state/workspaceProfiles";
 
 export function HomeRouteScreen() {
   const gt = useGT();
@@ -85,12 +86,21 @@ export function HomeRouteScreen() {
   useThreadListOnScreen(
     visible && !searching && (!layout.usesSplitView || Boolean(nativePrimaryColumn)),
   );
-  const threads = useLaunchingThreads(
-    useAtomValueWhileVisible(
-      searching ? searchThreadShellsAtom : steadyNavigationThreadShellsAtom,
-      visible,
-    ),
+  const serverThreads = useAtomValueWhileVisible(
+    searching ? searchThreadShellsAtom : steadyNavigationThreadShellsAtom,
+    visible,
   );
+  const {
+    workspaces: mobileWorkspaces,
+    activeWorkspace: activeMobileWorkspace,
+    selectWorkspace: selectMobileWorkspace,
+    projectThreadForActiveWorkspace,
+  } = useMobileWorkspaces();
+  const projectedServerThreads = useMemo(
+    () => serverThreads.map(projectThreadForActiveWorkspace),
+    [serverThreads, projectThreadForActiveWorkspace],
+  );
+  const threads = useLaunchingThreads(projectedServerThreads);
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
   const navigation = useNavigation();
   const selectTab = useSelectWorkspaceTab();
@@ -256,6 +266,13 @@ export function HomeRouteScreen() {
               activeViewId: activeThreadView.id,
               onSelectView: selectThreadView,
               onManageViews: () => openThreadViewSwitcher(),
+              workspaces: mobileWorkspaces.map((workspaceItem) => ({
+                id: workspaceItem.id,
+                name: workspaceItem.name,
+              })),
+              activeWorkspaceId: activeMobileWorkspace.id,
+              onSelectWorkspace: selectMobileWorkspace,
+              onManageWorkspaces: () => openSettings(navigation, "SettingsWorkspaces"),
               selectedEnvironmentId,
               selectedProjectKey,
               onEnvironmentChange: setSelectedEnvironmentId,
@@ -330,6 +347,7 @@ export function HomeRouteScreen() {
         selectedProjectKey={selectedProjectKey}
         selection={effectiveSelection}
         threads={threads}
+        workspaceKeyThreads={projectedServerThreads}
         visible={visible}
       />
     </>

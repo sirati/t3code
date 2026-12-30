@@ -49,6 +49,8 @@ export interface PlanMobileMailboxAdvanceInput {
     readonly projectId: ProjectId;
   }> | null;
   readonly now: string;
+  readonly otherWorkspaceThreadKeys: ReadonlySet<string>;
+  readonly sentFromThreadKeys: ReadonlySet<string>;
   readonly queuedThreadKeys: ReadonlySet<string>;
   readonly inboxReturnAt?: (thread: EnvironmentThreadShell) => number | undefined;
   readonly threadRef: ScopedThreadRef;
@@ -77,6 +79,8 @@ export function planMobileMailboxAdvanceTarget(
     workingShelfEnabled: true,
     mailboxMode: true,
     hiddenThreadKeys: threadViewHiddenKeysSet(input.activeView),
+    otherWorkspaceThreadKeys: input.otherWorkspaceThreadKeys,
+    sentFromThreadKeys: input.sentFromThreadKeys,
     mailboxQueueDeferrals: input.mailboxQueueDeferrals,
     mailboxSnoozes: input.activeView.mailboxSnoozes,
     pinnedBehavior: input.activeView.pinnedBehavior,

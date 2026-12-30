@@ -85,6 +85,7 @@ function layerDesktopWindow(
   input: {
     readonly activate?: Effect.Effect<void>;
     readonly flushMainWindowBounds?: Effect.Effect<void>;
+    readonly prepareRelaunchHandoff?: Effect.Effect<void>;
   } = {},
 ) {
   return Layer.succeed(DesktopWindow.DesktopWindow, {
@@ -97,6 +98,7 @@ function layerDesktopWindow(
     handleBackendReady: () => Effect.void,
     handleBackendNotReady: Effect.void,
     flushMainWindowBounds: input.flushMainWindowBounds ?? Effect.void,
+    prepareRelaunchHandoff: input.prepareRelaunchHandoff ?? Effect.void,
     prepareCaptureReveal: Effect.void,
     dispatchMenuAction: () => Effect.void,
     dispatchSnapShotEvent: () => Effect.void,
@@ -278,6 +280,72 @@ describe("DesktopLifecycle", () => {
       );
 
       assert.deepEqual(options, { execPath: "/opt/T3 Code/t3code", args: ["--no-sandbox"] });
+    }),
+  );
+
+  it.effect("prepares window relaunch handoff before shutdown and relaunch", () =>
+    Effect.gen(function* () {
+      const events: string[] = [];
+      const relaunched = yield* Deferred.make<void>();
+      const shutdownRequested = yield* Deferred.make<void>();
+      const layerEnvironment = Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+        platform: "darwin",
+        isDevelopment: false,
+      } as DesktopEnvironment.DesktopEnvironment["Service"]);
+      const layerShutdown = Layer.succeed(DesktopShutdown.DesktopShutdown, {
+        request: Effect.sync(() => {
+          events.push("shutdown");
+        }).pipe(Effect.andThen(Deferred.succeed(shutdownRequested, undefined)), Effect.asVoid),
+        awaitRequest: Deferred.await(shutdownRequested),
+        markComplete: Effect.void,
+        awaitComplete: Effect.void,
+        isComplete: Effect.succeed(true),
+      });
+      const layer = DesktopLifecycle.layer.pipe(
+        Layer.provideMerge(
+          layerElectronApp(
+            new Map(),
+            Effect.void,
+            () => Effect.void,
+            () =>
+              Effect.sync(() => {
+                events.push("relaunch");
+              }).pipe(Effect.andThen(Deferred.succeed(relaunched, undefined)), Effect.asVoid),
+          ),
+        ),
+        Layer.provideMerge(layerElectronTheme),
+        Layer.provideMerge(layerElectronWindow()),
+        Layer.provideMerge(
+          layerDesktopWindow({
+            prepareRelaunchHandoff: Effect.sync(() => {
+              events.push("prepareRelaunchHandoff");
+            }),
+            flushMainWindowBounds: Effect.sync(() => {
+              events.push("flushMainWindowBounds");
+            }),
+          }),
+        ),
+        Layer.provideMerge(layerEnvironment),
+        Layer.provideMerge(layerShutdown),
+        Layer.provideMerge(DesktopState.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
+        yield* lifecycle.relaunch("external bundle update");
+        yield* Deferred.await(relaunched);
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.ExecutablePath, "/Applications/T3 Code.app"),
+        Effect.provideService(HostProcess.Arguments, ["/Applications/T3 Code.app"]),
+      );
+
+      assert.deepEqual(events, [
+        "prepareRelaunchHandoff",
+        "flushMainWindowBounds",
+        "shutdown",
+        "relaunch",
+      ]);
     }),
   );
 

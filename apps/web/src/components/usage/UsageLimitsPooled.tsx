@@ -51,6 +51,7 @@ import {
   cursorUsageWindowDetails,
   formatDuration,
   formatResetsIn,
+  limitPoolHeading,
   resetCreditChoices,
 } from "@t3tools/shared/usageLimitsCopy";
 
@@ -810,7 +811,8 @@ function PoolSection({
   readonly links: readonly ExternalUsageLink[];
 }) {
   const color = barColor(pool.driver);
-  const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
+  const providerLabel = providerClients.get(pool.driver)?.label ?? String(pool.driver);
+  const label = limitPoolHeading(pool, providerLabel);
   const windows = displayLimitWindows(pool);
   const m = useMessages();
   return (
@@ -861,7 +863,7 @@ export function UsageLimitsPooled({
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
   const pools = collectLimitPools(collectLimitAccounts(presentations), now);
-  const quotaSources = collectHttpQuotaSources(presentations);
+  const quotaSources = collectHttpQuotaSources(presentations, now);
   const notices = collectLimitNotices(presentations, m);
   const externalLinks = collectExternalUsageLinks(presentations, m);
   const unplacedLinks = externalLinks.filter(
@@ -878,15 +880,23 @@ export function UsageLimitsPooled({
         </p>
       ) : null}
       <SegmentPopoverContext value={segmentPopover}>
-        {pools.map((pool) => (
-          <Fragment key={pool.driver}>
-            <PoolSection
-              pool={pool}
-              now={now}
-              links={externalLinks.filter((link) => link.driver === pool.driver)}
-            />
-          </Fragment>
-        ))}
+        {pools.map((pool, index) => {
+          const isFirstPoolForDriver =
+            pools.findIndex((candidate) => candidate.driver === pool.driver) === index;
+          return (
+            <Fragment key={pool.id}>
+              <PoolSection
+                pool={pool}
+                now={now}
+                links={
+                  isFirstPoolForDriver
+                    ? externalLinks.filter((link) => link.driver === pool.driver)
+                    : []
+                }
+              />
+            </Fragment>
+          );
+        })}
       </SegmentPopoverContext>
       <Popover handle={segmentPopover} actionsRef={segmentPopoverActions}>
         {({ payload }) =>

@@ -8040,6 +8040,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // deleted or listed under another, whose group may be stale. The source's lock is held here.
     const groupsFork =
       command.sideChat !== true &&
+      command.asSubagent !== true &&
       !sourceDeleted &&
       canShareGroup(sourceProjection.thread) &&
       (yield* serverSettings.getSettings.pipe(Effect.orDie)).threadGroupsEnabled;
@@ -8064,6 +8065,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         targetThreadId: command.targetThreadId,
         ...(command.title === undefined ? {} : { title: command.title }),
         ...(command.sideChat ? { sideChat: true } : {}),
+        ...(command.asSubagent ? { asSubagent: true } : {}),
         ...(group === undefined ? {} : { group }),
         createdBy: command.createdBy,
         creationSource: command.creationSource,
@@ -11333,12 +11335,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               pendingForkTransfer.sourceThreadId,
               ["runs", "attempts", "providerThreads", "providerTurns", "providerSessions"],
               pendingForkTransfer.sourcePoint.runId === undefined
-                ? { supersededAttemptsOnly: true, providerThreadIds: [], providerTurnIds: [] }
+                ? {
+                    supersededAttemptsOnly: true,
+                    providerThreadIds: [],
+                    providerTurnIds: [],
+                    includeDetachedProviderSessions: true,
+                  }
                 : {
                     forkSource: {
                       point: { type: "run", runId: pendingForkTransfer.sourcePoint.runId },
                       withLaterWork: true,
                     },
+                    includeDetachedProviderSessions: true,
                   },
             )
             .pipe(

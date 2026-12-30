@@ -15,6 +15,7 @@ import type { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
@@ -32,6 +33,7 @@ import {
 import { providerOptionDescriptors, refuseAgentModePick } from "../../delegatedTaskModes.ts";
 import { firstLineTitle } from "../../firstLineTitle.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import { CliproxyAccountPinStore } from "../../../provider/antigravityAuthSupport.ts";
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
@@ -284,8 +286,22 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           }
           const targetThreadId = ThreadId.make(`${commandId}:fork`);
           const title = firstLineTitle(input.title);
-          const result = yield* threads
-            .dispatch({
+          const pinStore = yield* CliproxyAccountPinStore;
+          const alreadyPinned = pinStore.getPinnedAccount(targetThreadId) !== undefined;
+          let pinnedByTransfer = false;
+          if (!alreadyPinned) {
+            const preferredAccount =
+              (yield* pinStore
+                .resolveBoundAccount(projection.thread.id)
+                .pipe(Effect.orElseSucceed(() => undefined))) ??
+              pinStore.getPinnedAccount(projection.thread.id);
+            if (preferredAccount !== undefined) {
+              pinStore.pinThreadAccount(targetThreadId, preferredAccount);
+              pinnedByTransfer = true;
+            }
+          }
+          const dispatchExit = yield* Effect.exit(
+            threads.dispatch({
               type: "thread.fork",
               commandId,
               sourceThreadId: projection.thread.id,
@@ -294,8 +310,18 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               ...(title === undefined ? {} : { title }),
               createdBy: "agent",
               creationSource: "mcp",
-            })
-            .pipe(Effect.mapError(dispatchFailure));
+            }),
+          );
+          if (Exit.isFailure(dispatchExit)) {
+            if (pinnedByTransfer) {
+              pinStore.clearPinnedAccount(targetThreadId);
+              pinStore.forgetThread(targetThreadId);
+            }
+            return yield* Effect.failCause(dispatchExit.cause).pipe(
+              Effect.mapError(dispatchFailure),
+            );
+          }
+          const result = dispatchExit.value;
           const workspaceProfiles = yield* Effect.serviceOption(
             WorkspaceProfileService.WorkspaceProfileService,
           );

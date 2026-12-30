@@ -49,6 +49,17 @@ export function forkableSourceRunStatusError(
   return `Fork source run ${run.id} is ${run.status}; in-progress and rolled-back runs cannot be forked.`;
 }
 
+/**
+ * Fiber-scoped parent override for server-initiated `asSubagent: true` forks (e.g. postbox
+ * escalations forked from the owner thread's run for context/cache, but attached under `[postbox]`).
+ */
+export class ForkAttachParentOverride extends Context.Reference<ThreadId | undefined>(
+  "t3/orchestration-v2/ThreadForkService/ForkAttachParentOverride",
+  {
+    defaultValue: () => undefined,
+  },
+) {}
+
 export interface ThreadForkServiceV2Shape {
   readonly plan: (input: {
     readonly sourceProjection: Pick<OrchestrationV2ThreadProjection, "thread">;
@@ -61,6 +72,8 @@ export interface ThreadForkServiceV2Shape {
     readonly targetThreadId: ThreadId;
     readonly title?: string;
     readonly sideChat?: boolean;
+    readonly asSubagent?: boolean;
+    readonly attachParentThreadId?: ThreadId;
     /** The group the fork joins: its source's, or one made for both. Not for a side chat. */
     readonly group?: ThreadGroup;
     readonly createdBy: OrchestrationV2Actor;
@@ -80,12 +93,32 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
     plan: Effect.fn("ThreadForkService.plan")(function* (input) {
       const { sourceRun } = input;
       const sourceLineage = input.sourceProjection.thread.lineage;
+      const isServerSideChat = input.createdBy === "system" && input.creationSource === "server";
       // A task a linked environment delegated here is a subagent of a remote thread.
+      // Server-initiated ephemeral side chats (e.g. postbox triage, escalation, reminder, verifier forks)
+      // may fork from subagents, while nested side chats remain forbidden.
+      const attachParentThreadId = input.attachParentThreadId ?? (yield* ForkAttachParentOverride);
+      if (input.asSubagent && !isServerSideChat) {
+        return yield* new ThreadForkPlanError({
+          sourceThreadId: input.sourceProjection.thread.id,
+          targetThreadId: input.targetThreadId,
+          cause: "Only server-initiated forks may attach as subagents.",
+        });
+      }
+      if (attachParentThreadId !== undefined && (!input.asSubagent || !isServerSideChat)) {
+        return yield* new ThreadForkPlanError({
+          sourceThreadId: input.sourceProjection.thread.id,
+          targetThreadId: input.targetThreadId,
+          cause: "attachParentThreadId is only supported on server-initiated asSubagent forks.",
+        });
+      }
       if (
         input.sideChat &&
+        !input.asSubagent &&
         (sourceLineage.sideChat ||
-          sourceLineage.relationshipToParent === "subagent" ||
-          input.sourceProjection.thread.delegatedFrom !== undefined)
+          (!isServerSideChat &&
+            (sourceLineage.relationshipToParent === "subagent" ||
+              input.sourceProjection.thread.delegatedFrom !== undefined)))
       ) {
         return yield* new ThreadForkPlanError({
           sourceThreadId: input.sourceProjection.thread.id,
@@ -138,11 +171,13 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         titleRenamed: input.createdBy === "agent" && input.title !== undefined,
         activeProviderThreadId: null,
         lineage: {
-          parentThreadId: input.sourceProjection.thread.id,
-          relationshipToParent: "fork",
+          parentThreadId: attachParentThreadId ?? input.sourceProjection.thread.id,
+          relationshipToParent: input.asSubagent ? "subagent" : "fork",
           rootThreadId: sourceLineage.rootThreadId,
           ...(contextThreadId === null ? {} : { sideChatContextThreadId: contextThreadId }),
-          ...(input.sideChat ? { sideChat: true } : {}),
+          ...(input.sideChat && (!input.asSubagent || sourceRun === null)
+            ? { sideChat: true }
+            : {}),
         },
         forkedFrom:
           sourceRun === null

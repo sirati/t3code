@@ -944,6 +944,27 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
     // Stored for when the task binds a thread; a new thread per run has no turn to steer.
     expect(upserts.at(-1)).toMatchObject({ sendMode: "auto" });
     expect(steering.structuredContent).toMatchObject({ sendMode: "queue" });
+    const forkRejoin = yield* call("schedule_task", {
+      scheduledTaskId: "task-auto",
+      sendMode: "fork_rejoin",
+    });
+    expect(upserts.at(-1)).toMatchObject({ sendMode: "fork_rejoin" });
+    expect(forkRejoin.structuredContent).toMatchObject({ sendMode: "queue" });
+    const boundForkRejoin = yield* call("schedule_task", {
+      scheduledTaskId: "task-bound",
+      sendMode: "fork_rejoin",
+    });
+    expect(upserts.at(-1)).toMatchObject({ sendMode: "fork_rejoin" });
+    expect(boundForkRejoin.structuredContent).toMatchObject({ sendMode: "fork_rejoin" });
+    const backToQueue = yield* call("schedule_task", {
+      scheduledTaskId: "task-bound",
+      sendMode: "queue",
+    });
+    expect(backToQueue.structuredContent).toMatchObject({ sendMode: "queue" });
+    const listed = yield* call("list_scheduled_tasks", { scheduledTaskId: "task-bound" });
+    expect(listed.structuredContent).toMatchObject({
+      tasks: [expect.objectContaining({ scheduledTaskId: "task-bound", sendMode: "fork_rejoin" })],
+    });
     const incomplete = yield* call("schedule_task", { prompt: "Run nightly" });
     expect(declaredFailure(incomplete)).toMatchObject({ code: "invalid_request" });
   }).pipe(
@@ -955,12 +976,26 @@ it.effect("a caller cannot rewrite a scheduled task that runs above its own mode
               tasks: [
                 scheduledTask("task-full-access", "full-access"),
                 scheduledTask("task-auto", "auto"),
+                {
+                  ...scheduledTask("task-bound", "auto"),
+                  threadId: ThreadId.make("thread-bound"),
+                  threadMode: "continue",
+                  sendMode: "fork_rejoin",
+                },
               ],
             }),
           upsert: (input) =>
             Effect.sync(() => {
               upserts.push(input);
-              const base = scheduledTask(input.id ?? "task-auto", "auto");
+              const base =
+                input.id === "task-bound"
+                  ? {
+                      ...scheduledTask("task-bound", "auto"),
+                      threadId: ThreadId.make("thread-bound"),
+                      threadMode: "continue" as const,
+                      sendMode: "fork_rejoin" as const,
+                    }
+                  : scheduledTask(input.id ?? "task-auto", "auto");
               return {
                 task: {
                   ...base,

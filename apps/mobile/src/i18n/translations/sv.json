@@ -7435,6 +7435,8 @@
   "a49146194dd37d55": "Väntar tills den aktuella omgången är klar och startar sedan en ny omgång.",
   "db00c929f2ff47c0": "Styr om eller starta",
   "8f978068b714399f": "Styr om den aktuella omgången när den kan ta emot ny inmatning. Annars fungerar det som ”Köa”, som startar en ny omgång när tråden är inaktiv.",
+  "d75bd920ec5b22bb": "Forka och återanslut",
+  "793e7ddb9ff68cec": "Kontrollerar påminnelsen i en isolerad fork först och väcker bara tråden eller meddelar dig när åtgärd krävs.",
   "e28153207f21dbf5": "Dagligen kl. 02:00",
   "c7ad0565a997b609": "Nattlig beroendekontroll",
   "a9578aef80c2bf95": "Uppdatera inaktuella beroenden och öppna en PR om testerna går igenom.",

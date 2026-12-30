@@ -9,6 +9,7 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
   PROVIDER_ERROR_RECOVERY_CAPABILITY,
   PROXY_LIMIT_RECOVERY_CAPABILITY,
+  SCHEDULED_TASK_FORK_REJOIN_CAPABILITY,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts/environment";
@@ -59,6 +60,7 @@ export function appendOrchestrationProtocol(socketUrl: string): string {
       PROVIDER_ERROR_RECOVERY_CAPABILITY,
       WORKSPACE_PROFILES_CAPABILITY,
       POSTBOX_UI_CAPABILITY,
+      SCHEDULED_TASK_FORK_REJOIN_CAPABILITY,
     ].join(","),
   );
   return url.toString();

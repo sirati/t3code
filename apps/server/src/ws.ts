@@ -51,6 +51,7 @@ import {
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
   POSTBOX_UI_CAPABILITY,
   PROVIDER_ERROR_RECOVERY_CAPABILITY,
+  SCHEDULED_TASK_FORK_REJOIN_CAPABILITY,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -105,7 +106,7 @@ import {
   type RelayClientInstallProgressEvent,
 } from "@t3tools/contracts/relayClient";
 import { type RpcScopeAuthorization, WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
-import type { ScheduledTaskListResult } from "@t3tools/contracts/scheduledTask";
+import type { ScheduledTask, ScheduledTaskListResult } from "@t3tools/contracts/scheduledTask";
 import {
   type CompactServerConfig,
   type ServerConfig as ClientServerConfig,
@@ -1496,6 +1497,7 @@ function readSettingsClient(url: URL) {
     workspaceProfiles: capabilities.includes(WORKSPACE_PROFILES_CAPABILITY),
     postboxUi: capabilities.includes(POSTBOX_UI_CAPABILITY),
     providerErrorRecovery: capabilities.includes(PROVIDER_ERROR_RECOVERY_CAPABILITY),
+    scheduledTaskForkRejoin: capabilities.includes(SCHEDULED_TASK_FORK_REJOIN_CAPABILITY),
   };
 }
 
@@ -3898,14 +3900,30 @@ const layerWsRpc = (
         const hostResources = yield* HostResources.HostResources;
         const processResourceMonitor = yield* ProcessResourceMonitor.ProcessResourceMonitor;
         const relayClient = yield* RelayClient.RelayClient;
+        const supportsScheduledTaskForkRejoin = settingsClient.scheduledTaskForkRejoin === true;
+        const projectTaskForClient = (task: ScheduledTask): ScheduledTask =>
+          ScheduledTasks.projectScheduledTaskForClient(task, supportsScheduledTaskForkRejoin);
+        const projectTaskMutationForClient = <T extends { readonly task: ScheduledTask }>(
+          result: T,
+        ): T => {
+          const task = projectTaskForClient(result.task);
+          return task === result.task ? result : { ...result, task };
+        };
         // Webhook URLs start agents; expose them only to operate-scoped sessions while keeping tasks readable.
-        const withVisibleWebhookUrls = (result: ScheduledTaskListResult): ScheduledTaskListResult =>
-          currentSession.scopes.includes(AuthOrchestrationOperateScope)
-            ? result
-            : {
-                ...result,
-                tasks: result.tasks.map(({ webhook: _webhook, ...task }) => task),
-              };
+        const withVisibleWebhookUrls = (
+          result: ScheduledTaskListResult,
+        ): ScheduledTaskListResult => {
+          const canOperate = currentSession.scopes.includes(AuthOrchestrationOperateScope);
+          return {
+            ...result,
+            tasks: result.tasks.map((task) => {
+              const projected = projectTaskForClient(task);
+              if (canOperate) return projected;
+              const { webhook: _webhook, ...withoutWebhook } = projected;
+              return withoutWebhook;
+            }),
+          };
+        };
         const projectCommands = projectCommandsForScopes(currentSession.scopes);
         const authorizeEffect = <A, E, R>(
           requiredScope: AuthEnvironmentScope,
@@ -4468,10 +4486,12 @@ const layerWsRpc = (
           [WS_METHODS.workflowsDeleteDefinition]: (input) => workflowDefinitions.remove(input.name),
           [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
             scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
-          [WS_METHODS.scheduledTasksUpsert]: (input) => scheduledTasks.upsert(input),
+          [WS_METHODS.scheduledTasksUpsert]: (input) =>
+            scheduledTasks.upsert(input).pipe(Effect.map(projectTaskMutationForClient)),
           [WS_METHODS.scheduledTasksSetEnabled]: (input) =>
             Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
               Effect.andThen(scheduledTasks.setEnabled(input)),
+              Effect.map(projectTaskMutationForClient),
             ),
           [WS_METHODS.homeWidgetsSubscribe]: (_input) => homeWidgets.subscribeList(),
           [WS_METHODS.homeWidgetsApplyEdits]: (input) =>
@@ -4489,10 +4509,12 @@ const layerWsRpc = (
           [WS_METHODS.scheduledTasksRunNow]: (input) =>
             Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
               Effect.andThen(scheduledTasks.runNow(input)),
+              Effect.map(projectTaskMutationForClient),
             ),
           [WS_METHODS.scheduledTasksRotateWebhookToken]: (input) =>
             Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
               Effect.andThen(scheduledTasks.rotateWebhookToken(input)),
+              Effect.map(projectTaskMutationForClient),
             ),
           [WS_METHODS.guestShareCreate]: (input) =>
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(

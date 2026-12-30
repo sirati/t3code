@@ -4208,6 +4208,120 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           assert.equal(yield* Ref.get(upserted), 1);
         }),
     );
+
+    it.effect("creates, updates, and lists scheduled tasks with fork_rejoin sendMode", () =>
+      Effect.gen(function* () {
+        const stored = yield* Ref.make<ReadonlyArray<ScheduledTask>>([]);
+        const base = task({
+          schedule: { type: "interval", everyMs: 600_000 },
+          webhook: undefined,
+          threadId: boundThreadId,
+          threadMode: "continue",
+          sendMode: "queue",
+        });
+        const threadScope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:scheduled"),
+          requestNamespace: "thread:scheduled",
+          thread: {
+            threadId: boundThreadId,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            providerSessionId: ProviderSessionId.make("ps:scheduled"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const boundShell = {
+          ...liveThreadShell(boundThreadId, { runtimeMode: "approval-required" }),
+          projectId,
+          modelSelection: base.modelSelection,
+        };
+        const layer = layerOrchestratorMcp({
+          wrapGit: (real) =>
+            GitVcsDriver.GitVcsDriver.of({
+              ...real,
+              resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+              resolveDefaultBranchName: () => Effect.succeed("main"),
+              resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
+            }),
+          wrapThreads: (real) =>
+            ThreadManagementService.ThreadManagementService.of({
+              ...real,
+              getThreadShell: (threadId) =>
+                Effect.succeed(threadId === boundThreadId ? boundShell : null),
+              getThreadRecords: () => Effect.succeed(idleThreadProjection(boundShell) as never),
+            }),
+          wrapProjects: (real) =>
+            ProjectService.ProjectService.of({
+              ...real,
+              getById: (id) =>
+                Effect.succeedSome(
+                  makeProject({
+                    id,
+                    workspaceRoot: "/repo/scheduled",
+                    defaultModelSelection: base.modelSelection,
+                  }),
+                ),
+            }),
+          wrapScheduledTasks: (real) =>
+            ScheduledTaskService.ScheduledTaskService.of({
+              ...real,
+              list: () => Ref.get(stored).pipe(Effect.map((tasks) => ({ tasks }))),
+              upsert: (input) =>
+                Effect.gen(function* () {
+                  const next: ScheduledTask = {
+                    ...base,
+                    id: input.id ?? base.id,
+                    title: input.title,
+                    prompt: input.prompt,
+                    enabled: input.enabled,
+                    threadId: input.threadId ?? null,
+                    ...(input.threadMode === undefined ? {} : { threadMode: input.threadMode }),
+                    sendMode: input.sendMode ?? "queue",
+                  };
+                  yield* Ref.set(stored, [next]);
+                  return { task: next };
+                }),
+            }),
+        });
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+        );
+
+        const created = yield* mcp.scheduleTask(threadScope, {
+          projectId,
+          prompt: "Check CI in an isolated fork",
+          schedule: { type: "interval", everyMs: 600_000 },
+          bindToCurrentThread: true,
+          sendMode: "fork_rejoin",
+        });
+        assert.equal(created.sendMode, "fork_rejoin");
+
+        const switchedToQueue = yield* mcp.updateScheduledTask(threadScope, {
+          scheduledTaskId: created.scheduledTaskId,
+          sendMode: "queue",
+        });
+        assert.equal(switchedToQueue.sendMode, "queue");
+
+        const switchedToAuto = yield* mcp.updateScheduledTask(threadScope, {
+          scheduledTaskId: created.scheduledTaskId,
+          sendMode: "auto",
+        });
+        assert.equal(switchedToAuto.sendMode, "auto");
+
+        const switchedBackToFork = yield* mcp.updateScheduledTask(threadScope, {
+          scheduledTaskId: created.scheduledTaskId,
+          sendMode: "fork_rejoin",
+        });
+        assert.equal(switchedBackToFork.sendMode, "fork_rejoin");
+
+        const listed = yield* mcp.listScheduledTasks(threadScope, {
+          projectId,
+          scheduledTaskId: created.scheduledTaskId,
+        });
+        assert.equal(listed.tasks[0]?.sendMode, "fork_rejoin");
+      }),
+    );
   });
 
   describe("the base branch of an unbound scheduled task", () => {

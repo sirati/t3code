@@ -12668,6 +12668,8 @@
   "a49146194dd37d55": "Espera o turno atual terminar e então inicia um novo turno.",
   "db00c929f2ff47c0": "Direcionar ou iniciar",
   "8f978068b714399f": "Direciona o turno atual quando ele pode receber novas instruções. Caso contrário, funciona como “Enfileirar”, que inicia um novo turno quando a thread está ociosa.",
+  "d75bd920ec5b22bb": "Fazer fork e retornar",
+  "793e7ddb9ff68cec": "Verifica o lembrete primeiro em um fork isolado e só desperta a thread ou notifica você quando alguma ação é necessária.",
   "7434809c62781474": "Na fila",
   "bbf04c5214fca9bb": "Entrega",
   "0f383e3376d7de0b": ["Verificando o acesso em ", ["target"], "…"],

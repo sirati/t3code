@@ -79,6 +79,7 @@ const state = vi.hoisted(() => ({
   providers: null as unknown as Atom.Writable<ReadonlyArray<ServerProvider>>,
   settings: null as unknown as UnifiedSettings,
   upsert: vi.fn(),
+  capabilities: { oneTimeSchedules: true } as Record<string, boolean>,
 }));
 const secondaryId = EnvironmentId.make("secondary");
 const permissions = new Map<string, Atom.Writable<boolean>>();
@@ -103,6 +104,7 @@ function setup() {
   state.providers = Atom.make<ReadonlyArray<ServerProvider>>([]);
   state.settings = DEFAULT_UNIFIED_SETTINGS;
   state.upsert.mockReset().mockReturnValue(Effect.succeed({ id: task.id }));
+  state.capabilities = { oneTimeSchedules: true };
   permissions.clear();
   taskLists.clear();
   permissions.set(environmentId, Atom.make(true));
@@ -126,7 +128,7 @@ function environment() {
     entry: { target: { _tag: "PrimaryConnectionTarget" } },
     connection: { phase: state.pendingPhase ?? (state.connected ? "connected" : "disconnected") },
     serverConfig: state.connected
-      ? { environment: { platform: "linux", capabilities: { oneTimeSchedules: true } } }
+      ? { environment: { platform: "linux", capabilities: state.capabilities } }
       : null,
   };
 }
@@ -438,5 +440,53 @@ describe("ScheduledTasksSettings", () => {
     await expect.element(create).toBeEnabled();
     await create.click();
     await expect.element(page.getByLabelText("Runs on")).toHaveTextContent("Secondary");
+  });
+
+  it("offers Fork & rejoin delivery when supported, saves it, and normalizes on webhook switch", async () => {
+    setupEffortTask();
+    state.capabilities = {
+      oneTimeSchedules: true,
+      scheduledTaskSendMode: true,
+      scheduledTaskForkRejoin: true,
+    };
+    state.tasks = [{ ...task, threadMode: "continue", sendMode: "queue" }];
+    await using screen = await render(<ScheduledTasksSettings taskId={task.id} />);
+
+    const delivery = page.getByRole("combobox", { name: "Delivery" });
+    await delivery.click();
+    await expect.element(page.getByRole("option", { name: "Fork & rejoin" })).toBeVisible();
+    await page.getByRole("option", { name: "Fork & rejoin" }).click();
+    await expect.element(delivery).toHaveTextContent("Fork & rejoin");
+
+    await page.getByRole("button", { name: "Save task" }).click();
+    await vi.waitFor(() =>
+      expect(state.upsert).toHaveBeenLastCalledWith(expect.anything(), {
+        environmentId,
+        input: expect.objectContaining({ id: task.id, sendMode: "fork_rejoin" }),
+      }),
+    );
+
+    // Re-open with fork_rejoin and switch schedule to webhook -> normalizes back to Queue.
+    state.tasks = [{ ...task, threadMode: "continue", sendMode: "fork_rejoin" }];
+    await screen.rerender(<ScheduledTasksSettings />);
+    await screen.rerender(<ScheduledTasksSettings taskId={task.id} />);
+    await expect
+      .element(page.getByRole("combobox", { name: "Delivery" }))
+      .toHaveTextContent("Fork & rejoin");
+    await page.getByRole("button", { name: "On webhook" }).click();
+    await expect
+      .element(page.getByRole("combobox", { name: "Delivery" }))
+      .toHaveTextContent("Queue");
+    await page.getByRole("combobox", { name: "Delivery" }).click();
+    expect(page.getByRole("option", { name: "Fork & rejoin" }).query()).toBeNull();
+    await page.getByRole("option", { name: "Queue" }).click();
+
+    // Without scheduledTaskForkRejoin capability, Fork & rejoin is hidden.
+    state.capabilities = { oneTimeSchedules: true, scheduledTaskSendMode: true };
+    state.tasks = [{ ...task, threadMode: "continue", sendMode: "queue" }];
+    await screen.rerender(<ScheduledTasksSettings />);
+    await screen.rerender(<ScheduledTasksSettings taskId={task.id} />);
+    await page.getByRole("combobox", { name: "Delivery" }).click();
+    expect(page.getByRole("option", { name: "Fork & rejoin" }).query()).toBeNull();
   });
 });

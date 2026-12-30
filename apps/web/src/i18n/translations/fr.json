@@ -12769,6 +12769,8 @@
   "a49146194dd37d55": "Attend la fin du tour en cours, puis démarre un nouveau tour.",
   "db00c929f2ff47c0": "Réorienter ou démarrer",
   "8f978068b714399f": "Réoriente le tour en cours lorsqu’il peut recevoir de nouvelles instructions. Sinon, fonctionne comme « File d’attente », qui démarre un nouveau tour lorsque le fil est inactif.",
+  "d75bd920ec5b22bb": "Forker et rejoindre",
+  "793e7ddb9ff68cec": "Vérifie d’abord le rappel dans un fork isolé et ne réveille le fil ou ne vous avertit qu’en cas d’action nécessaire.",
   "7434809c62781474": "En file d’attente",
   "bbf04c5214fca9bb": "Envoi",
   "0f383e3376d7de0b": ["Vérification de l’accès sur ", ["target"], "…"],

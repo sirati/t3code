@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import {
   ChatImageAttachment,
+  CheckpointId,
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
@@ -12,6 +13,8 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
   RunId,
   ScheduledTaskId,
   ThreadId,
@@ -51,6 +54,11 @@ import * as ThreadManagement from "../../orchestration-v2/ThreadManagementServic
 import * as ThreadViewers from "../../orchestration-v2/ThreadViewers.ts";
 import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
+import {
+  CliproxyAccountPinStore,
+  makeCliproxyAccountPinStore,
+  type CliproxyAccountPinStoreShape,
+} from "../../provider/antigravityAuthSupport.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as McpHttpServer from "../McpHttpServer.ts";
 import * as McpInvocationContext from "../McpInvocationContext.ts";
@@ -115,6 +123,8 @@ interface CoreSupportOptions {
   readonly adapterRegistry?: Layer.Layer<ProviderAdapterRegistry.ProviderAdapterRegistryV2>;
   readonly prefix?: string;
   readonly seedThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
+  readonly seedEvents?: ReadonlyArray<OrchestrationV2DomainEvent>;
+  readonly cliproxyPinStore?: CliproxyAccountPinStoreShape;
   readonly wrapThreads?: (
     real: ThreadManagement.ThreadManagementService["Service"],
   ) => Partial<ThreadManagement.ThreadManagementService["Service"]>;
@@ -123,51 +133,61 @@ interface CoreSupportOptions {
   ) => Partial<ScheduledTaskService.ScheduledTaskService["Service"]>;
 }
 
-const seedThreadsLayer = (shells: ReadonlyArray<OrchestrationV2ThreadShell>) =>
+const seedThreadsLayer = (
+  shells: ReadonlyArray<OrchestrationV2ThreadShell>,
+  extraEvents: ReadonlyArray<OrchestrationV2DomainEvent> = [],
+) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
-      if (shells.length === 0) return;
+      if (shells.length === 0 && extraEvents.length === 0) return;
       const eventSink = yield* EventSink.EventSinkV2;
-      const events: ReadonlyArray<OrchestrationV2DomainEvent> = shells.flatMap((shell, index) => {
-        const threadEvent: OrchestrationV2DomainEvent = {
-          id: EventId.make(`seed:core:thread:${index}`),
-          type: "thread.created",
-          threadId: shell.id,
-          occurredAt: shell.createdAt,
-          payload: McpToolAccessTestkit.idleThreadProjection(shell).thread,
-        };
-        if (shell.activeRunId === null) return [threadEvent];
-        const runEvent: OrchestrationV2DomainEvent = {
-          id: EventId.make(`seed:core:run:${index}`),
-          type: "run.created",
-          threadId: shell.id,
-          runId: shell.activeRunId,
-          occurredAt: shell.createdAt,
-          payload: {
-            id: shell.activeRunId,
+      const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
+        ...shells.flatMap((shell, index) => {
+          const threadEvent: OrchestrationV2DomainEvent = {
+            id: EventId.make(`seed:core:thread:${index}`),
+            type: "thread.created",
             threadId: shell.id,
-            ordinal: 1,
-            providerInstanceId: shell.providerInstanceId,
-            modelSelection: shell.modelSelection,
-            providerThreadId: null,
-            userMessageId: MessageId.make(`msg:core:${index}`),
-            rootNodeId: null,
-            activeAttemptId: null,
-            status: "running",
-            requestedAt: shell.createdAt,
-            startedAt: null,
-            completedAt: null,
-            checkpointId: null,
-            contextHandoffId: null,
-          },
-        };
-        return [threadEvent, runEvent];
-      });
+            occurredAt: shell.createdAt,
+            payload: McpToolAccessTestkit.idleThreadProjection(shell).thread,
+          };
+          if (shell.activeRunId === null) return [threadEvent];
+          const runEvent: OrchestrationV2DomainEvent = {
+            id: EventId.make(`seed:core:run:${index}`),
+            type: "run.created",
+            threadId: shell.id,
+            runId: shell.activeRunId,
+            occurredAt: shell.createdAt,
+            payload: {
+              id: shell.activeRunId,
+              threadId: shell.id,
+              ordinal: 1,
+              providerInstanceId: shell.providerInstanceId,
+              modelSelection: shell.modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`msg:core:${index}`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "running",
+              requestedAt: shell.createdAt,
+              startedAt: null,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          };
+          return [threadEvent, runEvent];
+        }),
+        ...extraEvents,
+      ];
       yield* eventSink.write({ events });
     }),
   );
 
 const layerCoreSupport = (options: CoreSupportOptions = {}) => {
+  const layerPinStore =
+    options.cliproxyPinStore === undefined
+      ? Layer.empty
+      : Layer.succeed(CliproxyAccountPinStore, options.cliproxyPinStore);
   const layerBase = McpToolkitSupport.makeMcpTestBaseLayer({
     ...(options.adapterRegistry ? { adapterRegistry: options.adapterRegistry } : {}),
     prefix: options.prefix ?? "t3-mcp-core-",
@@ -179,8 +199,8 @@ const layerCoreSupport = (options: CoreSupportOptions = {}) => {
       serverVersion: "0.0.0",
       capabilities: { repositoryIdentity: false },
     },
-  });
-  const layerSupport = seedThreadsLayer(options.seedThreads ?? []).pipe(
+  }).pipe(Layer.provide(layerPinStore));
+  const layerSupport = seedThreadsLayer(options.seedThreads ?? [], options.seedEvents ?? []).pipe(
     Layer.provideMerge(layerBase),
   );
   const layerThreads =
@@ -1293,3 +1313,175 @@ it.effect("replays an attachment send after the client loses the reply", () => {
     ),
   );
 });
+
+it.effect(
+  "t3_thread_transfer({ action: 'fork' }) propagates parent CLIProxy soft account affinity from live resolvers and persisted nativeMetadata, and rolls back on failure",
+  () => {
+    const liveSourceId = ThreadId.make("mcp-fork-live-source");
+    const persistedSourceId = ThreadId.make("mcp-fork-persisted-source");
+    const emptySourceId = ThreadId.make("mcp-fork-empty-source");
+    const pinStore = makeCliproxyAccountPinStore();
+    pinStore.registerAccountResolver(liveSourceId, Effect.succeed("live-parent@example.com"));
+    pinStore.pinThreadAccount(emptySourceId, "should-not-leak-on-error@example.com");
+
+    const liveShell = McpToolAccessTestkit.liveThreadShell(liveSourceId, {
+      activeRunId: null,
+      runtimeMode: "auto",
+    });
+    const persistedShell = McpToolAccessTestkit.liveThreadShell(persistedSourceId, {
+      activeRunId: null,
+      runtimeMode: "auto",
+    });
+    const emptyShell = McpToolAccessTestkit.liveThreadShell(emptySourceId, {
+      activeRunId: null,
+      runtimeMode: "auto",
+    });
+    const persistedProviderThreadId = ProviderThreadId.make("pthread:mcp-fork-persisted");
+    const liveRunId = RunId.make("run:mcp-fork-live");
+    const persistedRunId = RunId.make("run:mcp-fork-persisted");
+
+    const seedEvents: ReadonlyArray<OrchestrationV2DomainEvent> = [
+      {
+        id: EventId.make("seed:fork-live-run"),
+        type: "run.created",
+        threadId: liveSourceId,
+        runId: liveRunId,
+        occurredAt: liveShell.createdAt,
+        payload: {
+          id: liveRunId,
+          threadId: liveSourceId,
+          ordinal: 1,
+          providerInstanceId: liveShell.providerInstanceId,
+          modelSelection: liveShell.modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("msg:fork-live"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: liveShell.createdAt,
+          startedAt: liveShell.createdAt,
+          completedAt: liveShell.createdAt,
+          checkpointId: CheckpointId.make("ckpt:mcp-fork-live"),
+          contextHandoffId: null,
+        },
+      },
+      {
+        id: EventId.make("seed:fork-persisted-pthread"),
+        type: "provider-thread.updated",
+        threadId: persistedSourceId,
+        occurredAt: persistedShell.createdAt,
+        payload: {
+          id: persistedProviderThreadId,
+          driver: ProviderDriverKind.make("antigravity"),
+          providerInstanceId: persistedShell.providerInstanceId,
+          providerSessionId: ProviderSessionId.make("session:mcp-fork-persisted"),
+          appThreadId: persistedSourceId,
+          ownerNodeId: null,
+          status: "idle",
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("antigravity"),
+            nativeId: "cascade-mcp-fork-persisted",
+            strength: "strong",
+          },
+          nativeConversationHeadRef: null,
+          nativeMetadata: {
+            cliproxyRelayInstanceId: "33333333-3333-4333-8333-333333333333",
+            cliproxyServingAccountId: "persisted-parent@example.com",
+          },
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          contextUsage: null,
+          forkedFrom: null,
+          createdAt: persistedShell.createdAt,
+          updatedAt: persistedShell.createdAt,
+        },
+      },
+      {
+        id: EventId.make("seed:fork-persisted-run"),
+        type: "run.created",
+        threadId: persistedSourceId,
+        runId: persistedRunId,
+        occurredAt: persistedShell.createdAt,
+        payload: {
+          id: persistedRunId,
+          threadId: persistedSourceId,
+          ordinal: 1,
+          providerInstanceId: persistedShell.providerInstanceId,
+          modelSelection: persistedShell.modelSelection,
+          providerThreadId: persistedProviderThreadId,
+          userMessageId: MessageId.make("msg:fork-persisted"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "completed",
+          requestedAt: persistedShell.createdAt,
+          startedAt: persistedShell.createdAt,
+          completedAt: persistedShell.createdAt,
+          checkpointId: CheckpointId.make("ckpt:mcp-fork-persisted"),
+          contextHandoffId: null,
+        },
+      },
+    ];
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const forkViaMcp = (sourceId: ThreadId) =>
+        server
+          .callTool({
+            name: "t3_thread_transfer",
+            arguments: {
+              action: "fork",
+              threadId: sourceId,
+              sourcePoint: { type: "latest_stable" },
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      const liveFork = yield* forkViaMcp(liveSourceId);
+      expect(liveFork.isError).toBe(false);
+      const liveTargetId = (liveFork.structuredContent as { readonly targetThreadId: string })
+        .targetThreadId;
+      expect(pinStore.getPinnedAccount(liveTargetId)).toBe("live-parent@example.com");
+
+      const persistedFork = yield* forkViaMcp(persistedSourceId);
+      expect(persistedFork.isError).toBe(false);
+      const persistedTargetId = (
+        persistedFork.structuredContent as { readonly targetThreadId: string }
+      ).targetThreadId;
+      expect(pinStore.getPinnedAccount(persistedTargetId)).toBe("persisted-parent@example.com");
+
+      // Rejected fork (no completed run on source) rolls back any speculative pin.
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const failedTargetId = ThreadId.make("mcp-fork-failed-target");
+      const failedExit = yield* threads
+        .dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("cmd:fork-empty-fail"),
+          sourceThreadId: emptySourceId,
+          targetThreadId: failedTargetId,
+          sourcePoint: { type: "latest_stable" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(Effect.exit);
+      expect(failedExit._tag).toBe("Failure");
+      expect(pinStore.getPinnedAccount(failedTargetId)).toBeUndefined();
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerThreadToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provideMerge(
+            layerCoreSupport({
+              seedThreads: [liveShell, persistedShell, emptyShell],
+              seedEvents,
+              cliproxyPinStore: pinStore,
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);

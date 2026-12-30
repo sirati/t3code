@@ -526,7 +526,7 @@ const make = Effect.gen(function* () {
             environmentId,
             threadId: sent.threadId,
             label: finished.remoteChild.label,
-            runId: sent.runId,
+            ...(sent.runId === null ? {} : { runId: sent.runId }),
           },
           completionWake: "always",
           ...(sent.delivery === "queued" ? { queued: true } : {}),

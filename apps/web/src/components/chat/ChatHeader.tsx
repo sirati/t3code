@@ -18,7 +18,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { scratchProjectDefaultLabel } from "@t3tools/client-runtime/state/scratch-project-title";
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDownIcon, MailIcon } from "lucide-react";
 import {
   memo,
   useEffect,
@@ -30,6 +30,7 @@ import {
 import { flushSync } from "react-dom";
 import { isTrailingDoubleClick } from "../Sidebar.logic";
 import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { toastManager } from "../ui/toast";
 import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
@@ -71,6 +72,13 @@ interface ChatHeaderProps {
   onNewThreadInProject?: (() => void) | undefined;
   onOpenProjectSettings?: (() => void) | undefined;
   onFindInThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  postbox?: {
+    readonly hasPostbox: boolean;
+    readonly processingCount: number;
+    readonly totalCount: number;
+    readonly active: boolean;
+    readonly onOpen: () => void;
+  } | null;
 }
 
 function resolveRenameCommit(input: {
@@ -96,6 +104,7 @@ export const ChatHeader = memo(function ChatHeader({
   onNewThreadInProject,
   onOpenProjectSettings,
   onFindInThread,
+  postbox,
 }: ChatHeaderProps) {
   const gt = useGT();
   const m = useMessages();
@@ -456,6 +465,54 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
+      {postbox?.hasPostbox ? (
+        <span className="relative inline-flex shrink-0">
+          <SharedTooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant={postbox.active ? "secondary" : "ghost-muted"}
+                size="icon-xs"
+                aria-label={gt`Mailbox agent`}
+                aria-pressed={postbox.active}
+                data-postbox-header-button=""
+                onClick={postbox.onOpen}
+              />
+            }
+            label={
+              postbox.processingCount > 0 ? (
+                <T>
+                  Mailbox agent · <Var>{postbox.processingCount}</Var> processing
+                </T>
+              ) : postbox.totalCount > 0 ? (
+                <T>
+                  Mailbox agent · <Var>{postbox.totalCount}</Var>
+                </T>
+              ) : (
+                gt`Mailbox agent`
+              )
+            }
+            side="bottom"
+          >
+            <MailIcon className="size-3.5" />
+          </SharedTooltipTrigger>
+          {postbox.processingCount > 0 ? (
+            <span
+              data-postbox-processing-indicator=""
+              className="pointer-events-none absolute -top-0.5 -right-0.5 flex min-w-3.5 items-center justify-center rounded-full bg-info px-1 text-3xs font-semibold leading-3.5 text-info-foreground tabular-nums"
+              aria-hidden="true"
+            >
+              {postbox.processingCount}
+            </span>
+          ) : postbox.totalCount > 0 ? (
+            <span
+              data-postbox-count-indicator=""
+              className="pointer-events-none absolute -top-0.5 -right-0.5 size-2 rounded-full bg-primary/80 ring-1 ring-background"
+              aria-hidden="true"
+            />
+          ) : null}
+        </span>
+      ) : null}
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
     </div>
   );

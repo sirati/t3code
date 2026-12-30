@@ -4,6 +4,7 @@ import { lazy, Suspense, useEffect } from "react";
 import { finishCustomSnooze, useCustomSnoozeRequest } from "./customSnoozeDialogStore";
 import { DialogWindow } from "./DialogWindow";
 import { mcpAppDialogRequestAtom } from "./mcp/useInAnotherAppDialogStore";
+import { agentCityDialogAtom } from "~/state/agentCity";
 
 const LazyCustomSnoozeDialog = lazy(() =>
   import("./CustomSnoozeDialog").then((module) => ({ default: module.CustomSnoozeDialog })),
@@ -11,6 +12,11 @@ const LazyCustomSnoozeDialog = lazy(() =>
 const LazyUseInAnotherAppDialog = lazy(() =>
   import("./mcp/UseInAnotherAppDialog").then((module) => ({
     default: module.UseInAnotherAppDialog,
+  })),
+);
+const LazyAgentCityDialogs = lazy(() =>
+  import("./agentCity/AgentCityDialogs").then((module) => ({
+    default: module.AgentCityDialogs,
   })),
 );
 
@@ -35,6 +41,17 @@ export function UseInAnotherAppDialogHost() {
   return (
     <Suspense fallback={null}>
       <LazyUseInAnotherAppDialog requested={request.environmentId} />
+    </Suspense>
+  );
+}
+
+/** Hosted once at the root for Agent City launch, Postbox, compact, and fork-handoff dialogs. */
+export function AgentCityDialogsHost() {
+  const request = useAtomValue(agentCityDialogAtom);
+  if (request === null) return null;
+  return (
+    <Suspense fallback={null}>
+      <LazyAgentCityDialogs />
     </Suspense>
   );
 }

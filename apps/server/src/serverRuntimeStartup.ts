@@ -30,6 +30,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
+import * as AsyncInboxService from "./agentCity/AsyncInboxService.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
@@ -524,6 +525,9 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
   );
   const mcpGateway = Option.getOrUndefined(yield* Effect.serviceOption(McpGateway.McpGateway));
+  const asyncInbox = Option.getOrUndefined(
+    yield* Effect.serviceOption(AsyncInboxService.AsyncInboxService),
+  );
   const projectionStore = Option.getOrUndefined(
     yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
   );
@@ -1035,6 +1039,13 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         (mcpGateway?.reapOrphanKeepers ?? Effect.void).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("Failed to reap orphan MCP stdio keepers after startup", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        ),
+        (asyncInbox?.finalizeStartupKept ?? Effect.void).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to finalize async inbox startup state", {
               cause: Cause.pretty(cause),
             }),
           ),

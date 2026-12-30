@@ -25,6 +25,8 @@ import {
 const decodeClientSettings = Schema.decodeUnknownSync(ClientSettingsSchema);
 const encodeClientSettings = Schema.encodeSync(ClientSettingsSchema);
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+const decodeServerSettingsTyped = Schema.decodeSync(ServerSettings);
+const decodeServerSettingsPatchTyped = Schema.decodeSync(ServerSettingsPatch);
 const encodeProviderInstanceEnvironment = Schema.encodeSync(ProviderInstanceEnvironment);
 const decodeProviderInstanceEnvironment = Schema.decodeSync(ProviderInstanceEnvironment);
 // The environment variable shape builds released before secret references decode.
@@ -403,3 +405,36 @@ it.each(["chatgpt", "openai"])(
     expect(settings.speechCorrectionWord).toBe("correct");
   },
 );
+
+describe("ServerSettings mailboxHarnessConfigs", () => {
+  it("defaults mailboxHarnessConfigs to empty and decodes patches", () => {
+    const decoded = decodeServerSettingsTyped({});
+    expect(decoded.mailboxHarnessConfigs).toEqual({});
+    const patch = decodeServerSettingsPatchTyped({
+      mailboxHarnessConfigs: {
+        claudeAgent: {
+          model: "claude-opus-4-7",
+          fallbacks: [
+            {
+              providerInstanceId: "codex",
+              model: "gpt-5.4",
+            },
+          ],
+        },
+      },
+    });
+    expect(patch).toEqual({
+      mailboxHarnessConfigs: {
+        claudeAgent: {
+          model: "claude-opus-4-7",
+          fallbacks: [
+            {
+              providerInstanceId: "codex",
+              model: "gpt-5.4",
+            },
+          ],
+        },
+      },
+    });
+  });
+});

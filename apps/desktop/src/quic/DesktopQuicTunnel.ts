@@ -12,6 +12,9 @@ import {
   type DesktopQuicTunnelStatus,
   DesktopQuicTunnelStatusSchema,
   type QuicRedundancyMode,
+  type QuicRpcStreamEvent,
+  QuicRpcStreamEventSchema,
+  type QuicRpcStreamOpenRequest,
   type QuicTransportClass,
 } from "@t3tools/contracts/quicTransport";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -19,7 +22,11 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 
@@ -34,6 +41,9 @@ const decodeTunnelStatusesJson = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Array(DesktopQuicTunnelStatusSchema)),
 );
 const encodeUnknownJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeRpcStreamEventJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(QuicRpcStreamEventSchema),
+);
 
 const HEADER_DELIMITER = Buffer.from("\r\n\r\n");
 const MAX_FORWARDER_HEAD_BYTES = 64 * 1024;
@@ -175,6 +185,14 @@ export function startDirectOriginForwarder(
   });
 }
 
+export class DesktopQuicRpcStreamError extends Schema.TaggedError<DesktopQuicRpcStreamError>()(
+  "DesktopQuicRpcStreamError",
+  {
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
 export class DesktopQuicTunnel extends Context.Service<
   DesktopQuicTunnel,
   {
@@ -190,6 +208,13 @@ export class DesktopQuicTunnel extends Context.Service<
       classes: ReadonlyArray<QuicTransportClass>,
     ) => Effect.Effect<void>;
     readonly closeAllTunnels: Effect.Effect<void>;
+    readonly openRpcStream: (
+      input: QuicRpcStreamOpenRequest,
+    ) => Effect.Effect<number, DesktopQuicRpcStreamError>;
+    readonly closeRpcStream: (streamId: number) => Effect.Effect<void>;
+    readonly subscribeRpcStreamEvents: (
+      listener: (event: QuicRpcStreamEvent) => Effect.Effect<void>,
+    ) => Effect.Effect<void, never, Scope.Scope>;
   }
 >()("@t3tools/desktop/quic/DesktopQuicTunnel") {}
 
@@ -200,6 +225,9 @@ export interface NativeQuicTunnelManager {
   setRedundancyMode(mode: string): void;
   setDisabledClasses?(classesJson: string): void;
   closeAllTunnels(): void;
+  setRpcEventCallback?(callback: (eventJson: string) => void): void;
+  openRpcStream?(requestJson: string): Promise<number>;
+  closeRpcStream?(streamId: number): void;
 }
 
 interface NativeQuicAddon {
@@ -261,8 +289,16 @@ function loadNativeManager(
   const addonPath = resolveDesktopQuicAddonPath(env, platform, arch);
   if (!addonPath) return undefined;
   try {
-    const req = NodeModule.createRequire(import.meta.url);
-    const mod = req(addonPath) as Partial<NativeQuicAddon>;
+    let mod: Partial<NativeQuicAddon>;
+    if (addonPath.endsWith(".node")) {
+      const req = NodeModule.createRequire(import.meta.url);
+      mod = req(addonPath) as Partial<NativeQuicAddon>;
+    } else {
+      // `require()` treats `.so`/`.dylib`/`.dll` as JS; load debug/shared builds via `dlopen`.
+      const dlopenModule = { exports: {} as Partial<NativeQuicAddon> };
+      process.dlopen(dlopenModule, addonPath);
+      mod = dlopenModule.exports;
+    }
     if (typeof mod.QuicTunnelManager !== "function") return undefined;
     return new mod.QuicTunnelManager();
   } catch {
@@ -285,12 +321,30 @@ export const makeDesktopQuicTunnel = Effect.fn("DesktopQuicTunnel.make")(functio
 
   let manager: NativeQuicTunnelManager | undefined;
   let loadAttempted = false;
+  const rpcEventListeners = new Set<(event: QuicRpcStreamEvent) => void>();
   const ensureNativeManager = (): NativeQuicTunnelManager | undefined => {
     if (!loadAttempted) {
       loadAttempted = true;
       manager = options?.loadManager
         ? options.loadManager()
         : loadNativeManager(env, platform, arch);
+      if (manager?.setRpcEventCallback) {
+        try {
+          manager.setRpcEventCallback((eventJson: string) => {
+            const parsed = decodeRpcStreamEventJson(eventJson);
+            if (Option.isNone(parsed)) return;
+            for (const listener of rpcEventListeners) {
+              try {
+                listener(parsed.value);
+              } catch {
+                // Keep delivering events to remaining listeners.
+              }
+            }
+          });
+        } catch {
+          // Ignore callback registration failure on incompatible native builds.
+        }
+      }
     }
     return manager;
   };
@@ -381,7 +435,18 @@ export const makeDesktopQuicTunnel = Effect.fn("DesktopQuicTunnel.make")(functio
         return null;
       }
       failedCooldownUntil.delete(key);
-      return yield* decodeEnsureResultJson(raw).pipe(Effect.orElseSucceed(() => null));
+      const decoded = yield* decodeEnsureResultJson(raw).pipe(Effect.orElseSucceed(() => null));
+      if (decoded === null) {
+        return null;
+      }
+      const nativeRpcSupported =
+        typeof nativeManager.openRpcStream === "function" &&
+        typeof nativeManager.setRpcEventCallback === "function" &&
+        decoded.negotiatedAlpn !== "t3-quic/1";
+      return {
+        ...decoded,
+        quicRpcStreams: nativeRpcSupported,
+      };
     }),
     getTunnelStatuses: Effect.fn("DesktopQuicTunnel.getTunnelStatuses")(function* (options?: {
       readonly includeHistory?: boolean;
@@ -429,6 +494,64 @@ export const makeDesktopQuicTunnel = Effect.fn("DesktopQuicTunnel.make")(functio
       });
     }),
     closeAllTunnels: Effect.sync(closeAll),
+    openRpcStream: Effect.fn("DesktopQuicTunnel.openRpcStream")(function* (input) {
+      const nativeManager = ensureNativeManager();
+      if (!nativeManager?.openRpcStream) {
+        return yield* new DesktopQuicRpcStreamError({
+          message: "Native QUIC RPC stream API is unavailable.",
+        });
+      }
+      const payload = yield* encodeUnknownJson(input).pipe(
+        Effect.mapError(
+          (cause) =>
+            new DesktopQuicRpcStreamError({
+              message: `Failed to encode QUIC RPC stream request: ${cause}`,
+              cause,
+            }),
+        ),
+      );
+      return yield* Effect.tryPromise({
+        try: () => nativeManager.openRpcStream!(payload),
+        catch: (cause) =>
+          new DesktopQuicRpcStreamError({
+            message:
+              cause instanceof Error ? cause.message : `Failed to open QUIC RPC stream: ${cause}`,
+            cause,
+          }),
+      });
+    }),
+    closeRpcStream: Effect.fn("DesktopQuicTunnel.closeRpcStream")(function* (streamId) {
+      yield* Effect.sync(() => {
+        try {
+          manager?.closeRpcStream?.(streamId);
+        } catch {
+          // Ignore native stream-close errors.
+        }
+      });
+    }),
+    subscribeRpcStreamEvents: Effect.fn("DesktopQuicTunnel.subscribeRpcStreamEvents")(
+      function* (listener) {
+        const queue = yield* Queue.unbounded<QuicRpcStreamEvent>();
+        const enqueue = (event: QuicRpcStreamEvent) => {
+          Queue.offerUnsafe(queue, event);
+        };
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            rpcEventListeners.add(enqueue);
+          }),
+          () =>
+            Effect.sync(() => {
+              rpcEventListeners.delete(enqueue);
+              Queue.shutdownUnsafe(queue);
+            }),
+        );
+        yield* Stream.fromQueue(queue).pipe(
+          Stream.runForEach(listener),
+          Effect.ignoreCause,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+      },
+    ),
   });
 });
 

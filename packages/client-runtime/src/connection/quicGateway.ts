@@ -22,9 +22,11 @@ export interface PinnedQuicTunnelEnsureInput {
 }
 
 export interface PinnedQuicTunnelEnsureResult {
+  readonly tunnelKey?: string;
   readonly localHttpBaseUrl: string;
   readonly localWsBaseUrl: string;
   readonly negotiatedAlpn?: string;
+  readonly quicRpcStreams?: boolean;
 }
 
 export interface PinnedQuicPreferences {
@@ -58,15 +60,38 @@ export function canonicalQuicPinKey(httpBaseUrl: string): string {
 }
 
 function sameQuicPin(a: QuicTransportCapability, b: QuicTransportCapability): boolean {
-  return a.port === b.port && a.fingerprintSha256 === b.fingerprintSha256 && a.alpn === b.alpn;
+  return (
+    a.port === b.port &&
+    a.fingerprintSha256 === b.fingerprintSha256 &&
+    a.alpn === b.alpn &&
+    a.quicRpcStreams === b.quicRpcStreams
+  );
+}
+
+function quicTunnelKey(remoteHost: string, cap: QuicTransportCapability): string {
+  return `${remoteHost.trim().toLowerCase()}:${cap.port}:${cap.fingerprintSha256.trim().toLowerCase()}`;
+}
+
+function quicRpcStreamsOption(
+  ensured: PinnedQuicTunnelEnsureResult,
+  cap: QuicTransportCapability,
+): { readonly quicRpcStreams?: boolean } {
+  if (ensured.quicRpcStreams === false || ensured.negotiatedAlpn === "t3-quic/1") {
+    return { quicRpcStreams: false };
+  }
+  return cap.quicRpcStreams === true ? { quicRpcStreams: true } : {};
 }
 
 function toTunneledEndpoint(
+  remoteHost: string,
+  cap: QuicTransportCapability,
   ensured: PinnedQuicTunnelEnsureResult,
 ): ClientCapabilities.QuicTunneledEndpoint {
   return {
     httpBaseUrl: ensured.localHttpBaseUrl,
     wsBaseUrl: ensured.localWsBaseUrl,
+    tunnelKey: ensured.tunnelKey ?? quicTunnelKey(remoteHost, cap),
+    ...quicRpcStreamsOption(ensured, cap),
   };
 }
 
@@ -177,7 +202,7 @@ export function createPinnedQuicTunnelGateway(deps: PinnedQuicGatewayDependencie
         return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
       }
       yield* refreshQuicPin(pinKey, direct.localHttpBaseUrl, saved);
-      return Option.some(toTunneledEndpoint(direct));
+      return Option.some(toTunneledEndpoint(ctx.remoteHost, saved, direct));
     }),
     resolve: Effect.fn(`${deps.spanPrefix}.resolve`)(function* (input: {
       readonly httpBaseUrl: string;
@@ -194,7 +219,7 @@ export function createPinnedQuicTunnelGateway(deps: PinnedQuicGatewayDependencie
         const direct = yield* ctx.dial(saved);
         if (direct !== null) {
           yield* refreshQuicPin(pinKey, direct.localHttpBaseUrl, saved);
-          return Option.some(toTunneledEndpoint(direct));
+          return Option.some(toTunneledEndpoint(ctx.remoteHost, saved, direct));
         }
       }
 
@@ -221,7 +246,7 @@ export function createPinnedQuicTunnelGateway(deps: PinnedQuicGatewayDependencie
       if (ensured === null) {
         return Option.none<ClientCapabilities.QuicTunneledEndpoint>();
       }
-      return Option.some(toTunneledEndpoint(ensured));
+      return Option.some(toTunneledEndpoint(ctx.remoteHost, advertised, ensured));
     }),
   };
 }

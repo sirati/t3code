@@ -58,9 +58,148 @@ export const T3_BULK_COMPRESSION_HEADER = "x-t3-bulk-compression" as const;
  * compression on bulk responses so `oxbulk-core` compresses once in native Rust.
  */
 export const T3_QUIC_BULK_ACTIVE_HEADER = "x-t3-quic-bulk" as const;
+/** Logical RPC lane stamped on `POST /api/rpc/quic` requests over `STREAM_KIND_RPC_STREAM`. */
+export const T3_RPC_LANE_HEADER = "x-t3-rpc-lane" as const;
+export const QUIC_RPC_STREAM_PATH = "/api/rpc/quic" as const;
 
 export const DEDICATED_TERMINAL_WS_PATH = "/api/terminals/ws" as const;
 export const TERMINAL_HISTORY_ROUTE_PREFIX = "/api/terminals" as const;
+
+/**
+ * Logical RPC stream lanes carried on independent QUIC bidirectional streams
+ * (`STREAM_KIND_RPC_STREAM = 0x07`) with RFC 9218 / Quinn priority isolation.
+ *
+ * Array order matches the wire byte ID (`0..6`) used by `t3-quic-core` and telemetry arrays.
+ */
+export const QUIC_RPC_LANES = [
+  "rpc-actions",
+  "rpc-config",
+  "rpc-shell",
+  "rpc-thread",
+  "rpc-terminal",
+  "rpc-reads",
+  "rpc-telemetry",
+] as const;
+
+export const QuicRpcLane = Schema.Literals(QUIC_RPC_LANES);
+export type QuicRpcLane = typeof QuicRpcLane.Type;
+
+export const QUIC_RPC_LANE_PRIORITIES: Readonly<Record<QuicRpcLane, number>> = {
+  "rpc-actions": 115,
+  "rpc-config": 100,
+  "rpc-shell": 95,
+  "rpc-thread": 90,
+  "rpc-terminal": 85,
+  "rpc-reads": 60,
+  "rpc-telemetry": 35,
+};
+
+export const QuicRpcStreamOpenRequestSchema = Schema.Struct({
+  tunnelKey: Schema.String.check(Schema.isNonEmpty()),
+  lane: QuicRpcLane,
+  path: Schema.String.check(Schema.isNonEmpty()),
+  headers: Schema.Record(Schema.String, Schema.String),
+  body: Schema.String,
+});
+export type QuicRpcStreamOpenRequest = typeof QuicRpcStreamOpenRequestSchema.Type;
+
+export const QuicRpcStreamEventSchema = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("open"),
+    streamId: Schema.Number,
+    status: Schema.Int,
+    headers: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("data"),
+    streamId: Schema.Number,
+    data: Schema.String,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("end"),
+    streamId: Schema.Number,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("error"),
+    streamId: Schema.Number,
+    error: Schema.String,
+    status: Schema.optionalKey(Schema.Int),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("tunnel_closed"),
+    tunnelKey: Schema.String,
+    error: Schema.optionalKey(Schema.String),
+  }),
+]);
+export type QuicRpcStreamEvent = typeof QuicRpcStreamEventSchema.Type;
+
+/**
+ * Explicit logical QUIC RPC lane overrides for non-default lanes and methods whose names
+ * do not follow standard read/subscribe/action verb prefixes.
+ */
+const RPC_LANE_OVERRIDES: Readonly<Record<string, QuicRpcLane>> = {
+  // rpc-config (Quinn priority 100)
+  subscribeServerConfig: "rpc-config",
+  "server.getConfig": "rpc-config",
+  "server.getSettings": "rpc-config",
+  subscribeServerLifecycle: "rpc-config",
+  subscribeAuthAccess: "rpc-config",
+  "workspaceProfiles.subscribeThreadStates": "rpc-config",
+
+  // rpc-shell (Quinn priority 95)
+  "orchestration.subscribeShell": "rpc-shell",
+  "orchestration.getArchivedShellSnapshot": "rpc-shell",
+
+  // rpc-thread (Quinn priority 90)
+  "orchestration.subscribeThread": "rpc-thread",
+  "peerLinks.subscribeThread": "rpc-thread",
+  "orchestration.subscribeCommandOutput": "rpc-thread",
+  "orchestration.subscribePromptSuggestion": "rpc-thread",
+  "agentCity.postboxSubscribe": "rpc-thread",
+
+  // rpc-terminal (Quinn priority 85)
+  "terminal.attach": "rpc-terminal",
+  "terminal.observe": "rpc-terminal",
+  "terminal.write": "rpc-terminal",
+  "terminal.resize": "rpc-terminal",
+
+  // rpc-telemetry (Quinn priority 35) — non-subscribe telemetry queries
+  "workflows.counts": "rpc-telemetry",
+  "server.getStorageCleanupReport": "rpc-telemetry",
+  "server.getDatabaseStorage": "rpc-telemetry",
+
+  // rpc-actions (Quinn priority 115) — noun-like actions without an action-verb prefix
+  "agentCity.mailboxSend": "rpc-actions",
+  "device.action": "rpc-actions",
+  "device.easAccount": "rpc-actions",
+  "device.simlockIdentity": "rpc-actions",
+  "server.probe": "rpc-actions",
+};
+
+const ACTION_VERB_PREFIX_RE =
+  /^(?:accept|add|adjust|adopt|answer|apply|approve|bind|call|cancel|clear|clone|close|comment|commit|compact|complete|configure|connect|consume|create|delete|disable|dispatch|ensure|force|fork|generate|import|init|install|invalidate|launch|link|logout|move|mutate|open|pair|persist|prepare|publish|pull|react|reclaim|reconnect|refresh|remove|rename|reply|report|request|resize|respond|resume|retry|rotate|route|run|save|send|set|shutdown|signIn|signOut|signal|star|start|stop|store|submit|switch|test|uninstall|unlink|update|upload|upsert|write)(?:$|[A-Z.-])/;
+
+/**
+ * Deterministically classify an RPC method into its logical QUIC stream lane.
+ */
+export function classifyRpcLane(method: string): QuicRpcLane {
+  const explicit = RPC_LANE_OVERRIDES[method];
+  if (explicit !== undefined) return explicit;
+  const firstDot = method.indexOf(".");
+  const afterNamespace = firstDot === -1 ? method : method.slice(firstDot + 1);
+  const lastSegment = method.slice(method.lastIndexOf(".") + 1);
+  if (
+    method.startsWith("subscribe") ||
+    afterNamespace.startsWith("subscribe") ||
+    lastSegment.startsWith("subscribe")
+  ) {
+    return "rpc-telemetry";
+  }
+  if (ACTION_VERB_PREFIX_RE.test(afterNamespace) || ACTION_VERB_PREFIX_RE.test(lastSegment)) {
+    return "rpc-actions";
+  }
+  return "rpc-reads";
+}
 
 const ALREADY_COMPRESSED_MIME_PREFIXES = ["image/", "video/", "audio/"] as const;
 const ALREADY_COMPRESSED_EXACT_MIMES = new Set([
@@ -204,6 +343,7 @@ export const DesktopQuicTunnelEnsureInputSchema = Schema.Struct({
 export type DesktopQuicTunnelEnsureInput = typeof DesktopQuicTunnelEnsureInputSchema.Type;
 
 export const DesktopQuicTunnelEnsureResultSchema = Schema.Struct({
+  tunnelKey: Schema.optionalKey(TrimmedNonEmptyString),
   localHttpBaseUrl: TrimmedNonEmptyString,
   localWsBaseUrl: TrimmedNonEmptyString,
   remoteAddr: TrimmedNonEmptyString,
@@ -212,6 +352,7 @@ export const DesktopQuicTunnelEnsureResultSchema = Schema.Struct({
   bulkSidecar: Schema.optionalKey(Schema.Boolean),
   bulkPipelineDepth: Schema.optionalKey(Schema.Int),
   negotiatedAlpn: Schema.optionalKey(Schema.String),
+  quicRpcStreams: Schema.optionalKey(Schema.Boolean),
 });
 export type DesktopQuicTunnelEnsureResult = typeof DesktopQuicTunnelEnsureResultSchema.Type;
 
@@ -298,6 +439,12 @@ export const DesktopQuicTunnelStatusSchema = Schema.Struct({
   bytesPreviewTunnel: Schema.optionalKey(Schema.Number),
   bytesBulkSnapshot: Schema.optionalKey(Schema.Number),
   bytesBulkFile: Schema.optionalKey(Schema.Number),
+  /** Per-RPC-lane stream totals indexed by `QUIC_RPC_LANES` (actions..telemetry). */
+  rpcLaneStreams: Schema.optionalKey(Schema.Array(Schema.Number)),
+  /** Per-RPC-lane byte totals (both directions) indexed by `QUIC_RPC_LANES`. */
+  rpcLaneBytes: Schema.optionalKey(Schema.Array(Schema.Number)),
+  /** Per-RPC-lane currently active stream counts indexed by `QUIC_RPC_LANES`. */
+  rpcLaneActiveStreams: Schema.optionalKey(Schema.Array(Schema.Number)),
   /** A direct HTTPS/TCP origin forwarder keeps traffic flowing while the QUIC session is down. */
   directFallbackAvailable: Schema.optionalKey(Schema.Boolean),
   /** Error from the most recent failed QUIC re-dial, cleared on reconnect. */

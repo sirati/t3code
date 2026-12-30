@@ -167,9 +167,10 @@ use crate::bulk::{
 };
 use crate::http_proxy::{
     STREAM_KIND_CONTROL, STREAM_KIND_DIRECT_FILE, STREAM_KIND_HTTP_BULK, STREAM_KIND_PREVIEW_VIDEO,
-    STREAM_KIND_RAW_TCP, STREAM_KIND_RECONNECT_PREFETCH, bridge_quic_and_tcp,
-    handle_server_direct_file_stream, handle_server_http_bulk_stream,
-    server_read_reconnect_prefetch_req, server_write_reconnect_prefetch_resp,
+    STREAM_KIND_RAW_TCP, STREAM_KIND_RECONNECT_PREFETCH, STREAM_KIND_RPC_STREAM,
+    bridge_quic_and_tcp, handle_server_direct_file_stream, handle_server_http_bulk_stream,
+    handle_server_rpc_stream, server_read_reconnect_prefetch_req,
+    server_write_reconnect_prefetch_resp,
 };
 use crate::preview_video::{PreviewVideoMetricsAtomic, handle_server_preview_video_stream};
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, server_redundancy_config};
@@ -253,6 +254,7 @@ pub struct QuicServerReady {
     pub adaptive_redundancy: bool,
     pub bulk_sidecar: bool,
     pub bulk_pipeline_depth: u32,
+    pub quic_rpc_streams: bool,
 }
 
 pub struct QuicServerHandle {
@@ -454,16 +456,13 @@ pub fn start_quic_server(
         adaptive_redundancy: !matches!(mode, RedundancyMode::Off),
         bulk_sidecar: true,
         bulk_pipeline_depth: DEFAULT_BULK_PIPELINE_DEPTH as u32,
+        quic_rpc_streams: true,
     };
 
     let (upstream_tx, upstream_rx) = watch::channel(initial_upstream);
     let (detached_tx, detached_rx) = watch::channel(false);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let upstream_connector = UpstreamConnector::new(
-        upstream_rx,
-        detached_rx,
-        shutdown_rx.clone(),
-    );
+    let upstream_connector = UpstreamConnector::new(upstream_rx, detached_rx, shutdown_rx.clone());
     let server_metrics = Arc::new(BulkMetricsAtomic::default());
     let registry = BulkSessionRegistry::spawn(server_metrics);
 
@@ -544,8 +543,8 @@ pub fn start_quic_server(
                         }
 
                         // v2 interactive session: supports STREAM_KIND_CONTROL, STREAM_KIND_RAW_TCP,
-                        // STREAM_KIND_HTTP_BULK, STREAM_KIND_BULK_BATCH, STREAM_KIND_DIRECT_FILE,
-                        // and STREAM_KIND_PREVIEW_VIDEO (unreliable QUIC DATAGRAM live video).
+                        // STREAM_KIND_HTTP_BULK, STREAM_KIND_DIRECT_FILE, and
+                        // STREAM_KIND_PREVIEW_VIDEO (unreliable QUIC DATAGRAM live video).
                         let (bulk_tx, bulk_rx) = watch::channel::<Option<Arc<BulkPlane>>>(None);
                         let video_metrics = Arc::new(PreviewVideoMetricsAtomic::default());
                         let mut registered_session_id: Option<[u8; 16]> = None;
@@ -654,6 +653,19 @@ pub fn start_quic_server(
                                             conn_upstream,
                                             prefetch_req.paths,
                                             bulk_max_depth,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                STREAM_KIND_RPC_STREAM => {
+                                    let conn_upstream = connector.clone();
+                                    let peer_ip = conn.remote_address().ip();
+                                    tokio::spawn(async move {
+                                        handle_server_rpc_stream(
+                                            send,
+                                            recv,
+                                            conn_upstream,
+                                            peer_ip,
                                         )
                                         .await;
                                     });
@@ -773,7 +785,10 @@ mod tests {
         assert_eq!(hash_a1.len(), 64);
         assert_eq!(hash_a1, hash_a2);
         assert_ne!(hash_a1, hash_b);
-        assert_eq!(hash_a1, blake3::hash(b"binary-payload-v1").to_hex().as_str());
+        assert_eq!(
+            hash_a1,
+            blake3::hash(b"binary-payload-v1").to_hex().as_str()
+        );
 
         let missing = dir.path().join("does-not-exist");
         let fallback_1 = compute_binary_hash_for_path(&missing);

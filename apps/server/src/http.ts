@@ -6,6 +6,7 @@ import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3to
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import {
+  QUIC_RPC_STREAM_PATH,
   T3_QUIC_BULK_ACTIVE_HEADER,
   T3_TRANSPORT_CLASS_HEADER,
   classifyBulkCompressionForMime,
@@ -650,6 +651,9 @@ const withEnhancedHttpCompression = <E, R>(
 export const layerHttpCompression = HttpRouter.middleware(
   (httpEffect) =>
     Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
+      if ((request.url.split("?", 1)[0] ?? "") === QUIC_RPC_STREAM_PATH) {
+        return httpEffect;
+      }
       if (request.headers[T3_QUIC_BULK_ACTIVE_HEADER] !== "1") {
         return withEnhancedHttpCompression(httpEffect);
       }

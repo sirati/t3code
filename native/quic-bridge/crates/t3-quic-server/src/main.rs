@@ -60,6 +60,8 @@ enum ServerEvent {
         bulk_sidecar: bool,
         #[serde(rename = "bulkPipelineDepth", default)]
         bulk_pipeline_depth: u32,
+        #[serde(rename = "quicRpcStreams", default)]
+        quic_rpc_streams: bool,
         #[serde(
             rename = "binaryHash",
             default,
@@ -151,6 +153,7 @@ fn ready_event(
         adaptive_redundancy: ready.adaptive_redundancy,
         bulk_sidecar: ready.bulk_sidecar,
         bulk_pipeline_depth: ready.bulk_pipeline_depth,
+        quic_rpc_streams: ready.quic_rpc_streams,
         binary_hash: Some(binary_hash.to_string()),
         pid: Some(std::process::id()),
         protocol_version: Some(CONTROL_PROTOCOL_VERSION),

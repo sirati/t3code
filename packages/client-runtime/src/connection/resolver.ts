@@ -48,8 +48,8 @@ import {
   orchestrationProtocolCompatibilityError,
 } from "./compatibility.ts";
 import { credentialConnectionId } from "./routes.ts";
-import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import { resolveBearerWithQuic } from "./quicRoutePolicy.ts";
+import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 
 export class ConnectionResolver extends Context.Service<
   ConnectionResolver,
@@ -124,14 +124,24 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       httpBaseUrl: string,
       wsBaseUrl: string,
       tunneled: boolean,
+      quicTunnelKey?: string,
+      quicRpcEligible = true,
     ) {
       const target = entry.target;
+      const quicRpc =
+        tunneled && quicTunnelKey !== undefined && quicRpcEligible
+          ? { tunnelKey: quicTunnelKey, httpBaseUrl }
+          : undefined;
       if (profile.authorization === "t3-connect") {
         const authorized = yield* remote.authorizeDpop({
           expectedEnvironmentId: target.environmentId,
           directEndpoint: { httpBaseUrl, wsBaseUrl, ...(tunneled ? { tunneled: true } : {}) },
         });
-        return { ...authorized, target } satisfies PreparedConnection;
+        return {
+          ...authorized,
+          target,
+          ...(quicRpc === undefined ? {} : { quicRpc }),
+        } satisfies PreparedConnection;
       }
       const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
         Effect.flatMap(
@@ -161,6 +171,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       return {
         ...authorized,
         target,
+        ...(quicRpc === undefined ? {} : { quicRpc }),
       } satisfies PreparedConnection;
     },
   );
@@ -194,8 +205,16 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       httpClient,
       remote,
       credentials,
-      authorizeWithEndpoint: (httpBaseUrl, wsBaseUrl, tunneled) =>
-        authorizeWithEndpoint(entry, profile, httpBaseUrl, wsBaseUrl, tunneled),
+      authorizeWithEndpoint: (httpBaseUrl, wsBaseUrl, tunneled, quicTunnelKey, quicRpcEligible) =>
+        authorizeWithEndpoint(
+          entry,
+          profile,
+          httpBaseUrl,
+          wsBaseUrl,
+          tunneled,
+          quicTunnelKey,
+          quicRpcEligible,
+        ),
     });
   });
 });
@@ -295,6 +314,7 @@ export const make = Effect.gen(function* () {
   const relay = yield* makeRelayBroker();
   const ssh = yield* makeSshBroker();
   const httpClient = yield* HttpClient.HttpClient;
+  const quicRpcTransport = yield* ClientCapabilities.QuicRpcTransport;
 
   const authorize = Effect.fn("clientRuntime.connection.broker.authorize")(function* (
     entry: ConnectionCatalogEntry,
@@ -346,10 +366,18 @@ export const make = Effect.gen(function* () {
     if (compatibilityError !== null) {
       return yield* compatibilityError;
     }
+    const { quicRpc: candidateQuicRpc, ...restPrepared } = prepared;
+    const quicRpc =
+      candidateQuicRpc !== undefined &&
+      quicRpcTransport.available &&
+      descriptor.capabilities.quicTransport?.quicRpcStreams === true
+        ? candidateQuicRpc
+        : undefined;
     return {
-      ...prepared,
+      ...restPrepared,
       descriptor,
       socketUrl: appendOrchestrationProtocol(prepared.socketUrl),
+      ...(quicRpc === undefined ? {} : { quicRpc }),
     };
   });
 

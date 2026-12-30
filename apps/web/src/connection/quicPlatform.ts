@@ -2,6 +2,7 @@ import {
   canonicalQuicPinKey,
   createPinnedQuicTunnelGateway,
 } from "@t3tools/client-runtime/connection/quic-gateway";
+import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import type { QuicTransportCapability } from "@t3tools/contracts/environment";
 import type { DesktopBridge } from "@t3tools/contracts/ipc";
 import * as Effect from "effect/Effect";
@@ -24,6 +25,51 @@ export interface DesktopQuicGatewayDependencies {
   readonly getBridge?: () => DesktopBridge | undefined;
   readonly storage?: Pick<Storage, "getItem" | "setItem"> | null;
   readonly httpLayer?: Layer.Layer<HttpClient.HttpClient>;
+}
+
+export function createDesktopQuicRpcTransport(
+  getBridge: () => DesktopBridge | undefined = () => window.desktopBridge,
+): ClientCapabilities.QuicRpcTransportService {
+  const quic = getBridge()?.quic;
+  const openRpcStream = quic?.openRpcStream;
+  const closeRpcStream = quic?.closeRpcStream;
+  const onRpcStreamEvent = quic?.onRpcStreamEvent;
+  if (
+    openRpcStream === undefined ||
+    closeRpcStream === undefined ||
+    onRpcStreamEvent === undefined
+  ) {
+    return {
+      available: false,
+      openStream: () =>
+        Effect.fail(
+          new ClientCapabilities.QuicRpcTransportError({
+            message: "Desktop QUIC RPC stream bridge is unavailable.",
+          }),
+        ),
+      closeStream: () => Effect.void,
+      subscribeEvents: () => () => {},
+    };
+  }
+  return {
+    available: true,
+    openStream: (request) =>
+      Effect.tryPromise({
+        try: () => openRpcStream(request),
+        catch: (cause) =>
+          new ClientCapabilities.QuicRpcTransportError({
+            message:
+              cause instanceof Error ? cause.message : "Failed to open desktop QUIC RPC stream.",
+            cause,
+          }),
+      }),
+    closeStream: (streamId) =>
+      Effect.tryPromise({
+        try: () => closeRpcStream(streamId),
+        catch: () => undefined,
+      }).pipe(Effect.ignore),
+    subscribeEvents: (listener) => onRpcStreamEvent(listener),
+  };
 }
 
 export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependencies) {
@@ -63,6 +109,9 @@ export function createDesktopQuicTunnelGateway(deps?: DesktopQuicGatewayDependen
             fingerprintSha256: entry.fingerprintSha256,
             alpn: entry.alpn,
             adaptiveRedundancy: entry.adaptiveRedundancy !== false,
+            ...(typeof entry.quicRpcStreams === "boolean"
+              ? { quicRpcStreams: entry.quicRpcStreams }
+              : {}),
           };
         }
       }

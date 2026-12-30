@@ -18,6 +18,8 @@ import type {
   DesktopQuicTunnelEnsureResult,
   DesktopQuicTunnelStatus,
   QuicRedundancyMode,
+  QuicRpcStreamEvent,
+  QuicRpcStreamOpenRequest,
   QuicTransportClass,
 } from "./quicTransport.ts";
 import { type ClientSettings, type QuitConfirmationMode, SnapShotShortcut } from "./settings.ts";
@@ -1346,6 +1348,9 @@ export interface DesktopBridge {
     migrateTunnels: () => Promise<void>;
     setRedundancyMode: (mode: QuicRedundancyMode) => Promise<void>;
     setDisabledClasses?: (classes: ReadonlyArray<QuicTransportClass>) => Promise<void>;
+    openRpcStream?: (input: QuicRpcStreamOpenRequest) => Promise<number>;
+    closeRpcStream?: (streamId: number) => Promise<void>;
+    onRpcStreamEvent?: (listener: (event: QuicRpcStreamEvent) => void) => () => void;
   };
 }
 

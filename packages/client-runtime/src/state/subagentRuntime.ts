@@ -7,6 +7,7 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2SubagentWorkflow,
   type OrchestrationV2TurnItem,
+  type OrchestrationV2UsageLimitInfo,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
 } from "@t3tools/contracts/orchestrationV2";
@@ -18,6 +19,7 @@ export type RuntimeSubagentStatus =
   | "pending"
   | "running"
   | "waiting"
+  | "usage_limited"
   | "idle"
   | "completed"
   | "failed"
@@ -63,6 +65,7 @@ export interface RuntimeSubagent {
   readonly activationCount: number;
   readonly usage: SubagentUsage | null;
   readonly progress: string | null;
+  readonly usageLimit?: OrchestrationV2UsageLimitInfo | null | undefined;
   readonly lastToolName: string | null;
   readonly result: string | null;
   readonly error: string | null;
@@ -237,6 +240,7 @@ function workflowMembersToRuntime(
       activationCount: agent.attempt ?? 1,
       usage: workflowUsage(agent),
       progress: agent.prompt ?? null,
+      usageLimit: null,
       result: failed ? null : (agent.result ?? null),
       error: failed ? (agent.result ?? null) : null,
       parentAgentId: coordinator.id,
@@ -290,6 +294,7 @@ export function projectedSubagentsToRuntime(
     readonly model: string | null;
     readonly status: OrchestrationV2Subagent["status"];
     readonly progress?: string | undefined;
+    readonly usageLimit?: OrchestrationV2UsageLimitInfo | null | undefined;
     readonly childThreadId?: string | null | undefined;
     readonly workflow?: OrchestrationV2SubagentWorkflow | undefined;
     readonly result: string | null;
@@ -315,6 +320,7 @@ export function projectedSubagentsToRuntime(
       activationCount: 1,
       usage: workflow === undefined ? null : workflowUsage(workflow),
       progress: subagent.progress ?? null,
+      usageLimit: subagent.usageLimit ?? null,
       lastToolName: null,
       result: subagent.result,
       error: subagent.status === "failed" ? (subagent.result ?? null) : null,

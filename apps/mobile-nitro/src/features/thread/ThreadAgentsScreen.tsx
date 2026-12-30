@@ -355,20 +355,25 @@ function AgentRowBody(props: {
   const { environmentId, reach } = tree;
   const { childShell } = row;
   const displaySubagent =
-    row.subagent ??
-    (row.childShell !== null
+    row.subagent !== null
       ? {
-          threadId: row.parentThreadId,
-          childThreadId: row.childThreadId,
-          model: row.childShell.modelSelection.model,
-          modelSelection: row.childShell.modelSelection,
-          providerInstanceId: row.childShell.providerInstanceId,
-          title: row.childShell.title || null,
-          prompt: "",
-          status: row.status,
-          result: null,
+          ...row.subagent,
+          ...(row.usageLimit !== null ? { usageLimit: row.usageLimit } : {}),
         }
-      : null);
+      : row.childShell !== null
+        ? {
+            threadId: row.parentThreadId,
+            childThreadId: row.childThreadId,
+            model: row.childShell.modelSelection.model,
+            modelSelection: row.childShell.modelSelection,
+            providerInstanceId: row.childShell.providerInstanceId,
+            title: row.childShell.title || null,
+            prompt: "",
+            status: row.status,
+            usageLimit: row.usageLimit,
+            result: null,
+          }
+        : null;
   if (displaySubagent === null) return null;
 
   const target: SubagentThreadTarget | null =
@@ -391,14 +396,16 @@ function AgentRowBody(props: {
           <MetaText medium color={toneColor(theme, presentation.tone)}>
             {presentation.statusLabel}
           </MetaText>
-          <MetaElapsed
-            environmentId={environmentId}
-            timing={{
-              status: row.status,
-              startedAt: row.startedAt === null ? null : DateTime.formatIso(row.startedAt),
-              completedAt: row.completedAt === null ? null : DateTime.formatIso(row.completedAt),
-            }}
-          />
+          {row.status === "usage_limited" ? null : (
+            <MetaElapsed
+              environmentId={environmentId}
+              timing={{
+                status: row.status,
+                startedAt: row.startedAt === null ? null : DateTime.formatIso(row.startedAt),
+                completedAt: row.completedAt === null ? null : DateTime.formatIso(row.completedAt),
+              }}
+            />
+          )}
           {presentation.runsOn === null ? null : (
             <>
               <MetaSeparator />

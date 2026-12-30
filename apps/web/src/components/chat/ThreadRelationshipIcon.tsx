@@ -28,6 +28,8 @@ export function threadRelationshipStatusLabel(
     case "waiting":
     case "blocked":
       return resolve(msg({ context: "agent status" })`Waiting`);
+    case "usage_limited":
+      return resolve(msg({ context: "agent status" })`Usage limited`);
     case "completed":
       return resolve(msg({ context: "agent status" })`Done`);
     case "failed":
@@ -100,11 +102,13 @@ export function ThreadRelationshipIcon({
             status === "pending" ||
             status === "waiting"
             ? "bg-info"
-            : status === "failed" || status === "error"
-              ? "bg-destructive"
-              : status === "completed"
-                ? "bg-success"
-                : "bg-muted-foreground/45",
+            : status === "usage_limited"
+              ? "bg-warning"
+              : status === "failed" || status === "error"
+                ? "bg-destructive"
+                : status === "completed"
+                  ? "bg-success"
+                  : "bg-muted-foreground/45",
         )}
         aria-hidden="true"
       />

@@ -1,12 +1,17 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { RunId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import * as Cause from "effect/Cause";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import {
   canForkProjectedAssistantItem,
   deriveThreadQueueWorkflowState,
+  promoteAllQueuedRuns,
   resolveLatestMergeBackRun,
+  resolveSteerableTargetRunId,
   queuedRunMoves,
+  selectSteerableQueuedRunIds,
   threadCanSteer,
   threadSupportsProviderHandoff,
 } from "./threadWorkflows.ts";
@@ -520,5 +525,155 @@ describe("thread workflows", () => {
     expect(targets(2)).toEqual([b, undefined]);
     expect(targets(-1)).toEqual([]);
     expect(queuedRunMoves(queued.slice(0, 1), 0)).toEqual([]);
+  });
+
+  it("selects only steerable queued runs in delivery order", () => {
+    const activeId = RunId.make("run-active");
+    const firstId = RunId.make("run-first");
+    const slashId = RunId.make("run-slash");
+    const freshId = RunId.make("run-fresh");
+    const schemaId = RunId.make("run-schema");
+    const alreadyDeferredId = RunId.make("run-deferred");
+    const secondId = RunId.make("run-second");
+
+    const baseProjection = {
+      thread: { id: "thread", activeProviderThreadId: "provider-thread" },
+      turnItems: [],
+      runs: [
+        {
+          id: activeId,
+          status: "running",
+          userMessageId: "message-active",
+          providerThreadId: "provider-thread",
+          activeAttemptId: "attempt-active",
+          ordinal: 1,
+        },
+        { id: secondId, status: "queued", userMessageId: "message-second", ordinal: 7 },
+        {
+          id: firstId,
+          status: "queued",
+          userMessageId: "message-first",
+          ordinal: 2,
+          queuePosition: 1,
+        },
+        {
+          id: slashId,
+          status: "queued",
+          userMessageId: "message-slash",
+          ordinal: 3,
+          queuePosition: 2,
+        },
+        {
+          id: freshId,
+          status: "queued",
+          userMessageId: "message-fresh",
+          ordinal: 4,
+          queuePosition: 3,
+          freshContext: true,
+        },
+        {
+          id: schemaId,
+          status: "queued",
+          userMessageId: "message-schema",
+          ordinal: 5,
+          queuePosition: 4,
+          outputSchema: {},
+        },
+        {
+          id: alreadyDeferredId,
+          status: "queued",
+          userMessageId: "message-deferred",
+          ordinal: 6,
+          queuePosition: 5,
+          steerWhenReadyRunId: activeId,
+        },
+      ],
+      messages: [
+        { id: "message-active", text: "Start" },
+        { id: "message-first", text: "First follow-up", attachments: [] },
+        { id: "message-slash", text: "/compact", attachments: [] },
+        { id: "message-fresh", text: "Fresh session", attachments: [] },
+        { id: "message-schema", text: "Structured", attachments: [] },
+        { id: "message-deferred", text: "Already parked", attachments: [] },
+        { id: "message-second", text: "Second follow-up", attachments: [] },
+      ],
+      providerTurns: [{ id: "turn-active", runAttemptId: "attempt-active", status: "running" }],
+      providerThreads: [
+        { id: "provider-thread", appThreadId: "thread", providerSessionId: "session" },
+      ],
+      providerSessions: [
+        { id: "session", status: "running", capabilities: capabilities({ steer: true }) },
+      ],
+    } as never;
+
+    const workflow = deriveThreadQueueWorkflowState(baseProjection);
+    expect(selectSteerableQueuedRunIds(workflow)).toEqual([firstId, secondId]);
+    expect(resolveSteerableTargetRunId(workflow)).toBe(activeId);
+
+    // Idle thread, compaction active run, and Stop-blocked active run cannot steer all.
+    expect(selectSteerableQueuedRunIds(null)).toEqual([]);
+    expect(selectSteerableQueuedRunIds({ ...workflow, activeRun: null, canSendNow: true })).toEqual(
+      [],
+    );
+    expect(selectSteerableQueuedRunIds({ ...workflow, canPromoteToSteer: false })).toEqual([]);
+    expect(selectSteerableQueuedRunIds({ ...workflow, promoteSkipsCompaction: true })).toEqual([]);
+    expect(resolveSteerableTargetRunId({ ...workflow, promoteSkipsCompaction: true })).toBeNull();
+
+    const stoppedWorkflow = deriveThreadQueueWorkflowState({
+      ...(baseProjection as object),
+      turnItems: [{ runId: activeId, type: "run_interrupt_request" }],
+    } as never);
+    expect(selectSteerableQueuedRunIds(stoppedWorkflow)).toEqual([]);
+    expect(resolveSteerableTargetRunId(stoppedWorkflow)).toBeNull();
+  });
+
+  it("promotes queued runs sequentially, refreshes targetRunId, and stops on stop or failure", async () => {
+    const q1 = RunId.make("run-q1");
+    const q2 = RunId.make("run-q2");
+    const q3 = RunId.make("run-q3");
+    const active1 = RunId.make("run-active-1");
+    const active2 = RunId.make("run-active-2");
+
+    // Refreshes targetRunId before each step (e.g. replacement run after interrupt-restart).
+    const targets: Array<RunId | null> = [active1, active2];
+    const calls: Array<{ queuedRunId: RunId; targetRunId: RunId }> = [];
+    const okResult = await promoteAllQueuedRuns({
+      runIds: [q1, q2],
+      readTargetRunId: () => targets.shift() ?? null,
+      promote: async (req) => {
+        calls.push(req);
+        return AsyncResult.success(undefined);
+      },
+    });
+    expect(okResult).toEqual({ sentCount: 2, stopped: false });
+    expect(calls).toEqual([
+      { queuedRunId: q1, targetRunId: active1 },
+      { queuedRunId: q2, targetRunId: active2 },
+    ]);
+
+    // Stops cleanly if the active run ends mid-batch.
+    const midStopTargets: Array<RunId | null> = [active1, null];
+    const promoteMidStop = vi.fn(async () => AsyncResult.success(undefined));
+    const stoppedResult = await promoteAllQueuedRuns({
+      runIds: [q1, q2, q3],
+      readTargetRunId: () => midStopTargets.shift() ?? null,
+      promote: promoteMidStop,
+    });
+    expect(stoppedResult).toEqual({ sentCount: 1, stopped: true });
+    expect(promoteMidStop).toHaveBeenCalledTimes(1);
+
+    // Stops immediately on failure without firing remaining promotions.
+    const failure = AsyncResult.failure(Cause.fail(new Error("Steer rejected")));
+    const promoteFail = vi
+      .fn()
+      .mockResolvedValueOnce(AsyncResult.success(undefined))
+      .mockResolvedValueOnce(failure);
+    const failResult = await promoteAllQueuedRuns({
+      runIds: [q1, q2, q3],
+      readTargetRunId: () => active1,
+      promote: promoteFail,
+    });
+    expect(failResult).toEqual({ sentCount: 1, stopped: false, failure });
+    expect(promoteFail).toHaveBeenCalledTimes(2);
   });
 });

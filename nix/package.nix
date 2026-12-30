@@ -24,6 +24,7 @@
   t3code-pnpm,
   t3code-resource-monitor,
   t3code-dictation-addon,
+  t3code-session-keeper,
   git,
   git-lfs,
   pnpmConfigHook,
@@ -160,6 +161,7 @@ stdenv.mkDerivation (
 
       makeWrapper ${lib.getExe nodejs} "$out"/bin/t3 \
         --set-default T3CODE_RESOURCE_MONITOR_PATH ${lib.getExe t3code-resource-monitor} \
+        --set-default T3CODE_SESSION_KEEPER_PATH ${lib.getExe t3code-session-keeper} \
     ''
     + lib.optionalString (stdenv.hostPlatform.isLinux && chromium != null) ''
       --set-default T3CODE_PREVIEW_BROWSER_PATH ${lib.getExe chromium} \
@@ -256,6 +258,7 @@ stdenv.mkDerivation (
 
     passthru = {
       resourceMonitor = t3code-resource-monitor;
+      sessionKeeper = t3code-session-keeper;
     };
 
     meta = {

@@ -58,6 +58,7 @@ import * as DocumentText from "../provider/DocumentText.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
+import * as SessionKeeper from "../provider/SessionKeeper.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
@@ -700,6 +701,14 @@ export const layerWithOptions = (
         },
       );
       const layerScope = yield* Effect.scope;
+      const sessionKeeper = Option.getOrUndefined(
+        yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
+      );
+      const isKeptOrDetaching = (providerSessionId: ProviderSessionId) =>
+        sessionKeeper?.isDetaching?.(providerSessionId) === true ||
+        (sessionKeeper?.isKeptForShutdown !== undefined
+          ? sessionKeeper.isKeptForShutdown(providerSessionId)
+          : sessionKeeper?.keptProviderSessionIds?.().has(providerSessionId) === true);
       // Group signals stop providers before restart capture; drop post-signal events so recovery owns that state.
       const shutdownSignal = { received: false };
       const onShutdownSignal = () => {
@@ -958,10 +967,12 @@ export const layerWithOptions = (
             // The old bearer's gateway routes end with it, before routing the new one can be
             // interrupted, so its open relays don't outlive the revocation.
             yield* mcpSessionRegistry
-              .revokeThread(threadId)
+              .revokeThread(threadId, { preserveKept: true })
               .pipe(
                 Effect.andThen(
-                  Option.isSome(mcpGateway) ? mcpGateway.value.forgetThread(threadId) : Effect.void,
+                  Option.isSome(mcpGateway)
+                    ? mcpGateway.value.forgetThread(threadId, { preserveKept: true })
+                    : Effect.void,
                 ),
                 Effect.uninterruptible,
               );
@@ -1967,18 +1978,25 @@ export const layerWithOptions = (
                     providerSessionId: input.providerSessionId,
                     reason: input.reason,
                   });
-                  const records = {
-                    entry,
-                    reason: input.reason,
-                    ...(input.detail === undefined ? {} : { detail: input.detail }),
-                    releasedProviderThreads,
-                    releasedAt,
-                    ...detachedThread,
-                  };
-                  const recorded = yield* Effect.exit(writeReleaseRecords(records));
-                  if (Exit.isFailure(recorded)) {
-                    yield* retryReleaseRecords(records);
-                    return yield* recorded;
+                  // A session handed to t3-session-keeper stays alive across the restart;
+                  // do not mark it stopped or cancel its open runtime requests on shutdown.
+                  const isKeptShutdown =
+                    input.reason === "server_shutdown" &&
+                    isKeptOrDetaching(input.providerSessionId);
+                  if (!isKeptShutdown) {
+                    const records = {
+                      entry,
+                      reason: input.reason,
+                      ...(input.detail === undefined ? {} : { detail: input.detail }),
+                      releasedProviderThreads,
+                      releasedAt,
+                      ...detachedThread,
+                    };
+                    const recorded = yield* Effect.exit(writeReleaseRecords(records));
+                    if (Exit.isFailure(recorded)) {
+                      yield* retryReleaseRecords(records);
+                      return yield* recorded;
+                    }
                   }
                   if (Option.isSome(closeExit) && Exit.isFailure(closeExit.value)) {
                     return yield* Effect.failCause(closeExit.value.cause);
@@ -1998,29 +2016,32 @@ export const layerWithOptions = (
             Option.match(entry, {
               onNone: () => Effect.void,
               onSome: (entry) =>
-                // Revoke recorded credentials after process death, except those held by live replacements.
-                Ref.get(sessions).pipe(
-                  Effect.flatMap((current) =>
-                    Effect.forEach(
-                      entry.mcpCredentialIdByThread,
-                      ([threadId, mcpCredentialId]) => {
-                        // Only holders of this credential may prevent its revocation; stale credentials must not leak it.
-                        const heldElsewhere =
-                          isMcpCredentialReserved(threadId, mcpCredentialId) ||
-                          Array.from(current.values()).some(
-                            (other) =>
-                              other !== entry &&
-                              (other.attachedThreadIds.has(threadId) ||
-                                other.mcpCredentialIdByThread.get(threadId) === mcpCredentialId),
-                          );
-                        return heldElsewhere
-                          ? Effect.void
-                          : clearMcpSession(threadId, mcpCredentialId);
-                      },
-                      { discard: true },
+                input.reason === "server_shutdown" && isKeptOrDetaching(input.providerSessionId)
+                  ? Effect.void
+                  : // Revoke recorded credentials after process death, except those held by live replacements.
+                    Ref.get(sessions).pipe(
+                      Effect.flatMap((current) =>
+                        Effect.forEach(
+                          entry.mcpCredentialIdByThread,
+                          ([threadId, mcpCredentialId]) => {
+                            // Only holders of this credential may prevent its revocation; stale credentials must not leak it.
+                            const heldElsewhere =
+                              isMcpCredentialReserved(threadId, mcpCredentialId) ||
+                              Array.from(current.values()).some(
+                                (other) =>
+                                  other !== entry &&
+                                  (other.attachedThreadIds.has(threadId) ||
+                                    other.mcpCredentialIdByThread.get(threadId) ===
+                                      mcpCredentialId),
+                              );
+                            return heldElsewhere
+                              ? Effect.void
+                              : clearMcpSession(threadId, mcpCredentialId);
+                          },
+                          { discard: true },
+                        ),
+                      ),
                     ),
-                  ),
-                ),
             }),
         ).pipe(
           Effect.catchCause((cause) =>
@@ -3469,7 +3490,8 @@ export const layerWithOptions = (
           // Several adapters never end their event stream, and a parked pump retains the whole session.
           Stream.interruptWhen(Deferred.await(sessionClosed)),
           Stream.runForEach((nativeEvent) => {
-            if (shutdownSignal.received) return Effect.void;
+            if (shutdownSignal.received || isKeptOrDetaching(entry.runtime.providerSessionId))
+              return Effect.void;
             // Live output bypasses persistence and subscribers so floods cannot delay domain events.
             if (nativeEvent.type === "command_output.delta") {
               return refreshPinnedIdle(entry).pipe(
@@ -3623,7 +3645,8 @@ export const layerWithOptions = (
           Effect.exit,
           Effect.flatMap((exit) =>
             Effect.gen(function* () {
-              if (shutdownSignal.received) return;
+              if (shutdownSignal.received || isKeptOrDetaching(entry.runtime.providerSessionId))
+                return;
               const current = (yield* Ref.get(sessions)).get(
                 sessionKey(entry.runtime.providerSessionId),
               );

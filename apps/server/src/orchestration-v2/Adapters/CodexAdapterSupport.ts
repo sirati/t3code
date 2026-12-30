@@ -28,6 +28,7 @@ import type * as ServerSettings from "../../serverSettings.ts";
 import type { ServerConfig } from "../../config.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { DevShellEnvironment } from "../../provider/DevShellEnvironment.ts";
+import { SessionKeeper, type SessionActivity } from "../../provider/SessionKeeper.ts";
 
 export const CODEX_DRIVER_KIND = ProviderDriverKind.make("codex");
 export const CODEX_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(CODEX_DRIVER_KIND);
@@ -141,6 +142,8 @@ export interface CodexAppServerClientOpenInput {
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
+  /** What the session is doing, so a busy one can outlive a server restart. */
+  readonly activity?: Effect.Effect<SessionActivity | undefined>;
 }
 
 export interface CodexAppServerClientFactoryShape {
@@ -184,6 +187,7 @@ export const layerAppServerClientFactory: Layer.Layer<
     const portDiscovery = yield* PortScanner.PortDiscovery;
     const hostEnvironment = yield* HostProcess.Environment;
     const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
+    const sessionKeeper = yield* Effect.serviceOption(SessionKeeper);
 
     return CodexAppServerClientFactory.of({
       // `openCodexAppServerClient` owns the `CodexAdapter.open` span.
@@ -204,9 +208,13 @@ export const layerAppServerClientFactory: Layer.Layer<
           Effect.provideService(PortScanner.PortDiscovery, portDiscovery),
           Effect.provideService(HostProcess.Environment, hostEnvironment),
         );
-        return yield* devShells === undefined
-          ? opened
-          : opened.pipe(Effect.provideService(DevShellEnvironment, devShells));
+        const withDevShells =
+          devShells === undefined
+            ? opened
+            : opened.pipe(Effect.provideService(DevShellEnvironment, devShells));
+        return yield* Option.isSome(sessionKeeper)
+          ? Effect.provideService(withDevShells, SessionKeeper, sessionKeeper.value)
+          : withDevShells;
       }),
     });
   }),

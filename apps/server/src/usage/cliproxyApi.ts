@@ -5,10 +5,13 @@ import {
   type ServerProviderUsageWindow,
   type UsageLimitSourceAccount,
 } from "@t3tools/contracts/providerUsageLimits";
-import type { ServerSettings, UsageLimitSourceConfig } from "@t3tools/contracts/settings";
+import { UsageLimitSourceConfig, type ServerSettings } from "@t3tools/contracts/settings";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import type * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -23,6 +26,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import { transportErrorCode, UNTRUSTED_CERTIFICATE_CODES } from "../httpClientErrors.ts";
+import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 import { codexPlanLabel } from "../provider/CodexProvider.ts";
 import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import { claudeUsageResponseToLimits } from "../provider/claudeUsageLimits.ts";
@@ -32,6 +36,10 @@ import {
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
 import { AntigravityHubQuota, antigravityHubLimits } from "./antigravityHubLimits.ts";
+import {
+  sanitizeCliproxyPinAccount,
+  sanitizeCliproxySessionId,
+} from "./cliproxyAccountAffinity.ts";
 
 /** A hub with its management key already read from wherever the setting keeps it. */
 export interface CliproxyHub {
@@ -40,6 +48,38 @@ export interface CliproxyHub {
   readonly freshAntigravity?: boolean;
 }
 
+export type CliproxySessionAffinityProvider = "claude" | "codex" | "antigravity";
+
+export interface CliproxySessionAffinityInput {
+  readonly sessionId: string;
+  readonly provider?: CliproxySessionAffinityProvider | undefined;
+}
+
+export interface CliproxySessionAffinityLookupInput {
+  readonly sessionId: string;
+  readonly provider: CliproxySessionAffinityProvider;
+  readonly endpointUrl?: string | undefined;
+}
+
+export interface CliproxySessionAffinityLookupShape {
+  readonly lookupSessionAffinity: (
+    input: CliproxySessionAffinityLookupInput,
+  ) => Effect.Effect<string | undefined>;
+}
+
+export class CliproxySessionAffinityLookup extends Context.Reference<
+  CliproxySessionAffinityLookupShape | undefined
+>("t3/usage/CliproxySessionAffinityLookup", {
+  defaultValue: () => undefined,
+}) {}
+
+export const CliproxySessionAffinityFetch = Context.Reference<typeof fetch>(
+  "t3/usage/CliproxySessionAffinityFetch",
+  {
+    defaultValue: () => globalThis.fetch,
+  },
+);
+
 export type CliproxySourceLike =
   | CliproxyHub
   | (Pick<UsageLimitSourceConfig, "url" | "managementKey"> & {
@@ -47,6 +87,19 @@ export type CliproxySourceLike =
       readonly enabled?: boolean | undefined;
       readonly label?: UsageLimitSourceConfig["label"] | undefined;
     });
+
+const SESSION_AFFINITY_TIMEOUT_MS = 2_000;
+
+const SessionAffinityResponse = Schema.Struct({
+  bound: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  session_id: Schema.optional(Schema.NullOr(Schema.String)),
+  auth_id: Schema.optional(Schema.NullOr(Schema.String)),
+  auth_index: Schema.optional(Schema.NullOr(Schema.String)),
+  auth_name: Schema.optional(Schema.NullOr(Schema.String)),
+  provider: Schema.optional(Schema.NullOr(Schema.String)),
+  email: Schema.optional(Schema.NullOr(Schema.String)),
+});
+const decodeSessionAffinityResponse = Schema.decodeUnknownOption(SessionAffinityResponse);
 
 function cliproxyBaseUrl(hubUrl: string): URL | undefined {
   const base = URL.parse(hubUrl);
@@ -119,6 +172,155 @@ export function cliproxyManagementKeyOf(config: UsageLimitSourceConfig): string 
 export function isEnabledCliproxySource(source: UsageLimitSourceConfig): boolean {
   return source.kind === "cliproxy" && source.enabled && cliproxyManagementKeyOf(source) !== "";
 }
+
+function extractCliproxySessionAffinityAccount(body: unknown): string | undefined {
+  const decoded = Option.getOrUndefined(decodeSessionAffinityResponse(body));
+  if (decoded?.bound !== true) return undefined;
+  return (
+    sanitizeCliproxyPinAccount(decoded.auth_id) ??
+    sanitizeCliproxyPinAccount(decoded.email) ??
+    sanitizeCliproxyPinAccount(decoded.auth_name) ??
+    sanitizeCliproxyPinAccount(decoded.auth_index)
+  );
+}
+
+function sessionAffinityRelativePath(input: CliproxySessionAffinityInput): string | undefined {
+  const sessionId = sanitizeCliproxySessionId(input.sessionId);
+  if (sessionId === undefined) return undefined;
+  const query = new URLSearchParams({ session_id: sessionId });
+  if (input.provider !== undefined) {
+    query.set("provider", input.provider);
+  }
+  return `v8/management/routing/session-affinity?${query.toString()}`;
+}
+
+export const lookupCliproxySessionAffinity = Effect.fn("CliproxyApi.lookupSessionAffinity")(
+  function* (
+    hub: CliproxyHub,
+    input: CliproxySessionAffinityInput,
+    fetchFn?: typeof fetch,
+  ): Effect.fn.Return<string | undefined> {
+    const managementKey = hub.managementKey.trim();
+    const relativePath = sessionAffinityRelativePath(input);
+    if (!managementKey || relativePath === undefined) return undefined;
+    const url = cliproxyManagementEndpointUrl(hub.url, relativePath);
+    if (url === undefined) return undefined;
+    const fetchImpl = fetchFn ?? (yield* CliproxySessionAffinityFetch);
+    return yield* Effect.tryPromise({
+      try: async (signal) => {
+        const response = await fetchImpl(url, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${managementKey}` },
+          signal: AbortSignal.any([signal, AbortSignal.timeout(SESSION_AFFINITY_TIMEOUT_MS)]),
+          redirect: "error",
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          return undefined;
+        }
+        const body: unknown = await response.json().catch(() => undefined);
+        return extractCliproxySessionAffinityAccount(body);
+      },
+      catch: () => undefined,
+    }).pipe(Effect.orElseSucceed(() => undefined));
+  },
+);
+
+export const lookupCliproxySessionAffinityFromSettings = Effect.fn(
+  "CliproxyApi.lookupSessionAffinityFromSettings",
+)(function* (options: {
+  readonly getSettings: Effect.Effect<Pick<ServerSettings, "usageLimitSources"> | undefined>;
+  readonly secretResolver?: SecretResolver.SecretResolver["Service"] | undefined;
+  readonly input: CliproxySessionAffinityLookupInput;
+  readonly fetchFn?: typeof fetch;
+}): Effect.fn.Return<string | undefined> {
+  const override = yield* CliproxySessionAffinityLookup;
+  if (override !== undefined) {
+    return yield* override.lookupSessionAffinity(options.input).pipe(
+      Effect.map(sanitizeCliproxyPinAccount),
+      Effect.orElseSucceed(() => undefined),
+    );
+  }
+  const settings = yield* options.getSettings;
+  const entries = Object.entries(settings?.usageLimitSources ?? {})
+    .filter(([, config]) => config.enabled && config.kind === "cliproxy")
+    .toSorted(([left], [right]) => left.localeCompare(right));
+  if (entries.length === 0) return undefined;
+
+  const targetOrigin = options.input.endpointUrl
+    ? URL.parse(options.input.endpointUrl)?.origin
+    : undefined;
+  const ordered =
+    targetOrigin === undefined
+      ? entries
+      : [
+          ...entries.filter(([, config]) => URL.parse(config.url)?.origin === targetOrigin),
+          ...entries.filter(([, config]) => URL.parse(config.url)?.origin !== targetOrigin),
+        ];
+
+  for (const [, config] of ordered) {
+    const managementKey =
+      typeof config.managementKey === "string"
+        ? config.managementKey
+        : options.secretResolver === undefined
+          ? ""
+          : yield* resolveSettingsSecrets(
+              options.secretResolver,
+              UsageLimitSourceConfig,
+              config,
+            ).pipe(
+              Effect.map((resolved) => settingsSecretLiteral(resolved.managementKey)),
+              Effect.orElseSucceed(() => ""),
+            );
+    if (!managementKey.trim()) continue;
+    const account = yield* lookupCliproxySessionAffinity(
+      { url: config.url, managementKey },
+      { sessionId: options.input.sessionId, provider: options.input.provider },
+      options.fetchFn,
+    );
+    if (account !== undefined) return account;
+  }
+  return undefined;
+});
+
+export const makeCliproxyAffinityLookup = Effect.fn("CliproxyApi.makeAffinityLookup")(
+  function* (options: {
+    readonly getSettings: Effect.Effect<Pick<ServerSettings, "usageLimitSources"> | undefined>;
+    readonly secretResolver?: SecretResolver.SecretResolver["Service"] | undefined;
+  }) {
+    const capturedLookup = yield* CliproxySessionAffinityLookup;
+    const capturedFetch = yield* CliproxySessionAffinityFetch;
+
+    // Runs inside caller spans to pick up request-scoped test overrides over captured defaults.
+    const resolveOverrides = Effect.fnUntraced(function* () {
+      const currentLookup = (yield* CliproxySessionAffinityLookup) ?? capturedLookup;
+      const currentFetch = yield* CliproxySessionAffinityFetch;
+      const fetchFn = currentFetch === globalThis.fetch ? capturedFetch : currentFetch;
+      return { currentLookup, fetchFn };
+    });
+
+    const lookup = Effect.fn("CliproxyApi.lookupAffinity")(function* (
+      input: CliproxySessionAffinityLookupInput,
+    ): Effect.fn.Return<string | undefined> {
+      const { currentLookup, fetchFn } = yield* resolveOverrides();
+      return yield* lookupCliproxySessionAffinityFromSettings({
+        getSettings: options.getSettings,
+        secretResolver: options.secretResolver,
+        input,
+        fetchFn,
+      }).pipe(
+        Effect.provideService(CliproxySessionAffinityLookup, currentLookup),
+        Effect.map(sanitizeCliproxyPinAccount),
+      );
+    });
+
+    const resolveFetch = Effect.fnUntraced(function* () {
+      return (yield* resolveOverrides()).fetchFn;
+    });
+
+    return { lookup, resolveFetch };
+  },
+);
 
 const AuthFile = Schema.Struct({
   id: Schema.String,
@@ -540,6 +742,20 @@ export const makeCliproxyApi = Effect.gen(function* () {
       );
   });
 
+  const lookupSessionAffinity = Effect.fn("CliproxyApi.lookupSessionAffinity")(function* (
+    hub: CliproxyHub,
+    input: CliproxySessionAffinityInput,
+  ): Effect.fn.Return<string | undefined> {
+    if (!hub.managementKey.trim()) return undefined;
+    const path = sessionAffinityRelativePath(input);
+    if (path === undefined) return undefined;
+    return yield* hubRequest(hub, path).pipe(
+      Effect.timeout(OPTIONAL_HUB_CALL_TIMEOUT),
+      Effect.map(extractCliproxySessionAffinityAccount),
+      Effect.orElseSucceed(() => undefined),
+    );
+  });
+
   const management = Effect.fn("CliproxyApi.management")(function* (
     hub: CliproxyHub,
     path: string,
@@ -803,5 +1019,5 @@ export const makeCliproxyApi = Effect.gen(function* () {
       ),
     );
   });
-  return { readAccounts, consume };
+  return { readAccounts, consume, lookupSessionAffinity };
 });

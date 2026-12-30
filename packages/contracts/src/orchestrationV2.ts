@@ -1456,6 +1456,10 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
       runtimeInstructions: Schema.optional(Schema.String),
     }),
   ),
+  /** Stable CLIProxyAPI relay instance ID bound to this native session (Antigravity `/agy/<instance>`). */
+  cliproxyRelayInstanceId: Schema.optional(TrimmedNonEmptyString),
+  /** Last known CLIProxyAPI serving account ID for soft account affinity across respawns and forks. */
+  cliproxyServingAccountId: Schema.optional(TrimmedNonEmptyString),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;

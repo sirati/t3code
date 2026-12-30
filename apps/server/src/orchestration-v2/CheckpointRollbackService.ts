@@ -510,6 +510,9 @@ export const layer: Layer.Layer<
                 initialProviderItemIdentityVersion:
                   providerThread.nativeMetadata.itemIdentityVersion,
               }),
+          ...(providerThread.nativeMetadata == null
+            ? {}
+            : { initialNativeMetadata: providerThread.nativeMetadata }),
         });
       }
       if (setAside !== undefined) {

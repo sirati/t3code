@@ -142,6 +142,8 @@ import { outputRequestProblem, wasCutOwingOutput } from "./runOutput.ts";
 import { BACKGROUND_WORK_REFUSALS, userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as SessionKeeper from "../provider/SessionKeeper.ts";
+import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
+import { sanitizeCliproxyPinAccount } from "../usage/cliproxyAccountAffinity.ts";
 import { ServerActivation, withoutParentSpan } from "../serverActivation.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -2206,6 +2208,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
   );
   const backgroundCompactions = yield* BackgroundCompactions;
+  const pinStore = yield* CliproxyAccountPinStore;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
@@ -8072,6 +8075,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: transfer,
     });
+    if (pinStore.getPinnedAccount(command.targetThreadId) === undefined) {
+      const inheritedAccount =
+        pinStore.getBoundAccount(command.sourceThreadId) ??
+        sanitizeCliproxyPinAccount(
+          sourceProviderThread?.nativeMetadata?.cliproxyServingAccountId,
+        ) ??
+        pinStore.getPinnedAccount(command.sourceThreadId);
+      if (inheritedAccount !== undefined) {
+        pinStore.pinThreadAccount(command.targetThreadId, inheritedAccount);
+      }
+    }
   });
 
   const dispatchThreadMergeBack = Effect.fn("orchestrationV2.dispatch.threadMergeBack")(function* (

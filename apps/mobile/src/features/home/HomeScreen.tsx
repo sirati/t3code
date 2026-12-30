@@ -1,7 +1,4 @@
-import {
-  createListedThreadGroupsCache,
-  createThreadGroupDestinationsCache,
-} from "@t3tools/client-runtime/state/thread-groups";
+import { createThreadGroupDestinationsCache } from "@t3tools/client-runtime/state/thread-groups";
 import {
   THREAD_LIST_SETTLED_INITIAL_COUNT,
   THREAD_LIST_SETTLED_PAGE_COUNT,
@@ -31,6 +28,7 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { SidebarProjectGroupingMode } from "@t3tools/contracts/settings";
+import { useMobileThreadListViewController } from "../threads/useMobileThreadListViewController";
 import { useAtomValue } from "@effect/atom-react";
 import {
   use,
@@ -100,6 +98,8 @@ import { useThreadRowLayout, useThreadSwipes } from "../threads/thread-row-layou
 import {
   renderThreadListProjectFolderRow,
   ThreadListGroupHeader,
+  ThreadListHiddenShelfHeader,
+  ThreadListNotSettledShelfHeader,
   ThreadListPendingRow,
   ThreadListRow,
   ThreadListSettledShelfHeader,
@@ -169,6 +169,7 @@ interface HomeScreenProps {
   readonly selectedProjectKey: string | null;
   readonly projectSortOrder: HomeProjectSortOrder;
   readonly projectGroupingMode: SidebarProjectGroupingMode;
+  readonly onClearSearch?: () => void;
   readonly onSearchQueryChange: (query: string) => void;
   readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
   readonly onProjectChange: (projectKey: string | null) => void;
@@ -479,8 +480,10 @@ export function HomeScreen(props: HomeScreenProps) {
     loaded: shelfPreferencesLoaded,
     settledShelfExpanded,
     snoozedShelfExpanded,
-    workingShelfEnabled,
+    workingShelfEnabled: globalWorkingShelfEnabled,
     workingShelfExpanded,
+    notSettledShelfExpanded,
+    hiddenShelfExpanded,
     boringSidebarEnabled,
     collapsedProjectFolderKeys,
     toggledGroupKeys,
@@ -488,10 +491,32 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleSettledShelf,
     toggleSnoozedShelf,
     toggleWorkingShelf,
+    toggleNotSettledShelf,
+    toggleHiddenShelf,
     toggleProjectFolder,
   } = useThreadListShelfPreferences();
-  const [readListedThreadGroups] = useState(createListedThreadGroupsCache);
-  const listedThreadGroups = readListedThreadGroups(props.threads);
+  // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
+  // props object, which is new on every render of Home's parent.
+  const { onSelectThread, onNewThreadInProject, onClearSearch } = props;
+  const now = useThreadListNow(props.threads);
+  const viewController = useMobileThreadListViewController({
+    threads: props.threads,
+    environmentId: props.selectedEnvironmentId,
+    fallbackProjectRefs: scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs,
+    queuedThreadKeys,
+    selectedThreadKey,
+    now,
+    globalWorkingShelfEnabled,
+    bulkActions: props.bulkActions,
+    onSettleThread: handleSettleThread,
+    onSnoozeThread: handleSnoozeThread,
+    onUnsnoozeThread: handleUnsnoozeThread,
+    onUnsettleThread: handleUnsettleThread,
+    onPinThread: handlePinThread,
+    onUnpinThread: handleUnpinThread,
+    onSelectThread,
+    onClearSearch,
+  });
   const {
     projectFolders,
     scopeByKey: folderScopeByKey,
@@ -499,14 +524,13 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleShowAll: toggleProjectFolderShowAll,
     resolveNewThreadProject,
   } = useThreadListProjectFolders({
-    enabled: boringSidebarEnabled,
+    enabled: boringSidebarEnabled && !viewController.isMailboxViewMode,
     projectScopes,
     threads: props.threads,
     filterScope: scopedProjectGroup,
     collapsedKeys: collapsedProjectFolderKeys,
     selectedThreadKey,
   });
-  const now = useThreadListNow(props.threads);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const {
     providersByEnvironmentId,
@@ -557,7 +581,6 @@ export function HomeScreen(props: HomeScreenProps) {
     threads: props.threads,
     pendingTasks: props.pendingTasks,
     environmentId: props.selectedEnvironmentId,
-    projectRefs: scopedProjectGroup === null ? null : scopedProjectGroup.projectRefs,
     searchQuery: props.searchQuery,
     searchMatches: threadSearchMatchByKey,
     projectTitleByKey: searchProjectTitleByKey,
@@ -572,17 +595,16 @@ export function HomeScreen(props: HomeScreenProps) {
     now,
     pendingOrder,
     shelfPreferencesLoaded,
-    workingShelfEnabled,
     workingShelfExpanded,
+    ...viewController.threadListViewArgs,
+    notSettledShelfExpanded,
+    hiddenShelfExpanded,
     projectFolders,
     snoozedShelfExpanded,
     settledShelfExpanded,
     selectedThreadKey,
     toggledGroupKeys,
   });
-  // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
-  // props object, which is new on every render of Home's parent.
-  const { onSelectThread, onNewThreadInProject } = props;
   // A row listed for a message match opens the thread at that message, by
   // tap or by shortcut.
   const selectThread = (thread: EnvironmentThreadShell) => {
@@ -621,7 +643,7 @@ export function HomeScreen(props: HomeScreenProps) {
     rowPermissionsByEnvironmentId,
     resolvedSnoozePresets,
     queuedThreadKeys,
-    actions: props.bulkActions,
+    ...viewController.selectionViewProps,
     onBeforeEnterSelection: () => openSwipeableRef.current?.close(),
   });
   const homeListItems = insertThreadListShelfSpacer(threadListItems);
@@ -749,21 +771,23 @@ export function HomeScreen(props: HomeScreenProps) {
       );
     }
     if (item.type === "list-group") {
+      const headingPermissions = threadGroupHeadingPermissions({
+        heading: item.heading,
+        canOperate: (id) => rowPermissionsByEnvironmentId.get(id)?.canOperateThread === true,
+        canTriage: (id) => {
+          const permissions = rowPermissionsByEnvironmentId.get(id);
+          return permissions?.canOperateThread === true || permissions?.triageOnly === true;
+        },
+        pinningEnvironmentIds,
+        settlementEnvironmentIds,
+        snoozeEnvironmentIds,
+      });
       return (
         <ThreadListGroupHeader
           heading={item.heading}
           sharedWakeLabelText={item.sharedWakeLabelText}
-          {...threadGroupHeadingPermissions({
-            heading: item.heading,
-            canOperate: (id) => rowPermissionsByEnvironmentId.get(id)?.canOperateThread === true,
-            canTriage: (id) => {
-              const permissions = rowPermissionsByEnvironmentId.get(id);
-              return permissions?.canOperateThread === true || permissions?.triageOnly === true;
-            },
-            pinningEnvironmentIds,
-            settlementEnvironmentIds,
-            snoozeEnvironmentIds,
-          })}
+          {...headingPermissions}
+          {...viewController.getGroupHeaderViewProps(headingPermissions)}
           snoozePresets={resolvedSnoozePresets.get(item.heading.environmentIds[0]!)}
           snoozePresetSettings={snoozePresetsByEnvironmentId.get(item.heading.environmentIds[0]!)}
           actions={props.bulkActions}
@@ -800,6 +824,17 @@ export function HomeScreen(props: HomeScreenProps) {
         />
       );
     }
+    if (item.type === "list-not-settled-shelf") {
+      return (
+        <ThreadListNotSettledShelfHeader
+          count={item.count}
+          disabled={item.disabled}
+          expanded={item.expanded}
+          onToggle={toggleNotSettledShelf}
+          pane={sidebarSurface ? "sidebar" : "screen"}
+        />
+      );
+    }
     if (item.type === "list-snoozed-shelf") {
       return (
         <ThreadListSnoozedShelfHeader
@@ -818,6 +853,17 @@ export function HomeScreen(props: HomeScreenProps) {
           disabled={item.disabled}
           expanded={item.expanded}
           onToggle={toggleSettledShelf}
+          pane={sidebarSurface ? "sidebar" : "screen"}
+        />
+      );
+    }
+    if (item.type === "list-hidden-shelf") {
+      return (
+        <ThreadListHiddenShelfHeader
+          count={item.count}
+          disabled={item.disabled}
+          expanded={item.expanded}
+          onToggle={toggleHiddenShelf}
           pane={sidebarSurface ? "sidebar" : "screen"}
         />
       );
@@ -851,8 +897,6 @@ export function HomeScreen(props: HomeScreenProps) {
         outline={item.item.outline}
         groupEnd={item.item.groupEnd}
         groupActive={item.item.groupActive}
-        canGroupThreads={rowPermissions.canGroupThreads}
-        threadGroups={listedThreadGroups}
         hasQueuedMessages={item.hasQueuedMessages}
         snoozed={item.item.snoozed}
         pinned={item.item.pinned}
@@ -893,19 +937,15 @@ export function HomeScreen(props: HomeScreenProps) {
         canShareWithGuest={rowPermissions.canShareWithGuest}
         canMoveThreads={rowPermissions.canMoveThreads}
         settlementSupported={settlementEnvironmentIds.has(thread.environmentId)}
-        onSettleThread={handleSettleThread}
         snoozeSupported={snoozeEnvironmentIds.has(thread.environmentId)}
         snoozePresets={snoozePresetsByEnvironmentId.get(thread.environmentId)}
-        pinningSupported={pinningEnvironmentIds.has(thread.environmentId)}
         autoSettleOptOutSupported={autoSettleOptOutEnvironmentIds.has(thread.environmentId)}
         reorderSupported={item.reorderSupported}
         canMoveUp={item.canMoveUp}
         canMoveDown={item.canMoveDown}
-        onSnoozeThread={handleSnoozeThread}
         onUnsnoozeThread={handleUnsnoozeThread}
         onUnsettleThread={handleUnsettleThread}
-        onPinThread={handlePinThread}
-        onUnpinThread={handleUnpinThread}
+        {...viewController.getRowViewProps(thread, rowPermissions, pinningEnvironmentIds)}
         onSetThreadAutoSettle={handleSetThreadAutoSettle}
         onMoveThread={handleMoveThread}
         onSwipeableClose={handleSwipeableClose}
@@ -919,8 +959,8 @@ export function HomeScreen(props: HomeScreenProps) {
 
   // extraData changes invalidate every visible row; keep reorder support on items and the snooze minute in rows to limit updates.
   const extraData = {
+    ...viewController.extraData,
     jumpHintByKey,
-    listedThreadGroups,
     snoozeMenuLocale,
     activeNewTask,
     projectByKey,

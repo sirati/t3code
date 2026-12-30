@@ -24,7 +24,10 @@ export function CollapsibleSectionHeader({
   const className = cn(
     "flex h-8 w-full items-center gap-2 rounded-md text-left text-xs font-medium",
     expanded !== undefined
-      ? "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+      ? cn(
+          buttonProps.disabled ? "cursor-default" : "cursor-pointer",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
+        )
       : "select-none",
     variant === "panel" ? "ps-2 pe-2.5" : "px-2",
     tones[tone].label,

@@ -1,6 +1,7 @@
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ContextMenuItem } from "@t3tools/contracts/ipc";
+import { DEFAULT_THREAD_VIEW } from "@t3tools/contracts/threadViews";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -82,6 +83,10 @@ vi.mock("../state/threadWorkspace", () => ({
 vi.mock("../state/threadHandoff", () => ({
   openThreadHandoffDialog: () => {},
   readCanMoveThreads: () => false,
+}));
+vi.mock("../state/threadViews", () => ({
+  readActiveThreadView: () => DEFAULT_THREAD_VIEW,
+  setThreadPinnedInViewImperative: vi.fn(),
 }));
 vi.mock("../state/environments", () => ({ usePrimaryEnvironmentId: () => "primary" }));
 vi.mock("../state/threads", () => ({ threadEnvironment: { updateMetadata: "metadata" } }));

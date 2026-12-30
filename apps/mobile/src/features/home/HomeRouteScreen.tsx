@@ -4,7 +4,7 @@ import { use, useEffect } from "react";
 import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
 import { useNavigation } from "@react-navigation/native";
 import { useMemo, useState } from "react";
-import { Platform } from "react-native";
+import { Keyboard, Platform } from "react-native";
 import { useGT, useMessages } from "gt-react-native";
 
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -56,6 +56,7 @@ import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspace
 import { WorkspaceListEmptyDetail } from "../layout/workspace/WorkspaceListEmptyDetail";
 import { WorkspaceListHeader } from "../layout/workspace/WorkspaceListHeader";
 import { buildHomeListFilterMenuItems, homeListFilterEnvironments } from "./home-list-filter-menu";
+import { openThreadViewSwitcher, useMobileThreadViews } from "../../state/threadViews";
 
 export function HomeRouteScreen() {
   const gt = useGT();
@@ -102,6 +103,18 @@ export function HomeRouteScreen() {
     else setLocalSearchQuery(query);
   };
   const rememberQuery = useRememberThreadSearch();
+  const clearSearch = () => {
+    if (searchQuery.trim().length > 0) rememberQuery(searchQuery);
+    if (Platform.OS === "android") {
+      setPrimarySidebarSearchQuery("");
+      setAndroidSearchActive(false);
+    } else if (workspace) {
+      workspace.cancelSearch("threads");
+    } else {
+      setLocalSearchQuery("");
+    }
+    Keyboard.dismiss();
+  };
   // Split layouts keep the query; only the stacked layout opens the thread over the list.
   // Android's search field keeps its own open state, which a cleared query would leave open.
   const clearsSearchOnOpen = Platform.OS !== "android" && !layout.usesSplitView;
@@ -140,6 +153,12 @@ export function HomeRouteScreen() {
     regenerateThreadTitle,
     unsettleThread,
   } = threadListActions;
+  const {
+    views: threadViews,
+    activeView: activeThreadView,
+    isDefaultView: isDefaultThreadView,
+    selectView: selectThreadView,
+  } = useMobileThreadViews();
   const pendingTasks = usePendingNewTasks();
   const { openPendingTask, confirmDeletePendingTask } =
     usePendingTaskListActions(selectThreadRoute);
@@ -215,6 +234,7 @@ export function HomeRouteScreen() {
         accessibilityLabel={gt`T3 Code, Threads`}
         onOpenEnvironments={() => openSettings(navigation, "SettingsEnvironments")}
         search={{
+          active: Platform.OS === "android" ? androidSearchActive : undefined,
           value: searchQuery,
           onChangeText: setSearchQuery,
           onActiveChange: setAndroidSearchActive,
@@ -222,11 +242,20 @@ export function HomeRouteScreen() {
           accessibilityLabel: gt`Search threads`,
         }}
         filter={{
-          customized: selectedEnvironmentId !== null || selectedProjectKey !== null,
+          customized:
+            selectedEnvironmentId !== null || selectedProjectKey !== null || !isDefaultThreadView,
           items: buildHomeListFilterMenuItems(
             {
               environments,
               projects: projectFilterOptions,
+              views: threadViews.map((view) => ({
+                id: view.id,
+                name: view.name,
+                mailbox: view.mode === "mailbox",
+              })),
+              activeViewId: activeThreadView.id,
+              onSelectView: selectThreadView,
+              onManageViews: () => openThreadViewSwitcher(),
               selectedEnvironmentId,
               selectedProjectKey,
               onEnvironmentChange: setSelectedEnvironmentId,
@@ -261,6 +290,7 @@ export function HomeRouteScreen() {
         onProjectChange={setSelectedProjectKey}
         onOpenSettings={() => selectTab("settings")}
         onOpenThread={selectThreadRoute}
+        onClearSearch={clearSearch}
         onSearchQueryChange={setSearchQuery}
         onSelectThread={handleSelectThread}
         onSelectPendingTask={openPendingTask}

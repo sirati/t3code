@@ -4,7 +4,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { useNavigate } from "@tanstack/react-router";
@@ -21,7 +21,8 @@ import { releaseDraftAttachments } from "../../lib/attachmentUploadQueue";
 import type { buildMessageContext } from "../../lib/composerContextRecords";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { threadEnvironment } from "../../state/threads";
-import { draftSendGroup } from "../../lib/draftThreadGroup";
+import { draftSendGroup, draftViewLocalGroup } from "../../lib/draftThreadGroup";
+import { setThreadGroupsInViewImperative } from "../../state/threadViews";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { DEFAULT_INTERACTION_MODE } from "../../types";
@@ -158,10 +159,11 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
         appAtomRegistry.get(fanoutSelectionsAtom) === submittedSelections;
       setThreadError(threadId, null);
       // Every thread a group draft starts joins the draft's group.
-      const group = draftSendGroup(
-        draftId ? useComposerDraftStore.getState().getDraftSession(draftId)?.group : undefined,
-        environmentId,
-      );
+      const draftGroup = draftId
+        ? useComposerDraftStore.getState().getDraftSession(draftId)?.group
+        : undefined;
+      const group = draftSendGroup(draftGroup, environmentId);
+      const viewLocalGroup = draftViewLocalGroup(draftGroup);
       const starts = Promise.all(
         targets.map(async (target) => {
           const started = await startFanoutThread({
@@ -218,11 +220,20 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                 },
               });
             },
-            openThread: (threadId) =>
+            openThread: (threadId) => {
+              if (viewLocalGroup !== null) {
+                setThreadGroupsInViewImperative(viewLocalGroup.viewId, [
+                  {
+                    threadKey: scopedThreadKey(scopeThreadRef(environmentId, threadId)),
+                    group: viewLocalGroup.group,
+                  },
+                ]);
+              }
               void navigate({
                 to: "/$environmentId/$threadId",
                 params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
-              }),
+              });
+            },
           });
           if (started) startedCount += 1;
           else failedSelections.push(target.selection);

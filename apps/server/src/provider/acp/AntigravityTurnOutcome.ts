@@ -440,7 +440,9 @@ const conversationSegments = ["antigravity-acp", "conversations"];
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
   options?: { readonly retired?: boolean },
-) => Effect.Effect<ReturnType<typeof turnFailure> | typeof BLANK_REPLY | "completed">;
+) => Effect.Effect<
+  ReturnType<typeof turnFailure> | typeof BLANK_REPLY | "completed" | "in_progress"
+>;
 
 interface PromptBaseline {
   readonly root: string;
@@ -587,8 +589,14 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     const now = retired ? undefined : yield* DateTime.now;
     const failure = turnFailure(result.stopReason, step, now);
     if (failure !== undefined) return failure;
-    // The reply finished but session/prompt never answered.
-    if (retired) return step?.plannerFinal === true ? ("completed" as const) : undefined;
+    if (retired) {
+      if (step !== undefined && step.status !== null) {
+        // The reply finished without session/prompt answering, or the trajectory still shows an
+        // open or non-final step (tool call, compaction checkpoint, or pending steer reply).
+        return step.plannerFinal ? ("completed" as const) : ("in_progress" as const);
+      }
+      return undefined;
+    }
     return step?.blankReply === true && result.stopReason === "end_turn" ? BLANK_REPLY : undefined;
   });
   promptBaselines.set(check, {

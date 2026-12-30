@@ -25,6 +25,7 @@ import {
   ScheduledTask,
   ScheduledTaskRunStatus,
   ScheduledTaskSchedule,
+  ScheduledTaskSendMode,
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
 import { ProviderInteractionMode, ProviderRequestKind, RuntimeMode } from "./providerPolicy.ts";
@@ -1016,8 +1017,9 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
     }),
   ),
   sendMode: Schema.optional(
-    Schema.Literals(["queue", "auto"]).annotate({
-      description: "Use `auto` when the bound thread's agent waits in one long turn.",
+    ScheduledTaskSendMode.annotate({
+      description:
+        "Continuing threads: queue waits, auto steers a long turn, fork_rejoin checks in a fork.",
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),

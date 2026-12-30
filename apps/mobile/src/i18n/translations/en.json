@@ -14537,6 +14537,8 @@
   "a49146194dd37d55": "Waits for the current turn to finish, then starts a new turn.",
   "db00c929f2ff47c0": "Steer or start",
   "8f978068b714399f": "Steers the current turn when it can take new input. Otherwise works like Queue, which starts a new turn when the thread is idle.",
+  "d75bd920ec5b22bb": "Fork & rejoin",
+  "793e7ddb9ff68cec": "Checks the reminder in an isolated fork first, and only wakes the thread or notifies you when action is needed.",
   "e28153207f21dbf5": "Daily at 02:00",
   "c7ad0565a997b609": "Nightly dependency check",
   "a9578aef80c2bf95": "Update outdated dependencies and open a PR if tests pass.",

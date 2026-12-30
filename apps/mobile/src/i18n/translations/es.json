@@ -14776,6 +14776,8 @@
   "a49146194dd37d55": "Espera a que termine el turno actual y luego inicia un turno nuevo.",
   "db00c929f2ff47c0": "Redirigir o iniciar",
   "8f978068b714399f": "Redirige el turno actual cuando puede recibir nuevas instrucciones. Si no, funciona como «En cola», que inicia un turno nuevo cuando el hilo está inactivo.",
+  "d75bd920ec5b22bb": "Bifurcar y reincorporar",
+  "793e7ddb9ff68cec": "Comprueba el recordatorio primero en una bifurcación aislada y solo despierta el hilo o te avisa cuando se requiere acción.",
   "e28153207f21dbf5": "Todos los días a las 02:00",
   "c7ad0565a997b609": "Comprobación nocturna de dependencias",
   "a9578aef80c2bf95": "Actualiza las dependencias desactualizadas y abre una PR si pasan las pruebas.",

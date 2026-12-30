@@ -270,6 +270,8 @@ export interface SettingsClient {
   readonly postboxUi?: boolean;
   /** Client renders transient provider-error auto-retry natively instead of vanilla fallback. */
   readonly providerErrorRecovery?: boolean;
+  /** Client decodes `"fork_rejoin"` scheduled task delivery mode instead of `"auto"` fallback. */
+  readonly scheduledTaskForkRejoin?: boolean;
   /** Session-scoped workspace override for vanilla clients (absent/null uses defaultWorkspaceId). */
   readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
 }

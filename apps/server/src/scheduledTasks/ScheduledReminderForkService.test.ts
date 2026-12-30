@@ -78,7 +78,7 @@ function makeScheduledTaskFixture(overrides: Partial<ScheduledTask> = {}): Sched
     projectId: PROJECT_ID,
     threadId: ThreadId.make("thread:main"),
     threadMode: "continue",
-    sendMode: "queue",
+    sendMode: "fork_rejoin",
     workspaceStrategy: { type: "root" },
     modelSelection: MODEL_SELECTION,
     runtimeMode: "full-access",
@@ -502,6 +502,24 @@ it.effect("evaluates fork eligibility cleanly across task modes and parent linea
         parentWorktreePending: false,
       }),
     ).toEqual({ eligible: false, reason: "thread_mode_not_continue" });
+
+    expect(
+      ScheduledReminderForkService.evaluateScheduledReminderForkEligibility({
+        enabled: true,
+        task: { ...baseTask, sendMode: "queue" },
+        parentThread: mainThread,
+        parentWorktreePending: false,
+      }),
+    ).toEqual({ eligible: false, reason: "send_mode_not_fork_rejoin" });
+
+    expect(
+      ScheduledReminderForkService.evaluateScheduledReminderForkEligibility({
+        enabled: true,
+        task: { ...baseTask, sendMode: "auto" },
+        parentThread: mainThread,
+        parentWorktreePending: false,
+      }),
+    ).toEqual({ eligible: false, reason: "send_mode_not_fork_rejoin" });
 
     expect(
       ScheduledReminderForkService.evaluateScheduledReminderForkEligibility({
@@ -934,6 +952,7 @@ it.effect(
           schedule: { type: "interval", everyMs: 600_000 },
           projectId,
           threadId: mainThreadId,
+          sendMode: "fork_rejoin",
           workspaceStrategy: { type: "root" },
           modelSelection: MODEL_SELECTION,
           runtimeMode: "full-access",
@@ -989,17 +1008,21 @@ it.effect(
       // Advance TestClock so the second manual run gets a fresh commandId timestamp.
       yield* TestClock.adjust("5 seconds");
 
-      // Now verify setting-OFF fallback delivers directly to mainThreadId!
-      const directSends = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
+      // Now verify setting-OFF fallback delivers directly to mainThreadId with mode "queue"!
+      const directSends = yield* Ref.make<ReadonlyArray<{ threadId: ThreadId; mode?: string }>>([]);
       const baseDisabledLayer = makeScheduledTaskServiceLayer({
         sql,
         scheduler: { register: () => Effect.void },
         decorateThreadManagement: (real) => ({
           ...real,
           sendToThread: (input) =>
-            Ref.update(directSends, (ids) => [...ids, input.threadId]).pipe(
-              Effect.andThen(real.sendToThread(input)),
-            ),
+            Ref.update(directSends, (entries) => [
+              ...entries,
+              {
+                threadId: input.threadId,
+                ...(input.mode === undefined ? {} : { mode: input.mode }),
+              },
+            ]).pipe(Effect.andThen(real.sendToThread(input))),
         }),
       });
       const disabledForkLayer = ScheduledReminderForkService.layer.pipe(
@@ -1026,7 +1049,7 @@ it.effect(
         });
         expect(firedDirect.task.lastRunStatus).toBe("succeeded");
         expect(firedDirect.threadId).toBe(mainThreadId);
-        expect(yield* Ref.get(directSends)).toEqual([mainThreadId]);
+        expect(yield* Ref.get(directSends)).toEqual([{ threadId: mainThreadId, mode: "queue" }]);
       }).pipe(Effect.provide(withForkDisabled));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
@@ -1094,6 +1117,7 @@ it.effect(
           schedule: { type: "interval", everyMs: 60_000 },
           projectId,
           threadId: mainThreadId,
+          sendMode: "fork_rejoin",
           workspaceStrategy: { type: "root" },
           modelSelection: MODEL_SELECTION,
           runtimeMode: "full-access",
@@ -1139,5 +1163,160 @@ it.effect(
         });
         expect(yield* forkService.hasActiveForkForTask(task.id)).toBe(false);
       }).pipe(Effect.provide(fullLayer), Effect.provideService(HostProcess.Environment, {}));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "queue and auto tasks never trigger reminder forks even when forkScheduledReminders is enabled, while notifyAgent steers only on urgent",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make("project:send-mode-gate");
+      const mainThreadId = ThreadId.make("thread:send-mode-gate-main");
+      const directSends = yield* Ref.make<ReadonlyArray<{ threadId: ThreadId; mode?: string }>>([]);
+
+      const baseLayer = makeScheduledTaskServiceLayer({
+        sql,
+        scheduler: { register: () => Effect.void },
+        decorateThreadManagement: (real) => ({
+          ...real,
+          sendToThread: (input) =>
+            Ref.update(directSends, (entries) => [
+              ...entries,
+              {
+                threadId: input.threadId,
+                ...(input.mode === undefined ? {} : { mode: input.mode }),
+              },
+            ]).pipe(Effect.andThen(real.sendToThread(input))),
+        }),
+      });
+      const forkLayer = ScheduledReminderForkService.layer.pipe(
+        Layer.provide(baseLayer),
+        Layer.provide(
+          Layer.succeed(ScheduledReminderForkService.ScheduledReminderForkConfigOverride, {
+            enabled: true,
+          }),
+        ),
+      );
+      const taskWithForkLayer = Layer.fresh(ScheduledTaskService.layer).pipe(
+        Layer.provide(Layer.merge(baseLayer, forkLayer)),
+      );
+      const fullLayer = Layer.mergeAll(baseLayer, forkLayer, taskWithForkLayer);
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const taskService = yield* ScheduledTaskService.ScheduledTaskService;
+        const forkService = yield* ScheduledReminderForkService.ScheduledReminderForkService;
+
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("seed:send-mode-gate:thread"),
+              type: "thread.created",
+              threadId: mainThreadId,
+              occurredAt: NOW,
+              payload: makeThread(mainThreadId, NOW, { projectId }),
+            },
+          ],
+        });
+
+        const baseInput = {
+          title: "Direct delivery check",
+          prompt: "Run directly on main thread.",
+          enabled: true,
+          schedule: { type: "interval" as const, everyMs: 600_000 },
+          projectId,
+          threadId: mainThreadId,
+          workspaceStrategy: { type: "root" as const },
+          modelSelection: MODEL_SELECTION,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          createdBy: "agent" as const,
+          creationSource: "mcp" as const,
+        };
+
+        const { task: queueTask } = yield* taskService.upsert({
+          ...baseInput,
+          id: ScheduledTaskId.make("scheduled-task:direct-queue"),
+          sendMode: "queue",
+        });
+        const queueRun = yield* taskService.runNow({ id: queueTask.id });
+        expect(queueRun.threadId).toBe(mainThreadId);
+        expect(yield* forkService.hasActiveForkForTask(queueTask.id)).toBe(false);
+
+        const { task: autoTask } = yield* taskService.upsert({
+          ...baseInput,
+          id: ScheduledTaskId.make("scheduled-task:direct-auto"),
+          sendMode: "auto",
+        });
+        const autoRun = yield* taskService.runNow({ id: autoTask.id });
+        expect(autoRun.threadId).toBe(mainThreadId);
+        expect(yield* forkService.hasActiveForkForTask(autoTask.id)).toBe(false);
+
+        expect(yield* Ref.get(directSends)).toEqual([
+          { threadId: mainThreadId, mode: "queue" },
+          { threadId: mainThreadId, mode: "auto" },
+        ]);
+      }).pipe(Effect.provide(fullLayer));
+
+      // Verify notifyAgent for fork_rejoin: urgent steers an active turn, normal queues after active.
+      const parentThreadId = ThreadId.make("thread:notify-urgency");
+      const activeRun = makeRun(parentThreadId, RunId.make("run:active-parent"), NOW, {
+        ordinal: 1,
+        status: "running",
+      });
+      const fake = makeFakeOrchestratorAndSink(parentThreadId, activeRun);
+      const forkService = yield* ScheduledReminderForkService.ScheduledReminderForkService.pipe(
+        Effect.provide(
+          ScheduledReminderForkService.layer.pipe(
+            Layer.provide(Layer.succeed(Orchestrator.OrchestratorV2, fake.orchestrator)),
+            Layer.provide(Layer.succeed(EventSink.EventSinkV2, fake.eventSink)),
+            Layer.provide(Layer.succeed(CliproxyAccountPinStore, makeCliproxyAccountPinStore())),
+          ),
+        ),
+        Effect.provideService(HostProcess.Environment, {}),
+      );
+      const forkTask = makeScheduledTaskFixture({
+        threadId: parentThreadId,
+        sendMode: "fork_rejoin",
+      });
+
+      const normalFire = yield* forkService.dispatchForkedReminder({
+        task: forkTask,
+        parentThreadId,
+        prompt: forkTask.prompt,
+        fireKey: "fire-normal-urgency",
+        commandId: CommandId.make("scheduled-task:fire-normal-urgency"),
+        messageId: MessageId.make("scheduled-task-message:fire-normal-urgency"),
+      });
+      expect(normalFire._tag).toBe("forked");
+      if (normalFire._tag === "forked") {
+        const res = yield* forkService.notifyAgent({
+          forkThreadId: normalFire.forkThreadId,
+          message: "Non-urgent follow-up.",
+          urgency: "normal",
+        });
+        expect(res.status).toBe("sent");
+        expect(res.delivery).toBe("queued");
+      }
+
+      const urgentFire = yield* forkService.dispatchForkedReminder({
+        task: forkTask,
+        parentThreadId,
+        prompt: forkTask.prompt,
+        fireKey: "fire-urgent-urgency",
+        commandId: CommandId.make("scheduled-task:fire-urgent-urgency"),
+        messageId: MessageId.make("scheduled-task-message:fire-urgent-urgency"),
+      });
+      expect(urgentFire._tag).toBe("forked");
+      if (urgentFire._tag === "forked") {
+        const res = yield* forkService.notifyAgent({
+          forkThreadId: urgentFire.forkThreadId,
+          message: "Urgent failure on main.",
+          urgency: "urgent",
+        });
+        expect(res.status).toBe("sent");
+        expect(res.delivery).toBe("steered");
+      }
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -14809,6 +14809,8 @@
   "a49146194dd37d55": "Wartet, bis die aktuelle Runde endet, und startet dann eine neue Runde.",
   "db00c929f2ff47c0": "Umlenken oder starten",
   "8f978068b714399f": "Lenkt die aktuelle Runde um, wenn sie neue Eingaben annehmen kann. Andernfalls verhält es sich wie „Einreihen“, das eine neue Runde startet, wenn der Thread inaktiv ist.",
+  "d75bd920ec5b22bb": "Forken & zusammenführen",
+  "793e7ddb9ff68cec": "Prüft die Erinnerung zuerst in einem isolierten Fork und weckt den Thread oder benachrichtigt dich nur, wenn Handlungsbedarf besteht.",
   "e28153207f21dbf5": "Täglich um 02:00",
   "c7ad0565a997b609": "Nächtliche Abhängigkeitsprüfung",
   "a9578aef80c2bf95": "Veraltete Abhängigkeiten aktualisieren und einen PR öffnen, wenn die Tests bestehen.",

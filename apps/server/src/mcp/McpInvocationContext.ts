@@ -8,6 +8,7 @@ import {
   type ProviderInstanceId,
   type ProviderInteractionMode,
   type OrchestrationV2LinkedSender,
+  type RunId,
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -188,6 +189,13 @@ export interface McpInvocationScope {
   readonly toolExposure?: McpToolExposureMode | undefined;
   /** Set when the calling thread has an active unacknowledged emergency (owning thread or worker). */
   readonly emergencyActive?: boolean | undefined;
+  /** Set when the calling thread is an active forked turn-completion verifier subthread. */
+  readonly turnCompletionVerifier?:
+    | {
+        readonly parentThreadId: ThreadId;
+        readonly parentRunId: RunId;
+      }
+    | undefined;
 }
 
 /**
@@ -250,6 +258,13 @@ export const emergencyActiveOnly = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.thread !== undefined && scope.emergencyActive === true;
+};
+
+/** `McpSchema.EnabledWhen` for tools only a forked turn-completion verifier subthread sees. */
+export const turnCompletionVerifierOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.turnCompletionVerifier !== undefined;
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */

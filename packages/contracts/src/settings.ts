@@ -27,7 +27,9 @@ import {
   ForwardCompatibleNullable,
   CliArgsString,
   ForwardCompatibleOptional,
+  NonNegativeInt,
   OmittedWhenNull,
+  PositiveInt,
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
@@ -102,6 +104,7 @@ import {
   DEFAULT_EMERGENCY_GPU_SWITCH_SOCKET_PATH,
   EmergencyAckTimeoutSecs,
 } from "./emergency.ts";
+import { DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG } from "./turnCompletionVerifier.ts";
 
 export const DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB = 1536;
 export const AntigravityMemoryRecycleLimitMb = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -1182,6 +1185,23 @@ export const ObservabilitySettings = Schema.Struct({
 });
 export type ObservabilitySettings = typeof ObservabilitySettings.Type;
 
+export const TurnCompletionVerifierSettings = Schema.Struct({
+  enabled: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG.enabled)),
+  ),
+  maxFollowUps: NonNegativeInt.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed(DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG.maxFollowUps),
+    ),
+  ),
+  maxContinuationsPerUserTurn: PositiveInt.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed(DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG.maxContinuationsPerUserTurn),
+    ),
+  ),
+});
+export type TurnCompletionVerifierSettings = typeof TurnCompletionVerifierSettings.Type;
+
 export const SourceControlWritingStyleMode = Schema.Literals([
   "repo_conventions",
   "conventional_commits",
@@ -1855,6 +1875,10 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Skill names hidden from every agent on this environment. */
   disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Automatic turn-completion verifier fork settings; disabled by default. */
+  turnCompletionVerifier: TurnCompletionVerifierSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   /** User-defined sidebar/mobile thread views synced across clients. */
   threadViews: ThreadViews.pipe(
     Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<ThreadView>)),
@@ -1926,6 +1950,7 @@ const SPARSE_NESTED_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "observability",
   "sourceControlWritingStyle",
   "emergency",
+  "turnCompletionVerifier",
 ]);
 
 const LEGACY_PROJECT_OVERRIDE_KEYS = [
@@ -2616,6 +2641,13 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({ projectId: ProjectId, name: McpServerName }),
   ),
   disabledSkills: Schema.optionalKey(DisabledSkills),
+  turnCompletionVerifier: Schema.optionalKey(
+    Schema.Struct({
+      enabled: Schema.optionalKey(Schema.Boolean),
+      maxFollowUps: Schema.optionalKey(NonNegativeInt),
+      maxContinuationsPerUserTurn: Schema.optionalKey(PositiveInt),
+    }),
+  ),
   threadViews: Schema.optionalKey(ThreadViews),
   threadViewsUpdatedAt: Schema.optionalKey(Schema.NullOr(SyncedSettingUpdatedAt)),
   mailboxQueueDeferrals: Schema.optionalKey(MailboxQueueDeferrals),

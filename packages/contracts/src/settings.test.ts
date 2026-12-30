@@ -35,6 +35,8 @@ import {
 const decodeClientSettings = Schema.decodeUnknownSync(ClientSettingsSchema);
 const encodeClientSettings = Schema.encodeSync(ClientSettingsSchema);
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+const decodeServerSettingsTyped = Schema.decodeSync(ServerSettings);
+const decodeServerSettingsPatchTyped = Schema.decodeSync(ServerSettingsPatch);
 const encodeProviderInstanceEnvironment = Schema.encodeSync(ProviderInstanceEnvironment);
 const decodeProviderInstanceEnvironment = Schema.decodeSync(ProviderInstanceEnvironment);
 // The environment variable shape builds released before secret references decode.
@@ -545,5 +547,25 @@ describe("antigravityMemoryRecycleLimitMb setting", () => {
     expect(clampAntigravityMemoryRecycleLimitMb(-50)).toBe(0);
     expect(clampAntigravityMemoryRecycleLimitMb(1024.4)).toBe(1024);
     expect(clampAntigravityMemoryRecycleLimitMb(Number.NaN)).toBe(1536);
+  });
+});
+
+describe("ServerSettings turnCompletionVerifier", () => {
+  it("defaults turnCompletionVerifier safely", () => {
+    const decoded = decodeServerSettingsTyped({});
+    expect(decoded.turnCompletionVerifier).toEqual({
+      enabled: false,
+      maxFollowUps: 2,
+      maxContinuationsPerUserTurn: 5,
+    });
+  });
+
+  it("decodes partial patches for turnCompletionVerifier", () => {
+    const patch = decodeServerSettingsPatchTyped({
+      turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
+    });
+    expect(patch).toEqual({
+      turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
+    });
   });
 });

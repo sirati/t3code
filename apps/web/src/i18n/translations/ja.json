@@ -22889,5 +22889,7 @@
   "c92bbabf1eecd3d7": "T3 Connect への参加リクエスト",
   "af82430ae1f4707a": "マシンから参加リクエストが届いたときに通知します。通知を閉じるかリクエストを拒否すると、24 時間は新しい通知が表示されません。",
   "01a419e11bbdf6df": "マシンを追加",
-  "db97f5806fa2df30": "自己申告の名前"
+  "db97f5806fa2df30": "自己申告の名前",
+  "914b5dcf2dba8acf": "Waiting for provider availability",
+  "6dd3f03aa4b535a7": "Resume when available"
 }

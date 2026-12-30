@@ -13989,5 +13989,7 @@
   "35191466396e93e0": ["今すぐ +", ["percent"], "%"],
   "eb1790e015a8b351": ["+", ["percent"], "% まもなくリセット"],
   "8e371011c030c973": [["duration"], "後に +", ["percent"], "%"],
-  "69b9a667f6add019": [["source"], "内の参照"]
+  "69b9a667f6add019": [["source"], "内の参照"],
+  "0965c262072e3576": "Waiting for provider availability.",
+  "6dd3f03aa4b535a7": "Resume when available"
 }

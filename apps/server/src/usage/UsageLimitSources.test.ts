@@ -414,42 +414,53 @@ const hub = (
 
 it.each([
   {
-    name: "earliest refill when every account is spent, each at its latest spent window",
+    name: "earliest refill when every confirmed account is spent, each at its latest spent window",
     accounts: [
-      { windows: [spent("five_hour", 1), spent("seven_day", 3)] },
-      { windows: [spent("five_hour", 2)] },
-      { driver: "codex", windows: [] },
+      { models: ["claude-haiku-5-5"], windows: [spent("five_hour", 1), spent("seven_day", 3)] },
+      { models: ["claude-haiku-5-5"], windows: [spent("five_hour", 2)] },
+      { driver: "codex", models: ["gpt-5.4"], windows: [] },
     ],
     model: "claude-haiku-5-5",
     expected: at(2),
   },
   {
-    name: "unknown while an account still has room",
-    accounts: [{ windows: [spent("five_hour", 1)] }, { windows: [] }],
+    name: "unknown while a confirmed account still has unobserved windows",
+    accounts: [
+      { models: ["claude-haiku-5-5"], windows: [spent("five_hour", 1)] },
+      { models: ["claude-haiku-5-5"], windows: [] },
+    ],
     model: "claude-haiku-5-5",
     expected: null,
   },
   {
-    name: "unknown while an account could not be read",
-    accounts: [{ windows: [spent("five_hour", 1)] }, { unavailable: true as const }],
+    name: "unknown while a confirmed account could not be read",
+    accounts: [
+      { models: ["claude-haiku-5-5"], windows: [spent("five_hour", 1)] },
+      { models: ["claude-haiku-5-5"], unavailable: true as const },
+    ],
     model: "claude-haiku-5-5",
     expected: null,
   },
   {
     name: "unknown when a spent window has no reset",
-    accounts: [{ windows: [{ ...spent("five_hour", 1), resetsAt: undefined }] }],
+    accounts: [
+      {
+        models: ["claude-haiku-5-5"],
+        windows: [{ ...spent("five_hour", 1), resetsAt: undefined }],
+      },
+    ],
     model: "claude-haiku-5-5",
     expected: null,
   },
   {
     name: "a model-scoped weekly window does not block another model",
-    accounts: [{ windows: [spent("seven_day_fable", 5)] }],
+    accounts: [{ models: ["claude-haiku-5-5"], windows: [spent("seven_day_fable", 5)] }],
     model: "claude-haiku-5-5",
     expected: null,
   },
   {
     name: "a model-scoped weekly window blocks its own model",
-    accounts: [{ windows: [spent("seven_day_fable", 5)] }],
+    accounts: [{ models: ["claude-fable-5-2"], windows: [spent("seven_day_fable", 5)] }],
     model: "claude-fable-5-2",
     expected: at(5),
   },
@@ -464,10 +475,16 @@ it.each([
     expected: at(3),
   },
   {
-    name: "an account that lists no models is left out of an alias",
+    name: "an account that lists no models is left out of account-wide pool resets",
+    accounts: [{ windows: [spent("five_hour", 1)] }, { models: [], windows: [] }],
+    model: null,
+    expected: at(1),
+  },
+  {
+    name: "an unmapped alias with no account confirming it returns null (fail-closed)",
     accounts: [{ windows: [spent("five_hour", 1)] }, { models: [], windows: [] }],
     model: "opus",
-    expected: at(1),
+    expected: null,
   },
   {
     name: "a spent Gemini quota does not hold back Claude on Antigravity",
@@ -509,9 +526,9 @@ it.each([
     expected: at(24),
   },
   {
-    name: "an own-driver account whose model list was unread still counts",
+    name: "an unprobed account omitting models is ignored and cannot override confirmed accounts",
     accounts: [
-      { windows: [spent("five_hour", 1)] },
+      { windows: [] },
       {
         driver: "antigravity",
         models: ["claude-sonnet-4-6"],
@@ -519,14 +536,14 @@ it.each([
       },
     ],
     model: "claude-sonnet-4-6",
-    expected: at(1),
+    expected: at(8),
   },
   {
-    name: "an Argon model waits only for the Argon quota",
+    name: "an Argon model waits only for the Argon quota and matches effort variants",
     accounts: [
       {
         driver: "antigravity",
-        models: ["gemini-4-argon-high"],
+        models: ["gemini-4-argon"],
         windows: [spent("gemini-argon-5h", 2), spent("gemini-carbon-weekly", 96)],
       },
     ],

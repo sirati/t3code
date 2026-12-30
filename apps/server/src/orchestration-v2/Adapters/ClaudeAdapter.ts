@@ -522,6 +522,41 @@ const CLAUDE_GROUP_WATCH_SCRIPT = [
   'exec "$@" 3<&-',
 ].join("\n");
 
+type ChildExitListener = (code: number | null, signal: NodeJS.Signals | null) => void;
+
+const childExitCallbacks = new WeakMap<object, Array<ChildExitListener>>();
+
+// Coalesces T3's exit handlers onto one `child.once("exit", ...)` listener per ChildProcess so
+// the Claude Agent SDK's own exit listeners do not trip Node's MaxListenersExceededWarning.
+function onChildExit(
+  child: { readonly once: (event: "exit", listener: ChildExitListener) => unknown },
+  listener: ChildExitListener,
+): void {
+  const existing = childExitCallbacks.get(child);
+  if (existing !== undefined) {
+    existing.push(listener);
+    return;
+  }
+  const listeners: Array<ChildExitListener> = [listener];
+  childExitCallbacks.set(child, listeners);
+  child.once("exit", (code, signal) => {
+    childExitCallbacks.delete(child);
+    let firstError: unknown;
+    let hasError = false;
+    for (const callback of listeners) {
+      try {
+        callback(code, signal);
+      } catch (error) {
+        if (!hasError) {
+          firstError = error;
+          hasError = true;
+        }
+      }
+    }
+    if (hasError) throw firstError;
+  });
+}
+
 /**
  * Kill the CLI's group on exit to stop MCP grandchildren; `onExit` stops its agent scope for
  * setsid daemons. The CLI keeps working after its pipes close, so a watcher stops the group on
@@ -558,7 +593,7 @@ export function spawnClaudeProcessGroup(
   let forget: (() => void) | undefined;
   // Always drained, so a chatty CLI never blocks on a full stderr pipe.
   child.stderr?.setEncoding("utf8").on("data", onStderr).once("close", onStderrClose);
-  child.once("exit", () => {
+  onChildExit(child, () => {
     try {
       signalProcessGroup(child.pid ?? 0, "SIGKILL");
     } catch {}
@@ -1938,7 +1973,7 @@ export const makeClaudeQueryRunner = (
                   "claude",
                   input.untracked ? undefined : input.threadId,
                 );
-                if (unregister) child.once("exit", unregister);
+                if (unregister) onChildExit(child, () => unregister());
                 const tracker = trackDescendants(pid, `${CLAUDE_CLI_MARKER_ENV}=${cliId}`);
                 descendants = tracker;
               };
@@ -1958,7 +1993,7 @@ export const makeClaudeQueryRunner = (
             const hold = (pid: number) => runFork(agentScope.hold(unit, pid));
             if (child.pid !== undefined) hold(child.pid);
             else child.once("spawn", () => child.pid !== undefined && hold(child.pid));
-            child.once("exit", stopScope);
+            onChildExit(child, () => stopScope());
           }
           child.stderr.setEncoding("utf8").on("data", (chunk: string) => options.stderr?.(chunk));
           return child;
@@ -2033,7 +2068,7 @@ export const makeClaudeQueryRunner = (
       const spawnClaudeCodeProcess = (spawnOptions: ClaudeSpawnOptions) => {
         const child = spawnProcess(spawnOptions);
         spawnedProcess = child;
-        child.once("exit", () => {
+        onChildExit(child, () => {
           if (descendants) {
             // Stop polling the dead CLI's pid immediately, but give MCP helpers time to exit.
             descendants.retire();
@@ -2042,18 +2077,18 @@ export const makeClaudeQueryRunner = (
           }
         });
         if (stdio) {
-          child.once("exit", stdio.close);
+          onChildExit(child, () => stdio.close());
           child.once("error", stdio.close);
         }
         // A spawn that fails emits only "error".
         const releaseAgent = portDiscovery.trackAgent();
-        child.once("exit", releaseAgent);
+        onChildExit(child, () => releaseAgent());
         child.on("error", releaseAgent);
         processExited = child.exitCode !== null || child.signalCode != null;
         processExit = new Promise<void>((resolve) => {
           if (processExited) resolve();
           else
-            child.once("exit", () => {
+            onChildExit(child, () => {
               processExited = true;
               resolve();
             });

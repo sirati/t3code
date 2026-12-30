@@ -77,11 +77,11 @@ import * as Orchestrator from "./Orchestrator.ts";
 import {
   isProjectChangeApprovalRequestId,
   makeThreadProjectChangeController,
+  type ThreadProjectChangeError,
   type ThreadManagementRequestProjectChangeApprovalInput,
   type ThreadManagementRequestProjectChangeApprovalResult,
   type ThreadManagementSetProjectInput,
   type ThreadManagementSetProjectResult,
-  type ThreadProjectChangeError,
 } from "./ThreadProjectChange.ts";
 import * as SideChatCacheForkService from "./SideChatCacheForkService.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
@@ -2453,6 +2453,9 @@ const make = Effect.gen(function* () {
     if (failures[0] !== undefined) return yield* failures[0];
   });
 
+  const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = (input) =>
+    stopDelegatedTasksInner(input, new Set<ThreadId>());
+
   const projectChange = yield* makeThreadProjectChangeController({
     orchestrator,
     sessions,
@@ -2462,9 +2465,6 @@ const make = Effect.gen(function* () {
     dispatch,
     waitForThread,
   });
-
-  const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = (input) =>
-    stopDelegatedTasksInner(input, new Set<ThreadId>());
 
   return ThreadManagementService.of({
     ensureLegacyTranscript,

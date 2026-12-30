@@ -13,8 +13,8 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import * as DevShellEnvironment from "./DevShellEnvironment.ts";
 import * as SessionKeeper from "./SessionKeeper.ts";
+import * as DevShellEnvironment from "./DevShellEnvironment.ts";
 
 export type ProviderOrchestrationAdapterInfrastructure =
   | ClaudeAdapterSupport.ClaudeAgentSdkQueryRunner
@@ -22,8 +22,8 @@ export type ProviderOrchestrationAdapterInfrastructure =
   | CursorAgentSdk.CursorAgentSdkRunner
   | CursorSdk.CursorSdk
   | IdAllocator.IdAllocatorV2
-  | DevShellEnvironment.DevShellEnvironment
-  | SessionKeeper.SessionKeeper;
+  | SessionKeeper.SessionKeeper
+  | DevShellEnvironment.DevShellEnvironment;
 
 // Subagent threads created before short ids keep their stored id when an adapter resumes them.
 export const layerIdAllocator = Layer.unwrap(

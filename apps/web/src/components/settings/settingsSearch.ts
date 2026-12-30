@@ -557,15 +557,6 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("usage quota rate limit reset recover continue")],
   },
   {
-    id: "workspaces",
-    targetId: "workspaces",
-    title: msg("Workspaces"),
-    to: "/settings/general",
-    searchTerms: [
-      msg("workspace workspaces profiles default switch workspace create workspace views inbox"),
-    ],
-  },
-  {
     id: "emergency-workers",
     title: msg("Emergency workers"),
     to: "/settings/threads",
@@ -592,6 +583,15 @@ const SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
     environmentOnly: true,
     searchTerms: [msg("emergency local ninfer gpu switch unix socket host path")],
+  },
+  {
+    id: "workspaces",
+    targetId: "workspaces",
+    title: msg("Workspaces"),
+    to: "/settings/general",
+    searchTerms: [
+      msg("workspace workspaces profiles default switch workspace create workspace views inbox"),
+    ],
   },
   {
     id: "working-shelf",

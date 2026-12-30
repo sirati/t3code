@@ -99,18 +99,19 @@ import {
   ThreadViews,
   type ThreadView,
 } from "./threadViews.ts";
-import {
-  DEFAULT_EMERGENCY_ACK_TIMEOUT_SECS,
-  DEFAULT_EMERGENCY_GPU_SWITCH_SOCKET_PATH,
-  EmergencyAckTimeoutSecs,
-} from "./emergency.ts";
 import { DEFAULT_TURN_COMPLETION_VERIFIER_CONFIG } from "./turnCompletionVerifier.ts";
+import { DEFAULT_FORK_SCHEDULED_REMINDERS } from "./scheduledReminderFork.ts";
 import { MailboxHarnessConfigMap } from "./agentCity.ts";
 import {
   BusyForkPolicy,
   BusyForkPolicyPatch,
   DEFAULT_BUSY_FORK_POLICY,
 } from "./forkCacheMonitor.ts";
+import {
+  DEFAULT_EMERGENCY_ACK_TIMEOUT_SECS,
+  DEFAULT_EMERGENCY_GPU_SWITCH_SOCKET_PATH,
+  EmergencyAckTimeoutSecs,
+} from "./emergency.ts";
 
 export const DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB = 1536;
 export const AntigravityMemoryRecycleLimitMb = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -1885,10 +1886,6 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Skill names hidden from every agent on this environment. */
   disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
-  /** Automatic turn-completion verifier fork settings; disabled by default. */
-  turnCompletionVerifier: TurnCompletionVerifierSettings.pipe(
-    Schema.withDecodingDefault(Effect.succeed({})),
-  ),
   /** User-defined sidebar/mobile thread views synced across clients. */
   threadViews: ThreadViews.pipe(
     Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<ThreadView>)),
@@ -1917,11 +1914,13 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Monotonic ISO timestamp of the latest synced workspace / per-workspace views update. */
   workspacesUpdatedAt: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
-  /** Emergency escalation hierarchy, ack timeout, and local NInfer gpu-switch socket path. */
-  emergency: EmergencySettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  /** Memory limit (VmRSS + VmSwap, in MB) for recycling Antigravity harness processes. 0 disables. */
-  antigravityMemoryRecycleLimitMb: AntigravityMemoryRecycleLimitMb.pipe(
-    Schema.withDecodingDefault(Effect.succeed(DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB)),
+  /** Automatic turn-completion verifier fork settings; disabled by default. */
+  turnCompletionVerifier: TurnCompletionVerifierSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Run scheduled thread reminders in an isolated cache-preserving fork before notifying main. */
+  forkScheduledReminders: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_FORK_SCHEDULED_REMINDERS)),
   ),
   /** Per-harness Agent City mailbox model and quota fallback overrides. */
   mailboxHarnessConfigs: MailboxHarnessConfigMap.pipe(
@@ -1930,6 +1929,12 @@ export const ServerSettings = Schema.Struct({
   /** Default strategy and freshness thresholds when forking a thread with an active turn. */
   busyForkPolicy: BusyForkPolicy.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_BUSY_FORK_POLICY)),
+  ),
+  /** Emergency escalation hierarchy, ack timeout, and local NInfer gpu-switch socket path. */
+  emergency: EmergencySettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Memory limit (VmRSS + VmSwap, in MB) for recycling Antigravity harness processes. 0 disables. */
+  antigravityMemoryRecycleLimitMb: AntigravityMemoryRecycleLimitMb.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_ANTIGRAVITY_MEMORY_RECYCLE_LIMIT_MB)),
   ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
@@ -1967,9 +1972,9 @@ const SPARSE_NESTED_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "cloudSpeechCredentials",
   "observability",
   "sourceControlWritingStyle",
-  "emergency",
   "turnCompletionVerifier",
   "busyForkPolicy",
+  "emergency",
 ]);
 
 const LEGACY_PROJECT_OVERRIDE_KEYS = [
@@ -2661,13 +2666,6 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({ projectId: ProjectId, name: McpServerName }),
   ),
   disabledSkills: Schema.optionalKey(DisabledSkills),
-  turnCompletionVerifier: Schema.optionalKey(
-    Schema.Struct({
-      enabled: Schema.optionalKey(Schema.Boolean),
-      maxFollowUps: Schema.optionalKey(NonNegativeInt),
-      maxContinuationsPerUserTurn: Schema.optionalKey(PositiveInt),
-    }),
-  ),
   threadViews: Schema.optionalKey(ThreadViews),
   threadViewsUpdatedAt: Schema.optionalKey(Schema.NullOr(SyncedSettingUpdatedAt)),
   mailboxQueueDeferrals: Schema.optionalKey(MailboxQueueDeferrals),
@@ -2675,10 +2673,18 @@ export const ServerSettingsPatch = Schema.Struct({
   workspaces: Schema.optionalKey(T3WorkspaceProfiles),
   defaultWorkspaceId: Schema.optionalKey(T3WorkspaceProfileId),
   workspacesUpdatedAt: Schema.optionalKey(Schema.String),
-  emergency: Schema.optionalKey(EmergencySettingsPatch),
-  antigravityMemoryRecycleLimitMb: Schema.optionalKey(AntigravityMemoryRecycleLimitMb),
+  turnCompletionVerifier: Schema.optionalKey(
+    Schema.Struct({
+      enabled: Schema.optionalKey(Schema.Boolean),
+      maxFollowUps: Schema.optionalKey(NonNegativeInt),
+      maxContinuationsPerUserTurn: Schema.optionalKey(PositiveInt),
+    }),
+  ),
+  forkScheduledReminders: Schema.optionalKey(Schema.Boolean),
   mailboxHarnessConfigs: Schema.optionalKey(MailboxHarnessConfigMap),
   busyForkPolicy: Schema.optionalKey(BusyForkPolicyPatch),
+  emergency: Schema.optionalKey(EmergencySettingsPatch),
+  antigravityMemoryRecycleLimitMb: Schema.optionalKey(AntigravityMemoryRecycleLimitMb),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

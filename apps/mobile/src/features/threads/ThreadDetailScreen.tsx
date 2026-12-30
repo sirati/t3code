@@ -36,14 +36,15 @@ import {
 import { MailboxWorkingReminderNotice } from "./MailboxWorkingReminderNotice";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
-import { threadCanArchive } from "../home/threadArchive";
-import { useThreadListActions } from "../home/useThreadListActions";
-import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
 import { resolveActiveWorkspaceSentFromKey } from "@t3tools/client-runtime/state/workspace-profiles";
 import {
   syncedMobileWorkspacesStateAtom,
+  useMobileWorkspaces,
   workspaceProfileEnvironment,
 } from "../../state/workspaceProfiles";
+import { threadCanArchive } from "../home/threadArchive";
+import { useThreadListActions } from "../home/useThreadListActions";
+import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
 import {
   useChildThreadInputs,
   useEnvironmentServerConfig,
@@ -497,18 +498,16 @@ const wakeAwareVisitShell = Atom.family((key: string) => {
       );
       get.addFinalizer(() => clearTimeout(timer));
     }
-    return {
-      ...shell,
-      lastVisitedAt: confirmedLastVisitedAt,
-      wokeAt,
-      unseenWorkspaceSendKey: resolveActiveWorkspaceSentFromKey({
-        activeWorkspaceId: get(syncedMobileWorkspacesStateAtom).activeWorkspace.id,
-        statesForThread:
-          get(workspaceProfileEnvironment.statesAtom(ref.environmentId)).statesByThreadId.get(
-            ref.threadId,
-          ) ?? [],
-      }),
-    };
+    const activeWorkspaceId = get(syncedMobileWorkspacesStateAtom).activeWorkspace.id;
+    const statesForThread =
+      get(workspaceProfileEnvironment.statesAtom(ref.environmentId)).statesByThreadId.get(
+        ref.threadId,
+      ) ?? [];
+    const unseenWorkspaceSendKey = resolveActiveWorkspaceSentFromKey({
+      activeWorkspaceId,
+      statesForThread,
+    });
+    return { ...shell, lastVisitedAt: confirmedLastVisitedAt, wokeAt, unseenWorkspaceSendKey };
   }).pipe(Atom.withLabel(`mobile-thread-visit-shell:${key}`));
 });
 
@@ -1544,6 +1543,7 @@ function ThreadDetailBody(
   const { isMailboxMode, mailboxQueueDeferrals, deferThreadInMailbox, clearThreadDeferral } =
     useMobileThreadViews();
   const threadListActions = useThreadListActions();
+  const { shouldArchiveEverywhere } = useMobileWorkspaces();
   const goBack = useWorkspaceBackNavigation();
   const layoutVariant = props.layoutVariant ?? "compact";
   const isSplitLayout = layoutVariant !== "compact";
@@ -1607,6 +1607,8 @@ function ThreadDetailBody(
   };
   const canMailboxRequeue =
     !props.draftMode && isMailboxMode && isThreadMailboxQueueable(props.selectedThread);
+  const mailboxArchiveEverywhere =
+    canMailboxRequeue && shouldArchiveEverywhere(props.selectedThread);
   const advanceAfterMailboxAction = (
     threadRef: ScopedThreadRef,
     options?: { readonly leaveInSplitView?: boolean },
@@ -1717,13 +1719,18 @@ function ThreadDetailBody(
       );
       return;
     }
+    const archiveEverywhere = shouldArchiveEverywhere(shell);
     const title = shell.title || gt`Untitled thread`;
     const scope = threadScope.current.signal;
     Keyboard.dismiss();
     void Dialog.confirm({
-      title: gt`Archive thread?`,
-      message: gt`“${{ title }}” will be moved to Archive.`,
-      confirmText: gt({ context: "verb, confirms archiving a thread" })`Archive`,
+      title: archiveEverywhere ? gt`Archive thread everywhere?` : gt`Archive thread?`,
+      message: archiveEverywhere
+        ? gt`“${{ title }}” is visible in other workspaces and will be moved to Archive everywhere.`
+        : gt`“${{ title }}” will be moved to Archive.`,
+      confirmText: archiveEverywhere
+        ? gt({ context: "verb, confirms archiving a thread everywhere" })`Archive everywhere`
+        : gt({ context: "verb, confirms archiving a thread" })`Archive`,
       destructive: true,
       onConfirm: () => {
         void (async () => {
@@ -2711,6 +2718,7 @@ function ThreadDetailBody(
                         onMailboxRequeueOption={
                           canMailboxRequeue ? handleMailboxRequeueOption : undefined
                         }
+                        mailboxArchiveEverywhere={mailboxArchiveEverywhere}
                         mailboxRequeueDisabled={props.connectionStateLabel !== "connected"}
                         isMailboxMode={isMailboxMode}
                         isMailboxAdvanceEligible={

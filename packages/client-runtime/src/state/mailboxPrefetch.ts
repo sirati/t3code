@@ -24,9 +24,9 @@ export type MailboxPrefetchThreadInput = Pick<
   | "archivedAt"
   | "deletedAt"
 > & {
-  readonly hasPendingSecret?: boolean | undefined;
+  readonly hasPendingSecret?: EnvironmentThreadShell["hasPendingSecret"] | undefined;
   readonly pendingUserInputAt?: EnvironmentThreadShell["pendingUserInputAt"] | undefined;
-  readonly pendingSecretAt?: string | null | undefined;
+  readonly pendingSecretAt?: EnvironmentThreadShell["pendingSecretAt"] | undefined;
   readonly pendingSubagentRequest?: EnvironmentThreadShell["pendingSubagentRequest"] | undefined;
   readonly pendingGuestMessageCount?:
     | EnvironmentThreadShell["pendingGuestMessageCount"]

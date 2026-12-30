@@ -1350,6 +1350,32 @@ it.effect("a bound run follows its thread when promotion moves it mid-send", () 
       yield* service.upsert({ ...input, sendMode: "queue" });
       yield* Deferred.succeed(resumeSave, undefined);
       assert.equal((yield* Fiber.join(staleSave)).task.sendMode, "queue");
+
+      // Vanilla wire projection maps fork_rejoin -> auto when capability is absent, and an
+      // edit that omits sendMode preserves fork_rejoin in SQLite.
+      const { task: forkTask } = yield* service.upsert({ ...input, sendMode: "fork_rejoin" });
+      assert.equal(forkTask.sendMode, "fork_rejoin");
+      assert.equal(
+        ScheduledTaskService.projectScheduledTaskForClient(forkTask, false).sendMode,
+        "auto",
+      );
+      assert.equal(
+        ScheduledTaskService.projectScheduledTaskForClient(forkTask, true).sendMode,
+        "fork_rejoin",
+      );
+      const { task: vanillaEdited } = yield* service.upsert({ ...input, title: "Renamed" });
+      assert.equal(vanillaEdited.sendMode, "fork_rejoin");
+      assert.equal(
+        ScheduledTaskService.projectScheduledTaskForClient(vanillaEdited, false).sendMode,
+        "auto",
+      );
+      assert.equal(
+        ScheduledTaskService.projectScheduledTaskForClient(
+          { ...forkTask, sendMode: "queue" },
+          false,
+        ).sendMode,
+        "queue",
+      );
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

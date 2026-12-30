@@ -261,51 +261,6 @@ describe("runMigrations", () => {
   );
 
   it.effect(
-    "builds the resuming message index past a malformed user message and drops redundant event index",
-    () =>
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        yield* runMigrations({ toMigrationInclusive: 182 });
-        yield* sql`
-        INSERT INTO orchestration_v2_projection_messages
-          (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
-        VALUES ('broken', 'thread-a', 'user', 0, '2026-01-01', '2026-01-01', 'not json')
-      `;
-
-        yield* runMigrations({ toMigrationInclusive: 185 });
-
-        const messageIndexes = yield* sql<{ readonly name: string }>`
-        PRAGMA index_list(orchestration_v2_projection_messages)
-      `;
-        assert.include(
-          messageIndexes.map((index) => index.name),
-          "orchestration_v2_projection_messages_resuming_idx",
-        );
-
-        const eventIndexes = yield* sql<{ readonly name: string }>`
-        PRAGMA index_list(orchestration_events)
-      `;
-        assert.notInclude(
-          eventIndexes.map((index) => index.name),
-          "idx_orch_events_stream_sequence",
-        );
-        assert.include(
-          eventIndexes.map((index) => index.name),
-          "idx_orch_events_command_id",
-        );
-
-        // Re-running migrations 183-185 directly must be idempotent.
-        for (const load of [
-          () => import("./Migrations/183_ScopedMessageSearchThreadTriggers.ts"),
-          () => import("./Migrations/184_FewerEventIndexWrites.ts"),
-          () => import("./Migrations/185_ResumingMessageIndex.ts"),
-        ]) {
-          yield* (yield* Effect.promise(load)).default;
-        }
-      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
-  );
-
-  it.effect(
     "prunes subthread and orphan thread_workspace_state rows in migration 180 while keeping listed threads",
     () =>
       Effect.gen(function* () {
@@ -917,6 +872,51 @@ describe("runMigrations", () => {
         )).default;
         yield* migration182;
         yield* verify;
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "builds the resuming message index past a malformed user message and drops redundant event index",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 182 });
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+        VALUES ('broken', 'thread-a', 'user', 0, '2026-01-01', '2026-01-01', 'not json')
+      `;
+
+        yield* runMigrations({ toMigrationInclusive: 185 });
+
+        const messageIndexes = yield* sql<{ readonly name: string }>`
+        PRAGMA index_list(orchestration_v2_projection_messages)
+      `;
+        assert.include(
+          messageIndexes.map((index) => index.name),
+          "orchestration_v2_projection_messages_resuming_idx",
+        );
+
+        const eventIndexes = yield* sql<{ readonly name: string }>`
+        PRAGMA index_list(orchestration_events)
+      `;
+        assert.notInclude(
+          eventIndexes.map((index) => index.name),
+          "idx_orch_events_stream_sequence",
+        );
+        assert.include(
+          eventIndexes.map((index) => index.name),
+          "idx_orch_events_command_id",
+        );
+
+        // Re-running migrations 183-185 directly must be idempotent.
+        for (const load of [
+          () => import("./Migrations/183_ScopedMessageSearchThreadTriggers.ts"),
+          () => import("./Migrations/184_FewerEventIndexWrites.ts"),
+          () => import("./Migrations/185_ResumingMessageIndex.ts"),
+        ]) {
+          yield* (yield* Effect.promise(load)).default;
+        }
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });

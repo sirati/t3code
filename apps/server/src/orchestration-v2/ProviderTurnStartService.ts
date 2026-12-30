@@ -52,7 +52,6 @@ import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
-import { classifyAcpNativeSessionUnusableError } from "@t3tools/provider-acp/server/adapter";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -72,6 +71,7 @@ import {
   deriveAntigravityRelayInstanceId,
   sanitizeAntigravityRelayInstance,
 } from "../provider/antigravityAuthSupport.ts";
+import { classifyAcpNativeSessionUnusableError } from "@t3tools/provider-acp/server/adapter";
 import {
   sanitizeCliproxyPinAccount,
   sanitizeCliproxySessionId,
@@ -4479,19 +4479,19 @@ export const layer: Layer.Layer<
             return "failed" as const;
           }
           const consumerContinueRun = consumer.continueRun ?? keptSession.continueRun;
-          const activeRun =
-            (consumer.runId === undefined
-              ? undefined
-              : baseProjection.runs.find(
-                  (candidate) => candidate.id === consumer.runId && candidate.status === "running",
-                )) ??
-            (consumerContinueRun
-              ? baseProjection.runs.findLast(
-                  (candidate) =>
-                    candidate.providerThreadId === providerThread.id &&
-                    candidate.status === "running",
-                )
-              : undefined);
+          const activeRun = consumerContinueRun
+            ? ((consumer.runId === undefined
+                ? undefined
+                : baseProjection.runs.find(
+                    (candidate) =>
+                      candidate.id === consumer.runId && candidate.status === "running",
+                  )) ??
+              baseProjection.runs.findLast(
+                (candidate) =>
+                  candidate.providerThreadId === providerThread.id &&
+                  candidate.status === "running",
+              ))
+            : undefined;
           const existingSessionProjection = baseProjection.providerSessions.find(
             (candidate) => candidate.id === keptSession.providerSessionId,
           );

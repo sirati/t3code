@@ -231,6 +231,7 @@ describe("planShellResume", () => {
             },
             2,
             4,
+            Effect.succeed([]),
           )).kind,
         ).toBe("snapshot");
       }),

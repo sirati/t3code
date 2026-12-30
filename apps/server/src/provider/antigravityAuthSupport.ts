@@ -216,6 +216,7 @@ export function isDirectGoogleAntigravityEnv(env: NodeJS.ProcessEnv): boolean {
     host.endsWith(".google.com")
   );
 }
+
 const ANTIGRAVITY_LOG_CLIPROXY_AUTH_ID =
   /(?:x-cliproxy-auth-id\s*[:=]\s*|cliproxy_auth_id\s*=\s*)([A-Za-z0-9._@+:-]{1,256})/i;
 const ANTIGRAVITY_LOG_APPLY_AUTH_EMAIL =

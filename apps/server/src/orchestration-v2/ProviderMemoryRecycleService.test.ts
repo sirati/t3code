@@ -244,6 +244,7 @@ const makeRecycleHarness = (options: {
       close: () => Effect.void,
       closeInstance: () => Effect.void,
       detach: () => Effect.void,
+      migrateSessionWorkspace: () => Effect.void,
       holdForTurnStart: (_input, effect) => effect,
       releaseUnlessBusy: () => Effect.succeed(false),
       otherWorkingThreads: () => Effect.succeed([]),

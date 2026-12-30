@@ -194,6 +194,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
     }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
   );
 });
+
 it.effect("installs performance indexes and tunes reader/writer SQLite pragmas", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

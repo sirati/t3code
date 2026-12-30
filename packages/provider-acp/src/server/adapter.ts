@@ -13681,6 +13681,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               tools: new Map(),
               toolUpdatesSkipped: new Map(),
               toolStartedAt: new Map(),
+              heldOutput: new Map(),
             },
             interruptedToolIds: new Set(),
             toolSessionIds: new Map(),

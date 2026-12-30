@@ -25,7 +25,6 @@ import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 
-import type * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Base64 from "effect/encoding/Base64";
@@ -55,6 +54,7 @@ import {
   type AuthEnvironmentScope,
   ProviderDriverKind,
   type RpcScopeAuthorization,
+  type ScheduledTask,
   type ScheduledTaskListResult,
   WorkflowRequestError,
   AuthSessionId,
@@ -90,6 +90,7 @@ import {
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
   POSTBOX_UI_CAPABILITY,
   PROVIDER_ERROR_RECOVERY_CAPABILITY,
+  SCHEDULED_TASK_FORK_REJOIN_CAPABILITY,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -297,6 +298,7 @@ import { withPrioritySocketWriter } from "./socketWriteScheduler.ts";
 import {
   CurrentClientLinkProfile,
   makeThreadSnapshotLoader,
+  resolveHostEnvironmentId,
   withCompactThreadSnapshotPolicy,
   withSnapshotReplacement,
 } from "./wsLinkProfile.ts";
@@ -1454,18 +1456,21 @@ function readSettingsClient(url: URL) {
     workspaceProfiles: capabilities.includes(WORKSPACE_PROFILES_CAPABILITY),
     postboxUi: capabilities.includes(POSTBOX_UI_CAPABILITY),
     providerErrorRecovery: capabilities.includes(PROVIDER_ERROR_RECOVERY_CAPABILITY),
+    scheduledTaskForkRejoin: capabilities.includes(SCHEDULED_TASK_FORK_REJOIN_CAPABILITY),
   };
 }
 
 export function readRpcWireCacheKey(
-  _url: URL,
-  _headers: Readonly<Record<string, string | undefined>>,
+  url: URL,
+  headers: Readonly<Record<string, string | undefined>>,
   settingsClient: ServerSettings.SettingsClient,
 ): string {
-  return Object.entries(settingsClient)
+  const wireCapabilities = ProxyLimitRecoveryWire.readWireCapabilities(url, headers);
+  const settingsKey = Object.entries(settingsClient)
     .toSorted(([a], [b]) => a.localeCompare(b))
     .map(([key, value]) => `${key}=${value ? 1 : 0}`)
     .join(":");
+  return `${settingsKey}\0${wireCapabilities.proxyLimitRecovery ? "1" : "0"}:${wireCapabilities.providerErrorRecovery ? "1" : "0"}`;
 }
 
 export function decorateRpcProtocol(
@@ -1597,15 +1602,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     preloadAdapter?: ProviderRegistry.ProviderRegistry["Service"]["preloadAdapter"],
   ) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
-    const serverEnvOption = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
-    const serverEnvIdentityOption = yield* Effect.serviceOption(
-      ServerEnvironment.ServerEnvironmentIdentity,
-    );
-    const hostEnvironmentId = Option.isSome(serverEnvOption)
-      ? yield* serverEnvOption.value.getEnvironmentId
-      : Option.isSome(serverEnvIdentityOption)
-        ? yield* serverEnvIdentityOption.value.getEnvironmentId
-        : null;
+    const hostEnvironmentId = yield* resolveHostEnvironmentId();
     const decorateVanillaAgentSender = input.decorateVanillaAgentSender === true;
     const agentCityOption = yield* Effect.serviceOption(AgentCityService.AgentCityService);
     const projectPostboxVanilla = input.postboxUi !== true;
@@ -1652,8 +1649,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       threadManagement,
       input,
       ...(preloadAdapter === undefined ? {} : { preloadAdapter }),
-      transformProjection: (projection) =>
-        Effect.gen(function* () {
+      transformProjection: Effect.fn("ws.orchestrationV2.transformThreadSnapshotProjection")(
+        function* (projection) {
           const decorated = yield* decorateProjectionForVanillaAgentSenderIfNeeded(projection, {
             enabled: decorateVanillaAgentSender,
             hostEnvironmentId,
@@ -1665,7 +1662,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
             decorated,
             baseThreads,
           );
-        }),
+        },
+      ),
     });
 
     const needsSnapshotReplacement = (item: OrchestrationV2ThreadStreamItem) =>
@@ -3184,7 +3182,6 @@ export const layerOrchestrationReadWsRpcForClient = (
   settingsClient: ServerSettings.SettingsClient = {
     secretReferences: false,
     clickableAgentSender: true,
-    providerErrorRecovery: true,
   },
   currentSessionId?: AuthSessionId,
 ) =>
@@ -3196,15 +3193,7 @@ export const layerOrchestrationReadWsRpcForClient = (
       const providerErrorRecovery = settingsClient.providerErrorRecovery === true;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
-      const serverEnvOption = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
-      const serverEnvIdentityOption = yield* Effect.serviceOption(
-        ServerEnvironment.ServerEnvironmentIdentity,
-      );
-      const hostEnvironmentId = Option.isSome(serverEnvOption)
-        ? yield* serverEnvOption.value.getEnvironmentId
-        : Option.isSome(serverEnvIdentityOption)
-          ? yield* serverEnvIdentityOption.value.getEnvironmentId
-          : null;
+      const hostEnvironmentId = yield* resolveHostEnvironmentId();
       const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
       const threadViewers = yield* ThreadViewers.ThreadViewers;
       const providers = yield* ProviderRegistry.ProviderRegistry;
@@ -3798,14 +3787,30 @@ const layerWsRpc = (
         const hostResources = yield* HostResources.HostResources;
         const processResourceMonitor = yield* ProcessResourceMonitor.ProcessResourceMonitor;
         const relayClient = yield* RelayClient.RelayClient;
+        const supportsScheduledTaskForkRejoin = settingsClient.scheduledTaskForkRejoin === true;
+        const projectTaskForClient = (task: ScheduledTask): ScheduledTask =>
+          ScheduledTasks.projectScheduledTaskForClient(task, supportsScheduledTaskForkRejoin);
+        const projectTaskMutationForClient = <T extends { readonly task: ScheduledTask }>(
+          result: T,
+        ): T => {
+          const task = projectTaskForClient(result.task);
+          return task === result.task ? result : { ...result, task };
+        };
         // Webhook URLs start agents; expose them only to operate-scoped sessions while keeping tasks readable.
-        const withVisibleWebhookUrls = (result: ScheduledTaskListResult): ScheduledTaskListResult =>
-          currentSession.scopes.includes(AuthOrchestrationOperateScope)
-            ? result
-            : {
-                ...result,
-                tasks: result.tasks.map(({ webhook: _webhook, ...task }) => task),
-              };
+        const withVisibleWebhookUrls = (
+          result: ScheduledTaskListResult,
+        ): ScheduledTaskListResult => {
+          const canOperate = currentSession.scopes.includes(AuthOrchestrationOperateScope);
+          return {
+            ...result,
+            tasks: result.tasks.map((task) => {
+              const projected = projectTaskForClient(task);
+              if (canOperate) return projected;
+              const { webhook: _webhook, ...withoutWebhook } = projected;
+              return withoutWebhook;
+            }),
+          };
+        };
         const projectCommands = projectCommandsForScopes(currentSession.scopes);
         const authorizeEffect = <A, E, R>(
           requiredScope: AuthEnvironmentScope,
@@ -4370,10 +4375,12 @@ const layerWsRpc = (
           [WS_METHODS.workflowsDeleteDefinition]: (input) => workflowDefinitions.remove(input.name),
           [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
             scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
-          [WS_METHODS.scheduledTasksUpsert]: (input) => scheduledTasks.upsert(input),
+          [WS_METHODS.scheduledTasksUpsert]: (input) =>
+            scheduledTasks.upsert(input).pipe(Effect.map(projectTaskMutationForClient)),
           [WS_METHODS.scheduledTasksSetEnabled]: (input) =>
             Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
               Effect.andThen(scheduledTasks.setEnabled(input)),
+              Effect.map(projectTaskMutationForClient),
             ),
           [WS_METHODS.homeWidgetsSubscribe]: (_input) => homeWidgets.subscribeList(),
           [WS_METHODS.homeWidgetsApplyEdits]: (input) =>
@@ -4391,10 +4398,12 @@ const layerWsRpc = (
           [WS_METHODS.scheduledTasksRunNow]: (input) =>
             Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
               Effect.andThen(scheduledTasks.runNow(input)),
+              Effect.map(projectTaskMutationForClient),
             ),
           [WS_METHODS.scheduledTasksRotateWebhookToken]: (input) =>
             Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
               Effect.andThen(scheduledTasks.rotateWebhookToken(input)),
+              Effect.map(projectTaskMutationForClient),
             ),
           [WS_METHODS.guestShareCreate]: (input) =>
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(

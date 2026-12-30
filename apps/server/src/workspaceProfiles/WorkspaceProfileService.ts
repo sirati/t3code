@@ -2070,7 +2070,7 @@ const make = Effect.gen(function* () {
       switch (command.type) {
         case "thread.create": {
           const result = yield* dispatchGlobal(command);
-          if (command.delegatedFrom === undefined && command.workflowRun === undefined) {
+          if (command.subagentParent === undefined && command.workflowRun === undefined) {
             yield* recordThreadCreated({
               threadId: command.threadId,
               workspaceProfileId: effectiveWorkspaceId,
@@ -2082,7 +2082,7 @@ const make = Effect.gen(function* () {
 
         case "thread.fork": {
           const result = yield* dispatchGlobal(command);
-          if (command.sideChat !== true) {
+          if (command.sideChat !== true && command.asSubagent !== true) {
             if (isEverything) {
               yield* inheritThreadWorkspaces({
                 sourceThreadId: command.sourceThreadId,

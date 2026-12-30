@@ -31,8 +31,8 @@ import * as McpClientOAuth from "../../mcp/McpClientOAuth.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
-import { DevShellEnvironment } from "../../provider/DevShellEnvironment.ts";
 import * as SessionKeeper from "../../provider/SessionKeeper.ts";
+import { DevShellEnvironment } from "../../provider/DevShellEnvironment.ts";
 import {
   ClaudeAgentSdkQueryRunner,
   type ClaudeAgentSdkBindings,

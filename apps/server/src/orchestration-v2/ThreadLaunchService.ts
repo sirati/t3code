@@ -158,8 +158,6 @@ export interface ThreadLaunchInput {
   readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
   /** Caller records explicit workspace ownership itself. */
   readonly skipWorkspaceAffinity?: boolean | undefined;
-  /** Attach this thread as a server-managed subagent under a parent thread. */
-  readonly subagentParent?: { readonly parentThreadId: ThreadId; readonly rootThreadId: ThreadId };
 }
 
 type PreparationInput = Pick<

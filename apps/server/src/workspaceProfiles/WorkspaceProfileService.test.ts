@@ -1689,7 +1689,7 @@ describe("WorkspaceProfileService (SQLite)", () => {
             return { sequence: seq, replayed: false };
           });
 
-        // thread.create with delegatedFrom never writes workspace state rows.
+        // thread.create with subagentParent never writes workspace state rows.
         yield* service.dispatchCommand(
           {
             type: "thread.create",
@@ -1705,10 +1705,9 @@ describe("WorkspaceProfileService (SQLite)", () => {
             interactionMode: "default",
             branch: null,
             worktreePath: null,
-            delegatedFrom: {
-              environmentId: EnvironmentId.make("env:caller"),
-              threadId: parentId,
-              title: "Parent",
+            subagentParent: {
+              rootThreadId: parentId,
+              parentThreadId: parentId,
             },
           },
           dispatchGlobal,

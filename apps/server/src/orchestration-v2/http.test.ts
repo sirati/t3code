@@ -298,13 +298,22 @@ it.effect("accepts a warning once, keeps read access separate and never runs sla
   Effect.gen(function* () {
     let grant: boolean | "notify" = true;
     const { handler, services } = yield* serveOrchestrationHttp(() => grant);
-    const post = (message: string, id = thread.id, clientRequestId = "build-1") =>
+    const post = (
+      message: string,
+      id = thread.id,
+      clientRequestId = "build-1",
+      mode?: "auto" | "queue" | "steer",
+    ) =>
       Effect.promise(() =>
         handler(
           new Request(`http://localhost/api/orchestration/threads/${id}/messages`, {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ message, clientRequestId }),
+            body: JSON.stringify({
+              message,
+              clientRequestId,
+              ...(mode === undefined ? {} : { mode }),
+            }),
           }),
         ),
       );
@@ -320,11 +329,12 @@ it.effect("accepts a warning once, keeps read access separate and never runs sla
     expect(transcript.status).toBe(403);
     expect((yield* post("warning", ThreadId.make("unknown"))).status).toBe(404);
     expect((yield* post("  ")).status).toBe(400);
-    const first = yield* post("/logout");
+    // mode: "steer" on an idle thread starts a fresh turn instead of rejecting with 400.
+    const first = yield* post("/logout", thread.id, "build-1", "steer");
     expect(first.status).toBe(200);
     const receipt = yield* decodeReceipt(yield* Effect.promise(() => first.json()));
     expect(receipt).toMatchObject({ threadId: thread.id, delivery: "started" });
-    const retry = yield* post("/logout");
+    const retry = yield* post("/logout", thread.id, "build-1", "steer");
     expect(yield* Effect.promise(() => retry.json())).toMatchObject({
       messageId: receipt.messageId,
     });

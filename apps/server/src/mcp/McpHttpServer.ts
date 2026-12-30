@@ -32,6 +32,7 @@ import {
   ProviderInteractionMode,
   type RunId,
   RuntimeMode,
+  SCHEDULED_REMINDER_TOOL_NAME_SET,
   OrchestrationV2LinkedSender,
   ThreadId,
   TURN_COMPLETION_VERIFIER_TOOL_NAME_SET,
@@ -50,6 +51,7 @@ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecuto
 import * as EmergencyService from "../orchestration-v2/EmergencyService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as TurnCompletionVerifierService from "../orchestration-v2/TurnCompletionVerifierService.ts";
+import * as ScheduledReminderForkService from "../scheduledTasks/ScheduledReminderForkService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
@@ -117,6 +119,8 @@ import { SelfForkToolkit } from "./toolkits/selfFork/tools.ts";
 import * as SelfForkHandlers from "./toolkits/selfFork/handlers.ts";
 import { TurnCompletionVerifierToolkit } from "./toolkits/turnCompletionVerifier/tools.ts";
 import * as TurnCompletionVerifierHandlers from "./toolkits/turnCompletionVerifier/handlers.ts";
+import { ScheduledReminderToolkit } from "./toolkits/scheduledReminder/tools.ts";
+import * as ScheduledReminderHandlers from "./toolkits/scheduledReminder/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -379,6 +383,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const turnCompletionVerifier = yield* Effect.serviceOption(
     TurnCompletionVerifierService.TurnCompletionVerifierService,
   );
+  const scheduledReminderFork = yield* Effect.serviceOption(
+    ScheduledReminderForkService.ScheduledReminderForkService,
+  );
   const agentCity = yield* Effect.serviceOption(AgentCityService.AgentCityService);
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
@@ -514,6 +521,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       limited.thread === undefined || Option.isNone(turnCompletionVerifier)
         ? undefined
         : yield* turnCompletionVerifier.value.getVerifierSession(limited.thread.threadId);
+    const reminderForkSession =
+      limited.thread === undefined || Option.isNone(scheduledReminderFork)
+        ? undefined
+        : yield* scheduledReminderFork.value.getForkSession(limited.thread.threadId);
     const postboxTriage =
       limited.thread === undefined
         ? undefined
@@ -542,6 +553,14 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
             turnCompletionVerifier: {
               parentThreadId: verifierSession.parentThreadId,
               parentRunId: verifierSession.parentRunId,
+            },
+          }),
+      ...(reminderForkSession === undefined
+        ? {}
+        : {
+            scheduledReminderFork: {
+              parentThreadId: reminderForkSession.parentThreadId,
+              taskId: reminderForkSession.taskId,
             },
           }),
       ...(postboxTriage === undefined ? {} : { postboxTriage }),
@@ -1801,6 +1820,12 @@ const layerPostboxTriageToolkit = servedToolkitRegistration(
   AgentCityHandlers.layerPostboxTriage,
 );
 
+/** Forked scheduled-reminder tools; registered outside `layerTools` so normal thread context budgets stay unchanged. */
+export const layerScheduledReminderToolkit = servedToolkitRegistration(
+  ScheduledReminderToolkit,
+  ScheduledReminderHandlers.layer,
+);
+
 const layerDeviceStandardToolkitRegistration = servedToolkitRegistration(
   DeviceStandardToolkit,
   DeviceHandlers.layerStandard,
@@ -1864,7 +1889,6 @@ export const layerTools = Layer.mergeAll(
   layerWorktreeToolkitRegistration,
   layerPullRequestsToolkit,
   layerIssuesToolkit,
-  layerEmergencyAckToolkit,
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
@@ -2081,7 +2105,12 @@ const layerDeferredListing = McpServer.visibility(
       ) {
         return true;
       }
-      if (scopeValue?.postboxTriage !== undefined && POSTBOX_TRIAGE_TOOL_NAME_SET.has(target)) {
+      // Forked scheduled reminder threads must always see their reminder tools eagerly, even under deferred modes.
+      if (
+        (scopeValue?.scheduledReminderFork !== undefined &&
+          SCHEDULED_REMINDER_TOOL_NAME_SET.has(target)) ||
+        (scopeValue?.postboxTriage !== undefined && POSTBOX_TRIAGE_TOOL_NAME_SET.has(target))
+      ) {
         return true;
       }
       if (
@@ -2173,7 +2202,9 @@ export const layer = layerMcpTransport(
   Layer.mergeAll(
     layerTools,
     layerTurnCompletionVerifierToolkit,
+    layerScheduledReminderToolkit,
     layerPostboxTriageToolkit,
+    layerEmergencyAckToolkit,
     layerToolSearch,
     layerMilestoneEvents,
   ).pipe(Layer.provide(ToolFailures.layer)),

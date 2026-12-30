@@ -2240,6 +2240,9 @@ export function useComposerSend(input: ComposerSendInput) {
       readonly prompt: string;
       readonly sendContext: ReturnType<NonNullable<ComposerHandleRef["current"]>["getSendContext"]>;
     },
+    sendOptions?: {
+      readonly stayInThread?: boolean;
+    },
   ) =>
     sendWithRefs(
       {
@@ -2254,6 +2257,7 @@ export function useComposerSend(input: ComposerSendInput) {
       submissionIntent,
       directAnnotation,
       detachedOverride,
+      sendOptions,
     );
 
   const onSendLatest = useStableCallback(onSend);

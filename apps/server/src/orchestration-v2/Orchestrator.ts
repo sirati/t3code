@@ -23,6 +23,7 @@ import {
   isForkLoopThreadId,
   isForkSendThreadId,
   isListedThreadLineage,
+  isScheduledReminderForkThreadId,
   isTurnCompletionVerifierThreadId,
   sameThreadGroup,
   threadIssueKeysEqual,
@@ -91,6 +92,7 @@ import {
   parseGoalCommand,
   orchestrationV2RunWorkStartedAt,
   type PlanId,
+  ProviderDriverKind,
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderInteractionMode,
@@ -99,7 +101,6 @@ import {
   resolveProjectProviderInstanceEnabled,
   type ProviderSessionId,
   type ProviderThreadId,
-  ProviderDriverKind,
   RunId,
   RUN_STOPPED_BY_USER_REASON,
   RuntimeMode,
@@ -267,6 +268,12 @@ import {
   type OrchestratorReparentDelegatedTaskResult,
 } from "./OrchestratorSubagentReparent.ts";
 import { makeUpdateThreadTaskList } from "./OrchestratorTaskList.ts";
+import {
+  hasConfiguredCliproxySources,
+  makeUsageLimitSubagentHelpers,
+  retractSupersededDelegatedCompletionEvents,
+} from "./OrchestratorUsageLimitSubagents.ts";
+import { collectProjectMoveMigrationEffects } from "./ThreadProjectChange.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -297,11 +304,6 @@ import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
-import {
-  hasConfiguredCliproxySources,
-  makeUsageLimitSubagentHelpers,
-  retractSupersededDelegatedCompletionEvents,
-} from "./OrchestratorUsageLimitSubagents.ts";
 import { limitRecoveryCommand, recoveryMatchesLatestRun } from "./usageLimitRecovery.ts";
 import {
   hasNewerNonCancelledRun,
@@ -7227,42 +7229,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     if (workspaceSessionsDetach) {
-      const oldProject = yield* projects
-        .get(thread.projectId)
-        .pipe(Effect.orElseSucceed(() => Option.none()));
-      const newProject =
-        updatedThread.projectId === thread.projectId
-          ? oldProject
-          : yield* projects
-              .get(updatedThread.projectId)
-              .pipe(Effect.orElseSucceed(() => Option.none()));
-      const toCwd = updatedThread.worktreePath ?? Option.getOrUndefined(newProject)?.workspaceRoot;
-      let fromCwd = thread.worktreePath ?? Option.getOrUndefined(oldProject)?.workspaceRoot;
-      // Project directory repair updates the project root before moving threads; recover the old cwd from the session.
-      if ((fromCwd === undefined || fromCwd === toCwd) && toCwd !== undefined) {
-        const previousSessionCwd = (providerContext?.providerSessions ?? []).findLast(
-          (session) =>
-            !session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
-            session.cwd !== toCwd,
-        )?.cwd;
-        if (previousSessionCwd !== undefined) {
-          fromCwd = previousSessionCwd;
-        }
-      }
-      if (fromCwd !== undefined && toCwd !== undefined && fromCwd !== toCwd) {
-        const { providerThreads } = yield* projectionStore
-          .getThreadRecords(command.threadId, ["providerThreads"])
-          .pipe(Effect.orElseSucceed(() => ({ providerThreads: [] })));
-        const migrationEffects = EffectOutbox.makeWorkspaceMigrationEffects({
-          commandId: command.commandId,
-          threadId: command.threadId,
-          providerThreads,
-          fromCwd,
-          toCwd,
-        });
-        if (migrationEffects.length > 0) {
-          yield* Ref.update(effects, (existing) => [...existing, ...migrationEffects]);
-        }
+      const migrationEffects = yield* collectProjectMoveMigrationEffects({
+        commandId: command.commandId,
+        previousThread: thread,
+        updatedThread,
+        providerSessions: providerContext?.providerSessions,
+        projects,
+        projectionStore,
+      });
+      if (migrationEffects.length > 0) {
+        yield* Ref.update(effects, (existing) => [...existing, ...migrationEffects]);
       }
     }
 
@@ -11134,12 +11110,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
     // The framing note goes in even when the parent has no activity after the fork point.
-    // Turn-completion verifier, fork-loop, and fork-send forks supply their own prompts and skip side-chat Q&A framing.
+    // Verifier, reminder, fork-loop, and fork-send forks supply their own prompts and skip side-chat Q&A framing.
     const sideChatContextHandoff =
       !sideChatFork ||
       pendingForkTransfer === undefined ||
       sourceProjection === null ||
       isTurnCompletionVerifierThreadId(command.threadId) ||
+      isScheduledReminderForkThreadId(command.threadId) ||
       isForkLoopThreadId(command.threadId) ||
       isForkSendThreadId(command.threadId)
         ? null
@@ -17187,7 +17164,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: node.id,
         cleanup: true,
         occurredAt: now,
-        payload: { ...node, status: task.status, completedAt: task.completedAt },
+        payload: {
+          ...node,
+          status: task.status,
+          completedAt: task.completedAt,
+        },
       });
     for (const item of input.turnItems) {
       if (item.type !== "subagent" || item.subagentId !== task.id) continue;

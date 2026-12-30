@@ -2,16 +2,16 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 
 import {
+  DEFAULT_EMERGENCY_ACK_TIMEOUT_SECS,
+  DEFAULT_EMERGENCY_GPU_SWITCH_SOCKET_PATH,
+  EmergencyTriggerInput,
+} from "./emergency.ts";
+import {
   DEFAULT_BUSY_FORK_MAX_AGE_MS,
   DEFAULT_BUSY_FORK_MAX_NEW_TOKENS,
   DEFAULT_BUSY_FORK_POLICY,
 } from "./forkCacheMonitor.ts";
 import { DEFAULT_READ_ALOUD_SETTINGS } from "./readAloud.ts";
-import {
-  DEFAULT_EMERGENCY_ACK_TIMEOUT_SECS,
-  DEFAULT_EMERGENCY_GPU_SWITCH_SOCKET_PATH,
-  EmergencyTriggerInput,
-} from "./emergency.ts";
 import { type CommandId, ProjectId } from "./baseSchemas.ts";
 import {
   ProviderDriverKind,
@@ -420,6 +420,130 @@ it.each(["chatgpt", "openai"])(
     expect(settings.speechCorrectionWord).toBe("correct");
   },
 );
+
+describe("ServerSettings turnCompletionVerifier", () => {
+  it("defaults turnCompletionVerifier safely", () => {
+    const decoded = decodeServerSettingsTyped({});
+    expect(decoded.turnCompletionVerifier).toEqual({
+      enabled: false,
+      maxFollowUps: 2,
+      maxContinuationsPerUserTurn: 5,
+    });
+  });
+
+  it("decodes partial patches for turnCompletionVerifier", () => {
+    const patch = decodeServerSettingsPatchTyped({
+      turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
+    });
+    expect(patch).toEqual({
+      turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
+    });
+  });
+});
+
+describe("ServerSettings forkScheduledReminders", () => {
+  it("defaults forkScheduledReminders to true and decodes patches", () => {
+    const decoded = decodeServerSettingsTyped({});
+    expect(decoded.forkScheduledReminders).toBe(true);
+    const patch = decodeServerSettingsPatchTyped({
+      forkScheduledReminders: false,
+    });
+    expect(patch).toEqual({ forkScheduledReminders: false });
+  });
+});
+
+describe("ServerSettings mailboxHarnessConfigs", () => {
+  it("defaults mailboxHarnessConfigs to empty and decodes patches", () => {
+    const decoded = decodeServerSettingsTyped({});
+    expect(decoded.mailboxHarnessConfigs).toEqual({});
+    const patch = decodeServerSettingsPatchTyped({
+      mailboxHarnessConfigs: {
+        claudeAgent: {
+          model: "claude-opus-4-7",
+          fallbacks: [
+            {
+              providerInstanceId: "codex",
+              model: "gpt-5.4",
+            },
+          ],
+        },
+      },
+    });
+    expect(patch).toEqual({
+      mailboxHarnessConfigs: {
+        claudeAgent: {
+          model: "claude-opus-4-7",
+          fallbacks: [
+            {
+              providerInstanceId: "codex",
+              model: "gpt-5.4",
+            },
+          ],
+        },
+      },
+    });
+  });
+});
+
+describe("ServerSettings busyForkPolicy", () => {
+  it("decodes busyForkPolicy defaults, validates patches, and round-trips sparse nested diffs", () => {
+    const decoded = decodeServerSettings({});
+    expect(decoded.busyForkPolicy).toEqual(DEFAULT_BUSY_FORK_POLICY);
+    expect(decoded.busyForkPolicy).toEqual({
+      defaultStrategy: "auto",
+      maxNewTokensForDirectFork: DEFAULT_BUSY_FORK_MAX_NEW_TOKENS,
+      maxActiveTurnAgeMsForDirectFork: DEFAULT_BUSY_FORK_MAX_AGE_MS,
+    });
+    expect(decoded.busyForkPolicy.maxNewTokensForDirectFork).toBe(4_000);
+    expect(decoded.busyForkPolicy.maxActiveTurnAgeMsForDirectFork).toBe(20 * 60 * 1000);
+
+    const partialDecoded = decodeServerSettings({
+      busyForkPolicy: { defaultStrategy: "yield_current_turn" },
+    });
+    expect(partialDecoded.busyForkPolicy).toEqual({
+      defaultStrategy: "yield_current_turn",
+      maxNewTokensForDirectFork: 4_000,
+      maxActiveTurnAgeMsForDirectFork: 20 * 60 * 1000,
+    });
+
+    const patch = decodeServerSettingsPatch({
+      busyForkPolicy: {
+        defaultStrategy: "last_completed_turn",
+        maxNewTokensForDirectFork: 8_000,
+      },
+    });
+    expect(patch).toEqual({
+      busyForkPolicy: {
+        defaultStrategy: "last_completed_turn",
+        maxNewTokensForDirectFork: 8_000,
+      },
+    });
+
+    const sparse = encodeSparseServerSettings({
+      ...DEFAULT_SERVER_SETTINGS,
+      busyForkPolicy: {
+        ...DEFAULT_SERVER_SETTINGS.busyForkPolicy,
+        maxNewTokensForDirectFork: 12_000,
+      },
+    });
+    expect(sparse).toEqual({
+      busyForkPolicy: { maxNewTokensForDirectFork: 12_000 },
+    });
+    expect(decodeSparseServerSettings(sparse).busyForkPolicy).toEqual({
+      defaultStrategy: "auto",
+      maxNewTokensForDirectFork: 12_000,
+      maxActiveTurnAgeMsForDirectFork: 20 * 60 * 1000,
+    });
+
+    expect(() =>
+      decodeServerSettingsPatch({ busyForkPolicy: { defaultStrategy: "invalid" } }),
+    ).toThrow();
+    expect(() =>
+      decodeServerSettingsPatch({ busyForkPolicy: { maxNewTokensForDirectFork: -1 } }),
+    ).toThrow();
+  });
+});
+
 describe("ServerSettings emergency", () => {
   it("decodes defaults, partial settings, worker entries, sparse diffs, and validates bounds", () => {
     const decoded = decodeServerSettings({});
@@ -552,117 +676,5 @@ describe("antigravityMemoryRecycleLimitMb setting", () => {
     expect(clampAntigravityMemoryRecycleLimitMb(-50)).toBe(0);
     expect(clampAntigravityMemoryRecycleLimitMb(1024.4)).toBe(1024);
     expect(clampAntigravityMemoryRecycleLimitMb(Number.NaN)).toBe(1536);
-  });
-});
-
-describe("ServerSettings turnCompletionVerifier", () => {
-  it("defaults turnCompletionVerifier safely", () => {
-    const decoded = decodeServerSettingsTyped({});
-    expect(decoded.turnCompletionVerifier).toEqual({
-      enabled: false,
-      maxFollowUps: 2,
-      maxContinuationsPerUserTurn: 5,
-    });
-  });
-
-  it("decodes partial patches for turnCompletionVerifier", () => {
-    const patch = decodeServerSettingsPatchTyped({
-      turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
-    });
-    expect(patch).toEqual({
-      turnCompletionVerifier: { enabled: true, maxFollowUps: 3 },
-    });
-  });
-});
-
-describe("ServerSettings mailboxHarnessConfigs", () => {
-  it("defaults mailboxHarnessConfigs to empty and decodes patches", () => {
-    const decoded = decodeServerSettingsTyped({});
-    expect(decoded.mailboxHarnessConfigs).toEqual({});
-    const patch = decodeServerSettingsPatchTyped({
-      mailboxHarnessConfigs: {
-        claudeAgent: {
-          model: "claude-opus-4-7",
-          fallbacks: [
-            {
-              providerInstanceId: "codex",
-              model: "gpt-5.4",
-            },
-          ],
-        },
-      },
-    });
-    expect(patch).toEqual({
-      mailboxHarnessConfigs: {
-        claudeAgent: {
-          model: "claude-opus-4-7",
-          fallbacks: [
-            {
-              providerInstanceId: "codex",
-              model: "gpt-5.4",
-            },
-          ],
-        },
-      },
-    });
-  });
-});
-
-describe("ServerSettings busyForkPolicy", () => {
-  it("decodes busyForkPolicy defaults, validates patches, and round-trips sparse nested diffs", () => {
-    const decoded = decodeServerSettings({});
-    expect(decoded.busyForkPolicy).toEqual(DEFAULT_BUSY_FORK_POLICY);
-    expect(decoded.busyForkPolicy).toEqual({
-      defaultStrategy: "auto",
-      maxNewTokensForDirectFork: DEFAULT_BUSY_FORK_MAX_NEW_TOKENS,
-      maxActiveTurnAgeMsForDirectFork: DEFAULT_BUSY_FORK_MAX_AGE_MS,
-    });
-    expect(decoded.busyForkPolicy.maxNewTokensForDirectFork).toBe(4_000);
-    expect(decoded.busyForkPolicy.maxActiveTurnAgeMsForDirectFork).toBe(20 * 60 * 1000);
-
-    const partialDecoded = decodeServerSettings({
-      busyForkPolicy: { defaultStrategy: "yield_current_turn" },
-    });
-    expect(partialDecoded.busyForkPolicy).toEqual({
-      defaultStrategy: "yield_current_turn",
-      maxNewTokensForDirectFork: 4_000,
-      maxActiveTurnAgeMsForDirectFork: 20 * 60 * 1000,
-    });
-
-    const patch = decodeServerSettingsPatch({
-      busyForkPolicy: {
-        defaultStrategy: "last_completed_turn",
-        maxNewTokensForDirectFork: 8_000,
-      },
-    });
-    expect(patch).toEqual({
-      busyForkPolicy: {
-        defaultStrategy: "last_completed_turn",
-        maxNewTokensForDirectFork: 8_000,
-      },
-    });
-
-    const sparse = encodeSparseServerSettings({
-      ...DEFAULT_SERVER_SETTINGS,
-      busyForkPolicy: {
-        ...DEFAULT_SERVER_SETTINGS.busyForkPolicy,
-        maxNewTokensForDirectFork: 12_000,
-      },
-    });
-    expect(sparse).toEqual({
-      busyForkPolicy: { maxNewTokensForDirectFork: 12_000 },
-    });
-    expect(decodeSparseServerSettings(sparse).busyForkPolicy).toEqual({
-      defaultStrategy: "auto",
-      maxNewTokensForDirectFork: 12_000,
-      maxActiveTurnAgeMsForDirectFork: 20 * 60 * 1000,
-    });
-
-    expect(() =>
-      decodeServerSettingsPatch({ busyForkPolicy: { defaultStrategy: "invalid" } }),
-    ).toThrow();
-    expect(() =>
-      decodeServerSettingsPatch({ busyForkPolicy: { maxNewTokensForDirectFork: -1 } }),
-    ).toThrow();
   });
 });

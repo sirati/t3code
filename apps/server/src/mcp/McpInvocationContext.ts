@@ -11,6 +11,7 @@ import {
   type OrchestrationV2LinkedSender,
   type RunId,
   type RuntimeMode,
+  type ScheduledTaskId,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -188,13 +189,18 @@ export interface McpInvocationScope {
   readonly forge?: boolean;
   /** Set from `t3-tool-exposure` when an ACP client defers optional T3 MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
-  /** Set when the calling thread has an active unacknowledged emergency (owning thread or worker). */
-  readonly emergencyActive?: boolean | undefined;
   /** Set when the calling thread is an active forked turn-completion verifier subthread. */
   readonly turnCompletionVerifier?:
     | {
         readonly parentThreadId: ThreadId;
         readonly parentRunId: RunId;
+      }
+    | undefined;
+  /** Set when the calling thread is an active forked scheduled reminder subthread. */
+  readonly scheduledReminderFork?:
+    | {
+        readonly parentThreadId: ThreadId;
+        readonly taskId: ScheduledTaskId;
       }
     | undefined;
   /** Set when the calling thread is an active forked postbox triage subthread. */
@@ -205,6 +211,8 @@ export interface McpInvocationScope {
         readonly ownerThreadId?: ThreadId | undefined;
       }
     | undefined;
+  /** Set when the calling thread has an active unacknowledged emergency (owning thread or worker). */
+  readonly emergencyActive?: boolean | undefined;
 }
 
 /**
@@ -262,13 +270,6 @@ export const hiddenWithoutBackgroundWait = (): boolean => {
   );
 };
 
-/** `McpSchema.EnabledWhen` for emergency acknowledgment tools, visible only to threads handling an active emergency. */
-export const emergencyActiveOnly = (): boolean => {
-  const fiber = Fiber.getCurrent();
-  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
-  return scope?.thread !== undefined && scope.emergencyActive === true;
-};
-
 /** `McpSchema.EnabledWhen` for tools only a forked turn-completion verifier subthread sees. */
 export const turnCompletionVerifierOnly = (): boolean => {
   const fiber = Fiber.getCurrent();
@@ -276,11 +277,25 @@ export const turnCompletionVerifierOnly = (): boolean => {
   return scope?.thread !== undefined && scope.turnCompletionVerifier !== undefined;
 };
 
+/** `McpSchema.EnabledWhen` for tools only an active forked scheduled reminder subthread sees. */
+export const scheduledReminderForkOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.scheduledReminderFork !== undefined;
+};
+
 /** `McpSchema.EnabledWhen` for tools only an active forked postbox triage subthread sees. */
 export const postboxTriageOnly = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.thread !== undefined && scope.postboxTriage !== undefined;
+};
+
+/** `McpSchema.EnabledWhen` for emergency acknowledgment tools, visible only to threads handling an active emergency. */
+export const emergencyActiveOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.emergencyActive === true;
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */

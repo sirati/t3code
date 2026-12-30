@@ -25,6 +25,7 @@ import {
   ScheduledTask,
   ScheduledTaskRunStatus,
   ScheduledTaskSchedule,
+  ScheduledTaskSendMode,
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
 import { ProviderInteractionMode, ProviderRequestKind, RuntimeMode } from "./providerPolicy.ts";
@@ -367,7 +368,12 @@ export const OrchestratorMcpTaskReparentResult = Schema.Struct({
   targetParentThreadId: Schema.NullOr(ThreadId),
   targetParentLink: Schema.optional(Schema.String),
   status: OrchestratorMcpDelegatedTaskStatus,
-  workState: Schema.Literals(["working", "waiting_for_children", "result_available"]),
+  workState: Schema.Literals([
+    "working",
+    "waiting_for_children",
+    "usage_limited",
+    "result_available",
+  ]),
 });
 export type OrchestratorMcpTaskReparentResult = typeof OrchestratorMcpTaskReparentResult.Type;
 
@@ -1085,8 +1091,9 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
     }),
   ),
   sendMode: Schema.optional(
-    Schema.Literals(["queue", "auto"]).annotate({
-      description: "Use `auto` when the bound thread's agent waits in one long turn.",
+    ScheduledTaskSendMode.annotate({
+      description:
+        "Continuing threads: queue waits, auto steers a long turn, fork_rejoin checks in a fork.",
     }),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),

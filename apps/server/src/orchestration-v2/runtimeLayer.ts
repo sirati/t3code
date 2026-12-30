@@ -4,11 +4,11 @@ import * as Option from "effect/Option";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+import * as ProviderErrorRetryService from "./ProviderErrorRetryService.ts";
+import * as ProviderMemoryRecycleService from "./ProviderMemoryRecycleService.ts";
 import * as EmergencyService from "./EmergencyService.ts";
 import * as GpuSwitchClient from "./GpuSwitchClient.ts";
 import * as CliproxyRecovery from "../usage/CliproxyRecovery.ts";
-import * as ProviderErrorRetryService from "./ProviderErrorRetryService.ts";
-import * as ProviderMemoryRecycleService from "./ProviderMemoryRecycleService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -74,18 +74,19 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as WorkflowRuntime from "../workflows/WorkflowRuntime.ts";
-import * as UserMessageService from "../userMessage/UserMessageService.ts";
 import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
 import * as AsyncInboxService from "../agentCity/AsyncInboxService.ts";
 import * as ThreadCompactService from "../agentCity/ThreadCompactService.ts";
 import * as AgentCityService from "../agentCity/AgentCityService.ts";
 import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
+import * as UserMessageService from "../userMessage/UserMessageService.ts";
 import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadImportService from "./ThreadImportService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as ScheduledReminderForkService from "../scheduledTasks/ScheduledReminderForkService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as FeedbackStore from "../feedback/FeedbackStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
@@ -357,6 +358,12 @@ const layerThreadLaunchProvided = ThreadLaunchService.layer.pipe(
 const layerThreadImportProvided = ThreadImportService.layer.pipe(
   Layer.provide(Layer.merge(layerEventSink, layerThreadManagementProvided)),
 );
+const layerThreadCompactProvided = ThreadCompactService.layer.pipe(
+  Layer.provide(Layer.merge(layerThreadManagementProvided, layerSideChatCacheForkProvided)),
+);
+const layerAsyncInboxProvided = AsyncInboxService.layer.pipe(
+  Layer.provide(Layer.mergeAll(layerOrchestratorProvided, layerThreadManagementProvided)),
+);
 const layerUserMessageNotifier = Layer.effect(
   UserMessageService.UserMessageNotifier,
   Effect.map(Effect.serviceOption(ServerLifecycleEvents.ServerLifecycleEvents), (lifecycleEvents) =>
@@ -378,12 +385,6 @@ const layerUserMessageServiceProvided = UserMessageService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(layerEventSink, layerOrchestratorProvided, layerUserMessageNotifier),
   ),
-);
-const layerThreadCompactProvided = ThreadCompactService.layer.pipe(
-  Layer.provide(Layer.merge(layerThreadManagementProvided, layerSideChatCacheForkProvided)),
-);
-const layerAsyncInboxProvided = AsyncInboxService.layer.pipe(
-  Layer.provide(Layer.mergeAll(layerOrchestratorProvided, layerThreadManagementProvided)),
 );
 const layerAgentCityProvided = AgentCityService.layer.pipe(
   Layer.provide(
@@ -418,6 +419,9 @@ const layerSecretRequestsProvided = SecretRequests.layer.pipe(
 const layerFeedbackStoreProvided = FeedbackStore.layer.pipe(
   Layer.provide(layerThreadManagementProvided),
 );
+const layerScheduledReminderForkProvided = ScheduledReminderForkService.layer.pipe(
+  Layer.provide(Layer.merge(layerOrchestratorProvided, layerEventSink)),
+);
 const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -425,6 +429,7 @@ const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
       layerThreadManagementProvided,
       layerManagedProjectFoldersProvided,
       layerSecretRequestsProvided,
+      layerScheduledReminderForkProvided,
       ProcessRunner.layer,
     ),
   ),
@@ -433,6 +438,17 @@ const layerSelfForkProvided = SelfForkService.layer.pipe(Layer.provide(layerOrch
 const layerTurnCompletionVerifierProvided = TurnCompletionVerifierService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(layerOrchestratorProvided, layerScheduledTaskProvided, layerSelfForkProvided),
+  ),
+);
+const layerEmergencyServiceProvided = EmergencyService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerThreadManagementProvided,
+      layerThreadLaunchProvided,
+      layerOrchestratorProvided,
+      CliproxyRecovery.layer,
+      GpuSwitchClient.layer,
+    ),
   ),
 );
 const layerThreadWorkspaceServiceProvided = ThreadWorkspaceService.layer.pipe(
@@ -541,18 +557,6 @@ export const layer = layerCore.pipe(Layer.provideMerge(layerLeaves));
 
 export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(layerLeaves));
 
-const layerEmergencyServiceProvided = EmergencyService.layer.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerThreadManagementProvided,
-      layerThreadLaunchProvided,
-      layerOrchestratorProvided,
-      CliproxyRecovery.layer,
-      GpuSwitchClient.layer,
-    ),
-  ),
-);
-
 export const layerProduction = Layer.mergeAll(
   layerCommandReceiptStoreProvided,
   WorktreeBranchSync.layer.pipe(Layer.provide(layerThreadManagementProvided)),
@@ -562,14 +566,15 @@ export const layerProduction = Layer.mergeAll(
   layerThreadImportProvided,
   layerForkCacheMonitorProvided,
   layerSideChatCacheForkProvided,
+  layerScheduledReminderForkProvided,
   layerScheduledTaskProvided,
-  layerEmergencyServiceProvided,
   layerSelfForkProvided,
   layerTurnCompletionVerifierProvided,
+  layerEmergencyServiceProvided,
   layerWorkflowsProvided,
-  layerUserMessageServiceProvided,
   layerThreadCompactProvided,
   layerAsyncInboxProvided,
+  layerUserMessageServiceProvided,
   AgentCityStore.layer,
   layerAgentCityProvided,
   layerThreadWorkspaceServiceProvided,

@@ -4,7 +4,6 @@ import {
   CommandId,
   DEFAULT_WORKSPACE_PROFILE_ID,
   EVERYTHING_WORKSPACE_PROFILE_ID,
-  EnvironmentId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -1252,21 +1251,17 @@ it.effect(
         assert.isNull(spawnedRows[0]?.sentFromWorkspaceId);
         assert.isNull(spawnedRows[0]?.settledAt);
 
-        // Delegated non-listed launch writes 0 rows even if workspaceProfileId is supplied.
-        const delegatedId = ThreadId.make("thread:launch-ws-delegated");
+        // Subagent launch writes 0 rows even if workspaceProfileId is supplied.
+        const subagentId = ThreadId.make("thread:launch-ws-subagent");
         yield* launches.launch({
-          ...launchInput({ command: "launch:ws-delegated", thread: delegatedId }),
+          ...launchInput({ command: "launch:ws-subagent", thread: subagentId }),
           callerThreadId: parentId,
           workspaceProfileId: work.workspace.id,
-          delegatedFrom: {
-            environmentId: EnvironmentId.make("env:caller"),
-            threadId: parentId,
-            title: "Parent",
-          },
+          subagentParent: { parentThreadId: parentId, rootThreadId: parentId },
           createdBy: "agent",
           creationSource: "mcp",
         });
-        assert.deepStrictEqual(yield* workspaceStore.listByThreadId(delegatedId), []);
+        assert.deepStrictEqual(yield* workspaceStore.listByThreadId(subagentId), []);
 
         yield* Fiber.interrupt(subscriber);
       }).pipe(Effect.provide(layerLaunch));

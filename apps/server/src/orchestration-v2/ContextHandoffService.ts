@@ -1,5 +1,6 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 import {
+  isHumanOnlyExcludedFromProviderContextItem,
   type OrchestrationV2AppThread,
   OrchestrationV2ContextHandoff,
   type OrchestrationV2TurnItem,
@@ -243,6 +244,7 @@ export const readForkHistoryItems = Effect.fn(
 });
 
 function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
+  if (isHumanOnlyExcludedFromProviderContextItem(item)) return null;
   switch (item.type) {
     case "user_message":
       return `- User: ${compactText(item.text)}`;
@@ -381,6 +383,7 @@ export const isSideChatContextHandoff = (handoff: OrchestrationV2ContextHandoff)
 
 function makeLegacyImportSummary(items: ReadonlyArray<OrchestrationV2TurnItem>): string {
   const sections = items.flatMap((item) => {
+    if (isHumanOnlyExcludedFromProviderContextItem(item)) return [];
     switch (item.type) {
       case "user_message":
         return [{ label: "User", body: item.text }];
@@ -513,16 +516,23 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
                 }),
             ),
           );
-        const coverage = handoffCoverage({ ...input, coveredRunOrdinals: { from: 1, to: 1 } });
+        const providerItems = input.items.filter(
+          (item) => !isHumanOnlyExcludedFromProviderContextItem(item),
+        );
+        const coverage = handoffCoverage({
+          ...input,
+          items: providerItems,
+          coveredRunOrdinals: { from: 1, to: 1 },
+        });
         const selected = selectHistory({
-          messages: input.items.flatMap((item) => {
+          messages: providerItems.flatMap((item) => {
             const message = historicalMessage(limitCommandOutput(item));
             return message === null ? [] : [message];
           }),
           coverage,
           budget: historyBudget,
         });
-        observe?.("handoff", input.items, selected.messages);
+        observe?.("handoff", providerItems, selected.messages);
         return {
           id: handoffId,
           transferId: null,
@@ -534,7 +544,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           strategy: "manual_context",
           status: "ready",
           summaryMessageId: null,
-          summaryText: makeLegacyImportSummary(input.items),
+          summaryText: makeLegacyImportSummary(providerItems),
           history: {
             messages: selected.messages,
             coverage,
@@ -580,22 +590,25 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
                 }),
             ),
           );
+        const providerDeltaItems = input.deltaItems.filter(
+          (item) => !isHumanOnlyExcludedFromProviderContextItem(item),
+        );
         const coverage = handoffCoverage({
           threadId: input.sourceThreadId,
           coveredRunOrdinals: input.coveredRunOrdinals,
-          items: input.deltaItems,
+          items: providerDeltaItems,
         });
         const selected = selectHistory({
-          messages: input.deltaItems.flatMap((item) => {
+          messages: providerDeltaItems.flatMap((item) => {
             const message = historicalMessage(limitCommandOutput(withContextSources(item)));
             return message === null ? [] : [message];
           }),
           coverage,
           budget: historyBudget,
         });
-        observe?.("handoff", input.deltaItems, selected.messages);
+        observe?.("handoff", providerDeltaItems, selected.messages);
         const targetThreadItemIds = new Set(
-          input.deltaItems
+          providerDeltaItems
             .filter((item) => item.threadId === input.targetThreadId)
             .map((item) => item.id),
         );
@@ -665,12 +678,16 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           ),
         );
       const runsById = new Map(input.runs?.map((run) => [run.id, run]));
+      const providerItems = input.items.filter(
+        (item) => !isHumanOnlyExcludedFromProviderContextItem(item),
+      );
       const coverage = handoffCoverage({
         ...input,
+        items: providerItems,
         threadId: input.sourceThreadId ?? input.threadId,
       });
       const selected = selectHistory({
-        messages: input.items.flatMap((item) => {
+        messages: providerItems.flatMap((item) => {
           if ("skipped" in item) return [];
           const message = historicalMessage(limitCommandOutput(withContextSources(item)));
           if (message === null) return [];
@@ -691,9 +708,9 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         coverage,
         budget: historyBudget,
       });
-      observe?.("handoff", input.items, selected.messages);
+      observe?.("handoff", providerItems, selected.messages);
       const retainedSameThreadItemIds = new Set<string>();
-      for (const item of input.items) {
+      for (const item of providerItems) {
         if ("skipped" in item || item.threadId !== input.threadId) continue;
         const run = item.runId === null ? undefined : runsById.get(item.runId);
         // Full-thread summaries cover completed target-thread runs via coveredRunOrdinals;

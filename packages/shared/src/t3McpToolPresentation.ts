@@ -501,6 +501,18 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Send", "Sending", "Sent", "follow-up to parent thread"],
     "thread-send",
   ),
+  t3_reminder_notify_agent: tool(
+    ["Notify", "Notifying", "Notified", "main thread agent"],
+    "thread-send",
+  ),
+  t3_reminder_message_human: tool(
+    ["Post", "Posting", "Posted", "reminder update to chat"],
+    "send-to-user",
+  ),
+  t3_emergency_ack: tool(
+    ["Acknowledge", "Acknowledging", "Acknowledged", "an emergency"],
+    "thread-send",
+  ),
   t3_project_list: tool(["List", "Listing", "Listed", "projects"], "project-list"),
   t3_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),
   t3_project_create: tool(["Register", "Registering", "Registered", "a project"], "project-create"),
@@ -516,10 +528,6 @@ const T3_MCP_TOOL_DEFINITIONS = {
     "attachment-discard",
   ),
   t3_thread_send_attachments: tool(["Send", "Sending", "Sent", "attachments"], "attachment-send"),
-  t3_emergency_ack: tool(
-    ["Acknowledge", "Acknowledging", "Acknowledged", "an emergency"],
-    "thread-send",
-  ),
   html_preview: tool(["Preview", "Previewing", "Previewed", "an HTML page"], "html-preview"),
   html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),

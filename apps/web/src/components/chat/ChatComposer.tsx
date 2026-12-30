@@ -3509,7 +3509,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       advanceMailboxFromComposer();
     }
   };
-
   const onComposerCommandKey = (key: string, event: KeyboardEvent, isTaskItem?: boolean) => {
     if (key === "Escape" && composerSendHeld && !event.isComposing) {
       cancelHeldSend();

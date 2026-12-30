@@ -24,8 +24,8 @@ import type {
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
-  T3WorkspaceProfileId,
   OrchestratorMcpChildForkKind,
+  T3WorkspaceProfileId,
 } from "@t3tools/contracts";
 import {
   latestRootProviderFailure,
@@ -7614,8 +7614,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       "ProjectionStore.getArmedProviderErrorRecoveryThreads",
     )(
       function* () {
-        const rows = yield* sql<PayloadRow>`
-          SELECT payload_json
+        const rows = yield* sql<ThreadPayloadRow>`
+          SELECT payload_json, updated_at
           FROM orchestration_v2_projection_threads
           WHERE deleted_at IS NULL
             AND archived_at IS NULL
@@ -7623,7 +7623,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.limitRecovery.source') END = 'provider_error'
           ORDER BY thread_id
         `;
-        return yield* Effect.forEach(rows, (row) => decodeThreadPayload(row.payload_json));
+        return yield* Effect.forEach(rows, (row) => decodeThreadRow(row));
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );

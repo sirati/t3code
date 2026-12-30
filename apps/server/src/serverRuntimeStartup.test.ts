@@ -37,6 +37,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderTurnStartServiceTestkit from "../testkit/ProviderTurnStartFixtures.ts";
+import * as AsyncInboxService from "./agentCity/AsyncInboxService.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -1049,6 +1050,11 @@ it.effect(
               events.push("mcpGateway.reapOrphanKeepers");
             }),
           } as unknown as McpGateway.McpGateway["Service"]),
+          Layer.succeed(AsyncInboxService.AsyncInboxService, {
+            finalizeStartupKept: Effect.sync(() => {
+              events.push("asyncInbox.finalizeStartupKept");
+            }),
+          } as unknown as AsyncInboxService.AsyncInboxService["Service"]),
         ),
       );
 
@@ -1077,6 +1083,7 @@ it.effect(
       const activation = yield* Deferred.make<void>();
       const sessionReaped = yield* Deferred.make<void>();
       const mcpReaped = yield* Deferred.make<void>();
+      const asyncInboxFinalized = yield* Deferred.make<void>();
       const events: Array<string> = [];
 
       const keptThreadId = ThreadId.make("thread-order-check");
@@ -1160,6 +1167,12 @@ it.effect(
               Deferred.doneUnsafe(mcpReaped, Exit.void);
             }),
           } as unknown as McpGateway.McpGateway["Service"]),
+          Layer.succeed(AsyncInboxService.AsyncInboxService, {
+            finalizeStartupKept: Effect.sync(() => {
+              events.push("asyncInbox.finalizeStartupKept");
+              Deferred.doneUnsafe(asyncInboxFinalized, Exit.void);
+            }),
+          } as unknown as AsyncInboxService.AsyncInboxService["Service"]),
         ),
       );
 
@@ -1167,7 +1180,11 @@ it.effect(
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
         yield* startup.markHttpListening;
         yield* startup.awaitCommandReady;
-        yield* Effect.all([Deferred.await(sessionReaped), Deferred.await(mcpReaped)]);
+        yield* Effect.all([
+          Deferred.await(sessionReaped),
+          Deferred.await(mcpReaped),
+          Deferred.await(asyncInboxFinalized),
+        ]);
       }).pipe(
         Effect.provide(
           ServerRuntimeStartup.layerWithOptions({
@@ -1196,6 +1213,7 @@ it.effect(
         events.indexOf("sessionKeeper.clearStartupKept"),
       );
       assert.isAbove(events.indexOf("mcpGateway.reapOrphanKeepers"), activateIndex);
+      assert.isAbove(events.indexOf("asyncInbox.finalizeStartupKept"), activateIndex);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

@@ -1,4 +1,5 @@
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isImplicitJobForkThreadId } from "@t3tools/contracts/orchestratorMcp";
 import {
   isOrchestrationV2WorkActive,
   orchestrationV2SubagentDisplayStatus,
@@ -7,6 +8,12 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import type { ThreadStructure } from "./models.ts";
+import {
+  isPostboxBaseThreadId,
+  isPostboxEscalationThreadId,
+  isPostboxManagedThreadShell,
+  isPostboxTriageThreadId,
+} from "./postbox.ts";
 
 export type ThreadRelationshipKind = "parent" | "fork" | "subagent" | "transfer";
 
@@ -38,7 +45,12 @@ export interface ThreadRelationshipWalkRow {
 export function resolveMergeBackTargetThreadId(
   projection: Pick<ThreadStructure, "thread"> | null,
 ): ThreadId | null {
-  if (projection?.thread.lineage.relationshipToParent !== "fork") return null;
+  if (
+    projection?.thread.lineage.relationshipToParent !== "fork" ||
+    isImplicitJobForkThreadId(projection.thread.id)
+  ) {
+    return null;
+  }
   return projection.thread.forkedFrom?.type === "run"
     ? projection.thread.forkedFrom.threadId
     : projection.thread.lineage.parentThreadId;
@@ -119,15 +131,19 @@ export function deriveThreadRelationshipGraph(input: {
       ? [...threads, { ...selectedThread, activityRunStatus: null, status: null }]
       : threads;
   for (const thread of lineageThreads) {
+    const isSubagent =
+      thread.lineage.relationshipToParent === "subagent" || isImplicitJobForkThreadId(thread.id);
     const parentThreadId =
-      thread.forkedFrom?.type === "run"
-        ? thread.forkedFrom.threadId
-        : thread.lineage.parentThreadId;
+      isSubagent && thread.lineage.parentThreadId !== null
+        ? thread.lineage.parentThreadId
+        : thread.forkedFrom?.type === "run"
+          ? thread.forkedFrom.threadId
+          : thread.lineage.parentThreadId;
     if (parentThreadId === null) continue;
     addEdge({
       sourceThreadId: parentThreadId,
       targetThreadId: thread.id,
-      kind: thread.lineage.relationshipToParent === "subagent" ? "subagent" : "fork",
+      kind: isSubagent ? "subagent" : "fork",
       status: thread.activityRunStatus ?? thread.status,
     });
   }
@@ -150,6 +166,15 @@ export function deriveThreadRelationshipGraph(input: {
     }
     for (const transfer of input.projection.contextTransfers) {
       if (transfer.sourceThreadId === transfer.targetThreadId) continue;
+      if (transfer.type === "fork") {
+        const targetNode = nodes.get(transfer.targetThreadId);
+        if (
+          isImplicitJobForkThreadId(transfer.targetThreadId) ||
+          targetNode?.thread?.lineage.relationshipToParent === "subagent"
+        ) {
+          continue;
+        }
+      }
       addEdge({
         sourceThreadId: transfer.sourceThreadId,
         targetThreadId: transfer.targetThreadId,
@@ -184,6 +209,38 @@ export function immediateThreadRelationships(
   }
 
   return rows;
+}
+
+export function filterPostboxManagedRelationshipRows(input: {
+  readonly graph: ThreadRelationshipGraph;
+  readonly rows: ReadonlyArray<ThreadRelationshipWalkRow>;
+  readonly currentThreadId: ThreadId;
+  readonly postboxBaseThreadId?: ThreadId | null | undefined;
+}): ReadonlyArray<ThreadRelationshipWalkRow> {
+  return input.rows.filter((row) => {
+    if (isParentThreadRelationship(row.edge, input.currentThreadId)) return true;
+    const node = input.graph.nodes.get(row.threadId);
+    if (node?.thread) {
+      return !isPostboxManagedThreadShell(
+        node.thread,
+        input.currentThreadId,
+        input.postboxBaseThreadId,
+      );
+    }
+    if (
+      isPostboxBaseThreadId(row.threadId) ||
+      (input.postboxBaseThreadId != null && row.threadId === input.postboxBaseThreadId)
+    ) {
+      return false;
+    }
+    if (
+      (isPostboxTriageThreadId(row.threadId) || isPostboxEscalationThreadId(row.threadId)) &&
+      !isPostboxBaseThreadId(input.currentThreadId)
+    ) {
+      return false;
+    }
+    return true;
+  });
 }
 
 export function isParentThreadRelationship(

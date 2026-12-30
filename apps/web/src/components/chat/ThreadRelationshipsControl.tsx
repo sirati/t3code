@@ -15,6 +15,7 @@ import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subage
 import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thread-execution";
 import {
   deriveThreadRelationshipGraph,
+  filterPostboxManagedRelationshipRows,
   immediateThreadRelationships,
   isParentThreadRelationship,
   threadRelationshipRowStatus,
@@ -31,6 +32,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-workflows";
 import { NodeId, type EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { isImplicitJobForkThreadId } from "@t3tools/contracts/orchestratorMcp";
 import {
   canStopNativeSubagent,
   isProviderNativeSubagentThread,
@@ -682,11 +684,15 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
   const currentProject = projects.find((project) => project.id === currentThread?.projectId);
   const latestMergeBackRun = projection === null ? null : resolveLatestMergeBackRun(projection);
   const mergeTargetThreadId = resolveMergeBackTargetThreadId(projection);
-  const relationshipRows = orderWebThreadLineageRows({
+  const relationshipRows = filterPostboxManagedRelationshipRows({
+    rows: orderWebThreadLineageRows({
+      graph,
+      rows: immediateThreadRelationships(graph, props.threadId),
+      currentThreadId: props.threadId,
+      mergeTargetThreadId,
+    }),
     graph,
-    rows: immediateThreadRelationships(graph, props.threadId),
     currentThreadId: props.threadId,
-    mergeTargetThreadId,
   })
     // The graph rebuilds missing parents from lineage, so filter the rows it returns.
     .filter((row) => !isHiddenRelation(row.threadId) && !isHiddenUnloadedRelation(row))
@@ -750,7 +756,11 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
     sideChats = [],
   } = Arr.groupBy(visibleRelationships, ({ threadId, edge }) => {
     const isParent = isParentThreadRelationship(edge, props.threadId);
-    if (!isParent && graph.nodes.get(threadId)?.thread?.lineage.sideChat === true)
+    if (
+      !isParent &&
+      !isImplicitJobForkThreadId(threadId) &&
+      graph.nodes.get(threadId)?.thread?.lineage.sideChat === true
+    )
       return "sideChats";
     if (edge.kind !== "subagent" || isParent) return "related";
     return isFinishedAgentStatus(edge.status) ? "previous" : "active";
@@ -974,7 +984,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
       ? CornerLeftUpIcon
       : isSubagent
         ? BotIcon
-        : node?.thread?.lineage.sideChat === true
+        : !isImplicitJobForkThreadId(threadId) && node?.thread?.lineage.sideChat === true
           ? MessagesSquareIcon
           : GitForkIcon;
 
@@ -1020,7 +1030,8 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
       ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
       : "";
     const project = projects.find((project) => project.id === childThread?.projectId);
-    const isSideChat = node?.thread?.lineage.sideChat === true && !isParent;
+    const isSideChat =
+      !isImplicitJobForkThreadId(threadId) && node?.thread?.lineage.sideChat === true && !isParent;
     const hint = relationshipHint(edge, props.threadId, isSideChat, m);
     const openProps =
       isSideChat || (isSubagent && !isParent)

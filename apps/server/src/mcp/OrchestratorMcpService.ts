@@ -1,5 +1,6 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 
+import { MailboxMessageId } from "@t3tools/contracts/agentCity";
 import {
   CommandId,
   MessageId,
@@ -29,6 +30,8 @@ import {
 import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   OrchestratorMcpFailure,
+  isImplicitJobForkThreadId,
+  isPostboxEscalationThreadId,
   orchestratorMcpThreadMovedTo,
   orchestratorMcpThreadReadOnly,
   type OrchestratorMcpCapabilitiesInput,
@@ -96,6 +99,7 @@ import {
   resolveProjectProviderInstanceEnabled,
   type ServerSettings as ServerSettingsValues,
 } from "@t3tools/contracts/settings";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
   getProviderOptionCurrentValue,
@@ -130,11 +134,17 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import * as AgentCityService from "../agentCity/AgentCityService.ts";
+import * as AgentCityStore from "../agentCity/AgentCityStore.ts";
+import * as ForkSendService from "../agentCity/ForkSendService.ts";
 import * as ServerConfig from "../config.ts";
 import * as ContextHandoffService from "../orchestration-v2/ContextHandoffService.ts";
+import * as SideChatCacheForkService from "../orchestration-v2/SideChatCacheForkService.ts";
+import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -196,6 +206,7 @@ import {
 } from "./delegatedTaskModes.ts";
 import { reparentTask } from "./TaskReparentHandler.ts";
 import {
+  assertNotPostboxBaseThread,
   assertSendableThread,
   DEFAULT_WAIT_TIMEOUT_MS,
   MAX_WAIT_TIMEOUT_MS,
@@ -1924,6 +1935,18 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const sql = yield* SqlClient.SqlClient;
+  const serviceScope = yield* Scope.Scope;
+  const forkSendLocks = yield* KeyedLock.make<ThreadId>();
+  const agentCityStore = Option.getOrUndefined(
+    yield* Effect.serviceOption(AgentCityStore.AgentCityStore),
+  );
+  const agentCityService = Option.getOrUndefined(
+    yield* Effect.serviceOption(AgentCityService.AgentCityService),
+  );
+  const cachePreservingFork = Option.getOrUndefined(
+    yield* Effect.serviceOption(SideChatCacheForkService.SideChatCacheForkService),
+  );
+  const pinStore = Option.getOrUndefined(yield* Effect.serviceOption(CliproxyAccountPinStore));
 
   const workspaceProfiles = Option.getOrUndefined(
     yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
@@ -4568,6 +4591,7 @@ const make = Effect.gen(function* () {
         const maySnooze = ({ snoozedUntil }: ActiveThreadListEntry) =>
           snoozedUntil != null && DateTime.toEpochMillis(snoozedUntil) > nowMs;
         const candidates = listing
+          .filter((thread) => threadId !== undefined || !isImplicitJobForkThreadId(thread.id))
           .filter(
             (thread) =>
               input.settled === undefined || threadSettlement(thread).settled === input.settled,
@@ -4834,9 +4858,255 @@ const make = Effect.gen(function* () {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread, scope.client);
-      yield* assertSendableThread(target.thread, parent?.thread.id);
 
       const mode = input.mode ?? "auto";
+      if (mode === "fork") {
+        yield* assertSendableThread(target.thread, parent?.thread.id, agentCityStore);
+        return yield* ForkSendService.sendToThreadFork(
+          {
+            threadManagement,
+            cachePreservingFork,
+            pinStore,
+            forkSendLocks,
+            serviceScope,
+            requestKey,
+            stablePart,
+            stableCommandId,
+            stableOperationMessageId,
+            isThreadManagementError,
+            threadManagementFailure,
+          },
+          scope,
+          input,
+          parent,
+          target,
+        );
+      }
+
+      yield* assertSendableThread(target.thread, parent?.thread.id, agentCityStore, {
+        allowPostboxBase: true,
+      });
+
+      const isEscalationForkOf = (mailbox: {
+        readonly baseThreadId: ThreadId;
+        readonly ownerThreadId: ThreadId;
+      }) =>
+        parent !== undefined &&
+        isPostboxEscalationThreadId(parent.thread.id) &&
+        (parent.thread.lineage.parentThreadId === mailbox.baseThreadId ||
+          parent.thread.lineage.parentThreadId === mailbox.ownerThreadId ||
+          (parent.thread.forkedFrom?.type === "run" &&
+            parent.thread.forkedFrom.threadId === mailbox.ownerThreadId));
+
+      const isTriageForkOf = (baseThreadId: ThreadId) =>
+        parent !== undefined &&
+        parent.thread.id.toLowerCase().startsWith("postbox-triage:") &&
+        parent.thread.lineage.parentThreadId === baseThreadId;
+
+      const resolvePostboxSender = () => {
+        if (parent !== undefined) {
+          return { fromThreadId: parent.thread.id, externalSource: null as string | null };
+        }
+        if (scope.client?.senderThread !== undefined) {
+          return {
+            fromThreadId: null as ThreadId | null,
+            externalSource:
+              scope.client.senderThread.title ??
+              scope.client.label ??
+              scope.client.senderThread.threadId,
+          };
+        }
+        if (scope.client !== undefined) {
+          return {
+            fromThreadId: null as ThreadId | null,
+            externalSource: scope.client.label || "external-mcp-client",
+          };
+        }
+        return { fromThreadId: null as ThreadId | null, externalSource: "external-tool" };
+      };
+
+      const mapPostboxError = (error: {
+        readonly code?: string | undefined;
+        readonly message: string;
+      }) => {
+        if (
+          input.clientRequestId !== undefined &&
+          error.code === "invalid_request" &&
+          error.message.includes("clientRequestId")
+        ) {
+          return failure(
+            "invalid_request",
+            `clientRequestId ${input.clientRequestId} was already used for a different message, so this message was not sent. Use a new clientRequestId.`,
+          );
+        }
+        return failure(
+          error.code === "not_found"
+            ? "thread_not_found"
+            : error.code === "invalid_request"
+              ? "invalid_request"
+              : "orchestration_error",
+          error.message,
+        );
+      };
+
+      const targetIdLower = target.thread.id.toLowerCase();
+      const mailboxByBase =
+        agentCityStore !== undefined
+          ? yield* agentCityStore
+              .getMailboxByBaseThreadId(target.thread.id)
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
+
+      if (mailboxByBase !== null || targetIdLower.startsWith("postbox-base:")) {
+        if (target.thread.archivedAt !== null) {
+          return yield* failure(
+            "thread_not_sendable",
+            `Thread ${input.threadId} is archived and cannot receive messages.`,
+          );
+        }
+        if (mailboxByBase === null || agentCityService === undefined) {
+          yield* assertNotPostboxBaseThread(target.thread, agentCityStore);
+          return yield* failure(
+            "thread_not_sendable",
+            `Thread "${target.thread.id}" is a postbox base thread and does not accept direct raw messages. Send to the owning thread with normal \`t3_thread_send\` instead.`,
+          );
+        }
+        const key = yield* requestKey(input.clientRequestId);
+        const messageId = stableOperationMessageId({
+          scope,
+          requestKey: key,
+          operation: "thread-send",
+        });
+
+        // Owner (or its escalation fork) targeting its own postbox-base updates instructions.
+        if (
+          parent?.thread.id === mailboxByBase.ownerThreadId ||
+          isEscalationForkOf(mailboxByBase)
+        ) {
+          yield* agentCityService
+            .enqueueMailboxInstruction(
+              {
+                ownerThreadId: mailboxByBase.ownerThreadId,
+                postboxId: mailboxByBase.postboxId,
+                instructions: input.message,
+                ...(input.clientRequestId === undefined ? {} : { requestId: messageId }),
+              },
+              { environmentId: scope.environmentId },
+            )
+            .pipe(Effect.mapError(mapPostboxError));
+
+          return {
+            threadId: input.threadId,
+            link: threadLinkFor(scope, input.threadId, target.thread.title),
+            messageId,
+            runId: null,
+            status: "queued",
+            delivery: "queued",
+          } satisfies OrchestratorMcpThreadSendResult;
+        }
+
+        // Any other caller targeting postbox-base routes asynchronously into owner's Postbox.
+        if (!mailboxByBase.enabled) {
+          return yield* failure(
+            "thread_not_sendable",
+            `Thread "${target.thread.id}" is a postbox base thread whose postbox is disabled. Send directly to owner thread ${mailboxByBase.ownerThreadId} with \`t3_thread_send\` instead.`,
+          );
+        }
+        const ownerShell = yield* threadManagement
+          .getThreadShell(mailboxByBase.ownerThreadId)
+          .pipe(Effect.mapError(threadManagementFailure));
+        if (ownerShell === null || ownerShell.deletedAt !== null) {
+          return yield* threadNotFound(
+            threadManagement,
+            scope,
+            mailboxByBase.ownerThreadId,
+            `Owner thread ${mailboxByBase.ownerThreadId} was not found.`,
+          );
+        }
+        yield* assertTargetWithinLimits(limits, ownerShell, scope.client);
+        if (ownerShell.archivedAt !== null) {
+          return yield* failure(
+            "thread_not_sendable",
+            `Thread ${mailboxByBase.ownerThreadId} is archived and cannot receive messages.`,
+          );
+        }
+
+        const queued = yield* agentCityService
+          .enqueueMailboxMessage(
+            {
+              messageId: MailboxMessageId.make(messageId),
+              toThreadId: mailboxByBase.ownerThreadId,
+              postboxId: mailboxByBase.postboxId,
+              ...resolvePostboxSender(),
+              body: input.message,
+              attemptedSteer: mode === "steer",
+            },
+            { environmentId: scope.environmentId },
+          )
+          .pipe(Effect.mapError(mapPostboxError));
+
+        return {
+          threadId: input.threadId,
+          link: threadLinkFor(scope, input.threadId, target.thread.title),
+          messageId: MessageId.make(queued.messageId),
+          runId: null,
+          status: "queued",
+          delivery: "queued",
+        } satisfies OrchestratorMcpThreadSendResult;
+      }
+
+      const mailboxByOwner =
+        agentCityStore !== undefined && agentCityService !== undefined
+          ? yield* agentCityStore
+              .getMailboxByOwnerThreadId(target.thread.id)
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
+
+      if (
+        mailboxByOwner !== null &&
+        mailboxByOwner.enabled &&
+        agentCityService !== undefined &&
+        parent?.thread.id !== mailboxByOwner.ownerThreadId &&
+        parent?.thread.id !== mailboxByOwner.baseThreadId &&
+        !isTriageForkOf(mailboxByOwner.baseThreadId) &&
+        !isEscalationForkOf(mailboxByOwner)
+      ) {
+        if (target.thread.archivedAt !== null) {
+          return yield* failure(
+            "thread_not_sendable",
+            `Thread ${input.threadId} is archived and cannot receive messages.`,
+          );
+        }
+        const key = yield* requestKey(input.clientRequestId);
+        const messageId = stableOperationMessageId({
+          scope,
+          requestKey: key,
+          operation: "thread-send",
+        });
+        const queued = yield* agentCityService
+          .enqueueMailboxMessage(
+            {
+              messageId: MailboxMessageId.make(messageId),
+              toThreadId: target.thread.id,
+              postboxId: mailboxByOwner.postboxId,
+              ...resolvePostboxSender(),
+              body: input.message,
+              attemptedSteer: mode === "steer",
+            },
+            { environmentId: scope.environmentId },
+          )
+          .pipe(Effect.mapError(mapPostboxError));
+
+        return {
+          threadId: input.threadId,
+          link: threadLinkFor(scope, input.threadId, target.thread.title),
+          messageId: MessageId.make(queued.messageId),
+          runId: null,
+          status: "queued",
+          delivery: "queued",
+        } satisfies OrchestratorMcpThreadSendResult;
+      }
+
       const key = yield* requestKey(input.clientRequestId);
       const messageId = stableOperationMessageId({
         scope,

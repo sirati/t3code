@@ -159,6 +159,8 @@ export interface ThreadLaunchInput {
   readonly spawnedBy?: OrchestrationV2ThreadSpawner;
   /** The workflow run this thread is an agent step of. */
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
+  /** Attach this thread as a server-managed subagent under a parent thread. */
+  readonly subagentParent?: { readonly parentThreadId: ThreadId; readonly rootThreadId: ThreadId };
   /** Spawning thread whose workspace affinity this top-level thread inherits. */
   readonly callerThreadId?: ThreadId | undefined;
   /** Explicit user workspace ownership recorded immediately after thread commit (`null` uses default concrete workspace). */
@@ -1785,6 +1787,9 @@ const make = Effect.gen(function* () {
               ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),
               ...(input.spawnedBy === undefined ? {} : { spawnedBy: input.spawnedBy }),
               ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
+              ...(input.subagentParent === undefined
+                ? {}
+                : { subagentParent: input.subagentParent }),
               createdBy: input.createdBy,
               creationSource: input.creationSource,
               ...(initialMessage === undefined
@@ -1821,6 +1826,7 @@ const make = Effect.gen(function* () {
       if (
         workspaceProfiles !== undefined &&
         input.skipWorkspaceAffinity !== true &&
+        input.subagentParent === undefined &&
         input.workflowRun === undefined &&
         input.delegatedFrom === undefined
       ) {

@@ -1,9 +1,10 @@
-import { type AuthSessionId, IsoDateTime } from "@t3tools/contracts/baseSchemas";
+import { type AuthSessionId, IsoDateTime, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
+import { isImplicitJobForkThreadId } from "@t3tools/contracts/orchestratorMcp";
 import type {
   ServerSettings as ContractServerSettings,
   ServerSettingsPatch,
@@ -26,6 +27,8 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
+import type * as AgentCityService from "../agentCity/AgentCityService.ts";
+import * as PostboxVanillaProjection from "../agentCity/PostboxVanillaProjection.ts";
 import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import {
   shellStreamItemFromThreadShell,
@@ -53,6 +56,17 @@ export function resolveSessionWorkspaceProfileId(
   return serverAuthOption.value
     .getSessionWorkspaceProfileId(sessionId)
     .pipe(Effect.orElseSucceed(() => null));
+}
+
+export function loadPostboxBaseThreadsMap(
+  agentCityOption: Option.Option<AgentCityService.AgentCityServiceShape>,
+  enabled: boolean,
+): Effect.Effect<ReadonlyMap<ThreadId, ThreadId>> {
+  return enabled && Option.isSome(agentCityOption)
+    ? agentCityOption.value
+        .listPostboxBaseThreadMap()
+        .pipe(Effect.orElseSucceed(() => new Map<ThreadId, ThreadId>()))
+    : Effect.succeed(new Map<ThreadId, ThreadId>());
 }
 
 function nextWorkspaceSettingsTimestamp(current: string, now: IsoDateTime): IsoDateTime {
@@ -182,9 +196,13 @@ export const projectShellThreadsForVanilla = Effect.fn(
   readonly workspaceProfilesOption: Option.Option<
     WorkspaceProfileService.WorkspaceProfileService["Service"]
   >;
+  readonly agentCityOption: Option.Option<AgentCityService.AgentCityServiceShape>;
   readonly projectWorkspaceVanilla: boolean;
   readonly filterActiveWorkspaceOnly?: boolean;
+  readonly projectPostboxVanilla: boolean;
   readonly sessionWorkspaceId: T3WorkspaceProfileId | null;
+  readonly subagentOwnerThreadIds?: ReadonlySet<ThreadId>;
+  readonly requestedFamilyThreadId?: ThreadId;
 }) {
   const workspaceProjected =
     input.projectWorkspaceVanilla && Option.isSome(input.workspaceProfilesOption)
@@ -193,11 +211,26 @@ export const projectShellThreadsForVanilla = Effect.fn(
           input.sessionWorkspaceId,
         )
       : input.shells;
-  return input.projectWorkspaceVanilla &&
+  const activeFiltered =
+    input.projectWorkspaceVanilla &&
     Option.isSome(input.workspaceProfilesOption) &&
     input.filterActiveWorkspaceOnly === true
-    ? workspaceProjected.filter((thread) => thread.archivedAt === null)
-    : workspaceProjected;
+      ? workspaceProjected.filter((thread) => thread.archivedAt === null)
+      : workspaceProjected;
+  if (!input.projectPostboxVanilla) {
+    return activeFiltered;
+  }
+  const baseThreads = yield* loadPostboxBaseThreadsMap(input.agentCityOption, true);
+  return PostboxVanillaProjection.projectShellsForVanillaPostbox({
+    shells: activeFiltered,
+    baseThreads,
+    ...(input.subagentOwnerThreadIds === undefined
+      ? {}
+      : { subagentOwnerThreadIds: input.subagentOwnerThreadIds }),
+    ...(input.requestedFamilyThreadId === undefined
+      ? {}
+      : { requestedFamilyThreadId: input.requestedFamilyThreadId }),
+  });
 });
 
 // Runs per coalesced live shell event inside subscribeOrchestrationV2Shell's span.
@@ -209,6 +242,10 @@ export const projectLiveShellItemForVanilla = Effect.fnUntraced(function* (input
     WorkspaceProfileService.WorkspaceProfileService["Service"]
   >;
   readonly sessionWorkspaceId: T3WorkspaceProfileId | null;
+  readonly projectPostboxVanilla: boolean;
+  readonly postboxBaseThreads: ReadonlyMap<ThreadId, ThreadId> | undefined;
+  readonly subagentThreadIds: ReadonlySet<string>;
+  readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
 }): Effect.fn.Return<ShellLiveItem | null> {
   const workspaceProjected =
     input.projectVanilla && input.shell !== null && Option.isSome(input.workspaceProfilesOption)
@@ -216,6 +253,29 @@ export const projectLiveShellItemForVanilla = Effect.fnUntraced(function* (input
           .projectShellForVanilla(input.shell, input.sessionWorkspaceId)
           .pipe(Effect.orElseSucceed(() => input.shell))
       : input.shell;
+  if (input.projectPostboxVanilla && workspaceProjected !== null) {
+    const ownerId =
+      input.postboxBaseThreads?.get(workspaceProjected.id) ??
+      workspaceProjected.lineage.parentThreadId;
+    const ownerIsSubagent =
+      ownerId !== null &&
+      (input.subagentThreadIds.has(ownerId) ||
+        (PostboxVanillaProjection.isPostboxBaseThreadId(
+          workspaceProjected.id,
+          input.postboxBaseThreads,
+        ) &&
+          (yield* input.threadManagement.getThreadShell(ownerId).pipe(
+            Effect.map((s) => s?.lineage.relationshipToParent === "subagent"),
+            Effect.orElseSucceed(() => false),
+          ))));
+    const postboxProjected = PostboxVanillaProjection.projectSingleShellForVanillaPostbox({
+      shell: workspaceProjected,
+      baseThreads: input.postboxBaseThreads,
+      ownerIsSubagent,
+    });
+    if (!postboxProjected.visible) return null;
+    return shellStreamItemFromThreadShell({ stored: input.stored, shell: postboxProjected.shell });
+  }
   return shellStreamItemFromThreadShell({ stored: input.stored, shell: workspaceProjected });
 });
 
@@ -363,9 +423,11 @@ export const projectArchivedShellsForVanilla = Effect.fn(
 )(function* (input: {
   readonly archivedThreads: ReadonlyArray<OrchestrationV2ThreadShell>;
   readonly isVanillaClient: boolean;
+  readonly postboxUi: boolean;
   readonly workspaceProfilesOption: Option.Option<
     WorkspaceProfileService.WorkspaceProfileService["Service"]
   >;
+  readonly agentCityOption: Option.Option<AgentCityService.AgentCityServiceShape>;
   readonly serverAuth: EnvironmentAuth.EnvironmentAuth["Service"];
   readonly currentSessionId: AuthSessionId;
   readonly threadManagement: ThreadManagementService.ThreadManagementService["Service"];
@@ -395,6 +457,17 @@ export const projectArchivedShellsForVanilla = Effect.fn(
       combined,
       sessionWorkspaceId,
     )).filter((thread) => thread.archivedAt !== null);
+  }
+  archivedThreads = archivedThreads.filter(
+    (thread) =>
+      thread.lineage.relationshipToParent !== "subagent" && !isImplicitJobForkThreadId(thread.id),
+  );
+  if (!input.postboxUi) {
+    const postboxBaseToOwner = yield* loadPostboxBaseThreadsMap(input.agentCityOption, true);
+    archivedThreads = PostboxVanillaProjection.projectShellsForVanillaPostbox({
+      shells: archivedThreads,
+      baseThreads: postboxBaseToOwner,
+    });
   }
   return archivedThreads;
 });

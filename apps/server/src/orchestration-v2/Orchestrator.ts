@@ -1,5 +1,6 @@
 import { graphemeSegmenter } from "@t3tools/shared/graphemes";
 
+import { isForkLoopThreadId, isForkSendThreadId } from "@t3tools/contracts/orchestratorMcp";
 import {
   type GuestShareId,
   type ProjectId,
@@ -5518,12 +5519,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { launchedFrom: command.launchedFrom }),
       ...(command.spawnedBy === undefined ? {} : { spawnedBy: command.spawnedBy }),
       ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
-      lineage: {
-        parentThreadId: null,
-        relationshipToParent: null,
-        rootThreadId: command.threadId,
-        ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
-      },
+      lineage:
+        command.subagentParent !== undefined
+          ? {
+              parentThreadId: command.subagentParent.parentThreadId,
+              relationshipToParent: "subagent",
+              rootThreadId: command.subagentParent.rootThreadId,
+              ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
+            }
+          : {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: command.threadId,
+              ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
+            },
       forkedFrom: null,
       createdAt: now,
       updatedAt: now,
@@ -11815,8 +11824,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
     // The framing note goes in even when the parent has no activity after the fork point.
+    // Fork-loop and fork-send forks supply their own prompts and skip side-chat Q&A framing.
     const sideChatContextHandoff =
-      !sideChatFork || pendingForkTransfer === undefined || sourceProjection === null
+      !sideChatFork ||
+      pendingForkTransfer === undefined ||
+      sourceProjection === null ||
+      isForkLoopThreadId(command.threadId) ||
+      isForkSendThreadId(command.threadId)
         ? null
         : yield* contextHandoffService
             .prepareSideChatContext({

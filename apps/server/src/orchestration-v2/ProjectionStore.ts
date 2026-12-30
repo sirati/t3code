@@ -18,6 +18,7 @@ import {
   ProjectId,
 } from "@t3tools/contracts/baseSchemas";
 import { type GuestShareListResult, pendingGuestMessageCount } from "@t3tools/contracts/guestShare";
+import { isImplicitJobForkThreadId } from "@t3tools/contracts/orchestratorMcp";
 import {
   isIntermediateCheckpointBaseline,
   isOrchestrationV2WorkActive,
@@ -13869,7 +13870,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               location === "active"
                 ? sql` AND t.archived_at IS NULL`
                 : location === "archive"
-                  ? sql` AND t.archived_at IS NOT NULL`
+                  ? sql` AND t.archived_at IS NOT NULL${
+                      threadId === undefined && threadIds === undefined && familyOf === undefined
+                        ? sql` AND ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'`
+                        : sql``
+                    }`
                   : sql``
             }${
               unsettledOnly
@@ -14775,11 +14780,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const worktreePath = options?.worktreePath;
       const worktreeKey =
         worktreePath === undefined ? undefined : normalizeProjectPathForComparison(worktreePath);
+      const excludeHiddenArchivedSubthreads =
+        options?.location === "archive" &&
+        options.threadIds === undefined &&
+        options.familyOf === undefined;
       const targetThreadRows = (yield* selectShellThreadRows(undefined, options)).filter(
         (row) =>
-          worktreePath === undefined ||
-          (row.worktree_path !== null &&
-            normalizeProjectPathForComparison(row.worktree_path) === worktreeKey),
+          (!excludeHiddenArchivedSubthreads || !isImplicitJobForkThreadId(row.thread_id)) &&
+          (worktreePath === undefined ||
+            (row.worktree_path !== null &&
+              normalizeProjectPathForComparison(row.worktree_path) === worktreeKey)),
       );
       const rows = yield* readShellRows(targetThreadRows);
       const sequenceRows = yield* sql<{ readonly snapshot_sequence: number | null }>`
@@ -15326,6 +15336,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       const filters = sql`
           AND ${indexedField("$.lineage.sideChat")} IS NOT 1
           AND ${indexedField("$.lineage.workflowStep")} IS NOT 1
+          AND LOWER(t.thread_id) NOT LIKE 'fork-send:%'
+          AND LOWER(t.thread_id) NOT LIKE 'agent-city:fork-loop:%'
+          AND LOWER(t.thread_id) NOT LIKE 'postbox-triage:%'
+          AND LOWER(t.thread_id) NOT LIKE 'postbox-escalation:%'
+          AND LOWER(t.thread_id) NOT LIKE 't3-reminder-fork:%'
+          AND LOWER(t.thread_id) NOT LIKE 't3-verifier:%'
           ${
             excludeLocalSubagents
               ? sql`AND ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'`

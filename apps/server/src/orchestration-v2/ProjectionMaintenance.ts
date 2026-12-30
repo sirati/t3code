@@ -14,7 +14,7 @@ import {
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { expiredOutputMark, makeStepRetention, shownThreads } from "./StepRetention.ts";
+import { expiredOutputMark, shownThreads } from "./StepRetention.ts";
 
 export class ProjectionMaintenanceError extends Schema.TaggedError<ProjectionMaintenanceError>()(
   "ProjectionMaintenanceError",
@@ -916,24 +916,15 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       ),
     );
 
-    const steps = makeStepRetention(sql);
-    const pruneSteps = Effect.fn("ProjectionMaintenance.pruneSteps")(
-      function* ({
-        betweenPages = Effect.void,
-      }: {
-        readonly betweenPages?: Effect.Effect<void>;
-      } = {}) {
-        const now = yield* DateTime.now;
-        return {
-          deletedStepCount: yield* steps.deleteIdleSteps(now, betweenPages),
-          expiredOutputCount: yield* steps.expireCompactedOutput(now, betweenPages),
-          deletedNodeCount: yield* steps.deleteStepNodes(betweenPages),
-        };
-      },
-      Effect.mapError(
-        (cause) => new ProjectionMaintenanceError({ operation: "prune steps", cause }),
-      ),
-    );
+    // FORK POLICY: Permanently disabled; never delete old tool calls, reasoning, or subagent steps.
+    // ON EVERY UPSTREAM MERGE: recheck if upstream promoted deleteOldToolCalls/StepRetention to default,
+    // renamed or bypassed the flag, or added another pruning path, and undo it.
+    const pruneSteps: ProjectionMaintenanceV2Shape["pruneSteps"] = () =>
+      Effect.succeed({
+        deletedStepCount: 0,
+        expiredOutputCount: 0,
+        deletedNodeCount: 0,
+      });
 
     return ProjectionMaintenanceV2.of({ pruneEventStore, purgeDeletedThread, pruneSteps });
   }),

@@ -159,6 +159,12 @@ function migrateProviderDisplayNames(settings: ServerSettings): ServerSettings {
   return { ...settings, providerInstances, providerDisplayNamesMigrated: true };
 }
 
+// FORK POLICY: Force deleteOldToolCalls off across disk load, patches, tests, and managed policies.
+// ON EVERY UPSTREAM MERGE: recheck if upstream promoted deleteOldToolCalls to default, renamed it,
+// or added another setting or env var controlling StepRetention, and undo it.
+const forceDisableDeleteOldToolCalls = (settings: ServerSettings): ServerSettings =>
+  settings.deleteOldToolCalls ? { ...settings, deleteOldToolCalls: false } : settings;
+
 const normalizeServerSettings = (
   settings: ServerSettings,
 ): Effect.Effect<ServerSettings, ServerSettingsError> =>
@@ -167,6 +173,7 @@ const normalizeServerSettings = (
     Effect.map(normalizeProviderInstances),
     Effect.map((next) => withIdleCompaction(next, globalIdleCompaction(next))),
     Effect.map((next) => ({ ...next, ...deriveLegacyProjectOverrides(next) })),
+    Effect.map(forceDisableDeleteOldToolCalls),
     Effect.mapError(
       (cause) =>
         new ServerSettingsError({
@@ -582,7 +589,7 @@ export const readServerSettingsFromDisk = Effect.gen(function* () {
       ),
     ),
   );
-  return managed.applyLocks(settings);
+  return forceDisableDeleteOldToolCalls(managed.applyLocks(settings));
 }).pipe(Effect.withSpan("ServerSettings.readServerSettingsFromDisk"));
 
 type ServerSettingsFileReport =
@@ -885,8 +892,9 @@ function decodeSettingsFile(
     : Exit.isFailure(legacy)
       ? legacy.cause
       : undefined;
-  const settings: ServerSettings =
-    Exit.isSuccess(decoded) && failure === undefined ? decoded.value : unreadableSettings(managed);
+  const settings: ServerSettings = forceDisableDeleteOldToolCalls(
+    Exit.isSuccess(decoded) && failure === undefined ? decoded.value : unreadableSettings(managed),
+  );
   return {
     settings,
     legacy: Exit.isSuccess(legacy) ? legacy.value : undefined,
@@ -1190,9 +1198,11 @@ const make = Effect.gen(function* () {
   } = yield* ManagedPolicy.ManagedPolicy;
   // Locks are laid over every settings value that leaves this service, never persisted.
   const toEffective = (settings: ServerSettings) =>
-    resolveTextGenerationProvider(
-      managedProviders.applyLimits(managed.applyLocks(settings)),
-      managedProviders.isDriverAllowed,
+    forceDisableDeleteOldToolCalls(
+      resolveTextGenerationProvider(
+        managedProviders.applyLimits(managed.applyLocks(settings)),
+        managedProviders.isDriverAllowed,
+      ),
     );
   const writeSemaphore = yield* Semaphore.make(1);
   const cacheKey = "settings" as const;
@@ -1322,7 +1332,7 @@ const make = Effect.gen(function* () {
   );
 
   const loadSettingsFromDisk = Effect.gen(function* () {
-    let settings = managed.defaults;
+    let settings = forceDisableDeleteOldToolCalls(managed.defaults);
     let legacyProviders: Readonly<Record<string, unknown>> | undefined;
     let legacySourceControl: Parameters<typeof migrateLegacySourceControlSettings>[1] = {};
     let parseFailure = Option.none<unknown>();

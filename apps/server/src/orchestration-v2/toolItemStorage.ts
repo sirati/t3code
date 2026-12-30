@@ -1,21 +1,10 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
-import { limitCommandOutput } from "@t3tools/provider-core/server/handoffBudget";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
-import {
-  commandIndicatesFailure,
-  compactDynamicToolOutput,
-  readToolOutputImage,
-} from "@t3tools/shared/toolOutput";
+import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import * as Predicate from "effect/Predicate";
-
-type ToolItem = Extract<
-  OrchestrationV2TurnItem,
-  { readonly type: "command_execution" | "dynamic_tool" }
->;
 
 /** `compactDynamicToolOutput` parses results up to this size, so a shorter one must stay valid JSON. */
 const MAX_STORED_TEXT_LENGTH = 128 * 1024;
-const MAX_EXPIRED_INPUT_LENGTH = 4 * 1024;
 const REMOVED_MARKER_LENGTH = 64;
 const MAX_DEPTH = 32;
 
@@ -65,30 +54,4 @@ export function capToolItemForStorage(item: OrchestrationV2TurnItem): Orchestrat
     default:
       return item;
   }
-}
-
-/** What a tool call keeps once its thread compacted past it: the call, and how the call ended. */
-export function expireToolItemOutput(item: ToolItem): ToolItem {
-  if (item.type === "command_execution") {
-    const limited = limitCommandOutput(item);
-    return {
-      ...item,
-      ...(limited.type === "command_execution" && limited.output !== undefined
-        ? { output: limited.output }
-        : {}),
-      input: keepEnds(item.input, MAX_EXPIRED_INPUT_LENGTH),
-      ...(item.exitCode === undefined && commandIndicatesFailure(item)
-        ? { outputIndicatesFailure: true }
-        : {}),
-    };
-  }
-  const { output: _output, ...call } = item;
-  // Timeline summaries and links read this form.
-  const output = compactDynamicToolOutput(item.output, item.toolName);
-  return {
-    ...call,
-    input: capStrings(item.input, MAX_EXPIRED_INPUT_LENGTH),
-    ...(output === undefined ? {} : { output }),
-    outputExpired: true,
-  };
 }

@@ -276,6 +276,8 @@ export interface LiveAntigravitySessionInfo {
 
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
+  /** True while `AsyncInboxService` is active on this server. */
+  readonly isAsyncInboxActive?: Effect.Effect<boolean>;
   /** Snapshot of live Antigravity sessions and whether each currently reports pending background work. */
   readonly listLiveAntigravitySessions?: Effect.Effect<ReadonlyArray<LiveAntigravitySessionInfo>>;
   readonly open: (input: {
@@ -3792,6 +3794,7 @@ export const layerWithOptions = (
 
       return ProviderSessionManagerV2.of({
         shutdown,
+        isAsyncInboxActive: mcpSessions.isAsyncInboxActive,
         listLiveAntigravitySessions: Effect.gen(function* () {
           const current = yield* Ref.get(sessions);
           const live: Array<LiveAntigravitySessionInfo> = [];

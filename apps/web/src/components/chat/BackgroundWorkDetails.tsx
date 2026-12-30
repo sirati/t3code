@@ -9,6 +9,7 @@ import {
   type ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
+import { isPassiveBackgroundTask } from "@t3tools/shared/asyncInboxListener";
 import {
   backgroundWorkHoldsCompletion,
   isPullRequestWatchTask,
@@ -68,7 +69,7 @@ function buildBackgroundSections(
     }
   };
   return tasks
-    .filter((task) => !isPullRequestWatchTask(task))
+    .filter((task) => !isPullRequestWatchTask(task) && !isPassiveBackgroundTask(task))
     .map((task) => {
       const itemKey = task.nativeItemId ?? task.taskId;
       const item = turnItems.findLast((candidate) =>

@@ -113,13 +113,13 @@ import {
   CliproxyAccountPinStore,
   makeCliproxyAccountPinStore,
 } from "../../provider/antigravityAuthSupport.ts";
-import * as ServerSettings from "../../serverSettings.ts";
 import {
   CLIPROXY_PARENT_SESSION_ID_HEADER,
   CLIPROXY_PREFERRED_ACCOUNT_HEADER,
   CLIPROXY_PROVIDER_HEADER,
 } from "../../usage/cliproxyAccountAffinity.ts";
 import * as CliproxyLocalModels from "../../usage/CliproxyLocalModels.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import { CliproxySessionAffinityLookup } from "../../usage/cliproxyApi.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
 import { encodeClaudeProjectDirectoryName } from "../../provider/Drivers/ClaudeSessionFiles.ts";
@@ -11641,125 +11641,6 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
       }).pipe(Effect.provide(layerAdapterTest)),
     );
   });
-  describe("workspace migration", () => {
-    it.effect(
-      "migrates transcript and sidecar files from fromCwd to toCwd and resumes the exact native session",
-      () =>
-        Effect.gen(function* () {
-          const fileSystem = yield* FileSystem.FileSystem;
-          const path = yield* Path.Path;
-          const random = yield* SecureRandom.SecureRandom;
-          const idAllocator = yield* IdAllocator.IdAllocatorV2;
-          const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-ws-move-" });
-          const configDir = path.join(root, "claude-home");
-          const fromCwd = path.join(root, "repo-a");
-          const toCwd = path.join(root, "repo-b");
-          const attachmentsDir = path.join(root, "attachments");
-          yield* fileSystem.makeDirectory(fromCwd, { recursive: true });
-          yield* fileSystem.makeDirectory(toCwd, { recursive: true });
-          yield* fileSystem.makeDirectory(attachmentsDir, { recursive: true });
-
-          const realFrom = yield* fileSystem.realPath(fromCwd);
-          const realTo = yield* fileSystem.realPath(toCwd);
-          const fromProjectDir = path.join(
-            configDir,
-            "projects",
-            encodeClaudeProjectDirectoryName(realFrom),
-          );
-          const toProjectDir = path.join(
-            configDir,
-            "projects",
-            encodeClaudeProjectDirectoryName(realTo),
-          );
-          const transcript = `{"type":"user","message":{"role":"user","content":"keep cache"},"sessionId":"${NATIVE_SESSION}"}\n`;
-          const sidecarPath = path.join(fromProjectDir, NATIVE_SESSION, "subagents", "child.jsonl");
-          yield* fileSystem.makeDirectory(path.dirname(sidecarPath), { recursive: true });
-          yield* fileSystem.writeFileString(
-            path.join(fromProjectDir, `${NATIVE_SESSION}.jsonl`),
-            transcript,
-          );
-          yield* fileSystem.writeFileString(sidecarPath, `{"subagent":true}\n`);
-
-          const fake = yield* makeFakeClaudeQueryRunner({
-            sessionId: NATIVE_SESSION,
-            manual: true,
-          });
-          const adapter = yield* ClaudeAdapter.makeClaudeAdapter({
-            instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
-            settings: DEFAULT_CLAUDE_SETTINGS,
-            environment: { CLAUDE_CONFIG_DIR: configDir },
-            attachmentsDir,
-            fileSystem,
-            path,
-            random,
-            idAllocator,
-            queryRunner: fake.runner,
-            resolveSettings: NOOP_RESOLVE_SETTINGS,
-          });
-
-          yield* adapter.migrateSessionWorkspace!({
-            nativeThreadId: NATIVE_SESSION,
-            fromCwd,
-            toCwd,
-          });
-
-          assert.isFalse(
-            yield* fileSystem.exists(path.join(fromProjectDir, `${NATIVE_SESSION}.jsonl`)),
-          );
-          assert.equal(
-            yield* fileSystem.readFileString(path.join(toProjectDir, `${NATIVE_SESSION}.jsonl`)),
-            transcript,
-          );
-          assert.equal(
-            yield* fileSystem.readFileString(
-              path.join(toProjectDir, NATIVE_SESSION, "subagents", "child.jsonl"),
-            ),
-            `{"subagent":true}\n`,
-          );
-
-          const toPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
-            ...CLAUDE_TEST_RUNTIME_POLICY,
-            cwd: toCwd,
-          });
-          const threadId = ThreadId.make("thread-claude-migrated");
-          const harness = yield* AdapterHarness.open(adapter, {
-            threadId,
-            providerSessionId: ProviderSessionId.make("provider-session-claude-migrated"),
-            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-            runtimePolicy: toPolicy,
-          });
-          const now = yield* DateTime.now;
-          const resumed = yield* harness.session.resumeThread({
-            threadId,
-            providerThread: {
-              id: ProviderThreadId.make("provider-thread-claude-migrated"),
-              driver: ProviderDriverKind.make("claudeAgent"),
-              providerInstanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
-              providerSessionId: ProviderSessionId.make("provider-session-claude-old"),
-              appThreadId: threadId,
-              ownerNodeId: null,
-              nativeThreadRef: {
-                driver: ProviderDriverKind.make("claudeAgent"),
-                nativeId: NATIVE_SESSION,
-                strength: "strong",
-              },
-              nativeConversationHeadRef: null,
-              status: "idle",
-              firstRunOrdinal: 1,
-              lastRunOrdinal: 1,
-              handoffIds: [],
-              forkedFrom: null,
-              createdAt: now,
-              updatedAt: now,
-            },
-            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-            runtimePolicy: toPolicy,
-          });
-          assert.equal(resumed.nativeThreadRef?.nativeId, NATIVE_SESSION);
-          assert.equal(harness.session.providerSession.cwd, toCwd);
-        }).pipe(Effect.provide(layerAdapterTest)),
-    );
-  });
 
   describe("session-keeper idle reattach background waits", () => {
     it.effect(
@@ -12178,132 +12059,194 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
     );
 
     it.effect(
-      "inherits parent serving account automatically on unpinned proxy forks and skips direct Anthropic forks",
+      "excludes passive async inbox listener background shells from pendingBackgroundTasks and awaited state",
       () =>
         Effect.gen(function* () {
-          const pinStore = makeCliproxyAccountPinStore();
-          const threadId = ThreadId.make("thread-claude-unpinned-parent");
-          const forkThreadId = ThreadId.make("thread-claude-unpinned-fork");
-          const seenForkEnvs: Array<string | undefined> = [];
-          const affinityCalls: Array<{
-            readonly sessionId: string;
-            readonly provider: string;
-            readonly endpointUrl?: string | undefined;
-          }> = [];
-          const affinityLayer = Layer.mergeAll(
-            Layer.succeed(CliproxyAccountPinStore, pinStore),
-            Layer.succeed(CliproxySessionAffinityLookup, {
-              lookupSessionAffinity: (input) => {
-                affinityCalls.push(input);
-                return Effect.succeed(
-                  input.sessionId === NATIVE_SESSION ? "auth-claude-inherited-9" : undefined,
-                );
+          const listenerCommand =
+            "curl -sS --no-buffer 'http://127.0.0.1:4321/api/internal/async-inbox/wait?threadId=thread%3Aclaude-passive&inbox_listener_id=inbx_claude01&token=secret-tok'";
+          const h = yield* makeClaudeHarness({
+            threadId: ThreadId.make("thread-claude-passive-inbox"),
+          });
+
+          yield* h.startTurn("do work while listening passively");
+          yield* h.claude.emitAll([
+            F.init(),
+            F.assistantToolUse({
+              id: "toolu_passive_inbox",
+              name: "Bash",
+              input: {
+                command: listenerCommand,
+                description: "Passive inbox listener",
+                run_in_background: true,
               },
             }),
+            F.taskStarted({
+              taskId: "passive-inbox-task",
+              toolUseId: "toolu_passive_inbox",
+              description: "Passive inbox listener",
+              isBackgrounded: true,
+              taskType: "local_bash",
+            }),
+            // Even when background_tasks_changed omits the raw command and only lists the generic description,
+            // the remembered passive task/tool id keeps it excluded from pendingBackgroundTasks.
+            F.bgTasksChanged([
+              {
+                task_id: "passive-inbox-task",
+                task_type: "local_bash",
+                description: "Passive inbox listener",
+              },
+            ]),
+            F.assistantText("Completed task cleanly."),
+            F.result({ result: "Completed task cleanly." }),
+          ]);
+
+          const terminal = yield* h.awaitTerminal(1);
+          assert.equal(terminal.status, "completed");
+          assert.deepEqual(h.publishedRoster(), []);
+
+          // Even if the agent mistakenly tries to await the passive listener via t3_background_wait, it is ignored.
+          const waitResult = yield* h.runtime.awaitBackgroundTasks!({
+            providerThread: h.providerThread,
+            taskIds: ["passive-inbox-task"],
+            awaited: true,
+          });
+          assert.deepEqual(waitResult.matched, []);
+          assert.deepEqual(h.publishedRoster(), []);
+
+          // When curl exits with {"status":"turn_ended"} after run completion, task_notification must not re-add it.
+          yield* h.claude.emitAndWait(
+            F.taskNotification({
+              taskId: "passive-inbox-task",
+              status: "completed",
+              summary: '{"status":"turn_ended"}',
+            }),
           );
-
-          // Notice: forkThreadId is NOT pre-pinned in pinStore (mirrors t3_thread_transfer fork after restart).
-          yield* Effect.scoped(
-            Effect.gen(function* () {
-              const h = yield* makeClaudeHarness({
-                threadId,
-                environment: {
-                  ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
-                  ANTHROPIC_CUSTOM_HEADERS: "X-Custom-Header: keep-me",
-                },
-                query: {
-                  onForkSession: (input) => {
-                    seenForkEnvs.push(input.environment?.ANTHROPIC_CUSTOM_HEADERS);
-                    return Effect.succeed({
-                      sessionId: "33333333-3333-4333-8333-333333333333",
-                    });
-                  },
-                },
-              });
-              yield* h.startTurn("hello parent");
-              yield* h.claude.emitAll([
-                F.init(),
-                F.assistantText("parent reply"),
-                F.result({ result: "parent reply" }),
-              ]);
-              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
-
-              const forkedProviderThread = yield* h.runtime.forkThread({
-                sourceProviderThread: h.providerThread,
-                targetThreadId: forkThreadId,
-              });
-              assert.equal(pinStore.getPinnedAccount(forkThreadId), "auth-claude-inherited-9");
-              assert.deepEqual(seenForkEnvs, [
-                [
-                  "X-Custom-Header: keep-me",
-                  `${CLIPROXY_PREFERRED_ACCOUNT_HEADER}: auth-claude-inherited-9`,
-                  `${CLIPROXY_PARENT_SESSION_ID_HEADER}: ${NATIVE_SESSION}`,
-                ].join("\n"),
-              ]);
-
-              yield* h.startTurn("fork turn 1", {
-                appThread: { id: forkThreadId },
-                providerThread: forkedProviderThread,
-              });
-              yield* h.claude.emitAll([
-                F.init(),
-                F.assistantText("fork reply"),
-                F.result({ result: "fork reply" }),
-              ]);
-              assert.equal((yield* h.awaitTerminal(2)).status, "completed");
-              assert.equal(
-                h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS,
-                [
-                  "X-Custom-Header: keep-me",
-                  `${CLIPROXY_PREFERRED_ACCOUNT_HEADER}: auth-claude-inherited-9`,
-                  `${CLIPROXY_PARENT_SESSION_ID_HEADER}: ${NATIVE_SESSION}`,
-                ].join("\n"),
-              );
-            }).pipe(Effect.provide(affinityLayer)),
-          );
-          assert.isAtLeast(affinityCalls.length, 1);
-
-          // Direct Anthropic fork never queries CLIProxy affinity or injects headers.
-          const callsBeforeDirect = affinityCalls.length;
-          const directParentId = ThreadId.make("thread-claude-direct-fork-parent");
-          const directForkId = ThreadId.make("thread-claude-direct-fork-child");
-          const directForkEnvs: Array<string | undefined> = [];
-          yield* Effect.scoped(
-            Effect.gen(function* () {
-              const h = yield* makeClaudeHarness({
-                threadId: directParentId,
-                environment: {
-                  ANTHROPIC_BASE_URL: "https://api.anthropic.com",
-                  ANTHROPIC_CUSTOM_HEADERS: "X-Custom-Header: direct-only",
-                },
-                query: {
-                  onForkSession: (input) => {
-                    directForkEnvs.push(input.environment?.ANTHROPIC_CUSTOM_HEADERS);
-                    return Effect.succeed({
-                      sessionId: "44444444-4444-4444-8444-444444444444",
-                    });
-                  },
-                },
-              });
-              yield* h.startTurn("direct parent");
-              yield* h.claude.emitAll([
-                F.init(),
-                F.assistantText("ok"),
-                F.result({ result: "ok" }),
-              ]);
-              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
-              yield* h.runtime.forkThread({
-                sourceProviderThread: h.providerThread,
-                targetThreadId: directForkId,
-              });
-              assert.isUndefined(pinStore.getPinnedAccount(directForkId));
-              assert.deepEqual(directForkEnvs, ["X-Custom-Header: direct-only"]);
-              assert.equal(affinityCalls.length, callsBeforeDirect);
-            }).pipe(Effect.provide(affinityLayer)),
-          );
+          assert.deepEqual(h.publishedRoster(), []);
         }).pipe(Effect.provide(layerAdapterTest)),
     );
+  });
 
+  describe("workspace migration", () => {
+    it.effect(
+      "migrates transcript and sidecar files from fromCwd to toCwd and resumes the exact native session",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const random = yield* SecureRandom.SecureRandom;
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-ws-move-" });
+          const configDir = path.join(root, "claude-home");
+          const fromCwd = path.join(root, "repo-a");
+          const toCwd = path.join(root, "repo-b");
+          const attachmentsDir = path.join(root, "attachments");
+          yield* fileSystem.makeDirectory(fromCwd, { recursive: true });
+          yield* fileSystem.makeDirectory(toCwd, { recursive: true });
+          yield* fileSystem.makeDirectory(attachmentsDir, { recursive: true });
+
+          const realFrom = yield* fileSystem.realPath(fromCwd);
+          const realTo = yield* fileSystem.realPath(toCwd);
+          const fromProjectDir = path.join(
+            configDir,
+            "projects",
+            encodeClaudeProjectDirectoryName(realFrom),
+          );
+          const toProjectDir = path.join(
+            configDir,
+            "projects",
+            encodeClaudeProjectDirectoryName(realTo),
+          );
+          const transcript = `{"type":"user","message":{"role":"user","content":"keep cache"},"sessionId":"${NATIVE_SESSION}"}\n`;
+          const sidecarPath = path.join(fromProjectDir, NATIVE_SESSION, "subagents", "child.jsonl");
+          yield* fileSystem.makeDirectory(path.dirname(sidecarPath), { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(fromProjectDir, `${NATIVE_SESSION}.jsonl`),
+            transcript,
+          );
+          yield* fileSystem.writeFileString(sidecarPath, `{"subagent":true}\n`);
+
+          const fake = yield* makeFakeClaudeQueryRunner({
+            sessionId: NATIVE_SESSION,
+            manual: true,
+          });
+          const adapter = yield* ClaudeAdapter.makeClaudeAdapter({
+            instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
+            settings: DEFAULT_CLAUDE_SETTINGS,
+            environment: { CLAUDE_CONFIG_DIR: configDir },
+            attachmentsDir,
+            fileSystem,
+            path,
+            random,
+            idAllocator,
+            queryRunner: fake.runner,
+            resolveSettings: NOOP_RESOLVE_SETTINGS,
+          });
+
+          yield* adapter.migrateSessionWorkspace!({
+            nativeThreadId: NATIVE_SESSION,
+            fromCwd,
+            toCwd,
+          });
+
+          assert.isFalse(
+            yield* fileSystem.exists(path.join(fromProjectDir, `${NATIVE_SESSION}.jsonl`)),
+          );
+          assert.equal(
+            yield* fileSystem.readFileString(path.join(toProjectDir, `${NATIVE_SESSION}.jsonl`)),
+            transcript,
+          );
+          assert.equal(
+            yield* fileSystem.readFileString(
+              path.join(toProjectDir, NATIVE_SESSION, "subagents", "child.jsonl"),
+            ),
+            `{"subagent":true}\n`,
+          );
+
+          const toPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+            ...CLAUDE_TEST_RUNTIME_POLICY,
+            cwd: toCwd,
+          });
+          const threadId = ThreadId.make("thread-claude-migrated");
+          const harness = yield* AdapterHarness.open(adapter, {
+            threadId,
+            providerSessionId: ProviderSessionId.make("provider-session-claude-migrated"),
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: toPolicy,
+          });
+          const now = yield* DateTime.now;
+          const resumed = yield* harness.session.resumeThread({
+            threadId,
+            providerThread: {
+              id: ProviderThreadId.make("provider-thread-claude-migrated"),
+              driver: ProviderDriverKind.make("claudeAgent"),
+              providerInstanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
+              providerSessionId: ProviderSessionId.make("provider-session-claude-old"),
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: {
+                driver: ProviderDriverKind.make("claudeAgent"),
+                nativeId: NATIVE_SESSION,
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: toPolicy,
+          });
+          assert.equal(resumed.nativeThreadRef?.nativeId, NATIVE_SESSION);
+          assert.equal(harness.session.providerSession.cwd, toCwd);
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
+  });
+
+  describe("CLIProxyAPI provider pin", () => {
     it("resolves X-CLIProxy-Provider: claude only for configured CLIProxyAPI native runs", () => {
       const configuredSources = {
         local: {
@@ -12465,6 +12408,133 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
               assert.equal((yield* h.awaitTerminal(1)).status, "completed");
               assert.equal(h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS, "X-Direct: 1");
             }).pipe(Effect.provide(cliproxySettingsLayer)),
+          );
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
+
+    it.effect(
+      "inherits parent serving account automatically on unpinned proxy forks and skips direct Anthropic forks",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-claude-unpinned-parent");
+          const forkThreadId = ThreadId.make("thread-claude-unpinned-fork");
+          const seenForkEnvs: Array<string | undefined> = [];
+          const affinityCalls: Array<{
+            readonly sessionId: string;
+            readonly provider: string;
+            readonly endpointUrl?: string | undefined;
+          }> = [];
+          const affinityLayer = Layer.mergeAll(
+            Layer.succeed(CliproxyAccountPinStore, pinStore),
+            Layer.succeed(CliproxySessionAffinityLookup, {
+              lookupSessionAffinity: (input) => {
+                affinityCalls.push(input);
+                return Effect.succeed(
+                  input.sessionId === NATIVE_SESSION ? "auth-claude-inherited-9" : undefined,
+                );
+              },
+            }),
+          );
+
+          // Notice: forkThreadId is NOT pre-pinned in pinStore (mirrors t3_thread_transfer fork after restart).
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId,
+                environment: {
+                  ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
+                  ANTHROPIC_CUSTOM_HEADERS: "X-Custom-Header: keep-me",
+                },
+                query: {
+                  onForkSession: (input) => {
+                    seenForkEnvs.push(input.environment?.ANTHROPIC_CUSTOM_HEADERS);
+                    return Effect.succeed({
+                      sessionId: "33333333-3333-4333-8333-333333333333",
+                    });
+                  },
+                },
+              });
+              yield* h.startTurn("hello parent");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("parent reply"),
+                F.result({ result: "parent reply" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+
+              const forkedProviderThread = yield* h.runtime.forkThread({
+                sourceProviderThread: h.providerThread,
+                targetThreadId: forkThreadId,
+              });
+              assert.equal(pinStore.getPinnedAccount(forkThreadId), "auth-claude-inherited-9");
+              assert.deepEqual(seenForkEnvs, [
+                [
+                  "X-Custom-Header: keep-me",
+                  `${CLIPROXY_PREFERRED_ACCOUNT_HEADER}: auth-claude-inherited-9`,
+                  `${CLIPROXY_PARENT_SESSION_ID_HEADER}: ${NATIVE_SESSION}`,
+                ].join("\n"),
+              ]);
+
+              yield* h.startTurn("fork turn 1", {
+                appThread: { id: forkThreadId },
+                providerThread: forkedProviderThread,
+              });
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("fork reply"),
+                F.result({ result: "fork reply" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+              assert.equal(
+                h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS,
+                [
+                  "X-Custom-Header: keep-me",
+                  `${CLIPROXY_PREFERRED_ACCOUNT_HEADER}: auth-claude-inherited-9`,
+                  `${CLIPROXY_PARENT_SESSION_ID_HEADER}: ${NATIVE_SESSION}`,
+                ].join("\n"),
+              );
+            }).pipe(Effect.provide(affinityLayer)),
+          );
+          assert.isAtLeast(affinityCalls.length, 1);
+
+          // Direct Anthropic fork never queries CLIProxy affinity or injects headers.
+          const callsBeforeDirect = affinityCalls.length;
+          const directParentId = ThreadId.make("thread-claude-direct-fork-parent");
+          const directForkId = ThreadId.make("thread-claude-direct-fork-child");
+          const directForkEnvs: Array<string | undefined> = [];
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId: directParentId,
+                environment: {
+                  ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+                  ANTHROPIC_CUSTOM_HEADERS: "X-Custom-Header: direct-only",
+                },
+                query: {
+                  onForkSession: (input) => {
+                    directForkEnvs.push(input.environment?.ANTHROPIC_CUSTOM_HEADERS);
+                    return Effect.succeed({
+                      sessionId: "44444444-4444-4444-8444-444444444444",
+                    });
+                  },
+                },
+              });
+              yield* h.startTurn("direct parent");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("ok"),
+                F.result({ result: "ok" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+              yield* h.runtime.forkThread({
+                sourceProviderThread: h.providerThread,
+                targetThreadId: directForkId,
+              });
+              assert.isUndefined(pinStore.getPinnedAccount(directForkId));
+              assert.deepEqual(directForkEnvs, ["X-Custom-Header: direct-only"]);
+              assert.equal(affinityCalls.length, callsBeforeDirect);
+            }).pipe(Effect.provide(affinityLayer)),
           );
         }).pipe(Effect.provide(layerAdapterTest)),
     );

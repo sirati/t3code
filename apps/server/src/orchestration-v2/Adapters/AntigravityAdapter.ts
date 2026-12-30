@@ -22,6 +22,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { T3_CODE_ASYNC_INBOX_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
@@ -127,9 +129,9 @@ export type AntigravityAdapterRuntimeInput = Omit<
 > & {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly profileMcpLogFile?: string;
+  readonly session?: NonNullable<AcpAdapterRuntimeInput["session"]>;
   readonly initialModelSelection?: ModelSelection;
   readonly targetModel?: string;
-  readonly session?: NonNullable<AcpAdapterRuntimeInput["session"]>;
   readonly pinAccount?: string;
   readonly relayInstance?: string;
   readonly localGateway?: AntigravityLocalGatewayConfig;
@@ -323,11 +325,20 @@ const extractAntigravitySubagentUpdate: NonNullable<AcpAdapterFlavor["extractSub
   };
 };
 
+export function buildAntigravitySessionSystemPromptAppend(input?: {
+  readonly asyncInboxAvailable?: boolean;
+}): string {
+  return input?.asyncInboxAvailable === true
+    ? `${PULL_REQUEST_LINKING_INSTRUCTIONS}\n\n<async_inbox>\n${T3_CODE_ASYNC_INBOX_INSTRUCTIONS}\n</async_inbox>`
+    : PULL_REQUEST_LINKING_INSTRUCTIONS;
+}
+
 interface AntigravityFlavorServices {
   readonly random: SecureRandom.SecureRandom["Service"];
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly host: ProviderHost.ProviderHost["Service"];
+  readonly mcpSessions?: McpProviderSessions.McpProviderSessions["Service"] | undefined;
   readonly cliproxyLocalModels?: CliproxyLocalModels.CliproxyLocalModels["Service"] | undefined;
 }
 
@@ -336,6 +347,7 @@ export function makeAntigravityAcpAdapterFlavor(
 ): AcpAdapterFlavor {
   const { profileDirectory } = options;
   const cliproxyLocalModels = options.cliproxyLocalModels;
+  let sessionHasAsyncInboxSystemPrompt = false;
   type ActiveAntigravityRelayRuntime =
     | { readonly mode: "local_gateway" }
     | {
@@ -564,6 +576,9 @@ export function makeAntigravityAcpAdapterFlavor(
           );
         }
       }
+      const asyncInboxAvailable =
+        options.mcpSessions === undefined ? false : yield* options.mcpSessions.isAsyncInboxActive;
+      sessionHasAsyncInboxSystemPrompt = asyncInboxAvailable;
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
@@ -588,7 +603,9 @@ export function makeAntigravityAcpAdapterFlavor(
                   ...(relayInstance === undefined ? {} : { relayInstance }),
                 }),
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend: buildAntigravitySessionSystemPromptAppend({
+              asyncInboxAvailable,
+            }),
             eagerMcpServers: ["t3-code"],
           }),
         )
@@ -792,6 +809,7 @@ export function makeAntigravityAcpAdapterFlavor(
             activationOptions?: Parameters<typeof runtime.resumeSession>[1],
           ) {
             if (
+              !reattaching &&
               profileDirectory !== undefined &&
               (yield* antigravitySessionBelongsToOtherWorkspace({
                 profileDirectory,
@@ -873,6 +891,8 @@ export function makeAntigravityAcpAdapterFlavor(
     // Antigravity freezes its toolbox per turn, so optional T3 tools run through `tool_call`.
     deferMcpTools: "proxy",
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
+    sessionCarriesAsyncInbox: (initializeResult) =>
+      sessionHasAsyncInboxSystemPrompt && antigravityAppendsSystemPrompt(initializeResult),
     makeRuntime,
     resolveSessionNativeMetadata: Effect.fn("AntigravityAdapter.resolveSessionNativeMetadata")(
       function* ({
@@ -1169,6 +1189,8 @@ export function makeAntigravityAcpAdapterFlavor(
             }),
           executedModel: (sessionId: string) =>
             readAntigravityExecutedModel({ profileDirectory, sessionId }),
+          readFirstStepUsage: (sessionId, turnStart) =>
+            readAntigravityFirstStepUsage(profileDirectory, sessionId, turnStart),
           migrateSessionWorkspace: ({ nativeThreadId, fromCwd, toCwd }) =>
             migrateAntigravitySessionWorkspace({
               profileDirectory,
@@ -1180,8 +1202,6 @@ export function makeAntigravityAcpAdapterFlavor(
               Effect.provideService(Path.Path, options.path),
               Effect.asVoid,
             ),
-          readFirstStepUsage: (sessionId, turnStart) =>
-            readAntigravityFirstStepUsage(profileDirectory, sessionId, turnStart),
         }),
   };
 }
@@ -1194,6 +1214,9 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
     fileSystem: yield* FileSystem.FileSystem,
     path: yield* Path.Path,
     host: yield* ProviderHost.ProviderHost,
+    mcpSessions: Option.getOrUndefined(
+      yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions),
+    ),
     cliproxyLocalModels:
       options.cliproxyLocalModels ??
       Option.getOrUndefined(yield* Effect.serviceOption(CliproxyLocalModels.CliproxyLocalModels)),

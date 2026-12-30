@@ -75,6 +75,7 @@ import {
   type TurnItemId,
 } from "@t3tools/contracts";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
+import { isAsyncInboxListenerCommand } from "@t3tools/shared/asyncInboxListener";
 import { readCustomModelEntries } from "@t3tools/shared/model";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { trackAgentProcess, AgentScope } from "@t3tools/shared/AgentScope";
@@ -162,11 +163,11 @@ import {
 } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as WindowsProcessEnvironment from "../../process/windowsProcessEnvironment.ts";
+import { AGENT_SHELL_HISTORY_ENVIRONMENT } from "../../provider/agentShellHistory.ts";
 import {
   DevShellEnvironment,
   mergeDevShellEnvironment,
 } from "../../provider/DevShellEnvironment.ts";
-import { AGENT_SHELL_HISTORY_ENVIRONMENT } from "../../provider/agentShellHistory.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -1104,6 +1105,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
     readonly homeWidgetsAvailable?: boolean;
+    readonly asyncInboxAvailable?: boolean;
     readonly subscriptionSharing?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
     /** Set only for a model that offers Cyber Access; custom models never do. */
@@ -1150,6 +1152,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
               device: input.deviceToolsAvailable ?? false,
               nativeSubagents: input.subscriptionSharing !== true,
               homeWidgets: input.homeWidgetsAvailable === true,
+              asyncInbox: input.asyncInboxAvailable === true,
             },
           )
         : undefined;
@@ -2699,8 +2702,8 @@ export const openCodexAppServerClient: (
   const agentScope = yield* AgentScope;
   const hostEnvironment = yield* HostProcess.Environment;
   const portDiscovery = yield* PortScanner.PortDiscovery;
-  const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
   const sessionKeeper = Option.getOrUndefined(yield* Effect.serviceOption(SessionKeeper));
+  const devShells = Option.getOrUndefined(yield* Effect.serviceOption(DevShellEnvironment));
   const scope = yield* Scope.Scope;
   const binaryPath = input.settings.binaryPath || "codex";
   const environment = {
@@ -3438,8 +3441,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             servers: ReadonlySet<string>;
             backgroundCompaction: boolean;
             hasT3Mcp: boolean;
-            cwd: string | undefined;
             cliproxyKey: string;
+            cwd: string | undefined;
           }
         >();
         // Codex answers thread/archive for an archived thread with "no rollout found".
@@ -3455,8 +3458,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           names: CodexMcpServerNames,
           backgroundCompaction: boolean,
           hasT3Mcp: boolean,
-          cwd?: string | undefined,
           cliproxyConfig?: Readonly<Record<string, Schema.Json>> | undefined,
+          cwd?: string | undefined,
         ) => {
           const previous = loadedConfig.get(id);
           loadedConfig.set(id, {
@@ -3464,8 +3467,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             // An in-place resume cannot change async compaction or cwd.
             backgroundCompaction: previous?.backgroundCompaction ?? backgroundCompaction,
             hasT3Mcp: previous?.hasT3Mcp ?? hasT3Mcp,
-            cwd: previous?.cwd ?? cwd,
             cliproxyKey: previous?.cliproxyKey ?? cliproxyOverrideKey(cliproxyConfig),
+            cwd: previous?.cwd ?? cwd,
           });
         };
         /** Codex acceptForSession covers only the exact command or patch, not future commands. */
@@ -4202,7 +4205,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           /* Provider events include streaming deltas; avoid a span for each update. */
           Effect.fnUntraced(function* (nativeTurnId: string) {
             const commands = (yield* Ref.get(runningCommandItemsByTurn)).get(nativeTurnId);
-            if (commands !== undefined && commands.size > 0) {
+            if (
+              commands !== undefined &&
+              [...commands.values()].some((item) => !isAsyncInboxListenerCommand(item.command))
+            ) {
               return true;
             }
             const tools = (yield* Ref.get(runningDynamicToolsByTurn)).get(nativeTurnId);
@@ -9878,8 +9884,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   mcpServerNames,
                   Object.hasOwn(params.config, "features.async_compaction"),
                   Object.hasOwn(params.config, `mcp_servers.${CODEX_T3_MCP_SERVER}`),
-                  params.cwd,
                   cliproxyEntries,
+                  params.cwd,
                 );
               }),
             ),
@@ -9976,10 +9982,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               pinned !== undefined &&
               mcpServerNames !== undefined &&
               (pinned.backgroundCompaction !== asyncCompaction ||
+                pinned.cliproxyKey !== turnCliproxyKey ||
                 (pinned.cwd !== undefined &&
                   turnInput.runtimePolicy.cwd != null &&
                   pinned.cwd !== turnInput.runtimePolicy.cwd) ||
-                pinned.cliproxyKey !== turnCliproxyKey ||
                 [...pinned.servers].some((name) => !mcpServerNames.all.includes(name)))
             ) {
               // Only a fresh load drops the removed server's override or changes async compaction / cwd.
@@ -10014,6 +10020,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
                 (flags) => flags.homeWidgets,
               ),
+              asyncInboxAvailable: yield* mcpSessions.isAsyncInboxActive,
               subscriptionSharing: adapterOptions.resolveRuntime !== undefined,
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
@@ -11358,7 +11365,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
         const pendingBackgroundWork = Effect.gen(function* () {
           for (const items of (yield* Ref.get(runningCommandItemsByTurn)).values()) {
-            if (items.size > 0) {
+            if ([...items.values()].some((item) => !isAsyncInboxListenerCommand(item.command))) {
               return true;
             }
           }
@@ -11651,8 +11658,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                               threadConfig.mcpServerNames,
                               backgroundCompaction,
                               mcpSession !== undefined,
-                              threadInput.runtimePolicy.cwd ?? undefined,
                               cliproxyConfig,
+                              threadInput.runtimePolicy.cwd ?? undefined,
                             );
                             if (!resolvedCliproxy.isLocal) {
                               registerCliproxyResolver(
@@ -13308,8 +13315,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 mcpServerNames,
                 forkBackgroundCompaction,
                 mcpSession !== undefined,
-                threadInput.runtimePolicy?.cwd ?? undefined,
                 forkCliproxyConfig,
+                threadInput.runtimePolicy?.cwd ?? undefined,
               );
               registerCliproxyResolver(
                 threadInput.targetThreadId,

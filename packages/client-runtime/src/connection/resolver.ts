@@ -49,6 +49,7 @@ import {
 } from "./compatibility.ts";
 import { credentialConnectionId } from "./routes.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
+import { resolveBearerWithQuic } from "./quicRoutePolicy.ts";
 
 export class ConnectionResolver extends Context.Service<
   ConnectionResolver,
@@ -113,6 +114,56 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
 const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")(function* () {
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+  const quicGateway = yield* ClientCapabilities.QuicTunnelGateway;
+  const httpClient = yield* HttpClient.HttpClient;
+
+  const authorizeWithEndpoint = Effect.fn("clientRuntime.connection.broker.authorizeWithEndpoint")(
+    function* (
+      entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
+      profile: BearerConnectionProfile,
+      httpBaseUrl: string,
+      wsBaseUrl: string,
+      tunneled: boolean,
+    ) {
+      const target = entry.target;
+      if (profile.authorization === "t3-connect") {
+        const authorized = yield* remote.authorizeDpop({
+          expectedEnvironmentId: target.environmentId,
+          directEndpoint: { httpBaseUrl, wsBaseUrl, ...(tunneled ? { tunneled: true } : {}) },
+        });
+        return { ...authorized, target } satisfies PreparedConnection;
+      }
+      const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
+        Effect.flatMap(
+          Option.match({
+            onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
+            onSome: Effect.succeed,
+          }),
+        ),
+      );
+      const authorized =
+        credential._tag === "DpopConnectionCredential"
+          ? yield* remote.authorizeDirectDpop({
+              expectedEnvironmentId: target.environmentId,
+              connectionId: credentialConnectionId(target.connectionId),
+              httpBaseUrl,
+              wsBaseUrl,
+              ...(tunneled ? { tunneled: true } : {}),
+            })
+          : yield* remote.authorizeBearer({
+              expectedEnvironmentId: target.environmentId,
+              httpBaseUrl,
+              wsBaseUrl,
+              bearerToken: credential.token,
+              connectionMethod: "direct",
+              ...(tunneled ? { tunneled: true } : {}),
+            });
+      return {
+        ...authorized,
+        target,
+      } satisfies PreparedConnection;
+    },
+  );
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
     entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
@@ -135,40 +186,17 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         actual: profile.environmentId,
       });
     }
-    if (profile.authorization === "t3-connect") {
-      const authorized = yield* remote.authorizeDpop({
-        expectedEnvironmentId: target.environmentId,
-        directEndpoint: { httpBaseUrl: profile.httpBaseUrl, wsBaseUrl: profile.wsBaseUrl },
-      });
-      return { ...authorized, target } satisfies PreparedConnection;
-    }
-    const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
-      Effect.flatMap(
-        Option.match({
-          onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
-          onSome: Effect.succeed,
-        }),
-      ),
-    );
-    const authorized =
-      credential._tag === "DpopConnectionCredential"
-        ? yield* remote.authorizeDirectDpop({
-            expectedEnvironmentId: target.environmentId,
-            connectionId: credentialConnectionId(target.connectionId),
-            httpBaseUrl: profile.httpBaseUrl,
-            wsBaseUrl: profile.wsBaseUrl,
-          })
-        : yield* remote.authorizeBearer({
-            expectedEnvironmentId: target.environmentId,
-            httpBaseUrl: profile.httpBaseUrl,
-            wsBaseUrl: profile.wsBaseUrl,
-            bearerToken: credential.token,
-            connectionMethod: "direct",
-          });
-    return {
-      ...authorized,
-      target,
-    } satisfies PreparedConnection;
+
+    return yield* resolveBearerWithQuic({
+      entry,
+      profile,
+      quicGateway,
+      httpClient,
+      remote,
+      credentials,
+      authorizeWithEndpoint: (httpBaseUrl, wsBaseUrl, tunneled) =>
+        authorizeWithEndpoint(entry, profile, httpBaseUrl, wsBaseUrl, tunneled),
+    });
   });
 });
 

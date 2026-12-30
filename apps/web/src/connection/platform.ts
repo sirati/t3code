@@ -70,7 +70,14 @@ import {
 import * as ConnectionStorage from "./storage";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 import { clientPresentationMetadata } from "./clientMetadata";
+import {
+  canonicalQuicPinKey,
+  createDesktopQuicTunnelGateway,
+  type DesktopQuicGatewayDependencies,
+} from "./quicPlatform";
 import { translatableDetail } from "@t3tools/client-runtime/errors";
+
+export { canonicalQuicPinKey, createDesktopQuicTunnelGateway, type DesktopQuicGatewayDependencies };
 
 function currentNetworkStatus(): "unknown" | "offline" | "online" {
   if (typeof navigator === "undefined") {
@@ -84,7 +91,10 @@ const layerConnectivity = Connectivity.layer({
   changes: Stream.callback((queue) =>
     Effect.acquireRelease(
       Effect.sync(() => {
-        const online = () => Queue.offerUnsafe(queue, "online");
+        const online = () => {
+          void window.desktopBridge?.quic?.migrateTunnels().catch(() => {});
+          Queue.offerUnsafe(queue, "online");
+        };
         const offline = () => Queue.offerUnsafe(queue, "offline");
         window.addEventListener("online", online);
         window.addEventListener("offline", offline);
@@ -117,6 +127,7 @@ const networkPathChanges = Stream.callback<"network-changed">((queue) =>
         const type = connection.type;
         if (type === undefined || type === previous) return;
         previous = type;
+        void window.desktopBridge?.quic?.migrateTunnels().catch(() => {});
         Queue.offerUnsafe(queue, "network-changed");
       };
       connection.addEventListener("change", listener);
@@ -138,6 +149,7 @@ const layerWakeups = Layer.effect(
         Effect.acquireRelease(
           Effect.sync(() =>
             window.desktopBridge?.onSystemResume?.(() => {
+              void window.desktopBridge?.quic?.migrateTunnels().catch(() => {});
               Queue.offerUnsafe(queue, "application-active-long");
             }),
           ),
@@ -539,12 +551,15 @@ const layerCapabilities = Layer.effectContext(
       }),
     });
 
+    const quicGateway = createDesktopQuicTunnelGateway();
+
     return Context.make(ClientCapabilities.CloudSession, cloudSession).pipe(
       Context.add(ClientCapabilities.AnalyticsDevice, analyticsDevice),
       Context.add(ClientCapabilities.PrimaryEnvironmentAuth, primaryAuth),
       Context.add(ClientCapabilities.RelayDeviceIdentity, identity),
       Context.add(ClientCapabilities.ClientPresentation, presentation),
       Context.add(ClientCapabilities.SshEnvironmentGateway, ssh),
+      Context.add(ClientCapabilities.QuicTunnelGateway, quicGateway),
     );
   }),
 );

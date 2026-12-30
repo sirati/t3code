@@ -20,6 +20,7 @@ import { useT3ConnectAuthPrompt } from "../clerk/useT3ConnectAuthPrompt";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
+import { QuicTransportRow } from "./EndpointQuicConnectivity";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting, useSettingsSubsection } from "./settingsSearch";
@@ -44,6 +45,7 @@ export function LabsSettingsPanel() {
         <BackgroundCompactionRow />
         {isElectron && !isMacPlatform(navigator.platform) ? <KeepRunningInTrayRow /> : null}
         <DeleteOldToolCallsRow />
+        {window.desktopBridge?.quic !== undefined ? <QuicTransportRow /> : null}
       </SettingsSection>
       <HiddenSettingsSection />
     </SettingsPageContainer>

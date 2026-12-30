@@ -3,12 +3,15 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   inputs.nixpkgs-darwin-intel.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
+  inputs.unit2nix.url = "github:brittonr/unit2nix/bf5ab90a9e596247e42c4ef32aefc94b80ff095e";
+  inputs.unit2nix.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs =
     {
       self,
       nixpkgs,
       nixpkgs-darwin-intel,
+      unit2nix,
     }:
     let
       systems = [
@@ -61,6 +64,12 @@
           t3code-pnpm = tools.pnpm;
           t3code-electron = prev.callPackage ./nix/electron.nix { };
           t3code-resource-monitor = final.callPackage ./nix/resource-monitor.nix { inherit src; };
+          t3code-quic-workspace = final.callPackage ./nix/quic-workspace.nix {
+            inherit unit2nix;
+            src = ./native/quic-bridge;
+          };
+          t3code-quic-bridge = final.callPackage ./nix/quic-bridge.nix { inherit src; };
+          t3code-quic-node = final.callPackage ./nix/quic-node.nix { inherit src; };
           t3code = final.callPackage ./nix/package.nix {
             inherit src;
             chromium = if prev.stdenv.hostPlatform.isLinux then prev.chromium else null;
@@ -76,6 +85,8 @@
           default = pkgs.t3code;
           t3code = pkgs.t3code;
           resource-monitor = pkgs.t3code-resource-monitor;
+          quic-bridge = pkgs.t3code-quic-bridge;
+          quic-node = pkgs.t3code-quic-node;
         }
       );
 
@@ -113,7 +124,16 @@
           pkgs = pkgsFor system;
         in
         {
-          inherit (self.packages.${system}) t3code resource-monitor;
+          inherit (self.packages.${system})
+            t3code
+            resource-monitor
+            quic-bridge
+            quic-node
+            ;
+        }
+        // nixpkgs.lib.optionalAttrs (pkgs.t3code-quic-workspace != null) {
+          quic-core-tests = pkgs.t3code-quic-workspace.test.check."t3-quic-core";
+          quic-server-tests = pkgs.t3code-quic-workspace.test.check."t3-quic-server";
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           modules = import ./nix/module-check.nix { inherit self nixpkgs pkgs; };

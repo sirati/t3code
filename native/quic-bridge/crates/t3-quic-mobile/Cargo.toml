@@ -1,0 +1,15 @@
+[package]
+name = "t3-quic-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+jni.workspace = true
+serde_json.workspace = true
+t3-quic-core = { path = "../t3-quic-core" }
+tokio.workspace = true

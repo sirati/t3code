@@ -62,6 +62,7 @@ import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { getServerOwners } from "./telemetry/Identify.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as TerminalManager from "./terminal/Manager.ts";
 import { headlessServeOutput, resolveLocalOrigin } from "./startupAccess.ts";
 
 export class ServerRuntimeStartupError extends Schema.TaggedError<ServerRuntimeStartupError>()(
@@ -524,6 +525,9 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     yield* Effect.serviceOption(SessionKeeper.SessionKeeper),
   );
   const mcpGateway = Option.getOrUndefined(yield* Effect.serviceOption(McpGateway.McpGateway));
+  const terminalManager = Option.getOrUndefined(
+    yield* Effect.serviceOption(TerminalManager.TerminalManager),
+  );
   const projectionStore = Option.getOrUndefined(
     yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
   );
@@ -993,6 +997,19 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       );
     }
 
+    if (terminalManager?.restoreKeptTerminals !== undefined) {
+      yield* runStartupPhase(
+        "terminals.restore-kept",
+        terminalManager.restoreKeptTerminals.pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to restore kept PTY terminals", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        ),
+      );
+    }
+
     yield* Effect.logDebug("startup phase: publishing welcome event", {
       environmentId: environment.environmentId,
       cwd: welcomeBase.cwd,
@@ -1035,6 +1052,13 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         (mcpGateway?.reapOrphanKeepers ?? Effect.void).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("Failed to reap orphan MCP stdio keepers after startup", {
+              cause: Cause.pretty(cause),
+            }),
+          ),
+        ),
+        (terminalManager?.reapOrphanKeepers ?? Effect.void).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to reap orphan terminal keepers after startup", {
               cause: Cause.pretty(cause),
             }),
           ),

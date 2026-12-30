@@ -19,6 +19,7 @@ import {
   collectExternalUsageLinks,
   collectLimitNotices,
   cursorUsageWindowDetails,
+  limitPoolHeading,
 } from "@t3tools/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react-native";
 import { type ReactNode, use, useId, useState } from "react";
@@ -557,7 +558,7 @@ export function UsageLimitsSection({
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedEnvironmentIds.has(id)));
   const pools = collectLimitPools(collectLimitAccounts(selected), now);
-  const quotaSources = collectHttpQuotaSources(selected);
+  const quotaSources = collectHttpQuotaSources(selected, now);
   const m = useMessages();
   const notices = collectLimitNotices(selected, m);
   const externalLinks = collectExternalUsageLinks(selected, m);
@@ -605,20 +606,21 @@ export function UsageLimitsSection({
         const windows = displayLimitWindows(pool);
         const single = pool.accounts.length === 1 ? pool.accounts[0] : undefined;
         const provider = providerClients.get(pool.driver)?.label ?? pool.driver;
+        const title = limitPoolHeading(pool, provider);
         const account = single && accountName(single, m);
         const count = single?.limits.resetCredits?.availableCount ?? 0;
         const credits =
           count > 0
             ? gt`${plural({ count }, { one: part`${{ count }} reset credit banked`, other: part`${{ count }} reset credits banked` })}`
             : undefined;
-        const accountLabel = [provider, account === provider ? null : account, credits]
+        const accountLabel = [title, account === provider ? null : account, credits]
           .filter(Boolean)
           .join(", ");
         const heading = (
           <View className="min-w-0 grow shrink flex-row items-center gap-2">
             <ProviderIcon provider={pool.driver} size={20} />
             <View className="min-w-0 flex-1">
-              <Text className="text-base font-t3-medium text-foreground">{provider}</Text>
+              <Text className="text-base font-t3-medium text-foreground">{title}</Text>
               {account && account !== provider ? (
                 <Text numberOfLines={1} className="text-sm text-foreground-muted">
                   {account}
@@ -641,7 +643,7 @@ export function UsageLimitsSection({
         const inlineHeading = rows.length === 1 && rows[0]?.details?.label === null;
         return (
           <View
-            key={pool.driver}
+            key={pool.id}
             className="gap-4 rounded-[24px] border-continuous bg-grouped-card p-4"
           >
             {inlineHeading ? null : heading}
@@ -740,8 +742,9 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
   const accounts = collectLimitAccounts(selected);
   const account = accounts.find((candidate) => candidate.key === accountKey);
   const pool = collectLimitPools(accounts, now)
-    .find((candidate) => candidate.driver === account?.driver)
-    ?.windows.find((candidate) => candidate.id === windowId && candidate.kind === windowKind);
+    .filter((candidate) => candidate.driver === account?.driver)
+    .flatMap((candidate) => candidate.windows)
+    .find((candidate) => candidate.id === windowId && candidate.kind === windowKind);
   const window = pool?.members.find((member) => member.account.key === accountKey)?.window;
   const evenPace = window ? paceRemainingPercent(window, now) : null;
   const reset = pool?.resets.find((candidate) => candidate.member.account.key === accountKey);

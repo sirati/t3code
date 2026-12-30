@@ -84,6 +84,107 @@ describe("subscriptionUsageSnapshot", () => {
     await run(["env-1"], 1_000 + WIDGET_REFRESH_INTERVAL);
     expect(refresh).toHaveBeenCalledTimes(2);
   });
+
+  it("orders widget account segments by main weekly next reset with monthly after weekly", () => {
+    const checkedAt = "2026-12-01T10:00:00.000Z";
+    const baseMs = Date.parse(checkedAt);
+    const at = (days: number, hours = 0) =>
+      new Date(baseMs + (days * 24 + hours) * 60 * 60_000).toISOString();
+    const snapshot = buildSubscriptionUsageSnapshot(
+      new Map([
+        [
+          "env-1",
+          {
+            entry: { target: { label: "MacBook" } },
+            serverConfig: {
+              providers: [
+                {
+                  driver: "codex",
+                  enabled: true,
+                  installed: true,
+                  instanceId: "codex-monthly",
+                  displayName: "Monthly",
+                  auth: { email: "monthly@example.com" },
+                  usageLimits: {
+                    checkedAt,
+                    windows: [
+                      {
+                        id: "primary",
+                        kind: "monthly",
+                        label: "Monthly",
+                        usedPercent: 10,
+                        resetsAt: at(0, 4),
+                      },
+                    ],
+                  },
+                },
+                {
+                  driver: "codex",
+                  enabled: true,
+                  installed: true,
+                  instanceId: "codex-late",
+                  displayName: "Late",
+                  auth: { email: "late@example.com" },
+                  usageLimits: {
+                    checkedAt,
+                    windows: [
+                      {
+                        id: "primary",
+                        kind: "session",
+                        label: "Session",
+                        usedPercent: 30,
+                        resetsAt: at(0, 1),
+                      },
+                      {
+                        id: "secondary",
+                        kind: "weekly",
+                        label: "Weekly",
+                        usedPercent: 30,
+                        resetsAt: at(4),
+                      },
+                    ],
+                  },
+                },
+                {
+                  driver: "codex",
+                  enabled: true,
+                  installed: true,
+                  instanceId: "codex-early",
+                  displayName: "Early",
+                  auth: { email: "early@example.com" },
+                  usageLimits: {
+                    checkedAt,
+                    windows: [
+                      {
+                        id: "primary",
+                        kind: "session",
+                        label: "Session",
+                        usedPercent: 20,
+                        resetsAt: at(0, 3),
+                      },
+                      {
+                        id: "secondary",
+                        kind: "weekly",
+                        label: "Weekly",
+                        usedPercent: 20,
+                        resetsAt: at(1, 7),
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      ]) as never,
+      "t3nitro://settings/usage?tab=limits",
+    );
+
+    const weekly = snapshot.providers[0]?.windows.find((entry) => entry.kind === "weekly");
+    const session = snapshot.providers[0]?.windows.find((entry) => entry.kind === "session");
+    expect(weekly?.accounts?.map((account) => account.name)).toEqual(["Early", "Late", "Monthly"]);
+    expect(session?.accounts?.map((account) => account.name)).toEqual(["Early", "Late", "Monthly"]);
+  });
 });
 
 describe("installGatedSubscriptionUsageRefresh", () => {

@@ -124,4 +124,143 @@ describe("resolveThreadDetailsLimits", () => {
       rows: [{ label: "Session", left: 70, accounts: 1, from: { hubs: ["Hub"], signedIn: false } }],
     });
   });
+
+  it("orders pooled Thread Details columns by main weekly next reset and separates Antigravity buckets", () => {
+    const at = (days: number, hours = 0) =>
+      new Date(now + (days * 24 + hours) * 60 * 60_000).toISOString();
+    const claudeSources = [
+      hub("Hub", [
+        {
+          id: "late.json",
+          limits: {
+            checkedAt,
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session",
+                label: "Session",
+                usedPercent: 10,
+                resetsAt: at(0, 1),
+              },
+              {
+                id: "seven_day",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 20,
+                resetsAt: at(4),
+              },
+            ],
+          },
+        },
+        {
+          id: "early.json",
+          limits: {
+            checkedAt,
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session",
+                label: "Session",
+                usedPercent: 30,
+                resetsAt: at(0, 4),
+              },
+              {
+                id: "seven_day",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 50,
+                resetsAt: at(1, 7),
+              },
+            ],
+          },
+        },
+      ]),
+    ];
+    const claudeResolved = resolveThreadDetailsLimits(
+      instanceId,
+      "claude-opus-5-5",
+      [claudeInstance(unsupported)],
+      claudeSources,
+      now,
+    );
+    expect(claudeResolved?.kind).toBe("pool");
+    if (claudeResolved?.kind === "pool") {
+      expect(
+        claudeResolved.windows
+          .find((window) => window.kind === "weekly")
+          ?.columns.map((column) => column.account.displayName),
+      ).toEqual(["early", "late"]);
+    }
+
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const agyInstanceId = ProviderInstanceId.make("antigravity");
+    const agyInstance: ServerProvider = {
+      ...claudeInstance(unsupported),
+      instanceId: agyInstanceId,
+      driver: antigravity,
+    };
+    const agySources = [
+      hub("Hub", [
+        {
+          id: "a.json",
+          driver: antigravity,
+          limits: {
+            checkedAt,
+            windows: [
+              {
+                id: "gemini-weekly",
+                kind: "weekly",
+                label: "Gemini · Weekly",
+                usedPercent: 10,
+                resetsAt: at(5),
+              },
+              {
+                id: "3p-weekly",
+                kind: "weekly",
+                label: "Claude & GPT (shared) · Weekly",
+                usedPercent: 20,
+                resetsAt: at(1),
+              },
+            ],
+          },
+        },
+        {
+          id: "b.json",
+          driver: antigravity,
+          limits: {
+            checkedAt,
+            windows: [
+              {
+                id: "gemini-weekly",
+                kind: "weekly",
+                label: "Gemini · Weekly",
+                usedPercent: 30,
+                resetsAt: at(2),
+              },
+              {
+                id: "3p-weekly",
+                kind: "weekly",
+                label: "Claude & GPT (shared) · Weekly",
+                usedPercent: 40,
+                resetsAt: at(4),
+              },
+            ],
+          },
+        },
+      ]),
+    ];
+    const agyAll = resolveThreadDetailsLimits(agyInstanceId, null, [agyInstance], agySources, now);
+    expect(agyAll?.kind).toBe("pool");
+    if (agyAll?.kind === "pool") {
+      expect(
+        agyAll.pools.map((pool) => ({
+          id: pool.id,
+          accounts: pool.accounts.map((account) => account.displayName),
+        })),
+      ).toEqual([
+        { id: "antigravity:gemini", accounts: ["b", "a"] },
+        { id: "antigravity:claude", accounts: ["a", "b"] },
+      ]);
+    }
+  });
 });

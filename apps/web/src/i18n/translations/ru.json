@@ -25644,5 +25644,15 @@
   "c92bbabf1eecd3d7": "Запросы на подключение к T3 Connect",
   "af82430ae1f4707a": "Показывать уведомление, когда машина запрашивает подключение. Если закрыть уведомление или отклонить запрос, новые уведомления не будут появляться в течение 24 часов.",
   "01a419e11bbdf6df": "Добавить машину",
-  "db97f5806fa2df30": "Заявленное имя"
+  "db97f5806fa2df30": "Заявленное имя",
+  "79c4dd79faa75af0": "Status update",
+  "e14d370b309eee2e": "Feedback requested",
+  "6f42fb8fefd4d209": ["Urgent: ", ["summary"]],
+  "8571840d34a1902f": [["urgentCount"], " urgent"],
+  "3d7834b0336073f4": "Urgent notifications",
+  "12afc42267a2279f": "User message notifications",
+  "f953128b9ec2b034": "Urgent",
+  "bc38d777da3c4b14": "Problem",
+  "7005e256dc4cabe1": "Why",
+  "07358ea303f86ffb": "Suggested solution"
 }

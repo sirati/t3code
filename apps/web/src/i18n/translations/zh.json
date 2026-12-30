@@ -22475,5 +22475,15 @@
   "c92bbabf1eecd3d7": "T3 Connect 加入请求",
   "af82430ae1f4707a": "当计算机请求加入时显示通知。关闭通知或拒绝请求后，24 小时内不再显示新通知。",
   "01a419e11bbdf6df": "添加计算机",
-  "db97f5806fa2df30": "设备自报名称"
+  "db97f5806fa2df30": "设备自报名称",
+  "79c4dd79faa75af0": "Status update",
+  "e14d370b309eee2e": "Feedback requested",
+  "6f42fb8fefd4d209": ["Urgent: ", ["summary"]],
+  "8571840d34a1902f": [["urgentCount"], " urgent"],
+  "3d7834b0336073f4": "Urgent notifications",
+  "12afc42267a2279f": "User message notifications",
+  "f953128b9ec2b034": "Urgent",
+  "bc38d777da3c4b14": "Problem",
+  "7005e256dc4cabe1": "Why",
+  "07358ea303f86ffb": "Suggested solution"
 }

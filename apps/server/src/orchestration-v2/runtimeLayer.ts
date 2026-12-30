@@ -1,8 +1,11 @@
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
-import * as Layer from "effect/Layer";
+import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -63,6 +66,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as WorkflowRuntime from "../workflows/WorkflowRuntime.ts";
+import * as UserMessageService from "../userMessage/UserMessageService.ts";
 import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadImportService from "./ThreadImportService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
@@ -306,6 +310,28 @@ const layerThreadLaunchProvided = ThreadLaunchService.layer.pipe(
 const layerThreadImportProvided = ThreadImportService.layer.pipe(
   Layer.provide(Layer.merge(layerEventSink, layerThreadManagementProvided)),
 );
+const layerUserMessageNotifier = Layer.effect(
+  UserMessageService.UserMessageNotifier,
+  Effect.map(Effect.serviceOption(ServerLifecycleEvents.ServerLifecycleEvents), (lifecycleEvents) =>
+    Option.isSome(lifecycleEvents)
+      ? ({
+          notify: (record) =>
+            lifecycleEvents.value
+              .publish({
+                version: 1,
+                type: "userMessage",
+                payload: record,
+              })
+              .pipe(Effect.asVoid),
+        } satisfies UserMessageService.UserMessageNotifierShape)
+      : undefined,
+  ),
+);
+const layerUserMessageServiceProvided = UserMessageService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(layerEventSink, layerOrchestratorProvided, layerUserMessageNotifier),
+  ),
+);
 const layerWorkflowsProvided = WorkflowRuntime.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -449,6 +475,7 @@ export const layerProduction = Layer.mergeAll(
   layerThreadImportProvided,
   layerScheduledTaskProvided,
   layerWorkflowsProvided,
+  layerUserMessageServiceProvided,
   layerThreadWorkspaceServiceProvided,
   layerSecretRequestsProvided,
   layerFeedbackStoreProvided,

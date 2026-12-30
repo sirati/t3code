@@ -23026,5 +23026,15 @@
   "c92bbabf1eecd3d7": "T3 Connect への参加リクエスト",
   "af82430ae1f4707a": "マシンから参加リクエストが届いたときに通知します。通知を閉じるかリクエストを拒否すると、24 時間は新しい通知が表示されません。",
   "01a419e11bbdf6df": "マシンを追加",
-  "db97f5806fa2df30": "自己申告の名前"
+  "db97f5806fa2df30": "自己申告の名前",
+  "79c4dd79faa75af0": "Status update",
+  "e14d370b309eee2e": "Feedback requested",
+  "6f42fb8fefd4d209": ["Urgent: ", ["summary"]],
+  "8571840d34a1902f": [["urgentCount"], " urgent"],
+  "3d7834b0336073f4": "Urgent notifications",
+  "12afc42267a2279f": "User message notifications",
+  "f953128b9ec2b034": "Urgent",
+  "bc38d777da3c4b14": "Problem",
+  "7005e256dc4cabe1": "Why",
+  "07358ea303f86ffb": "Suggested solution"
 }

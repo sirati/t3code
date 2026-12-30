@@ -3,9 +3,11 @@ import {
   DEFAULT_THREAD_VIEW_ID,
   EnvironmentId,
   isListedThreadLineage,
+  isThreadUrgentInMailbox,
   MAILBOX_REMINDER_SNIPPET_MAX_LENGTH,
   MAILBOX_VIEW_SNOOZE_DURATION_MS,
   MAX_THREAD_VIEWS,
+  prioritizeUrgentMailboxThreads,
   ProjectId,
   THREAD_VIEW_NAME_MAX_LENGTH,
   normalizeMailboxQueueDeferrals,
@@ -21,6 +23,7 @@ import {
   type ThreadViewId,
   type ThreadViewMailboxSnooze,
   type ThreadViewPinMode,
+  type UrgentThreadMap,
 } from "@t3tools/contracts";
 
 import * as DateTime from "effect/DateTime";
@@ -806,8 +809,10 @@ export function isThreadInMailQueue(
   options: {
     readonly now: string;
     readonly deferral?: MailboxQueueDeferral | undefined;
+    readonly urgentThreads?: UrgentThreadMap | undefined;
   },
 ): boolean {
+  if (isThreadUrgentInMailbox(thread, options.urgentThreads)) return true;
   if (isMailboxWorkingRequeueActive(options.deferral)) return true;
   const statusInput: ThreadListRowStatusInput = {
     ...thread,
@@ -1151,7 +1156,8 @@ function resolveMailboxQueueEntryTimestampMs<T extends MailboxQueueSortableThrea
 
 /**
  * Orders mailbox queue threads strictly FIFO (ascending by queue-entry timestamp: oldest waiting
- * first at top, newly finished at bottom, and empty-Enter requeues at the back via `deferredAt`).
+ * first at top, newly finished at bottom, and empty-Enter requeues at the back via `deferredAt`),
+ * with active urgent threads surfaced to the top.
  */
 export function sortMailboxQueueThreads<T extends MailboxQueueSortableThread>(
   threads: readonly T[],
@@ -1161,6 +1167,7 @@ export function sortMailboxQueueThreads<T extends MailboxQueueSortableThread>(
     readonly now: string;
     readonly context?: readonly T[] | undefined;
     readonly mailboxSnoozes?: ReadonlyArray<ThreadViewMailboxSnooze> | undefined;
+    readonly urgentThreads?: UrgentThreadMap | undefined;
   },
 ): T[] {
   if (threads.length < 2) return [...threads];
@@ -1190,7 +1197,10 @@ export function sortMailboxQueueThreads<T extends MailboxQueueSortableThread>(
       left.thread.id.localeCompare(right.thread.id) ||
       left.thread.environmentId.localeCompare(right.thread.environmentId),
   );
-  return decorated.map((item) => item.thread);
+  return prioritizeUrgentMailboxThreads(
+    decorated.map((item) => item.thread),
+    options.urgentThreads,
+  );
 }
 
 /**
@@ -1202,6 +1212,7 @@ export function collectMailboxQueueThreads<T extends MailQueueThread>(input: {
   readonly activeThreads: ReadonlyArray<T>;
   readonly now: string;
   readonly deferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+  readonly urgentThreads?: UrgentThreadMap | undefined;
 }): T[] {
   const deferralByKey =
     input.deferrals && input.deferrals.length > 0
@@ -1214,6 +1225,7 @@ export function collectMailboxQueueThreads<T extends MailQueueThread>(input: {
       isThreadInMailQueue(thread, {
         now: input.now,
         deferral: deferralByKey?.get(key),
+        urgentThreads: input.urgentThreads,
       })
     ) {
       queue.push(thread);
@@ -1232,12 +1244,14 @@ export function collectMailboxAdvanceCandidates<T extends MailQueueThread>(input
   readonly currentThreadKey: string | null;
   readonly excludeKeys?: ReadonlySet<string> | undefined;
   readonly deferrals?: ReadonlyArray<MailboxQueueDeferral> | undefined;
+  readonly urgentThreads?: UrgentThreadMap | undefined;
 }): T[] {
   const queue = collectMailboxQueueThreads({
     pinnedThreads: input.pinnedThreads,
     activeThreads: input.activeThreads,
     now: input.now,
     deferrals: input.deferrals,
+    urgentThreads: input.urgentThreads,
   });
   const seen = new Set<string>();
   const candidates: T[] = [];

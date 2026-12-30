@@ -2791,12 +2791,34 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       start.pipe(
         Effect.tap(() => cancelLateSessionLoad),
         Effect.flatMap((started) => {
+          const setupFields = sessionSetupFields(started.initializeResult);
+          const mergedMeta: EffectAcpSchema.ForkSessionRequest["_meta"] = (() => {
+            if (meta === undefined) return setupFields._meta;
+            if (setupFields._meta == null) return meta;
+            const merged: Record<string, Schema.Json> = { ...setupFields._meta };
+            for (const [key, value] of Object.entries(meta)) {
+              const existing = merged[key];
+              if (
+                existing !== null &&
+                typeof existing === "object" &&
+                !Array.isArray(existing) &&
+                value !== null &&
+                typeof value === "object" &&
+                !Array.isArray(value)
+              ) {
+                merged[key] = { ...existing, ...value };
+              } else {
+                merged[key] = value;
+              }
+            }
+            return merged;
+          })();
           const requestPayload = {
             sessionId,
             cwd: options.cwd,
-            ...sessionSetupFields(started.initializeResult),
+            ...setupFields,
             mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
-            ...(meta === undefined ? {} : { _meta: meta }),
+            ...(mergedMeta == null ? {} : { _meta: mergedMeta }),
           } satisfies EffectAcpSchema.ForkSessionRequest;
           return runLoggedRequest(
             "session/fork",

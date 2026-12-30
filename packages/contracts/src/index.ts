@@ -87,3 +87,4 @@ export * from "./clientRpcPermissions.ts";
 
 export * from "./readAloud.ts";
 export * from "./forkCacheMonitor.ts";
+export * from "./scheduledReminderFork.ts";

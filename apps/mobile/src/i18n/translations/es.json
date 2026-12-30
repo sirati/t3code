@@ -3711,6 +3711,8 @@
   "43d4ed1d0f0b2b36": "Abrir el principal",
   "79439ef13d052933": "Cola en pausa",
   "9df6e76c54408bf3": "Reanudar la cola",
+  "0c8ce837097695ac": "Enviar todos",
+  "5762b81c5ebb5adc": ["No se pudieron enviar los mensajes en cola. ", ["reason"]],
   "5ac735f4140f3a07": ["No se pudo enviar el mensaje en cola. ", ["reason"]],
   "6d49600afc9dede2": "No hay mensajes esperando en esta cola.",
   "509a461bc24d0107": "Adjuntos",
@@ -13073,8 +13075,20 @@
   "234faf7d865dd9e7": "No se pudo buscar en los mensajes de los hilos",
   "de4527462589ccca": ["No hay hilos en ", ["project"]],
   "660cc8dae49b790d": "No se pudo enviar el mensaje en cola",
+  "dda30421d5aadcde": "No se pudieron enviar los mensajes en cola",
   "5d10a3131a8d5949": "Automatización",
   "4fb2612d7b539d95": "No se pudo reanudar la cola",
+  "59a5986fcb74e47f": "Termina de editar antes de enviar todos los mensajes en cola",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Enviar ", ["count"], " mensaje en cola al turno actual"],
+        "other": ["Enviar los ", ["count"], " mensajes en cola al turno actual"]
+      }
+    ]
+  ],
   "88fd7892a67d9bac": "Abre este mensaje en el cuadro de mensaje para editarlo",
   "b5e9dcc6e500bf20": ["Enviar ahora, mensaje en cola ", ["number"]],
   "2ef0a0cae25e2ffd": "Cola en pausa",

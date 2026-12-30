@@ -2,14 +2,17 @@ import {
   type ChatAttachment,
   isCompactionCommandMessage,
   type OrchestrationV2ProviderCapabilities,
+  type RunId,
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
+import type { AsyncResult } from "effect/reactivity";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
 import { compactionBlocksSteering } from "./composerDispatch.ts";
 import type { ThreadStructure } from "./models.ts";
+import type { AtomCommandResult } from "./runtime.ts";
 
 type Projection = ThreadStructure;
 type Run = Projection["runs"][number];
@@ -268,6 +271,82 @@ export function queuedRunMoves(
       beforeRunId: queued[index + 1] ? (queued[index + 2]?.run.id ?? null) : undefined,
     },
   ] as const;
+}
+
+export function resolveSteerableTargetRunId(
+  workflow: ThreadQueueWorkflowState | null | undefined,
+): RunId | null {
+  if (
+    workflow == null ||
+    workflow.activeRun === null ||
+    !workflow.canPromoteToSteer ||
+    workflow.promoteSkipsCompaction ||
+    workflow.queuedRuns.some((entry) => entry.stopBlocksPromotion)
+  ) {
+    return null;
+  }
+  return workflow.activeRun.id;
+}
+
+export function selectSteerableQueuedRunIds(
+  workflow: ThreadQueueWorkflowState | null | undefined,
+): ReadonlyArray<RunId> {
+  if (
+    workflow == null ||
+    workflow.activeRun === null ||
+    !workflow.canPromoteToSteer ||
+    workflow.promoteSkipsCompaction
+  ) {
+    return [];
+  }
+  const activeRunId = workflow.activeRun.id;
+  return workflow.queuedRuns
+    .filter(
+      (entry) =>
+        !entry.stopBlocksPromotion &&
+        !entry.startsOwnTurn &&
+        entry.run.steerWhenReadyRunId !== activeRunId &&
+        !isSlashCommand({
+          text: entry.message?.text ?? entry.text,
+          attachments: entry.attachments,
+        }),
+    )
+    .map((entry) => entry.run.id);
+}
+
+export type PromoteAllQueuedRunsResult<E> =
+  | {
+      readonly sentCount: number;
+      readonly stopped: boolean;
+      readonly failure?: undefined;
+    }
+  | {
+      readonly sentCount: number;
+      readonly stopped: false;
+      readonly failure: AsyncResult.Failure<unknown, E>;
+    };
+
+export async function promoteAllQueuedRuns<E>(input: {
+  readonly runIds: ReadonlyArray<RunId>;
+  readonly readTargetRunId: () => RunId | null;
+  readonly promote: (request: {
+    readonly queuedRunId: RunId;
+    readonly targetRunId: RunId;
+  }) => Promise<AtomCommandResult<unknown, E> | null | undefined>;
+}): Promise<PromoteAllQueuedRunsResult<E>> {
+  let sentCount = 0;
+  for (const queuedRunId of input.runIds) {
+    const targetRunId = input.readTargetRunId();
+    if (targetRunId === null) {
+      return { sentCount, stopped: true };
+    }
+    const result = await input.promote({ queuedRunId, targetRunId });
+    if (result?._tag === "Failure") {
+      return { sentCount, stopped: false, failure: result };
+    }
+    sentCount += 1;
+  }
+  return { sentCount, stopped: false };
 }
 
 export function canForkFromRun(run: Pick<Run, "status">): boolean {

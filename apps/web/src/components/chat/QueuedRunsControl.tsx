@@ -1,3 +1,4 @@
+import { RegistryContext } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
@@ -6,7 +7,10 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   deriveThreadQueueWorkflowState,
+  promoteAllQueuedRuns,
   queuedRunMoves,
+  resolveSteerableTargetRunId,
+  selectSteerableQueuedRunIds,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import {
   assistantCitationsToPlainText,
@@ -43,10 +47,10 @@ import {
 import * as DateTime from "effect/DateTime";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
+import { use, useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
-import { threadEnvironment } from "../../state/threads";
+import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useQuietThreadProjection, useQuietThreadShellSelector } from "../../state/entities";
 import { useEnvironmentLabel } from "../../state/environments";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -124,6 +128,7 @@ export function QueuedRunsControl({
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const registry = use(RegistryContext);
   const steerShortcutLabel = props.steerShortcut ? formatShortcutLabel(props.steerShortcut) : null;
   const steerShortcutKeyParts = props.steerShortcut
     ? formatShortcutKeyParts(props.steerShortcut)
@@ -138,6 +143,7 @@ export function QueuedRunsControl({
   const [showAll, setShowAll] = useState(false);
   const queueListId = useId();
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
+  const [sendingAll, setSendingAll] = useState(false);
   const steerInFlightRef = useRef(false);
   // Run-only acknowledgements can resurrect pending rows after cancellation or startup.
   const acknowledgedMessageIds = new Set((projection?.messages ?? []).map((message) => message.id));
@@ -149,6 +155,11 @@ export function QueuedRunsControl({
   const workflow = projection ? deriveThreadQueueWorkflowState(projection, messages) : null;
   const queued = workflow?.queuedRuns ?? [];
   const activeRun = workflow?.activeRun ?? null;
+  const steerableRunIds = selectSteerableQueuedRunIds(workflow);
+  const busy = busyRunId !== null || sendingAll;
+  const showSendAll =
+    props.canOperateThread && !props.workspaceMissing && steerableRunIds.length >= 2;
+  const sendAllDisabled = busy || props.isSavingEdit === true || props.editingRunId !== null;
   const canSendRun = (startsOwnTurn: boolean, stopBlocksPromotion = false) =>
     !props.workspaceMissing &&
     (workflow?.canSendNow === true ||
@@ -236,6 +247,53 @@ export function QueuedRunsControl({
     }
   };
 
+  const sendAllQueuedMessages = async () => {
+    if (
+      steerInFlightRef.current ||
+      !props.canOperateThread ||
+      props.workspaceMissing ||
+      props.isSavingEdit === true ||
+      props.editingRunId !== null
+    ) {
+      return;
+    }
+    const runIds = selectSteerableQueuedRunIds(workflow);
+    if (runIds.length < 2) return;
+    steerInFlightRef.current = true;
+    setSendingAll(true);
+    const threadRef = scopeThreadRef(props.environmentId, props.threadId);
+    const result = await promoteAllQueuedRuns({
+      runIds,
+      readTargetRunId: () => {
+        const liveProjection = registry.get(
+          environmentThreadDetails.quietThreadAtom(threadRef),
+        )?.projection;
+        const liveWorkflow = liveProjection
+          ? deriveThreadQueueWorkflowState(liveProjection, messages)
+          : null;
+        return resolveSteerableTargetRunId(liveWorkflow);
+      },
+      promote: ({ queuedRunId, targetRunId }) =>
+        promote({
+          environmentId: props.environmentId,
+          input: { threadId: props.threadId, queuedRunId, targetRunId },
+        }),
+    });
+    steerInFlightRef.current = false;
+    setSendingAll(false);
+    if (result.failure !== undefined && !isAtomCommandInterrupted(result.failure)) {
+      const error = squashAtomCommandFailure(result.failure);
+      toastManager.add({
+        type: "error",
+        title: messages(msg("Could not send queued messages")),
+        description:
+          error instanceof Error
+            ? (thrownErrorMessage(error, messages) ?? error.message)
+            : messages(msg("An error occurred.")),
+      });
+    }
+  };
+
   useImperativeHandle(ref, () => ({
     steerNext(repeat) {
       const next = queued[0];
@@ -248,7 +306,7 @@ export function QueuedRunsControl({
       ) {
         return true;
       }
-      if (!repeat && busyRunId === null) void sendQueuedMessage(next.run.id);
+      if (!repeat && !busy) void sendQueuedMessage(next.run.id);
       return true;
     },
     // Leave the key to caret navigation while editing.
@@ -260,7 +318,7 @@ export function QueuedRunsControl({
         props.editingRunId !== null ||
         props.isSavingEdit === true ||
         props.editBlockedReason !== null ||
-        busyRunId !== null
+        busy
       ) {
         return false;
       }
@@ -280,11 +338,14 @@ export function QueuedRunsControl({
   if (items.length === 0) return null;
 
   const remove = async (runId: RunId) => {
+    if (steerInFlightRef.current) return;
+    steerInFlightRef.current = true;
     setBusyRunId(runId);
     await cancel({
       environmentId: props.environmentId,
       input: { threadId: props.threadId, runId },
     });
+    steerInFlightRef.current = false;
     setBusyRunId(null);
   };
 
@@ -292,12 +353,15 @@ export function QueuedRunsControl({
   const visibleItems = collapsible && !showAll ? items.slice(0, QUEUE_VISIBLE_ROWS - 1) : items;
 
   const move = async (runId: RunId, beforeRunId: RunId | null, expand: boolean) => {
+    if (steerInFlightRef.current) return;
     if (expand) setShowAll(true);
+    steerInFlightRef.current = true;
     setBusyRunId(runId);
     const result = await reorder({
       environmentId: props.environmentId,
       input: { threadId: props.threadId, runId, beforeRunId },
     });
+    steerInFlightRef.current = false;
     setBusyRunId(null);
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       toastManager.add({
@@ -378,7 +442,7 @@ export function QueuedRunsControl({
                               size="icon-xs"
                               variant="ghost-muted"
                               aria-label={title}
-                              disabled={busyRunId !== null || beforeRunId === undefined}
+                              disabled={busy || beforeRunId === undefined}
                               onClick={() => {
                                 if (item.runId === null || beforeRunId === undefined) return;
                                 void move(
@@ -422,7 +486,7 @@ export function QueuedRunsControl({
                       <Button
                         size="xs"
                         variant="ghost-muted"
-                        disabled={item.runId === null || busyRunId !== null}
+                        disabled={item.runId === null || busy}
                         onClick={() => {
                           if (item.runId !== null) {
                             void sendQueuedMessage(item.runId);
@@ -488,7 +552,7 @@ export function QueuedRunsControl({
                         disabled={
                           item.runId === null ||
                           !item.editable ||
-                          busyRunId !== null ||
+                          busy ||
                           props.isSavingEdit === true ||
                           props.editBlockedReason !== null
                         }
@@ -512,7 +576,7 @@ export function QueuedRunsControl({
                           size="icon-xs"
                           variant="ghost-muted"
                           aria-label={gt`Remove queued message`}
-                          disabled={item.runId === null || busyRunId !== null}
+                          disabled={item.runId === null || busy}
                           onClick={() => {
                             if (item.runId !== null) void remove(item.runId);
                           }}
@@ -533,33 +597,65 @@ export function QueuedRunsControl({
           );
         })}
       </ol>
-      {collapsible ? (
-        <div className="self-end pe-1 text-xs pointer-coarse:[&_[data-slot=inline-button]]:relative pointer-coarse:[&_[data-slot=inline-button]]:after:absolute pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-x-1.5 pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-y-3.5">
-          <InlineButton
-            tone="muted"
-            aria-expanded={showAll}
-            aria-controls={queueListId}
-            // Keep the composer focused; keyboard activation still works.
-            onPointerDown={(event) => event.preventDefault()}
-            onClick={() => setShowAll((value) => !value)}
-          >
-            {showAll
-              ? gt`Show fewer`
-              : gt`${plural(
-                  { count: items.length },
-                  {
-                    one: part`Show all ${{ count: items.length }} queued`,
-                    other: part`Show all ${{ count: items.length }} queued`,
-                  },
-                )}`}
-            <ChevronDownIcon
-              aria-hidden
-              className={cn(
-                "size-3.5 transition-transform duration-150 motion-reduce:transition-none",
-                showAll && "rotate-180",
-              )}
-            />
-          </InlineButton>
+      {collapsible || showSendAll ? (
+        <div className="flex items-center justify-end gap-2 pe-1 text-xs">
+          {collapsible ? (
+            <div className="pointer-coarse:[&_[data-slot=inline-button]]:relative pointer-coarse:[&_[data-slot=inline-button]]:after:absolute pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-x-1.5 pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-y-3.5">
+              <InlineButton
+                tone="muted"
+                aria-expanded={showAll}
+                aria-controls={queueListId}
+                // Keep the composer focused; keyboard activation still works.
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => setShowAll((value) => !value)}
+              >
+                {showAll
+                  ? gt`Show fewer`
+                  : gt`${plural(
+                      { count: items.length },
+                      {
+                        one: part`Show all ${{ count: items.length }} queued`,
+                        other: part`Show all ${{ count: items.length }} queued`,
+                      },
+                    )}`}
+                <ChevronDownIcon
+                  aria-hidden
+                  className={cn(
+                    "size-3.5 transition-transform duration-150 motion-reduce:transition-none",
+                    showAll && "rotate-180",
+                  )}
+                />
+              </InlineButton>
+            </div>
+          ) : null}
+          {showSendAll ? (
+            <SharedTooltipTrigger
+              render={<span className="flex shrink-0" />}
+              label={
+                props.editingRunId !== null || props.isSavingEdit === true
+                  ? gt`Finish editing before sending all queued messages`
+                  : gt`${plural(
+                      { count: steerableRunIds.length },
+                      {
+                        one: part`Send ${{ count: steerableRunIds.length }} queued message into the current turn`,
+                        other: part`Send all ${{ count: steerableRunIds.length }} queued messages into the current turn`,
+                      },
+                    )}`
+              }
+            >
+              <Button
+                size="xs"
+                variant="ghost-muted"
+                disabled={sendAllDisabled}
+                onClick={() => {
+                  void sendAllQueuedMessages();
+                }}
+              >
+                <ArrowUpIcon />
+                <T>Send all</T>
+              </Button>
+            </SharedTooltipTrigger>
+          ) : null}
         </div>
       ) : null}
     </section>

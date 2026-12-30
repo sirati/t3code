@@ -3833,6 +3833,8 @@
   "43d4ed1d0f0b2b36": "Otwórz nadrzędny",
   "79439ef13d052933": "Kolejka wstrzymana",
   "9df6e76c54408bf3": "Wznów kolejkę",
+  "0c8ce837097695ac": "Wyślij wszystkie",
+  "5762b81c5ebb5adc": ["Nie udało się wysłać wiadomości z kolejki. ", ["reason"]],
   "5ac735f4140f3a07": ["Could not send queued message. ", ["reason"]],
   "6d49600afc9dede2": "Brak wiadomości czekających w tej kolejce.",
   "509a461bc24d0107": "Załączniki",
@@ -14111,8 +14113,22 @@
   "234faf7d865dd9e7": "Nie udało się przeszukać wiadomości wątku",
   "de4527462589ccca": ["Brak wątków w ", ["project"]],
   "660cc8dae49b790d": "Nie udało się wysłać wiadomości z kolejki",
+  "dda30421d5aadcde": "Nie udało się wysłać wiadomości z kolejki",
   "5d10a3131a8d5949": "Automatyzacja",
   "4fb2612d7b539d95": "Nie udało się wznowić kolejki",
+  "59a5986fcb74e47f": "Zakończ edycję przed wysłaniem wszystkich wiadomości w kolejce",
+  "9186e61935a7041f": [
+    [
+      "count",
+      "plural",
+      {
+        "few": ["Wyślij wszystkie ", ["count"], " wiadomości z kolejki do bieżącej tury"],
+        "many": ["Wyślij wszystkie ", ["count"], " wiadomości z kolejki do bieżącej tury"],
+        "one": ["Wyślij ", ["count"], " wiadomość z kolejki do bieżącej tury"],
+        "other": ["Wyślij wszystkie ", ["count"], " wiadomości z kolejki do bieżącej tury"]
+      }
+    ]
+  ],
   "88fd7892a67d9bac": "Otwiera tę wiadomość w composerze do edycji",
   "b5e9dcc6e500bf20": ["Wyślij teraz, wiadomość w kolejce ", ["number"]],
   "2ef0a0cae25e2ffd": "Kolejka wstrzymana",

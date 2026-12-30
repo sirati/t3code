@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   workflow: null as unknown,
   commandResult: undefined as unknown,
   commandCalls: 0,
+  commandInputs: [] as Array<unknown>,
 }));
 
 vi.mock(import("@t3tools/client-runtime/state/thread-workflows"), async (importOriginal) => ({
@@ -88,8 +89,9 @@ vi.mock(import("../../state/threads"), async (importOriginal) => {
 
 vi.mock(import("../../state/use-atom-command"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useAtomCommand: (() => async () => {
+  useAtomCommand: (() => async (input: unknown) => {
     state.commandCalls += 1;
+    state.commandInputs.push(input);
     return state.commandResult;
   }) as never,
 }));
@@ -111,6 +113,7 @@ function setup() {
   state.workflow = null;
   state.commandResult = undefined;
   state.commandCalls = 0;
+  state.commandInputs = [];
 }
 
 const baseProps = {
@@ -274,4 +277,125 @@ it("shows model mentions in a queued message as chips", async () => {
   await expect
     .element(page.getByText("model:codex/gpt-6.1", { exact: false }))
     .not.toBeInTheDocument();
+});
+
+it("shows Send all when multiple queued messages can steer and sends them in order", async () => {
+  setup();
+  const activeRunId = RunId.make("run:active");
+  const firstId = RunId.make("run:first");
+  const slashId = RunId.make("run:slash");
+  const secondId = RunId.make("run:second");
+  const thirdId = RunId.make("run:third");
+  state.workflow = {
+    activeRun: { id: activeRunId },
+    canPromoteToSteer: true,
+    promoteSkipsCompaction: false,
+    canSendNow: false,
+    queuedRuns: [
+      {
+        run: { id: firstId, userMessageId: "message:first" },
+        text: "First follow up",
+        attachments: [],
+        stopBlocksPromotion: false,
+        startsOwnTurn: false,
+      },
+      {
+        run: { id: slashId, userMessageId: "message:slash" },
+        text: "/compact",
+        attachments: [],
+        stopBlocksPromotion: false,
+        startsOwnTurn: false,
+      },
+      {
+        run: { id: secondId, userMessageId: "message:second" },
+        text: "Second follow up",
+        attachments: [],
+        stopBlocksPromotion: false,
+        startsOwnTurn: false,
+      },
+      {
+        run: { id: thirdId, userMessageId: "message:third" },
+        text: "Third follow up",
+        attachments: [],
+        stopBlocksPromotion: false,
+        startsOwnTurn: false,
+      },
+    ],
+  };
+  await using screen = await renderQueue();
+
+  // Visible alongside the collapsed queue toggle even when > 3 messages are queued.
+  await expect.element(page.getByRole("button", { name: "Show all 4 queued" })).toBeVisible();
+  const sendAllButton = page.getByRole("button", { name: "Send all" });
+  await expect.element(sendAllButton).toBeEnabled();
+
+  // Disabled while editing a queued message.
+  await screen.rerender(<QueuedRunsControl {...baseProps} editingRunId={firstId} />);
+  await expect.element(sendAllButton).toBeDisabled();
+
+  // Re-enabled once editing clears; clicking sends only steerable messages in order.
+  await screen.rerender(<QueuedRunsControl {...baseProps} editingRunId={null} />);
+  await sendAllButton.click();
+  expect(state.commandInputs).toEqual([
+    {
+      environmentId: "environment:test",
+      input: { threadId: "thread:test", queuedRunId: firstId, targetRunId: activeRunId },
+    },
+    {
+      environmentId: "environment:test",
+      input: { threadId: "thread:test", queuedRunId: secondId, targetRunId: activeRunId },
+    },
+    {
+      environmentId: "environment:test",
+      input: { threadId: "thread:test", queuedRunId: thirdId, targetRunId: activeRunId },
+    },
+  ]);
+
+  // Hidden when idle, during compaction, or with fewer than 2 steerable messages.
+  state.workflow = {
+    ...(state.workflow as object),
+    queuedRuns: [
+      {
+        run: { id: firstId, userMessageId: "message:first" },
+        text: "Only steerable",
+        attachments: [],
+        stopBlocksPromotion: false,
+        startsOwnTurn: false,
+      },
+      {
+        run: { id: slashId, userMessageId: "message:slash" },
+        text: "/compact",
+        attachments: [],
+        stopBlocksPromotion: false,
+        startsOwnTurn: false,
+      },
+    ],
+  };
+  await screen.rerender(<QueuedRunsControl {...baseProps} />);
+  await expect.element(sendAllButton).not.toBeInTheDocument();
+
+  state.workflow = {
+    activeRun: null,
+    canPromoteToSteer: false,
+    promoteSkipsCompaction: false,
+    canSendNow: true,
+    queuedRuns: [
+      {
+        run: { id: firstId, userMessageId: "message:first" },
+        text: "First",
+        attachments: [],
+        stopBlocksPromotion: false,
+        startsOwnTurn: false,
+      },
+      {
+        run: { id: secondId, userMessageId: "message:second" },
+        text: "Second",
+        attachments: [],
+        stopBlocksPromotion: false,
+        startsOwnTurn: false,
+      },
+    ],
+  };
+  await screen.rerender(<QueuedRunsControl {...baseProps} />);
+  await expect.element(sendAllButton).not.toBeInTheDocument();
 });

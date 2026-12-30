@@ -15,6 +15,7 @@ import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as AntigravityUsage from "./AntigravityUsage.ts";
 import {
@@ -286,6 +287,46 @@ describe("AntigravityUsage incremental persistence", () => {
           const replayed = yield* usage.scan({ ...scanInput(dataDir), fromMemory: true });
           assert.equal(totalInputTokens(replayed), 60);
         }).pipe(Effect.provide(makeUsageLayer(stateDir, homeDir, thresholds)));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "evicts idle in-memory caches after idleEvictMs and reloads cleanly on subsequent scans",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-evict-" }),
+        );
+        const stateDir = path.join(root, "state");
+        const homeDir = path.join(root, "home");
+        const dataDir = path.join(root, "data");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.makeDirectory(homeDir, { recursive: true });
+        yield* fs.makeDirectory(dataDir, { recursive: true });
+
+        const dbA = path.join(dataDir, "session-a.db");
+        yield* seedSessionDb(dbA, "resp-1", 100);
+
+        yield* Effect.gen(function* () {
+          const usage = yield* AntigravityUsage.AntigravityUsage;
+          const first = yield* usage.scan(scanInput(dataDir));
+          assert.equal(totalInputTokens(first), 100);
+          yield* usage.awaitPersisted;
+
+          // Advance past idleEvictMs so in-memory databases and resolved snapshots are released.
+          yield* TestClock.adjust("2 seconds");
+
+          // Both fromMemory and live scans reload transparently from the persisted cache.
+          const fromMemory = yield* usage.scan({ ...scanInput(dataDir), fromMemory: true });
+          assert.equal(totalInputTokens(fromMemory), 100);
+
+          yield* seedSessionDb(dbA, "resp-2", 40);
+          const updated = yield* usage.scan(scanInput(dataDir));
+          assert.equal(totalInputTokens(updated), 140);
+          yield* usage.awaitPersisted;
+        }).pipe(Effect.provide(makeUsageLayer(stateDir, homeDir, { idleEvictMs: 1_000 })));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

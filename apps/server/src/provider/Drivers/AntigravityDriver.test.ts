@@ -694,6 +694,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           T3_ACP_MCP_AUTHORIZATION: "Bearer antigravity-thread-token",
           T3_ACP_MCP_NODE: process.execPath,
           T3_ACP_MCP_ENTRYPOINT: entrypoint,
+          AGY_RELAY_TARGET_MODEL: "gemini-test-low",
         });
         // Model refresh and sign-in launches are not part of a thread.
         expect(agentLaunches[0]?.environment).toMatchObject({
@@ -703,6 +704,67 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           T3_ACP_MCP_NODE: "/ambient/node",
           T3_ACP_MCP_ENTRYPOINT: "/ambient/entrypoint.mjs",
         });
+        expect(agentLaunches[0]?.environment.AGY_RELAY_TARGET_MODEL).toBeUndefined();
+        yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "resolves default model selections into AGY_RELAY_TARGET_MODEL and rewrites direct relay URLs",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          environment: [
+            { name: "CLOUD_CODE_URL", value: "http://127.0.0.1:8317/agy/test-inst" },
+            {
+              name: "USER_INFO_OVERRIDE_URL",
+              value: "http://127.0.0.1:8317/agy/test-inst/oauth2/v2/userinfo",
+            },
+          ],
+        });
+        yield* h.refresh();
+        const threadId = ThreadId.make("thread-antigravity-relay-default-model");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const workspace = yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-relay-" });
+            const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: workspace,
+            });
+            const modelSelection = {
+              instanceId: h.instance.instanceId,
+              model: ANTIGRAVITY_DEFAULT_MODEL,
+            };
+            const session = yield* h.instance.orchestrationAdapter.openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make(
+                "provider-session-antigravity-relay-default-model",
+              ),
+              modelSelection,
+              runtimePolicy,
+            });
+            yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+          }),
+        );
+
+        const agentLaunches = h.launches.filter(
+          (launch) => launch.command === h.first.executablePath,
+        );
+        expect(agentLaunches).toHaveLength(2);
+        // Refresh has no target model, so relay URLs stay model-less.
+        expect(agentLaunches[0]?.environment.AGY_RELAY_TARGET_MODEL).toBeUndefined();
+        expect(agentLaunches[0]?.environment.CLOUD_CODE_URL).toBe(
+          "http://127.0.0.1:8317/agy/test-inst",
+        );
+        // Opening a session resolves the default alias to the concrete model slug.
+        expect(agentLaunches[1]?.environment.AGY_RELAY_TARGET_MODEL).toBe("gemini-test-low");
+        expect(agentLaunches[1]?.environment.CLOUD_CODE_URL).toBe(
+          "http://127.0.0.1:8317/agy/test-inst/model/gemini-test-low",
+        );
+        expect(agentLaunches[1]?.environment.USER_INFO_OVERRIDE_URL).toBe(
+          "http://127.0.0.1:8317/agy/test-inst/model/gemini-test-low/oauth2/v2/userinfo",
+        );
         yield* h.assertClosed;
       }),
   );

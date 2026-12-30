@@ -100,6 +100,8 @@ export type AntigravityAdapterRuntimeInput = Omit<
 > & {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly profileMcpLogFile?: string;
+  readonly initialModelSelection?: ModelSelection;
+  readonly targetModel?: string;
 };
 
 // A child transcript can still encode the thinking level in the model ID.
@@ -211,12 +213,20 @@ export function makeAntigravityAcpAdapterFlavor(
             );
       let profileMcpChecked = false;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
+      const requestedModel = input.initialModelSelection?.model;
+      const targetModel =
+        requestedModel === undefined
+          ? undefined
+          : requestedModel === ANTIGRAVITY_DEFAULT_MODEL || requestedModel === "default"
+            ? yield* options.defaultModel
+            : requestedModel;
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
           options.makeRuntime({
             ...input,
             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
+            ...(targetModel === undefined ? {} : { targetModel }),
             clientFileReads: true,
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
             eagerMcpServers: ["t3-code"],

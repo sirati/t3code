@@ -5961,6 +5961,46 @@ describe("OrchestratorMcpService thread stop", () => {
     }),
   );
 
+  it.effect("t3_thread_send mode:steer starts an idle thread cleanly instead of rejecting", () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("mcp-thread-send-steer-idle");
+      const layerTest = layerIsolatedMcpEnvironment({
+        name: "mcp-thread-send-steer-idle",
+        adapters: [liveAdapter(cwd)],
+      });
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:steer-idle"),
+          threadId,
+          projectId: ProjectId.make("project:mcp-send-steer-idle"),
+          title: "Idle steer target",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const sent = yield* service.sendToThread(client, {
+          threadId,
+          message: "Start idle thread via steer",
+          mode: "steer",
+          clientRequestId: "steer-idle-1",
+        });
+        assert.equal(sent.delivery, "started");
+        assert.isNotNull(sent.runId);
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(projection.runs.length, 1);
+        assert.equal(projection.runs[0]?.id, sent.runId);
+      }).pipe(Effect.provide(layerTest));
+    }),
+  );
+
   it.effect(
     "task_cancel cancels a parent-queued follow-up and task_status accepts the listed id only from the owner",
     () =>

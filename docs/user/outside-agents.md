@@ -65,3 +65,68 @@ t3 thread list
 - `t3 thread list` shows a thread that asked a question as `needs input`. `t3 thread send` answers that question instead of queuing a new turn. With `--fresh` it exits with an error until the question is answered.
 - `t3 thread settle` moves a finished thread out of the active list, as Settle does in the app. A new message brings it back, or run `t3 thread unsettle`.
 - `t3 thread show --json` gives each message `createdBy` (`user`, `agent`, or `system`), `creationSource`, and `senderThreadId`. `creationSource` records how the message reached the thread (`web`, `mobile`, `mcp`, `provider`, or `server`). For messages sent from the composer, the web and desktop apps use `web` and the mobile app uses `mobile`. The Nitro mobile trial uses `mobile` for new chats and `web` for follow-ups. `mcp` covers sends from another thread, an outside agent, or a `t3 thread` command. A person's answer to an agent's question can have `creationSource` set to `server`. A `null` `createdBy` or `creationSource` means that detail is unknown. A `null` `senderThreadId` means no thread on this machine is recorded as the sender. A sender on a linked machine is not shown.
+
+## Send workflow warnings to an agent
+
+Capture the thread ID inside the agent's shell when starting the workflow. Pass it to your program as an argument, for example `my-check --thread-id "$(t3 thread id)"`. The command reads `T3CODE_THREAD_ID` and fails outside a T3 agent shell. Treat the ID as an opaque string. Some threads have a UUID, others have a prefix or a longer ID.
+
+On the server host, a workflow running as the T3 owner can send a warning directly. Use `-` to read the message from stdin.
+
+```sh
+t3 thread notify "$thread_id" "Build failed in the parser tests" --request-id "build-782:parser" --json
+```
+
+For a separate service, issue a dedicated bearer token on the host with `t3 auth session issue --scope threads:notify --label build-checks --ttl 30d --token-only`. Store it in the service's secret storage. This grant can send messages to writable threads across the environment and trigger provider work. It does not grant transcript access. The thread ID alone grants no access.
+
+```python
+import json, os, urllib.parse, urllib.request
+
+target = urllib.parse.quote(os.environ["THREAD_ID"], safe="")
+url = os.environ["T3_URL"].rstrip("/") + "/api/orchestration/threads/" + target + "/messages"
+request = urllib.request.Request(url, data=json.dumps({
+    "message": "Build failed in the parser tests",
+    "clientRequestId": "build-782:parser",
+    "mode": "auto",
+}).encode(), headers={
+    "Authorization": "Bearer " + os.environ["T3_NOTIFY_TOKEN"],
+    "Content-Type": "application/json",
+})
+with urllib.request.urlopen(request, timeout=30) as response:
+    print(json.load(response))
+```
+
+Use the server's base URL for `T3_URL`. The default `auto` mode starts an idle thread, steers a running turn when possible, or queues the warning. A pending question or approval stays unanswered. Use `queue` for a new turn or `steer` to require an active target. The CLI accepts the same modes through `--mode`.
+
+Messages carry an `[External notification]` prefix. A successful response includes `threadId`, `messageId`, `runId`, `status`, and `delivery`. Acceptance does not guarantee that the agent has read the warning. For retries, reuse the same optional `clientRequestId` and message within a thread. Use a different ID for each distinct event. Messages are limited to 32,768 characters and request IDs to 256.
+
+### Look up a thread title by ID
+
+Use the `threads:read-title` scope to resolve a thread's title without granting transcript access. If the thread is a subagent, the response also identifies its parent thread and parent title.
+
+On the server host:
+
+```sh
+t3 thread title "$thread_id" --json
+```
+
+For an external service, issue a bearer token with `--scope threads:read-title` (or repeat `--scope` to combine it with `threads:notify`):
+
+```sh
+t3 auth session issue --scope threads:read-title --label build-checks --ttl 30d --token-only
+```
+
+Then query `GET /api/orchestration/threads/{threadId}/title` with `Authorization: Bearer <token>`:
+
+```json
+{
+  "threadId": "subagent-1",
+  "title": "Run parser tests",
+  "isSubagent": true,
+  "parent": {
+    "threadId": "parent-1",
+    "title": "Fix parser regression"
+  }
+}
+```
+
+For top-level or forked threads, `isSubagent` is `false` and `parent` is `null`. For cross-environment delegated subagents, `parent` also includes `environmentId`.

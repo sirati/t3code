@@ -3,6 +3,7 @@ import {
   DatabaseReclaimError,
   type DatabaseStorageStatus,
 } from "@t3tools/contracts/settings";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -115,7 +116,7 @@ const make = Effect.gen(function* () {
             incrementalVacuum: autoVacuum === 2,
           };
           return layout;
-        }),
+        }).pipe(NodeSqliteClient.readOnly),
   );
   const readPages = Effect.gen(function* () {
     const { pageSize, incrementalVacuum } = yield* readLayout;
@@ -126,7 +127,7 @@ const make = Effect.gen(function* () {
       reclaimableBytes: (free[0]?.freelist_count ?? 0) * pageSize,
       incrementalVacuum,
     };
-  });
+  }).pipe(NodeSqliteClient.readOnly);
   const publishStatus = Effect.gen(function* () {
     if (!doctorTargetsThisDatabase) return;
     const { databaseBytes, reclaimableBytes, incrementalVacuum } = yield* readPages;

@@ -25886,5 +25886,25 @@
   "c92bbabf1eecd3d7": "Prośby o dołączenie do T3 Connect",
   "af82430ae1f4707a": "Wyświetl powiadomienie, gdy maszyna poprosi o dołączenie. Zamknięcie powiadomienia lub odrzucenie prośby wycisza nowe powiadomienia na 24 godziny.",
   "01a419e11bbdf6df": "Dodaj maszynę",
-  "db97f5806fa2df30": "Zgłoszona nazwa"
+  "db97f5806fa2df30": "Zgłoszona nazwa",
+  "3c90bd1023591977": "Przerywanie wątku w celu forka…",
+  "440adcd81c36ce77": "Przerwano wątek w celu forka",
+  "233b6031315c1deb": "Przerwano wątek w celu forka · Kontynuowano",
+  "c714e1a0864afa51": "Kontynuowano po forku",
+  "f96abb0e50e1c725": "Przerywanie wątku w celu forka",
+  "da8861c624616ffa": "Kontynuowanie po forku",
+  "458beb206bbbc2c0": [
+    "Przerwano o ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "d824d0e996e13cfa": [
+    "Kontynuowano o ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ]
 }

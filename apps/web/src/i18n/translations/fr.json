@@ -24287,5 +24287,25 @@
   "c92bbabf1eecd3d7": "Demandes d’accès à T3 Connect",
   "af82430ae1f4707a": "Afficher une notification lorsqu’une machine demande à rejoindre T3 Connect. Fermer la notification ou refuser la demande suspend les notifications pendant 24 heures.",
   "01a419e11bbdf6df": "Ajouter une machine",
-  "db97f5806fa2df30": "Nom déclaré"
+  "db97f5806fa2df30": "Nom déclaré",
+  "3c90bd1023591977": "Interruption du fil pour créer un fork…",
+  "440adcd81c36ce77": "Fil interrompu pour créer un fork",
+  "233b6031315c1deb": "Fil interrompu pour créer un fork · Repris",
+  "c714e1a0864afa51": "Repris après le fork",
+  "f96abb0e50e1c725": "Interruption du fil pour créer un fork",
+  "da8861c624616ffa": "Reprise après le fork",
+  "458beb206bbbc2c0": [
+    "Interrompu à ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "d824d0e996e13cfa": [
+    "Repris à ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ]
 }

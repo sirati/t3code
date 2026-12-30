@@ -1,4 +1,9 @@
-import { ThreadId, type WorktreeSetupSnapshot } from "@t3tools/contracts";
+import {
+  RESUME_AFTER_FORK_PROMPT,
+  ThreadId,
+  YIELD_TO_FORK_PROMPT,
+  type WorktreeSetupSnapshot,
+} from "@t3tools/contracts";
 import {
   CheckpointRef,
   NodeId,
@@ -4276,4 +4281,156 @@ describe("deferredTurn anchors under toolCallVisibility", () => {
       expect(legacyCollapsed.some((row) => row.kind === "turn-fold")).toBe(false);
     },
   );
+
+  it("melts paired fork yield+continue rows, preserves intervening assistant replies, and leaves human continue untouched", () => {
+    const run1 = RunId.make("run-fork-1");
+    const run2 = RunId.make("run-fork-2");
+    const msgEntry = (
+      id: string,
+      role: "user" | "assistant",
+      text: string,
+      createdAt: string,
+      extra?: Partial<Extract<TimelineEntry, { kind: "message" }>["message"]>,
+    ): TimelineEntry => ({
+      kind: "message",
+      id: `entry:${id}`,
+      createdAt,
+      message: {
+        id: MessageId.make(id),
+        role,
+        text,
+        runId: role === "assistant" ? run1 : run1,
+        createdAt,
+        updatedAt: createdAt,
+        streaming: false,
+        ...extra,
+      },
+    });
+
+    const pairedRows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        msgEntry("user-1", "user", "Run the migration", "2026-04-01T10:00:00.000Z", {
+          createdBy: "user",
+          creationSource: "web",
+        }),
+        msgEntry(
+          "cache-fork:yield-msg:1",
+          "user",
+          YIELD_TO_FORK_PROMPT,
+          "2026-04-01T10:00:10.000Z",
+          {
+            createdBy: "system",
+            creationSource: "server",
+            inputIntent: "steer",
+          },
+        ),
+        msgEntry(
+          "assistant-1",
+          "assistant",
+          "Pausing cleanly for fork.",
+          "2026-04-01T10:00:12.000Z",
+        ),
+        msgEntry(
+          "cache-fork:continue-msg:1",
+          "user",
+          RESUME_AFTER_FORK_PROMPT,
+          "2026-04-01T10:00:15.000Z",
+          {
+            runId: run2,
+            createdBy: "system",
+            creationSource: "server",
+          },
+        ),
+        msgEntry("assistant-2", "assistant", "Migration complete.", "2026-04-01T10:00:25.000Z", {
+          runId: run2,
+        }),
+        msgEntry("user-continue", "user", "continue", "2026-04-01T10:00:30.000Z", {
+          runId: null,
+          createdBy: "user",
+          creationSource: "web",
+        }),
+      ],
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+
+    const messageRows = pairedRows.filter(
+      (row): row is Extract<MessagesTimelineRow, { kind: "message" }> => row.kind === "message",
+    );
+    expect(messageRows.map((row) => row.message.id)).toEqual([
+      "user-1",
+      "cache-fork:yield-msg:1",
+      "assistant-1",
+      "assistant-2",
+      "user-continue",
+    ]);
+    expect(messageRows[1]?.forkDisruption).toEqual({
+      kind: "yield",
+      continued: true,
+      active: false,
+      continueMessageId: "cache-fork:continue-msg:1",
+      continueCreatedAt: "2026-04-01T10:00:15.000Z",
+    });
+    expect(messageRows[1]?.revertTurnCount).toBeUndefined();
+    expect(messageRows[4]?.forkDisruption).toBeUndefined();
+
+    const activeYieldRows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        msgEntry(
+          "cache-fork:yield-msg:live",
+          "user",
+          YIELD_TO_FORK_PROMPT,
+          "2026-04-01T10:01:00.000Z",
+          {
+            runId: run1,
+            createdBy: "system",
+            creationSource: "server",
+            inputIntent: "steer",
+          },
+        ),
+      ],
+      isWorking: true,
+      runningRunId: run1,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    const liveYieldRow = activeYieldRows.find(
+      (row): row is Extract<MessagesTimelineRow, { kind: "message" }> =>
+        row.kind === "message" && row.message.id === "cache-fork:yield-msg:live",
+    );
+    expect(liveYieldRow?.forkDisruption).toEqual({
+      kind: "yield",
+      continued: false,
+      active: true,
+    });
+
+    const orphanContinueRows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        msgEntry(
+          "cache-fork:continue-msg:orphan",
+          "user",
+          RESUME_AFTER_FORK_PROMPT,
+          "2026-04-01T10:02:00.000Z",
+          {
+            runId: run2,
+            createdBy: "system",
+            creationSource: "server",
+          },
+        ),
+      ],
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    const orphanContinueRow = orphanContinueRows.find(
+      (row): row is Extract<MessagesTimelineRow, { kind: "message" }> =>
+        row.kind === "message" && row.message.id === "cache-fork:continue-msg:orphan",
+    );
+    expect(orphanContinueRow?.forkDisruption).toEqual({
+      kind: "continue",
+      continued: false,
+      active: false,
+    });
+  });
 });

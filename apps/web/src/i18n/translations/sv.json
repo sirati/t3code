@@ -24012,5 +24012,25 @@
   "c92bbabf1eecd3d7": "Förfrågningar om att gå med i T3 Connect",
   "af82430ae1f4707a": "Visa en avisering när en maskin vill ansluta. Om du stänger aviseringen eller avslår förfrågan tystas nya aviseringar i 24 timmar.",
   "01a419e11bbdf6df": "Lägg till maskin",
-  "db97f5806fa2df30": "Rapporterat namn"
+  "db97f5806fa2df30": "Rapporterat namn",
+  "3c90bd1023591977": "Avbryter tråd för att forka…",
+  "440adcd81c36ce77": "Avbröt tråd för att forka",
+  "233b6031315c1deb": "Avbröt tråd för att forka · Fortsatte",
+  "c714e1a0864afa51": "Fortsatte efter fork",
+  "f96abb0e50e1c725": "Avbryter tråd för att forka",
+  "da8861c624616ffa": "Fortsätter efter fork",
+  "458beb206bbbc2c0": [
+    "Avbruten kl. ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "d824d0e996e13cfa": [
+    "Fortsatte kl. ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ]
 }

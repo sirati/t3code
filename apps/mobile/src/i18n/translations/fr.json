@@ -14977,5 +14977,11 @@
   "35191466396e93e0": ["+", ["percent"], " % maintenant"],
   "eb1790e015a8b351": ["+", ["percent"], " % Réinitialisation imminente"],
   "8e371011c030c973": ["+", ["percent"], " % dans ", ["duration"]],
-  "69b9a667f6add019": ["Référence dans ", ["source"]]
+  "69b9a667f6add019": ["Référence dans ", ["source"]],
+  "3c90bd1023591977": "Interruption du fil pour créer un fork…",
+  "440adcd81c36ce77": "Fil interrompu pour créer un fork",
+  "233b6031315c1deb": "Fil interrompu pour créer un fork · Repris",
+  "c714e1a0864afa51": "Repris après le fork",
+  "f96abb0e50e1c725": "Interruption du fil pour créer un fork",
+  "da8861c624616ffa": "Reprise après le fork"
 }

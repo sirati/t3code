@@ -14965,5 +14965,11 @@
   "35191466396e93e0": ["+", ["percent"], " % jetzt"],
   "eb1790e015a8b351": ["+", ["percent"], " % Wird gleich zurückgesetzt"],
   "8e371011c030c973": ["+", ["percent"], " % in ", ["duration"]],
-  "69b9a667f6add019": ["Referenz in ", ["source"]]
+  "69b9a667f6add019": ["Referenz in ", ["source"]],
+  "3c90bd1023591977": "Thread wird zum Forken unterbrochen…",
+  "440adcd81c36ce77": "Thread zum Forken unterbrochen",
+  "233b6031315c1deb": "Thread zum Forken unterbrochen · Fortgesetzt",
+  "c714e1a0864afa51": "Nach Fork fortgesetzt",
+  "f96abb0e50e1c725": "Thread wird zum Forken unterbrochen",
+  "da8861c624616ffa": "Wird nach Fork fortgesetzt"
 }

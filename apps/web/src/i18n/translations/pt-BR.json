@@ -24188,5 +24188,25 @@
   "c92bbabf1eecd3d7": "Solicitações de entrada no T3 Connect",
   "af82430ae1f4707a": "Mostrar uma notificação quando uma máquina solicitar acesso. Dispensar a notificação ou rejeitar a solicitação silencia novas notificações por 24 horas.",
   "01a419e11bbdf6df": "Adicionar máquina",
-  "db97f5806fa2df30": "Nome informado"
+  "db97f5806fa2df30": "Nome informado",
+  "3c90bd1023591977": "Interrompendo thread para fazer fork…",
+  "440adcd81c36ce77": "Thread interrompida para fazer fork",
+  "233b6031315c1deb": "Thread interrompida para fazer fork · Continuada",
+  "c714e1a0864afa51": "Continuada após o fork",
+  "f96abb0e50e1c725": "Interrompendo thread para fazer fork",
+  "da8861c624616ffa": "Continuando após o fork",
+  "458beb206bbbc2c0": [
+    "Interrompida às ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "d824d0e996e13cfa": [
+    "Continuada às ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ]
 }

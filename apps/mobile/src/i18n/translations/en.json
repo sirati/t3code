@@ -14689,5 +14689,11 @@
   "35191466396e93e0": ["+", ["percent"], "% now"],
   "eb1790e015a8b351": ["+", ["percent"], "% Resets momentarily"],
   "8e371011c030c973": ["+", ["percent"], "% in ", ["duration"]],
-  "69b9a667f6add019": ["Reference in ", ["source"]]
+  "69b9a667f6add019": ["Reference in ", ["source"]],
+  "3c90bd1023591977": "Disrupting thread to fork…",
+  "440adcd81c36ce77": "Disrupted thread to fork",
+  "233b6031315c1deb": "Disrupted thread to fork · Continued",
+  "c714e1a0864afa51": "Continued after fork",
+  "f96abb0e50e1c725": "Disrupting thread to fork",
+  "da8861c624616ffa": "Continuing after fork"
 }

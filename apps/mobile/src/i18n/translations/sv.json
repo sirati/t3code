@@ -14775,5 +14775,11 @@
   "35191466396e93e0": ["+", ["percent"], " % nu"],
   "eb1790e015a8b351": ["+", ["percent"], " % Återställs strax"],
   "8e371011c030c973": ["+", ["percent"], " % om ", ["duration"]],
-  "69b9a667f6add019": ["Referens i ", ["source"]]
+  "69b9a667f6add019": ["Referens i ", ["source"]],
+  "3c90bd1023591977": "Avbryter tråd för att forka…",
+  "440adcd81c36ce77": "Avbröt tråd för att forka",
+  "233b6031315c1deb": "Avbröt tråd för att forka · Fortsatte",
+  "c714e1a0864afa51": "Fortsatte efter fork",
+  "f96abb0e50e1c725": "Avbryter tråd för att forka",
+  "da8861c624616ffa": "Fortsätter efter fork"
 }

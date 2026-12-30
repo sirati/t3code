@@ -172,6 +172,7 @@ import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
 import * as McpSignIn from "./mcpApps/McpSignIn.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
+import * as ProxyLimitRecoveryWire from "./orchestration-v2/ProxyLimitRecoveryWire.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
@@ -1456,10 +1457,10 @@ export function readRpcWireCacheKey(
 }
 
 export function decorateRpcProtocol(
-  _url: URL,
+  url: URL,
   protocol: RpcServer.Protocol["Service"],
 ): RpcServer.Protocol["Service"] {
-  return protocol;
+  return ProxyLimitRecoveryWire.forClientUrl(url, protocol);
 }
 
 // Keep telemetry per socket; several client types can connect simultaneously.

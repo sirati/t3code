@@ -5,6 +5,7 @@ import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
+  PROXY_LIMIT_RECOVERY_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   type EnvironmentAuthInvalidError,
   type EnvironmentConnectApprovalPendingError,
@@ -117,6 +118,7 @@ const remoteApiBaseUrl = (httpBaseUrl: string): string => {
 const isOrchestrationRequest = (url: string) => url.includes("/api/orchestration/");
 
 const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [
+  PROXY_LIMIT_RECOVERY_CAPABILITY,
   WORKSPACE_PROFILES_CAPABILITY,
   CLICKABLE_AGENT_SENDER_CAPABILITY,
 ] as const;

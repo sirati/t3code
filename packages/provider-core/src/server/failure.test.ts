@@ -17,6 +17,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import {
+  classifyUsageLimitText,
   knownProviderFailureMessage,
   makeProviderFailure,
   makeProviderFailureTurnItem,
@@ -87,6 +88,16 @@ it("reports an oversized provider request as not retryable instead of the gatewa
   }
 });
 
+it("retains proxy recovery tickets before truncating messages, including failures with no reset time", () => {
+  const failure = makeProviderFailure({
+    class: "provider_error",
+    message: `${"busy ".repeat(1000)}[cliproxy-recovery:K5wVx3M9Sq1zAx7B]`,
+  });
+  assert.equal(failure.class, "usage_limit");
+  assert.equal(failure.proxyRecoveryId, "K5wVx3M9Sq1zAx7B");
+  assert.isUndefined(failure.resetAt);
+  assert.isUndefined(makeProviderFailure({ message: "[cliproxy-recovery:short]" }).proxyRecoveryId);
+});
 it("does not expose arbitrary cause messages and preserves explicit messages", () => {
   const cause = new Error("Adapter failed", {
     cause: new Error("Session expired. Sign in again."),
@@ -302,3 +313,35 @@ it.effect("keys terminal failure items by provider turn across retries and fallb
     assert.equal(firstAttempt.ordinal, 101);
   }).pipe(Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)))),
 );
+
+it("preserves structured usage_limit failure metadata attached to adapter startup/resume errors", () => {
+  const now = DateTime.makeUnsafe("2026-12-23T14:40:00.000Z");
+  const parsed = classifyUsageLimitText(
+    "RESOURCE_EXHAUSTED (code 429): Quota exhausted. Resets in 4m42s. [cliproxy-recovery:AgQuota123456789]",
+    { now },
+  );
+  assert.isDefined(parsed);
+  assert.equal(parsed?.class, "usage_limit");
+  assert.equal(parsed?.resetAt, "2026-12-23T14:44:42.000Z");
+  assert.equal(parsed?.proxyRecoveryId, "AgQuota123456789");
+  assert.equal(parsed?.retryable, true);
+  assert.isUndefined(classifyUsageLimitText("Internal server error"));
+
+  const resumeError = new ProviderAdapter.ProviderAdapterResumeThreadError({
+    driver: ProviderDriverKind.make("antigravity"),
+    providerSessionId: ProviderSessionId.make("provider-session:usage-limit"),
+    providerThreadId: ProviderThreadId.make("provider-thread:usage-limit"),
+    failure: parsed,
+    cause: new Error("RESOURCE_EXHAUSTED"),
+  });
+  assert.equal(knownProviderFailureMessage(resumeError), parsed?.message);
+  const settled = makeProviderFailure({
+    cause: resumeError,
+    message: knownProviderFailureMessage(resumeError),
+    class: "provider_error",
+  });
+  assert.equal(settled.class, "usage_limit");
+  assert.equal(settled.resetAt, "2026-12-23T14:44:42.000Z");
+  assert.equal(settled.proxyRecoveryId, "AgQuota123456789");
+  assert.equal(settled.retryable, true);
+});

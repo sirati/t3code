@@ -5544,13 +5544,26 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             ),
           ),
       ),
-      resumeThread: Effect.fn("OpenCode2Adapter.resumeThread")(
-        function* (threadInput) {
+      resumeThread: Effect.fn("OpenCode2Adapter.resumeThread")(function* (threadInput) {
+        let missingSession = false;
+        return yield* Effect.gen(function* () {
+          if (
+            threadInput.providerThread.nativeThreadRef?.nativeId == null ||
+            threadInput.providerThread.nativeThreadRef.nativeId.trim().length === 0
+          ) {
+            missingSession = true;
+          }
           const sessionId = yield* sessionIdOf(threadInput.providerThread);
           if (threadInput.runtimePolicy !== undefined) {
             yield* readModelsOnce(threadInput.runtimePolicy.cwd);
           }
-          const native = yield* client.session.get({ sessionID: Session.ID.make(sessionId) });
+          const native = yield* client.session.get({ sessionID: Session.ID.make(sessionId) }).pipe(
+            Effect.tapError((error) =>
+              Effect.sync(() => {
+                if (error._tag === "SessionNotFoundError") missingSession = true;
+              }),
+            ),
+          );
           const providerThread: OrchestrationV2ProviderThread = {
             ...threadInput.providerThread,
             providerSessionId: input.providerSessionId,
@@ -5581,21 +5594,20 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             });
           }
           return state.providerThread;
-        },
-        (effect, threadInput) =>
-          effect.pipe(
-            Effect.mapError((cause) =>
-              isProviderAdapterError(cause)
-                ? cause
-                : new ProviderAdapter.ProviderAdapterResumeThreadError({
-                    driver,
-                    providerSessionId: input.providerSessionId,
-                    providerThreadId: threadInput.providerThread.id,
-                    cause,
-                  }),
-            ),
+        }).pipe(
+          Effect.mapError((cause) =>
+            isProviderAdapterError(cause) && !missingSession
+              ? cause
+              : new ProviderAdapter.ProviderAdapterResumeThreadError({
+                  driver,
+                  providerSessionId: input.providerSessionId,
+                  providerThreadId: threadInput.providerThread.id,
+                  ...(missingSession ? { nativeSessionUnusable: "missing" as const } : {}),
+                  cause,
+                }),
           ),
-      ),
+        );
+      }),
       compactThread: (turnInput) =>
         runtime.startTurn({ ...turnInput, message: { ...turnInput.message, text: "/compact" } }),
       resumeTurn: (input) => runtime.startTurn(ProviderAdapter.resumeTurnInput(input)),

@@ -294,7 +294,9 @@ import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
+  classifyUsageLimitText,
   makeProviderFailure,
+  proxyRecoveryIdFromText,
   makeProviderRetryTurnItem,
   PROVIDER_RETRY_BUDGET_MS,
   providerProcessExitGuidance,
@@ -1017,6 +1019,48 @@ export class ClaudeAppendSystemPromptMissingValueError extends Schema.TaggedErro
 }
 
 const isClaudeAgentSdkQueryRunnerError = Schema.is(ClaudeAgentSdkQueryRunnerError);
+
+const CLAUDE_RESUME_AUTH_ERROR_PATTERN =
+  /\b(?:unauthorized|unauthenticated|authentication_error|authentication (?:required|failed|expired)|sign in|login required|not logged in|invalid api key|status\s*[:(]?\s*401\b)\b/iu;
+
+function hasClaudeConversationNotFoundCause(cause: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 8 && cause != null && !seen.has(cause); depth++) {
+    seen.add(cause);
+    if (Cause.isCause(cause)) {
+      cause = Cause.squash(cause);
+      continue;
+    }
+    if (Predicate.isTagged(cause, "ClaudeConversationNotFoundError")) return true;
+    if (typeof cause === "object" && "cause" in cause) {
+      cause = (cause as Record<string, unknown>).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+function claudeResumeCauseText(cause: unknown): string | undefined {
+  const parts: Array<string> = [];
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 8 && cause != null && !seen.has(cause); depth++) {
+    seen.add(cause);
+    if (Cause.isCause(cause)) {
+      cause = Cause.squash(cause);
+      continue;
+    }
+    if (cause instanceof Error && cause.message.length > 0) {
+      parts.push(cause.message);
+    }
+    if (typeof cause === "object" && "cause" in cause) {
+      cause = (cause as Record<string, unknown>).cause;
+    } else {
+      break;
+    }
+  }
+  return parts.length === 0 ? undefined : parts.join("\n");
+}
 
 const isClaudeConversationNotFound = (cause: Cause.Cause<ClaudeAgentSdkQueryRunnerError>) => {
   const error = Cause.squash(cause);
@@ -5942,6 +5986,11 @@ function providerFailureFromResult(
   failureHint?: string,
   usageLimited = false,
 ): OrchestrationV2ProviderFailure | null {
+  const proxyRecoveryId = proxyRecoveryIdFromText(
+    [failureHint, message.subtype === "success" ? message.result : message.errors.join("\n")].join(
+      "\n",
+    ),
+  );
   const gatewayResetAt =
     failureHint === undefined &&
     message.subtype === "success" &&
@@ -5957,6 +6006,7 @@ function providerFailureFromResult(
       : undefined;
   if (gatewayResetAt !== undefined) {
     return makeProviderFailure({
+      proxyRecoveryId,
       class: "usage_limit",
       message: "Claude API rate limit reached. Try again later.",
       code: "api_error_429",
@@ -5984,6 +6034,7 @@ function providerFailureFromResult(
       : terminalResultError(message.terminal_reason, failureHint ?? apiErrorMessage);
   if (message.subtype !== "success") {
     return makeProviderFailure({
+      proxyRecoveryId,
       message: listedError ?? structuredError ?? message.errors.join("\n"),
       code: message.subtype,
       class: failureClass,
@@ -6004,7 +6055,7 @@ function providerFailureFromResult(
             ? (/^API Error: Request rejected \(429\) · All credentials for model [^\s()]+ are cooling down(?: via provider [^\s()]+)? \((?:reset|retry) after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)/.exec(
                 message.result,
               ) ??
-                /^API Error: Request rejected \(429\) · All credentials for model [^\s()]+ are cooling down(?: via provider [^\s()]+)? \(last error: [\s\S]*\) \((?:reset|retry) after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)$/.exec(
+                /^API Error: Request rejected \(429\) · All credentials for model [^\s()]+ are cooling down(?: via provider [^\s()]+)? \(last error: [\s\S]*\) \((?:reset|retry) after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)(?: \[cliproxy-recovery:[A-Za-z0-9_-]{16}\])?$/.exec(
                   message.result,
                 ))
             : /\((?:reset|retry) after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)/.exec(
@@ -6014,6 +6065,7 @@ function providerFailureFromResult(
         )
       : undefined;
   return makeProviderFailure({
+    proxyRecoveryId,
     message: listedError ?? structuredError ?? failureHint ?? message.result,
     code:
       apiErrorStatus === null
@@ -18538,14 +18590,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 ),
               ),
           ),
-          resumeThread: Effect.fn("ClaudeAdapter.resumeThread")(
-            function* (threadInput: {
-              readonly providerThread: OrchestrationV2ProviderThread;
-              readonly appThread?: OrchestrationV2AppThread;
-              readonly modelSelection?: ModelSelection;
-              readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
-              readonly importedNativeSession?: boolean;
-            }) {
+          resumeThread: Effect.fn("ClaudeAdapter.resumeThread")(function* (threadInput: {
+            readonly providerThread: OrchestrationV2ProviderThread;
+            readonly appThread?: OrchestrationV2AppThread;
+            readonly modelSelection?: ModelSelection;
+            readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
+            readonly importedNativeSession?: boolean;
+          }) {
+            let resumeUnusableReason:
+              | ProviderAdapter.ProviderAdapterNativeSessionUnusableReason
+              | undefined;
+            return yield* Effect.gen(function* () {
               const nativeThreadId = threadInput.providerThread.nativeThreadRef?.nativeId;
               if (nativeThreadId !== undefined && nativeThreadId !== null) {
                 const recordedTitle = threadInput.providerThread.nativeMetadata?.title;
@@ -18560,6 +18615,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 (yield* Ref.get(queryContext))?.nativeThreadId !== nativeThreadId
               ) {
                 if (missingNativeThreads.has(nativeThreadId)) {
+                  resumeUnusableReason = "missing";
                   return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                     driver: CLAUDE_PROVIDER,
                     detail: `Claude Code has no conversation ${nativeThreadId} to resume.`,
@@ -18576,6 +18632,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   transcript === "missing" ||
                   (transcript === "unreadable" && threadInput.importedNativeSession === true)
                 ) {
+                  resumeUnusableReason = "missing";
                   return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                     driver: CLAUDE_PROVIDER,
                     detail: `Claude session ${nativeThreadId} has no conversation to resume.`,
@@ -18744,20 +18801,36 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 }
               }
               return providerThread;
-            },
-            (effect, threadInput) =>
-              effect.pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderAdapter.ProviderAdapterResumeThreadError({
-                      driver: CLAUDE_PROVIDER,
-                      providerSessionId: input.providerSessionId,
-                      providerThreadId: threadInput.providerThread.id,
-                      cause,
-                    }),
+            }).pipe(
+              Effect.catch((cause) =>
+                DateTime.now.pipe(
+                  Effect.flatMap((now) => {
+                    const text = claudeResumeCauseText(cause);
+                    const failure =
+                      text === undefined ? undefined : classifyUsageLimitText(text, { now });
+                    const requiresSignIn =
+                      text !== undefined && CLAUDE_RESUME_AUTH_ERROR_PATTERN.test(text);
+                    const unusable =
+                      !requiresSignIn && failure?.class !== "usage_limit"
+                        ? (resumeUnusableReason ??
+                          (hasClaudeConversationNotFoundCause(cause) ? "missing" : undefined))
+                        : undefined;
+                    return Effect.fail(
+                      new ProviderAdapter.ProviderAdapterResumeThreadError({
+                        driver: CLAUDE_PROVIDER,
+                        providerSessionId: input.providerSessionId,
+                        providerThreadId: threadInput.providerThread.id,
+                        ...(unusable === undefined ? {} : { nativeSessionUnusable: unusable }),
+                        ...(requiresSignIn ? { requiresSignIn: true } : {}),
+                        ...(failure === undefined ? {} : { failure }),
+                        cause,
+                      }),
+                    );
+                  }),
                 ),
               ),
-          ),
+            );
+          }),
           resumeTurn: (input) => startTurn(ProviderAdapter.resumeTurnInput(input)),
           startTurn,
           compactThread: (turnInput) =>

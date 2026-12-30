@@ -28,6 +28,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
+import { filterActiveBackgroundTasks } from "@t3tools/shared/asyncInboxListener";
 import {
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
@@ -994,7 +995,7 @@ export function shellPendingBackgroundTasks(
   shell: Pick<EnvironmentThreadShell, "pendingBackgroundTasks" | "runtime"> | null,
 ) {
   return shell !== null && shell.runtime?.activeRunId == null && shell.runtime?.status !== "queued"
-    ? shell.pendingBackgroundTasks
+    ? filterActiveBackgroundTasks(shell.pendingBackgroundTasks)
     : null;
 }
 
@@ -1026,22 +1027,24 @@ export function deriveThreadPendingBackgroundTasks(
   const latestRun =
     usageLimitRunPresentedAsLatest(projection.runs, projection.turnItems, sessionError) ??
     latestUnheldRun(projection.runs.filter((run) => !liveRunIds.has(run.id)));
-  return derivePendingBackgroundWork({
-    latestRun,
-    providerThreads: projection.providerThreads.map((thread) => ({
-      ...thread,
-      pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter(
-        (task) => !foregroundTaskIds.has(task.taskId),
+  return filterActiveBackgroundTasks(
+    derivePendingBackgroundWork({
+      latestRun,
+      providerThreads: projection.providerThreads.map((thread) => ({
+        ...thread,
+        pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter(
+          (task) => !foregroundTaskIds.has(task.taskId),
+        ),
+      })),
+      turnItems: projection.turnItems.filter(
+        (item) => item.runId === null || !liveRunIds.has(item.runId),
       ),
-    })),
-    turnItems: projection.turnItems.filter(
-      (item) => item.runId === null || !liveRunIds.has(item.runId),
-    ),
-    activeProviderThreadId: projection.thread.activeProviderThreadId,
-    hasActiveRun: false,
-    runs: projection.runs,
-    pullRequests: projection.thread.pullRequests,
-  });
+      activeProviderThreadId: projection.thread.activeProviderThreadId,
+      hasActiveRun: false,
+      runs: projection.runs,
+      pullRequests: projection.thread.pullRequests,
+    }),
+  );
 }
 
 const noBackgroundWorkItems = (): ThreadStructure["turnItems"] => [];
@@ -1082,9 +1085,10 @@ export function presentPendingBackgroundWork(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
   resolve: M = mSource,
 ): PendingBackgroundWorkPresentation | null {
-  if (tasks.length === 0) return null;
-  const waiting = backgroundWorkHoldsCompletion(tasks);
-  const items = tasks
+  const activeTasks = filterActiveBackgroundTasks(tasks);
+  if (activeTasks.length === 0) return null;
+  const waiting = backgroundWorkHoldsCompletion(activeTasks);
+  const items = activeTasks
     .map((task): PendingBackgroundWorkItem => {
       const description = task.description?.trim();
       const label =

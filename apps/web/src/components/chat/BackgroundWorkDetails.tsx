@@ -5,6 +5,7 @@ import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-lab
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2PendingBackgroundTask } from "@t3tools/contracts/orchestrationV2";
+import { isPassiveBackgroundTask } from "@t3tools/shared/asyncInboxListener";
 import {
   backgroundWorkHoldsCompletion,
   isPullRequestWatchTask,
@@ -64,7 +65,7 @@ function buildBackgroundSections(
     }
   };
   return tasks
-    .filter((task) => !isPullRequestWatchTask(task))
+    .filter((task) => !isPullRequestWatchTask(task) && !isPassiveBackgroundTask(task))
     .map((task) => {
       const itemKey = task.nativeItemId ?? task.taskId;
       const item = turnItems.findLast((candidate) =>

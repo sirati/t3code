@@ -10,6 +10,10 @@ import {
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as Predicate from "effect/Predicate";
 
+import {
+  isPassiveBackgroundTask,
+  type PassiveBackgroundTaskCandidate,
+} from "./asyncInboxListener.ts";
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
 
 const BACKGROUND_TURN_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"]>([
@@ -56,6 +60,7 @@ export function deriveBlockedOnThreadWait(input: {
       item.runId !== input.activeRun.id ||
       !EXECUTION_TURN_ITEM_TYPES.has(item.type) ||
       (item.status !== "running" && item.status !== "waiting") ||
+      isPassiveBackgroundTurnItem(item) ||
       // App-owned rows track the child, including the child a blocking delegate is waiting for.
       (item.type === "subagent" && item.origin === "app_owned")
     ) {
@@ -91,18 +96,24 @@ export function hasPendingBackgroundSubagent(
 }
 
 export function backgroundWorkHoldsCompletion(
-  tasks: ReadonlyArray<Pick<PendingBackgroundWorkTask, "kind" | "awaited">>,
+  tasks: ReadonlyArray<
+    Pick<PendingBackgroundWorkTask, "kind" | "awaited"> & PassiveBackgroundTaskCandidate
+  >,
 ): boolean {
   return tasks.some(
-    (task) => task.awaited === true || backgroundWorkKindHoldsCompletion(task.kind),
+    (task) =>
+      !isPassiveBackgroundTask(task) &&
+      (task.awaited === true || backgroundWorkKindHoldsCompletion(task.kind)),
   );
 }
 
 /** The agent waits on work only a person can finish, such as a sign-in link, so the thread asks for input. */
 export function backgroundWorkNeedsUserAction(
-  tasks: ReadonlyArray<Pick<PendingBackgroundWorkTask, "needsUserAction">>,
+  tasks: ReadonlyArray<
+    Pick<PendingBackgroundWorkTask, "needsUserAction"> & PassiveBackgroundTaskCandidate
+  >,
 ): boolean {
-  return tasks.some((task) => task.needsUserAction === true);
+  return tasks.some((task) => !isPassiveBackgroundTask(task) && task.needsUserAction === true);
 }
 
 // Commands and monitors are as often a dev server or its watchdog as a wait, so they hold
@@ -133,7 +144,8 @@ export function monitorHoldsWakeCompletion(
   return (
     thread.latestRunBackgroundWake === true &&
     (thread.pendingBackgroundTasks ?? []).some(
-      (task) => task.kind === "monitor" && !isPullRequestWatchTask(task),
+      (task) =>
+        task.kind === "monitor" && !isPullRequestWatchTask(task) && !isPassiveBackgroundTask(task),
     )
   );
 }
@@ -184,6 +196,14 @@ function isPersistentDynamicToolInput(input: unknown): boolean {
     return false;
   }
   return Reflect.get(input, "persistent") === true;
+}
+
+function isPassiveBackgroundTurnItem(item: PendingBackgroundWorkTurnItem): boolean {
+  if (item.type !== "command_execution") return false;
+  return isPassiveBackgroundTask({
+    title: item.title,
+    command: typeof item.input === "string" ? item.input : undefined,
+  });
 }
 
 function descriptionFromTurnItem(item: PendingBackgroundWorkTurnItem): string | undefined {
@@ -262,6 +282,7 @@ export function pendingBackgroundTurnItems<Item extends PendingBackgroundWorkTur
     (item) =>
       BACKGROUND_TURN_ITEM_TYPES.has(item.type) &&
       isOrchestrationV2WorkActive(item.status) &&
+      !isPassiveBackgroundTurnItem(item) &&
       !(item.type === "dynamic_tool" && isPersistentDynamicToolInput(item.input)) &&
       (item.runId === undefined ||
         item.runId === null ||
@@ -318,7 +339,7 @@ export function derivePendingBackgroundWork(input: {
 
   for (const providerThread of providerThreads) {
     for (const task of providerThread.pendingBackgroundTasks ?? []) {
-      if (task.taskId.length === 0) {
+      if (task.taskId.length === 0 || isPassiveBackgroundTask(task)) {
         continue;
       }
       const existing = byTaskId.get(task.taskId);

@@ -13,6 +13,13 @@ import type {
 import { AuthAccessTokenResult, AuthSessionState } from "./auth.ts";
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+import type {
+  DesktopQuicTunnelEnsureInput,
+  DesktopQuicTunnelEnsureResult,
+  DesktopQuicTunnelStatus,
+  QuicRedundancyMode,
+  QuicTransportClass,
+} from "./quicTransport.ts";
 import { type ClientSettings, type QuitConfirmationMode, SnapShotShortcut } from "./settings.ts";
 import type { EditorId } from "./editor.ts";
 import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
@@ -1472,6 +1479,18 @@ export interface DesktopBridge {
     supportedLocales: () => Promise<readonly string[]>;
     prepare: (locale: string) => Promise<DesktopAppleSpeechResult>;
     transcribe: (input: { locale: string; pcm: Uint8Array }) => Promise<DesktopAppleSpeechResult>;
+  };
+  /** Native Rust QUIC flaky-link tunnel bridge (BBR + adaptive 1x-3x packet duplication). */
+  quic?: {
+    ensureTunnel: (
+      input: DesktopQuicTunnelEnsureInput,
+    ) => Promise<DesktopQuicTunnelEnsureResult | null>;
+    getTunnelStatuses: (options?: {
+      readonly includeHistory?: boolean;
+    }) => Promise<readonly DesktopQuicTunnelStatus[]>;
+    migrateTunnels: () => Promise<void>;
+    setRedundancyMode: (mode: QuicRedundancyMode) => Promise<void>;
+    setDisabledClasses?: (classes: ReadonlyArray<QuicTransportClass>) => Promise<void>;
   };
 }
 

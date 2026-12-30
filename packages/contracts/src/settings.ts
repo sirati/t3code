@@ -1,4 +1,5 @@
 import { ReadAloudPreference } from "./readAloud.ts";
+import { QuicRedundancyMode, QuicTransportClass } from "./quicTransport.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
   AuthOrchestrationOperateScope,
@@ -668,6 +669,14 @@ export const ClientSettingsSchema = Schema.Struct({
   // Opt-in TeX typesetting in rendered Markdown. Off keeps math parsing and
   // KaTeX out of the render path entirely.
   mathRenderingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  // Flaky-link QUIC transport with adaptive 1x-3x packet duplication for remote environments.
+  quicTransportEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  quicTransportRedundancy: QuicRedundancyMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("auto" as const)),
+  ),
+  quicTransportDisabledClasses: Schema.Array(QuicTransportClass).pipe(
+    Schema.withDecodingDefault(Effect.succeed([] as ReadonlyArray<QuicTransportClass>)),
+  ),
 });
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 export type ClientSettingsPatch = Partial<ClientSettings>;

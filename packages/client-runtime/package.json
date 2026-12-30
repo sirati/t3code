@@ -236,6 +236,14 @@
       "types": "./src/connection/index.ts",
       "default": "./src/connection/index.ts"
     },
+    "./connection/quic-gateway": {
+      "types": "./src/connection/quicGateway.ts",
+      "default": "./src/connection/quicGateway.ts"
+    },
+    "./connection/quic-telemetry": {
+      "types": "./src/connection/quicTelemetry.ts",
+      "default": "./src/connection/quicTelemetry.ts"
+    },
     "./authorization": {
       "types": "./src/authorization/index.ts",
       "default": "./src/authorization/index.ts"

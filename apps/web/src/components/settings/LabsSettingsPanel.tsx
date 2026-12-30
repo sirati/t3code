@@ -24,6 +24,7 @@ import { toastManager } from "../ui/toast";
 import { NumberField, NumberFieldGroup, NumberFieldInput } from "../ui/number-field";
 import { Switch } from "../ui/switch";
 import { commitNumberFieldOnEnter } from "./commitNumberFieldOnEnter";
+import { QuicTransportRow } from "./EndpointQuicConnectivity";
 import { ScopedSwitch } from "./ScopedSwitch";
 import {
   SettingResetButton,
@@ -129,6 +130,7 @@ function LabsSettings() {
         <McpGatewayRow />
         <SimlockHostsRow />
         <FastWorktreeCheckoutRow />
+        {window.desktopBridge?.quic !== undefined ? <QuicTransportRow /> : null}
       </SettingsSection>
     </SettingsPageContainer>
   );

@@ -1,5 +1,7 @@
 // Agent steps as threads: a step's turn is an ordinary thread turn that was asked for a result.
 import {
+  type BusyForkPolicy,
+  type BusyForkPolicyPatch,
   CommandId,
   MessageId,
   type ModelSelection,
@@ -67,6 +69,27 @@ const failed = (reason: string) => (cause: unknown) =>
   new WorkflowAgentError({
     reason: `${reason}: ${refusalOf(cause) ?? (cause instanceof Error ? cause.message : String(cause))}`,
   });
+
+function toBusyForkPolicyPatch(
+  policy: Partial<BusyForkPolicy> | undefined,
+): BusyForkPolicyPatch | undefined {
+  if (policy === undefined) return undefined;
+  const patch: {
+    defaultStrategy?: BusyForkPolicy["defaultStrategy"];
+    maxNewTokensForDirectFork?: BusyForkPolicy["maxNewTokensForDirectFork"];
+    maxActiveTurnAgeMsForDirectFork?: BusyForkPolicy["maxActiveTurnAgeMsForDirectFork"];
+  } = {};
+  if (policy.defaultStrategy !== undefined) {
+    patch.defaultStrategy = policy.defaultStrategy;
+  }
+  if (policy.maxNewTokensForDirectFork !== undefined) {
+    patch.maxNewTokensForDirectFork = policy.maxNewTokensForDirectFork;
+  }
+  if (policy.maxActiveTurnAgeMsForDirectFork !== undefined) {
+    patch.maxActiveTurnAgeMsForDirectFork = policy.maxActiveTurnAgeMsForDirectFork;
+  }
+  return Object.keys(patch).length > 0 ? patch : undefined;
+}
 
 const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
@@ -404,6 +427,12 @@ const make = Effect.gen(function* () {
             ? {}
             : { askSourceToListPreserved: input.askSourceToListPreserved }),
           ...(input.sideChat === undefined ? {} : { sideChat: input.sideChat }),
+          ...(input.busyForkStrategy === undefined
+            ? {}
+            : { busyForkStrategy: input.busyForkStrategy }),
+          ...(toBusyForkPolicyPatch(input.busyForkPolicy) === undefined
+            ? {}
+            : { busyForkPolicy: toBusyForkPolicyPatch(input.busyForkPolicy)! }),
           ...(input.model === undefined
             ? {}
             : {
@@ -454,6 +483,12 @@ const make = Effect.gen(function* () {
             ? {}
             : { reflectionPrompt: input.reflectionPrompt }),
           ...(input.title ? { title: TrimmedNonEmptyString.make(input.title) } : {}),
+          ...(input.busyForkStrategy === undefined
+            ? {}
+            : { busyForkStrategy: input.busyForkStrategy }),
+          ...(toBusyForkPolicyPatch(input.busyForkPolicy) === undefined
+            ? {}
+            : { busyForkPolicy: toBusyForkPolicyPatch(input.busyForkPolicy)! }),
           ...(input.model === undefined
             ? {}
             : {
@@ -480,6 +515,12 @@ const make = Effect.gen(function* () {
           ...(input.subject === undefined ? {} : { subject: input.subject }),
           body: TrimmedNonEmptyString.make(input.body),
           ...(input.bypassTriage === undefined ? {} : { bypassTriage: input.bypassTriage }),
+          ...(input.busyForkStrategy === undefined
+            ? {}
+            : { busyForkStrategy: input.busyForkStrategy }),
+          ...(toBusyForkPolicyPatch(input.busyForkPolicy) === undefined
+            ? {}
+            : { busyForkPolicy: toBusyForkPolicyPatch(input.busyForkPolicy)! }),
         })
         .pipe(Effect.mapError(failed("Could not send workflow postbox message")));
       return {

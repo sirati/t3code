@@ -62,6 +62,7 @@ import * as ForkCacheMonitor from "../agentCity/ForkCacheMonitor.ts";
 import { CliproxyAccountPinStore } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { parseEnvPositiveInt } from "../util/boundedCollection.ts";
 import * as WorkspaceProfileService from "../workspaceProfiles/WorkspaceProfileService.ts";
 import {
@@ -998,6 +999,7 @@ const make = Effect.gen(function* () {
   const configOverride = yield* SideChatCacheForkConfigOverride;
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const forkCacheMonitor = yield* Effect.serviceOption(ForkCacheMonitor.ForkCacheMonitor);
+  const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const workspaceProfiles = Option.getOrUndefined(
     yield* Effect.serviceOption(WorkspaceProfileService.WorkspaceProfileService),
   );
@@ -1046,9 +1048,18 @@ const make = Effect.gen(function* () {
 
   const resolveEffectiveBusyForkPolicy = Effect.fn(
     "SideChatCacheForkService.resolveEffectiveBusyForkPolicy",
-  )((overridePolicy?: Partial<BusyForkPolicy> | undefined) =>
-    Effect.succeed(resolveBusyForkPolicy(configOverride?.busyForkPolicy, overridePolicy)),
-  );
+  )(function* (overridePolicy?: Partial<BusyForkPolicy> | undefined) {
+    const settingsPolicy = Option.isSome(serverSettings)
+      ? yield* serverSettings.value.getSettings.pipe(
+          Effect.map((current) => current.busyForkPolicy),
+          Effect.orElseSucceed(() => DEFAULT_BUSY_FORK_POLICY),
+        )
+      : DEFAULT_BUSY_FORK_POLICY;
+    return resolveBusyForkPolicy(
+      resolveBusyForkPolicy(settingsPolicy, configOverride?.busyForkPolicy),
+      overridePolicy,
+    );
+  });
 
   const resolvePreferredAccount = Effect.fn("SideChatCacheForkService.resolvePreferredAccount")(
     function* (sourceThreadId: ThreadId) {

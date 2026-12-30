@@ -897,6 +897,8 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
               toThreadId: mainThread,
               externalSource: "architect",
               body: "Should we replace SQLite with Postgres right now?",
+              busyForkStrategy: "last_completed_turn",
+              busyForkPolicy: { maxNewTokensForDirectFork: 2_000 },
             },
             { environmentId: EnvironmentId.make("env:prod") },
           );
@@ -907,6 +909,8 @@ describe("AgentCity Mailbox / Postbox Triage", () => {
             forkKind: "escalate",
             asSubagent: true,
             attachParentThreadId: setup.mailbox.baseThreadId,
+            busyForkStrategy: "last_completed_turn",
+            busyForkPolicy: { maxNewTokensForDirectFork: 2_000 },
           });
           expect(cacheForkCalls[0]?.sideChat).toBeUndefined();
           const escalatedShell = harness.shells.get(escalateRes.message.escalatedThreadId!);

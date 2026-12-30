@@ -9,6 +9,9 @@ import {
   type AgentCitySummary,
   type AgentCityWorker,
   type AgentMailbox,
+  type BusyForkPolicy,
+  type BusyForkPolicyPatch,
+  type BusyForkStrategy,
   CommandId,
   type EnvironmentId,
   IsoDateTime,
@@ -271,6 +274,8 @@ export interface ExecuteMailboxTriageInput {
   readonly reason?: string | undefined;
   readonly replyToSender?: string | undefined;
   readonly environmentId?: EnvironmentId | undefined;
+  readonly busyForkStrategy?: BusyForkStrategy | undefined;
+  readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
 }
 
 interface ActiveTriageSession {
@@ -287,6 +292,8 @@ interface ActiveTriageSession {
   readonly attemptedSteer: boolean;
   readonly isReAudit: boolean;
   readonly environmentId: EnvironmentId | null;
+  readonly busyForkStrategy?: BusyForkStrategy | undefined;
+  readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
   readonly actionsById: Map<string, PostboxTriageActionSummary>;
   livePreview: PostboxLivePreview | null;
   lastPreviewPublishMs: number;
@@ -421,6 +428,8 @@ export interface AgentCityServiceShape {
       readonly subject?: string | null | undefined;
       readonly body: string;
       readonly attemptedSteer?: boolean | undefined;
+      readonly busyForkStrategy?: BusyForkStrategy | undefined;
+      readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
     },
     options?: { readonly environmentId?: EnvironmentId | undefined },
   ) => Effect.Effect<
@@ -1510,7 +1519,28 @@ const make = Effect.gen(function* () {
       let escalationThreadId = candidateForkId;
       let usedCachePreservingFork = false;
 
+      const escalationBusyForkStrategy = input.busyForkStrategy ?? session?.busyForkStrategy;
+      const escalationBusyForkPolicy = input.busyForkPolicy ?? session?.busyForkPolicy;
       if (ownerBusy && Option.isSome(cachePreservingFork)) {
+        const busyForkPolicy: BusyForkPolicyPatch | undefined =
+          escalationBusyForkPolicy === undefined
+            ? undefined
+            : {
+                ...(escalationBusyForkPolicy.defaultStrategy === undefined
+                  ? {}
+                  : { defaultStrategy: escalationBusyForkPolicy.defaultStrategy }),
+                ...(escalationBusyForkPolicy.maxNewTokensForDirectFork === undefined
+                  ? {}
+                  : {
+                      maxNewTokensForDirectFork: escalationBusyForkPolicy.maxNewTokensForDirectFork,
+                    }),
+                ...(escalationBusyForkPolicy.maxActiveTurnAgeMsForDirectFork === undefined
+                  ? {}
+                  : {
+                      maxActiveTurnAgeMsForDirectFork:
+                        escalationBusyForkPolicy.maxActiveTurnAgeMsForDirectFork,
+                    }),
+              };
         const forkResult = yield* cachePreservingFork.value
           .forkPreservingCache({
             threadId: ownerThreadId,
@@ -1521,6 +1551,12 @@ const make = Effect.gen(function* () {
             ...(escalationBaseThreadId === null
               ? {}
               : { attachParentThreadId: escalationBaseThreadId }),
+            ...(escalationBusyForkStrategy === undefined
+              ? {}
+              : { busyForkStrategy: escalationBusyForkStrategy }),
+            ...(busyForkPolicy === undefined || Object.keys(busyForkPolicy).length === 0
+              ? {}
+              : { busyForkPolicy }),
             createdBy: "system",
             creationSource: "server",
             fallbackOnYieldTimeout: true,
@@ -1862,6 +1898,8 @@ const make = Effect.gen(function* () {
       readonly fromLabel: string;
       readonly isReAudit?: boolean | undefined;
       readonly environmentId?: EnvironmentId | null | undefined;
+      readonly busyForkStrategy?: BusyForkStrategy | undefined;
+      readonly busyForkPolicy?: Partial<BusyForkPolicy> | undefined;
     }): Effect.fn.Return<
       {
         readonly message: MailboxMessage;
@@ -2005,6 +2043,10 @@ const make = Effect.gen(function* () {
           attemptedSteer: input.message.attemptedSteer === true,
           isReAudit: input.isReAudit === true,
           environmentId: yield* resolveEnvironmentId(input.environmentId),
+          ...(input.busyForkStrategy === undefined
+            ? {}
+            : { busyForkStrategy: input.busyForkStrategy }),
+          ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
           actionsById: new Map(),
           livePreview: {
             summary: `Reviewing message from ${input.fromLabel}…`,
@@ -2984,6 +3026,10 @@ const make = Effect.gen(function* () {
         ownerShell: recipientShell,
         fromLabel,
         environmentId: options?.environmentId,
+        ...(input.busyForkStrategy === undefined
+          ? {}
+          : { busyForkStrategy: input.busyForkStrategy }),
+        ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
       });
       return {
         message: triaged.message,
@@ -3024,6 +3070,10 @@ const make = Effect.gen(function* () {
             taskPrompt: triagePrompt,
             title: TrimmedNonEmptyString.make(`[Postbox Triage] ${messageId.slice(0, 8)}`),
             ...(city?.triageModelSelection ? { modelSelection: city.triageModelSelection } : {}),
+            ...(input.busyForkStrategy === undefined
+              ? {}
+              : { busyForkStrategy: input.busyForkStrategy }),
+            ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
           })
           .pipe(Effect.option);
 
@@ -3551,6 +3601,10 @@ const make = Effect.gen(function* () {
             ownerShell,
             fromLabel,
             environmentId: options?.environmentId,
+            ...(input.busyForkStrategy === undefined
+              ? {}
+              : { busyForkStrategy: input.busyForkStrategy }),
+            ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
           }).pipe(
             Effect.asVoid,
             Effect.catchCause((cause) =>

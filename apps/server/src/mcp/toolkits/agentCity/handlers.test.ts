@@ -1,6 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  type CachePreservingForkInput,
+  ContextTransferId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   type ModelSelection,
@@ -26,6 +28,7 @@ import * as AgentCityService from "../../../agentCity/AgentCityService.ts";
 import * as AgentCityStore from "../../../agentCity/AgentCityStore.ts";
 import * as AsyncInboxService from "../../../agentCity/AsyncInboxService.ts";
 import * as ThreadCompactService from "../../../agentCity/ThreadCompactService.ts";
+import * as SideChatCacheForkService from "../../../orchestration-v2/SideChatCacheForkService.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
@@ -849,6 +852,220 @@ describe("AgentCity MCP toolkit handlers", () => {
           yield* TestClock.adjust(Duration.seconds(90));
           yield* Effect.yieldNow;
           expect(sentToChat).toHaveLength(0);
+        }).pipe(Effect.provide(handlersLayer));
+      }),
+  );
+
+  it.effect(
+    "t3_thread_fork_handoff forwards busyForkStrategy and busyForkPolicy and t3_city no longer exposes duplicate fork_loop",
+    () =>
+      Effect.gen(function* () {
+        const mainThread = ThreadId.make("thread:mcp-busy-fork-main");
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        const envId = EnvironmentId.make("env:mcp-busy-fork");
+        const forkCalls: Array<CachePreservingForkInput> = [];
+        const shells = new Map<ThreadId, Record<string, unknown>>([
+          [
+            mainThread,
+            {
+              id: mainThread,
+              projectId: ProjectId.make("project:mcp-busy-fork"),
+              title: "Busy Main",
+              providerInstanceId: instanceId,
+              modelSelection: { instanceId, model: "claude-opus" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: "root",
+                rootThreadId: mainThread,
+              },
+              latestRunId: RunId.make("run:1"),
+              activeRunId: RunId.make("run:2"),
+              activityRunStatus: "running",
+              status: "running",
+              lastError: null,
+              lastErrorClass: null,
+              limitRecovery: null,
+              archivedAt: null,
+              pendingBackgroundTasks: [],
+              deletedAt: null,
+            },
+          ],
+        ]);
+        let runSeq = 0;
+
+        const threadMgmt = {
+          getThreadShell: (id: ThreadId) => Effect.succeed(shells.get(id) ?? null),
+          dispatch: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+          sendToThread: () =>
+            Effect.sync(() => {
+              runSeq += 1;
+              return {
+                run: {
+                  id: RunId.make(`run:fork:${runSeq}`),
+                  status: "completed" as const,
+                  activeAttemptId: null,
+                  output: { value: { hasNewInfo: false } },
+                },
+              };
+            }),
+          waitForThread: (input: { readonly runId: RunId }) =>
+            Effect.succeed({
+              run: {
+                id: input.runId,
+                status: "completed" as const,
+                activeAttemptId: null,
+                output: { value: { hasNewInfo: false } },
+              },
+            }),
+          getThreadRecords: () =>
+            Effect.succeed({ messages: [], turnItems: [], providerTurns: [] }),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"];
+
+        const cacheFork = {
+          forkPreservingCache: (input: SideChatCacheForkService.CachePreservingForkRequest) =>
+            Effect.sync(() => {
+              forkCalls.push(input);
+              const targetThreadId = input.targetThreadId ?? ThreadId.make("thread:forked");
+              shells.set(targetThreadId, {
+                ...shells.get(mainThread)!,
+                id: targetThreadId,
+                title: input.title ?? "Forked",
+              });
+              return {
+                sourceThreadId: input.threadId,
+                targetThreadId,
+                transferId: ContextTransferId.make(`tr:${targetThreadId}`),
+                forkKind: input.forkKind ?? "fork",
+                driver: ProviderDriverKind.make("claudeAgent"),
+                strategy: "busy_native_direct" as const,
+                sourceWasBusy: true,
+                preferredAccount: null,
+                yieldedRunId: null,
+                resumedMainThread: false,
+                continueSkippedReason: "not_yielded" as const,
+                initialRunId: null,
+              };
+            }),
+          dispatchMessage: (_cmd, inner) => inner(),
+          dispatchMessageWithOutcome: () => Effect.die("unused"),
+        } satisfies SideChatCacheForkService.SideChatCacheForkServiceShape;
+
+        const providerRegistry = {
+          getProviders: Effect.succeed([
+            {
+              instanceId,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              status: "ready",
+              enabled: true,
+              models: [],
+            } as unknown as ServerProvider,
+          ]),
+        } as unknown as ProviderRegistry.ProviderRegistry["Service"];
+
+        const threadMgmtLayer = Layer.succeed(ThreadManagement.ThreadManagementService, threadMgmt);
+        const providerRegistryLayer = Layer.succeed(
+          ProviderRegistry.ProviderRegistry,
+          providerRegistry,
+        );
+        const cacheForkLayer = Layer.succeed(
+          SideChatCacheForkService.SideChatCacheForkService,
+          cacheFork,
+        );
+        const compactLayer = ThreadCompactService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              threadMgmtLayer,
+              providerRegistryLayer,
+              cacheForkLayer,
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+        const deps = Layer.mergeAll(
+          AgentCityStore.layer.pipe(
+            Layer.provide(NodeSqliteClient.layer({ filename: ":memory:" })),
+          ),
+          threadMgmtLayer,
+          Layer.succeed(ThreadLaunch.ThreadLaunchService, {} as never),
+          Layer.succeed(ProjectService.ProjectService, {
+            getById: () => Effect.succeedNone,
+          } as unknown as ProjectService.ProjectService["Service"]),
+          providerRegistryLayer,
+          Layer.succeed(ServerSettings.ServerSettingsService, {
+            getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+          } as unknown as ServerSettings.ServerSettingsService["Service"]),
+          compactLayer,
+          Layer.succeed(CliproxyAccountPinStore, makeCliproxyAccountPinStore()),
+          NodeCrypto.layer,
+        );
+        const serviceLayer = AgentCityService.layer.pipe(Layer.provideMerge(deps));
+        const handlersLayer = McpToolAccess.HandlersLayer.layer(AgentCityHandlers.layer).pipe(
+          Layer.provideMerge(serviceLayer),
+        );
+
+        const scope: McpInvocationContext.McpInvocationScope = {
+          environmentId: envId,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: ISSUED_AT_MS,
+          requestNamespace: "test-busy-fork",
+          thread: {
+            threadId: mainThread,
+            providerSessionId: `session:${mainThread}`,
+            providerInstanceId: instanceId,
+          },
+          client: undefined,
+        };
+
+        yield* Effect.gen(function* () {
+          const cityHandlers = yield* AgentCityToolkit;
+          const callCity = <Name extends keyof typeof AgentCityToolkit.tools>(
+            name: Name,
+            params: Parameters<typeof cityHandlers.handle<Name>>[1],
+          ) =>
+            cityHandlers.handle(name, params).pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.map((parts) => parts.at(-1)!),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            );
+
+          const decodeCityParams = Schema.decodeUnknownEffect(
+            AgentCityToolkit.tools.t3_city.parametersSchema,
+          );
+          const badForkLoopExit = yield* Effect.exit(
+            decodeCityParams({ action: "fork_loop", taskPrompt: "Inspect CI status." }),
+          );
+          expect(badForkLoopExit._tag).toBe("Failure");
+
+          const statusRes = yield* callCity("t3_city", { action: "status" });
+          expect(statusRes.isFailure).toBe(false);
+
+          const handoffRes = yield* callCity("t3_thread_fork_handoff", {
+            role: TrimmedNonEmptyString.make("reviewer"),
+            busyForkStrategy: "last_completed_turn",
+            busyForkPolicy: { maxNewTokensForDirectFork: 3_000 },
+          });
+          expect(handoffRes.isFailure).toBe(false);
+
+          const autoRes = yield* callCity("t3_thread_fork_handoff", {
+            busyForkStrategy: "auto",
+          });
+          expect(autoRes.isFailure).toBe(false);
+
+          expect(forkCalls).toHaveLength(2);
+          expect(forkCalls[0]).toMatchObject({
+            threadId: mainThread,
+            busyForkStrategy: "last_completed_turn",
+            busyForkPolicy: { maxNewTokensForDirectFork: 3_000 },
+          });
+          expect(forkCalls[1]).toMatchObject({
+            threadId: mainThread,
+            busyForkStrategy: "auto",
+          });
         }).pipe(Effect.provide(handlersLayer));
       }),
   );

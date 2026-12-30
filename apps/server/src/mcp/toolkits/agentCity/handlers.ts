@@ -70,6 +70,10 @@ export const layer = McpToolAccess.toLayer(AgentCityToolkit, {
               : { compactInstructions: input.compactInstructions }),
             ...(input.sideChat === undefined ? {} : { sideChat: input.sideChat }),
             ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+            ...(input.busyForkStrategy === undefined
+              ? {}
+              : { busyForkStrategy: input.busyForkStrategy }),
+            ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
           })
           .pipe(Effect.mapError(mapCityError));
       }),
@@ -279,6 +283,10 @@ export const layerPostboxTriage = McpToolAccess.toLayer(PostboxTriageToolkit, {
             : { unclearInstructionRef: input.unclearInstructionRef }),
           ...(input.reason === undefined ? {} : { reason: input.reason }),
           ...(input.replyToSender === undefined ? {} : { replyToSender: input.replyToSender }),
+          ...(input.busyForkStrategy === undefined
+            ? {}
+            : { busyForkStrategy: input.busyForkStrategy }),
+          ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
           environmentId: scope.environmentId,
         })
         .pipe(Effect.mapError(mapCityError));

@@ -294,6 +294,10 @@ const make = Effect.gen(function* () {
           forkKind: input.sideChat ? "side_chat" : "fork",
           ...(trimmedTitle.length > 0 ? { title: TrimmedNonEmptyString.make(trimmedTitle) } : {}),
           ...(input.sideChat ? { sideChat: true } : {}),
+          ...(input.busyForkStrategy === undefined
+            ? {}
+            : { busyForkStrategy: input.busyForkStrategy }),
+          ...(input.busyForkPolicy === undefined ? {} : { busyForkPolicy: input.busyForkPolicy }),
           createdBy: "system",
           creationSource: "server",
         })

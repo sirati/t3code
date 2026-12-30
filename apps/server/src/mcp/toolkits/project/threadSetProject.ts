@@ -214,6 +214,11 @@ export const threadSetProjectHandler = McpToolAccess.actsAsCaller(
               .moveThreadTasks({ threadIds: [caller.id], projectId: target.projectId })
               .pipe(Effect.ignoreCause({ log: true }));
 
+      const currentProject = yield* projects
+        .getById(caller.projectId)
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      const fromWorkspaceRoot =
+        caller.worktreePath ?? Option.getOrUndefined(currentProject)?.workspaceRoot;
       const fromScratch = yield* folders.isScratchProject(caller.projectId);
       if (fromScratch) {
         const moved = yield* threads
@@ -222,6 +227,9 @@ export const threadSetProjectHandler = McpToolAccess.actsAsCaller(
             threadId: caller.id,
             expectedProjectId: caller.projectId,
             expectedWorktreePath: caller.worktreePath,
+            ...(fromWorkspaceRoot === undefined
+              ? {}
+              : { expectedWorkspaceRoot: fromWorkspaceRoot }),
             targetProjectId: target.projectId,
             targetProjectTitle: target.projectTitle,
             targetWorkspaceRoot: target.workspaceRoot,
@@ -251,9 +259,6 @@ export const threadSetProjectHandler = McpToolAccess.actsAsCaller(
         };
       }
 
-      const currentProject = yield* projects
-        .getById(caller.projectId)
-        .pipe(Effect.orElseSucceed(() => Option.none()));
       const fromProjectTitle = Option.isSome(currentProject)
         ? currentProject.value.title
         : caller.projectId;
@@ -269,6 +274,7 @@ export const threadSetProjectHandler = McpToolAccess.actsAsCaller(
           activeRunId,
           fromProjectId: caller.projectId,
           fromProjectTitle,
+          ...(fromWorkspaceRoot === undefined ? {} : { fromWorkspaceRoot }),
           expectedWorktreePath: caller.worktreePath,
           toProjectId: target.projectId,
           toProjectTitle: target.projectTitle,

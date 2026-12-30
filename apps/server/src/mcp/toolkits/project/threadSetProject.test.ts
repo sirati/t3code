@@ -13,6 +13,7 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -93,6 +94,7 @@ const initGitRepo = Effect.fn("test.initGitRepo")(function* (cwd: string) {
 
 const makeHarness = Effect.fn("test.makeSetProjectHarness")(function* (options?: {
   readonly runEffectWorker?: boolean;
+  readonly singleThreadSession?: boolean;
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -106,20 +108,74 @@ const makeHarness = Effect.fn("test.makeSetProjectHarness")(function* (options?:
 
   const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
   const startedTurns = yield* Queue.unbounded<McpToolkitSupport.ScriptedStartedTurn>();
+  type LifecycleEvent =
+    | {
+        readonly type: "open";
+        readonly cwd: string | null;
+        readonly initialNativeThreadId: string | undefined;
+      }
+    | { readonly type: "close"; readonly cwd: string | null }
+    | {
+        readonly type: "migrate";
+        readonly nativeThreadId: string;
+        readonly fromCwd: string;
+        readonly toCwd: string;
+      };
+  const lifecycle: Array<LifecycleEvent> = [];
+  const migratedEvents = yield* Queue.unbounded<{
+    readonly nativeThreadId: string;
+    readonly fromCwd: string;
+    readonly toCwd: string;
+  }>();
+  const capabilities =
+    options?.singleThreadSession === true
+      ? {
+          ...CodexProviderCapabilities,
+          sessions: {
+            ...CodexProviderCapabilities.sessions,
+            supportsMultipleProviderThreadsPerSession: false,
+          },
+        }
+      : CodexProviderCapabilities;
   const baseAdapter = McpToolkitSupport.makeScriptedProviderAdapter({
     instanceId: codexInstanceId,
     driver: codexDriver,
     model: modelSelection.model,
     cwd: baseDir,
-    capabilities: CodexProviderCapabilities,
+    capabilities,
     turns,
   });
   const adapter = {
     ...baseAdapter,
+    migrateSessionWorkspace: (input: {
+      readonly nativeThreadId: string;
+      readonly fromCwd: string;
+      readonly toCwd: string;
+    }) =>
+      Effect.sync(() => {
+        lifecycle.push({ type: "migrate", ...input });
+      }).pipe(Effect.andThen(Queue.offer(migratedEvents, input)), Effect.asVoid),
     openSession: (input: Parameters<typeof baseAdapter.openSession>[0]) =>
       baseAdapter.openSession(input).pipe(
+        Effect.tap(() => {
+          const sessionCwd = input.runtimePolicy.cwd ?? baseDir;
+          lifecycle.push({
+            type: "open",
+            cwd: sessionCwd,
+            initialNativeThreadId: input.initialNativeThreadId,
+          });
+          return Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              lifecycle.push({ type: "close", cwd: sessionCwd });
+            }),
+          );
+        }),
         Effect.map((session) => ({
           ...session,
+          providerSession: {
+            ...session.providerSession,
+            cwd: input.runtimePolicy.cwd ?? session.providerSession.cwd,
+          },
           startTurn: (turn: Parameters<typeof session.startTurn>[0]) =>
             session.startTurn(turn).pipe(
               Effect.tap(() => {
@@ -324,6 +380,8 @@ const makeHarness = Effect.fn("test.makeSetProjectHarness")(function* (options?:
     createActiveThread,
     turns,
     startedTurns,
+    lifecycle,
+    migratedEvents,
     built,
   };
 });
@@ -422,17 +480,18 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect(
+it.live(
   "creates an async approval when already in a real project, applies the move and wakes the agent on Allow",
   () =>
     Effect.gen(function* () {
-      const h = yield* makeHarness();
+      const h = yield* makeHarness({ runEffectWorker: true });
       const threadId = ThreadId.make("thread:approve-move");
       yield* h.createActiveThread({
         threadId,
         projectId: h.projectA.id,
         title: "Work in Project A",
       });
+      const firstTurn = yield* Queue.take(h.startedTurns);
       const { task } = yield* h.scheduledTasks.upsert({
         id: ScheduledTaskId.make("task:approve-move"),
         projectId: h.projectA.id,
@@ -447,7 +506,12 @@ it.effect(
         interactionMode: "default",
       });
 
-      const scope = h.makeScope(threadId);
+      const scope = h.makeScope(
+        threadId,
+        firstTurn.turn.providerThread.providerSessionId === null
+          ? undefined
+          : { providerSessionId: firstTurn.turn.providerThread.providerSessionId },
+      );
       const pending = yield* h.callAs(scope, "t3_thread_set_project", {
         projectId: h.projectB.id,
         reason: "Move to backend repo",
@@ -498,7 +562,7 @@ it.effect(
         requestId: pending.requestId,
       });
 
-      // User clicks Allow (dispatches runtime-request.respond with decision: "accept").
+      // User clicks Allow while turn 1 is still active (dispatches runtime-request.respond with decision: "accept").
       yield* h.threads.dispatch({
         type: "runtime-request.respond",
         commandId: CommandId.make("user:allow-project-move"),
@@ -519,6 +583,25 @@ it.effect(
       );
       expect(updatedTask?.projectId).toBe(h.projectB.id);
 
+      // Subsequent operations immediately see Project B, while the wake turn waits for turn 1 to finish.
+      const statusAfter = yield* h.worktreeMcp.status(scope);
+      expect(statusAfter.projectWorkspaceRoot).toBe(h.repoB);
+      const projectionWhileActive = yield* h.threads.getThreadProjection(threadId);
+      expect(
+        projectionWhileActive.messages.find((message) =>
+          message.text.includes(
+            'The user allowed moving this thread from "Project A" to "Project B"',
+          ),
+        ),
+      ).toBeUndefined();
+
+      yield* completeScriptedTurn(firstTurn);
+      const wakeTurn = yield* Queue.take(h.startedTurns);
+      expect(wakeTurn.turn.appThread.projectId).toBe(h.projectB.id);
+      expect(wakeTurn.turn.message.text).toContain(
+        'The user allowed moving this thread from "Project A" to "Project B"',
+      );
+
       const projectionAfter = yield* h.threads.getThreadProjection(threadId);
       const wakeMessage = projectionAfter.messages.find((message) =>
         message.text.includes(
@@ -526,10 +609,6 @@ it.effect(
         ),
       );
       expect(wakeMessage).toBeDefined();
-
-      // Subsequent operations immediately see Project B.
-      const statusAfter = yield* h.worktreeMcp.status(scope);
-      expect(statusAfter.projectWorkspaceRoot).toBe(h.repoB);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -929,5 +1008,566 @@ it.live(
       expect(wakeTurn.turn.appThread.projectId).toBe(h.projectB.id);
       expect(wakeTurn.turn.message.text).toContain("Resume work in Project B.");
       expect(wakeTurn.turn.message.text).toContain('from "Project A" to "Project B"');
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const completeScriptedTurn = Effect.fn("test.completeScriptedTurn")(function* (
+  started: McpToolkitSupport.ScriptedStartedTurn,
+) {
+  const completedAt = yield* DateTime.now;
+  const providerTurnId = ProviderTurnId.make(`provider-turn:${started.turn.attemptId}`);
+  yield* Queue.offer(started.events, {
+    type: "provider_turn.updated",
+    driver: codexDriver,
+    providerTurn: {
+      id: providerTurnId,
+      providerThreadId: started.turn.providerThread.id,
+      nodeId: started.turn.rootNodeId,
+      runAttemptId: started.turn.attemptId,
+      nativeTurnRef: null,
+      ordinal: started.turn.providerTurnOrdinal,
+      status: "completed",
+      startedAt: completedAt,
+      completedAt,
+    },
+  });
+  yield* Queue.offer(started.events, {
+    type: "turn.terminal",
+    driver: codexDriver,
+    providerThreadId: started.turn.providerThread.id,
+    providerTurnId,
+    runOrdinal: started.turn.runOrdinal,
+    status: "completed",
+    failure: null,
+    threadDisposition: "reusable",
+  });
+});
+
+it.live(
+  "detaches and migrates a single-thread native session on idle setThreadProject without abandoning nativeThreadRef or creating a Context Handoff",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ runEffectWorker: false, singleThreadSession: true });
+      const threadId = ThreadId.make("thread:idle-migrate-session");
+      yield* h.createActiveThread({
+        threadId,
+        projectId: h.projectA.id,
+        title: "Idle migrate session",
+      });
+      yield* h.effectWorker.drain();
+
+      const firstTurn = yield* Queue.take(h.startedTurns);
+      const nativeId = firstTurn.turn.providerThread.nativeThreadRef?.nativeId;
+      expect(nativeId).toBeTruthy();
+
+      yield* completeScriptedTurn(firstTurn);
+      yield* h.threads.waitForThread({
+        projectId: h.projectA.id,
+        threadId,
+        runId: firstTurn.turn.runId,
+        timeoutMs: 30_000,
+      });
+      yield* h.effectWorker.drain();
+
+      const moved = yield* h.threads.setThreadProject({
+        commandId: CommandId.make("cmd:idle-migrate-move"),
+        threadId,
+        expectedProjectId: h.projectA.id,
+        expectedWorkspaceRoot: h.repoA,
+        targetProjectId: h.projectB.id,
+        targetProjectTitle: "Project B",
+        targetWorkspaceRoot: h.repoB,
+      });
+      expect(moved.changed).toBe(true);
+      yield* h.effectWorker.drain();
+
+      // Dispatch the next turn in Project B and verify the exact native session resumes.
+      yield* h.orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:idle-migrate-turn-2"),
+        threadId,
+        messageId: MessageId.make("msg:idle-migrate-turn-2"),
+        text: "Continue in Project B.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* h.effectWorker.drain();
+      const secondTurn = yield* Queue.take(h.startedTurns);
+      const events = [...h.lifecycle];
+
+      expect(events).toEqual([
+        {
+          type: "open",
+          cwd: firstTurn.turn.runtimePolicy.cwd,
+          initialNativeThreadId: undefined,
+        },
+        { type: "close", cwd: firstTurn.turn.runtimePolicy.cwd },
+        { type: "migrate", nativeThreadId: nativeId, fromCwd: h.repoA, toCwd: h.repoB },
+        {
+          type: "open",
+          cwd: secondTurn.turn.runtimePolicy.cwd,
+          initialNativeThreadId: nativeId,
+        },
+      ]);
+      expect(secondTurn.turn.appThread.projectId).toBe(h.projectB.id);
+      expect(secondTurn.turn.providerThread.nativeThreadRef?.nativeId).toBe(nativeId);
+      expect(secondTurn.turn.providerThread.status).not.toBe("error");
+      const projection = yield* h.threads.getThreadProjection(threadId);
+      expect(projection.contextHandoffs).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "defers detach and migration during an active run from scratch to a project, then resumes the exact native session with no Context Handoff",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ runEffectWorker: true, singleThreadSession: true });
+      const { projectId: scratchProjectId } = yield* h.managedFolders.ensureScratchProject;
+      const threadId = ThreadId.make("thread:deferred-migrate-session");
+      const scratchFolder = yield* h.managedFolders.folderForThread({
+        projectId: scratchProjectId,
+        threadId,
+        text: "Investigate project",
+      });
+      expect(scratchFolder._tag).toBe("Some");
+      const scratchPath = scratchFolder._tag === "Some" ? scratchFolder.value : null;
+      expect(scratchPath).toBeTruthy();
+
+      yield* h.createActiveThread({
+        threadId,
+        projectId: scratchProjectId,
+        title: "Deferred migrate session",
+        worktreePath: scratchPath,
+      });
+      const firstTurn = yield* Queue.take(h.startedTurns);
+      const nativeId = firstTurn.turn.providerThread.nativeThreadRef?.nativeId;
+      expect(nativeId).toBeTruthy();
+
+      const scope = h.makeScope(
+        threadId,
+        firstTurn.turn.providerThread.providerSessionId === null
+          ? undefined
+          : { providerSessionId: firstTurn.turn.providerThread.providerSessionId },
+      );
+      const moved = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: h.projectA.id,
+      });
+      expect(moved).toMatchObject({ status: "changed", projectId: h.projectA.id, changed: true });
+
+      // While turn 1 is still active, the live session must stay open and not yet migrated.
+      expect(h.lifecycle).toEqual([
+        { type: "open", cwd: scratchPath, initialNativeThreadId: undefined },
+      ]);
+
+      // Completing turn 1 triggers post-run deferred detach followed by workspace migration.
+      const migratedDeferred = yield* Deferred.make<{
+        readonly nativeThreadId: string;
+        readonly fromCwd: string;
+        readonly toCwd: string;
+      }>();
+      const waitForMigrate = yield* Queue.take(h.migratedEvents).pipe(
+        Effect.tap((event) => Deferred.succeed(migratedDeferred, event)),
+        Effect.forkScoped,
+      );
+      yield* completeScriptedTurn(firstTurn);
+      yield* h.threads.waitForThread({
+        projectId: h.projectA.id,
+        threadId,
+        runId: firstTurn.turn.runId,
+        timeoutMs: 30_000,
+      });
+      const migrated = yield* Deferred.await(migratedDeferred);
+      expect(migrated).toEqual({
+        nativeThreadId: nativeId,
+        fromCwd: scratchPath,
+        toCwd: h.repoA,
+      });
+      void waitForMigrate;
+
+      // Next turn resumes in Project A with the exact same native session and zero Context Handoffs.
+      yield* h.orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:deferred-migrate-turn-2"),
+        threadId,
+        messageId: MessageId.make("msg:deferred-migrate-turn-2"),
+        text: "Continue after scratch move.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const secondTurn = yield* Queue.take(h.startedTurns);
+      const events = [...h.lifecycle];
+
+      expect(events).toEqual([
+        { type: "open", cwd: scratchPath, initialNativeThreadId: undefined },
+        { type: "close", cwd: scratchPath },
+        { type: "migrate", nativeThreadId: nativeId, fromCwd: scratchPath, toCwd: h.repoA },
+        {
+          type: "open",
+          cwd: secondTurn.turn.runtimePolicy.cwd,
+          initialNativeThreadId: nativeId,
+        },
+      ]);
+      expect(secondTurn.turn.appThread.projectId).toBe(h.projectA.id);
+      expect(secondTurn.turn.providerThread.nativeThreadRef?.nativeId).toBe(nativeId);
+      expect(secondTurn.turn.providerThread.status).not.toBe("error");
+      const projection = yield* h.threads.getThreadProjection(threadId);
+      expect(projection.contextHandoffs).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const failScriptedTurn = Effect.fn("test.failScriptedTurn")(function* (
+  started: McpToolkitSupport.ScriptedStartedTurn,
+  message = "Simulated unrelated turn failure.",
+) {
+  const completedAt = yield* DateTime.now;
+  const providerTurnId = ProviderTurnId.make(`provider-turn:${started.turn.attemptId}`);
+  yield* Queue.offer(started.events, {
+    type: "provider_turn.updated",
+    driver: codexDriver,
+    providerTurn: {
+      id: providerTurnId,
+      providerThreadId: started.turn.providerThread.id,
+      nodeId: started.turn.rootNodeId,
+      runAttemptId: started.turn.attemptId,
+      nativeTurnRef: null,
+      ordinal: started.turn.providerTurnOrdinal,
+      status: "failed",
+      startedAt: completedAt,
+      completedAt,
+    },
+  });
+  yield* Queue.offer(started.events, {
+    type: "turn.terminal",
+    driver: codexDriver,
+    providerThreadId: started.turn.providerThread.id,
+    providerTurnId,
+    runOrdinal: started.turn.runOrdinal,
+    failureItemOrdinal: started.turn.runOrdinal * 100 + 99,
+    status: "failed",
+    failure: {
+      class: "provider_error",
+      message,
+      code: null,
+      retryable: false,
+    },
+    threadDisposition: "reusable",
+  });
+});
+
+it.live(
+  "defers detach, migration, and approved wake on mid-turn approval for a single-thread session without crashing the active turn or stranding a queued run",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ runEffectWorker: true, singleThreadSession: true });
+      const threadId = ThreadId.make("thread:midturn-approve-single-session");
+      yield* h.createActiveThread({
+        threadId,
+        projectId: h.projectA.id,
+        title: "Mid-turn approve single session",
+      });
+      const firstTurn = yield* Queue.take(h.startedTurns);
+      const nativeId = firstTurn.turn.providerThread.nativeThreadRef?.nativeId;
+      expect(nativeId).toBeTruthy();
+
+      const scope = h.makeScope(
+        threadId,
+        firstTurn.turn.providerThread.providerSessionId === null
+          ? undefined
+          : { providerSessionId: firstTurn.turn.providerThread.providerSessionId },
+      );
+      const pending = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: h.projectB.id,
+        continuationPrompt: "Continue in Project B.",
+      });
+      expect(pending).toMatchObject({ status: "awaiting_user_approval" });
+      if (pending === undefined || !("requestId" in pending)) {
+        throw new Error("Expected awaiting_user_approval result with requestId");
+      }
+
+      // User approves while turn 1 is still active.
+      yield* h.threads.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("user:allow-midturn-single"),
+        threadId,
+        requestId: pending.requestId,
+        decision: "accept",
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      // Live session must stay open and turn 1 must remain active without queuing the wake yet.
+      expect(h.lifecycle).toEqual([
+        {
+          type: "open",
+          cwd: firstTurn.turn.runtimePolicy.cwd,
+          initialNativeThreadId: undefined,
+        },
+      ]);
+      const midProjection = yield* h.threads.getThreadProjection(threadId);
+      expect(midProjection.thread.projectId).toBe(h.projectB.id);
+      expect(midProjection.runs.map((run) => run.status)).toEqual(["running"]);
+
+      // Completing turn 1 triggers ordered detach -> migrate -> wake start.
+      yield* completeScriptedTurn(firstTurn);
+      const wakeTurn = yield* Queue.take(h.startedTurns);
+      expect(h.lifecycle).toEqual([
+        {
+          type: "open",
+          cwd: firstTurn.turn.runtimePolicy.cwd,
+          initialNativeThreadId: undefined,
+        },
+        { type: "close", cwd: firstTurn.turn.runtimePolicy.cwd },
+        { type: "migrate", nativeThreadId: nativeId, fromCwd: h.repoA, toCwd: h.repoB },
+        {
+          type: "open",
+          cwd: wakeTurn.turn.runtimePolicy.cwd,
+          initialNativeThreadId: nativeId,
+        },
+      ]);
+      expect(wakeTurn.turn.appThread.projectId).toBe(h.projectB.id);
+      expect(wakeTurn.turn.providerThread.nativeThreadRef?.nativeId).toBe(nativeId);
+      expect(wakeTurn.turn.providerThread.status).not.toBe("error");
+      expect(wakeTurn.turn.message.text).toContain('from "Project A" to "Project B"');
+      expect(wakeTurn.turn.message.text).toContain("Continue in Project B.");
+
+      const afterProjection = yield* h.threads.getThreadProjection(threadId);
+      expect(afterProjection.contextHandoffs).toEqual([]);
+      expect(afterProjection.runs.some((run) => run.status === "queued")).toBe(false);
+      expect(afterProjection.runs.find((run) => run.id === firstTurn.turn.runId)?.status).toBe(
+        "completed",
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "still detaches, migrates, and starts the approved wake turn when the active turn fails after mid-turn approval",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ runEffectWorker: true, singleThreadSession: true });
+      const threadId = ThreadId.make("thread:midturn-approve-active-fails");
+      yield* h.createActiveThread({
+        threadId,
+        projectId: h.projectA.id,
+        title: "Mid-turn approve active fails",
+      });
+      const firstTurn = yield* Queue.take(h.startedTurns);
+      const nativeId = firstTurn.turn.providerThread.nativeThreadRef?.nativeId;
+      expect(nativeId).toBeTruthy();
+
+      const scope = h.makeScope(
+        threadId,
+        firstTurn.turn.providerThread.providerSessionId === null
+          ? undefined
+          : { providerSessionId: firstTurn.turn.providerThread.providerSessionId },
+      );
+      const pending = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: h.projectB.id,
+      });
+      expect(pending).toMatchObject({ status: "awaiting_user_approval" });
+      if (pending === undefined || !("requestId" in pending)) {
+        throw new Error("Expected awaiting_user_approval result with requestId");
+      }
+
+      yield* h.threads.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("user:allow-midturn-before-fail"),
+        threadId,
+        requestId: pending.requestId,
+        decision: "accept",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      expect(h.lifecycle).toEqual([
+        {
+          type: "open",
+          cwd: firstTurn.turn.runtimePolicy.cwd,
+          initialNativeThreadId: undefined,
+        },
+      ]);
+
+      // Active turn fails for an unrelated reason; the approved wake must still start, not strand in queued.
+      yield* failScriptedTurn(firstTurn);
+      const wakeTurn = yield* Queue.take(h.startedTurns);
+      expect(h.lifecycle).toEqual([
+        {
+          type: "open",
+          cwd: firstTurn.turn.runtimePolicy.cwd,
+          initialNativeThreadId: undefined,
+        },
+        { type: "close", cwd: firstTurn.turn.runtimePolicy.cwd },
+        { type: "migrate", nativeThreadId: nativeId, fromCwd: h.repoA, toCwd: h.repoB },
+        {
+          type: "open",
+          cwd: wakeTurn.turn.runtimePolicy.cwd,
+          initialNativeThreadId: nativeId,
+        },
+      ]);
+      expect(wakeTurn.turn.appThread.projectId).toBe(h.projectB.id);
+      expect(wakeTurn.turn.providerThread.nativeThreadRef?.nativeId).toBe(nativeId);
+      expect(wakeTurn.turn.message.text).toContain(
+        'The user allowed moving this thread from "Project A" to "Project B"',
+      );
+
+      const afterProjection = yield* h.threads.getThreadProjection(threadId);
+      expect(afterProjection.contextHandoffs).toEqual([]);
+      expect(afterProjection.runs.some((run) => run.status === "queued")).toBe(false);
+      expect(afterProjection.runs.find((run) => run.id === firstTurn.turn.runId)?.status).toBe(
+        "failed",
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "defers detach, migration, and continuationPrompt during an active move out of scratch without crashing the active turn",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ runEffectWorker: true, singleThreadSession: true });
+      const { projectId: scratchProjectId } = yield* h.managedFolders.ensureScratchProject;
+      const threadId = ThreadId.make("thread:midturn-scratch-continuation");
+      const scratchFolder = yield* h.managedFolders.folderForThread({
+        projectId: scratchProjectId,
+        threadId,
+        text: "Scratch with continuation",
+      });
+      const scratchPath = scratchFolder._tag === "Some" ? scratchFolder.value : null;
+      expect(scratchPath).toBeTruthy();
+
+      yield* h.createActiveThread({
+        threadId,
+        projectId: scratchProjectId,
+        title: "Mid-turn scratch continuation",
+        worktreePath: scratchPath,
+      });
+      const firstTurn = yield* Queue.take(h.startedTurns);
+      const nativeId = firstTurn.turn.providerThread.nativeThreadRef?.nativeId;
+      expect(nativeId).toBeTruthy();
+
+      const scope = h.makeScope(
+        threadId,
+        firstTurn.turn.providerThread.providerSessionId === null
+          ? undefined
+          : { providerSessionId: firstTurn.turn.providerThread.providerSessionId },
+      );
+      const moved = yield* h.callAs(scope, "t3_thread_set_project", {
+        projectId: h.projectA.id,
+        continuationPrompt: "Continue inside Project A.",
+      });
+      expect(moved).toMatchObject({
+        status: "changed",
+        projectId: h.projectA.id,
+        changed: true,
+      });
+      if (moved === undefined || !("note" in moved)) {
+        throw new Error("Expected changed result with note");
+      }
+      expect(moved.note).toContain("reattach");
+
+      // Session stays alive and continuation does not dispatch while turn 1 is still active.
+      expect(h.lifecycle).toEqual([
+        { type: "open", cwd: scratchPath, initialNativeThreadId: undefined },
+      ]);
+      const midProjection = yield* h.threads.getThreadProjection(threadId);
+      expect(midProjection.runs.map((run) => run.status)).toEqual(["running"]);
+
+      yield* completeScriptedTurn(firstTurn);
+      const continuationTurn = yield* Queue.take(h.startedTurns);
+      expect(h.lifecycle).toEqual([
+        { type: "open", cwd: scratchPath, initialNativeThreadId: undefined },
+        { type: "close", cwd: scratchPath },
+        { type: "migrate", nativeThreadId: nativeId, fromCwd: scratchPath, toCwd: h.repoA },
+        {
+          type: "open",
+          cwd: continuationTurn.turn.runtimePolicy.cwd,
+          initialNativeThreadId: nativeId,
+        },
+      ]);
+      expect(continuationTurn.turn.appThread.projectId).toBe(h.projectA.id);
+      expect(continuationTurn.turn.providerThread.nativeThreadRef?.nativeId).toBe(nativeId);
+      expect(continuationTurn.turn.message.text).toContain("Continue inside Project A.");
+
+      const afterProjection = yield* h.threads.getThreadProjection(threadId);
+      expect(afterProjection.contextHandoffs).toEqual([]);
+      expect(afterProjection.runs.some((run) => run.status === "queued")).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "detaches and migrates a stale single-thread session in ProviderTurnStartService when a queued run overtakes deferred post-run detach",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ runEffectWorker: true, singleThreadSession: true });
+      const { projectId: scratchProjectId } = yield* h.managedFolders.ensureScratchProject;
+      const threadId = ThreadId.make("thread:queued-race-migrate");
+      const scratchFolder = yield* h.managedFolders.folderForThread({
+        projectId: scratchProjectId,
+        threadId,
+        text: "Queued move race",
+      });
+      const scratchPath = scratchFolder._tag === "Some" ? scratchFolder.value : null;
+      expect(scratchPath).toBeTruthy();
+
+      yield* h.createActiveThread({
+        threadId,
+        projectId: scratchProjectId,
+        title: "Queued race migrate",
+        worktreePath: scratchPath,
+      });
+      const firstTurn = yield* Queue.take(h.startedTurns);
+      const nativeId = firstTurn.turn.providerThread.nativeThreadRef?.nativeId;
+      expect(nativeId).toBeTruthy();
+
+      const scope = h.makeScope(
+        threadId,
+        firstTurn.turn.providerThread.providerSessionId === null
+          ? undefined
+          : { providerSessionId: firstTurn.turn.providerThread.providerSessionId },
+      );
+      yield* h.callAs(scope, "t3_thread_set_project", { projectId: h.projectA.id });
+
+      // Queue turn 2 before turn 1 completes so turn 2 promotes immediately on completion.
+      yield* h.orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:queued-race-turn-2"),
+        threadId,
+        messageId: MessageId.make("msg:queued-race-turn-2"),
+        text: "Queued turn after mid-run move.",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* completeScriptedTurn(firstTurn);
+
+      const secondTurn = yield* Queue.take(h.startedTurns);
+      const events = [...h.lifecycle];
+      expect(secondTurn.turn.appThread.projectId).toBe(h.projectA.id);
+      expect(secondTurn.turn.providerThread.nativeThreadRef?.nativeId).toBe(nativeId);
+      expect(secondTurn.turn.providerThread.status).not.toBe("error");
+      expect(secondTurn.turn.runtimePolicy.cwd).not.toBe(scratchPath);
+      const closeIdx = events.findIndex(
+        (event) => event.type === "close" && event.cwd === scratchPath,
+      );
+      const migrateIdx = events.findIndex(
+        (event) =>
+          event.type === "migrate" &&
+          event.nativeThreadId === nativeId &&
+          event.fromCwd === scratchPath &&
+          (event.toCwd === h.repoA || event.toCwd === secondTurn.turn.runtimePolicy.cwd),
+      );
+      const reopenIdx = events.findIndex(
+        (event) =>
+          event.type === "open" &&
+          event.cwd === secondTurn.turn.runtimePolicy.cwd &&
+          event.initialNativeThreadId === nativeId,
+      );
+      expect(closeIdx).toBeGreaterThan(0);
+      expect(migrateIdx).toBeGreaterThan(closeIdx);
+      expect(reopenIdx).toBeGreaterThan(migrateIdx);
+      const projection = yield* h.threads.getThreadProjection(threadId);
+      expect(projection.contextHandoffs).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

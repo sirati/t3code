@@ -22,6 +22,7 @@ import type {
   ThreadViewPinMode,
   ThreadViewPinnedBehavior,
 } from "@t3tools/contracts/threadViews";
+import type { UrgentThreadMap } from "@t3tools/contracts/userMessage";
 import {
   type ThreadGroup,
   sameThreadGroup,
@@ -1432,6 +1433,7 @@ export function buildThreadListItems(input: {
   readonly hiddenThreadKeys?: ReadonlySet<string> | null;
   readonly mailboxQueueDeferrals?: ReadonlyArray<MailboxQueueDeferral>;
   readonly mailboxSnoozes?: ReadonlyArray<ThreadViewMailboxSnooze>;
+  readonly urgentThreads?: UrgentThreadMap | undefined;
   readonly pinnedBehavior?: ThreadViewPinnedBehavior;
   readonly pinMode?: ThreadViewPinMode;
   readonly pinnedThreadKeys?: ReadonlySet<string> | null;
@@ -1499,6 +1501,7 @@ export function buildThreadListItems(input: {
     hiddenThreadKeys: input.hiddenThreadKeys,
     mailboxQueueDeferrals: input.mailboxQueueDeferrals,
     mailboxSnoozes: input.mailboxSnoozes,
+    urgentThreads: input.urgentThreads,
     pinnedBehavior: input.pinnedBehavior,
     pinMode: input.pinMode,
     pinnedThreadKeys: input.pinnedThreadKeys,
@@ -1518,6 +1521,7 @@ export function buildThreadListItems(input: {
           activeThreads: partition.activeThreads,
           now,
           deferrals: input.mailboxQueueDeferrals,
+          urgentThreads: input.urgentThreads,
         })
       : [];
 
@@ -1714,6 +1718,7 @@ export function buildThreadListItems(input: {
           activeThreads: orderedActive,
           now,
           deferrals: input.mailboxQueueDeferrals,
+          urgentThreads: input.urgentThreads,
         })
       : [];
   return {

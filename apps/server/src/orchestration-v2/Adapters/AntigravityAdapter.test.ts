@@ -10,11 +10,14 @@ import {
   CheckpointId,
   EnvironmentId,
   MessageId,
+  NodeId,
   ProjectId,
   ProviderSessionId,
+  RunAttemptId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
@@ -62,6 +65,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -76,6 +80,7 @@ import {
   makeCliproxyAccountPinStore,
 } from "../../provider/antigravityAuthSupport.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
+import * as CliproxyLocalModels from "../../usage/CliproxyLocalModels.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as EventSink from "../EventSink.ts";
 import * as EventStore from "../EventStore.ts";
@@ -393,6 +398,11 @@ interface OpenAgyOptions {
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
   readonly onSessionEvent?: AntigravityAdapterOptions["onSessionEvent"];
   readonly resolveRelayAccount?: AntigravityAdapterOptions["resolveRelayAccount"];
+  readonly cliproxyLocalModels?: AntigravityAdapterOptions["cliproxyLocalModels"];
+  readonly processEnvironment?: AntigravityAdapterOptions["processEnvironment"];
+  readonly keptTurn?: AntigravityAdapterOptions["keptTurn"];
+  readonly isReattaching?: AntigravityAdapterOptions["isReattaching"];
+  readonly keptRuntimeModeKey?: AntigravityAdapterOptions["keptRuntimeModeKey"];
   readonly flavorOverrides?: Partial<AcpAdapterFlavor>;
   readonly enableContinuation?: boolean;
   readonly ensureThread?: boolean;
@@ -444,6 +454,11 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
     ...(options.supportsNativeGoals ? { supportsNativeGoals: options.supportsNativeGoals } : {}),
     ...(options.onSessionEvent ? { onSessionEvent: options.onSessionEvent } : {}),
     ...(options.resolveRelayAccount ? { resolveRelayAccount: options.resolveRelayAccount } : {}),
+    ...(options.cliproxyLocalModels ? { cliproxyLocalModels: options.cliproxyLocalModels } : {}),
+    ...(options.processEnvironment ? { processEnvironment: options.processEnvironment } : {}),
+    ...(options.keptTurn ? { keptTurn: options.keptTurn } : {}),
+    ...(options.isReattaching ? { isReattaching: options.isReattaching } : {}),
+    ...(options.keptRuntimeModeKey ? { keptRuntimeModeKey: options.keptRuntimeModeKey } : {}),
     ...(options.enableContinuation === false
       ? {}
       : {
@@ -5325,6 +5340,360 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
               assert.isString(spawns[0]?.relayInstance);
               assert.equal(spawns[1]?.relayInstance, spawns[0]?.relayInstance);
               assert.equal(spawns[1]?.pinAccount, "auth-stay-1@example.com");
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, pinStore)),
+          );
+        }).pipe(Effect.provide(layerSession)),
+    );
+  });
+
+  describe("AntigravityAdapter local gateway mode", () => {
+    const LOCAL_MODEL = "qwen3.8-27b-quasar";
+
+    const makeFakeLocalModels = (opts?: {
+      readonly apiKey?: string | undefined;
+      readonly fallbackClientApiKey?: string | undefined;
+      readonly disableIdleTimeout?: boolean;
+      readonly queueWaitTimeoutMs?: number;
+    }): CliproxyLocalModels.CliproxyLocalModels["Service"] => {
+      const launch = {
+        mode: "gateway" as const,
+        gatewayUrlPath: "/local/agy",
+        wireProtocol: "gemini",
+        modelId: LOCAL_MODEL,
+        ...(opts?.apiKey === undefined ? {} : { apiKey: opts.apiKey }),
+        disableIdleTimeout: opts?.disableIdleTimeout ?? true,
+        queueWaitTimeoutMs: opts?.queueWaitTimeoutMs ?? 86_400_000,
+      };
+      const entry = {
+        id: LOCAL_MODEL,
+        displayName: "Qwen 3.8 27B Quasar",
+        provider: "ninfer",
+        isLocal: true as const,
+        harnesses: ["antigravity" as const],
+        capabilities: { reasoningEfforts: ["low", "medium", "high"] },
+        servingState: "queued" as const,
+        launch: { antigravity: launch },
+      };
+      return CliproxyLocalModels.CliproxyLocalModels.of({
+        getModelsForHarness: (harness) => Effect.succeed(harness === "antigravity" ? [entry] : []),
+        resolveLaunchSpec: (harness, modelId) =>
+          Effect.succeed(
+            harness === "antigravity" && modelId === LOCAL_MODEL
+              ? ({
+                  sourceId: UsageLimitSourceId.make("cliproxy-local"),
+                  hubUrl: "http://127.0.0.1:8317",
+                  hubOrigin: "http://127.0.0.1:8317",
+                  model: entry,
+                  launch,
+                  ...(opts?.fallbackClientApiKey === undefined
+                    ? {}
+                    : { fallbackClientApiKey: opts.fallbackClientApiKey }),
+                } as never)
+              : undefined,
+          ),
+        streamChanges: Stream.empty,
+      });
+    };
+
+    it.effect(
+      "isolates local gateway spawns from OAuth relay metadata, separates processes across local <-> subscription transitions, and disables idle/inactivity timeouts while queued",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-agy-local-gateway-adapter");
+          pinStore.pinThreadAccount(threadId, "paid-account@example.com");
+          const localModels = makeFakeLocalModels({ apiKey: "scoped-local-key-1" });
+          const spawns: Array<{
+            readonly isLocalGateway?: boolean | undefined;
+            readonly gatewayUrl?: string | undefined;
+            readonly apiKey?: string | undefined;
+            readonly pinAccount?: string | undefined;
+            readonly relayInstance?: string | undefined;
+          }> = [];
+          const releaseQueuedPrompt = yield* Deferred.make<void>();
+          const promptEntered = yield* Deferred.make<void>();
+
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const agy = yield* openAgyHarness({
+                threadId,
+                cliproxyLocalModels: localModels,
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("antigravity-test"),
+                  model: LOCAL_MODEL,
+                },
+                runtime: (index, runtimeInput) => {
+                  spawns.push({
+                    isLocalGateway: runtimeInput.isLocalGateway,
+                    gatewayUrl: runtimeInput.localGateway?.gatewayUrl,
+                    apiKey: runtimeInput.localGateway?.apiKey,
+                    pinAccount: runtimeInput.pinAccount,
+                    relayInstance: runtimeInput.relayInstance,
+                  });
+                  return {
+                    sessionId: `local-session-${index}`,
+                    onPrompt:
+                      index === 0
+                        ? Effect.fn("localQueued.onPrompt")(function* () {
+                            yield* Deferred.succeed(promptEntered, undefined);
+                            yield* Deferred.await(releaseQueuedPrompt);
+                            return END_TURN;
+                          })
+                        : () => Effect.succeed(END_TURN),
+                  };
+                },
+              });
+
+              // Session idle timeout is raised to queue_wait_timeout_ms (24h).
+              assert.equal(agy.harness.session.idleTimeoutMs, 86_400_000);
+
+              // Mode transition classifier forces handoff across local <-> subscription boundaries.
+              const sessionCapabilities = yield* agy.adapter.getCapabilities();
+              assert.deepEqual(
+                yield* agy.adapter.planSelectionTransition({
+                  current: { instanceId: agy.instanceId, model: LOCAL_MODEL },
+                  target: { instanceId: agy.instanceId, model: "gemini-4-neon" },
+                  sessionCapabilities,
+                }),
+                { type: "create_with_handoff" },
+              );
+              assert.deepEqual(
+                yield* agy.adapter.planSelectionTransition({
+                  current: { instanceId: agy.instanceId, model: "gemini-4-neon" },
+                  target: { instanceId: agy.instanceId, model: LOCAL_MODEL },
+                  sessionCapabilities,
+                }),
+                { type: "create_with_handoff" },
+              );
+
+              // First spawn used gateway mode with zero OAuth relay pinning or metadata.
+              assert.equal(spawns.length, 1);
+              assert.deepEqual(spawns[0], {
+                isLocalGateway: true,
+                gatewayUrl: "http://127.0.0.1:8317/local/agy",
+                apiKey: "scoped-local-key-1",
+                pinAccount: undefined,
+                relayInstance: undefined,
+              });
+              const ensuredMeta = agy.thread.currentProviderThread().nativeMetadata;
+              assert.isUndefined(ensuredMeta?.cliproxyRelayInstanceId);
+              assert.isUndefined(ensuredMeta?.cliproxyServingAccountId);
+
+              // Turn queued silently for 20 minutes (> 15m default promptInactivityTimeout) is NOT aborted.
+              const queuedTurn = yield* agy.thread.startTurn("queued local turn", {
+                modelSelection: { instanceId: agy.instanceId, model: LOCAL_MODEL },
+              });
+              yield* Deferred.await(promptEntered);
+              yield* TestClock.adjust("20 minutes");
+              assert.lengthOf(agy.harness.terminals(), 0);
+              yield* Deferred.succeed(releaseQueuedPrompt, undefined);
+              assert.equal((yield* queuedTurn.awaitTerminal()).status, "completed");
+
+              // Switching the same session from local -> subscription forces a brand-new agy process.
+              const subTurn = yield* agy.thread.turn("back to subscription", {
+                modelSelection: { instanceId: agy.instanceId, model: "gemini-test-low" },
+              });
+              assert.equal(subTurn.terminal.status, "completed");
+              assert.equal(spawns.length, 2);
+              assert.isUndefined(spawns[1]?.isLocalGateway);
+              assert.isUndefined(spawns[1]?.gatewayUrl);
+              assert.isString(spawns[1]?.relayInstance);
+              assert.equal(spawns[1]?.pinAccount, "paid-account@example.com");
+            }).pipe(Effect.provideService(CliproxyAccountPinStore, pinStore)),
+          );
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "falls back to matching-origin client API key when api_key is omitted and fails clearly when neither is available",
+      () =>
+        Effect.gen(function* () {
+          const spawns: Array<string | undefined> = [];
+          yield* Effect.scoped(
+            openAgyHarness({
+              cliproxyLocalModels: makeFakeLocalModels({
+                apiKey: undefined,
+                fallbackClientApiKey: "client-fallback-key-99",
+              }),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("antigravity-test"),
+                model: LOCAL_MODEL,
+              },
+              runtime: (_index, runtimeInput) => {
+                spawns.push(runtimeInput.localGateway?.apiKey);
+                return { sessionId: "fallback-session" };
+              },
+            }),
+          );
+          assert.deepEqual(spawns, ["client-fallback-key-99"]);
+
+          const missingErr = yield* Effect.flip(
+            Effect.scoped(
+              openAgyHarness({
+                cliproxyLocalModels: makeFakeLocalModels({
+                  apiKey: undefined,
+                  fallbackClientApiKey: undefined,
+                }),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("antigravity-test"),
+                  model: LOCAL_MODEL,
+                },
+              }),
+            ),
+          );
+          assert.instanceOf(missingErr, ProviderAdapter.ProviderAdapterOpenSessionError);
+          assert.include(String(missingErr.cause), "requires a CLIProxyAPI gateway API key");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "preserves kept local-gateway runtime mode while boot discovery is pending, reuses it after discovery, and still switches cleanly to subscription mode",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-agy-kept-local-gateway-boot-race");
+          pinStore.pinThreadAccount(threadId, "paid-account@example.com");
+          const keptModeKey = "local_gateway:http://127.0.0.1:8317/local/agy";
+          const discoveredLocalModels = makeFakeLocalModels({ apiKey: "scoped-local-key-1" });
+          let discoveryReady = false;
+          let peekedModeKey: string | undefined = keptModeKey;
+          let reattaching = true;
+          const localModels = CliproxyLocalModels.CliproxyLocalModels.of({
+            getModelsForHarness: (harness) =>
+              discoveryReady
+                ? discoveredLocalModels.getModelsForHarness(harness)
+                : Effect.succeed([]),
+            resolveLaunchSpec: (harness, modelId) =>
+              discoveryReady
+                ? discoveredLocalModels.resolveLaunchSpec(harness, modelId)
+                : Effect.undefined,
+            streamChanges: Stream.empty,
+          });
+          const spawns: Array<{
+            readonly isLocalGateway?: boolean | undefined;
+            readonly pinAccount?: string | undefined;
+            readonly relayInstance?: string | undefined;
+          }> = [];
+          let readSessionActivity:
+            | NonNullable<AntigravityAdapterRuntimeInput["session"]>["activity"]
+            | undefined;
+
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const agy = yield* openAgyHarness({
+                threadId,
+                cliproxyLocalModels: localModels,
+                initialNativeThreadId: SESSION_ID,
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("antigravity-test"),
+                  model: LOCAL_MODEL,
+                },
+                isReattaching: () => reattaching,
+                keptRuntimeModeKey: () => peekedModeKey,
+                keptTurn: () =>
+                  Effect.succeed({
+                    promptInFlight: true,
+                    release: Effect.sync(() => {
+                      reattaching = false;
+                    }),
+                    isAlive: Effect.succeed(true),
+                    acpTurn: {
+                      nativeTurnId: "kept-local-turn-1",
+                      runOrdinal: 1,
+                      nextAssistantSegment: 1,
+                      nextReasoningSegment: 1,
+                      nextUserSegment: 1,
+                      itemOrdinals: [],
+                      promptSettled: false,
+                    },
+                  }),
+                runtime: (index, runtimeInput) => {
+                  spawns.push({
+                    isLocalGateway: runtimeInput.isLocalGateway,
+                    pinAccount: runtimeInput.pinAccount,
+                    relayInstance: runtimeInput.relayInstance,
+                  });
+                  if (index === 0) {
+                    readSessionActivity = runtimeInput.session?.activity;
+                    // Real SessionKeeper clears peekReattach when runtime.start() calls takeReattach.
+                    peekedModeKey = undefined;
+                  }
+                  return {
+                    sessionId: index === 0 ? SESSION_ID : `sub-session-${index}`,
+                    onPrompt: () => Effect.succeed(END_TURN),
+                  };
+                },
+              });
+
+              // 1. Before discovery completes, activity already preserves the kept local-gateway key.
+              assert.equal(spawns.length, 1);
+              assert.equal(spawns[0]?.isLocalGateway, true);
+              assert.isUndefined(spawns[0]?.relayInstance);
+              assert.isUndefined(spawns[0]?.pinAccount);
+              assert.isDefined(readSessionActivity);
+              const initialActivity = yield* readSessionActivity!;
+              assert.equal(initialActivity?.acpRuntimeModeKey, keptModeKey);
+
+              // 2. Active-turn kept handover while discovery is still pending keeps the reattached process.
+              const now = yield* DateTime.now;
+              const localSelection: ModelSelection = {
+                instanceId: agy.instanceId,
+                model: LOCAL_MODEL,
+              };
+              const providerThread = agy.thread.currentProviderThread();
+              yield* agy.harness.session.startTurn({
+                threadId,
+                appThread: AdapterHarness.appThread({
+                  threadId,
+                  modelSelection: localSelection,
+                  now,
+                  runtimeMode: "full-access",
+                  activeProviderThreadId: providerThread.id,
+                }),
+                runId: RunId.make("run-kept-handover-1"),
+                runOrdinal: 1,
+                providerTurnOrdinal: 1,
+                nativeThreadHasTurns: true,
+                attemptId: RunAttemptId.make("attempt-kept-handover-1"),
+                rootNodeId: NodeId.make("node-kept-handover-1"),
+                providerThread,
+                keptHandover: true,
+                message: AdapterHarness.turnMessage("kept handover turn", {
+                  messageId: MessageId.make("msg-kept-handover-1"),
+                }),
+                modelSelection: localSelection,
+                runtimePolicy: agy.harness.defaultRuntimePolicy,
+              });
+              const handoverTerminal = yield* agy.harness.awaitTerminal({
+                runOrdinal: 1,
+                providerThread,
+              });
+              assert.equal(handoverTerminal.status, "completed");
+              assert.equal(spawns.length, 1);
+              assert.equal((yield* readSessionActivity!)?.acpRuntimeModeKey, keptModeKey);
+
+              // 3. Once discovery populates the matching local gateway spec, normal turns reuse the kept process.
+              discoveryReady = true;
+              const postDiscoveryTurn = yield* agy.thread.turn("post-discovery local turn", {
+                runOrdinal: 2,
+                providerTurnOrdinal: 2,
+                modelSelection: localSelection,
+              });
+              assert.equal(postDiscoveryTurn.terminal.status, "completed");
+              assert.equal(spawns.length, 1);
+
+              // 4. Switching to a subscription model spawns a fresh subscription process.
+              const subscriptionTurn = yield* agy.thread.turn("switch to subscription", {
+                runOrdinal: 3,
+                providerTurnOrdinal: 3,
+                modelSelection: { instanceId: agy.instanceId, model: "gemini-test-low" },
+              });
+              assert.equal(subscriptionTurn.terminal.status, "completed");
+              assert.equal(spawns.length, 2);
+              assert.isUndefined(spawns[1]?.isLocalGateway);
+              assert.isString(spawns[1]?.relayInstance);
+              assert.equal(spawns[1]?.pinAccount, "paid-account@example.com");
+              assert.equal((yield* readSessionActivity!)?.acpRuntimeModeKey, "subscription");
             }).pipe(Effect.provideService(CliproxyAccountPinStore, pinStore)),
           );
         }).pipe(Effect.provide(layerSession)),

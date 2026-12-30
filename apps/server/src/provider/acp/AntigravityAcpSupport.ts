@@ -89,6 +89,8 @@ export interface AntigravityAcpRuntimeInput extends Omit<
   /** Client MCP servers whose tools the model sees directly instead of via `call_mcp_tool`. */
   readonly eagerMcpServers?: ReadonlyArray<string>;
   readonly authMethod?: AntigravityAuthMethod;
+  /** True when running in local-only gateway mode (AGY_LLM_GATEWAY_URL); skips OAuth authenticate. */
+  readonly localGateway?: boolean;
   /** Servers the profile's own config already loads; agy keeps a session copy as `<name>_<hash>`. */
   readonly profileMcpNames?: ReadonlyArray<string>;
   /** Named to the session's stdio MCP servers, which cannot inherit it from a shared agy. */
@@ -182,9 +184,16 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
   const context = yield* Layer.build(
     AcpSessionRuntime.layer({
       ...withSessionMcp(input),
-      authMethodId: (initializeResult) =>
-        antigravityAuthMethodId(input.authMethod ?? "oauth-personal", initializeResult),
-      authenticateEagerly: true,
+      ...(input.localGateway === true
+        ? {
+            authenticateEagerly: false,
+            authenticateOnAuthRequired: false,
+          }
+        : {
+            authMethodId: (initializeResult) =>
+              antigravityAuthMethodId(input.authMethod ?? "oauth-personal", initializeResult),
+            authenticateEagerly: true,
+          }),
       resumeMethod: "resume",
       cancelBehavior: "wait-for-prompt",
       // agy 1.5.22 advertises no mcpCapabilities but accepts the user's HTTP MCP servers.
@@ -348,6 +357,7 @@ export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpM
     >;
     readonly model: string | null | undefined;
     readonly defaultModel?: string | undefined;
+    readonly localGateway?: boolean | undefined;
     readonly mapError: (cause: EffectAcpErrors.AcpError) => E;
   }): Effect.fn.Return<string | undefined, E> {
     const configOptions = yield* input.runtime.getConfigOptions;
@@ -360,6 +370,24 @@ export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpM
     });
     if (resolved === undefined) return current;
     const listed = antigravityModelOptions(configOptions).map((option) => option.value);
+    if (input.localGateway === true) {
+      if (listed.includes(resolved)) {
+        yield* input.runtime
+          .setConfigOption("model", resolved, {
+            allowUnlistedValue: false,
+            resendCurrentValue: true,
+          })
+          .pipe(Effect.mapError(input.mapError));
+        return resolved;
+      }
+      if (current === resolved) return current;
+      if (modelConfig !== undefined) {
+        yield* input.runtime
+          .setConfigOption("model", resolved, { allowUnlistedValue: true })
+          .pipe(Effect.mapError(input.mapError));
+      }
+      return resolved;
+    }
     const unlisted = !listed.includes(resolved);
     yield* input.runtime
       .setConfigOption("model", resolved, {

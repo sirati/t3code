@@ -133,6 +133,7 @@ import {
   CLIPROXY_PREFERRED_ACCOUNT_HEADER,
   CLIPROXY_PROVIDER_HEADER,
 } from "../../usage/cliproxyAccountAffinity.ts";
+import * as CliproxyLocalModels from "../../usage/CliproxyLocalModels.ts";
 import { CliproxySessionAffinityLookup } from "../../usage/cliproxyApi.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
 import {
@@ -15843,6 +15844,133 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
               assert.equal((yield* h.awaitTerminal(1)).status, "completed");
               assert.equal(h.claude.latestOptions()?.env?.ANTHROPIC_CUSTOM_HEADERS, "X-Direct: 1");
             }).pipe(Effect.provide(cliproxySettingsLayer)),
+          );
+        }).pipe(Effect.provide(layerAdapterTest)),
+    );
+
+    it.effect(
+      "isolates local models with X-CLIProxy-Provider: local, omits pin headers, disables tool search unless explicitly overridden, sets API_TIMEOUT_MS, and honors base_url_path",
+      () =>
+        Effect.gen(function* () {
+          const pinStore = makeCliproxyAccountPinStore();
+          const threadId = ThreadId.make("thread-claude-local-llm");
+          const overrideThreadId = ThreadId.make("thread-claude-local-llm-ts-override");
+          const affinityCalls: Array<unknown> = [];
+          const localModelId = "qwen3.8-27b-quasar";
+          const localLaunch = {
+            baseUrlPath: "/local/claude",
+            modelId: localModelId,
+            proxyProvider: "local",
+            disableToolSearch: true,
+            maxContextTokens: 262_144,
+            disableIdleTimeout: true,
+            queueWaitTimeoutMs: 86_400_000,
+          };
+          const localModelsLayer = Layer.succeed(
+            CliproxyLocalModels.CliproxyLocalModels,
+            CliproxyLocalModels.CliproxyLocalModels.of({
+              getModelsForHarness: () => Effect.succeed([]),
+              resolveLaunchSpec: (harness, modelId, endpointUrl) =>
+                Effect.succeed(
+                  harness === "claude-code" &&
+                    modelId === localModelId &&
+                    (endpointUrl === undefined || endpointUrl.startsWith("http://127.0.0.1:8317"))
+                    ? ({
+                        sourceId: UsageLimitSourceId.make("cliproxy-local"),
+                        hubUrl: "http://127.0.0.1:8317",
+                        hubOrigin: "http://127.0.0.1:8317",
+                        model: {
+                          id: localModelId,
+                          displayName: "Qwen 3.8 27B Quasar",
+                          provider: "ninfer",
+                          isLocal: true,
+                          harnesses: ["claude-code"],
+                          capabilities: { reasoningEfforts: [] },
+                          servingState: "serving",
+                          launch: { "claude-code": localLaunch },
+                        },
+                        launch: localLaunch,
+                      } as never)
+                    : undefined,
+                ),
+              streamChanges: Stream.empty,
+            }),
+          );
+          const testLayer = Layer.mergeAll(
+            Layer.succeed(CliproxyAccountPinStore, pinStore),
+            Layer.succeed(CliproxySessionAffinityLookup, {
+              lookupSessionAffinity: (input) => {
+                affinityCalls.push(input);
+                return Effect.succeed("should-never-be-called");
+              },
+            }),
+            localModelsLayer,
+          );
+
+          pinStore.pinThreadAccount(threadId, "paid-claude-account-1");
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId,
+                modelSelection: {
+                  instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
+                  model: localModelId,
+                },
+                environment: {
+                  ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
+                  ANTHROPIC_CUSTOM_HEADERS:
+                    "X-Custom: keep-me\nX-CLIProxy-Pin-Account: paid-1\nX-CLIProxy-Preferred-Account: paid-2",
+                },
+              });
+              yield* h.startTurn("hello local claude");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("hi local"),
+                F.result({ result: "hi local" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+
+              const opts = h.claude.latestOptions();
+              assert.equal(
+                opts?.env?.ANTHROPIC_CUSTOM_HEADERS,
+                `X-Custom: keep-me\n${CLIPROXY_PROVIDER_HEADER}: local`,
+              );
+              assert.equal(opts?.env?.ENABLE_TOOL_SEARCH, "false");
+              assert.equal(opts?.env?.API_TIMEOUT_MS, "86400000");
+              assert.equal(opts?.env?.ANTHROPIC_BASE_URL, "http://127.0.0.1:8317/local/claude");
+              const settingsEnv =
+                typeof opts?.settings === "object" && opts.settings !== null
+                  ? (opts.settings as { readonly env?: Record<string, string> }).env
+                  : undefined;
+              assert.equal(settingsEnv?.ENABLE_TOOL_SEARCH, "false");
+              assert.equal(settingsEnv?.API_TIMEOUT_MS, "86400000");
+              assert.equal(affinityCalls.length, 0);
+            }).pipe(Effect.provide(testLayer)),
+          );
+
+          // Explicit user ENABLE_TOOL_SEARCH=true is respected instead of being forced to false.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness({
+                threadId: overrideThreadId,
+                modelSelection: {
+                  instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
+                  model: localModelId,
+                },
+                environment: {
+                  ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
+                  ENABLE_TOOL_SEARCH: "true",
+                },
+              });
+              yield* h.startTurn("hello explicit tool search");
+              yield* h.claude.emitAll([
+                F.init(),
+                F.assistantText("ok"),
+                F.result({ result: "ok" }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+              assert.equal(h.claude.latestOptions()?.env?.ENABLE_TOOL_SEARCH, "true");
+            }).pipe(Effect.provide(testLayer)),
           );
         }).pipe(Effect.provide(layerAdapterTest)),
     );

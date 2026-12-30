@@ -1,5 +1,6 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { CodexSettings } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -10,6 +11,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
@@ -89,6 +91,8 @@ import * as CodexInstallation from "../CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
+import * as CliproxyLocalModels from "../../usage/CliproxyLocalModels.ts";
+import { mergeLocalModelsIntoProviderModels } from "../../usage/cliproxyApi.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
@@ -232,6 +236,9 @@ export const CodexDriver: ProviderDriver<
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const installation = yield* CodexInstallation.CodexInstallation;
     const modelCatalog = yield* ModelCatalog.ModelCatalog;
+    const cliproxyLocalModels = Option.getOrUndefined(
+      yield* Effect.serviceOption(CliproxyLocalModels.CliproxyLocalModels),
+    );
     const currentCatalog = modelCatalog.current(DRIVER_KIND);
     const instanceEnv = yield* withVendorCliInstallPath(
       yield* mergeProviderInstanceEnvironment(environment, yield* HostProcess.Environment),
@@ -330,6 +337,22 @@ export const CodexDriver: ProviderDriver<
         ),
     });
 
+    const mergeCodexLocalModels = Effect.fn("CodexDriver.mergeLocalModels")(function* (
+      provider: ServerProvider,
+    ): Effect.fn.Return<ServerProvider> {
+      const endpoint = provider.auth.endpoint ?? processEnv.OPENAI_BASE_URL?.trim();
+      if (!effectiveConfig.enabled || !provider.installed || !endpoint || !cliproxyLocalModels) {
+        return provider;
+      }
+      const localModels = yield* cliproxyLocalModels.getModelsForHarness("codex", endpoint);
+      const mergedModels = mergeLocalModelsIntoProviderModels(
+        "codex",
+        provider.models,
+        localModels,
+      );
+      return { ...provider, models: mergedModels };
+    });
+
     // Kick the TTL-gated manifest refresh in the background and classify with the in-memory
     // manifest, so a slow or hung fetch never delays the provider check.
     const checkProvider = modelCatalog.refreshInBackground.pipe(
@@ -343,6 +366,7 @@ export const CodexDriver: ProviderDriver<
           { concurrent: true },
         ),
       ),
+      Effect.flatMap(mergeCodexLocalModels),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, pathService),
@@ -380,8 +404,14 @@ export const CodexDriver: ProviderDriver<
       }),
       checkUsageLimits,
       awaitEnrichmentOnRefresh: true,
-      enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
-        resolveMaintenance().pipe(
+      enrichSnapshot: Effect.fn("CodexDriver.enrichSnapshot")(function* ({
+        settings,
+        snapshot,
+        getSnapshot,
+        publishSnapshot,
+        signalEnriched,
+      }) {
+        const enrichedSnapshot = yield* resolveMaintenance().pipe(
           Effect.flatMap((maintenanceCapabilities) =>
             enrichProviderSnapshotWithVersionAdvisory(snapshot, maintenanceCapabilities, {
               enableProviderUpdateChecks: settings.enableProviderUpdateChecks,
@@ -389,8 +419,20 @@ export const CodexDriver: ProviderDriver<
           ),
           Effect.provideService(HttpClient.HttpClient, httpClient),
           Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, latestVersions),
-          Effect.flatMap((enrichedSnapshot) => publishSnapshot(enrichedSnapshot)),
-        ),
+          Effect.flatMap(mergeCodexLocalModels),
+        );
+        yield* publishSnapshot(enrichedSnapshot);
+        yield* signalEnriched;
+        if (!effectiveConfig.enabled || cliproxyLocalModels === undefined) return;
+        yield* cliproxyLocalModels.streamChanges.pipe(
+          Stream.runForEach(() =>
+            getSnapshot.pipe(
+              Effect.flatMap(mergeCodexLocalModels),
+              Effect.flatMap(publishSnapshot),
+            ),
+          ),
+        );
+      }),
     }).pipe(
       Effect.mapError(
         (cause) =>

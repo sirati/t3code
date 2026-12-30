@@ -2,6 +2,7 @@ import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwarene
 import {
   type PlanId,
   GuestShareId,
+  ProviderSessionId,
   type ProviderThreadId,
   type ProviderTurnId,
   type RunAttemptId,
@@ -1399,6 +1400,10 @@ export interface ProjectionStoreV2Shape {
    * provider process is running.
    */
   readonly endDeletedThreadProviderWork: Effect.Effect<void, ProjectionStoreV2Error>;
+  readonly getSharedProviderSessionIds?: (
+    sessionIds: ReadonlyArray<ProviderSessionId>,
+    excludingThreadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlySet<ProviderSessionId>, ProjectionStoreV2Error>;
   readonly getUnreadableThreadIds: () => Effect.Effect<
     ReadonlyArray<ThreadId>,
     ProjectionStoreV2Error
@@ -8216,6 +8221,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       sql.withTransaction,
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       Effect.withSpan("ProjectionStore.endDeletedThreadProviderWork"),
+    );
+
+    const getSharedProviderSessionIds = Effect.fn("ProjectionStore.getSharedProviderSessionIds")(
+      function* (
+        sessionIds: ReadonlyArray<ProviderSessionId>,
+        excludingThreadIds: ReadonlyArray<ThreadId>,
+      ) {
+        if (sessionIds.length === 0) return new Set<ProviderSessionId>();
+        const rows = yield* sql<{ readonly provider_session_id: string }>`
+          SELECT DISTINCT binding.provider_session_id
+          FROM orchestration_v2_projection_provider_session_bindings AS binding
+          JOIN orchestration_v2_projection_threads AS thread
+            ON thread.thread_id = binding.thread_id
+          WHERE binding.provider_session_id IN (
+            SELECT value FROM json_each(${encodeIdList(sessionIds)})
+          )
+            AND thread.deleted_at IS NULL
+            AND binding.thread_id NOT IN (
+              SELECT value FROM json_each(${encodeIdList(excludingThreadIds)})
+            )
+        `;
+        return new Set(rows.map((row) => ProviderSessionId.make(row.provider_session_id)));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
     const getUnreadableThreadIds = Effect.fn("ProjectionStore.getUnreadableThreadIds")(
@@ -15595,6 +15624,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
       endDeletedThreadProviderWork,
+      getSharedProviderSessionIds: readOnReader(getSharedProviderSessionIds),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),
       getThreadSnapshotWindow: readOnReader(getThreadSnapshotWindow),

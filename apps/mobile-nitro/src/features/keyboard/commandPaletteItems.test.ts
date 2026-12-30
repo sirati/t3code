@@ -12,6 +12,14 @@ describe("commandPaletteItems & hardwareKeyboardCommands & triageTarget", () => 
   const noop = () => {};
   const items: CommandPaletteItem[] = [
     { key: "settings", kind: "action", title: "Open settings", searchTerms: ["prefs"], run: noop },
+    {
+      key: "renameThread",
+      kind: "action",
+      title: "Rename thread",
+      detail: "F2",
+      searchTerms: ["rename", "title", "edit", "f2"],
+      run: noop,
+    },
     { key: "project:1", kind: "project", title: "t3code", searchTerms: ["/repo"], run: noop },
     { key: "thread:1", kind: "thread", title: "Fix voice input", searchTerms: [], run: noop },
   ];
@@ -19,10 +27,14 @@ describe("commandPaletteItems & hardwareKeyboardCommands & triageTarget", () => 
   it("filters actions-only with > prefix and hides projects on empty query", () => {
     expect(filterCommandPaletteItems(items, "", []).map((item) => item.key)).toEqual([
       "settings",
+      "renameThread",
       "thread:1",
     ]);
     expect(filterCommandPaletteItems(items, ">set", []).map((item) => item.key)).toEqual([
       "settings",
+    ]);
+    expect(filterCommandPaletteItems(items, "f2", []).map((item) => item.key)).toEqual([
+      "renameThread",
     ]);
     expect(filterCommandPaletteItems(items, "t3code", []).map((item) => item.key)).toEqual([
       "project:1",
@@ -51,13 +63,15 @@ describe("commandPaletteItems & hardwareKeyboardCommands & triageTarget", () => 
     ).toBe("env-1");
 
     const seen: string[] = [];
-    const unregister = registerHardwareKeyboardCommand(["cycleHost"], (cmd) => {
+    const unregister = registerHardwareKeyboardCommand(["cycleHost", "renameThread"], (cmd) => {
       seen.push(cmd);
       return true;
     });
     expect(dispatchHardwareKeyboardCommand("cycleHost")).toBe(true);
-    expect(seen).toEqual(["cycleHost"]);
+    expect(dispatchHardwareKeyboardCommand("renameThread")).toBe(true);
+    expect(seen).toEqual(["cycleHost", "renameThread"]);
     unregister();
     expect(dispatchHardwareKeyboardCommand("cycleHost")).toBe(false);
+    expect(dispatchHardwareKeyboardCommand("renameThread")).toBe(false);
   });
 });

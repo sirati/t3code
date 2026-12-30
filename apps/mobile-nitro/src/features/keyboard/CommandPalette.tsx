@@ -20,6 +20,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-search";
 import { pickTriageEnvironment } from "@t3tools/client-runtime/state/triage-target";
 import { requestThreadMessageJump } from "@t3tools/client-runtime/thread-message-jump";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts/keybindings";
@@ -73,7 +74,7 @@ import { beginNewChat, newChatDraftAtom, selectNewChatProject } from "../../stat
 import { readNewThreadProject } from "../../state/newThreadProject.ts";
 import { preferencesAtom, savePreferences } from "../../state/preferences.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { serverEnvironment } from "../../state/server.ts";
+import { serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
 import { useThreadSearch } from "../../state/threadList.ts";
 import {
   environmentProjects,
@@ -135,6 +136,7 @@ const ACTION_ICONS: Readonly<Record<string, string>> = {
   terminal: "terminal",
   review: "doc.plaintext",
   copyThreadReference: "link",
+  renameThread: "pencil",
   shareWithGuest: "person.badge.plus",
   moveWorkspace: "folder",
   toggleSidebar: "sidebar.left",
@@ -385,6 +387,10 @@ function OpenCommandPaletteContent() {
   const guestSharePermitted = useAtomValue(
     serverEnvironment.createGuestShare.permissionAtom(activeThreadRef?.environmentId ?? null),
   );
+  const canOperateThread = useEnvironmentScope(
+    activeThreadRef?.environmentId ?? null,
+    AuthOrchestrationOperateScope,
+  );
   // Selected, so a provider status push that replaces the config leaves the palette alone.
   const shareWithGuestAllowed = useAtomValue(
     serverEnvironment.configValueAtom(activeThreadRef?.environmentId ?? null),
@@ -592,6 +598,16 @@ function OpenCommandPaletteContent() {
           run: () => runCommand(command),
         })),
       );
+      if (activeThread != null && canOperateThread) {
+        actions.push({
+          key: "renameThread",
+          kind: "action",
+          title: m(msg("Rename thread")),
+          detail: "F2",
+          searchTerms: ["rename", "title", "edit", "f2"],
+          run: () => runCommand("renameThread"),
+        });
+      }
       if (shareWithGuestAllowed) {
         actions.push({
           key: "shareWithGuest",
@@ -681,6 +697,7 @@ function OpenCommandPaletteContent() {
     activeThreadRef,
     boringSidebarEnabled,
     canMoveWorkspace,
+    canOperateThread,
     shareWithGuestAllowed,
     canTriage,
     labelByEnvironmentId,

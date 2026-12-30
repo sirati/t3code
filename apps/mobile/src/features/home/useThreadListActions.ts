@@ -272,6 +272,47 @@ function confirmThreadDeletion(
   });
 }
 
+export function useRenameThread(): (thread: EnvironmentThreadShell) => void {
+  const m = useMessages();
+  const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
+    reportFailure: false,
+  });
+
+  return useStableCallback((input: EnvironmentThreadShell) => {
+    const thread = liveThread(input);
+    if (!checkThreadOperationPermission(m, thread, m(msg("Could not rename thread")))) return;
+    const commit = (title: string) => {
+      const resolution = resolveThreadTitleRename({ title, originalTitle: thread.title });
+      if (resolution.action === "reject-empty") {
+        Dialog.alert(m(msg("Could not rename thread")), m(msg("Thread title cannot be empty.")));
+        return;
+      }
+      if (resolution.action === "noop") return;
+      selectionHaptic();
+      void updateThreadMetadata({
+        environmentId: thread.environmentId,
+        input: { threadId: thread.id, title: resolution.title },
+      }).then((result) => {
+        if (result._tag === "Success") return;
+        const error = Cause.squash(result.cause);
+        Dialog.alert(
+          m(msg("Could not rename thread")),
+          error instanceof Error && errorDisplayMessage(error, m) !== null
+            ? (errorDisplayMessage(error, m) ?? error.message)
+            : m(msg("The thread could not be renamed.")),
+        );
+      });
+    };
+
+    Dialog.prompt({
+      title: m(msg("Rename thread")),
+      initialValue: thread.title,
+      confirmText: m(msg({ context: "verb, confirms renaming a thread" })`Rename`),
+      onConfirm: commit,
+    });
+  });
+}
+
 export function useThreadListActions(): {
   readonly archiveThread: (thread: EnvironmentThreadShell) => Promise<boolean>;
   readonly confirmDeleteThread: (thread: EnvironmentThreadShell) => void;
@@ -326,9 +367,7 @@ export function useThreadListActions(): {
   const setAutoSettleMutation = useAtomCommand(threadEnvironment.setAutoSettle, {
     reportFailure: false,
   });
-  const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
-    reportFailure: false,
-  });
+  const renameThread = useRenameThread();
   const regenerateTitle = useAtomCommand(threadEnvironment.regenerateTitle, {
     reportFailure: false,
   });
@@ -783,37 +822,6 @@ export function useThreadListActions(): {
       return true;
     })().finally(() => {
       titleRegenerationInFlightThreadKeys.current.delete(key);
-    });
-  };
-  const renameThread = (thread: EnvironmentThreadShell) => {
-    const commit = (title: string) => {
-      const resolution = resolveThreadTitleRename({ title, originalTitle: thread.title });
-      if (resolution.action === "reject-empty") {
-        Dialog.alert(m(msg("Could not rename thread")), m(msg("Thread title cannot be empty.")));
-        return;
-      }
-      if (resolution.action === "noop") return;
-      selectionHaptic();
-      void updateThreadMetadata({
-        environmentId: thread.environmentId,
-        input: { threadId: thread.id, title: resolution.title },
-      }).then((result) => {
-        if (result._tag === "Success") return;
-        const error = Cause.squash(result.cause);
-        Dialog.alert(
-          m(msg("Could not rename thread")),
-          error instanceof Error && errorDisplayMessage(error, m) !== null
-            ? (errorDisplayMessage(error, m) ?? error.message)
-            : m(msg("The thread could not be renamed.")),
-        );
-      });
-    };
-
-    Dialog.prompt({
-      title: m(msg("Rename thread")),
-      initialValue: thread.title,
-      confirmText: m(msg({ context: "verb, confirms renaming a thread" })`Rename`),
-      onConfirm: commit,
     });
   };
 
@@ -1770,9 +1778,7 @@ export function useThreadListActions(): {
       setThreadAutoSettle(liveThread(thread), enabled),
     ),
     moveThread: useStableCallback(moveThread),
-    renameThread: useStableCallback((thread: EnvironmentThreadShell) =>
-      renameThread(liveThread(thread)),
-    ),
+    renameThread,
     regenerateThreadTitle: useStableCallback((thread: EnvironmentThreadShell) =>
       regenerateThreadTitle(liveThread(thread)),
     ),

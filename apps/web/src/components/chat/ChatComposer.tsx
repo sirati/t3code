@@ -382,8 +382,10 @@ import { usePanelAnimationSettings } from "../../panelAnimations";
 import { readHostEnvironmentId } from "../../state/primaryEnvironment";
 import {
   readEnvironmentScope,
+  readEnvironmentScopeDenied,
   readPreparedConnection,
   useEnvironmentScope,
+  useEnvironmentScopeDenied,
   usePreparedConnection,
 } from "../../state/session";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
@@ -1181,6 +1183,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const [savingKeys, setSavingKeys] = useState(false);
   const savingRef = useRef(false);
+  const operateThreadScopeDenied = useEnvironmentScopeDenied(
+    environmentId,
+    AuthOrchestrationOperateScope,
+  );
+  const canQueueOffline =
+    environmentUnavailable !== null &&
+    !operateThreadScopeDenied &&
+    !activePendingProgress &&
+    !isEditingQueuedMessage &&
+    !projectSelectionRequired;
   const attachmentBlockReason =
     (keys.length
       ? duplicateNames
@@ -1192,7 +1204,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (composerImages.length > 0 || composerFiles.length > 0)
       ? gt`Update this server to send files with question answers`
       : null) ??
-    fileCapabilityBlockReason ??
+    (canQueueOffline && !attachmentUploadsCapabilityKnown ? null : fileCapabilityBlockReason) ??
     (supportsAttachmentUploads
       ? needsReattachFileCount > 0
         ? needsReattachFileCount === 1
@@ -1392,7 +1404,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? attachmentBlockReason
       : (attachmentBlockReason ??
         runtimeModeCeilingDenial ??
-        (multipleModelSelections === null ? providerSendBlockReason : null)));
+        (multipleModelSelections === null && !canQueueOffline ? providerSendBlockReason : null)));
   const isSendDisabled = sendDisabledReason !== null;
   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
   const selectedProviderSkills = selectedProviderStatus
@@ -1713,9 +1725,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isSendBusy ||
     composerSendHeld ||
     isSendDisabled ||
-    noProviderAvailable ||
+    (!canQueueOffline && (noProviderAvailable || environmentUnavailable !== null)) ||
     projectSelectionRequired ||
-    environmentUnavailable !== null ||
+    (showResumeAction && environmentUnavailable !== null) ||
     (!hasMessageToSend && !showResumeAction);
   const collapsedComposerPrimaryActionLabel = composerSendHeld
     ? gt`Sending when ready`
@@ -2546,7 +2558,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const submissionTarget = activePendingProgress ? "pending-user-input" : "provider-turn";
   const submissionBlocked = isComposerSubmissionBlocked({
     submissionTarget,
-    noProviderAvailable,
+    noProviderAvailable: canQueueOffline ? false : noProviderAvailable,
     sendDisabledReason,
     attachmentBlockReason,
     environmentUnavailable: environmentUnavailable !== null,
@@ -2564,9 +2576,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const primaryActionSendDisabledReason =
     (activePendingProgress ? attachmentBlockReason : sendDisabledReason) ??
     (speechInput.preparing ? gt`Preparing voice input` : null);
-  const primaryActionEnvironmentUnavailable =
-    environmentUnavailable !== null ||
-    (!activePendingProgress && (noProviderAvailable || projectSelectionRequired));
+  const primaryActionEnvironmentUnavailable = activePendingProgress
+    ? environmentUnavailable !== null
+    : showResumeAction
+      ? environmentUnavailable !== null || noProviderAvailable || projectSelectionRequired
+      : canQueueOffline
+        ? false
+        : environmentUnavailable !== null || noProviderAvailable || projectSelectionRequired;
   const composerSuggestionsVisible =
     composerMenuOpen && !hiddenThread && !speechInput.freezesEditor;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
@@ -3130,10 +3146,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
       return false;
     }
+    const canOperateForSubmit =
+      readEnvironmentScope(environmentId, AuthOrchestrationOperateScope) ||
+      (canQueueOffline &&
+        !readEnvironmentScopeDenied(environmentId, AuthOrchestrationOperateScope));
     if (
       (activePendingProgress?.isLastQuestion && otherQuestionVoiceActive) ||
       submissionBlocked ||
-      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+      !canOperateForSubmit
     ) {
       event?.preventDefault();
       return false;
@@ -5621,6 +5641,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     isSendHeld={composerSendHeld}
                     sendDisabledReason={primaryActionSendDisabledReason}
                     isEnvironmentUnavailable={primaryActionEnvironmentUnavailable}
+                    isOffline={canQueueOffline}
                     isPreparingWorktree={isPreparingWorktree}
                     hasSendableContent={hasMessageToSend || voiceInputActive}
                     canResume={showResumeAction}

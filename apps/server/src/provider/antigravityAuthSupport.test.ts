@@ -9,6 +9,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as AcpErrors from "effect-acp/errors";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
@@ -302,11 +303,24 @@ describe("Antigravity stdout compatibility", () => {
           encode(`${authorizationUrl.slice(40)}\r`),
           encode(`\n${jsonAfter}`),
         ];
+        const spanNames: string[] = [];
+        const tracer = Tracer.make({
+          span: (options) => {
+            spanNames.push(options.name);
+            return new Tracer.NativeSpan(options);
+          },
+        });
         const result = yield* makeAntigravityStdoutTransform({
           onAuthorizationUrl: (url) => Effect.sync(() => void urls.push(url)),
-        })(Stream.fromIterable(chunks)).pipe(Stream.decodeText(), Stream.mkString);
+        })(Stream.fromIterable(chunks)).pipe(
+          Stream.decodeText(),
+          Stream.mkString,
+          Effect.withTracer(tracer),
+        );
         expect(result).toBe(`${jsonBefore}${jsonAfter}`);
         expect(urls).toEqual([authorizationUrl]);
+        expect(spanNames).not.toContain("antigravityAuthSupport.splitStdoutLines");
+        expect(spanNames).not.toContain("antigravityAuthSupport.handleStdoutLine");
       }),
   );
 

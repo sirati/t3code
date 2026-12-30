@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 import * as CliError from "effect/cli/CliError";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import {
@@ -129,8 +130,10 @@ const makeLayerSetup = <E, R>(
         }>`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table'`;
         if (tables[0]?.count === 0) yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
         yield* sql`PRAGMA journal_mode = WAL;`;
-        // macOS fsync misses drive caches; F_FULLFSYNC flushes them at checkpoints and is ignored elsewhere.
-        yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
+        if ((yield* HostProcess.Platform) === "darwin") {
+          // macOS fsync misses drive caches; F_FULLFSYNC flushes them at checkpoints.
+          yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
+        }
         // PASSIVE checkpoints retain peak WAL size until the last connection closes.
         yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
         if (latest < BUILD_MIGRATION_HEAD) {

@@ -726,3 +726,40 @@ it.effect("portable fork history stops at /clear (freshContext) and drops ancest
     assert.deepEqual(texts, ["after clear"]);
   }),
 );
+
+it.effect(
+  "bounds retained omittedItemIds on large fork handoffs while preserving omittedItems count",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const parentThreadId = ThreadId.make("thread:large-parent");
+      const forkThreadId = ThreadId.make("thread:ephemeral-fork");
+      const items = Array.from({ length: 120 }, (_, index) => ({
+        ...importedItem({
+          role: index % 2 === 0 ? "user" : "assistant",
+          id: `parent-item-${String(index).padStart(3, "0")}`,
+          text: `Message ${index}: ${"x".repeat(2_000)}`,
+          ordinal: index + 1,
+        }),
+        threadId: parentThreadId,
+      }));
+
+      const handoff = yield* service.prepareProviderHandoff({
+        threadId: forkThreadId,
+        targetRunId: RunId.make("run:fork-1"),
+        transferId: ContextTransferId.make("transfer:fork-1"),
+        fromProviderThreadIds: [ProviderThreadId.make("pt:parent")],
+        toProviderThreadId: ProviderThreadId.make("pt:fork"),
+        fromProviderInstanceId: ProviderInstanceId.make("codex"),
+        toProviderInstanceId: ProviderInstanceId.make("antigravity"),
+        coveredRunOrdinals: { from: 1, to: 120 },
+        strategy: "full_thread_summary",
+        items,
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      });
+
+      assert.isDefined(handoff.history);
+      assert.isAbove(handoff.history!.omittedItems, 20);
+      assert.isAtMost(handoff.history!.omittedItemIds?.length ?? 0, 20);
+    }).pipe(Effect.provide(layerTest)),
+);

@@ -112,7 +112,7 @@ const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
 
 // Other file operations of the server queue behind these reads for libuv's four threads.
 const TRANSCRIPT_READ_CONCURRENCY = 2;
-const PERSIST_DEBOUNCE_MS = 2_000;
+const PERSIST_DEBOUNCE_MS = 30_000;
 const SUMMARY_CACHE_CAPACITY = 16;
 const PERSISTED_SUMMARY_LIMIT = 6;
 const SUMMARY_DISK_CACHE_FILE_NAME = "usage-summary-cache-v1.json";

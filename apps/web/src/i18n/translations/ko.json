@@ -12844,6 +12844,20 @@
   ],
   "e78f574e0e98f656": "터미널 숨기기",
   "9b1326a11cfe3308": "이 스레드에는 아직 터미널 세션이 없습니다.",
+  "79c4dd79faa75af0": "Status update",
+  "e14d370b309eee2e": "Feedback requested",
+  "6f42fb8fefd4d209": [
+    "Urgent: ",
+    [
+      "summary"
+    ]
+  ],
+  "8571840d34a1902f": [
+    [
+      "urgentCount"
+    ],
+    " urgent"
+  ],
   "f49a87f1d9610d58": "워크트리 스레드가 시작될 때와 해당 폴더가 복원될 때 실행됩니다",
   "98afc858aabb8604": "스레드의 워크트리가 제거될 때 실행됩니다",
   "7e8476e7306acabe": "이 프로젝트가 워크트리 명령을 실행하도록 허용할까요?",
@@ -34026,6 +34040,12 @@
   "5405ebf5286bcdb1": "오류 메시지를 클립보드에 복사하지 못했습니다.",
   "413f7381578f8980": "오류를 복사했습니다",
   "97040363f1f62ee7": "세부 정보 표시",
+  "3d7834b0336073f4": "Urgent notifications",
+  "12afc42267a2279f": "User message notifications",
+  "f953128b9ec2b034": "Urgent",
+  "bc38d777da3c4b14": "Problem",
+  "7005e256dc4cabe1": "Why",
+  "07358ea303f86ffb": "Suggested solution",
   "69c48a5d233ba2e0": "알림",
   "d714369829c86fd6": "알림 닫기",
   "4e3651869ea68676": "설정 진행률",

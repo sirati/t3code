@@ -7,10 +7,12 @@ import {
   type ServerConfigStreamEvent,
   type ServerLifecycleLegacyThreadMigrationPayload,
   type ServerLifecycleReadyPayload,
+  type ServerLifecycleStreamEvent,
   type ServerLifecycleWelcomePayload,
   type ServerSelfUpdateOutcome,
   type ServerProviderWorkspaceSnapshot,
   TrimmedNonEmptyString,
+  type UserMessageRecord,
   WS_METHODS,
 } from "@t3tools/contracts";
 import { KEYBINDINGS_DEFAULTS_DIGEST } from "@t3tools/shared/keybindings";
@@ -329,9 +331,28 @@ export interface EnvironmentServerWelcomeState {
   readonly welcome: ServerLifecycleWelcomePayload | null;
 }
 
+const MAX_RECENT_USER_MESSAGES = 128;
+const MAX_ACTIVE_URGENT_MESSAGES = 256;
+const EMPTY_USER_MESSAGES: ReadonlyArray<UserMessageRecord> = [];
+
+function appendBoundedUserMessage(
+  current: ReadonlyArray<UserMessageRecord>,
+  record: UserMessageRecord,
+  maxSize: number,
+): ReadonlyArray<UserMessageRecord> {
+  const filtered = current.some((entry) => entry.messageId === record.messageId)
+    ? current.filter((entry) => entry.messageId !== record.messageId)
+    : current;
+  const next = [...filtered, record];
+  return next.length > maxSize ? next.slice(-maxSize) : next;
+}
+
 export interface EnvironmentServerLifecycleState extends EnvironmentServerWelcomeState {
   readonly updateOutcome: Option.Option<ServerSelfUpdateOutcome>;
   readonly legacyThreadMigration: Option.Option<ServerLifecycleLegacyThreadMigrationPayload>;
+  readonly userMessage: Option.Option<UserMessageRecord>;
+  readonly userMessages: ReadonlyArray<UserMessageRecord>;
+  readonly urgentMessages: ReadonlyArray<UserMessageRecord>;
 }
 
 export const EMPTY_SERVER_LIFECYCLE_STATE: EnvironmentServerLifecycleState = {
@@ -340,13 +361,16 @@ export const EMPTY_SERVER_LIFECYCLE_STATE: EnvironmentServerLifecycleState = {
   welcome: null,
   updateOutcome: Option.none(),
   legacyThreadMigration: Option.none(),
+  userMessage: Option.none(),
+  userMessages: EMPTY_USER_MESSAGES,
+  urgentMessages: EMPTY_USER_MESSAGES,
 };
 
 function applyServerLifecycleEvent(
   current: EnvironmentServerLifecycleState,
   session: RpcSession,
   event: {
-    readonly type: "welcome" | "ready" | "legacyThreadMigration";
+    readonly type: ServerLifecycleStreamEvent["type"];
     readonly payload: unknown;
   },
 ): EnvironmentServerLifecycleState {
@@ -374,6 +398,21 @@ function applyServerLifecycleEvent(
           event.payload as ServerLifecycleLegacyThreadMigrationPayload,
         ),
       };
+    case "userMessage": {
+      const record = event.payload as UserMessageRecord;
+      return {
+        ...current,
+        userMessage: Option.some(record),
+        userMessages: appendBoundedUserMessage(
+          current.userMessages,
+          record,
+          MAX_RECENT_USER_MESSAGES,
+        ),
+        urgentMessages: record.urgent
+          ? appendBoundedUserMessage(current.urgentMessages, record, MAX_ACTIVE_URGENT_MESSAGES)
+          : current.urgentMessages,
+      };
+    }
   }
 }
 

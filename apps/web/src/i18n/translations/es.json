@@ -3601,6 +3601,18 @@
   "ca61934875e62c42": "Iniciando",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " en ", ["elapsed"]],
+  "88afe7e1069e9b90": "Error del proveedor, reintentando ahora...",
+  "204992c6f8a96022": [
+    "Error del proveedor, reintentando en ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " segundo"],
+        "other": [["seconds"], " segundos"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagente",
   "31dc3f2217048e35": [
     [
@@ -11180,6 +11192,8 @@
       }
     }
   ],
+  "cf7fcb40e40ef0ec": "No se pudo reintentar ahora",
+  "677d171f223f5d65": "No se pudo cancelar el reintento automático",
   "08e4f118ba567126": "Esperando para volver a intentarlo",
   "46119b67f9a0235a": ["Se reanuda ", ["time"]],
   "d476966d0432c477": ["Se restableció ", ["time"]],

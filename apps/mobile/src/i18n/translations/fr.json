@@ -4021,6 +4021,8 @@
   "9993eae2878cea04": "Compactage du contexte",
   "c00fece8b9e39d92": "Chargement de l’activité antérieure…",
   "98445e1881643eb7": "Charger l’activité antérieure",
+  "1b3f4fcbec06c407": "Impossible de réessayer maintenant.",
+  "c4e7f26e0f83c86c": "Impossible d'annuler la nouvelle tentative automatique.",
   "f583165987358d39": "En attente d’une nouvelle tentative.",
   "d78f456d2f703d4b": ["Reprise le ", ["date"], "."],
   "d9bd02973d2041d5": ["Réinitialisé le ", ["date"], "."],
@@ -8207,6 +8209,18 @@
   "ca61934875e62c42": "Démarrage",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " en ", ["elapsed"]],
+  "88afe7e1069e9b90": "Erreur du fournisseur, nouvelle tentative en cours...",
+  "204992c6f8a96022": [
+    "Erreur du fournisseur, nouvelle tentative dans ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " seconde"],
+        "other": [["seconds"], " secondes"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "sous-agent",
   "9f2be60c5c4088af": "commande",
   "3edf35ec15da6fc2": [

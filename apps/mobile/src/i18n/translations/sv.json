@@ -3977,6 +3977,8 @@
   "9993eae2878cea04": "Komprimerar kontext",
   "c00fece8b9e39d92": "Läser in tidigare aktivitet…",
   "98445e1881643eb7": "Läs in tidigare aktivitet",
+  "1b3f4fcbec06c407": "Kunde inte försöka igen nu.",
+  "c4e7f26e0f83c86c": "Kunde inte avbryta automatiskt återförsök.",
   "f583165987358d39": "Väntar på ett nytt försök.",
   "d78f456d2f703d4b": ["Återupptas ", ["date"], "."],
   "d9bd02973d2041d5": ["Återställdes ", ["date"], "."],
@@ -8093,6 +8095,18 @@
   "ca61934875e62c42": "Startar",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " på ", ["elapsed"]],
+  "88afe7e1069e9b90": "Leverantörsfel, försöker igen nu...",
+  "204992c6f8a96022": [
+    "Leverantörsfel, försöker igen om ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " sekund"],
+        "other": [["seconds"], " sekunder"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagent",
   "9f2be60c5c4088af": "kommando",
   "3edf35ec15da6fc2": [

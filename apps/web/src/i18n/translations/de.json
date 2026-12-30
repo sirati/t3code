@@ -3642,6 +3642,18 @@
   "ca61934875e62c42": "Startet",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " in ", ["elapsed"]],
+  "88afe7e1069e9b90": "Anbieterfehler, erneuter Versuch läuft...",
+  "204992c6f8a96022": [
+    "Anbieterfehler, erneuter Versuch in ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " Sekunde"],
+        "other": [["seconds"], " Sekunden"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "Subagent",
   "31dc3f2217048e35": [
     [
@@ -11319,6 +11331,8 @@
       }
     }
   ],
+  "cf7fcb40e40ef0ec": "Erneuter Versuch jetzt nicht möglich",
+  "677d171f223f5d65": "Automatischer erneuter Versuch konnte nicht abgebrochen werden",
   "08e4f118ba567126": "Warten auf den nächsten Versuch",
   "46119b67f9a0235a": ["Wird ", ["time"], " fortgesetzt"],
   "d476966d0432c477": ["Wurde ", ["time"], " zurückgesetzt"],

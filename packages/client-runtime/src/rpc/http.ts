@@ -4,6 +4,7 @@ import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
+  PROVIDER_ERROR_RECOVERY_CAPABILITY,
   PROXY_LIMIT_RECOVERY_CAPABILITY,
   type EnvironmentAuthInvalidError,
   type EnvironmentConnectApprovalPendingError,
@@ -115,10 +116,15 @@ const remoteApiBaseUrl = (httpBaseUrl: string): string => {
 // outside the CORS allowlist fails the preflight to other servers.
 const isOrchestrationRequest = (url: string) => url.includes("/api/orchestration/");
 
+const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [
+  PROXY_LIMIT_RECOVERY_CAPABILITY,
+  PROVIDER_ERROR_RECOVERY_CAPABILITY,
+].join(",");
+
 /** The URL an orchestration request sends, for signing; other URLs are returned as is. */
 export const withProxyLimitRecoveryCapability = (url: string): string =>
   isOrchestrationRequest(url)
-    ? `${url}${url.includes("?") ? "&" : "?"}${CLIENT_CAPABILITIES_QUERY_PARAM}=${PROXY_LIMIT_RECOVERY_CAPABILITY}`
+    ? `${url}${url.includes("?") ? "&" : "?"}${CLIENT_CAPABILITIES_QUERY_PARAM}=${HTTP_ORCHESTRATION_CLIENT_CAPABILITIES}`
     : url;
 
 const declareProxyLimitRecovery = HttpClient.mapRequest((request) =>
@@ -126,7 +132,7 @@ const declareProxyLimitRecovery = HttpClient.mapRequest((request) =>
     ? HttpClientRequest.appendUrlParam(
         request,
         CLIENT_CAPABILITIES_QUERY_PARAM,
-        PROXY_LIMIT_RECOVERY_CAPABILITY,
+        HTTP_ORCHESTRATION_CLIENT_CAPABILITIES,
       )
     : request,
 );

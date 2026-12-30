@@ -512,7 +512,12 @@ export type OrchestrationV2ProviderCapabilities = typeof OrchestrationV2Provider
 
 const CliproxyRecoveryId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{16}$/));
 
-export const OrchestrationV2UsageLimitSource = Schema.Literals(["provider", "cliproxy", "backoff"]);
+export const OrchestrationV2UsageLimitSource = Schema.Literals([
+  "provider",
+  "cliproxy",
+  "backoff",
+  "provider_error",
+]);
 export type OrchestrationV2UsageLimitSource = typeof OrchestrationV2UsageLimitSource.Type;
 
 export const OrchestrationV2LimitRecovery = Schema.Struct({
@@ -988,6 +993,7 @@ export const OrchestrationV2Run = Schema.Struct({
   restartContinuationOfRunId: Schema.optional(RunId),
   manualContinuationOfRunId: Schema.optional(RunId),
   usageLimitContinuationOfRunId: Schema.optional(RunId),
+  providerErrorRetryOfRunId: Schema.optional(RunId),
   delegatedTaskId: Schema.optional(NodeId),
   workStartedAt: Schema.optional(Schema.DateTimeUtc),
   restartCancelledBackgroundWork: Schema.optional(
@@ -3919,10 +3925,12 @@ export const OrchestrationV2Command = Schema.Union([
     sourcePlanRef: Schema.optional(Schema.Struct({ threadId: ThreadId, planId: PlanId })),
     restartContinuationOfRunId: Schema.optional(RunId),
     usageLimitContinuationOfRunId: Schema.optional(RunId),
+    providerErrorRetryOfRunId: Schema.optional(RunId),
     manualContinuationOfRunId: Schema.optional(RunId),
     steerFollowUpOfRunId: Schema.optional(RunId),
     steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
+    providerErrorRecoveryRequestId: Schema.optional(CommandId),
     proxyRecoveryAvailableId: Schema.optional(CliproxyRecoveryId),
     proxyRouteAvailable: Schema.optional(Schema.Boolean),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),

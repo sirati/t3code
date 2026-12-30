@@ -3520,6 +3520,18 @@
   "ca61934875e62c42": "Starting",
   "4124c529476df32b": [["label"], " ", ["elapsed"]],
   "afb937fdab286709": [["label"], " in ", ["elapsed"]],
+  "88afe7e1069e9b90": "Provider error, retrying now...",
+  "204992c6f8a96022": [
+    "Provider error, retrying in ",
+    [
+      "seconds",
+      "plural",
+      {
+        "one": [["seconds"], " second"],
+        "other": [["seconds"], " seconds"]
+      }
+    ]
+  ],
   "2e3539a242bc0579": "subagent",
   "31dc3f2217048e35": [
     [
@@ -11019,6 +11031,8 @@
       }
     }
   ],
+  "cf7fcb40e40ef0ec": "Could not retry now",
+  "677d171f223f5d65": "Could not cancel automatic retry",
   "08e4f118ba567126": "Waiting to retry",
   "46119b67f9a0235a": ["Resumes ", ["time"]],
   "d476966d0432c477": ["Reset ", ["time"]],

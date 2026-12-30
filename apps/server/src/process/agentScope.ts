@@ -30,6 +30,20 @@ const AGENTS_PARENT_SLICE = "app-t3code.slice";
 // has those controllers: current systemd delegates cpu, rarely io. TasksMax keeps agents
 // below logind's 33% per-user task limit, leaving forks for the server.
 const AGENTS_PARENT_PROPERTIES = ["CPUWeight=10", "IOWeight=10", "TasksMax=25%"];
+const AGENT_NICE_ENV = "T3CODE_AGENT_NICE";
+const MAX_AGENT_NICE = 19;
+
+// Unprivileged Linux users can only raise nice values (1..19); 0 explicitly disables it.
+function parseAgentNice(raw: string | undefined) {
+  if (raw === undefined) return { nice: undefined, invalid: false } as const;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return { nice: undefined, invalid: false } as const;
+  if (!/^\d+$/.test(trimmed)) return { nice: undefined, invalid: true } as const;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (parsed === 0) return { nice: undefined, invalid: false } as const;
+  if (parsed >= 1 && parsed <= MAX_AGENT_NICE) return { nice: parsed, invalid: false } as const;
+  return { nice: undefined, invalid: true } as const;
+}
 
 export function ownedAgentSlice(stateDir: string): string {
   const hash = NodeCrypto.createHash("sha256").update(stateDir).digest("hex").slice(0, 12);
@@ -163,6 +177,14 @@ export const make = Effect.gen(function* () {
   const totalMemoryBytes = yield* HostProcess.TotalMemoryBytes;
   const ownedSlice = ownedAgentSlice(stateDir);
   const layerScope = yield* Effect.scope;
+  const parsedNice = parseAgentNice(hostEnvironment[AGENT_NICE_ENV]);
+  if (parsedNice.invalid) {
+    yield* Effect.logWarning(
+      `Ignoring invalid ${AGENT_NICE_ENV} value; expected an integer between 0 and ${MAX_AGENT_NICE}`,
+      { value: hostEnvironment[AGENT_NICE_ENV] },
+    );
+  }
+  const agentNice = parsedNice.nice;
 
   const resolve = (command: string, env: NodeJS.ProcessEnv) =>
     resolveCommandPath(command, { env }).pipe(
@@ -310,6 +332,7 @@ export const make = Effect.gen(function* () {
         slice: AGENT_SLICE,
         ...agentSliceMemoryLimits(totalMemoryBytes(), yield* readHasSwap),
         oomPolicy: supportsOomPolicy,
+        ...(agentNice === undefined ? {} : { nice: agentNice }),
       });
       return {
         systemdRun,
@@ -571,6 +594,7 @@ export const make = Effect.gen(function* () {
             ? [`--property=OOMPolicy=${continuing ? "continue" : "stop"}`]
             : []),
           ...(owned ? [] : ["--collect"]),
+          ...(agentNice === undefined ? [] : [`--nice=${agentNice}`]),
         ],
       };
       return {

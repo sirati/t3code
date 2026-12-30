@@ -8,6 +8,7 @@ import {
   type ProviderInstanceId,
   type ProviderInteractionMode,
   type OrchestrationV2LinkedSender,
+  type RunId,
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -186,6 +187,13 @@ export interface McpInvocationScope {
   readonly forge?: boolean;
   /** Set from `t3-tool-exposure` when an ACP client defers optional T3 MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
+  /** Set when the calling thread is an active forked turn-completion verifier subthread. */
+  readonly turnCompletionVerifier?:
+    | {
+        readonly parentThreadId: ThreadId;
+        readonly parentRunId: RunId;
+      }
+    | undefined;
 }
 
 /**
@@ -241,6 +249,13 @@ export const hiddenWithoutBackgroundWait = (): boolean => {
   return (
     scope === undefined || (scope.thread !== undefined && scope.capabilities.has("background-wait"))
   );
+};
+
+/** `McpSchema.EnabledWhen` for tools only a forked turn-completion verifier subthread sees. */
+export const turnCompletionVerifierOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread !== undefined && scope.turnCompletionVerifier !== undefined;
 };
 
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */

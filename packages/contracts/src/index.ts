@@ -86,5 +86,6 @@ export * from "./settingsSecretValue.ts";
 export * from "./clientRpcPermissions.ts";
 
 export * from "./readAloud.ts";
+export * from "./turnCompletionVerifier.ts";
 export * from "./forkCacheMonitor.ts";
 export * from "./selfFork.ts";

@@ -22,6 +22,7 @@ import {
   RunId,
   ScheduledTaskId,
   ThreadId,
+  TURN_COMPLETION_VERIFIER_THREAD_ID_PREFIX,
   TurnItemId,
   YIELD_TO_FORK_PROMPT,
   type OrchestrationV2AppThread,
@@ -76,7 +77,6 @@ class TestDispatchFailure extends Schema.TaggedError<TestDispatchFailure>()("Tes
 
 const NOW = DateTime.makeUnsafe("2026-12-23T10:30:00.000Z");
 const PROJECT_ID = ProjectId.make("project:unified-cache-fork-test");
-const TURN_COMPLETION_VERIFIER_THREAD_ID_PREFIX = "t3-verifier:";
 
 const ANTIGRAVITY_FORK_CAPABILITIES: OrchestrationV2ProviderCapabilities = {
   ...AntigravityProviderCapabilities,

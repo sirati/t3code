@@ -1179,4 +1179,43 @@ it.layer(makeLayerTest(true))("Antigravity periodic health checks", (it) => {
       expect(auth.at(-1)).toBe("unauthenticated");
     }),
   );
+
+  it.effect(
+    "throttles session-start usage probes after a failed read until the interval elapses or the user refreshes",
+    () =>
+      Effect.gen(function* () {
+        const reads = yield* Ref.make(0);
+        const harness = yield* makeHarness({
+          probeUsage: Ref.update(reads, (count) => count + 1).pipe(
+            Effect.as({
+              checkedAt: "2026-10-09T12:00:00.000Z",
+              windows: [],
+              unavailable: { reason: "probeFailed", message: "Could not read limits." },
+            } satisfies ServerProviderUsageLimits),
+          ),
+        });
+        const initial = yield* harness.nextPublish((s) => s.usageLimits?.unavailable !== undefined);
+        yield* harness.initialize;
+        expect((yield* initial)?.usageLimits?.unavailable?.reason).toBe("probeFailed");
+        expect(yield* Ref.get(reads)).toBe(1);
+
+        // Multiple sessions starting while limits are unavailable must honor the 5-minute throttle.
+        yield* harness.provider.onSessionStarted(started, "/workspace-a");
+        yield* harness.provider.onSessionStarted(started, "/workspace-b");
+        yield* harness.provider.onSessionStarted(started, "/workspace-c");
+        yield* TestClock.adjust(0);
+        expect(yield* Ref.get(reads)).toBe(1);
+
+        // An explicit manual refresh bypasses the throttle immediately.
+        yield* harness.provider.snapshot.refreshUsage!({ fresh: true });
+        yield* TestClock.adjust(0);
+        expect(yield* Ref.get(reads)).toBe(2);
+
+        // After the 5-minute throttle window expires, the next session start retries once.
+        yield* TestClock.adjust("5 minutes");
+        yield* harness.provider.onSessionStarted(started, "/workspace-d");
+        yield* TestClock.adjust(0);
+        expect(yield* Ref.get(reads)).toBe(3);
+      }),
+  );
 });

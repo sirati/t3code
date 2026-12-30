@@ -194,3 +194,30 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
     }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
   );
 });
+it.effect("enables checkpoint_fullfsync only on darwin", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-fullfsync-" });
+    const dbPath = path.join(tempDir, "state.sqlite");
+    const persistence = SqlitePersistence.layerFromPath(dbPath).pipe(
+      Layer.provide(NodeServices.layer),
+    );
+
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const checkpointFullFsync = yield* sql<{
+        readonly checkpoint_fullfsync: number;
+      }>`PRAGMA checkpoint_fullfsync`;
+      assert.equal(checkpointFullFsync[0]?.checkpoint_fullfsync, 0);
+    }).pipe(Effect.provide(persistence), Effect.provideService(HostProcess.Platform, "linux"));
+
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const checkpointFullFsync = yield* sql<{
+        readonly checkpoint_fullfsync: number;
+      }>`PRAGMA checkpoint_fullfsync`;
+      assert.equal(checkpointFullFsync[0]?.checkpoint_fullfsync, 1);
+    }).pipe(Effect.provide(persistence), Effect.provideService(HostProcess.Platform, "darwin"));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

@@ -1,8 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
 
 import {
+  applyScanCacheFileOrder,
   decodeScanCache,
   makeScanCacheWriter,
+  ownRecords,
+  scanCacheBase,
+  shareClaudeRecords,
   type CachedFile,
   type ScanCache,
 } from "./usageScanCache.ts";
@@ -352,7 +356,7 @@ describe("scan cache round trip", () => {
     const write = makeScanCacheWriter();
     const cache = cacheWith([
       ["/a.jsonl", 100, [record()]],
-      ["/b.jsonl", 200, [record({ sessionId: "session-b" })]],
+      ["/b.jsonl", 200, [record({ sessionId: "session-b", dedupeKey: "msg_2:" })]],
     ]);
     cache.set("/b.jsonl", { ...cache.get("/b.jsonl")!, malformedRecords: [1, 2] });
     const sources = { "claude\u0000/projects": { dir: "/projects", volumeId: "1:2" } };
@@ -375,5 +379,86 @@ describe("scan cache round trip", () => {
     expect(
       decodeScanCache({ version: 999, models: [], sessions: [], files: {} }, TEST_FORMAT_MAP).size,
     ).toBe(0);
+  });
+
+  it("encodes mid-list insertions, reorders, and small deletions in .changes without forcing a base rewrite", () => {
+    const initial = cacheWith([
+      ["/a.jsonl", 100, [record({ dedupeKey: "m1" })]],
+      ["/b.jsonl", 200, [record({ dedupeKey: "m2" })]],
+      ["/c.jsonl", 300, [record({ dedupeKey: "m3" })]],
+      ["/d.jsonl", 400, [record({ dedupeKey: "m4" })]],
+      ["/e.jsonl", 500, [record({ dedupeKey: "m5" })]],
+      ["/f.jsonl", 600, [record({ dedupeKey: "m6" })]],
+      ["/g.jsonl", 700, [record({ dedupeKey: "m7" })]],
+      ["/h.jsonl", 800, [record({ dedupeKey: "m8" })]],
+    ]);
+    const base = scanCacheBase("base-1", initial);
+    const basePaths = [...initial.keys()];
+
+    // Insert a new file in the middle and delete one old file while leaving the rest untouched.
+    const current: ScanCache = new Map();
+    for (const [filePath, entry] of initial) {
+      if (filePath === "/d.jsonl") {
+        current.set("/inserted.jsonl", {
+          ...entry,
+          mtimeMs: 900,
+          records: [record({ dedupeKey: "m-new" })],
+        });
+      }
+      if (filePath === "/g.jsonl") continue;
+      current.set(filePath, entry);
+    }
+
+    const delta = base.changes(current);
+    expect(delta).toBeDefined();
+    expect([...delta!.files.keys()]).toEqual(["/inserted.jsonl"]);
+    expect(delta!.fileOrder).toEqual([[0, 3], "/inserted.jsonl", [3, 3], [7, 1]]);
+
+    // Replay onto a freshly decoded base snapshot and confirm exact key order and entries.
+    const baseDoc = parse(makeScanCacheWriter()(initial, { baseId: base.id }));
+    const changesDoc = parse(
+      makeScanCacheWriter()(delta!.files, { baseId: base.id, fileOrder: delta!.fileOrder }),
+    );
+    const merged = decodeScanCache(baseDoc, TEST_FORMAT_MAP);
+    for (const [filePath, entry] of decodeScanCache(changesDoc, TEST_FORMAT_MAP)) {
+      merged.set(filePath, entry);
+    }
+    const applied = applyScanCacheFileOrder(basePaths, merged, changesDoc.fileOrder);
+    expect(applied.complete).toBe(true);
+    expect([...applied.files.keys()]).toEqual([...current.keys()]);
+    expect(applied.files).toEqual(current);
+
+    // Deleting >= 25% of base rows triggers full base compaction.
+    const heavilyPruned: ScanCache = new Map([...initial].slice(0, 5));
+    expect(base.changes(heavilyPruned)).toBeUndefined();
+  });
+
+  it("shares identical Claude records across forks while preserving per-file sessionId", () => {
+    const pool = new Map<string, UsageRecord>();
+    const original = [record(), record({ dedupeKey: "second" }), record({ dedupeKey: "third" })];
+    const fork = original.map((item, index) => ({
+      ...item,
+      sessionId: "fork",
+      timestampMs: item.timestampMs + (index === 2 ? 1 : 0),
+    }));
+    const files = cacheWith([
+      ["/a", 100, original],
+      ["/b", 200, fork],
+    ]);
+    for (const [filePath, file] of files) {
+      files.set(filePath, { ...file, ...shareClaudeRecords(file.records, [], pool) });
+    }
+    const reloadedPool = new Map<string, UsageRecord>();
+    const restored = decodeScanCache(
+      parse(makeScanCacheWriter()(files, {})),
+      TEST_FORMAT_MAP,
+      reloadedPool,
+    );
+    const restoredOriginal = restored.get("/a")!;
+    const restoredFork = restored.get("/b")!;
+    expect(ownRecords(restoredFork)).toEqual(fork);
+    expect(restoredFork.records[0]).toBe(restoredOriginal.records[0]);
+    expect(restoredFork.records[1]).toBe(restoredOriginal.records[1]);
+    expect(restoredFork.records[2]).not.toBe(restoredOriginal.records[2]);
   });
 });

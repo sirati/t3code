@@ -22,6 +22,7 @@ import {
   type TraceRecord,
   OtlpHeadersFromString,
 } from "./observability.ts";
+import { SLOW_ROUTINE_SPAN_NANOS } from "./routineSpan.ts";
 
 describe("errorTag", () => {
   it("reports structural tags without retaining arbitrary values", () => {
@@ -124,22 +125,58 @@ describe("observability", () => {
           },
         }),
       });
-      for (const name of ["fast", "routine", "sample", "slow", "failed", "logged", "other"]) {
+      assert.equal(SLOW_ROUTINE_SPAN_NANOS, 25_000_000n);
+      for (const name of [
+        "fast",
+        "routine",
+        "orchestrationV2.EventSink.write",
+        "SqliteClient.withAtomicBatches",
+        "sample",
+        "slow",
+        "failed",
+        "logged",
+        "other",
+      ]) {
         const span = yield* Effect.makeSpan(name).pipe(
           Effect.provideService(Tracer.Tracer, tracer),
         );
         if (name === "routine") span.attribute("t3.trace.routine", true);
-        else if (name !== "other") span.attribute("db.system.name", "sqlite");
+        else if (
+          name !== "other" &&
+          name !== "orchestrationV2.EventSink.write" &&
+          name !== "SqliteClient.withAtomicBatches"
+        ) {
+          span.attribute("db.system.name", "sqlite");
+        }
         if (name === "logged") span.event("diagnostic", span.status.startTime);
         span.end(
-          span.status.startTime + (name === "slow" ? 10_000_000n : 9_999_999n),
+          span.status.startTime +
+            (name === "slow" ? SLOW_ROUTINE_SPAN_NANOS : SLOW_ROUTINE_SPAN_NANOS - 1n),
           name === "failed" ? Exit.fail("busy") : Exit.void,
         );
       }
-      assert.deepEqual(names, ["sample", "slow", "failed", "logged", "other"]);
+      // Slow or failed named routine spans are still captured cleanly.
+      const slowRoutine = yield* Effect.makeSpan("orchestrationV2.EventSink.write").pipe(
+        Effect.provideService(Tracer.Tracer, tracer),
+      );
+      slowRoutine.end(slowRoutine.status.startTime + SLOW_ROUTINE_SPAN_NANOS, Exit.void);
+      const failedRoutine = yield* Effect.makeSpan("SqliteClient.withAtomicBatches").pipe(
+        Effect.provideService(Tracer.Tracer, tracer),
+      );
+      failedRoutine.end(failedRoutine.status.startTime + 1n, Exit.fail("lock"));
+
+      assert.deepEqual(names, [
+        "sample",
+        "slow",
+        "failed",
+        "logged",
+        "other",
+        "orchestrationV2.EventSink.write",
+        "SqliteClient.withAtomicBatches",
+      ]);
       assert.deepEqual(
         delegates.map((span) => span.status._tag),
-        Array(7).fill("Ended"),
+        Array(11).fill("Ended"),
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   );

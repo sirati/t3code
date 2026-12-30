@@ -1,6 +1,6 @@
 import { expect, it, vi } from "@effect/vitest";
 import * as NodeZlib from "node:zlib";
-import { ROUTINE_ATTRIBUTE } from "@t3tools/shared/routineSpan";
+import { ROUTINE_ATTRIBUTE, SLOW_ROUTINE_SPAN_NANOS } from "@t3tools/shared/routineSpan";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -95,7 +95,7 @@ it.effect("waits for stable recovery and samples queued routine work before gzip
     const event = routine("event");
     event.event("sample", 1n);
     event.end(2n, Exit.void);
-    routine("slow").end(10_000_000n, Exit.void);
+    routine("slow").end(SLOW_ROUTINE_SPAN_NANOS, Exit.void);
     routine("failed").end(1n, Exit.fail("failed"));
     routine("interrupted").end(1n, Exit.interrupt());
     yield* TestClock.adjust(2000);
@@ -166,7 +166,7 @@ it.effect("honors the reconnected server's policy if the connection drops during
     try {
       const span = routine("slow");
       span.attribute("detail", "x".repeat(1024));
-      span.end(10_000_000n, Exit.void);
+      span.end(SLOW_ROUTINE_SPAN_NANOS, Exit.void);
       yield* TestClock.adjust(1750);
       yield* Deferred.await(sent);
       expect(requests[0]?.headers["content-encoding"]).toBeUndefined();
@@ -200,10 +200,10 @@ it.effect("stores queued and in-flight uploads on pagehide and sends them on the
     const first = yield* setup(() => Deferred.await(unload).pipe(Effect.as(204)), storage);
     first.update(legacy);
     yield* TestClock.adjust(750);
-    first.routine("in-flight").end(10_000_000n, Exit.void);
+    first.routine("in-flight").end(SLOW_ROUTINE_SPAN_NANOS, Exit.void);
     yield* TestClock.adjust(1000);
     yield* Deferred.await(first.sent);
-    for (let i = 0; i < 70; i++) first.routine("queued").end(10_000_000n, Exit.void);
+    for (let i = 0; i < 70; i++) first.routine("queued").end(SLOW_ROUTINE_SPAN_NANOS, Exit.void);
     first.pageHidden(true);
     const storedOnHide = storage.items.size;
 

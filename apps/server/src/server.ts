@@ -63,6 +63,7 @@ import * as AsarSafeFileSystem from "./AsarSafeFileSystem.ts";
 import * as ProcessLauncher from "./process/ProcessLauncher.ts";
 import * as SpawnWorker from "./process/SpawnWorker.ts";
 import * as WatchWorker from "./process/WatchWorker.ts";
+import * as KeeperPtyAdapter from "./terminal/KeeperPtyAdapter.ts";
 import * as NodePtyAdapter from "./terminal/NodePtyAdapter.ts";
 import * as PullRequestHttp from "./pullRequest/http.ts";
 import * as PreviewHttp from "./preview/http.ts";
@@ -335,6 +336,7 @@ const layerProviderEventLoggers = Layer.effect(
 );
 
 const layerPtyAdapter = NodePtyAdapter.layer;
+const layerTerminalPtyAdapter = KeeperPtyAdapter.layer.pipe(Layer.provide(layerPtyAdapter));
 
 const layerServerSettings = ServerSettings.layer.pipe(
   Layer.provide(ServerSecretStore.layer),
@@ -617,7 +619,7 @@ const layerPortScanner = PortScanner.layer.pipe(
 const layerTerminal = TerminalManager.layer(
   ProviderInstanceRegistryHydration.deriveProviderInstanceConfigMap,
 ).pipe(
-  Layer.provide(layerPtyAdapter),
+  Layer.provide(layerTerminalPtyAdapter),
   Layer.provide(layerPortScanner),
   Layer.provide(layerNativeTelemetry),
 );

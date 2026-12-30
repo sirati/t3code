@@ -87,6 +87,7 @@ import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as SourceControlProviderRegistry from "./sourceControl/SourceControlProviderRegistry.ts";
 import { layerTestAnalytics } from "../testkit/AnalyticsFixtures.ts";
+import * as TerminalManager from "./terminal/Manager.ts";
 import * as TextGeneration from "./textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
@@ -1049,6 +1050,14 @@ it.effect(
               events.push("mcpGateway.reapOrphanKeepers");
             }),
           } as unknown as McpGateway.McpGateway["Service"]),
+          Layer.succeed(TerminalManager.TerminalManager, {
+            restoreKeptTerminals: Effect.sync(() => {
+              events.push("terminalManager.restoreKeptTerminals");
+            }),
+            reapOrphanKeepers: Effect.sync(() => {
+              events.push("terminalManager.reapOrphanKeepers");
+            }),
+          } as unknown as TerminalManager.TerminalManager["Service"]),
         ),
       );
 
@@ -1077,6 +1086,7 @@ it.effect(
       const activation = yield* Deferred.make<void>();
       const sessionReaped = yield* Deferred.make<void>();
       const mcpReaped = yield* Deferred.make<void>();
+      const terminalReaped = yield* Deferred.make<void>();
       const events: Array<string> = [];
 
       const keptThreadId = ThreadId.make("thread-order-check");
@@ -1160,6 +1170,15 @@ it.effect(
               Deferred.doneUnsafe(mcpReaped, Exit.void);
             }),
           } as unknown as McpGateway.McpGateway["Service"]),
+          Layer.succeed(TerminalManager.TerminalManager, {
+            restoreKeptTerminals: Effect.sync(() => {
+              events.push("terminalManager.restoreKeptTerminals");
+            }),
+            reapOrphanKeepers: Effect.sync(() => {
+              events.push("terminalManager.reapOrphanKeepers");
+              Deferred.doneUnsafe(terminalReaped, Exit.void);
+            }),
+          } as unknown as TerminalManager.TerminalManager["Service"]),
         ),
       );
 
@@ -1167,7 +1186,11 @@ it.effect(
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
         yield* startup.markHttpListening;
         yield* startup.awaitCommandReady;
-        yield* Effect.all([Deferred.await(sessionReaped), Deferred.await(mcpReaped)]);
+        yield* Effect.all([
+          Deferred.await(sessionReaped),
+          Deferred.await(mcpReaped),
+          Deferred.await(terminalReaped),
+        ]);
       }).pipe(
         Effect.provide(
           ServerRuntimeStartup.layerWithOptions({
@@ -1182,6 +1205,7 @@ it.effect(
       const activateIndex = events.indexOf("activate");
       assert.isAtLeast(activateIndex, 0);
       assert.isBelow(events.indexOf("mcpGateway.hydrateKept"), activateIndex);
+      assert.isBelow(events.indexOf("terminalManager.restoreKeptTerminals"), activateIndex);
       assert.isAbove(events.indexOf("providerTurnStart.reattachKept"), activateIndex);
       assert.isAbove(
         events.indexOf("sessionKeeper.markSessionReattached"),
@@ -1196,6 +1220,7 @@ it.effect(
         events.indexOf("sessionKeeper.clearStartupKept"),
       );
       assert.isAbove(events.indexOf("mcpGateway.reapOrphanKeepers"), activateIndex);
+      assert.isAbove(events.indexOf("terminalManager.reapOrphanKeepers"), activateIndex);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

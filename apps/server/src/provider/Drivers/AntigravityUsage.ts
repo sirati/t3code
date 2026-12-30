@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Generates snapshot base IDs without adding a service dependency to the layer.
+import * as NodeCrypto from "node:crypto";
 import { type AntigravitySettings, ProviderInstanceId, UsageReadError } from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -23,16 +25,35 @@ import * as Semaphore from "effect/Semaphore";
 
 import { resolveAntigravityInstanceDirectories } from "../antigravityAuthSupport.ts";
 import {
+  ANTIGRAVITY_CACHE_CHANGES_FILE_NAME,
   ANTIGRAVITY_CACHE_FILE_NAME,
   antigravityRateModel,
-  decodeAntigravityUsageCache,
-  encodeAntigravityUsageCache,
+  decodeAntigravityUsageCacheDocument,
+  encodeAntigravityUsageCacheChangeLine,
+  encodeAntigravityUsageCacheChunks,
   makeAntigravityUsageCache,
   readAntigravityUsage,
   readAntigravityUsageFromCache,
+  replayAntigravityUsageCacheChanges,
 } from "./antigravityUsageReader.ts";
 
-const PERSIST_DEBOUNCE_MS = 2_000;
+const PERSIST_DEBOUNCE_MS = 30_000;
+const COMPACT_MAX_RECORDS = 256;
+const COMPACT_MAX_BYTES = 8 * 1024 * 1024;
+const COMPACT_MAX_BASE_RATIO = 0.1;
+const COMPACT_MIN_RATIO_BYTES = 64 * 1024;
+
+export interface AntigravityUsagePersistThresholds {
+  readonly compactMaxRecords?: number;
+  readonly compactMaxBytes?: number;
+  readonly compactMaxBaseRatio?: number;
+  readonly compactMinRatioBytes?: number;
+}
+
+export class AntigravityUsagePersistConfig extends Context.Reference<AntigravityUsagePersistThresholds>(
+  "t3/provider/Drivers/AntigravityUsagePersistConfig",
+  { defaultValue: () => ({}) },
+) {}
 const decodeCacheFile = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>),
 );
@@ -58,34 +79,146 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const host = yield* ProviderHost.ProviderHost;
+  const persistConfig = yield* AntigravityUsagePersistConfig;
+  const compactMaxRecords = persistConfig.compactMaxRecords ?? COMPACT_MAX_RECORDS;
+  const compactMaxBytes = persistConfig.compactMaxBytes ?? COMPACT_MAX_BYTES;
+  const compactMaxBaseRatio = persistConfig.compactMaxBaseRatio ?? COMPACT_MAX_BASE_RATIO;
+  const compactMinRatioBytes = persistConfig.compactMinRatioBytes ?? COMPACT_MIN_RATIO_BYTES;
   const cache = makeAntigravityUsageCache();
   const cachePath = path.join(host.paths.stateDir, ANTIGRAVITY_CACHE_FILE_NAME);
+  const changesPath = path.join(host.paths.stateDir, ANTIGRAVITY_CACHE_CHANGES_FILE_NAME);
   const scanLock = yield* Semaphore.make(1);
   const persistLock = yield* Semaphore.make(1);
 
+  let baseExists = false;
+  let baseId: string | undefined;
+  let baseBytes = 0;
+  let journalRecords = 0;
+  let journalBytes = 0;
+  let journalNeedsNewline = false;
+  let journalHasStaleContent = false;
+
   const ensureLoaded = yield* Effect.cached(
-    fileSystem.readFileString(cachePath).pipe(
-      Effect.flatMap((raw) => decodeCacheFile(raw)),
-      Effect.catchCause(() => Effect.succeed(null)),
-      Effect.map((document) => {
-        for (const [canonical, entry] of decodeAntigravityUsageCache(document)) {
-          cache.databases.set(canonical, entry);
-        }
-      }),
-    ),
+    Effect.gen(function* () {
+      const raw = yield* fileSystem
+        .readFileString(cachePath)
+        .pipe(Effect.catchCause(() => Effect.succeed(null)));
+      if (raw === null) return;
+      const document = yield* decodeCacheFile(raw).pipe(
+        Effect.catchCause(() => Effect.succeed(null)),
+      );
+      const decoded = decodeAntigravityUsageCacheDocument(document);
+      if (!decoded.valid) return;
+      for (const [canonical, entry] of decoded.databases) {
+        cache.databases.set(canonical, entry);
+      }
+      baseExists = true;
+      baseId = decoded.baseId;
+      baseBytes = Buffer.byteLength(raw);
+
+      const changesRaw = yield* fileSystem
+        .readFileString(changesPath)
+        .pipe(Effect.catchCause(() => Effect.succeed(null)));
+      if (changesRaw === null) return;
+      const replay = replayAntigravityUsageCacheChanges(changesRaw, baseId, cache.databases);
+      if (replay.hadBaseMismatch && replay.appliedRecords === 0) {
+        journalHasStaleContent = true;
+        return;
+      }
+      journalRecords = replay.appliedRecords;
+      journalBytes = Buffer.byteLength(changesRaw);
+      journalNeedsNewline = changesRaw.length > 0 && !replay.endsWithNewline;
+    }),
   );
 
   const persistNow = Effect.gen(function* () {
     if (!cache.dirty) return;
+    const mutatedKeys = [...cache.changedKeys];
+    cache.changedKeys.clear();
     cache.dirty = false;
-    yield* Effect.sync(() => encodeAntigravityUsageCache(cache)).pipe(
-      Effect.flatMap((contents) => writeFileStringAtomically({ filePath: cachePath, contents })),
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, path),
-      Effect.catchCause(() =>
+    const batch = mutatedKeys.map(
+      (canonical) => [canonical, cache.databases.get(canonical)] as const,
+    );
+
+    const restoreOnFailure = () =>
+      Effect.sync(() => {
+        for (const canonical of mutatedKeys) cache.changedKeys.add(canonical);
+        cache.dirty = true;
+      });
+
+    let shouldCompact = !baseExists || batch.length === 0;
+    let chunk = "";
+    let chunkBytes = 0;
+    let nextJournalRecords = 0;
+    let nextJournalBytes = 0;
+
+    if (!shouldCompact) {
+      const lines = batch.map(([canonical, entry]) =>
+        encodeAntigravityUsageCacheChangeLine({ canonical, entry, baseId }),
+      );
+      chunk = `${journalNeedsNewline && !journalHasStaleContent ? "\n" : ""}${lines.join("\n")}\n`;
+      chunkBytes = Buffer.byteLength(chunk);
+      nextJournalRecords = (journalHasStaleContent ? 0 : journalRecords) + lines.length;
+      nextJournalBytes = (journalHasStaleContent ? 0 : journalBytes) + chunkBytes;
+      const ratioThresholdBytes = Math.max(
+        compactMinRatioBytes,
+        Math.floor(baseBytes * compactMaxBaseRatio),
+      );
+      shouldCompact =
+        nextJournalRecords >= compactMaxRecords ||
+        nextJournalBytes >= compactMaxBytes ||
+        (baseBytes > 0 && nextJournalBytes >= ratioThresholdBytes);
+    }
+
+    if (shouldCompact) {
+      const nextBaseId = NodeCrypto.randomUUID();
+      const snapshotEntries = [...cache.databases];
+      let writtenBytes = 0;
+      const contents = (function* () {
+        for (const piece of encodeAntigravityUsageCacheChunks(snapshotEntries, nextBaseId)) {
+          writtenBytes += Buffer.byteLength(piece);
+          yield piece;
+        }
+      })();
+      yield* writeFileStringAtomically({ filePath: cachePath, contents }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.andThen(
+          Effect.sync(() => {
+            baseExists = true;
+            baseId = nextBaseId;
+            baseBytes = writtenBytes;
+            journalRecords = 0;
+            journalBytes = 0;
+            journalNeedsNewline = false;
+            journalHasStaleContent = false;
+          }),
+        ),
+        Effect.andThen(fileSystem.remove(changesPath).pipe(Effect.ignore)),
+        Effect.catchCause(restoreOnFailure),
+      );
+      return;
+    }
+
+    const writeFlag = journalHasStaleContent ? "w" : "a";
+    yield* fileSystem.makeDirectory(path.dirname(changesPath), { recursive: true }).pipe(
+      Effect.andThen(fileSystem.writeFileString(changesPath, chunk, { flag: writeFlag })),
+      Effect.andThen(
         Effect.sync(() => {
-          cache.dirty = true;
+          journalRecords = nextJournalRecords;
+          journalBytes = nextJournalBytes;
+          journalNeedsNewline = false;
+          journalHasStaleContent = false;
         }),
+      ),
+      Effect.catchCause(() =>
+        restoreOnFailure().pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              journalNeedsNewline = true;
+            }),
+          ),
+        ),
       ),
     );
   }).pipe(persistLock.withPermit, Effect.withSpan("AntigravityUsage.persist"));

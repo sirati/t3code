@@ -113,6 +113,21 @@ export class ContextHandoffServiceV2 extends Context.Service<
   ContextHandoffServiceV2Shape
 >()("t3/orchestration-v2/ContextHandoffService/ContextHandoffServiceV2") {}
 
+// Matches MAX_LISTED_OMITTED_ITEMS in handoffBudget.ts so delivery prompts keep the exact same IDs.
+const MAX_RETAINED_OMITTED_ITEM_IDS = 20;
+
+function boundOmittedItemIds<Id extends string>(
+  omittedItemIds: ReadonlyArray<Id>,
+  shouldAlwaysRetain?: (id: Id) => boolean,
+): ReadonlyArray<Id> {
+  if (omittedItemIds.length <= MAX_RETAINED_OMITTED_ITEM_IDS) return omittedItemIds;
+  const tailStart = omittedItemIds.length - MAX_RETAINED_OMITTED_ITEM_IDS;
+  if (shouldAlwaysRetain === undefined) {
+    return omittedItemIds.slice(tailStart);
+  }
+  return omittedItemIds.filter((id, index) => index >= tailStart || shouldAlwaysRetain(id));
+}
+
 function compactText(text: string, maxLength = 240): string {
   const compacted = text.replace(/\s+/g, " ").trim();
   if (compacted.length <= maxLength) {
@@ -524,7 +539,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
             messages: selected.messages,
             coverage,
             omittedItems: selected.omittedItems,
-            omittedItemIds: selected.omittedItemIds,
+            omittedItemIds: boundOmittedItemIds(selected.omittedItemIds),
           },
           createdByProviderInstanceId: null,
           createdAt: input.createdAt,
@@ -579,6 +594,11 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           budget: historyBudget,
         });
         observe?.("handoff", input.deltaItems, selected.messages);
+        const targetThreadItemIds = new Set(
+          input.deltaItems
+            .filter((item) => item.threadId === input.targetThreadId)
+            .map((item) => item.id),
+        );
         return {
           id: handoffId,
           transferId: input.transferId,
@@ -595,7 +615,9 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
             messages: selected.messages,
             coverage,
             omittedItems: selected.omittedItems,
-            omittedItemIds: selected.omittedItemIds,
+            omittedItemIds: boundOmittedItemIds(selected.omittedItemIds, (id) =>
+              targetThreadItemIds.has(id),
+            ),
           },
           createdByProviderInstanceId: null,
           createdAt: input.createdAt,
@@ -670,6 +692,16 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         budget: historyBudget,
       });
       observe?.("handoff", input.items, selected.messages);
+      const retainedSameThreadItemIds = new Set<string>();
+      for (const item of input.items) {
+        if ("skipped" in item || item.threadId !== input.threadId) continue;
+        const run = item.runId === null ? undefined : runsById.get(item.runId);
+        // Full-thread summaries cover completed target-thread runs via coveredRunOrdinals;
+        // retain omitted IDs only for non-completed target-thread runs or delta handoffs.
+        if (input.strategy !== "full_thread_summary" || run?.status !== "completed") {
+          retainedSameThreadItemIds.add(item.id);
+        }
+      }
       return {
         id: handoffId,
         transferId: input.transferId,
@@ -686,7 +718,9 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           messages: selected.messages,
           coverage,
           omittedItems: selected.omittedItems,
-          omittedItemIds: selected.omittedItemIds,
+          omittedItemIds: boundOmittedItemIds(selected.omittedItemIds, (id) =>
+            retainedSameThreadItemIds.has(id),
+          ),
         },
         createdByProviderInstanceId: null,
         createdAt: input.createdAt,

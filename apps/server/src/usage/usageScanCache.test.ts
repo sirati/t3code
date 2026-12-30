@@ -1,8 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 
 import {
+  applyScanCacheFileOrder,
   decodeScanCache,
   makeScanCacheWriter,
+  scanCacheBase,
   type CachedFile,
   type ScanCache,
 } from "./usageScanCache.ts";
@@ -375,5 +377,57 @@ describe("scan cache round trip", () => {
     expect(
       decodeScanCache({ version: 999, models: [], sessions: [], files: {} }, TEST_FORMAT_MAP).size,
     ).toBe(0);
+  });
+
+  it("encodes mid-list insertions, reorders, and small deletions in .changes without forcing a base rewrite", () => {
+    const initial = cacheWith([
+      ["/a.jsonl", 100, [record({ dedupeKey: "m1" })]],
+      ["/b.jsonl", 200, [record({ dedupeKey: "m2" })]],
+      ["/c.jsonl", 300, [record({ dedupeKey: "m3" })]],
+      ["/d.jsonl", 400, [record({ dedupeKey: "m4" })]],
+      ["/e.jsonl", 500, [record({ dedupeKey: "m5" })]],
+      ["/f.jsonl", 600, [record({ dedupeKey: "m6" })]],
+      ["/g.jsonl", 700, [record({ dedupeKey: "m7" })]],
+      ["/h.jsonl", 800, [record({ dedupeKey: "m8" })]],
+    ]);
+    const base = scanCacheBase("base-1", initial);
+    const basePaths = [...initial.keys()];
+
+    // Insert a new file in the middle and delete one old file while leaving the rest untouched.
+    const current: ScanCache = new Map();
+    for (const [filePath, entry] of initial) {
+      if (filePath === "/d.jsonl") {
+        current.set("/inserted.jsonl", {
+          ...entry,
+          mtimeMs: 900,
+          records: [record({ dedupeKey: "m-new" })],
+        });
+      }
+      if (filePath === "/g.jsonl") continue;
+      current.set(filePath, entry);
+    }
+
+    const delta = base.changes(current);
+    expect(delta).toBeDefined();
+    expect([...delta!.files.keys()]).toEqual(["/inserted.jsonl"]);
+    expect(delta!.fileOrder).toEqual([[0, 3], "/inserted.jsonl", [3, 3], [7, 1]]);
+
+    // Replay onto a freshly decoded base snapshot and confirm exact key order and entries.
+    const baseDoc = parse(makeScanCacheWriter()(initial, { baseId: base.id }));
+    const changesDoc = parse(
+      makeScanCacheWriter()(delta!.files, { baseId: base.id, fileOrder: delta!.fileOrder }),
+    );
+    const merged = decodeScanCache(baseDoc, TEST_FORMAT_MAP);
+    for (const [filePath, entry] of decodeScanCache(changesDoc, TEST_FORMAT_MAP)) {
+      merged.set(filePath, entry);
+    }
+    const applied = applyScanCacheFileOrder(basePaths, merged, changesDoc.fileOrder);
+    expect(applied.complete).toBe(true);
+    expect([...applied.files.keys()]).toEqual([...current.keys()]);
+    expect(applied.files).toEqual(current);
+
+    // Deleting >= 25% of base rows triggers full base compaction.
+    const heavilyPruned: ScanCache = new Map([...initial].slice(0, 5));
+    expect(base.changes(heavilyPruned)).toBeUndefined();
   });
 });

@@ -1219,6 +1219,84 @@ export const make = Effect.gen(function* () {
       // Eventless outbox cancellations also wait for the group's durable commit.
       if (cancelledEffectIds.length > 0) yield* outbox.signalCancellations(cancelledEffectIds);
     }
+    if (projections.getDeletedThreadStaleProviderSessions !== undefined) {
+      const staleDeletedSessions = yield* projections
+        .getDeletedThreadStaleProviderSessions()
+        .pipe(
+          Effect.mapError(
+            (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
+          ),
+        );
+      if (staleDeletedSessions.length > 0) {
+        const now = yield* DateTime.now;
+        for (const { threadId, session, hasBinding } of staleDeletedSessions) {
+          const commandId = CommandId.make(
+            `command:runtime-reconcile:${trigger}:deleted-session:${session.id}:${DateTime.formatIso(now)}`,
+          );
+          const allocateEventId = () =>
+            ids.allocate
+              .event({ threadId, commandId })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderRuntimeRecoveryError({ operation: "reconcile", threadId, cause }),
+                ),
+              );
+          const events: Array<OrchestrationV2DomainEvent> = [
+            {
+              id: yield* allocateEventId(),
+              type: "provider-session.updated",
+              threadId,
+              driver: session.driver,
+              providerInstanceId: session.providerInstanceId,
+              occurredAt: now,
+              cleanup: true,
+              payload: {
+                ...session,
+                status: session.status === "error" ? "error" : "stopped",
+                ...(session.extensionStatuses === undefined ? {} : { extensionStatuses: [] }),
+                updatedAt: now,
+                lastError: session.status === "error" ? session.lastError : null,
+              },
+            },
+          ];
+          if (hasBinding) {
+            events.push({
+              id: yield* allocateEventId(),
+              type: "provider-session.detached",
+              threadId,
+              driver: session.driver,
+              providerInstanceId: session.providerInstanceId,
+              occurredAt: now,
+              cleanup: true,
+              payload: {
+                providerSessionId: session.id,
+                detachedAt: now,
+                reason: "Thread deleted.",
+              },
+            });
+          }
+          yield* eventSink
+            .commitCommand({
+              commandId,
+              threadId,
+              commandType: "provider-runtime.reconcile",
+              acceptedAt: now,
+              events,
+              effects: [],
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({ operation: "reconcile", threadId, cause }),
+              ),
+            );
+          if (session.status !== "stopped" && session.status !== "error") {
+            stoppedSessions += 1;
+          }
+        }
+      }
+    }
     const outboxReconciliation = yield* outbox.reconcileAfterProcessLoss.pipe(
       Effect.mapError(
         (cause) => new ProviderRuntimeRecoveryError({ operation: "drain-outbox", cause }),

@@ -8,7 +8,10 @@ import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 
-import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
+import {
+  readAntigravityFirstStepUsage,
+  watchAntigravityPromptOutcome,
+} from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
@@ -753,5 +756,153 @@ describe("watchAntigravityPromptOutcome", () => {
           "completed",
         );
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "readAntigravityFirstStepUsage returns Step-1 cold-miss usage after prompt baseline and ignores parent and later steps",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const profileDirectory = yield* fs.makeTempDirectoryScoped({
+            prefix: "agy-step1-usage-",
+          });
+          const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+          yield* fs.makeDirectory(conversations, { recursive: true });
+
+          const varint = (value: number): number[] => {
+            const out: number[] = [];
+            let current = value;
+            do {
+              const byte = current % 128;
+              current = Math.floor(current / 128);
+              out.push(byte + (current > 0 ? 128 : 0));
+            } while (current > 0);
+            return out;
+          };
+          const protoNum = (field: number, value: number) => [
+            ...varint(field * 8),
+            ...varint(value),
+          ];
+          const protoBytes = (field: number, payload: readonly number[]) => [
+            ...varint(field * 8 + 2),
+            ...varint(payload.length),
+            ...payload,
+          ];
+          const stepUsageMeta = (uncached: number, cached: number, cacheCreation = 0) =>
+            new Uint8Array(
+              protoBytes(9, [
+                ...protoNum(2, uncached),
+                ...(cacheCreation > 0 ? protoNum(4, cacheCreation) : []),
+                ...(cached > 0 ? protoNum(5, cached) : []),
+              ]),
+            );
+
+          const sessionId = "fork-session-step1";
+          const dbPath = path.join(conversations, `${sessionId}.db`);
+          const seedDb = (fn: (db: NodeSqlite.DatabaseSync) => void) => {
+            const db = new NodeSqlite.DatabaseSync(dbPath);
+            try {
+              fn(db);
+            } finally {
+              db.close();
+            }
+          };
+
+          // Seed parent steps copied by session/fork before the fork's first prompt begins.
+          seedDb((db) => {
+            db.exec(
+              "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB, metadata BLOB)",
+            );
+            const insert = db.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?)");
+            insert.run(0, USER_INPUT, 3, 0, Buffer.from("Parent prompt"), null);
+            insert.run(
+              1,
+              PLANNER_RESPONSE,
+              3,
+              0,
+              Buffer.from("Parent reply"),
+              stepUsageMeta(10_000, 440_000),
+            );
+          });
+
+          const turnStart = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+
+          // Append fork Run 1: USER_INPUT, Step 1 cold miss (0/454,822), Step 2 warm self-hit (454,822/455,000).
+          seedDb((db) => {
+            const insert = db.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?)");
+            insert.run(2, USER_INPUT, 3, 0, Buffer.from("Fork prompt"), null);
+            insert.run(
+              3,
+              PLANNER_RESPONSE,
+              3,
+              0,
+              Buffer.from("Step 1 tool call"),
+              stepUsageMeta(454_822, 0),
+            );
+            insert.run(
+              4,
+              PLANNER_RESPONSE,
+              3,
+              0,
+              Buffer.from("Step 2 final"),
+              stepUsageMeta(178, 454_822),
+            );
+          });
+
+          const step1 = yield* readAntigravityFirstStepUsage(
+            profileDirectory,
+            sessionId,
+            turnStart,
+          );
+          assert.deepEqual(step1, {
+            inputTokens: 454_822,
+            cachedInputTokens: 0,
+          });
+
+          // Also verify gen_metadata fallback when steps lacks a metadata column.
+          const genSessionId = "fork-session-gen-meta";
+          const genDbPath = path.join(conversations, `${genSessionId}.db`);
+          const seedGenDb = (fn: (db: NodeSqlite.DatabaseSync) => void) => {
+            const db = new NodeSqlite.DatabaseSync(genDbPath);
+            try {
+              fn(db);
+            } finally {
+              db.close();
+            }
+          };
+          const genBlob = (uncached: number, cached: number) =>
+            new Uint8Array(
+              protoBytes(
+                1,
+                protoBytes(4, [
+                  ...protoNum(2, uncached),
+                  ...(cached > 0 ? protoNum(5, cached) : []),
+                ]),
+              ),
+            );
+          seedGenDb((db) => {
+            db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER)");
+            db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)");
+            db.prepare("INSERT INTO steps VALUES (?, ?)").run(0, PLANNER_RESPONSE);
+            db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(0, genBlob(5_000, 100_000));
+          });
+          const genTurnStart = yield* watchAntigravityPromptOutcome(profileDirectory, genSessionId);
+          seedGenDb((db) => {
+            db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(1, genBlob(200_000, 0));
+            db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(2, genBlob(500, 200_000));
+          });
+          const genStep1 = yield* readAntigravityFirstStepUsage(
+            profileDirectory,
+            genSessionId,
+            genTurnStart,
+          );
+          assert.deepEqual(genStep1, {
+            inputTokens: 200_000,
+            cachedInputTokens: 0,
+          });
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 });

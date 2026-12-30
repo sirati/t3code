@@ -40950,5 +40950,38 @@
   "c92bbabf1eecd3d7": "T3 Connect join requests",
   "af82430ae1f4707a": "Show a notification when a machine asks to join. Dismissing or rejecting a request silences new notifications for 24 hours.",
   "01a419e11bbdf6df": "Add machine",
-  "db97f5806fa2df30": "Reported name"
+  "db97f5806fa2df30": "Reported name",
+  "3c90bd1023591977": "Disrupting thread to fork…",
+  "440adcd81c36ce77": "Disrupted thread to fork",
+  "233b6031315c1deb": "Disrupted thread to fork · Continued",
+  "c714e1a0864afa51": "Continued after fork",
+  "f96abb0e50e1c725": "Disrupting thread to fork",
+  "da8861c624616ffa": "Continuing after fork",
+  "458beb206bbbc2c0": [
+    "Yielded at ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "d824d0e996e13cfa": [
+    "Continued at ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "208d6ea565aaf7af": "Decrease Antigravity memory limit",
+  "f980cbd8a645ac81": "Increase Antigravity memory limit",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Antigravity harness memory limit (MB)",
+  "94111b87dbd92ba5": "Automatically recycle idle or yieldable Antigravity harness processes above this memory limit (RSS + swap) without killing background jobs. 0 disables automatic recycling.",
+  "ada4356bed96a36a": "Reset Antigravity harness memory limit to default",
+  "1a58a9f36afeccc1": "antigravity agy harness memory rss swap recycle restart limit ram mb",
+  "63f7108725706c92": "Recycling harness (memory limit)…",
+  "086a5448ed2566d8": "Recycled harness",
+  "b0d4e15b5a6376e8": "Recycled harness · Continued",
+  "639e5a24157c934d": "Continued after harness recycle",
+  "9bff670421466b1a": "Recycling harness (memory limit)",
+  "07c18b1eab9a9fac": "Continuing after harness recycle"
 }

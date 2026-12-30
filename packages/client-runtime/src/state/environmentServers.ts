@@ -1,5 +1,6 @@
 import {
   type EnvironmentId,
+  type ForkCacheMissNotificationPayload,
   isProviderWorkspaceSnapshotPending,
   ProviderInstanceId,
   type ServerConfig,
@@ -350,6 +351,7 @@ function appendBoundedUserMessage(
 export interface EnvironmentServerLifecycleState extends EnvironmentServerWelcomeState {
   readonly updateOutcome: Option.Option<ServerSelfUpdateOutcome>;
   readonly legacyThreadMigration: Option.Option<ServerLifecycleLegacyThreadMigrationPayload>;
+  readonly forkCacheMiss: Option.Option<ForkCacheMissNotificationPayload>;
   readonly userMessage: Option.Option<UserMessageRecord>;
   readonly userMessages: ReadonlyArray<UserMessageRecord>;
   readonly urgentMessages: ReadonlyArray<UserMessageRecord>;
@@ -361,6 +363,7 @@ export const EMPTY_SERVER_LIFECYCLE_STATE: EnvironmentServerLifecycleState = {
   welcome: null,
   updateOutcome: Option.none(),
   legacyThreadMigration: Option.none(),
+  forkCacheMiss: Option.none(),
   userMessage: Option.none(),
   userMessages: EMPTY_USER_MESSAGES,
   urgentMessages: EMPTY_USER_MESSAGES,
@@ -397,6 +400,11 @@ function applyServerLifecycleEvent(
         legacyThreadMigration: Option.some(
           event.payload as ServerLifecycleLegacyThreadMigrationPayload,
         ),
+      };
+    case "forkCacheMiss":
+      return {
+        ...current,
+        forkCacheMiss: Option.some(event.payload as ForkCacheMissNotificationPayload),
       };
     case "userMessage": {
       const record = event.payload as UserMessageRecord;

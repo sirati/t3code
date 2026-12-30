@@ -48499,5 +48499,38 @@
   "c92bbabf1eecd3d7": "Prośby o dołączenie do T3 Connect",
   "af82430ae1f4707a": "Wyświetl powiadomienie, gdy maszyna poprosi o dołączenie. Zamknięcie powiadomienia lub odrzucenie prośby wycisza nowe powiadomienia na 24 godziny.",
   "01a419e11bbdf6df": "Dodaj maszynę",
-  "db97f5806fa2df30": "Zgłoszona nazwa"
+  "db97f5806fa2df30": "Zgłoszona nazwa",
+  "3c90bd1023591977": "Przerywanie wątku w celu forka…",
+  "440adcd81c36ce77": "Przerwano wątek w celu forka",
+  "233b6031315c1deb": "Przerwano wątek w celu forka · Kontynuowano",
+  "c714e1a0864afa51": "Kontynuowano po forku",
+  "f96abb0e50e1c725": "Przerywanie wątku w celu forka",
+  "da8861c624616ffa": "Kontynuowanie po forku",
+  "458beb206bbbc2c0": [
+    "Przerwano o ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "d824d0e996e13cfa": [
+    "Kontynuowano o ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "208d6ea565aaf7af": "Zmniejsz limit pamięci Antigravity",
+  "f980cbd8a645ac81": "Zwiększ limit pamięci Antigravity",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Limit pamięci harnessa Antigravity (MB)",
+  "94111b87dbd92ba5": "Automatycznie restartuje bezczynne lub przerywalne procesy harnessa Antigravity powyżej tego limitu pamięci (RSS + swap) bez kończenia zadań w tle. 0 wyłącza automatyczne restartowanie.",
+  "ada4356bed96a36a": "Przywróć domyślny limit pamięci harnessa Antigravity",
+  "1a58a9f36afeccc1": "antigravity agy harness pamięć rss swap restart recykling limit ram mb",
+  "63f7108725706c92": "Restartowanie harnessa (limit pamięci)…",
+  "086a5448ed2566d8": "Zrestartowano harness",
+  "b0d4e15b5a6376e8": "Zrestartowano harness · Kontynuowano",
+  "639e5a24157c934d": "Kontynuowano po restarcie harnessa",
+  "9bff670421466b1a": "Restartowanie harnessa (limit pamięci)",
+  "07c18b1eab9a9fac": "Kontynuowanie po restarcie harnessa"
 }

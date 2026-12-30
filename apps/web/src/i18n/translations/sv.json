@@ -40878,5 +40878,38 @@
   "c92bbabf1eecd3d7": "Förfrågningar om att gå med i T3 Connect",
   "af82430ae1f4707a": "Visa en avisering när en maskin vill ansluta. Om du stänger aviseringen eller avslår förfrågan tystas nya aviseringar i 24 timmar.",
   "01a419e11bbdf6df": "Lägg till maskin",
-  "db97f5806fa2df30": "Rapporterat namn"
+  "db97f5806fa2df30": "Rapporterat namn",
+  "3c90bd1023591977": "Avbryter tråd för att forka…",
+  "440adcd81c36ce77": "Avbröt tråd för att forka",
+  "233b6031315c1deb": "Avbröt tråd för att forka · Fortsatte",
+  "c714e1a0864afa51": "Fortsatte efter fork",
+  "f96abb0e50e1c725": "Avbryter tråd för att forka",
+  "da8861c624616ffa": "Fortsätter efter fork",
+  "458beb206bbbc2c0": [
+    "Avbruten kl. ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "d824d0e996e13cfa": [
+    "Fortsatte kl. ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "208d6ea565aaf7af": "Minska minnesgräns för Antigravity",
+  "f980cbd8a645ac81": "Öka minnesgräns för Antigravity",
+  "09ec6170e31ecfc1": [["limitMb"], " MB"],
+  "b72a8795a153a31c": "Minnesgräns för Antigravity-harness (MB)",
+  "94111b87dbd92ba5": "Startar automatiskt om inaktiva eller avbrytbara Antigravity-harnessprocesser över denna minnesgräns (RSS + swap) utan att stoppa bakgrundsjobb. 0 inaktiverar automatisk omstart.",
+  "ada4356bed96a36a": "Återställ minnesgräns för Antigravity-harness till standard",
+  "1a58a9f36afeccc1": "antigravity agy harness minne rss swap omstart återvinn gräns ram mb",
+  "63f7108725706c92": "Startar om harness (minnesgräns)…",
+  "086a5448ed2566d8": "Startade om harness",
+  "b0d4e15b5a6376e8": "Startade om harness · Fortsatte",
+  "639e5a24157c934d": "Fortsatte efter omstart av harness",
+  "9bff670421466b1a": "Startar om harness (minnesgräns)",
+  "07c18b1eab9a9fac": "Fortsätter efter omstart av harness"
 }

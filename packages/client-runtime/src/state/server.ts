@@ -1431,6 +1431,16 @@ export function createServerEnvironmentAtoms<R, E>(
       Atom.withLabel(`environment-data:server:legacy-thread-migration:${environmentId}`),
     ),
   );
+  const forkCacheMissFamily = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) =>
+      mapLifecycleResult(get(lifecycleStateFamily(environmentId)), (state) =>
+        Option.getOrNull(state.forkCacheMiss),
+      ),
+    ).pipe(
+      Atom.withEquality(Equal.equals),
+      Atom.withLabel(`environment-data:server:fork-cache-miss:${environmentId}`),
+    ),
+  );
   const userMessageFamily = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) =>
       mapLifecycleResult(get(lifecycleStateFamily(environmentId)), (state) =>
@@ -1597,6 +1607,10 @@ export function createServerEnvironmentAtoms<R, E>(
     readonly environmentId: EnvironmentId;
     readonly input: EnvironmentRpcInput<typeof WS_METHODS.subscribeServerLifecycle>;
   }) => legacyThreadMigrationFamily(target.environmentId);
+  const forkCacheMiss = (target: {
+    readonly environmentId: EnvironmentId;
+    readonly input: EnvironmentRpcInput<typeof WS_METHODS.subscribeServerLifecycle>;
+  }) => forkCacheMissFamily(target.environmentId);
   const userMessage = (target: {
     readonly environmentId: EnvironmentId;
     readonly input: EnvironmentRpcInput<typeof WS_METHODS.subscribeServerLifecycle>;
@@ -2007,6 +2021,7 @@ export function createServerEnvironmentAtoms<R, E>(
     welcome,
     updateOutcome,
     legacyThreadMigration,
+    forkCacheMiss,
     userMessage,
     userMessages,
     urgentThreadsAtom,

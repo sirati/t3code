@@ -4595,6 +4595,9 @@
       "tool"
     ]
   ],
+  "208d6ea565aaf7af": "Reducir límite de memoria de Antigravity",
+  "d76f2c84f062aca3": "Editar límite de memoria del harness de Antigravity",
+  "f980cbd8a645ac81": "Aumentar límite de memoria de Antigravity",
   "e2c145d54ad3df58": "Quitar créditos de agentes al fusionar",
   "a3fb8ed4e97fd182": "Quita los créditos de agentes reconocidos de los mensajes de fusión y squash en los hosts compatibles, manteniendo a los coautores humanos. Incluye la fusión automática. Excluye las colas de fusión, las fusiones de pilas y los commits existentes.",
   "35aeafc51ae40ad1": "Rama predeterminada",
@@ -4616,6 +4619,15 @@
   "1a4c5a5a50fc2363": "Worktrees nuevos",
   "cddc988a3dec56bf": "Usa el último commit de la rama remota a la que sigue la rama base, aunque su nombre sea distinto. Si no, usa la rama con el mismo nombre en origin. Usa tu rama local si falta esa rama remota.",
   "c6cf90f7bf8cd51f": "Submódulos de worktrees",
+  "a11352ac52199199": "Desactivado",
+  "09ec6170e31ecfc1": [
+    [
+      "limitMb"
+    ],
+    " MB"
+  ],
+  "b72a8795a153a31c": "Límite de memoria del harness de Antigravity (MB)",
+  "a9319115203ef126": "0 desactiva el reciclaje automático.",
   "ce7cbc4e256df670": "Actualizaciones del servidor y los proveedores",
   "474db3fce8eb73f9": "Actualizaciones",
   "09f80834666668e9": "Buscar actualizaciones de proveedores",
@@ -4624,6 +4636,13 @@
   "cc219dda86f357ab": "Reanuda los hilos interrumpidos tras una actualización o un reinicio.",
   "ed2b58aa84b4ca1c": "Mantener activo mientras trabajan los agentes",
   "6422aaf10e826a7a": "Evita que el equipo entre en reposo mientras los agentes trabajan. Cerrar la tapa de un portátil lo pone en reposo igualmente.",
+  "37c38c31cb15628a": [
+    "Restablecer límite de memoria a ",
+    [
+      "limitMb"
+    ],
+    " MB"
+  ],
   "b35682794f0edef1": "Conexiones",
   "e629567149ce1724": "Cuenta de T3",
   "d29aa6295b2ed960": "iniciar sesión",
@@ -4745,6 +4764,8 @@
   "231fe0fdc5cf87a1": "reiniciar",
   "75ae5b22718a4133": "gestionar entornos",
   "1c6dd8b2bd4bc368": "mantener activo",
+  "465be721bf0fe201": "límite de memoria de antigravity",
+  "399bd96575fd08a8": "reciclar harness",
   "65be55ab7a5695a0": "Experimentos",
   "6200e29a6517a89e": "beta",
   "90e1ef609e516583": "entornos vinculados",
@@ -13240,6 +13261,18 @@
   "01072a167f10eb08": "Compactando…",
   "cd7b04b6cf312a8e": "Compactado automáticamente antes de que caducara la caché",
   "29996e99c60908c9": "Contexto compactado antes de enviar",
+  "3c90bd1023591977": "Interrumpiendo hilo para bifurcar…",
+  "440adcd81c36ce77": "Hilo interrumpido para bifurcar",
+  "233b6031315c1deb": "Hilo interrumpido para bifurcar · Continuado",
+  "c714e1a0864afa51": "Continuado tras bifurcar",
+  "f96abb0e50e1c725": "Interrumpiendo hilo para bifurcar",
+  "da8861c624616ffa": "Continuando tras bifurcar",
+  "63f7108725706c92": "Reciclando harness (límite de memoria)…",
+  "086a5448ed2566d8": "Harness reciclado",
+  "b0d4e15b5a6376e8": "Harness reciclado · Continuado",
+  "639e5a24157c934d": "Continuado tras reciclar el harness",
+  "9bff670421466b1a": "Reciclando harness (límite de memoria)",
+  "07c18b1eab9a9fac": "Continuando tras reciclar el harness",
   "b4dc01021faf4127": "Vincula este entorno a T3 Connect para tener una URL pública.",
   "c197c95f5ed66584": "Solo este equipo puede llamar a esta dirección. Vincula T3 Connect para tener una URL pública.",
   "656bc2938fa43ab7": "Funciona donde se pueda acceder a la dirección de este entorno, por ejemplo a través de Tailscale o de tu propio proxy. Vincula T3 Connect para tener una URL pública.",
@@ -21982,6 +22015,7 @@
   "4f168b63675a02e1": "Los agentes dejan de recibirlo de T3 Code.",
   "5debd2174f396089": "Los checkouts de proyecto seleccionados usan valores distintos",
   "2e07ac73a545eb58": "Los entornos seleccionados usan valores distintos",
+  "24407c882bf468a3": "Límite de memoria del harness de Antigravity (MB)",
   "3c65f5fcf5915911": "Mixto",
   "373a91e6afc23b7b": [
     "Algunos ajustes los gestiona ",

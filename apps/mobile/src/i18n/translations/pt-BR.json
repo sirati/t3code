@@ -4603,6 +4603,9 @@
       "tool"
     ]
   ],
+  "208d6ea565aaf7af": "Diminuir limite de memória do Antigravity",
+  "d76f2c84f062aca3": "Editar limite de memória do harness do Antigravity",
+  "f980cbd8a645ac81": "Aumentar limite de memória do Antigravity",
   "e2c145d54ad3df58": "Remover créditos de agentes ao mesclar",
   "a3fb8ed4e97fd182": "Remove os créditos de agentes reconhecidos das mensagens de merge e squash nos hosts que oferecem suporte, mantendo os coautores humanos. Inclui o auto-merge. Exclui merge queues, merges de stack e commits existentes.",
   "35aeafc51ae40ad1": "Branch padrão",
@@ -4624,6 +4627,15 @@
   "1a4c5a5a50fc2363": "Novos worktrees",
   "cddc988a3dec56bf": "Usa o commit mais recente do branch remoto rastreado pelo branch base, mesmo que o nome seja diferente. Caso contrário, usa o branch de mesmo nome no origin. Usa seu branch local se esse branch remoto não existir.",
   "c6cf90f7bf8cd51f": "Submódulos do worktree",
+  "a11352ac52199199": "Desativado",
+  "09ec6170e31ecfc1": [
+    [
+      "limitMb"
+    ],
+    " MB"
+  ],
+  "b72a8795a153a31c": "Limite de memória do harness do Antigravity (MB)",
+  "a9319115203ef126": "0 desativa a reciclagem automática.",
   "ce7cbc4e256df670": "Atualizações do servidor e dos provedores",
   "474db3fce8eb73f9": "Atualizações",
   "09f80834666668e9": "Verificar atualizações dos provedores",
@@ -4632,6 +4644,13 @@
   "cc219dda86f357ab": "Retoma as threads interrompidas após uma atualização ou reinicialização.",
   "ed2b58aa84b4ca1c": "Manter ativo enquanto os agentes trabalham",
   "6422aaf10e826a7a": "Impede que o computador entre em repouso enquanto os agentes trabalham. Fechar a tampa do notebook ainda o coloca em repouso.",
+  "37c38c31cb15628a": [
+    "Redefinir limite de memória para ",
+    [
+      "limitMb"
+    ],
+    " MB"
+  ],
   "b35682794f0edef1": "Conexões",
   "e629567149ce1724": "Conta T3",
   "d29aa6295b2ed960": "entrar",
@@ -4753,6 +4772,8 @@
   "231fe0fdc5cf87a1": "reiniciar",
   "75ae5b22718a4133": "gerenciar ambientes",
   "1c6dd8b2bd4bc368": "manter ativo",
+  "465be721bf0fe201": "limite de memória antigravity",
+  "399bd96575fd08a8": "reciclar harness",
   "65be55ab7a5695a0": "Labs",
   "6200e29a6517a89e": "beta",
   "90e1ef609e516583": "ambientes vinculados",
@@ -13236,6 +13257,18 @@
   "01072a167f10eb08": "Compactando…",
   "cd7b04b6cf312a8e": "Compactado automaticamente antes de o cache expirar",
   "29996e99c60908c9": "Contexto compactado antes do envio",
+  "3c90bd1023591977": "Interrompendo thread para fazer fork…",
+  "440adcd81c36ce77": "Thread interrompida para fazer fork",
+  "233b6031315c1deb": "Thread interrompida para fazer fork · Continuada",
+  "c714e1a0864afa51": "Continuada após o fork",
+  "f96abb0e50e1c725": "Interrompendo thread para fazer fork",
+  "da8861c624616ffa": "Continuando após o fork",
+  "63f7108725706c92": "Reciclando harness (limite de memória)…",
+  "086a5448ed2566d8": "Harness reciclado",
+  "b0d4e15b5a6376e8": "Harness reciclado · Continuado",
+  "639e5a24157c934d": "Continuado após reciclar o harness",
+  "9bff670421466b1a": "Reciclando harness (limite de memória)",
+  "07c18b1eab9a9fac": "Continuando após reciclar o harness",
   "b4dc01021faf4127": "Vincule este ambiente ao T3 Connect para ter uma URL pública.",
   "c197c95f5ed66584": "Só este computador pode acessar este endereço. Vincule o T3 Connect para ter uma URL pública.",
   "656bc2938fa43ab7": "Funciona onde o endereço deste ambiente for acessível, por exemplo pelo Tailscale ou pelo seu próprio proxy. Vincule o T3 Connect para ter uma URL pública.",
@@ -21969,6 +22002,7 @@
   "4f168b63675a02e1": "Os agentes deixam de recebê-lo do T3 Code.",
   "5debd2174f396089": "Os checkouts de projeto selecionados usam valores diferentes",
   "2e07ac73a545eb58": "Os ambientes selecionados usam valores diferentes",
+  "24407c882bf468a3": "Limite de memória do harness do Antigravity (MB)",
   "3c65f5fcf5915911": "Misto",
   "373a91e6afc23b7b": [
     "Algumas configurações são gerenciadas por ",

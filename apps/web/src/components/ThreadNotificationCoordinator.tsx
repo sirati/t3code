@@ -771,6 +771,42 @@ export function startThreadNotifications(
       environmentThreadShells.delegatedUnderParentAtom,
       reobserve,
     );
+    const seenForkCacheMissIds = new Set<string>();
+    const unsubscribeForkCacheMiss = registry.subscribe(
+      serverEnvironment.forkCacheMiss({ environmentId, input: {} }),
+      (result) => {
+        const payload = AsyncResult.getOrElse(result, () => null);
+        if (payload === null || seenForkCacheMissIds.has(payload.recordId)) return;
+        seenForkCacheMissIds.add(payload.recordId);
+        if (seenForkCacheMissIds.size > 256) {
+          const oldest = seenForkCacheMissIds.values().next().value;
+          if (oldest !== undefined) seenForkCacheMissIds.delete(oldest);
+        }
+        if (!getClientSettings().inAppNotificationsEnabled) return;
+        if (notificationQueueController.getSnapshot().hasActiveUrgent) {
+          enqueueStandardNonUrgent({
+            key: threadKey({ environmentId, threadId: payload.forkThreadId }),
+            environmentId,
+            threadId: payload.forkThreadId,
+            title: payload.title,
+            body: payload.message,
+          });
+          return;
+        }
+        const toastId = toastManager.add({
+          type: payload.severity,
+          title: payload.title,
+          description: payload.message,
+          actionProps: {
+            children: messagesResolver(msg("Open fork")),
+            onClick: () => {
+              toastManager.close(toastId);
+              openThread(environmentId, payload.forkThreadId);
+            },
+          },
+        });
+      },
+    );
     const seenUserMessageIds = new Set<string>();
     const unsubscribeUserMessages = registry.subscribe(
       serverEnvironment.userMessages({ environmentId, input: {} }),
@@ -814,6 +850,7 @@ export function startThreadNotifications(
       unsubscribeShell();
       unsubscribeRequests();
       unsubscribeDelegated();
+      unsubscribeForkCacheMiss();
       unsubscribeUserMessages();
       entry.gate.clear();
     };
@@ -956,9 +993,9 @@ export function startThreadNotifications(
     stopModeListeners();
     unsubscribeUrgentQueue();
     closeToasts(() => true);
-    approvalNotificationStore.clear();
-    stopApprovalPortal();
     notificationQueueController.clear();
     stopUrgentPortal();
+    approvalNotificationStore.clear();
+    stopApprovalPortal();
   };
 }

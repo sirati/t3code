@@ -5168,6 +5168,9 @@
       "tool"
     ]
   ],
+  "208d6ea565aaf7af": "Zmniejsz limit pamięci Antigravity",
+  "d76f2c84f062aca3": "Edytuj limit pamięci harnessa Antigravity",
+  "f980cbd8a645ac81": "Zwiększ limit pamięci Antigravity",
   "e2c145d54ad3df58": "Usuwaj informacje o autorstwie agentów przy scalaniu",
   "a3fb8ed4e97fd182": "Usuwa rozpoznane informacje o autorstwie agentów z komunikatów scalenia i squasha na hostach, które to obsługują, zachowując ludzkich współautorów. Obejmuje automatyczne scalanie. Nie obejmuje kolejek scalania, scalania stosów i istniejących commitów.",
   "35aeafc51ae40ad1": "Domyślna gałąź",
@@ -5189,6 +5192,15 @@
   "1a4c5a5a50fc2363": "Nowe worktree",
   "cddc988a3dec56bf": "Używa najnowszego commita śledzonej zdalnej gałęzi gałęzi bazowej, nawet jeśli jej nazwa się różni. W przeciwnym razie używa gałęzi o tej samej nazwie w origin. Używa Twojej lokalnej gałęzi, jeśli tej zdalnej gałęzi brakuje.",
   "c6cf90f7bf8cd51f": "Podmoduły worktree",
+  "a11352ac52199199": "Wył.",
+  "09ec6170e31ecfc1": [
+    [
+      "limitMb"
+    ],
+    " MB"
+  ],
+  "b72a8795a153a31c": "Limit pamięci harnessa Antigravity (MB)",
+  "a9319115203ef126": "0 wyłącza automatyczne restartowanie.",
   "ce7cbc4e256df670": "Aktualizacje serwera i dostawców",
   "474db3fce8eb73f9": "Aktualizacje",
   "09f80834666668e9": "Sprawdzaj aktualizacje dostawców",
@@ -5197,6 +5209,13 @@
   "cc219dda86f357ab": "Wznawiaj przerwane wątki po aktualizacji lub ponownym uruchomieniu.",
   "ed2b58aa84b4ca1c": "Nie usypiaj, gdy pracują agenci",
   "6422aaf10e826a7a": "Powstrzymuj komputer przed usypianiem, gdy pracują agenci. Zamknięcie pokrywy laptopa nadal go usypia.",
+  "37c38c31cb15628a": [
+    "Przywróć limit pamięci do ",
+    [
+      "limitMb"
+    ],
+    " MB"
+  ],
   "b35682794f0edef1": "Połączenia",
   "e629567149ce1724": "Konto T3",
   "d29aa6295b2ed960": "zaloguj się",
@@ -5318,6 +5337,8 @@
   "231fe0fdc5cf87a1": "ponowne uruchomienie",
   "75ae5b22718a4133": "zarządzaj środowiskami",
   "1c6dd8b2bd4bc368": "keep awake",
+  "465be721bf0fe201": "limit pamięci antigravity",
+  "399bd96575fd08a8": "restartuj harness",
   "65be55ab7a5695a0": "Labs",
   "6200e29a6517a89e": "beta",
   "90e1ef609e516583": "powiązane środowiska",
@@ -17258,6 +17279,18 @@
   "01072a167f10eb08": "Kompaktowanie…",
   "cd7b04b6cf312a8e": "Automatycznie skompaktowano przed wygaśnięciem cache",
   "29996e99c60908c9": "Skompaktowano kontekst przed wysłaniem",
+  "3c90bd1023591977": "Przerywanie wątku w celu forka…",
+  "440adcd81c36ce77": "Przerwano wątek w celu forka",
+  "233b6031315c1deb": "Przerwano wątek w celu forka · Kontynuowano",
+  "c714e1a0864afa51": "Kontynuowano po forku",
+  "f96abb0e50e1c725": "Przerywanie wątku w celu forka",
+  "da8861c624616ffa": "Kontynuowanie po forku",
+  "63f7108725706c92": "Restartowanie harnessa (limit pamięci)…",
+  "086a5448ed2566d8": "Zrestartowano harness",
+  "b0d4e15b5a6376e8": "Zrestartowano harness · Kontynuowano",
+  "639e5a24157c934d": "Kontynuowano po restarcie harnessa",
+  "9bff670421466b1a": "Restartowanie harnessa (limit pamięci)",
+  "07c18b1eab9a9fac": "Kontynuowanie po restarcie harnessa",
   "b4dc01021faf4127": "Połącz to środowisko z T3 Connect, aby uzyskać publiczny URL.",
   "c197c95f5ed66584": "Tylko ten komputer może wywołać ten adres. Połącz T3 Connect, aby uzyskać publiczny URL.",
   "656bc2938fa43ab7": "Działa wszędzie tam, gdzie adres tego środowiska jest osiągalny, na przykład przez Tailscale lub własny proxy. Połącz T3 Connect, aby uzyskać publiczny URL.",
@@ -26959,6 +26992,7 @@
   "4f168b63675a02e1": "Agenci przestają go dostawać od T3 Code.",
   "5debd2174f396089": "Wybrane checkouty projektu używają różnych wartości",
   "2e07ac73a545eb58": "Wybrane środowiska używają różnych wartości",
+  "24407c882bf468a3": "Limit pamięci harnessa Antigravity (MB)",
   "3c65f5fcf5915911": "Mieszane",
   "373a91e6afc23b7b": [
     "Niektóre ustawienia są zarządzane przez ",

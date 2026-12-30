@@ -2209,6 +2209,246 @@ describe("MessagesTimeline thread find", () => {
     });
     expect(scroller.scrollTop).toBeGreaterThan(0);
   });
+  it("keeps the live end pinned instantaneously when history prepends during a working turn", async () => {
+    setup();
+    const props = { ...baseProps(), isWorking: true };
+    const runId = RunId.make("live-history-run");
+    const makePage = (prefix: string, count: number, targetRunId: RunId | null = null) =>
+      Array.from({ length: count }, (_, index) =>
+        message(
+          `${prefix} ${index}\n\n${"Paragraph content for history pagination. ".repeat(12)}`,
+          { role: index % 2 === 0 ? "user" : "assistant", runId: targetRunId },
+          `${prefix}-${index}`,
+        ),
+      );
+    let entries = makePage("tail", 6, runId);
+    const container = document.createElement("div");
+    container.style.cssText = "height: 600px; width: 800px; display: flex; flex-direction: column;";
+    const timeline = (
+      currentEntries: Entry[],
+      overrides: { readonly loading?: boolean; readonly liveFollowEnabled?: boolean } = {},
+    ) => (
+      <MessagesTimeline
+        {...props}
+        runningRunId={runId}
+        liveFollowEnabled={overrides.liveFollowEnabled ?? true}
+        timelineEntries={currentEntries}
+        historyControls={{
+          hasMoreHistory: true,
+          loading: overrides.loading ?? false,
+          error: null,
+          onLoadEarlier: () => {},
+        }}
+      />
+    );
+    await using screen = await render(timeline(entries), { container });
+    const viewport = props.listRef.current!.getScrollableNode()!;
+    const distanceFromEnd = () =>
+      viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+    await vi.waitFor(() => {
+      expect(viewport.scrollTop).toBeGreaterThan(200);
+      expect(distanceFromEnd()).toBeLessThanOrEqual(2);
+    });
+
+    using scrollTo = vi.spyOn(viewport, "scrollTo");
+    const smoothCalls = () =>
+      scrollTo.mock.calls.filter(
+        ([arg]: ReadonlyArray<unknown>) =>
+          typeof arg === "object" && arg !== null && "behavior" in arg && arg.behavior === "smooth",
+      );
+
+    // Start a smooth streaming follow, then prepend multiple history pages while pinned to the end.
+    entries = [...entries, ...makePage("live-1", 1, runId)];
+    await screen.rerender(timeline(entries));
+    await vi.waitFor(() => expect(smoothCalls().length).toBeGreaterThan(0));
+
+    scrollTo.mockClear();
+    const scrollTopBeforePrepends = viewport.scrollTop;
+    let minScrollTop = scrollTopBeforePrepends;
+    const trackScroll = () => {
+      minScrollTop = Math.min(minScrollTop, viewport.scrollTop);
+    };
+    viewport.addEventListener("scroll", trackScroll);
+    using _trackScroll = {
+      [Symbol.dispose]: () => viewport.removeEventListener("scroll", trackScroll),
+    };
+
+    for (const pageNum of [1, 2, 3]) {
+      const prevHeight = viewport.scrollHeight;
+      if (pageNum === 2) {
+        await screen.rerender(timeline(entries, { loading: true }));
+      }
+      entries = [...makePage(`page-${pageNum}`, 12), ...entries];
+      await screen.rerender(timeline(entries, { loading: false }));
+      await vi.waitFor(() => {
+        expect(viewport.scrollHeight).toBeGreaterThan(prevHeight + 200);
+        expect(distanceFromEnd()).toBeLessThanOrEqual(2);
+      });
+    }
+    expect(smoothCalls()).toEqual([]);
+    expect(minScrollTop).toBeGreaterThanOrEqual(scrollTopBeforePrepends - 2);
+
+    // Subsequent tail streaming still animates smoothly once history prepends settle.
+    entries = [...entries, ...makePage("live-2", 1, runId)];
+    await screen.rerender(timeline(entries));
+    await vi.waitFor(() => {
+      expect(smoothCalls().length).toBeGreaterThan(0);
+      expect(distanceFromEnd()).toBeLessThanOrEqual(2);
+    });
+
+    // When scrolled up away from the end, prepending history keeps the visible reading row anchored.
+    await screen.rerender(timeline(entries, { liveFollowEnabled: false }));
+    await act(() => {
+      viewport.scrollTop = 900;
+      viewport.dispatchEvent(new Event("scroll"));
+    });
+    const anchor = await vi.waitFor(() => {
+      const viewportTop = viewport.getBoundingClientRect().top;
+      const rows = [...viewport.querySelectorAll<HTMLElement>("[data-timeline-row-id]")];
+      const visible = rows.find((row) => row.getBoundingClientRect().top >= viewportTop);
+      expect(visible).toBeDefined();
+      return {
+        rowId: visible!.dataset.timelineRowId!,
+        top: visible!.getBoundingClientRect().top,
+      };
+    });
+    scrollTo.mockClear();
+    const prevHeight = viewport.scrollHeight;
+    entries = [...makePage("page-4", 12), ...entries];
+    await screen.rerender(timeline(entries, { liveFollowEnabled: false }));
+    await vi.waitFor(() => expect(viewport.scrollHeight).toBeGreaterThan(prevHeight + 200));
+    const anchoredRow = viewport.querySelector<HTMLElement>(
+      `[data-timeline-row-id="${anchor.rowId}"]`,
+    );
+    expect(anchoredRow).not.toBeNull();
+    expect(Math.abs(anchoredRow!.getBoundingClientRect().top - anchor.top)).toBeLessThanOrEqual(2);
+    expect(smoothCalls()).toEqual([]);
+  });
+  it("does not loop history loads on a short working thread or when the viewport grows at the end", async () => {
+    setup();
+    const routeThreadKey = `environment-local:thread-history-noloop-${Math.random().toString(36).slice(2)}`;
+    const runId = RunId.make("short-working-run");
+    const makePage = (prefix: string, count: number, repeat: number, targetRunId: RunId | null) =>
+      Array.from({ length: count }, (_, index) =>
+        message(
+          `${prefix} ${index}\n\n${"Paragraph content for short thread history. ".repeat(repeat)}`,
+          { role: index % 2 === 0 ? "user" : "assistant", runId: targetRunId },
+          `${prefix}-${index}`,
+        ),
+      );
+    let loadCount = 0;
+    let resolveLoad: (() => void) | null = null;
+
+    function Harness({ height }: { readonly height: number }) {
+      const [staticProps] = useState(baseProps);
+      const listRef = useRef<LegendListRef | null>(null);
+      const [entries, setEntries] = useState<Entry[]>(() => makePage("tail", 1, 2, runId));
+      const [loading, setLoading] = useState(false);
+      const [, setTimelineAnchor] = useState<{
+        readonly threadKey: string | null;
+        readonly messageId: MessageId | null;
+      }>({ threadKey: routeThreadKey, messageId: null });
+      const follow = useTimelineFollow({
+        legendListRef: listRef,
+        composerTimelineInset: 0,
+        routeThreadKey,
+        activeThreadKey: routeThreadKey,
+        isServerThread: false,
+        serverProjection: null,
+        threadStatus: "live",
+        activeActivityRun: null,
+        activeRunningTurnId: runId,
+        timelineEntries: entries,
+        timelineAnchorMessageId: null,
+        setTimelineAnchor,
+      });
+      return (
+        <div style={{ height, width: 800, display: "flex", flexDirection: "column" }}>
+          <MessagesTimeline
+            {...staticProps}
+            listRef={listRef}
+            routeThreadKey={routeThreadKey}
+            displayThreadKey={routeThreadKey}
+            isWorking
+            runningRunId={runId}
+            timelineEntries={entries}
+            liveFollowEnabled={follow.timelineLiveFollowEnabled}
+            onIsAtEndChange={follow.onIsAtEndChangeStable}
+            onViewportAttach={follow.attachTimelineViewport}
+            historyControls={{
+              hasMoreHistory: loadCount < 6,
+              loading,
+              error: null,
+              onLoadEarlier: () => {
+                loadCount += 1;
+                const pageNum = loadCount;
+                setLoading(true);
+                resolveLoad = () => {
+                  setEntries((prev) => [...makePage(`short-p${pageNum}`, 12, 12, null), ...prev]);
+                  setLoading(false);
+                };
+              },
+            }}
+          />
+        </div>
+      );
+    }
+
+    await using screen = await render(<Harness height={600} />);
+    const viewport = await vi.waitFor(() => {
+      const node = screen.container.querySelector<HTMLElement>(".messages-timeline-scroll");
+      expect(node).not.toBeNull();
+      expect(node!.clientHeight).toBe(600);
+      expect(
+        screen.container.querySelector('[data-timeline-row-id="entry-tail-0"]'),
+      ).not.toBeNull();
+      return node!;
+    });
+    const distanceFromEnd = () =>
+      viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+    using scrollTo = vi.spyOn(viewport, "scrollTo");
+    const smoothCalls = () =>
+      scrollTo.mock.calls.filter(
+        ([arg]: ReadonlyArray<unknown>) =>
+          typeof arg === "object" && arg !== null && "behavior" in arg && arg.behavior === "smooth",
+      );
+
+    await act(() => {
+      viewport.dispatchEvent(
+        new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }),
+      );
+    });
+    await vi.waitFor(() => {
+      expect(loadCount).toBe(1);
+      expect(resolveLoad).not.toBeNull();
+    });
+    await act(() => {
+      const finish = resolveLoad;
+      resolveLoad = null;
+      finish?.();
+    });
+    await vi.waitFor(() => {
+      expect(viewport.scrollTop).toBeGreaterThan(500);
+      expect(distanceFromEnd()).toBeLessThanOrEqual(2);
+    });
+    expect(loadCount).toBe(1);
+    expect(smoothCalls()).toEqual([]);
+
+    // Growing the viewport (for example, closing a terminal drawer) while pinned at the end
+    // must not trigger spurious upward history auto-loads or smooth-scroll animations.
+    await screen.rerender(<Harness height={350} />);
+    await vi.waitFor(() => {
+      expect(viewport.clientHeight).toBe(350);
+      expect(distanceFromEnd()).toBeLessThanOrEqual(2);
+    });
+    await screen.rerender(<Harness height={750} />);
+    await vi.waitFor(() => {
+      expect(viewport.clientHeight).toBe(750);
+      expect(distanceFromEnd()).toBeLessThanOrEqual(2);
+    });
+    expect(loadCount).toBe(1);
+    expect(smoothCalls()).toEqual([]);
+  });
   it("prefetches a detached history gap when scrolling down toward it", async () => {
     setup();
     const entries = Array.from({ length: 16 }, (_, index) =>

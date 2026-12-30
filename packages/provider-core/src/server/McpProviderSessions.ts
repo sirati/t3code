@@ -84,6 +84,8 @@ export class McpProviderSessions extends Context.Service<
   {
     readonly startupFailures: Effect.Effect<ReadonlyArray<StartupFailure>>;
     readonly startupFailureChanges: Stream.Stream<ReadonlyArray<StartupFailure>>;
+    readonly setAsyncInboxActive: (active: boolean) => Effect.Effect<void>;
+    readonly isAsyncInboxActive: Effect.Effect<boolean>;
     readonly reportStartup: (
       threadId: ThreadId,
       instanceId: ProviderInstanceId,
@@ -295,6 +297,7 @@ const make = Effect.gen(function* () {
   });
   const approvalRequestsShownBy = yield* Ref.make<ReadonlySet<ProviderInstanceId>>(new Set());
   const toolResultImagesRecoveredBy = yield* Ref.make<ReadonlySet<ProviderInstanceId>>(new Set());
+  const asyncInboxActive = yield* Ref.make(false);
   const withoutThread = <A>(kept: ReadonlyMap<ThreadId, A>, threadId: ThreadId) => {
     const next = new Map(kept);
     next.delete(threadId);
@@ -315,6 +318,10 @@ const make = Effect.gen(function* () {
   return McpProviderSessions.of({
     startupFailures: SubscriptionRef.get(failures),
     startupFailureChanges: SubscriptionRef.changes(failures),
+    setAsyncInboxActive: Effect.fn("McpProviderSessions.setAsyncInboxActive")(function (active) {
+      return Ref.set(asyncInboxActive, active);
+    }),
+    isAsyncInboxActive: Ref.get(asyncInboxActive),
     reportStartup: Effect.fn("McpProviderSessions.reportStartup")(
       function* (threadId, instanceId, name, status) {
         if (status === null && (yield* SubscriptionRef.get(failures)).length === 0) return;

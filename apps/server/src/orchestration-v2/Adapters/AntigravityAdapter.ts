@@ -378,7 +378,14 @@ export function makeAntigravityAcpAdapterFlavor(
                 errorMessage: "The Antigravity session belongs to another workspace.",
               });
             }
-            return yield* runtime.start();
+            return yield* runtime.start().pipe(
+              Effect.catchTags({
+                AcpProcessExitedError: (error) =>
+                  diagnoseAntigravityExit(error, profileMcpLogFile).pipe(
+                    Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+                  ),
+              }),
+            );
           },
           Effect.tap(
             (started) =>
@@ -389,6 +396,49 @@ export function makeAntigravityAcpAdapterFlavor(
               }) ?? Effect.void,
           ),
         ),
+        resumeSession: Effect.fn("AntigravityAdapter.resumeSession")(function* (
+          sessionId: Parameters<typeof runtime.resumeSession>[0],
+          activationOptions?: Parameters<typeof runtime.resumeSession>[1],
+        ) {
+          if (
+            profileDirectory !== undefined &&
+            (yield* antigravitySessionBelongsToOtherWorkspace({
+              profileDirectory,
+              sessionId,
+              cwd: input.cwd,
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+              Effect.provideService(Path.Path, options.path),
+            ))
+          ) {
+            return yield* new EffectAcpErrors.AcpRequestError({
+              code: -32602,
+              method: "session/resume",
+              errorMessage: "The Antigravity session belongs to another workspace.",
+            });
+          }
+          return yield* runtime.resumeSession(sessionId, activationOptions).pipe(
+            Effect.catchTags({
+              AcpProcessExitedError: (error) =>
+                diagnoseAntigravityExit(error, profileMcpLogFile).pipe(
+                  Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+                ),
+            }),
+          );
+        }),
+        loadSession: Effect.fn("AntigravityAdapter.loadSession")(function* (
+          sessionId: Parameters<typeof runtime.loadSession>[0],
+          activationOptions?: Parameters<typeof runtime.loadSession>[1],
+        ) {
+          return yield* runtime.loadSession(sessionId, activationOptions).pipe(
+            Effect.catchTags({
+              AcpProcessExitedError: (error) =>
+                diagnoseAntigravityExit(error, profileMcpLogFile).pipe(
+                  Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+                ),
+            }),
+          );
+        }),
       } satisfies typeof runtime;
     },
     Effect.provideService(SecureRandom.SecureRandom, options.random),

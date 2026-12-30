@@ -1576,7 +1576,11 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
         const emptyErr = yield* Effect.flip(
           h.runtime.resumeThread({ providerThread: h.providerThread }),
         );
-        assert.equal(emptyErr._tag, "ProviderAdapterResumeThreadError");
+        assert.instanceOf(emptyErr, ProviderAdapter.ProviderAdapterResumeThreadError);
+        assert.equal(
+          (emptyErr as ProviderAdapter.ProviderAdapterResumeThreadError).nativeSessionUnusable,
+          "missing",
+        );
         const saved = yield* h.runtime.resumeThread({
           providerThread: withNative("native-thread-saved"),
         });
@@ -1584,7 +1588,11 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
         const missing = yield* Effect.flip(
           h.runtime.resumeThread({ providerThread: withNative("native-thread-missing") }),
         );
-        assert.equal(missing._tag, "ProviderAdapterResumeThreadError");
+        assert.instanceOf(missing, ProviderAdapter.ProviderAdapterResumeThreadError);
+        assert.equal(
+          (missing as ProviderAdapter.ProviderAdapterResumeThreadError).nativeSessionUnusable,
+          "missing",
+        );
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 

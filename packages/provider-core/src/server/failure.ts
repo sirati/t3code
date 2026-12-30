@@ -3,7 +3,7 @@ import { graphemePrefix } from "@t3tools/shared/graphemes";
 import {
   GoogleAccountVerificationUrl,
   type NodeId,
-  type OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderFailureClass,
   type OrchestrationV2ProviderRetry,
   type OrchestrationV2TurnItem,
@@ -267,7 +267,7 @@ function processExitStatus(exited: object): string {
  * first, so a known reason is not hidden behind a wrapper's text.
  */
 export function knownProviderFailureMessage(cause: unknown): string | undefined {
-  return curatedCauseMessages(cause).known;
+  return structuredCauseFailure(cause)?.message ?? curatedCauseMessages(cause).known;
 }
 
 function stringField(value: unknown, key: "message" | "code"): string | undefined {
@@ -334,8 +334,102 @@ function boundedText(value: string, maxLength: number): string {
 }
 
 const decodeVerificationUrl = Schema.decodeUnknownOption(GoogleAccountVerificationUrl);
+const decodeStructuredFailure = Schema.decodeUnknownOption(OrchestrationV2ProviderFailure);
+
 export function proxyRecoveryIdFromText(text: string): string | undefined {
   return /\[cliproxy-recovery:([A-Za-z0-9_-]{16})\]/.exec(text)?.[1];
+}
+
+const USAGE_LIMIT_CODE_PATTERN =
+  /\b(?:QUOTA_EXHAUSTED|RESOURCE_EXHAUSTED|usageLimitExceeded|rateLimitExceeded|rate_limit_error|rate_limit_exceeded)\b/iu;
+const USAGE_LIMIT_TEXT_PATTERN =
+  /\b(?:usage limit|quota (?:exceeded|exhausted|reached)|rate limit(?:ed| exceeded)?|too many requests)\b|\b(?:HTTP|status|code)\s*[:(]?\s*429\b|\bError 429\b/iu;
+const USAGE_LIMIT_RESET_TIMESTAMP_PATTERN =
+  /\b(?:quotaResetTimeStamp|resets?_?at|resetAt)"?\s*[:=]\s*"?([^\s\]",}]+)/iu;
+const USAGE_LIMIT_RESET_DELAY_PATTERN =
+  /\b(?:quotaResetDelay|retryDelay)"?\s*[:=]\s*"?((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]",}])|\bResets in ((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?!\w|\.\d)/u;
+const DURATION_PART_PATTERN = /(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)/g;
+const DURATION_UNIT_MS: Record<string, number> = {
+  ns: 1e-6,
+  us: 1e-3,
+  µs: 1e-3,
+  μs: 1e-3,
+  ms: 1,
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+};
+
+function usageLimitResetAtFromText(
+  text: string,
+  now: DateTime.Utc | undefined,
+): string | undefined {
+  const timestamp = USAGE_LIMIT_RESET_TIMESTAMP_PATTERN.exec(text)?.[1];
+  if (timestamp !== undefined && Option.isSome(DateTime.make(timestamp))) {
+    return timestamp;
+  }
+  const delayMatch = USAGE_LIMIT_RESET_DELAY_PATTERN.exec(text);
+  const delay = delayMatch?.[1] ?? delayMatch?.[2];
+  if (delay === undefined || now === undefined) return undefined;
+  let delayMs = 0;
+  for (const [, amount, unit] of delay.matchAll(DURATION_PART_PATTERN)) {
+    delayMs += Number(amount) * (DURATION_UNIT_MS[unit!] ?? 0);
+  }
+  return delayMs > 0 ? DateTime.formatIso(DateTime.add(now, { milliseconds: delayMs })) : undefined;
+}
+
+/**
+ * Recognizes quota/rate-limit/cliproxy text carried inside an adapter startup or resume error
+ * so transient exhaustion surfaces as `usage_limit` without condemning the native session.
+ */
+export function classifyUsageLimitText(
+  text: string,
+  options?: {
+    readonly now?: DateTime.Utc | undefined;
+    readonly code?: string | null | undefined;
+    readonly message?: string | undefined;
+  },
+): OrchestrationV2ProviderFailure | undefined {
+  const proxyRecoveryId = proxyRecoveryIdFromText(text);
+  const codeMatch = USAGE_LIMIT_CODE_PATTERN.exec(text)?.[0];
+  if (
+    proxyRecoveryId === undefined &&
+    codeMatch === undefined &&
+    !USAGE_LIMIT_TEXT_PATTERN.test(text)
+  ) {
+    return undefined;
+  }
+  return makeProviderFailure({
+    class: "usage_limit",
+    message:
+      options?.message ??
+      "You have reached your usage limit for this provider. Retry once the limit resets.",
+    code: options?.code ?? codeMatch ?? "usage_limit",
+    retryable: true,
+    resetAt: usageLimitResetAtFromText(text, options?.now) ?? null,
+    proxyRecoveryId,
+  });
+}
+
+/** Walks a cause chain for a structured provider failure attached by an adapter. */
+export function structuredCauseFailure(cause: unknown): OrchestrationV2ProviderFailure | undefined {
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 16 && cause != null && !seen.has(cause); depth++) {
+    seen.add(cause);
+    if (Cause.isCause(cause)) {
+      cause = Cause.squash(cause);
+      continue;
+    }
+    if (typeof cause !== "object") break;
+    if ("failure" in cause && (cause as Record<string, unknown>).failure !== undefined) {
+      const decoded = Option.getOrUndefined(
+        decodeStructuredFailure((cause as Record<string, unknown>).failure),
+      );
+      if (decoded !== undefined) return decoded;
+    }
+    cause = (cause as Record<string, unknown>).cause;
+  }
+  return undefined;
 }
 
 export function makeProviderFailure(input: {
@@ -348,30 +442,42 @@ export function makeProviderFailure(input: {
   readonly verificationUrl?: unknown;
   readonly proxyRecoveryId?: string | undefined;
 }): OrchestrationV2ProviderFailure {
+  const structured = structuredCauseFailure(input.cause);
   const curated = curatedCauseMessages(input.cause);
   const requestTooLarge =
     input.message !== undefined &&
     (REQUEST_TOO_LARGE_STATUS.test(input.message) || REQUEST_TOO_LARGE_REASON.test(input.message));
   const rawMessage = requestTooLarge
     ? REQUEST_TOO_LARGE_MESSAGE
-    : (input.message ?? curated.known ?? curated.category ?? DEFAULT_PROVIDER_FAILURE_MESSAGE);
-  const proxyRecoveryId = input.proxyRecoveryId ?? proxyRecoveryIdFromText(rawMessage);
+    : (input.message ??
+      structured?.message ??
+      curated.known ??
+      curated.category ??
+      DEFAULT_PROVIDER_FAILURE_MESSAGE);
+  const proxyRecoveryId =
+    input.proxyRecoveryId ?? structured?.proxyRecoveryId ?? proxyRecoveryIdFromText(rawMessage);
   const message = boundedText(rawMessage, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH);
-  const rawCode = input.code ?? stringField(input.cause, "code") ?? null;
+  const rawCode = input.code ?? structured?.code ?? stringField(input.cause, "code") ?? null;
   const code =
     rawCode === null ? null : boundedText(rawCode, MAX_PROVIDER_FAILURE_CODE_LENGTH) || null;
-  const verificationUrl = Option.getOrUndefined(decodeVerificationUrl(input.verificationUrl));
+  const verificationUrl = Option.getOrUndefined(
+    decodeVerificationUrl(input.verificationUrl ?? structured?.verificationUrl),
+  );
+  const failureClass: OrchestrationV2ProviderFailureClass = proxyRecoveryId
+    ? "usage_limit"
+    : (structured?.class ?? input.class ?? "unknown");
+  const resetAt = input.resetAt !== undefined ? input.resetAt : structured?.resetAt;
 
   return {
-    class: proxyRecoveryId ? "usage_limit" : (input.class ?? "unknown"),
+    class: failureClass,
     message: message || DEFAULT_PROVIDER_FAILURE_MESSAGE,
     code,
-    retryable: requestTooLarge ? false : (input.retryable ?? null),
+    retryable: requestTooLarge ? false : (input.retryable ?? structured?.retryable ?? null),
     ...(proxyRecoveryId ? { proxyRecoveryId } : {}),
-    ...((input.class === "usage_limit" || proxyRecoveryId !== undefined) &&
-    input.resetAt != null &&
-    Number.isFinite(Date.parse(input.resetAt))
-      ? { resetAt: DateTime.formatIso(DateTime.makeUnsafe(input.resetAt)) }
+    ...((failureClass === "usage_limit" || proxyRecoveryId !== undefined) &&
+    resetAt != null &&
+    Number.isFinite(Date.parse(resetAt))
+      ? { resetAt: DateTime.formatIso(DateTime.makeUnsafe(resetAt)) }
       : {}),
     ...(verificationUrl === undefined ? {} : { verificationUrl }),
   };

@@ -4884,6 +4884,9 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
                       driver: OPENCODE_PROVIDER,
                       providerSessionId: input.providerSessionId,
                       providerThreadId: threadInput.providerThread.id,
+                      ...(isOpenCodeNotFound(cause)
+                        ? { nativeSessionUnusable: "missing" as const }
+                        : {}),
                       cause,
                     }),
                 ),

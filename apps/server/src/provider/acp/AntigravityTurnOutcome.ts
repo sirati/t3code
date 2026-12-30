@@ -5,6 +5,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 import {
+  classifyUsageLimitText,
   makeProviderFailure,
   proxyRecoveryIdFromText,
 } from "@t3tools/provider-core/server/failure";
@@ -296,6 +297,73 @@ function isInvalidMedia(text: string, httpStatus: string, message: string, statu
     if (response?.error.details.some(isInvalidMediaErrorInfo)) return true;
   }
   return false;
+}
+
+/**
+ * Classifies Antigravity API/proxy failure text from RPC errors (e.g. startup, resume, or prompt)
+ * so quota exhaustion, verification, and transport errors keep their structured class, resetAt,
+ * and proxyRecoveryId.
+ */
+export function classifyAntigravityApiFailureText(
+  text: string,
+  now?: DateTime.Utc,
+): OrchestrationV2ProviderFailure | undefined {
+  const proxyRecoveryId = proxyRecoveryIdFromText(text);
+  const apiError = API_ERROR.exec(text) ?? statusError(text);
+  if (QUOTA_EXHAUSTED.test(text)) {
+    return makeProviderFailure({
+      class: "usage_limit",
+      message: "You have reached your Antigravity quota for this period.",
+      code: apiError?.[3] ?? "QUOTA_EXHAUSTED",
+      retryable: true,
+      resetAt: resetAtFrom(text, now) ?? null,
+      proxyRecoveryId,
+    });
+  }
+  const verification = verificationErrorInfo(text);
+  if (verification !== undefined) {
+    return makeProviderFailure({
+      class: "permission_error",
+      message: "Verify your Google account, then retry this turn.",
+      code: "VALIDATION_REQUIRED",
+      retryable: false,
+      verificationUrl: verification.metadata?.validation_url,
+    });
+  }
+  if (apiError !== null) {
+    const [, httpStatus, message, status] = apiError;
+    const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
+    if (rateLimited || proxyRecoveryId !== undefined) {
+      return makeProviderFailure({
+        class: "usage_limit",
+        message: message!.trim(),
+        code: status ?? null,
+        retryable: true,
+        resetAt: resetAtFrom(text, now) ?? null,
+        proxyRecoveryId,
+      });
+    }
+    return undefined;
+  }
+  const usageLimit = classifyUsageLimitText(text, {
+    now,
+    message: "You have reached your Antigravity quota for this period.",
+  });
+  if (usageLimit !== undefined) {
+    return usageLimit;
+  }
+  const streamIdleTimeout = STREAM_IDLE_TIMEOUT.test(text);
+  if (streamIdleTimeout || NETWORK_ISSUE_BANNER.test(text) || TRANSPORT_ERROR_LINE.test(text)) {
+    return makeProviderFailure({
+      class: "transport_error",
+      message: streamIdleTimeout
+        ? "Antigravity timed out waiting for a response from the server. Retry this turn."
+        : "There was a network issue connecting to Antigravity. Retry this turn.",
+      code: streamIdleTimeout ? "STREAM_IDLE_TIMEOUT" : "NETWORK_ERROR",
+      retryable: true,
+    });
+  }
+  return undefined;
 }
 
 function turnFailure(

@@ -2271,15 +2271,22 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
             existingProviderThread: args.providerThread,
           }).pipe(
             commands.withPermits(1),
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterResumeThreadError({
-                  driver: MUSE_PROVIDER,
-                  providerSessionId: input.providerSessionId,
-                  providerThreadId: args.providerThread.id,
-                  cause,
-                }),
-            ),
+            Effect.mapError((cause) => {
+              const payload =
+                typeof cause === "object" && cause !== null && "payload" in cause
+                  ? (cause as { readonly payload?: unknown }).payload
+                  : undefined;
+              const missingSession =
+                payload instanceof MspError &&
+                (payload.kind === "sessionNotFound" || payload.kind === "notFound");
+              return new ProviderAdapter.ProviderAdapterResumeThreadError({
+                driver: MUSE_PROVIDER,
+                providerSessionId: input.providerSessionId,
+                providerThreadId: args.providerThread.id,
+                ...(missingSession ? { nativeSessionUnusable: "missing" as const } : {}),
+                cause,
+              });
+            }),
           ),
         startTurn: (args) =>
           start(args).pipe(

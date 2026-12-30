@@ -44,6 +44,7 @@ import { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2"
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PreviewAutomationError } from "@t3tools/contracts/previewAutomation";
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { SCHEDULED_REMINDER_TOOL_NAME_SET } from "@t3tools/contracts/scheduledReminderFork";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
@@ -57,6 +58,7 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as MilestoneEvents from "../milestones/MilestoneEvents.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ScheduledReminderForkService from "../scheduledTasks/ScheduledReminderForkService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
@@ -111,6 +113,8 @@ import * as AttachmentHandlers from "./toolkits/attachment/handlers.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
+import { ScheduledReminderToolkit } from "./toolkits/scheduledReminder/tools.ts";
+import * as ScheduledReminderHandlers from "./toolkits/scheduledReminder/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
@@ -423,6 +427,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       client: { ...client, senderThread: { ...client.senderThread, receiverLabel } },
     };
   });
+  const scheduledReminderFork = yield* Effect.serviceOption(
+    ScheduledReminderForkService.ScheduledReminderForkService,
+  );
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -563,6 +570,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
+    const reminderForkSession =
+      limited.thread === undefined || Option.isNone(scheduledReminderFork)
+        ? undefined
+        : yield* scheduledReminderFork.value.getForkSession(limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -576,6 +587,14 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       threadGroups,
       origin,
       ...(forge === undefined ? {} : { forge }),
+      ...(reminderForkSession === undefined
+        ? {}
+        : {
+            scheduledReminderFork: {
+              parentThreadId: reminderForkSession.parentThreadId,
+              taskId: reminderForkSession.taskId,
+            },
+          }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
@@ -1866,6 +1885,12 @@ export const layerPullRequestsToolkit = servedToolkitRegistration(
 
 const layerIssuesToolkit = servedToolkitRegistration(IssuesToolkit, IssuesHandlers.layer);
 
+/** Forked scheduled-reminder tools; registered outside `layerTools` so normal thread context budgets stay unchanged. */
+export const layerScheduledReminderToolkit = servedToolkitRegistration(
+  ScheduledReminderToolkit,
+  ScheduledReminderHandlers.layer,
+);
+
 const layerDeviceStandardToolkitRegistration = servedToolkitRegistration(
   DeviceStandardToolkit,
   DeviceHandlers.layerStandard,
@@ -2141,7 +2166,15 @@ const layerDeferredListing = McpServer.visibility(
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
+      const scopeValue = Option.getOrUndefined(scope);
+      const providerSessionId = scopeValue?.thread?.providerSessionId;
+      // Forked scheduled reminder threads must always see their reminder tools eagerly, even under deferred modes.
+      if (
+        scopeValue?.scheduledReminderFork !== undefined &&
+        SCHEDULED_REMINDER_TOOL_NAME_SET.has(target)
+      ) {
+        return true;
+      }
       if (
         providerSessionId !== undefined &&
         headers[MCP_DIRECT_TOOLS_HEADER]?.trim() === "1" &&
@@ -2228,7 +2261,10 @@ export const layerMilestoneEvents = Layer.effectDiscard(
 );
 
 export const layer = layerMcpTransport(
-  Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents).pipe(
-    Layer.provide(ToolFailures.layer),
-  ),
+  Layer.mergeAll(
+    layerTools,
+    layerScheduledReminderToolkit,
+    layerToolSearch,
+    layerMilestoneEvents,
+  ).pipe(Layer.provide(ToolFailures.layer)),
 );

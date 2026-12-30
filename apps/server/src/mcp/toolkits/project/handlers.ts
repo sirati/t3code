@@ -635,6 +635,18 @@ const launchesThread = McpToolAccess.startsThreads(
           )?.supportedRuntimeModes,
         });
       }
+      const spawnedBy =
+        input.delegatedFrom !== undefined || input.workflowRun !== undefined
+          ? undefined
+          : caller !== undefined
+            ? { threadId: caller.id, title: caller.title }
+            : scope.client?.senderThread !== undefined
+              ? {
+                  threadId: scope.client.senderThread.threadId,
+                  environmentId: scope.client.senderThread.environmentId,
+                  title: scope.client.senderThread.title,
+                }
+              : undefined;
       const result = yield* ThreadMessageIntake.launchThread({
         commandId,
         threadId,
@@ -667,9 +679,11 @@ const launchesThread = McpToolAccess.startsThreads(
             }),
         createdBy: "agent",
         creationSource: "mcp",
+        ...(caller === undefined ? {} : { callerThreadId: caller.id }),
         ...(linkOrigin === undefined ? {} : { linkOrigin }),
         // Kept only alongside linkOrigin: thread.create drops it otherwise.
         ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+        ...(spawnedBy === undefined ? {} : { spawnedBy }),
         // A link's word for it, like `delegatedFrom`: nothing else may name a run.
         ...(linkOrigin === undefined || input.workflowRun === undefined
           ? {}

@@ -1,6 +1,7 @@
 import {
   AuthSettingsWriteScope,
   DEFAULT_THREAD_VIEW_ID,
+  IsoDateTime,
   MailboxQueueDeferrals,
   SyncedSettingUpdatedAt,
   ThreadViews,
@@ -29,6 +30,7 @@ import {
   type ThreadViewsSyncLocalFallback,
 } from "@t3tools/client-runtime/state/thread-views-sync";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { updateWorkspaceProfileInSettings } from "@t3tools/client-runtime/state/workspace-profiles";
 import * as Effect from "effect/Effect";
 import { Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
@@ -43,6 +45,13 @@ import {
 import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { environmentSession, sessionHasScope } from "./session";
+import {
+  __resetWebWorkspacesOptimisticOverlayForTests,
+  isWebMultiWorkspaceMode,
+  isWebMultiWorkspaceModeAtom,
+  persistWorkspacesToConnectedEnvironments,
+  syncedWorkspacesStateAtom,
+} from "./workspaceProfiles";
 
 const LOCAL_THREAD_VIEWS_STORAGE_KEY = "t3code:thread-views-local:v1";
 
@@ -153,6 +162,7 @@ const webThreadViewsSync = createThreadViewsSyncRuntime({
       (result) => result._tag === "Success",
       () => false,
     ),
+  shouldSuspendConvergence: isWebMultiWorkspaceMode,
 });
 
 export function isWebEnvironmentConnectedForMailbox(environmentId: EnvironmentId): boolean {
@@ -164,6 +174,13 @@ export function isWebEnvironmentConnectedForMailbox(environmentId: EnvironmentId
 }
 
 export const effectiveThreadViewsStateAtom = Atom.make((get) => {
+  if (get(isWebMultiWorkspaceModeAtom)) {
+    const synced = get(syncedWorkspacesStateAtom);
+    return {
+      threadViews: synced.activeWorkspace.threadViews,
+      mailboxQueueDeferrals: synced.activeWorkspace.mailboxQueueDeferrals,
+    };
+  }
   const converged = get(webThreadViewsSync.convergedStateAtom);
   return {
     threadViews: converged.threadViews,
@@ -215,12 +232,66 @@ export function persistThreadViewsPatch(
   },
   options?: { readonly subjectEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined },
 ): boolean {
+  if (isWebMultiWorkspaceMode()) {
+    const synced = appAtomRegistry.get(syncedWorkspacesStateAtom);
+    const nowIso = IsoDateTime.make(new Date().toISOString());
+    const updated = updateWorkspaceProfileInSettings(
+      {
+        workspaces: synced.workspaces,
+        defaultWorkspaceId: synced.defaultWorkspaceId,
+        workspacesUpdatedAt: synced.workspacesUpdatedAt,
+        threadViews: synced.activeWorkspace.threadViews,
+        mailboxQueueDeferrals: synced.activeWorkspace.mailboxQueueDeferrals,
+      },
+      synced.activeWorkspace.id,
+      {
+        ...(patch.threadViews !== undefined
+          ? { threadViews: normalizeThreadViews(patch.threadViews) }
+          : {}),
+        ...(patch.mailboxQueueDeferrals !== undefined
+          ? { mailboxQueueDeferrals: normalizeMailboxQueueDeferrals(patch.mailboxQueueDeferrals) }
+          : {}),
+        updatedAt: nowIso,
+      },
+    );
+    const targets = persistWorkspacesToConnectedEnvironments(updated.workspaces, nowIso, options);
+    if (targets.length > 0) {
+      return true;
+    }
+    if (appAtomRegistry.get(environmentServerConfigsAtom).size === 0) {
+      writeLocalThreadViewsFallback({
+        threadViews:
+          patch.threadViews !== undefined
+            ? normalizeThreadViews(patch.threadViews)
+            : localFallbackSnapshot.threadViews,
+        threadViewsUpdatedAt:
+          patch.threadViews !== undefined ? nowIso : localFallbackSnapshot.threadViewsUpdatedAt,
+        mailboxQueueDeferrals:
+          patch.mailboxQueueDeferrals !== undefined
+            ? normalizeMailboxQueueDeferrals(patch.mailboxQueueDeferrals)
+            : localFallbackSnapshot.mailboxQueueDeferrals,
+        mailboxQueueDeferralsUpdatedAt:
+          patch.mailboxQueueDeferrals !== undefined
+            ? nowIso
+            : localFallbackSnapshot.mailboxQueueDeferralsUpdatedAt,
+      });
+      return true;
+    }
+    return false;
+  }
   return webThreadViewsSync.persistPatch(patch, options);
 }
 
 /** Keeps thread views and mailbox deferrals converged across all connected writable environments. */
 export function startThreadViewsSync(): () => void {
-  return webThreadViewsSync.start();
+  const stop = webThreadViewsSync.start();
+  const unsubMultiWorkspace = appAtomRegistry.subscribe(isWebMultiWorkspaceModeAtom, () => {
+    webThreadViewsSync.syncAcrossEnvironments();
+  });
+  return () => {
+    unsubMultiWorkspace();
+    stop();
+  };
 }
 
 export function setThreadPinnedInViewImperative(
@@ -272,6 +343,7 @@ export function clearMailboxDeferralImperative(threadKey: string): boolean {
 export function __resetLocalThreadViewsFallbackForTests(): void {
   localFallbackSnapshot = EMPTY_THREAD_VIEWS_LOCAL_FALLBACK;
   webThreadViewsSync.reset();
+  __resetWebWorkspacesOptimisticOverlayForTests();
   emitFallbackChange();
   if (typeof window !== "undefined") {
     try {

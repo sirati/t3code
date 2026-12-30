@@ -8,8 +8,12 @@ import {
   type ThreadViewGroupChange,
 } from "@t3tools/client-runtime/state/thread-list";
 import { subjectEnvironmentIdsFromThreadKeys } from "@t3tools/client-runtime/state/optimistic-synced-settings";
+import { updateWorkspaceProfileInSettings } from "@t3tools/client-runtime/state/workspace-profiles";
 import {
   DEFAULT_THREAD_VIEW_ID,
+  IsoDateTime,
+  normalizeMailboxQueueDeferrals,
+  normalizeThreadViews,
   type EnvironmentId,
   type MailboxQueueDeferral,
   type ScopedThreadRef,
@@ -35,6 +39,12 @@ import { mobilePreferencesAtom, saveMobilePreferences } from "./preferences";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { createDefaultMobileThreadViewsSyncRuntime } from "./threadViewsSync";
 import { useAtomCommand } from "./use-atom-command";
+import {
+  isMobileMultiWorkspaceMode,
+  isMobileMultiWorkspaceModeAtom,
+  persistMobileWorkspacesToConnectedEnvironments,
+  syncedMobileWorkspacesStateAtom,
+} from "./workspaceProfiles";
 
 interface ThreadViewSwitcherState {
   readonly mode: "closed" | "popup" | "editor";
@@ -141,9 +151,17 @@ export function planMobileMailboxAdvance(
 const threadViewsSync = createDefaultMobileThreadViewsSyncRuntime({
   serverConfigsAtom: environmentServerConfigsAtom,
   updateSettings: serverEnvironment.updateSettings,
+  shouldSuspendConvergence: isMobileMultiWorkspaceMode,
 });
 
 export const effectiveMobileThreadViewsAtom = Atom.make((get) => {
+  if (get(isMobileMultiWorkspaceModeAtom)) {
+    const synced = get(syncedMobileWorkspacesStateAtom);
+    return {
+      threadViews: synced.activeWorkspace.threadViews,
+      mailboxQueueDeferrals: synced.activeWorkspace.mailboxQueueDeferrals,
+    };
+  }
   const converged = get(threadViewsSync.convergedStateAtom);
   return {
     threadViews: converged.threadViews,
@@ -152,7 +170,14 @@ export const effectiveMobileThreadViewsAtom = Atom.make((get) => {
 }).pipe(Atom.withLabel("mobile:thread-views:effective"));
 
 export function installMobileThreadViewsSync(): () => void {
-  return threadViewsSync.install();
+  const stop = threadViewsSync.install();
+  const unsubMultiWorkspace = appAtomRegistry.subscribe(isMobileMultiWorkspaceModeAtom, () => {
+    threadViewsSync.syncAcrossEnvironments();
+  });
+  return () => {
+    unsubMultiWorkspace();
+    stop();
+  };
 }
 
 function readPersistedMobileThreadViewsState() {
@@ -174,6 +199,38 @@ function persistMobileThreadViewsPatch(
   },
   options?: { readonly subjectEnvironmentIds?: ReadonlyArray<EnvironmentId> | undefined },
 ): boolean {
+  if (isMobileMultiWorkspaceMode()) {
+    const synced = appAtomRegistry.get(syncedMobileWorkspacesStateAtom);
+    const nowIso = IsoDateTime.make(new Date().toISOString());
+    const updated = updateWorkspaceProfileInSettings(
+      {
+        workspaces: synced.workspaces,
+        defaultWorkspaceId: synced.defaultWorkspaceId,
+        workspacesUpdatedAt: synced.workspacesUpdatedAt,
+        threadViews: synced.activeWorkspace.threadViews,
+        mailboxQueueDeferrals: synced.activeWorkspace.mailboxQueueDeferrals,
+      },
+      synced.activeWorkspace.id,
+      {
+        ...(patch.threadViews !== undefined
+          ? { threadViews: normalizeThreadViews(patch.threadViews) }
+          : {}),
+        ...(patch.mailboxQueueDeferrals !== undefined
+          ? { mailboxQueueDeferrals: normalizeMailboxQueueDeferrals(patch.mailboxQueueDeferrals) }
+          : {}),
+        updatedAt: nowIso,
+      },
+    );
+    const targets = persistMobileWorkspacesToConnectedEnvironments(
+      updated.workspaces,
+      nowIso,
+      options,
+    );
+    if (targets.length > 0) {
+      return true;
+    }
+    return appAtomRegistry.get(environmentServerConfigsAtom).size === 0;
+  }
   return threadViewsSync.persistPatch(patch, options);
 }
 

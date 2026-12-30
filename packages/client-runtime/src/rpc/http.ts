@@ -5,6 +5,7 @@ import {
   CLIENT_CAPABILITIES_QUERY_PARAM,
   EnvironmentHttpApi,
   EnvironmentHttpCommonError,
+  WORKSPACE_PROFILES_CAPABILITY,
   type EnvironmentAuthInvalidError,
   type EnvironmentConnectApprovalPendingError,
   type EnvironmentInternalError,
@@ -115,9 +116,21 @@ const remoteApiBaseUrl = (httpBaseUrl: string): string => {
 // outside the CORS allowlist fails the preflight to other servers.
 const isOrchestrationRequest = (url: string) => url.includes("/api/orchestration/");
 
-const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [CLICKABLE_AGENT_SENDER_CAPABILITY] as const;
+const HTTP_ORCHESTRATION_CLIENT_CAPABILITIES = [
+  WORKSPACE_PROFILES_CAPABILITY,
+  CLICKABLE_AGENT_SENDER_CAPABILITY,
+] as const;
 
-const declareOrchestrationClientCapabilities = HttpClient.mapRequest((request) => {
+/** The URL an orchestration request sends, for signing; other URLs are returned as is. */
+export const withProxyLimitRecoveryCapability = (url: string): string => {
+  if (!isOrchestrationRequest(url)) return url;
+  const suffix = HTTP_ORCHESTRATION_CLIENT_CAPABILITIES.map(
+    (capability) => `${CLIENT_CAPABILITIES_QUERY_PARAM}=${capability}`,
+  ).join("&");
+  return `${url}${url.includes("?") ? "&" : "?"}${suffix}`;
+};
+
+const declareProxyLimitRecovery = HttpClient.mapRequest((request) => {
   if (!isOrchestrationRequest(request.url)) return request;
   let next = request;
   for (const capability of HTTP_ORCHESTRATION_CLIENT_CAPABILITIES) {
@@ -129,7 +142,7 @@ const declareOrchestrationClientCapabilities = HttpClient.mapRequest((request) =
 export const makeEnvironmentHttpApiClient = (httpBaseUrl: string) =>
   HttpApiClient.make(EnvironmentHttpApi, {
     baseUrl: remoteApiBaseUrl(httpBaseUrl),
-    transformClient: declareOrchestrationClientCapabilities,
+    transformClient: declareProxyLimitRecovery,
   });
 
 type EnvironmentHttpApiGroup = keyof typeof EnvironmentHttpApi.groups;
@@ -140,7 +153,7 @@ const buildGroupClient = <Group extends EnvironmentHttpApiGroup>(
   baseUrl: string,
 ) =>
   HttpApiClient.group(EnvironmentHttpApi, {
-    httpClient: declareOrchestrationClientCapabilities(httpClient),
+    httpClient: declareProxyLimitRecovery(httpClient),
     group,
     baseUrl,
   });

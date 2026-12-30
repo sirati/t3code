@@ -397,4 +397,71 @@ describe("buildQuickThreadSearchGroups", () => {
     expect(emptyById.get(ThreadId.make("recent-settled-updated"))).toBe(false);
     expect(emptyById.get(ThreadId.make("old-active"))).toBe(false);
   });
+
+  it("ranks active workspace threads ahead of other workspaces' archived threads and decorates them with 'Sent from <Name>' without the word 'workspace'", () => {
+    const now = Date.parse("2026-03-20T12:00:00.000Z");
+    const ownActive = makeThread({
+      id: ThreadId.make("own-active"),
+      title: "Billing incident follow-up",
+      updatedAt: "2026-03-19T12:00:00.000Z",
+    });
+    const ownSettled = makeThread({
+      id: ThreadId.make("own-settled"),
+      title: "Billing incident retrospective",
+      settledOverride: "settled",
+      updatedAt: "2026-03-01T12:00:00.000Z",
+    });
+    const otherWorkspaceThread = makeThread({
+      id: ThreadId.make("other-ws"),
+      title: "Billing incident",
+      updatedAt: "2026-03-20T11:59:00.000Z",
+    });
+    const items = makeItems([otherWorkspaceThread, ownSettled, ownActive]);
+    const otherKey = `${LOCAL_ENVIRONMENT_ID}:other-ws`;
+
+    // Empty query excludes other workspaces' threads from recent threads.
+    const empty = buildQuickThreadSearchGroups({
+      threadItems: items,
+      threadMessageItems: [],
+      viewContext: {
+        projectKeys: null,
+        hiddenThreadKeys: new Set(),
+        otherWorkspaceThreadKeys: new Set([otherKey]),
+        archivedThreadKeys: new Set([otherKey]),
+        sentFromLabelByThreadKey: new Map([[otherKey, "Sent from Work"]]),
+      },
+      query: "",
+      now,
+    });
+    expect(empty.groups[0]?.items.map((item) => item.threadRef?.threadId)).toEqual([
+      "own-active",
+      "own-settled",
+    ]);
+
+    // Non-empty query ranks active workspace's threads strictly ahead of other workspaces' threads,
+    // even when the other workspace's thread has a tighter title match and newer timestamp.
+    const search = buildQuickThreadSearchGroups({
+      threadItems: items,
+      threadMessageItems: [],
+      viewContext: {
+        projectKeys: null,
+        hiddenThreadKeys: new Set(),
+        otherWorkspaceThreadKeys: new Set([otherKey]),
+        archivedThreadKeys: new Set([otherKey]),
+        sentFromLabelByThreadKey: new Map([[otherKey, "Sent from Work"]]),
+      },
+      query: "Billing incident",
+      now,
+    });
+    const ranked = search.groups[0]?.items ?? [];
+    expect(ranked.map((item) => item.threadRef?.threadId)).toEqual([
+      "own-active",
+      "own-settled",
+      "other-ws",
+    ]);
+    expect(ranked[1]?.staleSettled).toBe(true);
+    expect(ranked[2]?.otherWorkspace).toBe(true);
+    expect(ranked[2]?.sentFromLabel).toBe("Sent from Work");
+    expect(ranked[2]?.sentFromLabel?.toLowerCase()).not.toContain("workspace");
+  });
 });

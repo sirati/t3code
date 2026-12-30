@@ -23,6 +23,7 @@ import {
 import { canSnooze, effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import {
   AuthOrchestrationOperateScope,
+  T3WorkspaceProfileId,
   type ScopedThreadRef,
   type ThreadId,
   type ContextMenuSource,
@@ -61,6 +62,16 @@ import {
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { readLocalApi } from "../localApi";
 import { readActiveThreadView, setThreadPinnedInViewImperative } from "../state/threadViews";
+import {
+  isSubthreadWithoutWorkspaceAffinity,
+  resolveExplicitSendSourceWorkspaceId,
+} from "@t3tools/client-runtime/state/workspace-profiles";
+import {
+  readActiveWorkspaceForEnvironment,
+  readShouldLabelArchiveEverywhere,
+  readThreadWorkspaceMenuEntries,
+  setThreadWorkspaceVisibilityImperative,
+} from "../state/workspaceProfiles";
 import { settleAndAdvance, snoozeAndAdvance } from "../settleAndAdvance";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import {
@@ -159,6 +170,13 @@ export function useThreadActionMenu(input: {
     const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId, m);
     const effectiveGroup = resolveThreadGroupInView(activeView, threadKey, thread.group);
     const groups = joinableGroups([thread]);
+    const isSubthread = isSubthreadWithoutWorkspaceAffinity(thread);
+    const workspaces = isSubthread
+      ? []
+      : readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt);
+    const archiveEverywhere = isSubthread
+      ? false
+      : readShouldLabelArchiveEverywhere(threadRef, thread.archivedAt, thread.settledOverride);
     // The menu item the user reads decides the action, also when the pop-out closes meanwhile.
     const wasPoppedOut = isThreadPoppedOut(threadRef);
     const items = buildThreadActionMenuItems(
@@ -171,6 +189,8 @@ export function useThreadActionMenu(input: {
         isPoppedOut: wasPoppedOut,
         canRename: onStartRename !== undefined,
         ...(groups ? { grouped: effectiveGroup !== null, groups } : {}),
+        ...(workspaces.length > 1 ? { workspaces } : {}),
+        archiveEverywhere,
         branch: thread.branch ?? null,
         isPinned: isThreadPinnedInView(activeView, threadKey, thread.pinnedAt),
         isSettled: supports.settlement && thread.settledOverride === "settled",
@@ -229,6 +249,34 @@ export function useThreadActionMenu(input: {
         // Read again: a group can be renamed or removed while the menu is open.
         const group = joinableGroups([thread])?.find((g) => g.id === action.slice("group:".length));
         if (group) void setThreadGroups([{ thread, group }]);
+        return;
+      }
+      if (action.startsWith("workspace:")) {
+        if (isSubthread) return;
+        const workspaceId = T3WorkspaceProfileId.make(action.slice("workspace:".length));
+        const currentEntry = readThreadWorkspaceMenuEntries(threadRef, thread.archivedAt).find(
+          (entry) => entry.id === workspaceId,
+        );
+        if (!currentEntry) return;
+        const nextVisible = !currentEntry.visible;
+        const sentFromWorkspaceId = resolveExplicitSendSourceWorkspaceId({
+          activeWorkspaceId: readActiveWorkspaceForEnvironment(threadRef.environmentId).id,
+          targetWorkspaceId: workspaceId,
+          visible: nextVisible,
+        });
+        const result = await setThreadWorkspaceVisibilityImperative(
+          threadRef,
+          workspaceId,
+          nextVisible,
+          ...(sentFromWorkspaceId !== null ? [{ sentFromWorkspaceId }] : []),
+        );
+        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+          failureToast(
+            m(msg("Failed to update workspace visibility")),
+            squashAtomCommandFailure(result),
+            m,
+          );
+        }
         return;
       }
       const reportFailure = async (

@@ -304,6 +304,366 @@ describe("runMigrations", () => {
         }
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
+
+  it.effect(
+    "prunes subthread and orphan thread_workspace_state rows in migration 180 while keeping listed threads",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 179 });
+
+        const insertThread = (threadId: string, payloadJson: string) => sql`
+          INSERT INTO orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+            active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json
+          )
+          VALUES (
+            ${threadId}, 'proj-1', ${threadId}, 'codex', 'full-access', 'default',
+            NULL, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', NULL, NULL, ${payloadJson}
+          )
+        `;
+
+        const insertState = (threadId: string, workspaceId: string) => sql`
+          INSERT INTO thread_workspace_state (
+            thread_id, workspace_id, seen_at, last_sent_at, sent_from_workspace_id,
+            settled_at, archived_at, pinned_at, group_json
+          )
+          VALUES (
+            ${threadId}, ${workspaceId}, '2026-12-01T00:00:00.000Z', NULL, NULL,
+            NULL, NULL, NULL, NULL
+          )
+        `;
+
+        yield* insertThread(
+          "t-top",
+          JSON.stringify({
+            lineage: { rootThreadId: "t-top", parentThreadId: null, relationshipToParent: null },
+            delegatedFrom: null,
+          }),
+        );
+        yield* insertThread(
+          "t-fork",
+          JSON.stringify({
+            lineage: {
+              rootThreadId: "t-top",
+              parentThreadId: "t-top",
+              relationshipToParent: "fork",
+            },
+          }),
+        );
+        yield* insertThread("t-malformed", "not valid json");
+        yield* insertThread(
+          "t-subagent",
+          JSON.stringify({
+            lineage: {
+              rootThreadId: "t-top",
+              parentThreadId: "t-top",
+              relationshipToParent: "subagent",
+            },
+          }),
+        );
+        yield* insertThread(
+          "t-sidechat",
+          JSON.stringify({
+            lineage: {
+              rootThreadId: "t-top",
+              parentThreadId: "t-top",
+              relationshipToParent: "fork",
+              sideChat: true,
+            },
+          }),
+        );
+        yield* insertThread(
+          "t-workflow-step",
+          JSON.stringify({
+            lineage: {
+              rootThreadId: "t-top",
+              parentThreadId: "t-top",
+              relationshipToParent: null,
+              workflowStep: true,
+            },
+          }),
+        );
+        yield* insertThread(
+          "t-delegated",
+          JSON.stringify({
+            lineage: {
+              rootThreadId: "t-delegated",
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+            delegatedFrom: { environmentId: "env-remote", threadId: "t-remote-parent" },
+          }),
+        );
+
+        for (const ws of ["default", "default-2", "jolly"]) {
+          yield* insertState("t-top", ws);
+        }
+        yield* insertState("t-fork", "default");
+        yield* insertState("t-fork", "jolly");
+        yield* insertState("t-malformed", "default");
+        for (const prunedId of [
+          "t-subagent",
+          "t-sidechat",
+          "t-workflow-step",
+          "t-delegated",
+          "t-orphan-missing",
+        ]) {
+          yield* insertState(prunedId, "default");
+          yield* insertState(prunedId, "jolly");
+        }
+
+        yield* runMigrations();
+
+        const readRemaining = () =>
+          sql<{ readonly thread_id: string; readonly workspace_id: string }>`
+            SELECT thread_id, workspace_id
+            FROM thread_workspace_state
+            ORDER BY thread_id, workspace_id
+          `;
+
+        const expected = [
+          { thread_id: "t-fork", workspace_id: "default" },
+          { thread_id: "t-fork", workspace_id: "jolly" },
+          { thread_id: "t-malformed", workspace_id: "default" },
+          { thread_id: "t-top", workspace_id: "default" },
+          { thread_id: "t-top", workspace_id: "default-2" },
+          { thread_id: "t-top", workspace_id: "jolly" },
+        ];
+        assert.deepStrictEqual(yield* readRemaining(), expected);
+
+        // Re-running the migration SQL directly must be completely idempotent.
+        const migration180 = (yield* Effect.promise(
+          () => import("./Migrations/180_PruneSubthreadWorkspaceStates.ts"),
+        )).default;
+        yield* migration180;
+        assert.deepStrictEqual(yield* readRemaining(), expected);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "reconciles desynced thread_workspace_state rows against global threads in migration 182 while preserving partial settle",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 181 });
+
+        const insertThread = (input: {
+          readonly threadId: string;
+          readonly archivedAt?: string | null;
+          readonly deletedAt?: string | null;
+          readonly updatedAt?: string;
+          readonly payload: Record<string, unknown>;
+        }) => sql`
+          INSERT INTO orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+            created_at, updated_at, archived_at, deleted_at, payload_json
+          ) VALUES (
+            ${input.threadId}, 'proj-1', ${input.threadId}, 'codex', 'full-access', 'default',
+            '2026-12-01T00:00:00.000Z', ${input.updatedAt ?? "2026-12-02T00:00:00.000Z"},
+            ${input.archivedAt ?? null}, ${input.deletedAt ?? null},
+            ${JSON.stringify(input.payload)}
+          )
+        `;
+
+        const insertState = (input: {
+          readonly threadId: string;
+          readonly workspaceId: string;
+          readonly settledAt?: string | null;
+          readonly archivedAt?: string | null;
+          readonly pinnedAt?: string | null;
+          readonly sentFrom?: string | null;
+        }) => sql`
+          INSERT INTO thread_workspace_state (
+            thread_id, workspace_id, seen_at, last_sent_at, sent_from_workspace_id,
+            settled_at, archived_at, pinned_at, group_json
+          ) VALUES (
+            ${input.threadId}, ${input.workspaceId}, '2026-12-01T00:00:00.000Z',
+            '2026-12-01T00:00:00.000Z', ${input.sentFrom ?? null},
+            ${input.settledAt ?? null}, ${input.archivedAt ?? null}, ${input.pinnedAt ?? null}, NULL
+          )
+        `;
+
+        // 1. Deleted thread still having workspace rows -> deleted.
+        yield* insertThread({
+          threadId: "t-deleted",
+          deletedAt: "2026-12-03T00:00:00.000Z",
+          payload: { id: "t-deleted", deletedAt: "2026-12-03T00:00:00.000Z" },
+        });
+        yield* insertState({ threadId: "t-deleted", workspaceId: "default" });
+
+        // 2. Globally archived thread with unarchived workspace row -> archived, pin & sent_from cleared.
+        yield* insertThread({
+          threadId: "t-archived",
+          archivedAt: "2026-12-04T00:00:00.000Z",
+          payload: { id: "t-archived", archivedAt: "2026-12-04T00:00:00.000Z" },
+        });
+        yield* insertState({
+          threadId: "t-archived",
+          workspaceId: "default",
+          pinnedAt: "2026-12-02T00:00:00.000Z",
+          sentFrom: "work",
+        });
+
+        // 2b. Globally unarchived thread where EVERY workspace row is archived -> both unarchived.
+        yield* insertThread({
+          threadId: "t-desynced-unarchived",
+          archivedAt: null,
+          payload: { id: "t-desynced-unarchived", archivedAt: null, settledOverride: null },
+        });
+        yield* insertState({
+          threadId: "t-desynced-unarchived",
+          workspaceId: "default",
+          archivedAt: "2026-12-04T00:00:00.000Z",
+          sentFrom: "work",
+        });
+        yield* insertState({
+          threadId: "t-desynced-unarchived",
+          workspaceId: "work",
+          archivedAt: "2026-12-04T01:00:00.000Z",
+        });
+
+        // 2c. Legitimate partial per-workspace archive (default unarchived, work archived) -> preserved.
+        yield* insertThread({
+          threadId: "t-partial-archive",
+          archivedAt: null,
+          payload: { id: "t-partial-archive", archivedAt: null, settledOverride: null },
+        });
+        yield* insertState({
+          threadId: "t-partial-archive",
+          workspaceId: "default",
+          archivedAt: null,
+        });
+        yield* insertState({
+          threadId: "t-partial-archive",
+          workspaceId: "work",
+          archivedAt: "2026-12-04T01:00:00.000Z",
+        });
+
+        // 3. Globally settled thread with unsettled workspace rows -> settledAt propagated, pin & sent_from cleared.
+        yield* insertThread({
+          threadId: "t-global-settled",
+          payload: {
+            id: "t-global-settled",
+            settledOverride: "settled",
+            settledAt: "2026-12-05T00:00:00.000Z",
+          },
+        });
+        yield* insertState({
+          threadId: "t-global-settled",
+          workspaceId: "default",
+          pinnedAt: "2026-12-02T00:00:00.000Z",
+          sentFrom: "work",
+        });
+        yield* insertState({
+          threadId: "t-global-settled",
+          workspaceId: "work",
+          settledAt: "2026-12-04T12:00:00.000Z",
+        });
+
+        // 4a. Globally unsettled thread where EVERY non-archived workspace row is settled -> both unsettled!
+        yield* insertThread({
+          threadId: "t-desynced-unsettled",
+          payload: { id: "t-desynced-unsettled", settledOverride: null, settledAt: null },
+        });
+        yield* insertState({
+          threadId: "t-desynced-unsettled",
+          workspaceId: "default",
+          settledAt: "2026-12-04T00:00:00.000Z",
+        });
+        yield* insertState({
+          threadId: "t-desynced-unsettled",
+          workspaceId: "work",
+          settledAt: "2026-12-04T01:00:00.000Z",
+        });
+
+        // 4b. Legitimate partial per-workspace settle (W1 settled, W2 unsettled, global null) -> MUST be preserved!
+        yield* insertThread({
+          threadId: "t-partial-settle",
+          payload: { id: "t-partial-settle", settledOverride: null, settledAt: null },
+        });
+        yield* insertState({
+          threadId: "t-partial-settle",
+          workspaceId: "default",
+          settledAt: "2026-12-04T00:00:00.000Z",
+        });
+        yield* insertState({
+          threadId: "t-partial-settle",
+          workspaceId: "work",
+          settledAt: null,
+        });
+
+        yield* runMigrations();
+
+        const verify = Effect.gen(function* () {
+          const rows = yield* sql<{
+            readonly thread_id: string;
+            readonly workspace_id: string;
+            readonly settled_at: string | null;
+            readonly archived_at: string | null;
+            readonly pinned_at: string | null;
+            readonly sent_from_workspace_id: string | null;
+          }>`
+            SELECT thread_id, workspace_id, settled_at, archived_at, pinned_at, sent_from_workspace_id
+            FROM thread_workspace_state
+            ORDER BY thread_id, workspace_id
+          `;
+          const byKey = new Map(rows.map((r) => [`${r.thread_id}:${r.workspace_id}`, r]));
+
+          assert.isUndefined(byKey.get("t-deleted:default"));
+
+          assert.deepStrictEqual(byKey.get("t-archived:default"), {
+            thread_id: "t-archived",
+            workspace_id: "default",
+            settled_at: null,
+            archived_at: "2026-12-04T00:00:00.000Z",
+            pinned_at: null,
+            sent_from_workspace_id: null,
+          });
+
+          assert.isNull(byKey.get("t-desynced-unarchived:default")?.archived_at);
+          assert.isNull(byKey.get("t-desynced-unarchived:default")?.sent_from_workspace_id);
+          assert.isNull(byKey.get("t-desynced-unarchived:work")?.archived_at);
+
+          assert.isNull(byKey.get("t-partial-archive:default")?.archived_at);
+          assert.strictEqual(
+            byKey.get("t-partial-archive:work")?.archived_at,
+            "2026-12-04T01:00:00.000Z",
+          );
+
+          assert.deepStrictEqual(byKey.get("t-global-settled:default"), {
+            thread_id: "t-global-settled",
+            workspace_id: "default",
+            settled_at: "2026-12-05T00:00:00.000Z",
+            archived_at: null,
+            pinned_at: null,
+            sent_from_workspace_id: null,
+          });
+          assert.strictEqual(
+            byKey.get("t-global-settled:work")?.settled_at,
+            "2026-12-04T12:00:00.000Z",
+          );
+
+          assert.isNull(byKey.get("t-desynced-unsettled:default")?.settled_at);
+          assert.isNull(byKey.get("t-desynced-unsettled:work")?.settled_at);
+
+          assert.strictEqual(
+            byKey.get("t-partial-settle:default")?.settled_at,
+            "2026-12-04T00:00:00.000Z",
+          );
+          assert.isNull(byKey.get("t-partial-settle:work")?.settled_at);
+        });
+
+        yield* verify;
+
+        // Re-running migration 182 directly must be idempotent.
+        const migration182 = (yield* Effect.promise(
+          () => import("./Migrations/182_ReconcileWorkspaceStateWithGlobalThreads.ts"),
+        )).default;
+        yield* migration182;
+        yield* verify;
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });
 
 // The npm launcher reads the highest migration id from these file names.

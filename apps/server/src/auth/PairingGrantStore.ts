@@ -11,6 +11,7 @@ import {
   PAIRING_CODE_LENGTH,
   parseMcpApprovalCode,
   type ServerAuthBootstrapMethod,
+  type T3WorkspaceProfileId,
   connectDeviceVerificationCode,
 } from "@t3tools/contracts";
 import {
@@ -183,7 +184,7 @@ export class BootstrapCredentialConsumeAvailableError extends Schema.TaggedError
 export class ConnectDevicesError extends Schema.TaggedError<ConnectDevicesError>()(
   "ConnectDevicesError",
   {
-    operation: Schema.Literals(["list", "trust", "revoke", "record-request"]),
+    operation: Schema.Literals(["list", "trust", "revoke", "record-request", "workspace"]),
     cause: Schema.Defect(),
   },
 ) {
@@ -283,6 +284,16 @@ export class PairingGrantStore extends Context.Service<
       ReadonlyArray<AuthConnectDevice>,
       BootstrapCredentialInternalError
     >;
+    readonly getConnectDeviceWorkspaceProfileId: (
+      proofKeyThumbprint: string,
+    ) => Effect.Effect<T3WorkspaceProfileId | null, BootstrapCredentialInternalError>;
+    readonly setConnectDeviceWorkspaceProfileId: (
+      proofKeyThumbprint: string,
+      workspaceProfileId: T3WorkspaceProfileId | null,
+    ) => Effect.Effect<boolean, BootstrapCredentialInternalError>;
+    readonly clearConnectDeviceWorkspaceProfileId: (
+      workspaceProfileId: T3WorkspaceProfileId,
+    ) => Effect.Effect<number, BootstrapCredentialInternalError>;
     readonly revokeConnectDevice: (
       proofKeyThumbprint: string,
     ) => Effect.Effect<boolean, BootstrapCredentialInternalError>;
@@ -797,9 +808,44 @@ const make = Effect.gen(function* () {
           verificationCode: connectDeviceVerificationCode(row.proofKeyThumbprint),
           ...(row.client ? { client: row.client } : {}),
           approvedAt: row.approvedAt,
+          workspaceProfileId: row.workspaceProfileId,
         })),
       ),
       Effect.mapError((cause) => new ConnectDevicesError({ operation: "list", cause })),
+    );
+
+  const getConnectDeviceWorkspaceProfileId: PairingGrantStore["Service"]["getConnectDeviceWorkspaceProfileId"] =
+    (proofKeyThumbprint) =>
+      connectDevices
+        .getWorkspaceProfileId(proofKeyThumbprint)
+        .pipe(
+          Effect.mapError((cause) => new ConnectDevicesError({ operation: "workspace", cause })),
+        );
+
+  const setConnectDeviceWorkspaceProfileId: PairingGrantStore["Service"]["setConnectDeviceWorkspaceProfileId"] =
+    Effect.fn("PairingGrantStore.setConnectDeviceWorkspaceProfileId")(
+      function* (proofKeyThumbprint, workspaceProfileId) {
+        const updated = yield* connectDevices
+          .setWorkspaceProfileId({ proofKeyThumbprint, workspaceProfileId })
+          .pipe(
+            Effect.mapError((cause) => new ConnectDevicesError({ operation: "workspace", cause })),
+          );
+        if (updated) yield* emitConnectDevicesChanged;
+        return updated;
+      },
+    );
+
+  const clearConnectDeviceWorkspaceProfileId: PairingGrantStore["Service"]["clearConnectDeviceWorkspaceProfileId"] =
+    Effect.fn("PairingGrantStore.clearConnectDeviceWorkspaceProfileId")(
+      function* (workspaceProfileId) {
+        const cleared = yield* connectDevices
+          .clearWorkspaceProfileId(workspaceProfileId)
+          .pipe(
+            Effect.mapError((cause) => new ConnectDevicesError({ operation: "workspace", cause })),
+          );
+        if (cleared > 0) yield* emitConnectDevicesChanged;
+        return cleared;
+      },
     );
 
   // A credential minted before revocation is still spendable; it must die with the trust,
@@ -852,6 +898,9 @@ const make = Effect.gen(function* () {
     isConnectDeviceTrusted,
     trustConnectDevice,
     listConnectDevices,
+    getConnectDeviceWorkspaceProfileId,
+    setConnectDeviceWorkspaceProfileId,
+    clearConnectDeviceWorkspaceProfileId,
     revokeConnectDevice,
     revokeConnectDevicesExcept,
     listActive,

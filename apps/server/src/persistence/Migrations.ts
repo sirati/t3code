@@ -505,6 +505,23 @@ const migrationEntries = [
   [174, "DeletedThreadIndex", () => import("./Migrations/174_DeletedThreadIndex.ts")],
   [175, "RunProviderInstanceIndex", () => import("./Migrations/175_RunProviderInstanceIndex.ts")],
   [176, "WorkflowStepThreadIndexes", () => import("./Migrations/176_WorkflowStepThreadIndexes.ts")],
+  [177, "ThreadWorkspaceState", () => import("./Migrations/177_ThreadWorkspaceState.ts")],
+  [
+    178,
+    "AuthSessionWorkspaceProfile",
+    () => import("./Migrations/178_AuthSessionWorkspaceProfile.ts"),
+  ],
+  [179, "ThreadWorkspaceSentFrom", () => import("./Migrations/179_ThreadWorkspaceSentFrom.ts")],
+  [
+    180,
+    "PruneSubthreadWorkspaceStates",
+    () => import("./Migrations/180_PruneSubthreadWorkspaceStates.ts"),
+  ],
+  [
+    182,
+    "ReconcileWorkspaceStateWithGlobalThreads",
+    () => import("./Migrations/182_ReconcileWorkspaceStateWithGlobalThreads.ts"),
+  ],
   [
     183,
     "ScopedMessageSearchThreadTriggers",

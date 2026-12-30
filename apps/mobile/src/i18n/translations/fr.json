@@ -6358,6 +6358,16 @@
     ],
     " associées"
   ],
+  "efebda9f5ae6d428": [
+    [
+      "title"
+    ],
+    " sur ",
+    [
+      "environment"
+    ]
+  ],
+  "5c24409716ccc60f": "Lancé par",
   "e24e37b097fc521a": [
     "Ouvrir dans ",
     [
@@ -15547,6 +15557,17 @@
   "78ae0b1006dcefe8": "Aucun projet trouvé",
   "f5fc4bc69775b43d": "L’environnement connecté n’a signalé aucun projet.",
   "7c2012f984145017": "Créez une tâche pour démarrer un nouvel environnement de code dans l’un de vos projets connectés.",
+  "6926af8ef81aa40a": "Ordinateur de bureau",
+  "e29138233134f2b1": "Mobile",
+  "b496347fa0c25ab7": "Tablette",
+  "cf351d5d12aa11e4": "Bot",
+  "3285a72e3c54dfb1": "Appareil inconnu",
+  "87b7feb44cc55716": [
+    "Envoyé depuis ",
+    [
+      "name"
+    ]
+  ],
   "693b52d94887fcc3": "L’accès au micro est nécessaire pour la saisie vocale. Autorisez-le dans les paramètres de votre navigateur ou de votre système, puis réessayez.",
   "32797e6594b78e39": "La transcription vocale n’est pas encore terminée. Réessayez dans un instant.",
   "e0296e22375fb2af": "La transcription vocale n’est pas disponible pour cette langue.",
@@ -18593,6 +18614,7 @@
   "891e0ec4c7b45484": "Thème VS Code",
   "a7bcc4ed3e4e3383": "Ce thème VS Code n’a pas de couleur « editor.background » ; impossible d’en dériver une palette.",
   "816a5b426cba009e": "Archives",
+  "327681699b706e04": "Espaces de travail",
   "16da8b4d8924a6a2": "Discussion",
   "e16a5f04ad34bea6": "Modifier la tâche planifiée",
   "fc4d22d805be5987": "Compte",
@@ -20287,6 +20309,7 @@
       ]
     }
   ],
+  "bc77d48654c1455d": "Impossible de mettre à jour la visibilité de l’espace de travail",
   "da26d922c7e1895b": [
     "Forcer l’arrêt de ",
     [
@@ -20297,6 +20320,8 @@
   "52df2c66071357de": "Filtrer les fils par projet",
   "e0b74d6b4e32d3af": "Réinitialiser les filtres de fils",
   "f046283284b14165": "Ouvre les paramètres de l’environnement",
+  "1958d1eae33f31cc": "Espace de travail",
+  "81491c1cb1dd3afc": "Gérer les espaces de travail…",
   "31ba305b345eb1ee": "View",
   "ca630ba097d8cd55": "Manage views…",
   "c9490daa2b447b64": "Supprimer le brouillon ?",
@@ -21806,6 +21831,129 @@
     ]
   ],
   "a71ffae963a09dca": "Sélectionnez un paramètre",
+  "04975d298a6af508": "Impossible de créer l’espace de travail.",
+  "a42b4f7f552c4c1c": "Renommer l’espace de travail",
+  "24d18b9255dd3a99": "Nom de l’espace de travail",
+  "3fa00b5669bf994f": "Impossible de renommer l’espace de travail",
+  "ad07379a575823e1": "Supprimer l’espace de travail ?",
+  "2f4061f5302d10f7": [
+    "« ",
+    [
+      "name"
+    ],
+    " » sera supprimé des environnements connectés."
+  ],
+  "acdd0b35a203fe34": "Supprimer",
+  "cb0d9494d5cc454a": "Impossible de supprimer l’espace de travail",
+  "0d8c915c5574ccd8": "Impossible de mettre à jour l’espace de travail de repli",
+  "96627adc95a12e64": "Impossible de mettre à jour l’espace de travail du client",
+  "953a39483d2b1317": "Créer un espace de travail",
+  "928c33c3b635b701": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          [
+            "count"
+          ],
+          " unsettled thread"
+        ],
+        "other": [
+          [
+            "count"
+          ],
+          " unsettled threads"
+        ]
+      }
+    ]
+  ],
+  "ad312e97c0b7a734": [
+    "Delete “",
+    [
+      "name"
+    ],
+    "”?"
+  ],
+  "4d49b1f58b00224f": [
+    "Choose what to do with ",
+    [
+      "countLabel"
+    ],
+    " in this workspace before deleting it."
+  ],
+  "f3d4f61e5ec1d31f": [
+    "Move all unsettled threads to ",
+    [
+      "name"
+    ]
+  ],
+  "841d364e7142f965": "Keeps them active in the default workspace.",
+  "09dd1db0fdb16cb2": "Move to a different workspace",
+  "16672977a31f97ca": "Move all unsettled threads into another workspace.",
+  "d73fe8d7462199e3": "Settle everything",
+  "6a9fe036c4edbf60": "Settles them for this workspace, and only marks a thread globally settled if no other workspace still has it active.",
+  "8d19ef8795c8bf79": "Chaque espace de travail possède ses propres vues de fils, épingles, groupes et visibilité de boîte de réception sur cet environnement.",
+  "1329b6ce9097ea24": "Oui, inclure les fils existants",
+  "7dd47007d9989977": "Les fils actifs existants démarrent actifs et les fils déjà terminés démarrent terminés.",
+  "3057a1403a3bed7f": "Non, démarrer avec une boîte de réception vide",
+  "44f6caefe9f6f960": "Démarrer vide avec uniquement les nouveaux fils créés dans cet espace de travail. Les fils plus anciens restent consultables.",
+  "3619518d439b259d": "ex. Travail, Personnel",
+  "e9ad45543ac9b906": "L’espace de travail actif ne s’applique qu’à cet appareil. Les profils d’espace de travail se synchronisent sur les environnements connectés.",
+  "cd726016f1362d1f": "Built-in",
+  "0325345a208bc875": "Actif",
+  "37e47e10b2600b71": "Par défaut de repli",
+  "12ba7656499a5d7b": [
+    "Renommer ",
+    [
+      "name"
+    ]
+  ],
+  "d810ec7c6078968a": [
+    "Supprimer ",
+    [
+      "name"
+    ]
+  ],
+  "2d5ba3cf80b725a4": "Espaces de travail par défaut des clients",
+  "5591e3864661be43": "Choisissez l’espace de travail que chaque client connecté ouvre par défaut.",
+  "de8c134d6379c0a0": [
+    "Repli (",
+    [
+      "name"
+    ],
+    ")"
+  ],
+  "10a04d1f73f27ae7": "Repli",
+  "6a336b9beae2289f": [
+    "Utiliser le repli (",
+    [
+      "name"
+    ],
+    ")"
+  ],
+  "4520b4249c8d8360": "Utiliser le repli",
+  "9f7b8cddf36c0403": "Connexion en lecture seule",
+  "3f3a1288705d982b": [
+    "Espace de travail par défaut pour ",
+    [
+      "client"
+    ]
+  ],
+  "fe87d5c613eed324": "Repli pour les clients non assignés",
+  "146df79da9441e62": "Utilisé uniquement pour les clients auxquels aucun espace de travail n’est attribué ci-dessus.",
+  "28fddd1b427a2877": [
+    "Espace de travail de repli pour ",
+    [
+      "environment"
+    ]
+  ],
+  "abaca0971371a217": "Tous les fils existants doivent-ils être visibles dans cet espace de travail ?",
+  "135f0709b8df3c56": "Nom de l’espace de travail",
+  "f9beeb041f16f004": "Connectez un environnement pour gérer les espaces de travail et définir les valeurs par défaut des clients.",
+  "8c6e337bcc0c8251": "Cette connexion n’a pas l’autorisation d’afficher les clients connectés.",
+  "29fdaef6fab379c5": "Chargement des clients connectés…",
+  "c163118e6eff0a04": "Aucun client connecté trouvé.",
   "d7b41088e0164ff1": "Faites glisser un élément ici pour le masquer.",
   "e350a6fa48c9b2f8": "Faites glisser un élément ici.",
   "98394a42ecdf8dd7": [
@@ -21934,6 +22082,12 @@
   "4152826c1131416d": "traduction",
   "ecda66e1e997fa4d": "anglais",
   "5622387b1ada1068": "dernier projet",
+  "1c38ee247008f9fe": "espaces de travail",
+  "5d61ebbc1e05bb88": "espace de travail",
+  "e017d2dd693ec9a0": "espace de travail actif",
+  "ec04177a856ae54f": "créer un espace de travail",
+  "7fe6fd3cf6bb2fed": "changer d’espace de travail",
+  "ebf26f8aa7a627a7": "profils",
   "5b391681a87cebb2": "accès",
   "42fe2a15ae1a545c": "navigateur d’aperçu",
   "04999b7c7a17727c": "clore",
@@ -21945,6 +22099,8 @@
   "b97458947ebf9019": "cloner dans des dossiers par hôte",
   "a9030c9eba6d00fd": "associer une machine",
   "1760c55a7a195c2c": "cache de clonage",
+  "67d0907134fb03e5": "Le nom de l’espace de travail est requis.",
+  "d3c0caff8aefa143": "Un espace de travail portant ce nom existe déjà.",
   "356b52cd742988fa": "compactage en arrière-plan",
   "e35396ecf826c594": "Impossible d’importer le contenu partagé",
   "e081de9587c0d7b0": "Le contenu partagé n’a pas pu être enregistré.",
@@ -22675,6 +22831,13 @@
   "95954cda3130bded": "Envoyez votre réponse à l’approbation sans pièces jointes ni contexte ajouté.",
   "3dc87739c7bec663": "Impossible de modifier le message",
   "2d70e3b344c65591": "La conversation n’a pas pu être affichée",
+  "77d747adec231522": "This thread is in another workspace.",
+  "20fd6e8cf75e6e7d": [
+    "Activate in workspace ",
+    [
+      "name"
+    ]
+  ],
   "3931dd33281646aa": "Démarrage de la tâche…",
   "1e4799a24780496c": "Copier le lien du prompt",
   "c8b554791f39f200": [
@@ -22758,6 +22921,7 @@
   "0cd2f28e806054ac": "Copier le skill",
   "173bb3a942561a0e": "Nouvelle session",
   "e068ab7312d3a55a": "Transfert de contexte en attente",
+  "937287dc8d664646": "Ouvrir le fil d'origine",
   "0eacc25529bfcee6": "Chargement de l’activité ignorée…",
   "b305d7ec9afe74c5": "Charger l’activité ignorée",
   "ded43a280aed9f20": "Ouvrir le fil",
@@ -22899,6 +23063,7 @@
   ],
   "b0ef7fe4b1bf4c1d": "Le fil s’ouvrira dès la connexion.",
   "4f612bf1873cfdc6": "Nouvelle tentative…",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "4e7c2a355bae7758": [
     "Sous-agent de ",
     [
@@ -23177,6 +23342,29 @@
   ],
   "212c7a5ff1b4dcb4": "Réduit les fils clos.",
   "09c38219cc596953": "Développe les fils clos.",
+  "ef82a49623c60123": "Other Workspaces",
+  "64fa4cfbb6ba87c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          [
+            "count"
+          ],
+          " thread in other workspaces"
+        ],
+        "other": [
+          [
+            "count"
+          ],
+          " threads in other workspaces"
+        ]
+      }
+    ]
+  ],
+  "3b1154554b8212b4": "Collapses threads from other workspaces.",
+  "d3e075a2ece07833": "Expands threads from other workspaces.",
   "e6998174694df4fb": "Not Settled",
   "0403a897ad6aad35": [
     [
@@ -23264,6 +23452,13 @@
   "58a7bd2e654ce08f": "Archive everywhere",
   "f4801b940d0880cc": "Déplacer dans Archives dans tous les espaces de travail",
   "76381aba1fa60acd": "Essayez de copier à nouveau ce fil.",
+  "ddf8d04593735d6e": [
+    "Archive ",
+    [
+      "title"
+    ],
+    " everywhere"
+  ],
   "3f2c947ba5cd21d9": "Ouvre le fil. Balayez vers la gauche pour l’archiver.",
   "efa198520bc8e843": "Ouvre le fil. Balayez vers la gauche pour les actions d’archivage et de report.",
   "5d62b7e79f946033": "Ouvre le fil. Balayez vers la gauche pour le réveiller.",
@@ -23360,12 +23555,14 @@
   "fb0dd04bced1d557": "Afficher moins",
   "44ac2acedecb3119": "Afficher le script complet",
   "24eea689f67a94a3": "Workflow démarré",
+  "e8039218c169cb10": "Afficher dans l’espace de travail",
   "bb2de4c542ba09b3": "Ce fil a été supprimé ou n’est plus disponible.",
   "9ec134e05179b9f0": "Impossible de charger la conversation",
   "26e3b5867302b070": "Messages non mis en cache",
   "c090d9a671e29ce6": "Reconnectez cet environnement pour charger la conversation.",
   "b93a0fc300745519": "Impossible de synchroniser les messages",
   "31bba4f1e8eedc76": "Synchronisation des messages…",
+  "8199deb7ae65312b": "Fil parent",
   "df4264a13829e7f0": "Chargement des messages…",
   "ed12ae36a17a12b7": [
     [
@@ -23771,6 +23968,7 @@
   "cc659717a5c818aa": "Fermer le menu des vues",
   "899b9a3333310532": "Modifier la vue actuelle",
   "7378c92b0b068105": "New view",
+  "769d39ab79534982": "Gérer les espaces de travail",
   "4b0fafe07373b407": "Edit view",
   "b069e91a0e1220d2": "e.g. Inbox, Reviews",
   "4f1c7c845f25d813": "Mode boîte de réception",
@@ -23778,6 +23976,7 @@
   "5562b0ce6bd24a2b": "Inherit from default",
   "05283673f2b137f4": "Same as default",
   "e42fd25c651cf773": "Disabled",
+  "831b60bbb6f75109": "Untitled view",
   "1e0661dab20da804": "Mailbox mode",
   "f41d63f1a0c539cd": "Order by unread / waiting on you, auto-advance on send, collapse read into Not Settled.",
   "489785512b47b86d": "Projects (empty = all projects)",
@@ -23786,6 +23985,8 @@
   "051c299faaea96d1": "Groups",
   "0e664591e303e30b": "Working threads",
   "86994e44d6b6624f": "Pinned threads",
+  "da5243a4572bb4e9": "Icon & color",
+  "e3738ef0423ddfe7": "Reset to default",
   "a7e2554c47b04d38": "Delete view",
   "90ad2e9842897efe": "Conversations",
   "f90f0350d232b28f": "Filtrer les fils",
@@ -26105,7 +26306,6 @@
       }
     ]
   ],
-  "76794da30548a51e": "Mailbox",
   "c61cc5c2f6e0f609": [
     "Phase ",
     [

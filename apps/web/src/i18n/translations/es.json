@@ -8211,6 +8211,12 @@
   "f5fc4bc69775b43d": "El entorno conectado no informó de ningún proyecto.",
   "2451a27fb2dd15e8": "Aún no hay hilos",
   "7c2012f984145017": "Crea una tarea para iniciar un nuevo entorno de código en uno de tus proyectos conectados.",
+  "87b7feb44cc55716": [
+    "Enviado desde ",
+    [
+      "name"
+    ]
+  ],
   "693b52d94887fcc3": "La entrada de voz necesita acceso al micrófono. Permite el acceso en los ajustes del navegador o del sistema y vuelve a intentarlo.",
   "32797e6594b78e39": "La transcripción de voz aún está terminando. Vuelve a intentarlo en breve.",
   "e0296e22375fb2af": "La transcripción de voz no está disponible para este idioma.",
@@ -12131,6 +12137,8 @@
   "8199deb7ae65312b": "Hilo principal",
   "0e6e50ef4a7327bf": "Paso de la ejecución del flujo de trabajo",
   "dbd3febb5f3e109a": "Abrir ejecución",
+  "5c24409716ccc60f": "Iniciado por",
+  "937287dc8d664646": "Abrir el hilo de origen",
   "687716a9a272fdbc": [
     "No se pudo descargar ",
     [
@@ -12138,6 +12146,7 @@
     ]
   ],
   "42c2b330d1501e1d": "El adjunto no está disponible.",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "e4213495c52a2956": "No se pudo interrumpir el turno actual.",
   "5a396eeba2174be7": "No se puede añadir al chat",
   "730483f0d07d3c11": "El cuadro de mensaje está ocupado; vuelve a intentarlo cuando esté listo.",
@@ -12172,6 +12181,13 @@
       }
     ]
   ],
+  "f0069d727b1ab87a": "Activating…",
+  "20fd6e8cf75e6e7d": [
+    "Activate in workspace ",
+    [
+      "name"
+    ]
+  ],
   "e45dcf348dd8213e": "Esta conexión no puede cambiar hilos.",
   "4cf9f622f256004d": "Falta la carpeta de trabajo",
   "4a57287a5c4bd4c6": "Preparando la máquina",
@@ -12179,6 +12195,7 @@
   "5fe8a6634a3529f6": "Enviando comentarios",
   "67a503b54c93e830": "Cargando mensajes",
   "1d71de619ed453a1": "Preparando el worktree",
+  "4d00bfb609d8175e": "This thread is in another workspace.",
   "14e47f82040ceff1": "La API del portapapeles no está disponible al copiar el comando.",
   "fe23c9028563a843": "No se pudo copiar el comando al portapapeles.",
   "53aa3165c34a2082": "Copiar comando",
@@ -14218,6 +14235,7 @@
   ],
   "fda0450ccea561e4": "Esto borra de forma permanente el historial de conversación de estos hilos.",
   "2f1902bea5d4da3c": "No se pudieron eliminar los hilos",
+  "bf9fff20a569201f": "No se pudo actualizar la visibilidad del espacio de trabajo",
   "d8110806b37e275e": "No se pudo crear el hilo",
   "d83ad0e030e11756": "Proyecto creado",
   "34a59f5a86403a52": "No se pudo convertir el hilo en un proyecto",
@@ -14257,6 +14275,15 @@
       "environments"
     ]
   ],
+  "122ff9b295125b5f": "Views and projects",
+  "ef0c74fa6738d23c": "Search views and projects",
+  "a0a56642a99b89fa": "Search views and projects...",
+  "d6e9661293f4c484": [
+    "Edit view ",
+    [
+      "view"
+    ]
+  ],
   "985e9f1dac7c604e": "Buscar proyectos",
   "c5411f9b4e5753a8": "Buscar proyectos...",
   "a39800db88f2d5c6": [
@@ -14265,6 +14292,7 @@
       "project"
     ]
   ],
+  "12113b54e5133401": "No matching views or projects.",
   "67869bdb794465ef": "Resultados de búsqueda de hilos",
   "234faf7d865dd9e7": "No se pudo buscar en los mensajes de los hilos",
   "783b07af89f80cc1": "No se encontraron hilos",
@@ -14314,6 +14342,7 @@
   "e1e4c1a19b43ccce": "Hidden",
   "3fa8f2db539948b2": "Cargando",
   "b655b62eded46c1a": "No se pudieron cargar los hilos anteriores. Reintentar",
+  "0b8749c2d0d1621f": "Other Workspaces",
   "08ff4b5e32bc46b8": "No hay proyectos que coincidan.",
   "6392f9e0f61ae70c": "Aún no hay proyectos",
   "19df05d390e2c3ae": "Mostrar todos los proyectos",
@@ -15413,6 +15442,7 @@
   "b342eb56e62beedd": "Según los ajustes",
   "8f769eaef1b7d7e8": "Nunca",
   "53f81ff92ff07943": "ID del hilo",
+  "e8039218c169cb10": "Mostrar en espacio de trabajo",
   "875235e18aff9e7e": "Archivar hilo",
   "22cdd22bba830acc": "Eliminar",
   "6ac6617c5cc58099": "Falló la generación del título.",
@@ -26463,6 +26493,7 @@
   ],
   "3e8600bbd366d3b6": "Copiar enlace",
   "dbffeb94bb6f66bb": "Copiar otros",
+  "0dd90bba2559ad88": "Archive everywhere",
   "6a3ad942ccef649c": "No se pudo copiar el enlace",
   "aa33f1bf18961089": "Revisión solicitada",
   "01ae2533bad86ff9": "Creadas por mí",
@@ -27322,6 +27353,13 @@
       "duration"
     ]
   ],
+  "25c11c0cd12a626c": [
+    "Default (",
+    [
+      "name"
+    ],
+    ")"
+  ],
   "4c036a30f07c7caf": [
     "Última conexión a las ",
     [
@@ -27334,6 +27372,12 @@
   "b496347fa0c25ab7": "Tableta",
   "cf351d5d12aa11e4": "Bot",
   "3d9febf0b185622d": "Ámbitos del cliente",
+  "41b041672312844e": [
+    "Workspace for ",
+    [
+      "client"
+    ]
+  ],
   "c01765f188188dcf": "No se pudo crear la URL de emparejamiento.",
   "78664316c3e044ca": "No se pudo crear la URL de emparejamiento",
   "dd875ef79956ae6a": "Revocar los demás",
@@ -28040,6 +28084,13 @@
   "d356add77d113720": "Desconectar",
   "ad6392ce4488c5dc": "Usar la CLI existente",
   "a7c971fa72a5be93": "Dispositivos de T3 Connect",
+  "8e18d41fe2b4b1b6": [
+    "Workspace for ",
+    [
+      "device"
+    ]
+  ],
+  "1e3cdbab6a455746": "Could not update device workspace",
   "9cadf972da80c2d7": [
     "¿Revocar ",
     [
@@ -28187,6 +28238,8 @@
   "dff23614ef9faa84": "No se pudo revocar el enlace de emparejamiento",
   "c0141018210d6de2": "No se pudo revocar el acceso del cliente.",
   "b7015c38581f686e": "No se pudo revocar el acceso del cliente",
+  "fea31b2a948dcb75": "Failed to update client workspace.",
+  "96627adc95a12e64": "No se pudo actualizar el espacio de trabajo del cliente",
   "3e4b562f883d33b8": "Se revocó 1 cliente más",
   "9c0c2b3c20e3c78b": [
     [
@@ -30669,7 +30722,6 @@
   "6d08f0285e2bbf34": "Añadir carpeta",
   "b7820a37d8ff1918": "Los repositorios dentro de esta carpeta forman parte del proyecto en cuanto están ahí. Añade una carpeta para incorporar uno de otro lugar.",
   "111a44209dc6e701": "Quitar",
-  "76794da30548a51e": "Buzón",
   "daafb41c2b3c066f": "En el archivo del espacio de trabajo",
   "2c5c798252f91fdc": "Añadir",
   "7e4d1ce9725c2327": "Sigue un repositorio o una carpeta en cualquier lugar del equipo de este proyecto.",
@@ -32987,6 +33039,7 @@
   "dc07aa37cbf0c321": "Agrupación de proyectos",
   "2d56fec612cd7754": "Restablecer el orden de proyectos al valor predeterminado",
   "a5169b903d6a9126": "Restablecer la sección En curso al valor predeterminado",
+  "327681699b706e04": "Espacios de trabajo",
   "3ab816eed991790d": "Confirmaciones",
   "4eb6ec087020ac5a": "Restablecer la confirmación al desfijar al valor predeterminado",
   "9bbc5272ef9e9c14": "Confirmar al desfijar hilos",
@@ -35705,6 +35758,81 @@
   ],
   "625f25278bc683ba": "Entorno elegido (no disponible)",
   "e69e34d4f44d4136": "Integrado",
+  "67d0907134fb03e5": "El nombre del espacio de trabajo es obligatorio.",
+  "d3c0caff8aefa143": "Ya existe un espacio de trabajo con ese nombre.",
+  "04975d298a6af508": "No se pudo crear el espacio de trabajo.",
+  "953a39483d2b1317": "Crear espacio de trabajo",
+  "3619518d439b259d": "p. ej., Trabajo, Personal",
+  "a9b1d067ab7aafb8": "No se pudo renombrar el espacio de trabajo.",
+  "a42b4f7f552c4c1c": "Renombrar espacio de trabajo",
+  "99e1c0775746204a": "Delete workspace",
+  "18a220a22e572e76": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "\"",
+          [
+            "name"
+          ],
+          "\" has ",
+          [
+            "count"
+          ],
+          " unsettled thread. Choose what to do with it before deleting."
+        ],
+        "other": [
+          "\"",
+          [
+            "name"
+          ],
+          "\" has ",
+          [
+            "count"
+          ],
+          " unsettled threads. Choose what to do with them before deleting."
+        ]
+      }
+    ]
+  ],
+  "d5bd7df51307f66c": "Target workspace",
+  "3f3a1288705d982b": [
+    "Espacio de trabajo predeterminado para ",
+    [
+      "client"
+    ]
+  ],
+  "276733fc555906a9": "Cada espacio de trabajo tiene sus propias vistas de hilos, elementos fijados, grupos y visibilidad de bandeja de entrada en este entorno.",
+  "abaca0971371a217": "¿Deben ser visibles todos los hilos existentes en este espacio de trabajo?",
+  "89c3f791395ae0ac": "Sí, incluir los hilos existentes",
+  "2d96788320d4758a": "Copy existing threads, views, pins, and groups from the current workspace.",
+  "2cc715aa9006bb4e": "No, empezar con una bandeja de entrada vacía",
+  "980c6674c62ef522": "Empezar vacío solo con los hilos nuevos creados en este espacio de trabajo. Los hilos anteriores siguen siendo buscables.",
+  "135f0709b8df3c56": "Nombre del espacio de trabajo",
+  "5bd3f8983b016d1e": "Crear espacio de trabajo",
+  "5b1b93d00c0cf2c5": [
+    "Move all unsettled threads to ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "863a0e664ed6a9a7": "Keeps them active in the default workspace.",
+  "fd7795b0a8e2d7d8": "Move to a different workspace",
+  "a94d6744747cd43a": "Choose another workspace to keep these threads active in.",
+  "93aacb7f7be6b2da": "Settle everything",
+  "2bad814b51bb4ab8": "Settles them for this workspace and only settles globally if no other workspace has them active.",
+  "6beb48a78b5c1680": "Delete workspace",
+  "81375cc4b05555d6": "Cambia de espacio de trabajo, gestiona perfiles y asigna un espacio de trabajo predeterminado a cada cliente conectado.",
+  "2543655df54b5176": "Activo",
+  "6e0328852ea6fc38": "Predeterminado de respaldo",
+  "4941e2f0833d151b": "Cambiar",
+  "369bd612f0dcb8fc": "Establecer respaldo",
+  "c51128b598cd46d4": "Espacios de trabajo predeterminados por cliente",
+  "2a94e49a6766055a": "Elige qué espacio de trabajo abre por defecto cada cliente conectado. Los clientes sin asignar usan el predeterminado de respaldo.",
+  "29fdaef6fab379c5": "Cargando clientes conectados…",
+  "c163118e6eff0a04": "No se encontraron clientes conectados.",
   "cddc988a3dec56bf": "Usa el último commit de la rama remota a la que sigue la rama base, aunque su nombre sea distinto. Si no, usa la rama con el mismo nombre en origin. Usa tu rama local si falta esa rama remota.",
   "16c4d5f3c37666d0": "Restablecer los worktrees nuevos empiezan desde el remoto al valor predeterminado",
   "d013fecdabd3c75f": "Crear los worktrees nuevos desde el remoto por defecto",
@@ -36109,6 +36237,7 @@
   "f1057208d1899124": "posponer valores predefinidos horas más tarde esta noche mañana la próxima semana recordar",
   "79cc709a153be9b7": "uso cuota límite de uso restablecer reactivar recuperar continuar",
   "97159b8f9c3349a4": "uso cuota límite de uso restablecer recuperar continuar",
+  "a00de2792c315b13": "workspace workspaces profiles default switch workspace create workspace views inbox",
   "cac7d70a0cd22347": "ocultar agrupar en ejecución seguimiento hilos bandeja de entrada barra lateral estante en curso",
   "743dda5e37bdd614": "beta carpetas proyecto árbol barra lateral clásica",
   "43eeee8c6cc810b8": "beta barra lateral simple boring sidebar filas de carpetas multilínea rama pull request detalles",
@@ -36406,6 +36535,7 @@
   ],
   "2fbd421139ce3c29": "Atrás",
   "c4828c33d09ed09c": "Adelante",
+  "887eb41272354673": "Default",
   "18600b36873c0a35": "Inicio de T3 Code",
   "aba2fe3ecdb4e1ed": [
     [
@@ -36901,6 +37031,7 @@
   "9d8eba12feca7618": "Always at top",
   "c359183f84c78645": "Drop to Working",
   "f6f84be3efda754b": "Ignore pins",
+  "831b60bbb6f75109": "Untitled view",
   "f755c7f20d37e3cd": "Save view",
   "80b1d7500d3ac915": "Create view",
   "cde774115d2907de": "Organize threads with custom project filters, mailbox triage, and shelf rules.",
@@ -36915,7 +37046,9 @@
   "051c299faaea96d1": "Groups",
   "0e664591e303e30b": "Working threads",
   "86994e44d6b6624f": "Pinned threads",
+  "da5243a4572bb4e9": "Icon & color",
   "aba29e77e52bca46": "Delete",
+  "81491c1cb1dd3afc": "Administrar espacios de trabajo…",
   "bd552766bcbbe3b3": "App de escritorio",
   "d34613bf880c6c24": "Nada que actualizar",
   "9f1635a2f4fa4dad": [
@@ -40689,15 +40822,5 @@
   "c92bbabf1eecd3d7": "Solicitudes de acceso a T3 Connect",
   "af82430ae1f4707a": "Recibe una notificación cuando una máquina solicite unirse. Si descartas la notificación o rechazas la solicitud, se silenciarán las notificaciones durante 24 horas.",
   "01a419e11bbdf6df": "Añadir máquina",
-  "db97f5806fa2df30": "Nombre declarado",
-  "51e19fe1fdfae92f": [
-    "Edit \"",
-    [
-      "name"
-    ],
-    "\"…"
-  ],
-  "7bc9c77c73d05c0b": "New view…",
-  "899b9a3333310532": "Edit current view",
-  "900bd17266326baa": "Switch thread view"
+  "db97f5806fa2df30": "Nombre declarado"
 }

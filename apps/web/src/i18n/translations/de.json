@@ -8115,6 +8115,12 @@
   "f5fc4bc69775b43d": "Die verbundene Umgebung hat keine Projekte gemeldet.",
   "2451a27fb2dd15e8": "Noch keine Threads",
   "7c2012f984145017": "Erstelle eine Aufgabe, um eine neue Coding-Laufzeit in einem deiner verbundenen Projekte zu starten.",
+  "87b7feb44cc55716": [
+    "Gesendet von ",
+    [
+      "name"
+    ]
+  ],
   "693b52d94887fcc3": "Für die Spracheingabe ist Mikrofonzugriff erforderlich. Erlaube den Zugriff in den Browser- oder Systemeinstellungen und versuche es erneut.",
   "32797e6594b78e39": "Die Sprachtranskription wird noch abgeschlossen. Versuche es gleich noch einmal.",
   "e0296e22375fb2af": "Die Sprachtranskription ist für diese Sprache nicht verfügbar.",
@@ -12024,6 +12030,8 @@
   "8199deb7ae65312b": "Übergeordneter Thread",
   "0e6e50ef4a7327bf": "Schritt der Workflow-Ausführung",
   "dbd3febb5f3e109a": "Ausführung öffnen",
+  "5c24409716ccc60f": "Gestartet von",
+  "937287dc8d664646": "Startenden Thread öffnen",
   "687716a9a272fdbc": [
     [
       "name"
@@ -12031,6 +12039,7 @@
     " konnte nicht heruntergeladen werden"
   ],
   "42c2b330d1501e1d": "Der Anhang ist nicht verfügbar.",
+  "1c0852c791761f11": "Could not activate thread in workspace",
   "e4213495c52a2956": "Die aktuelle Runde konnte nicht unterbrochen werden.",
   "5a396eeba2174be7": "Kann nicht zum Chat hinzugefügt werden",
   "730483f0d07d3c11": "Das Eingabefeld ist beschäftigt; versuche es erneut, sobald es bereit ist.",
@@ -12065,6 +12074,13 @@
       }
     ]
   ],
+  "f0069d727b1ab87a": "Activating…",
+  "20fd6e8cf75e6e7d": [
+    "Activate in workspace ",
+    [
+      "name"
+    ]
+  ],
   "e45dcf348dd8213e": "Diese Verbindung kann keine Threads ändern.",
   "4cf9f622f256004d": "Arbeitsordner fehlt",
   "4a57287a5c4bd4c6": "Rechner wird vorbereitet",
@@ -12072,6 +12088,7 @@
   "5fe8a6634a3529f6": "Feedback wird gesendet",
   "67a503b54c93e830": "Nachrichten werden geladen",
   "1d71de619ed453a1": "Worktree wird vorbereitet",
+  "4d00bfb609d8175e": "This thread is in another workspace.",
   "14e47f82040ceff1": "Die Zwischenablage-API ist beim Kopieren des Befehls nicht verfügbar.",
   "fe23c9028563a843": "Der Befehl konnte nicht in die Zwischenablage kopiert werden.",
   "53aa3165c34a2082": "Befehl kopieren",
@@ -14115,6 +14132,7 @@
   ],
   "fda0450ccea561e4": "Dadurch wird der Gesprächsverlauf dieser Threads dauerhaft gelöscht.",
   "2f1902bea5d4da3c": "Threads konnten nicht gelöscht werden",
+  "bf9fff20a569201f": "Workspace-Sichtbarkeit konnte nicht aktualisiert werden",
   "d8110806b37e275e": "Thread konnte nicht erstellt werden",
   "d83ad0e030e11756": "Projekt erstellt",
   "34a59f5a86403a52": "Thread konnte nicht in ein Projekt umgewandelt werden",
@@ -14154,6 +14172,15 @@
       "environments"
     ]
   ],
+  "122ff9b295125b5f": "Views and projects",
+  "ef0c74fa6738d23c": "Search views and projects",
+  "a0a56642a99b89fa": "Search views and projects...",
+  "d6e9661293f4c484": [
+    "Edit view ",
+    [
+      "view"
+    ]
+  ],
   "985e9f1dac7c604e": "Projekte durchsuchen",
   "c5411f9b4e5753a8": "Projekte durchsuchen...",
   "a39800db88f2d5c6": [
@@ -14162,6 +14189,7 @@
       "project"
     ]
   ],
+  "12113b54e5133401": "No matching views or projects.",
   "67869bdb794465ef": "Suchergebnisse für Threads",
   "234faf7d865dd9e7": "Thread-Nachrichten konnten nicht durchsucht werden",
   "783b07af89f80cc1": "Keine Threads gefunden",
@@ -14209,6 +14237,7 @@
   "e1e4c1a19b43ccce": "Hidden",
   "3fa8f2db539948b2": "Wird geladen",
   "b655b62eded46c1a": "Ältere Threads konnten nicht geladen werden. Erneut versuchen",
+  "0b8749c2d0d1621f": "Other Workspaces",
   "08ff4b5e32bc46b8": "Keine passenden Projekte.",
   "6392f9e0f61ae70c": "Noch keine Projekte",
   "19df05d390e2c3ae": "Alle Projekte anzeigen",
@@ -15390,6 +15419,7 @@
   "b342eb56e62beedd": "Einstellungen folgen",
   "8f769eaef1b7d7e8": "Nie",
   "53f81ff92ff07943": "Thread-ID",
+  "e8039218c169cb10": "In Workspace anzeigen",
   "875235e18aff9e7e": "Thread archivieren",
   "22cdd22bba830acc": "Löschen",
   "6ac6617c5cc58099": "Titelerzeugung fehlgeschlagen.",
@@ -26464,6 +26494,7 @@
   ],
   "3e8600bbd366d3b6": "Link kopieren",
   "dbffeb94bb6f66bb": "Anderes kopieren",
+  "0dd90bba2559ad88": "Archive everywhere",
   "6a3ad942ccef649c": "Der Link konnte nicht kopiert werden",
   "aa33f1bf18961089": "Review angefordert",
   "01ae2533bad86ff9": "Verfasst",
@@ -27321,6 +27352,13 @@
     ],
     " verbunden"
   ],
+  "25c11c0cd12a626c": [
+    "Default (",
+    [
+      "name"
+    ],
+    ")"
+  ],
   "4c036a30f07c7caf": [
     "Zuletzt verbunden um ",
     [
@@ -27333,6 +27371,12 @@
   "b496347fa0c25ab7": "Tablet",
   "cf351d5d12aa11e4": "Bot",
   "3d9febf0b185622d": "Client-Berechtigungen",
+  "41b041672312844e": [
+    "Workspace for ",
+    [
+      "client"
+    ]
+  ],
   "c01765f188188dcf": "Kopplungs-URL konnte nicht erstellt werden.",
   "78664316c3e044ca": "Kopplungs-URL konnte nicht erstellt werden",
   "dd875ef79956ae6a": "Andere widerrufen",
@@ -28034,6 +28078,13 @@
   "d356add77d113720": "Trennen",
   "ad6392ce4488c5dc": "Vorhandene CLI verwenden",
   "a7c971fa72a5be93": "T3-Connect-Geräte",
+  "8e18d41fe2b4b1b6": [
+    "Workspace for ",
+    [
+      "device"
+    ]
+  ],
+  "1e3cdbab6a455746": "Could not update device workspace",
   "9cadf972da80c2d7": [
     [
       "name"
@@ -28181,6 +28232,8 @@
   "dff23614ef9faa84": "Kopplungslink konnte nicht widerrufen werden",
   "c0141018210d6de2": "Der Client-Zugriff konnte nicht widerrufen werden.",
   "b7015c38581f686e": "Client-Zugriff konnte nicht widerrufen werden",
+  "fea31b2a948dcb75": "Failed to update client workspace.",
+  "96627adc95a12e64": "Client-Workspace konnte nicht aktualisiert werden",
   "3e4b562f883d33b8": "1 anderer Client widerrufen",
   "9c0c2b3c20e3c78b": [
     [
@@ -30661,7 +30714,6 @@
   "6d08f0285e2bbf34": "Ordner hinzufügen",
   "b7820a37d8ff1918": "Repositorys in diesem Ordner gehören zum Projekt, sobald sie dort liegen. Füge einen Ordner hinzu, um eines von woanders einzubinden.",
   "111a44209dc6e701": "Entfernen",
-  "76794da30548a51e": "Postfach",
   "daafb41c2b3c066f": "In Arbeitsbereichsdatei",
   "2c5c798252f91fdc": "Hinzufügen",
   "7e4d1ce9725c2327": "Verfolge ein Repository oder einen Ordner an beliebiger Stelle auf dem Rechner dieses Projekts.",
@@ -32959,6 +33011,7 @@
   "dc07aa37cbf0c321": "Projektgruppierung",
   "2d56fec612cd7754": "Projektreihenfolge auf Standard zurücksetzen",
   "a5169b903d6a9126": "Bereich „In Arbeit“ auf Standard zurücksetzen",
+  "327681699b706e04": "Workspaces",
   "3ab816eed991790d": "Bestätigungen",
   "4eb6ec087020ac5a": "Bestätigung beim Loslösen auf Standard zurücksetzen",
   "9bbc5272ef9e9c14": "Loslösen von Threads bestätigen",
@@ -35692,6 +35745,81 @@
   ],
   "625f25278bc683ba": "Gewählte Umgebung (nicht verfügbar)",
   "e69e34d4f44d4136": "Integriert",
+  "67d0907134fb03e5": "Ein Workspace-Name ist erforderlich.",
+  "d3c0caff8aefa143": "Ein Workspace mit diesem Namen existiert bereits.",
+  "04975d298a6af508": "Workspace konnte nicht erstellt werden.",
+  "953a39483d2b1317": "Workspace erstellen",
+  "3619518d439b259d": "z. B. Arbeit, Privat",
+  "a9b1d067ab7aafb8": "Workspace konnte nicht umbenannt werden.",
+  "a42b4f7f552c4c1c": "Workspace umbenennen",
+  "99e1c0775746204a": "Delete workspace",
+  "18a220a22e572e76": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "\"",
+          [
+            "name"
+          ],
+          "\" has ",
+          [
+            "count"
+          ],
+          " unsettled thread. Choose what to do with it before deleting."
+        ],
+        "other": [
+          "\"",
+          [
+            "name"
+          ],
+          "\" has ",
+          [
+            "count"
+          ],
+          " unsettled threads. Choose what to do with them before deleting."
+        ]
+      }
+    ]
+  ],
+  "d5bd7df51307f66c": "Target workspace",
+  "3f3a1288705d982b": [
+    "Standard-Workspace für ",
+    [
+      "client"
+    ]
+  ],
+  "276733fc555906a9": "Jeder Workspace hat eigene Thread-Ansichten, angeheftete Elemente, Gruppen und Posteingangssichtbarkeit in dieser Umgebung.",
+  "abaca0971371a217": "Sollen alle vorhandenen Threads in diesem Workspace sichtbar sein?",
+  "89c3f791395ae0ac": "Ja, vorhandene Threads einschließen",
+  "2d96788320d4758a": "Copy existing threads, views, pins, and groups from the current workspace.",
+  "2cc715aa9006bb4e": "Nein, mit einem leeren Posteingang starten",
+  "980c6674c62ef522": "Leer starten mit nur neuen Threads, die in diesem Workspace erstellt werden. Ältere Threads bleiben durchsuchbar.",
+  "135f0709b8df3c56": "Workspace-Name",
+  "5bd3f8983b016d1e": "Workspace erstellen",
+  "5b1b93d00c0cf2c5": [
+    "Move all unsettled threads to ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "863a0e664ed6a9a7": "Keeps them active in the default workspace.",
+  "fd7795b0a8e2d7d8": "Move to a different workspace",
+  "a94d6744747cd43a": "Choose another workspace to keep these threads active in.",
+  "93aacb7f7be6b2da": "Settle everything",
+  "2bad814b51bb4ab8": "Settles them for this workspace and only settles globally if no other workspace has them active.",
+  "6beb48a78b5c1680": "Delete workspace",
+  "81375cc4b05555d6": "Wechsle Workspaces, verwalte Profile und weise jedem verbundenen Client einen Standard-Workspace zu.",
+  "2543655df54b5176": "Aktiv",
+  "6e0328852ea6fc38": "Fallback-Standard",
+  "4941e2f0833d151b": "Wechseln",
+  "369bd612f0dcb8fc": "Als Fallback festlegen",
+  "c51128b598cd46d4": "Standard-Workspaces pro Client",
+  "2a94e49a6766055a": "Wähle aus, welchen Workspace jeder verbundene Client standardmäßig öffnet. Nicht zugewiesene Clients verwenden den Fallback-Standard.",
+  "29fdaef6fab379c5": "Verbundene Clients werden geladen…",
+  "c163118e6eff0a04": "Keine verbundenen Clients gefunden.",
   "cddc988a3dec56bf": "Verwendet den neuesten Commit des verfolgten Remote-Branches des Basis-Branches, auch wenn der Name abweicht. Andernfalls den gleichnamigen Branch auf origin. Fehlt dieser Remote-Branch, wird dein lokaler Branch verwendet.",
   "16c4d5f3c37666d0": "Neue Worktrees starten vom Remote auf Standard zurücksetzen",
   "d013fecdabd3c75f": "Neue Worktrees standardmäßig vom Remote starten",
@@ -36096,6 +36224,7 @@
   "f1057208d1899124": "zurückstellen vorlagen zeiten später heute abend morgen nächste woche erinnern",
   "79cc709a153be9b7": "nutzung kontingent rate limit zurücksetzen aufwecken wiederherstellen fortsetzen",
   "97159b8f9c3349a4": "nutzung kontingent rate limit zurücksetzen wiederherstellen fortsetzen",
+  "a00de2792c315b13": "workspace workspaces profiles default switch workspace create workspace views inbox",
   "cac7d70a0cd22347": "ausblenden einklappen laufende überwachende threads posteingang seitenleiste in arbeit ablage",
   "743dda5e37bdd614": "beta ordner projektbaum klassische seitenleiste",
   "43eeee8c6cc810b8": "beta schlichte seitenleiste ordner zeilen mehrzeilig branch pull request details",
@@ -36393,6 +36522,7 @@
   ],
   "2fbd421139ce3c29": "Zurück",
   "c4828c33d09ed09c": "Vorwärts",
+  "887eb41272354673": "Default",
   "18600b36873c0a35": "T3-Code-Startseite",
   "aba2fe3ecdb4e1ed": [
     [
@@ -36883,6 +37013,7 @@
   "9d8eba12feca7618": "Always at top",
   "c359183f84c78645": "Drop to Working",
   "f6f84be3efda754b": "Ignore pins",
+  "831b60bbb6f75109": "Untitled view",
   "f755c7f20d37e3cd": "Save view",
   "80b1d7500d3ac915": "Create view",
   "cde774115d2907de": "Organize threads with custom project filters, mailbox triage, and shelf rules.",
@@ -36897,7 +37028,9 @@
   "051c299faaea96d1": "Groups",
   "0e664591e303e30b": "Working threads",
   "86994e44d6b6624f": "Pinned threads",
+  "da5243a4572bb4e9": "Icon & color",
   "aba29e77e52bca46": "Delete",
+  "81491c1cb1dd3afc": "Workspaces verwalten…",
   "bd552766bcbbe3b3": "Desktop-App",
   "d34613bf880c6c24": "Nichts zu aktualisieren",
   "9f1635a2f4fa4dad": [
@@ -40653,15 +40786,5 @@
   "c92bbabf1eecd3d7": "Beitrittsanfragen für T3 Connect",
   "af82430ae1f4707a": "Benachrichtigen, wenn eine Maschine beitreten möchte. Wenn du die Benachrichtigung schließt oder die Anfrage ablehnst, erhältst du 24 Stunden lang keine neuen Benachrichtigungen.",
   "01a419e11bbdf6df": "Maschine hinzufügen",
-  "db97f5806fa2df30": "Gemeldeter Name",
-  "51e19fe1fdfae92f": [
-    "Edit \"",
-    [
-      "name"
-    ],
-    "\"…"
-  ],
-  "7bc9c77c73d05c0b": "New view…",
-  "899b9a3333310532": "Edit current view",
-  "900bd17266326baa": "Switch thread view"
+  "db97f5806fa2df30": "Gemeldeter Name"
 }

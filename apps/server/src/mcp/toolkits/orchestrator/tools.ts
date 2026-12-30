@@ -25,6 +25,8 @@ import {
   OrchestratorMcpScheduleTaskResult,
   OrchestratorMcpTaskCancelInput,
   OrchestratorMcpTaskCancelResult,
+  OrchestratorMcpTaskReparentInput,
+  OrchestratorMcpTaskReparentResult,
   OrchestratorMcpTaskStatusInput,
   OrchestrationV2ForceStopThreadResult,
   OrchestratorMcpThreadForceStopInput,
@@ -93,7 +95,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
-    "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
+    "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status`, `task_cancel`, and `task_reparent`. No secrets in `task`.",
   parameters: OrchestratorMcpDelegateTaskInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,
@@ -130,6 +132,19 @@ const TaskCancelTool = Tool.make("task_cancel", {
   dependencies,
 })
   .annotate(Tool.Title, "Cancel delegated task")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const TaskReparentTool = Tool.make("task_reparent", {
+  description:
+    "Reparent any local thread (subagent or top-level) under `targetParentThreadId` (`null` promotes); keeps transcript. Need explicit user permission unless you spawned it or its spawner handed it over.",
+  parameters: OrchestratorMcpTaskReparentInput,
+  success: OrchestratorMcpTaskReparentResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Reparent a local thread")
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
@@ -401,6 +416,7 @@ export const OrchestratorToolkit = Toolkit.make(
   DelegateTaskTool,
   TaskStatusTool,
   TaskCancelTool,
+  TaskReparentTool,
   WorkflowStopTool,
   BackgroundWaitTool,
   ScheduleTaskTool,

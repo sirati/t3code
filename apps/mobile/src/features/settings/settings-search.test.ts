@@ -14,6 +14,7 @@ const SECTIONS = [
   {
     title: "Interface",
     rows: [
+      { id: "SettingsWorkspaces", label: "Workspaces" },
       { id: "SettingsAppearance", label: "Appearance" },
       { id: "SettingsFollowUp", label: "Chat" },
       { id: "SettingsKeyboard", label: "Keyboard" },
@@ -52,6 +53,8 @@ describe("filterSettingsSections", () => {
     { query: "haptics", expected: [["Interface", ["Chat"]]] },
     { query: "opening threads", expected: [["Interface", ["Chat"]]] },
     { query: "read aloud", expected: [["Interface", ["Voice"]]] },
+    { query: "workspaces", expected: [["Interface", ["Workspaces"]]] },
+    { query: "switch workspace", expected: [["Interface", ["Workspaces"]]] },
     {
       query: "server settings",
       expected: [["Server settings", ["Provider accounts", "Source control & issues"]]],

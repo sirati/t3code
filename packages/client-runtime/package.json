@@ -620,6 +620,10 @@
       "types": "./src/state/threadList.ts",
       "default": "./src/state/threadList.ts"
     },
+    "./state/workspace-profiles": {
+      "types": "./src/state/workspaceProfiles.ts",
+      "default": "./src/state/workspaceProfiles.ts"
+    },
     "./state/thread-selection": {
       "types": "./src/state/threadSelection.ts",
       "default": "./src/state/threadSelection.ts"
@@ -655,6 +659,10 @@
     "./state/thread-relationships": {
       "types": "./src/state/threadRelationships.ts",
       "default": "./src/state/threadRelationships.ts"
+    },
+    "./state/thread-spawner": {
+      "types": "./src/state/threadSpawner.ts",
+      "default": "./src/state/threadSpawner.ts"
     },
     "./state/thread-checkpoints": {
       "types": "./src/state/threadCheckpoints.ts",

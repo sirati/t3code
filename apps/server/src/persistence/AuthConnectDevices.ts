@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
-import { AuthClientMetadata } from "@t3tools/contracts";
+import { AuthClientMetadata, T3WorkspaceProfileId } from "@t3tools/contracts";
 
 import { type AuthPairingLinkRepositoryError, PersistenceSqlError } from "./Errors.ts";
 
@@ -14,6 +14,7 @@ export const AuthConnectDeviceRecord = Schema.Struct({
   proofKeyThumbprint: Schema.String,
   client: Schema.NullOr(Schema.fromJsonString(AuthClientMetadata)),
   approvedAt: Schema.DateTimeUtcFromString,
+  workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
 });
 export type AuthConnectDeviceRecord = typeof AuthConnectDeviceRecord.Type;
 
@@ -32,6 +33,15 @@ const ThumbprintInput = Schema.Struct({ proofKeyThumbprint: Schema.String });
 
 const RemoveAllExceptInput = Schema.Struct({
   keepProofKeyThumbprint: Schema.NullOr(Schema.String),
+});
+
+const SetConnectDeviceWorkspaceInput = Schema.Struct({
+  proofKeyThumbprint: Schema.String,
+  workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId),
+});
+
+const ClearConnectDeviceWorkspaceInput = Schema.Struct({
+  workspaceProfileId: T3WorkspaceProfileId,
 });
 
 /** T3 Connect device keys this environment lets in without asking. A key leaves when revoked. */
@@ -58,6 +68,15 @@ export class AuthConnectDeviceRepository extends Context.Service<
     ) => Effect.Effect<boolean, AuthPairingLinkRepositoryError>;
     readonly removeAllExcept: (
       keepProofKeyThumbprint: string | null,
+    ) => Effect.Effect<number, AuthPairingLinkRepositoryError>;
+    readonly getWorkspaceProfileId: (
+      proofKeyThumbprint: string,
+    ) => Effect.Effect<T3WorkspaceProfileId | null, AuthPairingLinkRepositoryError>;
+    readonly setWorkspaceProfileId: (
+      input: typeof SetConnectDeviceWorkspaceInput.Type,
+    ) => Effect.Effect<boolean, AuthPairingLinkRepositoryError>;
+    readonly clearWorkspaceProfileId: (
+      workspaceProfileId: T3WorkspaceProfileId,
     ) => Effect.Effect<number, AuthPairingLinkRepositoryError>;
   }
 >()("t3/persistence/AuthConnectDevices/AuthConnectDeviceRepository") {}
@@ -119,9 +138,46 @@ export const make = Effect.gen(function* () {
         SELECT
           proof_key_thumbprint AS "proofKeyThumbprint",
           client_json AS "client",
-          approved_at AS "approvedAt"
+          approved_at AS "approvedAt",
+          workspace_profile_id AS "workspaceProfileId"
         FROM auth_connect_devices
         ORDER BY approved_at DESC, proof_key_thumbprint
+      `,
+  });
+
+  const getWorkspaceProfileIdRows = SqlSchema.findAll({
+    Request: ThumbprintInput,
+    Result: Schema.Struct({ workspaceProfileId: Schema.NullOr(T3WorkspaceProfileId) }),
+    execute: ({ proofKeyThumbprint }) =>
+      sql`
+        SELECT workspace_profile_id AS "workspaceProfileId"
+        FROM auth_connect_devices
+        WHERE proof_key_thumbprint = ${proofKeyThumbprint}
+        LIMIT 1
+      `,
+  });
+
+  const setWorkspaceProfileIdRows = SqlSchema.findAll({
+    Request: SetConnectDeviceWorkspaceInput,
+    Result: Schema.Struct({ proofKeyThumbprint: Schema.String }),
+    execute: ({ proofKeyThumbprint, workspaceProfileId }) =>
+      sql`
+        UPDATE auth_connect_devices
+        SET workspace_profile_id = ${workspaceProfileId}
+        WHERE proof_key_thumbprint = ${proofKeyThumbprint}
+        RETURNING proof_key_thumbprint AS "proofKeyThumbprint"
+      `,
+  });
+
+  const clearWorkspaceProfileIdRows = SqlSchema.findAll({
+    Request: ClearConnectDeviceWorkspaceInput,
+    Result: Schema.Struct({ proofKeyThumbprint: Schema.String }),
+    execute: ({ workspaceProfileId }) =>
+      sql`
+        UPDATE auth_connect_devices
+        SET workspace_profile_id = NULL
+        WHERE workspace_profile_id = ${workspaceProfileId}
+        RETURNING proof_key_thumbprint AS "proofKeyThumbprint"
       `,
   });
 
@@ -184,6 +240,30 @@ export const make = Effect.gen(function* () {
       Effect.mapError(sqlError("AuthConnectDeviceRepository.removeAllExcept")),
     );
 
+  const getWorkspaceProfileId: AuthConnectDeviceRepository["Service"]["getWorkspaceProfileId"] = (
+    proofKeyThumbprint,
+  ) =>
+    getWorkspaceProfileIdRows({ proofKeyThumbprint }).pipe(
+      NodeSqliteClient.readOnly,
+      Effect.map((rows) => rows[0]?.workspaceProfileId ?? null),
+      Effect.mapError(sqlError("AuthConnectDeviceRepository.getWorkspaceProfileId")),
+    );
+
+  const setWorkspaceProfileId: AuthConnectDeviceRepository["Service"]["setWorkspaceProfileId"] = (
+    input,
+  ) =>
+    setWorkspaceProfileIdRows(input).pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.mapError(sqlError("AuthConnectDeviceRepository.setWorkspaceProfileId")),
+    );
+
+  const clearWorkspaceProfileId: AuthConnectDeviceRepository["Service"]["clearWorkspaceProfileId"] =
+    (workspaceProfileId) =>
+      clearWorkspaceProfileIdRows({ workspaceProfileId }).pipe(
+        Effect.map((rows) => rows.length),
+        Effect.mapError(sqlError("AuthConnectDeviceRepository.clearWorkspaceProfileId")),
+      );
+
   return {
     trust,
     trustFromActiveConnectRequest,
@@ -191,6 +271,9 @@ export const make = Effect.gen(function* () {
     list,
     remove,
     removeAllExcept,
+    getWorkspaceProfileId,
+    setWorkspaceProfileId,
+    clearWorkspaceProfileId,
   } satisfies AuthConnectDeviceRepository["Service"];
 });
 

@@ -362,6 +362,14 @@ const CommandPaletteResultRow = memo(function CommandPaletteResultRow(props: {
       }}
     >
       <CommandPaletteResultContent item={props.item} />
+      {props.item.sentFromLabel ? (
+        <span
+          data-testid="thread-sent-from-badge"
+          className="shrink-0 rounded-full border border-border/70 bg-muted/60 px-1.5 py-0.5 text-2xs font-medium leading-none text-muted-foreground"
+        >
+          {props.item.sentFromLabel}
+        </span>
+      ) : null}
       {props.item.titleTrailingContent}
       {props.isPending ? (
         <span className="inline-flex shrink-0">

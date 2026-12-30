@@ -22,9 +22,13 @@ import {
   type ManagedPolicySummary,
   globalIdleCompaction,
   isSecretReference,
+  getConcreteWorkspaceProfiles,
   normalizeMailboxQueueDeferrals,
   normalizeThreadViews,
+  normalizeWorkspaceProfiles,
+  resolveWorkspaceProfile,
   type SecretReference,
+  type T3WorkspaceProfileId,
   withIdleCompaction,
 } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
@@ -166,11 +170,41 @@ const normalizeServerSettings = (
   encodeServerSettings(settings).pipe(
     Effect.flatMap(decodeServerSettings),
     Effect.map(normalizeProviderInstances),
-    Effect.map((next) => ({
-      ...next,
-      threadViews: normalizeThreadViews(next.threadViews),
-      mailboxQueueDeferrals: normalizeMailboxQueueDeferrals(next.mailboxQueueDeferrals),
-    })),
+    Effect.map((next) => {
+      const topViews = normalizeThreadViews(next.threadViews);
+      const topDeferrals = normalizeMailboxQueueDeferrals(next.mailboxQueueDeferrals);
+      const normalizedWorkspaces = normalizeWorkspaceProfiles(
+        next.workspaces,
+        next.defaultWorkspaceId,
+      );
+      const concreteWorkspaces = getConcreteWorkspaceProfiles(normalizedWorkspaces.workspaces);
+      const soleConcrete = concreteWorkspaces.length === 1 ? concreteWorkspaces[0]! : null;
+      const migratedWorkspaces =
+        soleConcrete !== null &&
+        soleConcrete.threadViews.length === 0 &&
+        soleConcrete.mailboxQueueDeferrals.length === 0 &&
+        (topViews.length > 0 || topDeferrals.length > 0)
+          ? normalizedWorkspaces.workspaces.map((ws) =>
+              ws.id === soleConcrete.id
+                ? {
+                    ...ws,
+                    threadViews: topViews,
+                    mailboxQueueDeferrals: topDeferrals,
+                  }
+                : ws,
+            )
+          : normalizedWorkspaces.workspaces;
+      const defaultWorkspace =
+        migratedWorkspaces.find((ws) => ws.id === normalizedWorkspaces.defaultWorkspaceId) ??
+        migratedWorkspaces[0]!;
+      return {
+        ...next,
+        workspaces: migratedWorkspaces,
+        defaultWorkspaceId: normalizedWorkspaces.defaultWorkspaceId,
+        threadViews: defaultWorkspace.threadViews,
+        mailboxQueueDeferrals: defaultWorkspace.mailboxQueueDeferrals,
+      };
+    }),
     Effect.map((next) => withIdleCompaction(next, globalIdleCompaction(next))),
     Effect.map((next) => ({ ...next, ...deriveLegacyProjectOverrides(next) })),
     Effect.mapError(
@@ -233,6 +267,9 @@ export interface SettingsClient {
   readonly httpUsageLimitSources?: boolean;
   /** Client renders clickable inter-agent sender links directly in the folded message header. */
   readonly clickableAgentSender?: boolean;
+  readonly workspaceProfiles?: boolean;
+  /** Session-scoped workspace override for vanilla clients (absent/null uses defaultWorkspaceId). */
+  readonly workspaceProfileId?: T3WorkspaceProfileId | null | undefined;
 }
 
 export function redactServerSettingsForClient(
@@ -250,8 +287,22 @@ export function redactServerSettingsForClient(
     : mapSettingsSecretValues(redacted, (value) =>
         isSecretReference(value) ? SECRET_REDACTED : value,
       );
+  const vanillaWorkspace =
+    client.workspaceProfiles !== true
+      ? resolveWorkspaceProfile(
+          shaped.workspaces,
+          client.workspaceProfileId,
+          shaped.defaultWorkspaceId,
+        )
+      : null;
   return redactMcpServerSecrets({
     ...shaped,
+    ...(vanillaWorkspace !== null
+      ? {
+          threadViews: vanillaWorkspace.threadViews,
+          mailboxQueueDeferrals: vanillaWorkspace.mailboxQueueDeferrals,
+        }
+      : {}),
     observability: mapObservabilityUrls(shaped.observability, redactConfiguredUrl),
     secretProviders: withoutUnknownSecretProviderConfigs(shaped),
     // Older clients decode only "cliproxy" sources and reject the whole settings payload otherwise.

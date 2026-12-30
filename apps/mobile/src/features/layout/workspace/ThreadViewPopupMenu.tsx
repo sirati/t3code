@@ -1,6 +1,13 @@
-import { DEFAULT_THREAD_VIEW_ID, type ThreadView } from "@t3tools/contracts";
+import {
+  DEFAULT_THREAD_VIEW_ID,
+  getConcreteWorkspaceProfiles,
+  isEverythingWorkspaceId,
+  type T3WorkspaceProfile,
+  type T3WorkspaceProfileId,
+  type ThreadView,
+} from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
-import { T, useGT } from "gt-react-native";
+import { useGT } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
 import {
   BackHandler,
@@ -19,6 +26,7 @@ import { SymbolView } from "../../../components/ui/AppSymbol";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { cn } from "../../../lib/cn";
 import { useStableCallback } from "../../../lib/useStableCallback";
+import { ThreadGroupIcon } from "../../threads/ThreadGroupEditSheet";
 import { registerThreadViewPopupGestureController } from "./threadViewPopupController";
 import { useAppearancePreferences } from "../../settings/appearance/AppearancePreferencesProvider";
 import {
@@ -44,6 +52,10 @@ interface LocalLayoutRect {
 export interface ThreadViewPopupMenuProps {
   readonly views: ReadonlyArray<ThreadView>;
   readonly activeView: ThreadView;
+  readonly workspaces?: ReadonlyArray<T3WorkspaceProfile>;
+  readonly activeWorkspace?: T3WorkspaceProfile;
+  readonly onSelectWorkspace?: (workspaceId: T3WorkspaceProfileId) => void;
+  readonly onManageWorkspaces?: () => void;
   readonly anchor: ThreadViewPopupAnchor | null;
   readonly gestureActive: boolean;
   readonly initialPointer: PopupPoint | null;
@@ -83,8 +95,17 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
 
   const canEditCurrent = activeView.id !== DEFAULT_THREAD_VIEW_ID;
   const [editAction, newAction] = getThreadViewPopupActions(canEditCurrent);
+  const showWorkspacesStrip =
+    props.workspaces !== undefined &&
+    props.activeWorkspace !== undefined &&
+    props.onSelectWorkspace !== undefined &&
+    (getConcreteWorkspaceProfiles(props.workspaces).length > 1 ||
+      isEverythingWorkspaceId(props.activeWorkspace.id));
 
-  const estimatedHeight = Math.min(340, 56 + views.length * 46 + 16);
+  const estimatedHeight = Math.min(
+    380,
+    56 + (showWorkspacesStrip ? 44 : 0) + views.length * 46 + 16,
+  );
   const frame = computeThreadViewPopupFrame({
     anchor,
     windowWidth: window.width,
@@ -402,15 +423,19 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
                     hovered ? "bg-primary/15" : selected ? "bg-subtle" : "bg-transparent",
                   )}
                 >
-                  <SymbolView
-                    name={view.mode === "mailbox" ? "envelope.badge" : "square.grid.2x2"}
-                    size={16}
-                    tintColorClassName={
-                      hovered || view.mode === "mailbox"
-                        ? "accent-primary"
-                        : "accent-foreground-muted"
-                    }
-                  />
+                  {view.icon ? (
+                    <ThreadGroupIcon icon={view.icon} size={16} />
+                  ) : (
+                    <SymbolView
+                      name={view.mode === "mailbox" ? "envelope.badge" : "square.grid.2x2"}
+                      size={16}
+                      tintColorClassName={
+                        hovered || view.mode === "mailbox"
+                          ? "accent-primary"
+                          : "accent-foreground-muted"
+                      }
+                    />
+                  )}
                   <Text
                     className={cn(
                       "min-w-0 flex-1 text-sm font-t3-medium",
@@ -420,13 +445,6 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
                   >
                     {view.name}
                   </Text>
-                  {view.mode === "mailbox" ? (
-                    <View className="rounded bg-primary/15 px-1.5 py-0.5">
-                      <Text className="text-[10px] font-t3-medium text-primary">
-                        <T>Mailbox</T>
-                      </Text>
-                    </View>
-                  ) : null}
                   {selected ? (
                     <SymbolView name="checkmark" size={15} tintColorClassName="accent-primary" />
                   ) : null}
@@ -435,6 +453,68 @@ export function ThreadViewPopupMenu(props: ThreadViewPopupMenuProps) {
             })}
           </ScrollView>
         </View>
+
+        {showWorkspacesStrip ? (
+          <View className="flex-row items-center gap-1.5 border-t border-border-subtle px-2 py-1.5">
+            <ScrollView
+              horizontal
+              bounces={false}
+              showsHorizontalScrollIndicator={false}
+              className="flex-1"
+              contentContainerStyle={{ gap: 6 }}
+            >
+              {props.workspaces!.map((workspace) => {
+                const isSelected = workspace.id === props.activeWorkspace!.id;
+                return (
+                  <Pressable
+                    key={workspace.id}
+                    testID={`thread-view-popup-workspace-${workspace.id}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: isSelected }}
+                    onPress={() => {
+                      props.onSelectWorkspace!(workspace.id);
+                      props.onClose();
+                    }}
+                    className={cn(
+                      "rounded-full border px-2.5 py-1",
+                      isSelected
+                        ? "border-primary/40 bg-primary/15"
+                        : "border-border-subtle bg-subtle",
+                    )}
+                  >
+                    <Text
+                      className={cn(
+                        "text-xs font-t3-medium",
+                        isSelected ? "text-primary" : "text-foreground",
+                      )}
+                      numberOfLines={1}
+                    >
+                      {workspace.name}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+            {props.onManageWorkspaces ? (
+              <Pressable
+                testID="thread-view-popup-manage-workspaces"
+                accessibilityRole="button"
+                accessibilityLabel={gt`Manage workspaces`}
+                onPress={() => {
+                  props.onClose();
+                  props.onManageWorkspaces?.();
+                }}
+                className="size-7 items-center justify-center rounded-full border border-border-subtle bg-subtle"
+              >
+                <SymbolView
+                  name="gearshape"
+                  size={13}
+                  tintColorClassName="accent-foreground-muted"
+                />
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
       </View>
     </View>
   );

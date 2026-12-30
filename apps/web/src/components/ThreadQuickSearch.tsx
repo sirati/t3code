@@ -19,6 +19,7 @@ import { useDeferredValue, useRef, useState, type KeyboardEvent } from "react";
 
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useThreadViews } from "../hooks/useThreadViews";
+import { useWorkspaceProfiles } from "../hooks/useWorkspaceProfiles";
 import { useArchivedThreadSnapshots } from "../lib/archivedThreadsState";
 import { useConnectedEnvironmentIds } from "../state/environments";
 import { primaryServerKeybindingsAtom } from "../state/server";
@@ -79,6 +80,7 @@ export function ThreadQuickSearch(props: ThreadQuickSearchProps) {
   const navigate = useNavigate();
   const { activeThread } = useHandleNewThread();
   const { views, activeView, selectView } = useThreadViews();
+  const { getThreadPlacement, getSentFromLabel } = useWorkspaceProfiles();
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const { projectByKey } = useProjectLookups();
   const isSearchingQuery = deferredQuery.trim().length > 0;
@@ -143,6 +145,34 @@ export function ThreadQuickSearch(props: ThreadQuickSearchProps) {
       ? threadItems
       : [...threadItems, ...archivedThreadItems.filter((item) => !liveValues.has(item.value))];
 
+  const settledThreadKeys = new Set<string>();
+  const archivedThreadKeys = new Set<string>();
+  const otherWorkspaceThreadKeys = new Set<string>();
+  const sentFromLabelByThreadKey = new Map<string, string>();
+  for (const item of combinedThreadItems) {
+    if (!item.threadRef) continue;
+    const key = `${item.threadRef.environmentId}:${item.threadRef.threadId}`;
+    const ref = {
+      environmentId: item.threadRef.environmentId,
+      id: item.threadRef.threadId,
+      archivedAt: item.archived ? "1970-01-01T00:00:00.000Z" : null,
+      settledOverride: null,
+    };
+    const sentFrom = getSentFromLabel(ref);
+    if (sentFrom) {
+      sentFromLabelByThreadKey.set(key, sentFrom);
+    }
+    const placement = getThreadPlacement(ref);
+    if (placement === "otherWorkspaces") {
+      otherWorkspaceThreadKeys.add(key);
+      archivedThreadKeys.add(key);
+    } else if (placement === "settled") {
+      settledThreadKeys.add(key);
+    } else if (placement === "archived") {
+      archivedThreadKeys.add(key);
+    }
+  }
+
   const viewItems = buildQuickThreadSearchViewItems(
     {
       views,
@@ -171,6 +201,10 @@ export function ThreadQuickSearch(props: ThreadQuickSearchProps) {
         pinMode: resolveEffectivePinMode(activeView),
         pinnedThreadKeys: threadViewPinnedKeysSet(activeView),
         unpinnedThreadKeys: threadViewUnpinnedKeysSet(activeView),
+        settledThreadKeys,
+        archivedThreadKeys,
+        otherWorkspaceThreadKeys,
+        sentFromLabelByThreadKey,
       },
       query: deferredQuery,
       activeThreadValue,

@@ -45,7 +45,14 @@ function titleMenu(items: ReadonlyArray<AppBarMenuItem>, id: string): StackHeade
       const icon = item.icon ? { type: "sfSymbol" as const, name: item.icon } : undefined;
       return "items" in item
         ? { ...titleMenu(item.items, childId), title: item.title, icon }
-        : { ...item, id: childId, type: "menuItem", itemType: "action", icon };
+        : {
+            ...item,
+            id: childId,
+            type: "menuItem",
+            itemType: "action",
+            ...(item.selected ? { state: "on" as const } : undefined),
+            icon,
+          };
     }),
   };
 }

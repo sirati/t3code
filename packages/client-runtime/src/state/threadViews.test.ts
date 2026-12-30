@@ -1,17 +1,23 @@
 import {
   DEFAULT_THREAD_VIEW,
   DEFAULT_THREAD_VIEW_ID,
+  EVERYTHING_WORKSPACE_PROFILE,
   EnvironmentId,
+  IsoDateTime,
   MessageId,
   ProjectId,
   ThreadId,
+  type T3WorkspaceProfile,
   type ThreadView,
+  type ThreadWorkspaceStateEntry,
   type UrgentThreadMap,
   urgentThreadMapKey,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentThreadShell } from "./models.ts";
+import { hasUnseenCompletion } from "./threadStatus.ts";
+import { projectThreadShellForWorkspace } from "./workspaceProfiles.ts";
 import {
   buildMailboxDeferralOptions,
   buildThreadListItems,
@@ -1185,79 +1191,6 @@ describe("per-view 4h mailbox snooze with empty-queue auto-return", () => {
       resolveActiveThreadView(cleared, "inbox-a").mailboxSnoozes.map((s) => s.threadKey),
     ).toEqual([`${ENV_A}:a`]);
   });
-  it("builds working-requeue deferral metadata and gates empty-composer mailbox requeue eligibility", () => {
-    const anchor = findLastUserMessageAnchor({
-      visibleTurnItems: [
-        {
-          item: {
-            type: "user_message",
-            messageId: MessageId.make("user-1"),
-            text: "Check retry behavior",
-          },
-        },
-        {
-          item: {
-            type: "user_message",
-            messageId: MessageId.make("delegated-1"),
-            text: "Child task update",
-            senderThreadId: ThreadId.make("child-1"),
-          },
-        },
-      ],
-    });
-    expect(anchor).toEqual({ id: MessageId.make("user-1"), text: "Check retry behavior" });
-
-    expect(
-      buildMailboxDeferralOptions({ isWorking: false, anchorMessage: anchor }),
-    ).toBeUndefined();
-    expect(buildMailboxDeferralOptions({ isWorking: true, anchorMessage: anchor })).toEqual({
-      requeuedWhileWorking: true,
-      anchorMessageId: MessageId.make("user-1"),
-      anchorMessageText: "Check retry behavior",
-    });
-
-    const topLevel = makeThread("top-level");
-    const archived = makeThread("archived", { archivedAt: NOW });
-    const delegated = makeThread("delegated", {
-      delegatedFrom: {
-        environmentId: ENV_A,
-        threadId: topLevel.id,
-        title: "Parent",
-      } as EnvironmentThreadShell["delegatedFrom"],
-    });
-    const subagent = makeThread("subagent", {
-      lineage: {
-        parentThreadId: topLevel.id,
-        relationshipToParent: "subagent",
-        rootThreadId: topLevel.id,
-      } as EnvironmentThreadShell["lineage"],
-    });
-
-    expect(isThreadMailboxQueueable(topLevel)).toBe(true);
-    expect(isThreadMailboxQueueable(archived)).toBe(false);
-    expect(isThreadMailboxQueueable(delegated)).toBe(false);
-    expect(isThreadMailboxQueueable(subagent)).toBe(false);
-
-    const eligible = {
-      isMailboxMode: true,
-      isDraft: false,
-      queueable: true,
-      hasContent: false,
-      editingQueuedMessage: false,
-      dictationActive: false,
-      pendingInput: false,
-      interactionLocked: false,
-    } as const;
-    expect(canShowMailboxComposerRequeue(eligible)).toBe(true);
-    expect(canShowMailboxComposerRequeue({ ...eligible, isMailboxMode: false })).toBe(false);
-    expect(canShowMailboxComposerRequeue({ ...eligible, isDraft: true })).toBe(false);
-    expect(canShowMailboxComposerRequeue({ ...eligible, queueable: false })).toBe(false);
-    expect(canShowMailboxComposerRequeue({ ...eligible, hasContent: true })).toBe(false);
-    expect(canShowMailboxComposerRequeue({ ...eligible, editingQueuedMessage: true })).toBe(false);
-    expect(canShowMailboxComposerRequeue({ ...eligible, dictationActive: true })).toBe(false);
-    expect(canShowMailboxComposerRequeue({ ...eligible, pendingInput: true })).toBe(false);
-    expect(canShowMailboxComposerRequeue({ ...eligible, interactionLocked: true })).toBe(false);
-  });
 
   it("surfaces urgent threads at the top of mailbox views, overriding deferrals, per-view snoozes, and working/notSettled shelves", () => {
     const unread = makeThread("unread", {
@@ -1375,5 +1308,184 @@ describe("per-view 4h mailbox snooze with empty-queue auto-return", () => {
     expect(clearedPartition.activeThreads.map((t) => t.id)).toEqual(["unread", "deferred-urgent"]);
     expect(clearedPartition.workingThreads.map((t) => t.id)).toEqual(["working-urgent"]);
     expect(clearedPartition.notSettledThreads.map((t) => t.id)).toEqual(["read-idle-urgent"]);
+  });
+
+  it("builds working-requeue deferral metadata and gates empty-composer mailbox requeue eligibility", () => {
+    const anchor = findLastUserMessageAnchor({
+      visibleTurnItems: [
+        {
+          item: {
+            type: "user_message",
+            messageId: MessageId.make("user-1"),
+            text: "Check retry behavior",
+          },
+        },
+        {
+          item: {
+            type: "user_message",
+            messageId: MessageId.make("delegated-1"),
+            text: "Child task update",
+            senderThreadId: ThreadId.make("child-1"),
+          },
+        },
+      ],
+    });
+    expect(anchor).toEqual({ id: MessageId.make("user-1"), text: "Check retry behavior" });
+
+    expect(
+      buildMailboxDeferralOptions({ isWorking: false, anchorMessage: anchor }),
+    ).toBeUndefined();
+    expect(buildMailboxDeferralOptions({ isWorking: true, anchorMessage: anchor })).toEqual({
+      requeuedWhileWorking: true,
+      anchorMessageId: MessageId.make("user-1"),
+      anchorMessageText: "Check retry behavior",
+    });
+
+    const topLevel = makeThread("top-level");
+    const archived = makeThread("archived", { archivedAt: NOW });
+    const delegated = makeThread("delegated", {
+      delegatedFrom: {
+        environmentId: ENV_A,
+        threadId: topLevel.id,
+        title: "Parent",
+      } as EnvironmentThreadShell["delegatedFrom"],
+    });
+    const subagent = makeThread("subagent", {
+      lineage: {
+        parentThreadId: topLevel.id,
+        relationshipToParent: "subagent",
+        rootThreadId: topLevel.id,
+      } as EnvironmentThreadShell["lineage"],
+    });
+
+    expect(isThreadMailboxQueueable(topLevel)).toBe(true);
+    expect(isThreadMailboxQueueable(archived)).toBe(false);
+    expect(isThreadMailboxQueueable(delegated)).toBe(false);
+    expect(isThreadMailboxQueueable(subagent)).toBe(false);
+
+    const eligible = {
+      isMailboxMode: true,
+      isDraft: false,
+      queueable: true,
+      hasContent: false,
+      editingQueuedMessage: false,
+      dictationActive: false,
+      pendingInput: false,
+      interactionLocked: false,
+    } as const;
+    expect(canShowMailboxComposerRequeue(eligible)).toBe(true);
+    expect(canShowMailboxComposerRequeue({ ...eligible, isMailboxMode: false })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, isDraft: true })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, queueable: false })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, hasContent: true })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, editingQueuedMessage: true })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, dictationActive: true })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, pendingInput: true })).toBe(false);
+    expect(canShowMailboxComposerRequeue({ ...eligible, interactionLocked: true })).toBe(false);
+  });
+
+  it("places globally settled workspace threads exclusively in settledThreads in Mailbox mode even with unseen completion, working-requeue deferral, mailbox snooze, sentFrom, or superseded urgent entry", () => {
+    const personal: T3WorkspaceProfile = {
+      id: "personal",
+      name: "Personal",
+      createdAt: IsoDateTime.make("2026-04-01T00:00:00.000Z"),
+      threadViews: [],
+      mailboxQueueDeferrals: [],
+    };
+    const workspaces = [personal, EVERYTHING_WORKSPACE_PROFILE];
+    const settledThreadId = ThreadId.make("agent-self-settled");
+    const settledKey = `${ENV_A}:${settledThreadId}`;
+
+    const rawSettled = makeThread("agent-self-settled", {
+      settledOverride: "settled",
+      settledAt: "2026-04-10T11:58:00.000Z",
+      lastVisitedAt: "2026-04-10T11:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T11:57:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+    const activeUnread = makeThread("still-active", {
+      lastVisitedAt: "2026-04-10T10:00:00.000Z",
+      latestRun: {
+        status: "completed",
+        completedAt: "2026-04-10T11:30:00.000Z",
+      } as EnvironmentThreadShell["latestRun"],
+    });
+
+    const staleWorkspaceStates: ThreadWorkspaceStateEntry[] = [
+      {
+        threadId: settledThreadId,
+        workspaceId: "personal",
+        seenAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+        lastSentAt: IsoDateTime.make("2026-04-10T10:00:00.000Z"),
+        sentFromWorkspaceId: "work",
+        settledAt: null,
+        archivedAt: null,
+        pinnedAt: IsoDateTime.make("2026-04-10T10:05:00.000Z"),
+        group: null,
+      },
+    ];
+
+    const deferrals = deferMailboxThread([], rawSettled, "2026-04-10T11:40:00.000Z", {
+      requeuedWhileWorking: true,
+      anchorMessageId: "m-1",
+      anchorMessageText: "finish this up",
+    });
+    const viewsWithSnooze = snoozeThreadInMailboxView(
+      [makeCustomView({ id: "mailbox-settle", name: "Mailbox", mode: "mailbox" })],
+      "mailbox-settle",
+      rawSettled,
+      "2026-04-10T11:45:00.000Z",
+    );
+    const mailboxView = resolveActiveThreadView(viewsWithSnooze, "mailbox-settle");
+    const supersededUrgentThreads: UrgentThreadMap = new Map([
+      [
+        urgentThreadMapKey({ environmentId: ENV_A, threadId: settledThreadId }),
+        {
+          messageId: MessageId.make("t3-user-msg:old-urgent"),
+          threadId: settledThreadId,
+          environmentId: ENV_A,
+          executiveSummary: "Earlier urgent notice",
+          urgentAt: "2026-04-10T11:50:00.000Z",
+        },
+      ],
+    ]);
+
+    for (const activeWorkspace of [personal, EVERYTHING_WORKSPACE_PROFILE]) {
+      const projectedSettled = projectThreadShellForWorkspace(rawSettled, {
+        activeWorkspace,
+        workspaces,
+        defaultWorkspaceId: "personal",
+        statesForThread: staleWorkspaceStates,
+        statesLoaded: true,
+      });
+
+      expect(projectedSettled.settledOverride).toBe("settled");
+      expect(hasUnseenCompletion(projectedSettled)).toBe(false);
+      expect(hasUnseenCompletion(activeUnread)).toBe(true);
+      expect(
+        isThreadInMailQueue(projectedSettled, {
+          now: NOW,
+          deferral: deferrals[0],
+          urgentThreads: supersededUrgentThreads,
+        }),
+      ).toBe(false);
+
+      const partition = partitionThreadList({
+        threads: [projectedSettled, activeUnread],
+        now: NOW,
+        mailboxMode: true,
+        sentFromThreadKeys: new Set([settledKey]),
+        mailboxQueueDeferrals: deferrals,
+        mailboxSnoozes: mailboxView.mailboxSnoozes,
+        urgentThreads: supersededUrgentThreads,
+      });
+      expect(partition.settledThreads.map((t) => t.id)).toEqual(["agent-self-settled"]);
+      expect(partition.activeThreads.map((t) => t.id)).toEqual(["still-active"]);
+      expect(partition.notSettledThreads).toEqual([]);
+      expect(partition.workingThreads).toEqual([]);
+      expect(partition.mailboxSnoozedThreads).toEqual([]);
+    }
   });
 });

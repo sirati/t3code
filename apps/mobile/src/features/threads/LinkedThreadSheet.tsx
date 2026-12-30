@@ -20,6 +20,12 @@ import {
   transitionThreadHistoryAutoLoad,
   type ThreadHistoryAutoLoadState,
 } from "@t3tools/client-runtime/state/threads";
+import {
+  type ForkDisruptionTimelineState,
+  deriveForkDisruptionTimelineState,
+  forkDisruptionTimelineLabelKey,
+  resolveUserMessagePresentation,
+} from "@t3tools/client-runtime/user-message";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { markdownWithCodexArtifactTemplateNames } from "@t3tools/shared/codexArtifactTemplatesMarkdown";
 import { T, useGT, useLocale, useMessages } from "gt-react-native";
@@ -47,6 +53,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
 import type { LinkedThreadRouteParams } from "./linkedThreadRoute";
 import { ReadOnlyComposerBar } from "./ReadOnlyComposerBar";
+import { ThreadContextDivider } from "./thread-context-divider";
 import { ThreadInspectorHeader, type ThreadInspectorPresentation } from "./thread-inspector-header";
 import { CommandOutputNotice } from "./thread-command-output";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
@@ -162,6 +169,7 @@ function ActivityRow(props: {
 function LinkedThreadEntry(props: {
   readonly entry: ThreadFeedEntry;
   readonly target: LinkedThreadTarget;
+  readonly forkDisruptionState: ForkDisruptionTimelineState;
 }) {
   const { entry } = props;
   const styles = useMarkdownPreviewStyles();
@@ -185,13 +193,32 @@ function LinkedThreadEntry(props: {
     );
   }
   if (entry.type !== "message" || entry.message.text.trim() === "") return null;
-  return entry.message.role === "user" ? (
-    <View className="max-w-[88%] self-end rounded-2xl bg-user-bubble px-3.5 py-2.5">
-      <Text selectable className="text-sm text-user-bubble-foreground">
-        {entry.message.text}
-      </Text>
-    </View>
-  ) : (
+  if (entry.message.role === "user") {
+    const presentation = resolveUserMessagePresentation(entry.message);
+    if (
+      presentation.attribution === "fork-disruption" &&
+      presentation.forkDisruption !== undefined
+    ) {
+      const kind = presentation.forkDisruption.kind;
+      const continued =
+        kind === "yield" &&
+        props.forkDisruptionState.byYieldMessageId.get(entry.message.id)?.continued === true;
+      return (
+        <ThreadContextDivider
+          label={m(forkDisruptionTimelineLabelKey({ kind, continued, active: false }))}
+          icon="arrow.triangle.branch"
+        />
+      );
+    }
+    return (
+      <View className="max-w-[88%] self-end rounded-2xl bg-user-bubble px-3.5 py-2.5">
+        <Text selectable className="text-sm text-user-bubble-foreground">
+          {presentation.text}
+        </Text>
+      </View>
+    );
+  }
+  return (
     <SelectableMarkdownText
       markdown={markdownWithCodexArtifactTemplateNames(entry.message.text, m)}
       textStyle={styles.nativeTextStyle}
@@ -306,6 +333,17 @@ export function LinkedThreadView(props: {
           resolve: m,
           locale,
         });
+  const forkDisruptionState = deriveForkDisruptionTimelineState(
+    feed.flatMap((entry) => (entry.type === "message" ? [entry.message] : [])),
+  );
+  const visibleFeed =
+    forkDisruptionState.absorbedContinueMessageIds.size === 0
+      ? feed
+      : feed.filter(
+          (entry) =>
+            entry.type !== "message" ||
+            !forkDisruptionState.absorbedContinueMessageIds.has(entry.message.id),
+        );
   const scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
   // Follows new items only while the reader is already at the end.
   const atEnd = useRef(true);
@@ -593,13 +631,18 @@ export function LinkedThreadView(props: {
                   ) : null}
                 </View>
               ) : null}
-              {feed.length === 0 ? (
+              {visibleFeed.length === 0 ? (
                 <Text className="text-sm text-foreground-muted">
                   <T>Nothing in this thread yet.</T>
                 </Text>
               ) : null}
-              {feed.map((entry) => (
-                <LinkedThreadEntry key={entry.id} entry={entry} target={target} />
+              {visibleFeed.map((entry) => (
+                <LinkedThreadEntry
+                  key={entry.id}
+                  entry={entry}
+                  target={target}
+                  forkDisruptionState={forkDisruptionState}
+                />
               ))}
               {failure === null ? null : <FailureCard failure={failure} stale onRetry={retry} />}
             </>

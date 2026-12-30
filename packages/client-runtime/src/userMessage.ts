@@ -6,6 +6,10 @@ import type {
   OrchestrationMessageContext,
   ReviewCommentContextRecord,
 } from "@t3tools/contracts/composerContext";
+import {
+  RESUME_AFTER_FORK_PROMPT,
+  YIELD_TO_FORK_PROMPT,
+} from "@t3tools/contracts/forkCacheMonitor";
 import type {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
@@ -41,6 +45,121 @@ const LEGACY_AUTOMATION_PREFIX = /^\[Triggered by schedule task: [^\r\n]+\]\r?\n
 /** A message that moved here with its thread; see `importedMessageEvents` on the server. */
 const MOVED_MESSAGE_ID = /^thread:import:[0-9a-f]+:\d+$/;
 const LEGACY_AUTOMATION_MESSAGE_ID = /^scheduled-task-message:(.+):\d+:(?:scheduled|manual)$/;
+
+const FORK_YIELD_MESSAGE_ID_PREFIXES = [
+  "cache-fork:yield-msg:",
+  "side-chat-fork:yield-msg:",
+] as const;
+
+const FORK_CONTINUE_MESSAGE_ID_PREFIXES = [
+  "cache-fork:continue-msg:",
+  "side-chat-fork:continue-msg:",
+] as const;
+
+const FORK_DISRUPTION_LABELS = {
+  yieldActive: msg("Disrupting thread to fork…"),
+  yieldSettled: msg("Disrupted thread to fork"),
+  yieldContinued: msg("Disrupted thread to fork · Continued"),
+  orphanContinue: msg("Continued after fork"),
+  queuedYield: msg("Disrupting thread to fork"),
+  queuedContinue: msg("Continuing after fork"),
+} as const;
+
+export interface ForkDisruptionMessageLike {
+  readonly id?: string | undefined;
+  readonly role: string;
+  readonly text: string;
+  readonly createdBy?: OrchestrationV2Actor | undefined;
+  readonly creationSource?: OrchestrationV2CreationSource | undefined;
+}
+
+export interface ForkDisruptionAttribution {
+  readonly kind: "yield" | "continue";
+}
+
+export interface ForkDisruptionTimelineMessage extends ForkDisruptionMessageLike {
+  readonly id: string;
+  readonly createdAt?: string | undefined;
+}
+
+export interface ForkDisruptionYieldState {
+  readonly continued: boolean;
+  readonly continueMessageId?: string | undefined;
+  readonly continueCreatedAt?: string | undefined;
+}
+
+export interface ForkDisruptionTimelineState {
+  readonly byYieldMessageId: ReadonlyMap<string, ForkDisruptionYieldState>;
+  readonly absorbedContinueMessageIds: ReadonlySet<string>;
+  readonly openYieldMessageId: string | null;
+}
+
+export function isForkYieldMessage(message: ForkDisruptionMessageLike): boolean {
+  if (message.role !== "user") return false;
+  if (FORK_YIELD_MESSAGE_ID_PREFIXES.some((prefix) => message.id?.startsWith(prefix) === true)) {
+    return true;
+  }
+  return message.text.trim() === YIELD_TO_FORK_PROMPT;
+}
+
+export function isForkContinueMessage(message: ForkDisruptionMessageLike): boolean {
+  if (message.role !== "user") return false;
+  if (FORK_CONTINUE_MESSAGE_ID_PREFIXES.some((prefix) => message.id?.startsWith(prefix) === true)) {
+    return true;
+  }
+  return (
+    message.createdBy === "system" &&
+    message.creationSource === "server" &&
+    message.text.trim() === RESUME_AFTER_FORK_PROMPT
+  );
+}
+
+export function forkDisruptionTimelineLabelKey(state: {
+  readonly kind: "yield" | "continue";
+  readonly continued: boolean;
+  readonly active: boolean;
+}): string {
+  if (state.kind === "continue") return FORK_DISRUPTION_LABELS.orphanContinue;
+  if (state.continued) return FORK_DISRUPTION_LABELS.yieldContinued;
+  return state.active ? FORK_DISRUPTION_LABELS.yieldActive : FORK_DISRUPTION_LABELS.yieldSettled;
+}
+
+export function forkDisruptionQueuedLabelKey(kind: "yield" | "continue"): string {
+  return kind === "continue"
+    ? FORK_DISRUPTION_LABELS.queuedContinue
+    : FORK_DISRUPTION_LABELS.queuedYield;
+}
+
+export function deriveForkDisruptionTimelineState(
+  messages: ReadonlyArray<ForkDisruptionTimelineMessage>,
+): ForkDisruptionTimelineState {
+  const byYieldMessageId = new Map<string, ForkDisruptionYieldState>();
+  const absorbedContinueMessageIds = new Set<string>();
+  let openYieldMessageId: string | null = null;
+
+  for (const message of messages) {
+    if (isForkYieldMessage(message)) {
+      byYieldMessageId.set(message.id, { continued: false });
+      openYieldMessageId = message.id;
+      continue;
+    }
+    if (isForkContinueMessage(message) && openYieldMessageId !== null) {
+      byYieldMessageId.set(openYieldMessageId, {
+        continued: true,
+        continueMessageId: message.id,
+        ...(message.createdAt === undefined ? {} : { continueCreatedAt: message.createdAt }),
+      });
+      absorbedContinueMessageIds.add(message.id);
+      openYieldMessageId = null;
+    }
+  }
+
+  return {
+    byYieldMessageId,
+    absorbedContinueMessageIds,
+    openYieldMessageId,
+  };
+}
 
 /** A recording shown as a player already has a visible attachment. Hide its inline file reference. */
 export function withoutVoiceReferences(
@@ -149,10 +268,12 @@ export function resolveUserMessagePresentation(message: {
   readonly context?: { readonly guest?: GuestMessageAttribution | undefined } | undefined;
 }): {
   readonly text: string;
-  readonly attribution: "automation" | "agent" | "t3code" | "guest" | null;
+  readonly attribution: "automation" | "agent" | "t3code" | "guest" | "fork-disruption" | null;
   readonly scheduledTaskId: ScheduledTaskId | undefined;
   /** Set when `attribution` is "guest". */
   readonly guestName?: string;
+  /** Set when `attribution` is "fork-disruption". */
+  readonly forkDisruption?: ForkDisruptionAttribution;
 } {
   if (message.role !== "user") {
     return { text: message.text, attribution: null, scheduledTaskId: undefined };
@@ -186,6 +307,22 @@ export function resolveUserMessagePresentation(message: {
       text: message.text.slice(legacyPrefix[0].length),
       attribution: "automation",
       scheduledTaskId: legacyTaskId === undefined ? undefined : ScheduledTaskId.make(legacyTaskId),
+    };
+  }
+  if (isForkYieldMessage(message)) {
+    return {
+      text: message.text,
+      attribution: "fork-disruption",
+      scheduledTaskId: undefined,
+      forkDisruption: { kind: "yield" },
+    };
+  }
+  if (isForkContinueMessage(message)) {
+    return {
+      text: message.text,
+      attribution: "fork-disruption",
+      scheduledTaskId: undefined,
+      forkDisruption: { kind: "continue" },
     };
   }
   return {

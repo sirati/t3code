@@ -1,6 +1,8 @@
 import { RegistryContext } from "@effect/atom-react";
 import type { EnvironmentThreadState } from "@t3tools/client-runtime/state/threads";
 import { RunId } from "@t3tools/contracts/baseSchemas";
+import { RESUME_AFTER_FORK_PROMPT } from "@t3tools/contracts/forkCacheMonitor";
+import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import type * as Atom from "effect/reactivity/Atom";
@@ -276,4 +278,39 @@ it("shows model mentions in a queued message as chips", async () => {
   await expect
     .element(page.getByText("model:codex/gpt-6.1", { exact: false }))
     .not.toBeInTheDocument();
+});
+
+it("renders a queued fork continue run as a compact non-editable system label", async () => {
+  setup();
+  const now = DateTime.makeUnsafe("2026-04-01T10:00:00.000Z");
+  state.workflow = {
+    activeRun: { id: RunId.make("run:active") },
+    canPromoteToSteer: false,
+    canSendNow: false,
+    queuedRuns: [
+      {
+        run: {
+          id: RunId.make("run:fork-continue"),
+          userMessageId: "cache-fork:continue-msg:queued-1",
+        },
+        text: RESUME_AFTER_FORK_PROMPT,
+        attachments: [],
+        stopBlocksPromotion: false,
+        startsOwnTurn: false,
+        message: {
+          id: "cache-fork:continue-msg:queued-1",
+          role: "user",
+          text: RESUME_AFTER_FORK_PROMPT,
+          createdBy: "system",
+          creationSource: "server",
+          createdAt: now,
+        },
+      },
+    ],
+  };
+  await using _screen = await renderQueue();
+
+  await expect.element(page.getByText("Continuing after fork")).toBeVisible();
+  expect(document.querySelector('[data-fork-disruption-queued="continue"]')).not.toBeNull();
+  await expect.element(page.getByRole("button", { name: "Edit queued message" })).toBeDisabled();
 });

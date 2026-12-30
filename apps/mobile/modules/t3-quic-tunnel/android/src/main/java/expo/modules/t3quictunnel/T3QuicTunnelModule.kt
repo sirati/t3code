@@ -39,6 +39,9 @@ class T3QuicTunnelModule : Module() {
     @JvmStatic external fun nativeDownloadFileToPath(requestJson: String): String?
     @JvmStatic external fun nativeGetDownloadProgress(destPath: String): String?
     @JvmStatic external fun nativeTakeTransferProfile(transferId: String): String?
+    @JvmStatic external fun nativeSetRpcEventHandler(handler: Any?): Boolean
+    @JvmStatic external fun nativeOpenRpcStream(requestJson: String): String?
+    @JvmStatic external fun nativeCloseRpcStream(streamId: Long)
 
     @JvmStatic
     fun isNativeLoaded(): Boolean = nativeLoaded.get()
@@ -159,14 +162,31 @@ class T3QuicTunnelModule : Module() {
     }
   }
 
+  @Suppress("unused")
+  fun onNativeRpcEvent(eventJson: String) {
+    try {
+      sendEvent("onQuicRpcEvent", mapOf("payload" to eventJson))
+    } catch (_: Exception) {
+      // Ignore event delivery errors during module teardown.
+    }
+  }
+
   override fun definition() = ModuleDefinition {
     Name("T3QuicTunnel")
 
+    Events("onQuicRpcEvent")
+
     OnCreate {
       registerHandoverMonitor()
+      if (nativeLoaded.get()) {
+        nativeSetRpcEventHandler(this@T3QuicTunnelModule)
+      }
     }
 
     OnDestroy {
+      if (nativeLoaded.get()) {
+        nativeSetRpcEventHandler(null)
+      }
       unregisterHandoverMonitor()
       localPortToRemoteHost.clear()
       remoteHostToLocalUrl.clear()
@@ -219,6 +239,16 @@ class T3QuicTunnelModule : Module() {
 
     AsyncFunction("downloadFileToPath") { requestJson: String ->
       if (!nativeLoaded.get()) null else nativeDownloadFileToPath(requestJson)
+    }
+
+    AsyncFunction("openRpcStream") { requestJson: String ->
+      if (!nativeLoaded.get()) null else nativeOpenRpcStream(requestJson)
+    }
+
+    Function("closeRpcStream") { streamId: Double ->
+      if (nativeLoaded.get() && streamId >= 0.0) {
+        nativeCloseRpcStream(streamId.toLong())
+      }
     }
   }
 }

@@ -244,6 +244,10 @@
       "types": "./src/connection/quicTelemetry.ts",
       "default": "./src/connection/quicTelemetry.ts"
     },
+    "./connection/webtransport-quic": {
+      "types": "./src/connection/webTransportQuic.ts",
+      "default": "./src/connection/webTransportQuic.ts"
+    },
     "./authorization": {
       "types": "./src/authorization/index.ts",
       "default": "./src/authorization/index.ts"

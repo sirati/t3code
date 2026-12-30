@@ -1,8 +1,10 @@
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
@@ -18,18 +20,22 @@ import type {
   ConnectionAttemptError,
   PreparedConnection,
 } from "./model.ts";
-import { credentialConnectionId } from "./routes.ts";
+import { connectionRouteId, connectionRoutes, credentialConnectionId } from "./routes.ts";
 
 const QUIC_PIN_HEAD_START_MS = 100;
 const QUIC_PREFERENCE_GRACE_MS = 300;
+// High-RTT WAN links (e.g. 300ms+ RTT with packet loss) need >1 RTT beyond a warm HTTPS probe
+// for a fresh QUIC handshake to finish without silently falling back to direct HTTPS/WSS.
+const QUIC_ADVERTISED_PREFERENCE_GRACE_MS = 2_000;
 const PARALLEL_HTTP_PROBE_TIMEOUT_MS = 2_500;
+export const QUIC_UPGRADE_INITIAL_CHECK_DELAY_MS = 3_000;
 
 export function isLoopbackHttpBaseUrl(httpBaseUrl: string): boolean {
   const parsed = URL.parse(httpBaseUrl);
   return parsed !== null && isLocalLoopbackHost(parsed.hostname);
 }
 
-type PinnedQuicHttpRaceResult<Q, H> =
+export type PinnedQuicHttpRaceResult<Q, H> =
   | { readonly _tag: "QuicHeadStart"; readonly quic: Q }
   | { readonly _tag: "QuicFirst"; readonly quic: Q; readonly httpFiber: Fiber.Fiber<H> }
   | { readonly _tag: "HttpFirst"; readonly http: H; readonly quicFiber: Fiber.Fiber<Q> };
@@ -107,7 +113,7 @@ export const checkRouteWithQuic = Effect.fnUntraced(function* (input: {
   const isMatchingQuic = (res: {
     readonly tunneled: Option.Option<ClientCapabilities.QuicTunneledEndpoint>;
     readonly descriptor: Option.Option<ExecutionEnvironmentDescriptor>;
-  }): boolean =>
+  }) =>
     Option.isSome(res.tunneled) &&
     Option.exists(res.descriptor, (value) => value.environmentId === environmentId);
 
@@ -176,6 +182,8 @@ export const resolveBearerWithQuic = Effect.fnUntraced(function* (input: {
     httpBaseUrl: string,
     wsBaseUrl: string,
     tunneled: boolean,
+    quicTunnelKey?: string,
+    quicRpcEligible?: boolean,
   ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
 }): Effect.fn.Return<PreparedConnection, ConnectionAttemptError> {
   const { entry, profile, quicGateway, httpClient, remote, credentials, authorizeWithEndpoint } =
@@ -210,7 +218,13 @@ export const resolveBearerWithQuic = Effect.fnUntraced(function* (input: {
     tunneled: ClientCapabilities.QuicTunneledEndpoint,
     tcpAlreadyFailed: boolean,
   ) =>
-    authorizeWithEndpoint(tunneled.httpBaseUrl, tunneled.wsBaseUrl, true).pipe(
+    authorizeWithEndpoint(
+      tunneled.httpBaseUrl,
+      tunneled.wsBaseUrl,
+      true,
+      tunneled.tunnelKey,
+      tunneled.quicRpcStreams !== false,
+    ).pipe(
       // Only fall back to direct TCP when direct TCP is actually reachable; if TCP already
       // failed or does not answer a bounded probe, preserve the QUIC error without stalling.
       Effect.catchTags({
@@ -314,30 +328,50 @@ export const resolveBearerWithQuic = Effect.fnUntraced(function* (input: {
       Option.some(descriptor),
       keepsItsHost,
     );
-    // If pinned QUIC is nearly ready right behind HTTPS, prefer QUIC within a brief grace window.
+    const advertisesQuic = descriptor.capabilities.quicTransport !== undefined;
+    const graceMs = advertisesQuic ? QUIC_ADVERTISED_PREFERENCE_GRACE_MS : QUIC_PREFERENCE_GRACE_MS;
     const gracedQuic = yield* Fiber.join(raced.quicFiber).pipe(
+      Effect.map((tunneled) => ({ _tag: "Resolved" as const, tunneled })),
       Effect.timeoutOrElse({
-        duration: QUIC_PREFERENCE_GRACE_MS,
-        orElse: () => Effect.succeedNone,
+        duration: graceMs,
+        orElse: () => Effect.succeed({ _tag: "TimedOut" as const }),
       }),
     );
-    if (Option.isSome(gracedQuic)) {
+    if (gracedQuic._tag === "Resolved" && Option.isSome(gracedQuic.tunneled)) {
       yield* remote.rememberCheckedDescriptor(
-        gracedQuic.value.httpBaseUrl,
+        gracedQuic.tunneled.value.httpBaseUrl,
         Option.some(descriptor),
         true,
       );
-      return yield* authorizeQuicWithFallback(gracedQuic.value, false);
+      return yield* authorizeQuicWithFallback(gracedQuic.tunneled.value, false);
     }
-    yield* Fiber.interrupt(raced.quicFiber);
-    if (descriptor.capabilities.quicTransport !== undefined) {
-      // Warm up / refresh the QUIC pin in the background so subsequent reconnects dial 0-RTT QUIC.
-      yield* quicGateway
-        .resolve({
+    if (gracedQuic._tag === "Resolved") {
+      // Pinned dial failed (e.g. rotated cert/port or no pin yet); dial the advertised pin now.
+      if (advertisesQuic) {
+        const discovered = yield* quicGateway.resolve({
           httpBaseUrl: profile.httpBaseUrl,
           wsBaseUrl: profile.wsBaseUrl,
-        })
-        .pipe(Effect.ignore, Effect.forkDetach);
+        });
+        if (Option.isSome(discovered)) {
+          yield* remote.rememberCheckedDescriptor(
+            discovered.value.httpBaseUrl,
+            Option.some(descriptor),
+            true,
+          );
+          return yield* authorizeQuicWithFallback(discovered.value, false);
+        }
+      }
+    } else {
+      yield* Fiber.interrupt(raced.quicFiber);
+      if (advertisesQuic) {
+        // Warm up / refresh the QUIC pin in the background so the live session upgrades.
+        yield* quicGateway
+          .resolve({
+            httpBaseUrl: profile.httpBaseUrl,
+            wsBaseUrl: profile.wsBaseUrl,
+          })
+          .pipe(Effect.ignore, Effect.forkDetach);
+      }
     }
     return yield* authorizeWithEndpoint(profile.httpBaseUrl, profile.wsBaseUrl, false);
   }
@@ -347,4 +381,88 @@ export const resolveBearerWithQuic = Effect.fnUntraced(function* (input: {
     return yield* authorizeQuicWithFallback(quicFallback.value, true);
   }
   return yield* failFromProbeError(raced.http.failure);
+});
+
+export function isQuicActive(prepared: PreparedConnection): boolean {
+  return isLoopbackHttpBaseUrl(prepared.httpBaseUrl) || prepared.quicRpc !== undefined;
+}
+
+export function canUpgradeLeaseToQuic(prepared: PreparedConnection): boolean {
+  return (
+    (prepared.target._tag === "BearerConnectionTarget" ||
+      prepared.target._tag === "PrimaryConnectionTarget") &&
+    prepared.descriptor?.capabilities.quicTransport !== undefined &&
+    !isQuicActive(prepared)
+  );
+}
+
+export const checkQuicUpgrade = Effect.fnUntraced(function* <S>(input: {
+  readonly prepared: PreparedConnection;
+  readonly latest: ConnectionCatalogEntry;
+  readonly quicGateway: QuicTunnelGatewayService;
+  readonly routeCooldowns: Ref.Ref<ReadonlyMap<string, bigint>>;
+  readonly silentRoutes: Ref.Ref<{
+    readonly generation: number;
+    readonly routes: ReadonlyMap<string, S>;
+  }>;
+  readonly backOffSilentRoute: (previous: S | undefined, now: bigint) => S;
+  readonly silentUntil: (entry: S) => bigint;
+  readonly isLiveLease: Effect.Effect<boolean>;
+  readonly upgradeTo: (
+    routeId: string,
+    options: { readonly cooldownKey: string; readonly requireQuicLoopback: true },
+  ) => Effect.Effect<void>;
+}) {
+  if (!canUpgradeLeaseToQuic(input.prepared)) return;
+  const activeId = connectionRouteId(input.prepared.target);
+  const activeRoute = connectionRoutes(input.latest).find(
+    (route) => connectionRouteId(route.target) === activeId,
+  );
+  if (activeRoute === undefined) {
+    return;
+  }
+  const endpoint =
+    activeRoute.target._tag === "PrimaryConnectionTarget"
+      ? {
+          httpBaseUrl: activeRoute.target.httpBaseUrl,
+          wsBaseUrl: activeRoute.target.wsBaseUrl,
+        }
+      : Option.isSome(activeRoute.profile) &&
+          activeRoute.profile.value._tag === "BearerConnectionProfile"
+        ? {
+            httpBaseUrl: activeRoute.profile.value.httpBaseUrl,
+            wsBaseUrl: activeRoute.profile.value.wsBaseUrl,
+          }
+        : null;
+  if (endpoint === null) {
+    return;
+  }
+  const upgradeKey = `${activeId}\0quic`;
+  const now = yield* Clock.monotonicTimeNanos;
+  const cooldowns = yield* Ref.get(input.routeCooldowns);
+  const silent = yield* Ref.get(input.silentRoutes);
+  const silentEntry = silent.routes.get(upgradeKey);
+  if (
+    (cooldowns.get(upgradeKey) ?? 0n) > now ||
+    (silentEntry !== undefined && input.silentUntil(silentEntry) > now)
+  ) {
+    return;
+  }
+  const probe =
+    input.quicGateway.resolvePinned !== undefined
+      ? input.quicGateway
+          .resolvePinned(endpoint)
+          .pipe(Effect.filterOrElse(Option.isSome, () => input.quicGateway.resolve(endpoint)))
+      : input.quicGateway.resolve(endpoint);
+  const tunneled = yield* probe;
+  yield* Ref.update(input.silentRoutes, (previous) => {
+    if (previous.generation !== silent.generation) return previous;
+    const routes = new Map(previous.routes);
+    if (Option.isSome(tunneled)) routes.delete(upgradeKey);
+    else routes.set(upgradeKey, input.backOffSilentRoute(previous.routes.get(upgradeKey), now));
+    return { generation: previous.generation, routes };
+  });
+  if (Option.isNone(tunneled)) return;
+  if (!(yield* input.isLiveLease)) return;
+  yield* input.upgradeTo(activeId, { cooldownKey: upgradeKey, requireQuicLoopback: true });
 });

@@ -13,6 +13,7 @@ import {
 import { T, useGT, useMessages } from "gt-react";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { getBrowserWebTransportManager } from "~/connection/quicPlatform";
 import {
   persistClientSettingsUpdate,
   useClientSettings,
@@ -130,7 +131,9 @@ function LabsSettings() {
         <McpGatewayRow />
         <SimlockHostsRow />
         <FastWorktreeCheckoutRow />
-        {window.desktopBridge?.quic !== undefined ? <QuicTransportRow /> : null}
+        {window.desktopBridge?.quic !== undefined || getBrowserWebTransportManager() !== null ? (
+          <QuicTransportRow />
+        ) : null}
       </SettingsSection>
     </SettingsPageContainer>
   );

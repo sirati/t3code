@@ -347,6 +347,7 @@ export function subscribeDedicatedTerminalWithFallback<
       const prepared = yield* SubscriptionRef.get(supervisor.prepared);
       if (
         Option.isNone(prepared) ||
+        prepared.value.quicRpc !== undefined ||
         prepared.value.descriptor?.capabilities.dedicatedTerminalStream !== true
       ) {
         return options.fallback();

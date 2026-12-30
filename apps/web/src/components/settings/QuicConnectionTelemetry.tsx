@@ -13,14 +13,18 @@ import {
   formatRate,
   formatRateAxis,
   isLegacyQuicSession,
+  isWebTransportQuicSession,
   matchTunnelsForEnvironment,
   type QuicHealthTone,
 } from "@t3tools/client-runtime/connection/quic-telemetry";
-import type {
-  DesktopQuicTelemetrySample,
-  DesktopQuicTunnelStatus,
-  QuicRedundancyMode,
-  QuicTransportClass,
+import {
+  QUIC_RPC_LANE_PRIORITIES,
+  QUIC_RPC_LANES,
+  type DesktopQuicTelemetrySample,
+  type DesktopQuicTunnelStatus,
+  type QuicRedundancyMode,
+  type QuicRpcLane,
+  type QuicTransportClass,
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { useEffect, useRef, useState } from "react";
@@ -129,6 +133,7 @@ function buildTrafficClassRows(
   // A t3-quic/1 server (older bridge build) has no per-type routing, datagrams or bulk sidecar:
   // every loopback connection is spliced raw onto one QUIC stream and counted as control.
   const legacy = connected && isLegacyQuicSession(tunnel);
+  const webTransport = connected && isWebTransportQuicSession(tunnel);
   const disconnectedHealth = (): { label: string; tone: TypeHealthTone } =>
     onDirectFallback
       ? { label: gt`HTTPS fallback`, tone: "degraded" }
@@ -154,7 +159,11 @@ function buildTrafficClassRows(
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return disconnectedHealth();
     if (lossPct >= 15) return { label: gt`Lossy`, tone: "degraded" };
-    if (dup > 1 || lossPct >= 2) return { label: gt`Dup ${{ factor: dup }}x`, tone: "guarded" };
+    if (dup > 1 || lossPct >= 2) {
+      return webTransport
+        ? { label: gt`Lossy`, tone: "guarded" }
+        : { label: gt`Dup ${{ factor: dup }}x`, tone: "guarded" };
+    }
     return { label: gt`Healthy`, tone: "healthy" };
   };
 
@@ -166,6 +175,7 @@ function buildTrafficClassRows(
   const videoHealth = (): { label: string; tone: TypeHealthTone } => {
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return disconnectedHealth();
+    if (webTransport) return interactiveHealth();
     if (legacy) return { label: gt`No datagrams`, tone: "guarded" };
     if (videoTotal > 0 && videoDropPct >= 15) return { label: gt`Dropping`, tone: "degraded" };
     if (videoFec > 0 || (videoTotal > 0 && videoDropPct >= 3)) {
@@ -177,6 +187,7 @@ function buildTrafficClassRows(
   const bulkHealth = (): { label: string; tone: TypeHealthTone } => {
     if (!tunnel) return { label: gt`Idle`, tone: "bypassed" };
     if (!connected) return disconnectedHealth();
+    if (webTransport) return interactiveHealth();
     if (legacy) return { label: gt`No sidecar`, tone: "guarded" };
     if (!bulkReady) return { label: gt`Sidecar reconnecting`, tone: "guarded" };
     if (lossPct >= 20) return { label: gt`Heavy FEC`, tone: "degraded" };
@@ -213,9 +224,11 @@ function buildTrafficClassRows(
     {
       id: "control",
       name: gt`Control`,
-      delivery: legacy
-        ? gt`t3-quic/1 raw stream · adaptive ${{ factor: dup }}x dup`
-        : gt`t3-quic/2 stream P100 · adaptive ${{ factor: dup }}x dup`,
+      delivery: webTransport
+        ? gt`WebTransport h3 · isolated RPC streams`
+        : legacy
+          ? gt`t3-quic/1 raw stream · adaptive ${{ factor: dup }}x dup`
+          : gt`t3-quic/2 stream P100 · adaptive ${{ factor: dup }}x dup`,
       healthLabel: ctrlH.label,
       healthTone: ctrlH.tone,
       detail: tunnel
@@ -225,7 +238,11 @@ function buildTrafficClassRows(
     {
       id: "terminal",
       name: gt`Terminal`,
-      delivery: legacy ? legacyDelivery : gt`Dedicated /api/terminals/ws P85 · isolated from /ws`,
+      delivery: webTransport
+        ? gt`WebTransport h3 · priority stream`
+        : legacy
+          ? legacyDelivery
+          : gt`Dedicated /api/terminals/ws P85 · isolated from /ws`,
       healthLabel: routedH.label,
       healthTone: routedH.tone,
       detail: tunnel
@@ -235,7 +252,11 @@ function buildTrafficClassRows(
     {
       id: "realtime-audio",
       name: gt`Realtime Audio`,
-      delivery: legacy ? legacyDelivery : gt`QUIC stream P80 · adaptive ${{ factor: dup }}x dup`,
+      delivery: webTransport
+        ? gt`WebTransport h3 · priority stream`
+        : legacy
+          ? legacyDelivery
+          : gt`QUIC stream P80 · adaptive ${{ factor: dup }}x dup`,
       healthLabel: routedH.label,
       healthTone: routedH.tone,
       detail: tunnel
@@ -245,9 +266,11 @@ function buildTrafficClassRows(
     {
       id: "realtime-media",
       name: gt`Realtime Video`,
-      delivery: legacy
-        ? legacyDelivery
-        : gt`Unreliable QUIC DATAGRAMs · 25% XOR FEC · stale-frame drop`,
+      delivery: webTransport
+        ? gt`WebTransport h3 · priority stream`
+        : legacy
+          ? legacyDelivery
+          : gt`Unreliable QUIC DATAGRAMs · 25% XOR FEC · stale-frame drop`,
       healthLabel: vidH.label,
       healthTone: vidH.tone,
       detail: tunnel
@@ -259,7 +282,11 @@ function buildTrafficClassRows(
     {
       id: "preview-tunnel",
       name: gt`Preview Tunnel`,
-      delivery: legacy ? legacyDelivery : gt`QUIC stream P25 · ordered local dev TCP`,
+      delivery: webTransport
+        ? gt`WebTransport h3 · priority stream`
+        : legacy
+          ? legacyDelivery
+          : gt`QUIC stream P25 · ordered local dev TCP`,
       healthLabel: routedH.label,
       healthTone: routedH.tone,
       detail: tunnel
@@ -269,8 +296,9 @@ function buildTrafficClassRows(
     {
       id: "bulk-snapshot",
       name: gt`Bulk Snapshot`,
-      delivery:
-        !tunnel || (bulkReady && !legacy)
+      delivery: webTransport
+        ? gt`WebTransport h3 · HTTP stream`
+        : !tunnel || (bulkReady && !legacy)
           ? gt`t3-quic-bulk/1 P0 express · Zstd · GF(2^8) MDS FEC`
           : bulkFallbackDelivery,
       healthLabel: blkH.label,
@@ -282,8 +310,9 @@ function buildTrafficClassRows(
     {
       id: "bulk-file",
       name: gt`Bulk File`,
-      delivery:
-        !tunnel || (bulkReady && !legacy)
+      delivery: webTransport
+        ? gt`WebTransport h3 · HTTP stream`
+        : !tunnel || (bulkReady && !legacy)
           ? gt`t3-quic-bulk/1 P1/P2 · direct-to-disk · MIME Zstd/raw`
           : bulkFallbackDelivery,
       healthLabel: blkH.label,
@@ -733,6 +762,71 @@ function TelemetryGraph({
   );
 }
 
+function rpcLaneDisplayName(lane: QuicRpcLane, gt: GtFn): string {
+  switch (lane) {
+    case "rpc-actions":
+      return gt`Actions`;
+    case "rpc-config":
+      return gt`Config`;
+    case "rpc-shell":
+      return gt`Shell`;
+    case "rpc-thread":
+      return gt`Threads`;
+    case "rpc-terminal":
+      return gt`Terminal`;
+    case "rpc-reads":
+      return gt`Reads`;
+    case "rpc-telemetry":
+      return gt`Telemetry`;
+  }
+}
+
+function RpcLanesStrip({ tunnel }: { readonly tunnel: DesktopQuicTunnelStatus }) {
+  const gt = useGT();
+  const streams = tunnel.rpcLaneStreams;
+  const bytes = tunnel.rpcLaneBytes;
+  const active = tunnel.rpcLaneActiveStreams;
+  if (!streams && !bytes) return null;
+  const totalStreams = (streams ?? []).reduce((sum, count) => sum + count, 0);
+  if (totalStreams === 0 && isLegacyQuicSession(tunnel)) return null;
+
+  return (
+    <div className="space-y-1.5 rounded-md border border-border/50 bg-background/50 p-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
+        <span className="font-medium text-foreground">{gt`Logical QUIC RPC streams`}</span>
+        <span className="font-mono text-muted-foreground">
+          {gt`${{ count: totalStreams }} streams across ${{ lanes: QUIC_RPC_LANES.length }} isolated lanes`}
+        </span>
+      </div>
+      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-7">
+        {QUIC_RPC_LANES.map((lane, idx) => {
+          const count = streams?.[idx] ?? 0;
+          const activeCount = active?.[idx] ?? 0;
+          const laneBytes = bytes?.[idx] ?? 0;
+          const priority = QUIC_RPC_LANE_PRIORITIES[lane];
+          return (
+            <div
+              key={lane}
+              className="rounded border border-border/40 bg-muted/20 px-2 py-1.5 text-2xs"
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="font-medium text-foreground">{rpcLaneDisplayName(lane, gt)}</span>
+                <span className="font-mono text-muted-foreground">{`P${priority}`}</span>
+              </div>
+              <div className="mt-0.5 font-mono text-muted-foreground">
+                {activeCount > 0
+                  ? gt`${{ active: activeCount }} active · ${{ total: count }}`
+                  : gt`${{ count }} streams`}
+              </div>
+              <div className="font-mono text-muted-foreground">{formatBytes(laneBytes)}</div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function TrafficClassTable({
   rows,
   onToggleClass,
@@ -806,6 +900,7 @@ function TunnelTelemetryCard({
   const samples1h = tunnel.history1h ?? [];
   const samples5m = tunnel.history5m ?? [];
   const legacy = tunnel.connected && isLegacyQuicSession(tunnel);
+  const webTransport = isWebTransportQuicSession(tunnel);
   const alpnLabel = tunnel.negotiatedAlpn ?? "t3-quic/2";
 
   // Until the tunnel has more history than the fast graph can hold, the 1 h graph would only
@@ -837,15 +932,17 @@ function TunnelTelemetryCard({
           </span>
         </div>
         <div className="font-mono text-2xs text-muted-foreground">
-          {gt`${{ factor: tunnel.redundancyFactor }}x | RTT ${{
-            rtt: tunnel.rttMs.toFixed(1),
-          }} ms | loss ${{ loss: lossPct.toFixed(1) }}% | dup ${{
-            sent: tunnel.duplicatesSent,
-          }}/${{ dropped: tunnel.duplicatesDroppedRx }} | mig ${{
-            migrations: tunnel.migrations,
-          }} | ↓${{ down: formatBytes(tunnel.bytesDown ?? 0) }} ↑${{
-            up: formatBytes(tunnel.bytesUp ?? 0),
-          }}`}
+          {webTransport
+            ? gt`RTT ${{ rtt: tunnel.rttMs.toFixed(1) }} ms | loss ${{ loss: lossPct.toFixed(1) }}% | mig ${{ migrations: tunnel.migrations }} | ↓${{ down: formatBytes(tunnel.bytesDown ?? 0) }} ↑${{ up: formatBytes(tunnel.bytesUp ?? 0) }}`
+            : gt`${{ factor: tunnel.redundancyFactor }}x | RTT ${{
+                rtt: tunnel.rttMs.toFixed(1),
+              }} ms | loss ${{ loss: lossPct.toFixed(1) }}% | dup ${{
+                sent: tunnel.duplicatesSent,
+              }}/${{ dropped: tunnel.duplicatesDroppedRx }} | mig ${{
+                migrations: tunnel.migrations,
+              }} | ↓${{ down: formatBytes(tunnel.bytesDown ?? 0) }} ↑${{
+                up: formatBytes(tunnel.bytesUp ?? 0),
+              }}`}
           {(tunnel.zeroRttAttempts ?? 0) > 0
             ? ` | ${gt`0-RTT ${{ accepted: tunnel.zeroRttAccepted ?? 0 }}/${{
                 attempts: tunnel.zeroRttAttempts ?? 0,
@@ -895,6 +992,7 @@ function TunnelTelemetryCard({
       </div>
 
       <TrafficClassTable rows={rows} onToggleClass={onToggleClass} />
+      <RpcLanesStrip tunnel={tunnel} />
     </div>
   );
 }
@@ -927,14 +1025,20 @@ export function QuicConnectionTelemetry({
     off: gt`Off (plain QUIC)`,
   };
 
+  const showRedundancySelector =
+    onChangeRedundancyMode !== undefined && redundancyMode !== undefined;
   const controlsBar =
-    onChangeRedundancyMode || onMigratePath ? (
+    showRedundancySelector || onMigratePath ? (
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-2xs text-muted-foreground">
-          <T>Packet duplication mode</T>
-        </span>
+        {showRedundancySelector ? (
+          <span className="text-2xs text-muted-foreground">
+            <T>Packet duplication mode</T>
+          </span>
+        ) : (
+          <span />
+        )}
         <div className="flex items-center gap-2">
-          {onChangeRedundancyMode && redundancyMode !== undefined ? (
+          {showRedundancySelector ? (
             <Select
               value={redundancyMode}
               onValueChange={(nextValue) => {

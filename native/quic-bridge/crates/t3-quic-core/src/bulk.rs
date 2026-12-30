@@ -77,6 +77,7 @@ pub struct BulkMetricsSnapshot {
     pub bulk_goodput_mbps: f64,
     pub bulk_priority_0_transfers: u64,
     pub direct_file_transfers: u64,
+    pub bulk_file_transfers: u64,
 }
 
 #[derive(Default)]
@@ -91,6 +92,7 @@ pub struct BulkMetricsAtomic {
     last_goodput_kbps: AtomicU64,
     priority_0_transfers: AtomicU64,
     direct_file_transfers: AtomicU64,
+    file_transfers: AtomicU64,
 }
 
 impl BulkMetricsAtomic {
@@ -111,10 +113,13 @@ impl BulkMetricsAtomic {
         }
     }
 
-    pub fn record_receive(&self, stats: &TransferStats) {
+    pub fn record_receive(&self, stats: &TransferStats, priority: BulkPriority) {
         self.transfers_received.fetch_add(1, Ordering::Relaxed);
         self.bytes_received
             .fetch_add(stats.bytes_transferred, Ordering::Relaxed);
+        if priority.is_express() {
+            self.priority_0_transfers.fetch_add(1, Ordering::Relaxed);
+        }
         let kbps = (stats.goodput_bps / 1_000.0).max(0.0) as u64;
         if kbps > 0 {
             self.last_goodput_kbps.store(kbps, Ordering::Relaxed);
@@ -123,6 +128,10 @@ impl BulkMetricsAtomic {
 
     pub fn record_direct_file(&self) {
         self.direct_file_transfers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_file_transfer(&self) {
+        self.file_transfers.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self, ready: bool, pipeline_depth: usize) -> BulkMetricsSnapshot {
@@ -139,6 +148,7 @@ impl BulkMetricsAtomic {
             bulk_goodput_mbps: (self.last_goodput_kbps.load(Ordering::Relaxed) as f64) / 1_000.0,
             bulk_priority_0_transfers: self.priority_0_transfers.load(Ordering::Relaxed),
             direct_file_transfers: self.direct_file_transfers.load(Ordering::Relaxed),
+            bulk_file_transfers: self.file_transfers.load(Ordering::Relaxed),
         }
     }
 }
@@ -301,6 +311,7 @@ impl BulkSink for SpooledBulkSink {
 /// Options for spooled bulk send/receive transfers.
 pub struct BulkTransferOptions {
     pub priority: BulkPriority,
+    pub is_file: bool,
     pub profiler: Option<ProfilerHandle>,
 }
 
@@ -308,6 +319,7 @@ impl Default for BulkTransferOptions {
     fn default() -> Self {
         Self {
             priority: BulkPriority::INTERACTIVE,
+            is_file: false,
             profiler: None,
         }
     }
@@ -506,7 +518,7 @@ impl BulkPlane {
         }
     }
 
-    /// Send a single spooled object over `quinn-bulk` with explicit semantic priority and optional profiler.
+    /// Send a single spooled object over `quinn-bulk` with priority, classification, and optional profiler.
     pub async fn send_spooled(
         &self,
         transfer_id: u32,
@@ -548,10 +560,13 @@ impl BulkPlane {
             handle.set_bytes(stats.bytes_transferred);
         }
         self.metrics.record_send(&stats, opts.priority);
+        if opts.is_file {
+            self.metrics.record_file_transfer();
+        }
         Ok(stats)
     }
 
-    /// Receive a single spooled object by transfer ID with optional profiler.
+    /// Receive a single spooled object by transfer ID with priority, classification, and optional profiler.
     pub async fn receive_spooled(
         &self,
         transfer_id: u32,
@@ -586,15 +601,19 @@ impl BulkPlane {
             .inner
             .into_rewound_file()
             .map_err(|e| format!("bulk receive spool rewind failed: {e}"))?;
-        self.metrics.record_receive(&stats);
+        self.metrics.record_receive(&stats, opts.priority);
+        if opts.is_file {
+            self.metrics.record_file_transfer();
+        }
         Ok((file, len, stats))
     }
 
-    /// Direct-to-disk download via [`FileBulkReceiver`] with live written-byte progress and profiler.
+    /// Direct-to-disk download via [`FileBulkReceiver`] with priority, live progress, and profiler.
     pub async fn receive_file_path(
         &self,
         transfer_id: u32,
         dest_path: &Path,
+        priority: BulkPriority,
         progress_bytes: Option<Arc<AtomicU64>>,
         profiler: Option<ProfilerHandle>,
     ) -> Result<(TransferStats, [u8; 32]), String> {
@@ -631,8 +650,9 @@ impl BulkPlane {
             .inner
             .verified_blake3()
             .ok_or_else(|| "direct file receiver missing verified blake3 digest".to_string())?;
-        self.metrics.record_receive(&stats);
+        self.metrics.record_receive(&stats, priority);
         self.metrics.record_direct_file();
+        self.metrics.record_file_transfer();
         Ok((stats, blake3_hash))
     }
 }

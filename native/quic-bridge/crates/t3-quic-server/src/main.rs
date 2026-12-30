@@ -53,6 +53,12 @@ enum ServerEvent {
         port: u16,
         #[serde(rename = "fingerprintSha256")]
         fingerprint_sha256: String,
+        #[serde(
+            rename = "webTransportFingerprintSha256",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        web_transport_fingerprint_sha256: Option<String>,
         alpn: String,
         #[serde(rename = "adaptiveRedundancy")]
         adaptive_redundancy: bool,
@@ -60,6 +66,8 @@ enum ServerEvent {
         bulk_sidecar: bool,
         #[serde(rename = "bulkPipelineDepth", default)]
         bulk_pipeline_depth: u32,
+        #[serde(rename = "quicRpcStreams", default)]
+        quic_rpc_streams: bool,
         #[serde(
             rename = "binaryHash",
             default,
@@ -77,6 +85,10 @@ enum ServerEvent {
         reattached: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         replaced: bool,
+    },
+    WebTransportCertRotated {
+        #[serde(rename = "webTransportFingerprintSha256")]
+        web_transport_fingerprint_sha256: String,
     },
 }
 
@@ -139,6 +151,7 @@ fn usage_and_exit() -> ! {
 
 fn ready_event(
     ready: &QuicServerReady,
+    web_transport_fingerprint_sha256: &str,
     binary_hash: &str,
     reattached: bool,
     replaced: bool,
@@ -147,10 +160,12 @@ fn ready_event(
         listen_addr: ready.listen_addr.clone(),
         port: ready.port,
         fingerprint_sha256: ready.fingerprint_sha256.clone(),
+        web_transport_fingerprint_sha256: Some(web_transport_fingerprint_sha256.to_string()),
         alpn: ready.alpn.clone(),
         adaptive_redundancy: ready.adaptive_redundancy,
         bulk_sidecar: ready.bulk_sidecar,
         bulk_pipeline_depth: ready.bulk_pipeline_depth,
+        quic_rpc_streams: ready.quic_rpc_streams,
         binary_hash: Some(binary_hash.to_string()),
         pid: Some(std::process::id()),
         protocol_version: Some(CONTROL_PROTOCOL_VERSION),
@@ -413,7 +428,10 @@ async fn connect_or_replace_existing(
         pid: reported_pid,
         protocol_version,
         ..
-    } = parsed;
+    } = parsed
+    else {
+        return ConnectAction::NoExistingDaemon;
+    };
 
     if reported_hash.as_deref() == Some(expected_binary_hash) {
         return ConnectAction::Matched(Box::new(MatchedConnection {
@@ -526,7 +544,13 @@ async fn try_reattach_existing(
             peer_line = reader.next_line() => {
                 match peer_line {
                     Ok(None) | Err(_) => break,
-                    Ok(Some(_)) => {}
+                    Ok(Some(line)) => {
+                        if let Ok(event @ ServerEvent::WebTransportCertRotated { .. }) =
+                            serde_json::from_str::<ServerEvent>(line.trim())
+                        {
+                            emit_event(&event);
+                        }
+                    }
                 }
             }
             maybe_in = stdin_lines.next_line() => {
@@ -587,6 +611,7 @@ async fn try_reattach_existing(
 fn spawn_control_socket_listener(
     sock_path: &Path,
     ready: QuicServerReady,
+    wt_fingerprint_rx: watch::Receiver<String>,
     binary_hash: String,
     cmd_tx: mpsc::Sender<DaemonCommand>,
 ) -> Option<(PathBuf, tokio::task::JoinHandle<()>)> {
@@ -604,41 +629,69 @@ fn spawn_control_socket_listener(
                 break;
             };
             let ready_info = ready.clone();
+            let mut wt_fp_rx = wt_fingerprint_rx.clone();
             let hash_clone = binary_hash.clone();
             let tx = cmd_tx.clone();
             tokio::spawn(async move {
                 let (r, mut w) = stream.into_split();
                 let mut lines = BufReader::new(r).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(cmd) = serde_json::from_str::<ControlCommand>(trimmed) else {
-                        continue;
-                    };
-                    let reply_ready =
-                        matches!(cmd, ControlCommand::Status | ControlCommand::Attach { .. });
-                    let is_status = matches!(cmd, ControlCommand::Status);
-                    if !is_status {
-                        let _ = tx
-                            .send(DaemonCommand::Control {
-                                cmd,
-                                from_control_socket: true,
-                            })
-                            .await;
-                    }
-                    if reply_ready
-                        && let Ok(mut reply) = serde_json::to_string(&ready_event(
-                            &ready_info,
-                            &hash_clone,
-                            true,
-                            false,
-                        ))
-                    {
-                        reply.push('\n');
-                        let _ = w.write_all(reply.as_bytes()).await;
-                        let _ = w.flush().await;
+                let mut attached = false;
+                loop {
+                    tokio::select! {
+                        Ok(()) = wt_fp_rx.changed(), if attached => {
+                            let new_fp = wt_fp_rx.borrow_and_update().clone();
+                            let event = ServerEvent::WebTransportCertRotated {
+                                web_transport_fingerprint_sha256: new_fp,
+                            };
+                            if let Ok(mut encoded) = serde_json::to_string(&event) {
+                                encoded.push('\n');
+                                if w.write_all(encoded.as_bytes()).await.is_err()
+                                    || w.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        maybe_line = lines.next_line() => {
+                            let Ok(Some(line)) = maybe_line else {
+                                break;
+                            };
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(cmd) = serde_json::from_str::<ControlCommand>(trimmed) else {
+                                continue;
+                            };
+                            let is_attach = matches!(cmd, ControlCommand::Attach { .. });
+                            let is_status = matches!(cmd, ControlCommand::Status);
+                            let reply_ready = is_status || is_attach;
+                            if is_attach {
+                                attached = true;
+                            }
+                            if !is_status {
+                                let _ = tx
+                                    .send(DaemonCommand::Control {
+                                        cmd,
+                                        from_control_socket: true,
+                                    })
+                                    .await;
+                            }
+                            if reply_ready {
+                                let live_wt_fp = wt_fp_rx.borrow_and_update().clone();
+                                if let Ok(mut reply) = serde_json::to_string(&ready_event(
+                                    &ready_info,
+                                    &live_wt_fp,
+                                    &hash_clone,
+                                    true,
+                                    false,
+                                )) {
+                                    reply.push('\n');
+                                    let _ = w.write_all(reply.as_bytes()).await;
+                                    let _ = w.flush().await;
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -729,8 +782,11 @@ async fn run_server(args: &[String]) -> Result<(), String> {
         replaced_existing,
     )
     .await?;
+    let mut wt_fp_rx = handle.wt_fingerprint_rx.clone();
+    let initial_wt_fp = wt_fp_rx.borrow_and_update().clone();
     emit_event(&ready_event(
         &handle.ready,
+        &initial_wt_fp,
         &binary_hash,
         false,
         replaced_existing,
@@ -744,6 +800,7 @@ async fn run_server(args: &[String]) -> Result<(), String> {
         spawn_control_socket_listener(
             sock_path,
             handle.ready.clone(),
+            handle.wt_fingerprint_rx.clone(),
             binary_hash.clone(),
             cmd_tx.clone(),
         )
@@ -825,6 +882,12 @@ async fn run_server(args: &[String]) -> Result<(), String> {
             _ = &mut detach_deadline, if detached => {
                 // No successor T3 server attached within grace period; exit cleanly.
                 break;
+            }
+            Ok(()) = wt_fp_rx.changed() => {
+                let new_fp = wt_fp_rx.borrow_and_update().clone();
+                emit_event(&ServerEvent::WebTransportCertRotated {
+                    web_transport_fingerprint_sha256: new_fp,
+                });
             }
             _ = sig_rx.changed() => {
                 match *sig_rx.borrow() {
@@ -1000,6 +1063,7 @@ mod tests {
         let (sock_cleanup, listener_task) = spawn_control_socket_listener(
             sock_path,
             handle.ready.clone(),
+            handle.wt_fingerprint_rx.clone(),
             binary_hash.to_string(),
             cmd_tx,
         )
@@ -1103,13 +1167,21 @@ mod tests {
         };
 
         let ServerEvent::ServerReady {
+            fingerprint_sha256,
+            web_transport_fingerprint_sha256,
             binary_hash,
             pid,
             protocol_version,
             reattached,
             replaced,
             ..
-        } = ready;
+        } = ready
+        else {
+            panic!("expected ServerReady event");
+        };
+        let wt_fp = web_transport_fingerprint_sha256.expect("expected WebTransport fingerprint");
+        assert_eq!(wt_fp.len(), 64);
+        assert_ne!(wt_fp, fingerprint_sha256);
         assert_eq!(binary_hash.as_deref(), Some(hash.as_str()));
         assert_eq!(pid, Some(std::process::id()));
         assert_eq!(protocol_version, Some(CONTROL_PROTOCOL_VERSION));
@@ -1282,11 +1354,19 @@ mod tests {
         let mut lines = BufReader::new(r).lines();
         let reply = lines.next_line().await.unwrap().unwrap();
         let ServerEvent::ServerReady {
+            web_transport_fingerprint_sha256,
             binary_hash,
             pid,
             protocol_version,
             ..
-        } = serde_json::from_str(reply.trim()).unwrap();
+        } = serde_json::from_str(reply.trim()).unwrap()
+        else {
+            panic!("expected ServerReady reply");
+        };
+        assert_eq!(
+            web_transport_fingerprint_sha256.as_deref().map(str::len),
+            Some(64)
+        );
         assert_eq!(binary_hash.as_deref(), Some(hash.as_str()));
         assert_eq!(pid, Some(std::process::id()));
         assert_eq!(protocol_version, Some(CONTROL_PROTOCOL_VERSION));

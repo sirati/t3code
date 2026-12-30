@@ -110,6 +110,7 @@ describe("mobile QUIC tunnel gateway when TCP is dead", () => {
         expect(Option.getOrNull(resolved)).toEqual({
           httpBaseUrl: localHttp,
           wsBaseUrl: localWs,
+          tunnelKey: `papa.example.ts.net:3773:${OLD_FP}`,
         });
 
         yield* Deferred.await(pinSaved);

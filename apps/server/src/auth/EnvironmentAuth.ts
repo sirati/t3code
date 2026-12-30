@@ -25,6 +25,7 @@ import {
   type DpopFailureReason as DpopFailureReasonType,
   EnvironmentAuthCredentialFailureReason,
   type EnvironmentAuthCredentialFailureReason as EnvironmentAuthCredentialFailureReasonType,
+  QUIC_RPC_TICKET_HEADER,
   mcpClientScopes,
 } from "@t3tools/contracts";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
@@ -938,6 +939,41 @@ export const make = Effect.gen(function* () {
     const dpopToken = parseDpopToken(request);
     const credential = resolveRequestCredential(request);
     if (!credential?.token) {
+      const rawRpcTicket = request.headers[QUIC_RPC_TICKET_HEADER];
+      const rpcTicket = typeof rawRpcTicket === "string" ? rawRpcTicket.trim() : "";
+      if (rpcTicket.length > 0) {
+        return sessions.verifyWebSocketToken(rpcTicket).pipe(
+          mapSessionVerificationErrors,
+          Effect.flatMap(rejectMcpClientAudience),
+          Effect.flatMap((verified) => {
+            if (verified.audience !== "rpc") {
+              return Effect.fail(
+                new ServerAuthInvalidCredentialError({
+                  diagnostic: "QUIC RPC ticket must be issued for the rpc audience.",
+                }),
+              );
+            }
+            if (
+              verified.proofKeyThumbprint !== undefined ||
+              verified.method === "dpop-access-token"
+            ) {
+              return Effect.fail(
+                new ServerAuthInvalidCredentialError({
+                  diagnostic: "DPoP-bound sessions cannot authenticate via x-t3-rpc-ticket.",
+                  dpopFailureReason: "invalid_proof",
+                }),
+              );
+            }
+            return Effect.succeed({
+              sessionId: verified.sessionId,
+              subject: verified.subject,
+              method: verified.method,
+              scopes: verified.scopes,
+              ...(verified.expiresAt ? { expiresAt: verified.expiresAt } : {}),
+            } satisfies AuthenticatedSession);
+          }),
+        );
+      }
       return Effect.fail(new ServerAuthMissingCredentialError({}));
     }
     if (

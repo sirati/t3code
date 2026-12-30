@@ -65,13 +65,11 @@ import * as ConnectionStorage from "./storage";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 import { clientPresentationMetadata } from "./clientMetadata";
 import {
-  canonicalQuicPinKey,
+  createDesktopQuicRpcTransport,
   createDesktopQuicTunnelGateway,
-  type DesktopQuicGatewayDependencies,
+  getBrowserWebTransportManager,
 } from "./quicPlatform";
 import { translatableDetail } from "@t3tools/client-runtime/errors";
-
-export { canonicalQuicPinKey, createDesktopQuicTunnelGateway, type DesktopQuicGatewayDependencies };
 
 function currentNetworkStatus(): "unknown" | "offline" | "online" {
   if (typeof navigator === "undefined") {
@@ -87,6 +85,9 @@ const layerConnectivity = Connectivity.layer({
       Effect.sync(() => {
         const online = () => {
           void window.desktopBridge?.quic?.migrateTunnels().catch(() => {});
+          void getBrowserWebTransportManager()
+            ?.handleNetworkChange()
+            .catch(() => {});
           Queue.offerUnsafe(queue, "online");
         };
         const offline = () => Queue.offerUnsafe(queue, "offline");
@@ -122,6 +123,9 @@ const networkPathChanges = Stream.callback<"network-changed">((queue) =>
         if (type === undefined || type === previous) return;
         previous = type;
         void window.desktopBridge?.quic?.migrateTunnels().catch(() => {});
+        void getBrowserWebTransportManager()
+          ?.handleNetworkChange()
+          .catch(() => {});
         Queue.offerUnsafe(queue, "network-changed");
       };
       connection.addEventListener("change", listener);
@@ -525,15 +529,14 @@ const layerCapabilities = Layer.effectContext(
       }),
     });
 
-    const quicGateway = createDesktopQuicTunnelGateway();
-
     return Context.make(ClientCapabilities.CloudSession, cloudSession).pipe(
       Context.add(ClientCapabilities.AnalyticsDevice, analyticsDevice),
       Context.add(ClientCapabilities.PrimaryEnvironmentAuth, primaryAuth),
       Context.add(ClientCapabilities.RelayDeviceIdentity, identity),
       Context.add(ClientCapabilities.ClientPresentation, presentation),
       Context.add(ClientCapabilities.SshEnvironmentGateway, ssh),
-      Context.add(ClientCapabilities.QuicTunnelGateway, quicGateway),
+      Context.add(ClientCapabilities.QuicTunnelGateway, createDesktopQuicTunnelGateway()),
+      Context.add(ClientCapabilities.QuicRpcTransport, createDesktopQuicRpcTransport()),
     );
   }),
 );

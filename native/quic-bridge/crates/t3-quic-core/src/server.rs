@@ -168,20 +168,23 @@ use crate::bulk::{
 };
 use crate::http_proxy::{
     STREAM_KIND_CONTROL, STREAM_KIND_DIRECT_FILE, STREAM_KIND_HTTP_BULK, STREAM_KIND_PREVIEW_VIDEO,
-    STREAM_KIND_RAW_TCP, STREAM_KIND_RECONNECT_PREFETCH, bridge_quic_and_tcp,
-    handle_server_direct_file_stream, handle_server_http_bulk_stream,
-    server_read_reconnect_prefetch_req, server_write_reconnect_prefetch_resp,
+    STREAM_KIND_RAW_TCP, STREAM_KIND_RECONNECT_PREFETCH, STREAM_KIND_RPC_STREAM,
+    bridge_quic_and_tcp, handle_server_direct_file_stream, handle_server_http_bulk_stream,
+    handle_server_rpc_stream, server_read_reconnect_prefetch_req,
+    server_write_reconnect_prefetch_resp,
 };
 use crate::preview_video::{PreviewVideoMetricsAtomic, handle_server_preview_video_stream};
 use crate::redundancy::{RedundancyMode, apply_redundancy_mode, server_redundancy_config};
 use crate::semantic::TransportClass;
-use crate::tls::load_or_create_server_identity;
+use crate::tls::{WebTransportCertManager, load_or_create_server_identity};
 use crate::transport::{
-    LEGACY_ALPN, build_bulk_server_config, build_endpoint_config, build_interactive_server_config,
-    is_bulk_initial_dcid,
+    LEGACY_ALPN, WEBTRANSPORT_ALPN, build_bulk_server_config, build_endpoint_config,
+    build_interactive_server_config, default_crypto_provider, is_bulk_initial_dcid,
 };
+use crate::webtransport::handle_webtransport_connection;
 
 const BULK_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
+const WT_CERT_ROTATION_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 /// Compute a deterministic BLAKE3 hex digest for the executable at `path`.
 ///
@@ -250,14 +253,18 @@ pub struct QuicServerReady {
     pub listen_addr: String,
     pub port: u16,
     pub fingerprint_sha256: String,
+    #[serde(rename = "webTransportFingerprintSha256")]
+    pub web_transport_fingerprint_sha256: String,
     pub alpn: String,
     pub adaptive_redundancy: bool,
     pub bulk_sidecar: bool,
     pub bulk_pipeline_depth: u32,
+    pub quic_rpc_streams: bool,
 }
 
 pub struct QuicServerHandle {
     pub ready: QuicServerReady,
+    pub wt_fingerprint_rx: watch::Receiver<String>,
     pub socket: Arc<AdaptiveRedundancySocket>,
     pub endpoint: quinn::Endpoint,
     upstream_tx: watch::Sender<SocketAddr>,
@@ -266,6 +273,10 @@ pub struct QuicServerHandle {
 }
 
 impl QuicServerHandle {
+    pub fn current_web_transport_fingerprint(&self) -> String {
+        self.wt_fingerprint_rx.borrow().clone()
+    }
+
     pub fn set_upstream(&self, upstream: SocketAddr) {
         let _ = self.upstream_tx.send(upstream);
     }
@@ -414,9 +425,9 @@ impl BulkSessionRegistry {
     }
 }
 
-fn negotiated_alpn(conn: &quinn::Connection) -> Option<String> {
-    conn.handshake_data()
-        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+fn extract_handshake_alpn(data: Box<dyn std::any::Any>) -> Option<String> {
+    data.downcast::<quinn::crypto::rustls::HandshakeData>()
+        .ok()
         .and_then(|h| h.protocol)
         .and_then(|p| String::from_utf8(p).ok())
 }
@@ -430,6 +441,8 @@ pub fn start_quic_server(
 ) -> Result<QuicServerHandle, String> {
     let identity = load_or_create_server_identity(cert_dir)
         .map_err(|e| format!("failed to initialize QUIC TLS identity: {e}"))?;
+    let wt_certs = WebTransportCertManager::load_or_create(cert_dir, default_crypto_provider())
+        .map_err(|e| format!("failed to initialize WebTransport TLS identity: {e}"))?;
 
     let socket = AdaptiveRedundancySocket::bind(listen_addr, server_redundancy_config(mode))
         .map_err(|e| format!("failed to bind QUIC UDP socket on {listen_addr}: {e}"))?;
@@ -437,7 +450,8 @@ pub fn start_quic_server(
         .local_addr()
         .map_err(|e| format!("failed to query bound UDP address: {e}"))?;
 
-    let interactive_server_cfg = build_interactive_server_config(&identity, &alpn)?;
+    let interactive_server_cfg =
+        build_interactive_server_config(&identity, Arc::clone(&wt_certs), &alpn)?;
     let (bulk_server_cfg, bulk_cc_bridge) = build_bulk_server_config(&identity, &socket)?;
     let bulk_server_cfg = Arc::new(bulk_server_cfg);
 
@@ -451,26 +465,42 @@ pub fn start_quic_server(
     )
     .map_err(|e| format!("failed to create QUIC server endpoint: {e}"))?;
 
+    let wt_fingerprint_rx = wt_certs.subscribe_fingerprint();
     let ready = QuicServerReady {
         listen_addr: bound_addr.to_string(),
         port: bound_addr.port(),
         fingerprint_sha256: identity.fingerprint_sha256,
+        web_transport_fingerprint_sha256: wt_certs.current_fingerprint(),
         alpn,
         adaptive_redundancy: !matches!(mode, RedundancyMode::Off),
         bulk_sidecar: true,
         bulk_pipeline_depth: DEFAULT_BULK_PIPELINE_DEPTH as u32,
+        quic_rpc_streams: true,
     };
 
     let (upstream_tx, upstream_rx) = watch::channel(initial_upstream);
     let (detached_tx, detached_rx) = watch::channel(false);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let upstream_connector = UpstreamConnector::new(
-        upstream_rx,
-        detached_rx,
-        shutdown_rx.clone(),
-    );
+    let upstream_connector = UpstreamConnector::new(upstream_rx, detached_rx, shutdown_rx.clone());
     let server_metrics = Arc::new(BulkMetricsAtomic::default());
     let registry = BulkSessionRegistry::spawn(server_metrics, Some(bulk_cc_bridge));
+
+    let wt_rotator_certs = Arc::clone(&wt_certs);
+    let mut wt_rotator_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = wt_rotator_shutdown.changed() => {
+                    if *wt_rotator_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(WT_CERT_ROTATION_CHECK_INTERVAL) => {
+                    let _ = wt_rotator_certs.rotate_if_needed();
+                }
+            }
+        }
+    });
 
     let accept_ep = endpoint.clone();
     let accept_sock = Arc::clone(&socket);
@@ -522,10 +552,26 @@ pub fn start_quic_server(
                     let connector = upstream_connector.clone();
                     let reg = registry.clone();
                     tokio::spawn(async move {
-                        let connecting = match incoming.accept() {
+                        let mut connecting = match incoming.accept() {
                             Ok(c) => c,
                             Err(_) => return,
                         };
+                        // Resolve ALPN at 0.5-RTT so fragmented post-quantum ClientHellos
+                        // never misroute `h3` WebTransport or legacy `t3-quic/1` sessions.
+                        let negotiated = connecting
+                            .handshake_data()
+                            .await
+                            .ok()
+                            .and_then(extract_handshake_alpn);
+
+                        if negotiated.as_deref() == Some(WEBTRANSPORT_ALPN) {
+                            let Ok(conn) = connecting.await else {
+                                return;
+                            };
+                            handle_webtransport_connection(conn, connector).await;
+                            return;
+                        }
+
                         let conn = match connecting.into_0rtt() {
                             Ok((conn, _zero_rtt_accepted)) => conn,
                             Err(connecting) => match connecting.await {
@@ -534,7 +580,7 @@ pub fn start_quic_server(
                             },
                         };
                         let _feeder = spawn_quinn_loss_feeder(conn.clone(), Arc::clone(&sock_clone));
-                        let is_legacy = negotiated_alpn(&conn).as_deref() == Some(LEGACY_ALPN);
+                        let is_legacy = negotiated.as_deref() == Some(LEGACY_ALPN);
 
                         if is_legacy {
                             while let Ok((send, recv)) = conn.accept_bi().await {
@@ -549,8 +595,8 @@ pub fn start_quic_server(
                         }
 
                         // v2 interactive session: supports STREAM_KIND_CONTROL, STREAM_KIND_RAW_TCP,
-                        // STREAM_KIND_HTTP_BULK, STREAM_KIND_BULK_BATCH, STREAM_KIND_DIRECT_FILE,
-                        // and STREAM_KIND_PREVIEW_VIDEO (unreliable QUIC DATAGRAM live video).
+                        // STREAM_KIND_HTTP_BULK, STREAM_KIND_DIRECT_FILE, and
+                        // STREAM_KIND_PREVIEW_VIDEO (unreliable QUIC DATAGRAM live video).
                         let (bulk_tx, bulk_rx) = watch::channel::<Option<Arc<BulkPlane>>>(None);
                         let video_metrics = Arc::new(PreviewVideoMetricsAtomic::default());
                         let mut registered_session_id: Option<[u8; 16]> = None;
@@ -671,6 +717,12 @@ pub fn start_quic_server(
                                         .await;
                                     });
                                 }
+                                STREAM_KIND_RPC_STREAM => {
+                                    let conn_upstream = connector.clone();
+                                    tokio::spawn(async move {
+                                        handle_server_rpc_stream(send, recv, conn_upstream).await;
+                                    });
+                                }
                                 _ => {
                                     let _ = send.finish();
                                 }
@@ -691,6 +743,7 @@ pub fn start_quic_server(
 
     Ok(QuicServerHandle {
         ready,
+        wt_fingerprint_rx,
         socket,
         endpoint,
         upstream_tx,
@@ -786,7 +839,10 @@ mod tests {
         assert_eq!(hash_a1.len(), 64);
         assert_eq!(hash_a1, hash_a2);
         assert_ne!(hash_a1, hash_b);
-        assert_eq!(hash_a1, blake3::hash(b"binary-payload-v1").to_hex().as_str());
+        assert_eq!(
+            hash_a1,
+            blake3::hash(b"binary-payload-v1").to_hex().as_str()
+        );
 
         let missing = dir.path().join("does-not-exist");
         let fallback_1 = compute_binary_hash_for_path(&missing);

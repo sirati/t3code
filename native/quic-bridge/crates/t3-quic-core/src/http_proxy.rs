@@ -45,8 +45,9 @@ use crate::preview_video::{
 };
 use crate::semantic::{
     BulkCompressionHint, BulkPriority, DisabledClassesAtomic, HEADER_BULK_COMPRESSION,
-    HEADER_BULK_PRIORITY, HEADER_QUIC_BULK_ACTIVE, HEADER_TRANSPORT_CLASS,
-    HEADER_UPDATE_TRANSFER_ID, SemanticMetricsAtomic, TransportClass, is_android_apk_update_path,
+    HEADER_BULK_PRIORITY, HEADER_QUIC_BULK_ACTIVE, HEADER_RPC_LANE, HEADER_TRANSPORT_CLASS,
+    HEADER_UPDATE_TRANSFER_ID, RpcLane, SemanticMetricsAtomic, TransportClass,
+    is_android_apk_update_path,
 };
 use crate::update_profile::{
     ActiveTransferProfiler, ProfilerHandle, SERVER_PROFILE_UPLOAD_PATH, STALL_THRESHOLD_MS,
@@ -63,6 +64,11 @@ pub const STREAM_KIND_DIRECT_FILE: u8 = 0x04;
 pub const STREAM_KIND_PREVIEW_VIDEO: u8 = 0x05;
 /// Safe read-only 0-RTT reconnect prefetch + idempotent bulk session registration.
 pub const STREAM_KIND_RECONNECT_PREFETCH: u8 = 0x06;
+/// Dedicated logical multi-stream QUIC RPC (`POST /api/rpc/quic`, NDJSON) with per-lane priority.
+pub const STREAM_KIND_RPC_STREAM: u8 = 0x07;
+
+const MAX_RPC_META_BYTES: usize = 64 * 1024;
+const MAX_RPC_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 const RECONNECT_PREFETCH_FLAG_BULK: u8 = 0x01;
 const MAX_RECONNECT_PREFETCH_PATHS: usize = 4;
@@ -82,7 +88,7 @@ const FRAME_ERROR_CLOSE: u8 = 0x05;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_JSON_META_BYTES: usize = 512 * 1024;
 const CHUNK_PROMOTE_READ_TIMEOUT: Duration = Duration::from_millis(40);
-const IO_CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const IO_CHUNK_BYTES: usize = 64 * 1024;
 
 pub async fn bridge_quic_and_tcp(
     mut send: quinn::SendStream,
@@ -230,13 +236,13 @@ pub async fn bridge_quic_and_tcp_metered(
 }
 
 #[derive(Debug, Clone)]
-struct ParsedHttpHead {
+pub(crate) struct ParsedHttpHead {
     raw: Vec<u8>,
     method: Option<String>,
     path: Option<String>,
-    status_code: Option<u16>,
-    content_length: Option<u64>,
-    is_chunked: bool,
+    pub(crate) status_code: Option<u16>,
+    pub(crate) content_length: Option<u64>,
+    pub(crate) is_chunked: bool,
     is_upgrade: bool,
     is_sse: bool,
     expect_continue: bool,
@@ -287,7 +293,7 @@ fn is_http_request_prefix(buf: &[u8]) -> bool {
     METHODS.iter().any(|m| buf.starts_with(m))
 }
 
-fn parse_http_head(raw: Vec<u8>, is_request: bool) -> Option<ParsedHttpHead> {
+pub(crate) fn parse_http_head(raw: Vec<u8>, is_request: bool) -> Option<ParsedHttpHead> {
     let text = std::str::from_utf8(&raw).ok()?;
     let mut lines = text.split("\r\n");
     let first_line = lines.next()?;
@@ -434,7 +440,7 @@ fn inject_quic_bulk_request_header(raw_head: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn read_http_head<R: AsyncRead + Unpin>(
+pub(crate) async fn read_http_head<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> io::Result<Option<Vec<u8>>> {
     let mut head = Vec::with_capacity(1024);
@@ -808,7 +814,7 @@ async fn forward_framed_chunks_to_async<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn read_u8(recv: &mut quinn::RecvStream) -> io::Result<u8> {
+pub(crate) async fn read_u8(recv: &mut quinn::RecvStream) -> io::Result<u8> {
     let mut b = [0u8; 1];
     recv.read_exact(&mut b)
         .await
@@ -816,7 +822,7 @@ async fn read_u8(recv: &mut quinn::RecvStream) -> io::Result<u8> {
     Ok(b[0])
 }
 
-async fn read_u32(recv: &mut quinn::RecvStream) -> io::Result<u32> {
+pub(crate) async fn read_u32(recv: &mut quinn::RecvStream) -> io::Result<u32> {
     let mut b = [0u8; 4];
     recv.read_exact(&mut b)
         .await
@@ -824,7 +830,7 @@ async fn read_u32(recv: &mut quinn::RecvStream) -> io::Result<u32> {
     Ok(u32::from_be_bytes(b))
 }
 
-async fn read_u64(recv: &mut quinn::RecvStream) -> io::Result<u64> {
+pub(crate) async fn read_u64(recv: &mut quinn::RecvStream) -> io::Result<u64> {
     let mut b = [0u8; 8];
     recv.read_exact(&mut b)
         .await
@@ -1665,6 +1671,8 @@ pub async fn handle_client_tcp_v2(
             &mut recv,
             &mut tcp_w,
             effective_bulk,
+            req_class,
+            &meter,
             profiler_handle.as_ref(),
         )
         .await;
@@ -1828,6 +1836,7 @@ async fn send_client_http_request<R: AsyncRead + Unpin>(
             body_len,
             BulkTransferOptions {
                 priority,
+                is_file: req_class == TransportClass::BulkFile,
                 profiler: None,
             },
         )
@@ -1850,6 +1859,8 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
     recv: &mut quinn::RecvStream,
     tcp_w: &mut W,
     bulk_plane: Option<&BulkPlane>,
+    req_class: TransportClass,
+    meter: &ByteMeter,
     profiler: Option<&ProfilerHandle>,
 ) -> io::Result<(bool, Option<TransferStats>)> {
     let mode = read_u8(recv).await?;
@@ -1865,9 +1876,13 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
                 p.set_expected_bytes(body_len);
                 p.record_event("inline_fixed_response", None);
             }
-            let close = parse_http_head(headers.clone(), false)
-                .map(|p| p.connection_close)
-                .unwrap_or(true);
+            let parsed = parse_http_head(headers.clone(), false);
+            let close = parsed.as_ref().map(|p| p.connection_close).unwrap_or(true);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            meter.set_class(resp_class);
             tcp_w.write_all(&headers).await?;
             if body_len > 0 {
                 copy_exact_bytes(recv, tcp_w, body_len, profiler, false).await?;
@@ -1883,9 +1898,13 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
                 });
                 p.record_event("inline_chunked_response", None);
             }
-            let close = parse_http_head(headers.clone(), false)
-                .map(|p| p.connection_close)
-                .unwrap_or(true);
+            let parsed = parse_http_head(headers.clone(), false);
+            let close = parsed.as_ref().map(|p| p.connection_close).unwrap_or(true);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            meter.set_class(resp_class);
             tcp_w.write_all(&headers).await?;
             forward_framed_chunks_to_async(recv, tcp_w).await?;
             Ok((!close, None))
@@ -1905,9 +1924,17 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
                     Some(format!("bulkTransferId={transfer_id}")),
                 );
             }
-            let close = parse_http_head(headers.clone(), false)
-                .map(|p| p.connection_close)
-                .unwrap_or(true);
+            let parsed = parse_http_head(headers.clone(), false);
+            let close = parsed.as_ref().map(|p| p.connection_close).unwrap_or(true);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            let resp_priority = parsed
+                .as_ref()
+                .map(|p| p.effective_bulk_priority(resp_class))
+                .unwrap_or_else(|| resp_class.default_bulk_priority());
+            meter.set_class(resp_class);
             let bulk = bulk_plane
                 .ok_or_else(|| io::Error::other("bulk response received without bulk sidecar"))?;
             let (mut file, got_len, stats) = bulk
@@ -1915,7 +1942,8 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
                     transfer_id,
                     body_len,
                     BulkTransferOptions {
-                        priority: BulkPriority::INTERACTIVE,
+                        priority: resp_priority,
+                        is_file: resp_class == TransportClass::BulkFile,
                         profiler: profiler.cloned(),
                     },
                 )
@@ -1939,6 +1967,12 @@ async fn receive_client_http_response<W: AsyncWrite + Unpin>(
                     m.headers_received_ms = Some(now_ms);
                 });
             }
+            let parsed = parse_http_head(headers.clone(), false);
+            let resp_class = parsed
+                .as_ref()
+                .and_then(|p| p.transport_class)
+                .unwrap_or(req_class);
+            meter.set_class(resp_class);
             tcp_w.write_all(&headers).await?;
             let copied = tokio::io::copy(recv, tcp_w).await?;
             if let Some(p) = profiler {
@@ -2312,6 +2346,7 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
                     body_len,
                     BulkTransferOptions {
                         priority,
+                        is_file: false,
                         profiler: profiler.cloned(),
                     },
                 )
@@ -2420,6 +2455,7 @@ async fn forward_server_http_response<R: AsyncRead + Unpin>(
                         total_len,
                         BulkTransferOptions {
                             priority,
+                            is_file: false,
                             profiler: profiler.cloned(),
                         },
                     )
@@ -2844,6 +2880,7 @@ pub async fn handle_server_direct_file_stream(
                     len,
                     BulkTransferOptions {
                         priority,
+                        is_file: false,
                         profiler: profiler_handle.clone(),
                     },
                 )
@@ -3022,6 +3059,7 @@ pub async fn client_download_file_to_path(
             .receive_file_path(
                 transfer_id,
                 dest_path,
+                priority,
                 progress.as_ref().map(|p| Arc::clone(&p.bytes_downloaded)),
                 profiler_handle.clone(),
             )
@@ -3084,6 +3122,418 @@ pub async fn client_download_file_to_path(
             Err(err)
         }
     }
+}
+
+// ============================================================================
+// STREAM_KIND_RPC_STREAM (0x07): Logical multi-stream QUIC NDJSON RPC
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcStreamWireMeta {
+    pub path: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcStreamResponseHead {
+    pub status: u16,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+pub(crate) fn sanitize_http_header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+        .collect()
+}
+
+pub(crate) fn parse_http_response_headers(raw_head: &[u8]) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    let Ok(text) = std::str::from_utf8(raw_head) else {
+        return headers;
+    };
+    let mut lines = text.split("\r\n");
+    let _ = lines.next();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            headers.insert(key, val.trim().to_string());
+        }
+    }
+    headers
+}
+
+/// Write a `STREAM_KIND_RPC_STREAM (0x07)` request onto a fresh QUIC bidirectional stream
+/// and half-close the send half. Returns total bytes written onto the QUIC stream.
+pub async fn client_write_rpc_stream_req(
+    send: &mut quinn::SendStream,
+    lane: RpcLane,
+    path: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> Result<u64, String> {
+    let meta = RpcStreamWireMeta {
+        path: path.to_string(),
+        headers: headers.clone(),
+    };
+    let meta_bytes =
+        serde_json::to_vec(&meta).map_err(|e| format!("serialize RPC stream metadata: {e}"))?;
+    if meta_bytes.is_empty() || meta_bytes.len() > MAX_RPC_META_BYTES {
+        return Err("RPC stream metadata exceeds 64 KiB limit".to_string());
+    }
+    if body.len() > MAX_RPC_BODY_BYTES {
+        return Err("RPC stream request body exceeds 16 MiB limit".to_string());
+    }
+    let _ = send.set_priority(lane.quic_stream_priority());
+    send.write_all(&[STREAM_KIND_RPC_STREAM, lane.to_wire_byte()])
+        .await
+        .map_err(|e| format!("write RPC stream header: {e}"))?;
+    send.write_all(&(meta_bytes.len() as u32).to_be_bytes())
+        .await
+        .map_err(|e| format!("write RPC stream meta len: {e}"))?;
+    send.write_all(&meta_bytes)
+        .await
+        .map_err(|e| format!("write RPC stream meta: {e}"))?;
+    send.write_all(&(body.len() as u32).to_be_bytes())
+        .await
+        .map_err(|e| format!("write RPC stream body len: {e}"))?;
+    if !body.is_empty() {
+        send.write_all(body)
+            .await
+            .map_err(|e| format!("write RPC stream body: {e}"))?;
+    }
+    send.finish()
+        .map_err(|e| format!("finish RPC stream send: {e}"))?;
+    Ok(2 + 4 + meta_bytes.len() as u64 + 4 + body.len() as u64)
+}
+
+/// Read the HTTP response status + headers header from a `STREAM_KIND_RPC_STREAM` receive stream.
+pub async fn client_read_rpc_stream_head(
+    recv: &mut quinn::RecvStream,
+) -> io::Result<(RpcStreamResponseHead, u64)> {
+    let mut status_buf = [0u8; 2];
+    recv.read_exact(&mut status_buf)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+    let status = u16::from_be_bytes(status_buf);
+    let headers_len = read_u32(recv).await? as usize;
+    if headers_len > MAX_RPC_META_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "RPC response headers exceed limit",
+        ));
+    }
+    let headers = if headers_len == 0 {
+        HashMap::new()
+    } else {
+        let mut buf = vec![0u8; headers_len];
+        recv.read_exact(&mut buf)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+        serde_json::from_slice(&buf).map_err(io::Error::other)?
+    };
+    Ok((
+        RpcStreamResponseHead { status, headers },
+        2 + 4 + headers_len as u64,
+    ))
+}
+
+/// Read one length-prefixed decoded body chunk from a `STREAM_KIND_RPC_STREAM` receive stream.
+/// Returns `Ok(None)` on the `0u32` EOF sentinel.
+pub async fn client_read_rpc_stream_chunk(
+    recv: &mut quinn::RecvStream,
+) -> io::Result<Option<Vec<u8>>> {
+    let len = read_u32(recv).await? as usize;
+    if len == 0 {
+        return Ok(None);
+    }
+    if len > MAX_RPC_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "RPC response chunk exceeds limit",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
+    Ok(Some(buf))
+}
+
+async fn write_rpc_chunk_if_alive(send: &mut quinn::SendStream, data: &[u8]) -> io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let len = u32::try_from(data.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "RPC chunk too large"))?;
+    send.write_all(&len.to_be_bytes()).await?;
+    send.write_all(data).await?;
+    Ok(())
+}
+
+const RECV_FIN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Wait briefly for the peer's half-close FIN before dropping `recv` so Quinn does not emit a
+/// `STOP_SENDING` frame that makes browser WebTransport `writer.close()` reject on fast replies.
+pub(crate) async fn drain_recv_fin(recv: &mut quinn::RecvStream) {
+    let _ = tokio::time::timeout(RECV_FIN_DRAIN_TIMEOUT, async {
+        let mut scratch = [0u8; 64];
+        while matches!(recv.read(&mut scratch).await, Ok(Some(_))) {}
+    })
+    .await;
+}
+
+/// Server-side handler for `STREAM_KIND_RPC_STREAM (0x07)`.
+///
+/// Opens one loopback HTTP/1.1 POST to Node's `/api/rpc/quic` endpoint per QUIC bidi stream,
+/// forwards decoded response body chunks immediately (handling `Transfer-Encoding: chunked`,
+/// fixed `Content-Length`, and close-delimited responses), and drops the loopback TCP socket the
+/// instant the client cancels/resets the QUIC stream so Effect interrupts only that RPC fiber.
+pub async fn handle_server_rpc_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    upstream_connector: UpstreamConnector,
+) {
+    let Ok(lane_byte) = read_u8(&mut recv).await else {
+        let _ = send.finish();
+        return;
+    };
+    let lane = RpcLane::from_wire_byte(lane_byte);
+    let _ = send.set_priority(lane.quic_stream_priority());
+
+    let Ok(meta_len) = read_u32(&mut recv).await else {
+        let _ = send.finish();
+        return;
+    };
+    let meta_len = meta_len as usize;
+    if meta_len == 0 || meta_len > MAX_RPC_META_BYTES {
+        let _ = send.reset(1u32.into());
+        return;
+    }
+    let mut meta_buf = vec![0u8; meta_len];
+    if recv.read_exact(&mut meta_buf).await.is_err() {
+        let _ = send.finish();
+        return;
+    }
+    let Ok(meta) = serde_json::from_slice::<RpcStreamWireMeta>(&meta_buf) else {
+        let _ = send.reset(1u32.into());
+        return;
+    };
+    let clean_path = sanitize_http_header_value(&meta.path);
+    if !clean_path.starts_with('/')
+        || clean_path.split('?').next().unwrap_or(&clean_path) == SERVER_PROFILE_UPLOAD_PATH
+    {
+        let _ = send.reset(1u32.into());
+        return;
+    }
+
+    let Ok(body_len) = read_u32(&mut recv).await else {
+        let _ = send.finish();
+        return;
+    };
+    let body_len = body_len as usize;
+    if body_len > MAX_RPC_BODY_BYTES {
+        let _ = send.reset(1u32.into());
+        return;
+    }
+    let mut body = vec![0u8; body_len];
+    if body_len > 0 && recv.read_exact(&mut body).await.is_err() {
+        let _ = send.finish();
+        return;
+    }
+
+    // Connect to Node's loopback HTTP server, aborting immediately if client resets the stream.
+    let (mut tcp, upstream_addr) = tokio::select! {
+        biased;
+        _ = send.stopped() => return,
+        res = upstream_connector.connect() => match res {
+            Ok(pair) => pair,
+            Err(_) => {
+                let _ = send.reset(2u32.into());
+                return;
+            }
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+
+    let mut has_host = false;
+    let mut has_content_type = false;
+    let mut head = format!("POST {clean_path} HTTP/1.1\r\n");
+    for (k, v) in &meta.headers {
+        let key_clean = sanitize_http_header_value(k);
+        let lower = key_clean.trim().to_ascii_lowercase();
+        if lower.is_empty()
+            || matches!(
+                lower.as_str(),
+                "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "accept-encoding"
+                    | "keep-alive"
+                    | "upgrade"
+            )
+            || lower == HEADER_RPC_LANE
+            || lower == crate::semantic::HEADER_QUIC_SERVER_PROFILE
+        {
+            continue;
+        }
+        if lower == "host" {
+            has_host = true;
+        } else if lower == "content-type" {
+            has_content_type = true;
+        }
+        let val_clean = sanitize_http_header_value(v);
+        head.push_str(&format!("{key_clean}: {val_clean}\r\n"));
+    }
+    if !has_host {
+        head.push_str(&format!("Host: {upstream_addr}\r\n"));
+    }
+    if !has_content_type {
+        head.push_str("Content-Type: application/ndjson\r\n");
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\n{}: {}\r\n\r\n",
+        body.len(),
+        HEADER_RPC_LANE,
+        lane.as_str()
+    ));
+
+    let write_res = tokio::select! {
+        biased;
+        _ = send.stopped() => return,
+        res = async {
+            tcp.write_all(head.as_bytes()).await?;
+            if !body.is_empty() {
+                tcp.write_all(&body).await?;
+            }
+            tcp.flush().await
+        } => res,
+    };
+    if write_res.is_err() {
+        let _ = send.reset(2u32.into());
+        return;
+    }
+
+    let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, tcp);
+    let raw_resp_head = tokio::select! {
+        biased;
+        _ = send.stopped() => return,
+        res = read_http_head(&mut reader) => match res {
+            Ok(Some(h)) => h,
+            _ => {
+                let _ = send.reset(2u32.into());
+                return;
+            }
+        }
+    };
+    let Some(parsed_resp) = parse_http_head(raw_resp_head.clone(), false) else {
+        let _ = send.reset(2u32.into());
+        return;
+    };
+    let status = parsed_resp.status_code.unwrap_or(502);
+    let resp_headers = parse_http_response_headers(&raw_resp_head);
+    let resp_headers_bytes = serde_json::to_vec(&resp_headers).unwrap_or_else(|_| b"{}".to_vec());
+
+    if send.write_all(&status.to_be_bytes()).await.is_err()
+        || send
+            .write_all(&(resp_headers_bytes.len() as u32).to_be_bytes())
+            .await
+            .is_err()
+        || send.write_all(&resp_headers_bytes).await.is_err()
+    {
+        return;
+    }
+
+    forward_http_response_body_chunks(&mut send, &mut reader, &parsed_resp, "POST").await;
+    drain_recv_fin(&mut recv).await;
+}
+
+pub(crate) async fn forward_http_response_body_chunks(
+    send: &mut quinn::SendStream,
+    reader: &mut BufReader<TcpStream>,
+    parsed_resp: &ParsedHttpHead,
+    req_method: &str,
+) {
+    let status = parsed_resp.status_code.unwrap_or(502);
+    if !response_has_no_body(Some(req_method), Some(status)) {
+        if parsed_resp.is_chunked {
+            loop {
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = send.stopped() => return,
+                    res = read_next_http_chunk(reader) => res,
+                };
+                match next_chunk {
+                    Ok(Some(data)) => {
+                        if write_rpc_chunk_if_alive(send, &data).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        let _ = send.reset(2u32.into());
+                        return;
+                    }
+                }
+            }
+        } else if let Some(mut remaining) = parsed_resp.content_length {
+            let mut buf = vec![0u8; IO_CHUNK_BYTES];
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                let read_res = tokio::select! {
+                    biased;
+                    _ = send.stopped() => return,
+                    res = reader.read(&mut buf[..to_read]) => res,
+                };
+                match read_res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        remaining -= n as u64;
+                        if write_rpc_chunk_if_alive(send, &buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = send.reset(2u32.into());
+                        return;
+                    }
+                }
+            }
+        } else {
+            let mut buf = vec![0u8; IO_CHUNK_BYTES];
+            loop {
+                let read_res = tokio::select! {
+                    biased;
+                    _ = send.stopped() => return,
+                    res = reader.read(&mut buf) => res,
+                };
+                match read_res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if write_rpc_chunk_if_alive(send, &buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = send.reset(2u32.into());
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = send.write_all(&0u32.to_be_bytes()).await;
+    let _ = send.finish();
 }
 
 fn hex_32(bytes: &[u8; 32]) -> String {

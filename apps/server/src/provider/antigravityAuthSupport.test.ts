@@ -16,9 +16,11 @@ import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import {
   ANTIGRAVITY_AUTH_BROWSER_MARKER,
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
+  ANTIGRAVITY_RELAY_TARGET_MODEL_ENV,
   ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
   type AntigravityAuthConfig,
   type AntigravityProfile,
+  appendAntigravityRelayTargetModelToUrl,
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
   makeAntigravityStderrHandler,
@@ -26,6 +28,8 @@ import {
   antigravityLoginResponse,
   parseAntigravityAuthorizationUrl,
   prepareAntigravityProfile,
+  hasAntigravityRelayUrl,
+  sanitizeAntigravityRelayTargetModel,
   splitSessionEnvironment,
 } from "./antigravityAuthSupport.ts";
 
@@ -187,6 +191,120 @@ describe("Antigravity process environment", () => {
         PROJECT_VARIABLE: "same for the project",
       },
     });
+  });
+
+  it("omits AGY_RELAY_TARGET_MODEL when no relay URL is configured so non-relay sessions stay poolable", () => {
+    const baseEnv = {
+      PATH: "/usr/bin",
+      AGY_RELAY_TARGET_MODEL: "stale-ambient-model",
+    };
+    expect(hasAntigravityRelayUrl(baseEnv)).toBe(false);
+    const first =
+      buildAntigravityAcpSpawnInput({
+        installation: { executablePath: "/usr/bin/agy" },
+        profile,
+        cwd: "/project",
+        baseEnv,
+        targetModel: "claude-opus-5-5",
+      }).env ?? {};
+    const second =
+      buildAntigravityAcpSpawnInput({
+        installation: { executablePath: "/usr/bin/agy" },
+        profile,
+        cwd: "/project",
+        baseEnv,
+        targetModel: "gemini-3.8-flash",
+      }).env ?? {};
+    expect(first[ANTIGRAVITY_RELAY_TARGET_MODEL_ENV]).toBeUndefined();
+    expect(second[ANTIGRAVITY_RELAY_TARGET_MODEL_ENV]).toBeUndefined();
+    expect(splitSessionEnvironment(first, baseEnv).process).toEqual(
+      splitSessionEnvironment(second, baseEnv).process,
+    );
+  });
+
+  it("propagates the CLIProxy relay target model and rewrites direct /agy/<instance> URLs only for oauth-personal with a configured relay URL", () => {
+    expect(sanitizeAntigravityRelayTargetModel("claude-opus-5-5")).toBe("claude-opus-5-5");
+    expect(sanitizeAntigravityRelayTargetModel("default")).toBeUndefined();
+    expect(sanitizeAntigravityRelayTargetModel("bad/model")).toBeUndefined();
+    expect(
+      appendAntigravityRelayTargetModelToUrl("http://127.0.0.1:8317/agy/inst-1", "claude-opus-5-5"),
+    ).toBe("http://127.0.0.1:8317/agy/inst-1/model/claude-opus-5-5");
+    expect(
+      appendAntigravityRelayTargetModelToUrl(
+        "http://127.0.0.1:8317/agy/inst-1/oauth2/v2/userinfo",
+        "claude-opus-5-5",
+      ),
+    ).toBe("http://127.0.0.1:8317/agy/inst-1/model/claude-opus-5-5/oauth2/v2/userinfo");
+    expect(
+      appendAntigravityRelayTargetModelToUrl(
+        "http://127.0.0.1:8317/agy/inst-1/model/existing",
+        "claude-opus-5-5",
+      ),
+    ).toBe("http://127.0.0.1:8317/agy/inst-1/model/existing");
+    expect(
+      appendAntigravityRelayTargetModelToUrl(
+        "https://cloudcode-pa.googleapis.com",
+        "claude-opus-5-5",
+      ),
+    ).toBe("https://cloudcode-pa.googleapis.com");
+
+    const baseEnv = {
+      PATH: "/usr/bin",
+      AGY_RELAY_TARGET_MODEL: "stale-ambient-model",
+      CLOUD_CODE_URL: "http://127.0.0.1:8317/agy/direct-inst",
+      AICODE_ENDPOINT_URL: "http://127.0.0.1:8317/agy/direct-inst",
+      BAICODE_ENDPOINT_URL: "http://127.0.0.1:8317/agy/direct-inst",
+      USER_INFO_OVERRIDE_URL: "http://127.0.0.1:8317/agy/direct-inst/oauth2/v2/userinfo",
+    };
+    expect(hasAntigravityRelayUrl(baseEnv)).toBe(true);
+
+    const personalWithTarget =
+      buildAntigravityAcpSpawnInput({
+        installation: { executablePath: "/usr/bin/agy" },
+        profile,
+        cwd: "/project",
+        baseEnv,
+        targetModel: "claude-opus-5-5",
+      }).env ?? {};
+    expect(personalWithTarget[ANTIGRAVITY_RELAY_TARGET_MODEL_ENV]).toBe("claude-opus-5-5");
+    expect(personalWithTarget.CLOUD_CODE_URL).toBe(
+      "http://127.0.0.1:8317/agy/direct-inst/model/claude-opus-5-5",
+    );
+    expect(personalWithTarget.USER_INFO_OVERRIDE_URL).toBe(
+      "http://127.0.0.1:8317/agy/direct-inst/model/claude-opus-5-5/oauth2/v2/userinfo",
+    );
+    const splitRelay = splitSessionEnvironment(personalWithTarget, baseEnv);
+    expect(splitRelay.process[ANTIGRAVITY_RELAY_TARGET_MODEL_ENV]).toBe("claude-opus-5-5");
+    expect(splitRelay.process.CLOUD_CODE_URL).toBe(
+      "http://127.0.0.1:8317/agy/direct-inst/model/claude-opus-5-5",
+    );
+
+    const personalWithoutTarget =
+      buildAntigravityAcpSpawnInput({
+        installation: { executablePath: "/usr/bin/agy" },
+        profile,
+        cwd: "/project",
+        baseEnv,
+      }).env ?? {};
+    expect(personalWithoutTarget[ANTIGRAVITY_RELAY_TARGET_MODEL_ENV]).toBeUndefined();
+    expect(personalWithoutTarget.CLOUD_CODE_URL).toBe("http://127.0.0.1:8317/agy/direct-inst");
+
+    const apiKeyWithTarget =
+      buildAntigravityAcpSpawnInput({
+        installation: { executablePath: "/usr/bin/agy" },
+        profile,
+        cwd: "/project",
+        baseEnv,
+        auth: {
+          authMethod: "gemini-api-key",
+          apiKey: "gemini-secret",
+          gcpProject: "",
+          gcpLocation: "",
+        },
+        targetModel: "claude-opus-5-5",
+      }).env ?? {};
+    expect(apiKeyWithTarget[ANTIGRAVITY_RELAY_TARGET_MODEL_ENV]).toBeUndefined();
+    expect(apiKeyWithTarget.CLOUD_CODE_URL).toBe("http://127.0.0.1:8317/agy/direct-inst");
   });
 });
 

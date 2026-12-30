@@ -22862,5 +22862,77 @@
   "c92bbabf1eecd3d7": "T3 Connect 참여 요청",
   "af82430ae1f4707a": "기기가 참여를 요청하면 알림을 표시합니다. 알림을 닫거나 요청을 거부하면 24시간 동안 새 알림이 표시되지 않습니다.",
   "01a419e11bbdf6df": "기기 추가",
-  "db97f5806fa2df30": "기기에서 알린 이름"
+  "db97f5806fa2df30": "기기에서 알린 이름",
+  "2a8a775041a05483": "읽음으로 표시",
+  "19b0245b68244222": "보내고 머무르기",
+  "106be1e8dc6f2be8": "방향 조정",
+  "f79e35cb72c72980": "대기열",
+  "4e547d88a6943666": "방향 조정 후 머무르기",
+  "3892b78a33dc17be": "대기열에 추가 후 머무르기",
+  "6ac4ef82b6df98b0": "이 스레드에 머무르기",
+  "6522a7e905640488": "에이전트가 하고 있는 작업 중단",
+  "3b22f02b2bbd49c2": "현재 턴이 끝난 후 실행",
+  "a1685e390392d6f7": "턴을 중단하고 이 스레드에 머무르기",
+  "fff9c5eb5c0b609f": "턴이 끝난 후 실행하고 이 스레드에 머무르기",
+  "d49a2e7210b8429e": "보관",
+  "c73be180f3bace8b": "읽지 않음 해제 후 다음으로 이동",
+  "1f0b08d6ac09f34b": "정리됨으로 이동하고 다음 열기",
+  "9d821019ba05628a": "스레드를 보관함으로 이동",
+  "147a50b2778554ae": "다시 연결되면 보낼 수 있도록 대기열에 추가 (길게 누르거나 우클릭하여 머무르기)",
+  "a5a19716496bf3da": "Queue message to send when reconnected",
+  "c7966a3efa2fc496": "클릭하여 대기열에 추가, 길게 누르거나 우클릭하여 머무르기",
+  "37296df8942cd4c2": "클릭하여 보내기, 길게 누르거나 우클릭하여 머무르기",
+  "9825a90e67d78363": "보내기 옵션",
+  "0f7d8be53e7854c4": "Edit queued message text",
+  "f34bcbd9ff127736": "Save edited queued message",
+  "cb2387e344a9be67": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " offline queued message"],
+        "other": [["count"], " offline queued messages"]
+      }
+    ]
+  ],
+  "0600c3a3ae14b31d": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " message queued"],
+        "other": [["count"], " messages queued"]
+      }
+    ]
+  ],
+  "9f460469a5525a45": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " message waiting for connection"],
+        "other": [["count"], " messages waiting for connection"]
+      }
+    ]
+  ],
+  "f53ee192998e7c8c": "Paused while reordering so messages at or after the dragged position cannot send out of order.",
+  "ef35cde9b131f305": "Paused while editing so messages at or after the edited message cannot send until editing finishes.",
+  "8799ea283638dea3": ["Queued message ", ["position"], " of ", ["total"]],
+  "bdfb316219f1fdff": "Edit message",
+  "c868b348e6b2f4b0": "Remove from queue",
+  "a2c99caeb880ff0f": "Message cannot be empty. Remove it or cancel editing.",
+  "99e7972964805ccd": "Sending",
+  "fe87b3e2239c8a9e": "Waiting to reconnect",
+  "793237714552b486": "Waiting for connection",
+  "4daf5c5d03e6ca77": "Editing",
+  "3c6c746fd9d96b14": "Queued",
+  "bec18abc89b230b6": "Paused while reordering",
+  "c55a0ed9c725e293": "Paused while editing",
+  "5f8b5e213801fb0f": "Send paused",
+  "1d88a3154ac0a014": "Failed to upload attachments.",
+  "7add5408f30060a7": "Failed to send queued message.",
+  "b9947e139b9eb51c": "Send failed",
+  "d417a555712fbcd8": "Retry sending queued message",
+  "a526b46a7936ac88": "Drag to reorder queued message",
+  "532be2b293453f94": "Drag to reorder"
 }

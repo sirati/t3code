@@ -22475,5 +22475,77 @@
   "c92bbabf1eecd3d7": "T3 Connect 加入请求",
   "af82430ae1f4707a": "当计算机请求加入时显示通知。关闭通知或拒绝请求后，24 小时内不再显示新通知。",
   "01a419e11bbdf6df": "添加计算机",
-  "db97f5806fa2df30": "设备自报名称"
+  "db97f5806fa2df30": "设备自报名称",
+  "2a8a775041a05483": "标为已读",
+  "19b0245b68244222": "发送并留下",
+  "106be1e8dc6f2be8": "引导当前执行",
+  "f79e35cb72c72980": "加入队列",
+  "4e547d88a6943666": "引导并留下",
+  "3892b78a33dc17be": "加入队列并留下",
+  "6ac4ef82b6df98b0": "留在此会话",
+  "6522a7e905640488": "中断智能体正在进行的操作",
+  "3b22f02b2bbd49c2": "在当前轮次之后运行",
+  "a1685e390392d6f7": "中断当前轮次并留在此会话",
+  "fff9c5eb5c0b609f": "当前轮次后运行并留在此会话",
+  "d49a2e7210b8429e": "归档",
+  "c73be180f3bace8b": "清除未读并前往下一个",
+  "1f0b08d6ac09f34b": "移至已搞定并打开下一个",
+  "9d821019ba05628a": "将会话移至归档",
+  "147a50b2778554ae": "将消息加入队列并在重新连接后发送（长按或右键点击以留下）",
+  "a5a19716496bf3da": "Queue message to send when reconnected",
+  "c7966a3efa2fc496": "点击加入队列，长按或右键点击以留下",
+  "37296df8942cd4c2": "点击发送，长按或右键点击以留下",
+  "9825a90e67d78363": "发送选项",
+  "0f7d8be53e7854c4": "Edit queued message text",
+  "f34bcbd9ff127736": "Save edited queued message",
+  "cb2387e344a9be67": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " offline queued message"],
+        "other": [["count"], " offline queued messages"]
+      }
+    ]
+  ],
+  "0600c3a3ae14b31d": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " message queued"],
+        "other": [["count"], " messages queued"]
+      }
+    ]
+  ],
+  "9f460469a5525a45": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " message waiting for connection"],
+        "other": [["count"], " messages waiting for connection"]
+      }
+    ]
+  ],
+  "f53ee192998e7c8c": "Paused while reordering so messages at or after the dragged position cannot send out of order.",
+  "ef35cde9b131f305": "Paused while editing so messages at or after the edited message cannot send until editing finishes.",
+  "8799ea283638dea3": ["Queued message ", ["position"], " of ", ["total"]],
+  "bdfb316219f1fdff": "Edit message",
+  "c868b348e6b2f4b0": "Remove from queue",
+  "a2c99caeb880ff0f": "Message cannot be empty. Remove it or cancel editing.",
+  "99e7972964805ccd": "Sending",
+  "fe87b3e2239c8a9e": "Waiting to reconnect",
+  "793237714552b486": "Waiting for connection",
+  "4daf5c5d03e6ca77": "Editing",
+  "3c6c746fd9d96b14": "Queued",
+  "bec18abc89b230b6": "Paused while reordering",
+  "c55a0ed9c725e293": "Paused while editing",
+  "5f8b5e213801fb0f": "Send paused",
+  "1d88a3154ac0a014": "Failed to upload attachments.",
+  "7add5408f30060a7": "Failed to send queued message.",
+  "b9947e139b9eb51c": "Send failed",
+  "d417a555712fbcd8": "Retry sending queued message",
+  "a526b46a7936ac88": "Drag to reorder queued message",
+  "532be2b293453f94": "Drag to reorder"
 }

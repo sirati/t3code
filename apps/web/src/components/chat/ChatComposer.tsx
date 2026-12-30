@@ -337,9 +337,13 @@ import type { PendingApproval, PendingUserInput } from "../../session-logic";
 import {
   composerRunsDraftLocally,
   resolveComposerDispatchMode,
+  resolveComposerSendOptions,
+  resolveMailboxMarkReadVisitedAt,
   type ComposerDispatchMode,
+  type ComposerSendOption,
   type ForkLatest,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import { useComposerSendOptionsPopover } from "./ComposerSendOptionsPopover";
 import { parseCodexFeedbackCommand } from "@t3tools/client-runtime/state/threads";
 import {
   providerSkillHasFile,
@@ -420,7 +424,6 @@ import { useMarkThreadVisited } from "../../hooks/useThreadActions";
 import { planAdvanceToNextMailboxThread } from "../../advanceToNextThread";
 import { isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import { buildMailboxDeferralOptions } from "@t3tools/client-runtime/state/thread-list";
-import { threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
 import { environmentThreadDetails } from "../../state/threads";
 import {
   findLastUserMessageAnchor,
@@ -637,6 +640,17 @@ export interface ChatComposerProps {
     e?: { preventDefault: () => void },
     dispatchMode?: ComposerDispatchMode,
     submissionIntent?: ComposerSubmissionIntent,
+    directAnnotation?: {
+      annotation: PreviewAnnotationPayload;
+      image: ComposerImageAttachment | null;
+    },
+    detachedOverride?: {
+      readonly prompt: string;
+      readonly sendContext: ReturnType<ChatComposerHandle["getSendContext"]>;
+    },
+    sendOptions?: {
+      readonly stayInThread?: boolean;
+    },
   ) => void;
   onSteerNextQueuedMessage: () => boolean;
   captureDetachedSend?: () => (
@@ -650,6 +664,9 @@ export interface ChatComposerProps {
     detachedOverride?: {
       readonly prompt: string;
       readonly sendContext: ReturnType<ChatComposerHandle["getSendContext"]>;
+    },
+    sendOptions?: {
+      readonly stayInThread?: boolean;
     },
   ) => void;
   onResume: () => void;
@@ -2990,7 +3007,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (
       dispatchMode?: ComposerDispatchMode,
       submissionIntent?: ComposerSubmissionIntent,
-      options?: { readonly afterDictation?: boolean },
+      options?: { readonly afterDictation?: boolean; readonly stayInThread?: boolean },
     ) => void
   >(() => {});
   const submitComposer = (
@@ -3001,8 +3018,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       readonly afterDictation?: boolean;
       readonly fromShortcut?: boolean;
       readonly ctrlEnter?: boolean;
+      readonly stayInThread?: boolean;
     },
   ) => {
+    const stayInThreadOption = options?.stayInThread ? { stayInThread: true } : undefined;
     if (voiceInputActive && !options?.afterDictation) {
       event?.preventDefault();
       const queuedOwnerKey = attachmentTargetKey;
@@ -3026,7 +3045,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         const stillLive =
           composerMountedRef.current && attachmentTargetKeyRef.current === queuedOwnerKey;
         if (stillLive) {
-          submitComposerRef.current(dispatchMode, submissionIntent, { afterDictation: true });
+          submitComposerRef.current(dispatchMode, submissionIntent, {
+            afterDictation: true,
+            ...stayInThreadOption,
+          });
           return;
         }
         if (!capturedDetachedSend || !capturedSendContext) return;
@@ -3054,24 +3076,31 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           submissionTarget: capturedSubmissionTarget,
           event: undefined,
           onSend: (sendEvent) => {
-            capturedDetachedSend(sendEvent, resolvedDispatchMode, submissionIntent, undefined, {
-              prompt: transcribedText,
-              sendContext: {
-                ...capturedSendContext,
-                ...(latestDraft
-                  ? {
-                      images: latestDraft.images,
-                      files: latestDraft.files,
-                      terminalContexts: latestDraft.terminalContexts,
-                      previewAnnotations: latestDraft.previewAnnotations,
-                      reviewComments: latestDraft.reviewComments,
-                      threadContexts: latestDraft.threadContexts,
-                      environmentContexts: latestDraft.environmentContexts,
-                    }
-                  : {}),
+            capturedDetachedSend(
+              sendEvent,
+              resolvedDispatchMode,
+              submissionIntent,
+              undefined,
+              {
                 prompt: transcribedText,
+                sendContext: {
+                  ...capturedSendContext,
+                  ...(latestDraft
+                    ? {
+                        images: latestDraft.images,
+                        files: latestDraft.files,
+                        terminalContexts: latestDraft.terminalContexts,
+                        previewAnnotations: latestDraft.previewAnnotations,
+                        reviewComments: latestDraft.reviewComments,
+                        threadContexts: latestDraft.threadContexts,
+                        environmentContexts: latestDraft.environmentContexts,
+                      }
+                    : {}),
+                  prompt: transcribedText,
+                },
               },
-            });
+              stayInThreadOption,
+            );
             return true;
           },
         });
@@ -3098,7 +3127,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (
       activeThreadId &&
       questionAttachmentTarget &&
-      submitAfterPreparingImages(() => submitComposerRef.current(dispatchMode, submissionIntent))
+      submitAfterPreparingImages(() =>
+        submitComposerRef.current(dispatchMode, submissionIntent, stayInThreadOption),
+      )
     ) {
       event?.preventDefault();
       return false;
@@ -3150,6 +3181,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               canSteer,
             }),
           submissionIntent,
+          undefined,
+          undefined,
+          stayInThreadOption,
         );
         return !providerInputRejectedRef.current;
       },
@@ -3213,6 +3247,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     );
   };
   const handleSubmitMessageStable = useStableCallback(handleSubmitMessage);
+  const handleSubmitSendOption = (option: ComposerSendOption) => {
+    const running = phase === "running" || phase === "connecting";
+    const dispatchMode: ComposerDispatchMode =
+      option.followUp ??
+      resolveComposerDispatchMode({
+        running,
+        alternateModifier: false,
+        activeTurnDefault: followUpBehavior,
+        canSteer,
+      });
+    submitComposer(
+      undefined,
+      dispatchMode,
+      option.isAlternateFollowUp ? "alternate" : undefined,
+      option.stayInThread ? { stayInThread: true } : undefined,
+    );
+  };
+  const handleSubmitSendOptionStable = useStableCallback(handleSubmitSendOption);
   const submitCitationAndSend = () => {
     return submitComposer(
       undefined,
@@ -3382,23 +3434,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     const nowIso = new Date().toISOString();
     const shell = readThreadShell(routeThreadRef);
-    // Advance past any server-stamped completion or snooze wake so client/server clock skew never leaves the row unread.
-    const candidates = [
-      nowIso,
-      shell?.updatedAt,
-      shell?.latestRun?.completedAt,
-      shell ? threadWokeAt(shell, { now: nowIso }) : null,
-    ];
-    let visitedAt = nowIso;
-    let visitedAtMs = Date.parse(nowIso);
-    for (const candidate of candidates) {
-      if (!candidate) continue;
-      const ms = Date.parse(candidate);
-      if (Number.isFinite(ms) && ms > visitedAtMs) {
-        visitedAt = candidate;
-        visitedAtMs = ms;
-      }
-    }
+    const visitedAt = resolveMailboxMarkReadVisitedAt(shell, nowIso);
     const threadKey = scopedThreadKey(routeThreadRef);
     markThreadVisited(routeThreadRef, visitedAt);
     clearThreadDeferral(threadKey);
@@ -3649,6 +3685,35 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     holdsNoAttachedContext &&
     parseCodexFeedbackCommand(composerSendState.trimmedPrompt) !== null;
   const draftRunsLocally = commandRunsLocally || feedbackRunsLocally;
+  const isMailboxAdvanceEligible =
+    routeKind === "server" && isMailboxMode && !draftRunsLocally && pendingPrimaryAction === null;
+  const collapsedSendNeedsExpand = props.resumeCompactionTokens !== null && !props.keepFullHistory;
+  const collapsedSendOptions =
+    showResumeAction || collapsedSendNeedsExpand
+      ? []
+      : resolveComposerSendOptions({
+          editingQueuedMessage: isEditingQueuedMessage,
+          running:
+            (phase === "running" || phase === "connecting") &&
+            !draftRunsLocally &&
+            !canQueueOffline,
+          canSteer: canSteer && !canQueueOffline,
+          followUpBehavior,
+          isMailboxMode,
+          isMailboxAdvanceEligible,
+          deliveryDeferred: canQueueOffline,
+        });
+  const {
+    attachTrigger: attachCollapsedSendTrigger,
+    handlePointerDown: handleCollapsedSendPointerDown,
+    handleContextMenu: handleCollapsedSendContextMenu,
+    consumeSuppressedClick: consumeCollapsedSendSuppressedClick,
+    popover: collapsedSendPopover,
+  } = useComposerSendOptionsPopover({
+    options: collapsedSendOptions,
+    disabled: collapsedComposerPrimaryActionDisabled,
+    onSelectOption: handleSubmitSendOptionStable,
+  });
   const replyBannerItems: readonly ComposerBannerStackItem[] = replyTo
     ? [
         {
@@ -5300,14 +5365,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   stopRef={collapsedStopRef}
                 >
                   <button
+                    ref={attachCollapsedSendTrigger}
                     type="button"
                     data-chat-composer-transition-actions="true"
                     className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground hover:bg-message-action-hover disabled:opacity-64"
                     disabled={collapsedComposerPrimaryActionDisabled}
                     aria-label={collapsedComposerPrimaryActionLabel}
                     aria-busy={composerSendHeld || isSendBusy || undefined}
-                    onPointerDown={(event) => event.preventDefault()}
+                    onPointerDown={(event) => {
+                      event.preventDefault();
+                      handleCollapsedSendPointerDown(event);
+                    }}
+                    onContextMenu={handleCollapsedSendContextMenu}
                     onClick={(event) => {
+                      if (consumeCollapsedSendSuppressedClick(event)) return;
                       event.stopPropagation();
                       if (showResumeAction) onResume();
                       else if (props.resumeCompactionTokens !== null && !props.keepFullHistory)
@@ -5627,6 +5698,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     runId={activeThread?.runtime?.activeRunId ?? null}
                     followUpBehavior={followUpBehavior}
                     canSteer={canSteer}
+                    isMailboxMode={isMailboxMode}
+                    isMailboxAdvanceEligible={isMailboxAdvanceEligible}
                     alternateShortcutLabel={alternateSendShortcutLabel}
                     stopShortcutLabel={stopShortcutLabel}
                     voiceInputActive={voiceInputActive}
@@ -5641,6 +5714,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     preserveComposerFocusOnPointerDown={isMobileViewport}
                     isEditingQueuedMessage={isEditingQueuedMessage}
                     onSubmitMessage={handleSubmitMessageStable}
+                    onSubmitOption={handleSubmitSendOptionStable}
                     onResume={onResume}
                     onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
                     onInterrupt={handleInterruptPrimaryActionStable}
@@ -5699,6 +5773,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   return (
     <>
       {composerForm}
+      {collapsedSendPopover}
       {addingSecret ? (
         <AddSecretDialog
           environmentId={environmentId}

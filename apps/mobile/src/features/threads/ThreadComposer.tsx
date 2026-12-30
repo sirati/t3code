@@ -126,18 +126,24 @@ import {
 } from "../../lib/modelOptions";
 import { useComposerTextRole } from "../settings/appearance/useScaledTextRole";
 import type { RemoteClientConnectionState } from "../../lib/connection";
-import { Menu } from "../../components/ui/Menu";
 import {
   composerRunsDraftLocally,
   FORK_UNAVAILABLE,
+  resolveComposerRequeueOptions,
   type ActiveTurnComposerAction,
+  type ComposerRequeueOption,
+  type ComposerSendRequest,
   type ForkLatest,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
+import { threadCanArchive } from "../home/threadArchive";
+import {
+  ComposerRequeueOptionsButton,
+  ComposerSendOptionsButton,
+} from "./ComposerSendOptionsButton";
 import {
   resolveComposerRequeueMode,
   resolveComposerSendPresentation,
-  type ComposerSendPresentation,
 } from "./composerSendPresentation";
 import { useSubmitAfterNativeImages } from "./useSubmitAfterNativeImages";
 import { ComposerCommandPopover } from "./ComposerCommandPopover";
@@ -229,11 +235,16 @@ export interface ThreadComposerProps {
   readonly onResumeQueue: (() => Promise<void>) | null;
   /** Present in mailbox mode on queueable threads to push an empty-composer thread to the back of the queue. */
   readonly onMailboxRequeue?: (() => void) | undefined;
+  readonly onMailboxRequeueOption?: ((option: ComposerRequeueOption) => void) | undefined;
+  readonly mailboxArchiveEverywhere?: boolean | undefined;
   readonly mailboxRequeueDisabled?: boolean | undefined;
+  readonly isMailboxMode?: boolean | undefined;
+  readonly isMailboxAdvanceEligible?: boolean | undefined;
   /** `stillSendable` reports whether the draft is unchanged after any wait before sending. */
   readonly onSendMessage: (
     followUp?: ActiveTurnComposerAction,
     stillSendable?: () => boolean,
+    options?: { readonly stayInThread?: boolean },
   ) => Promise<MessageId | null>;
   readonly onShowUsageLimits: (report: UsageLimitsReport | null) => void;
   readonly canSwitchProvider: boolean;
@@ -251,57 +262,6 @@ const FOLLOW_UP_ACTION_LABEL = {
   steer: msg("Steer now"),
   restart: msg("Restart turn"),
 } as const;
-
-const FOLLOW_UP_ACTION_SUBTITLE = {
-  queue: msg("Run after the current turn"),
-  steer: msg("Interrupt what the agent is doing"),
-  restart: msg("Start the turn over with this message"),
-} as const;
-
-function SendActionButton(props: {
-  readonly size?: "regular" | "large";
-  readonly accessibilityLabel: string;
-  readonly presentation: ComposerSendPresentation;
-  readonly disabled: boolean;
-  readonly onSend: (followUp?: ActiveTurnComposerAction) => void;
-}) {
-  const { presentation } = props;
-  const gt = useGT();
-  const m = useMessages();
-  const button = (
-    <ComposerActionButton
-      accessibilityLabel={props.accessibilityLabel}
-      size={props.size}
-      icon={presentation.icon}
-      variant="primary"
-      disabled={props.disabled}
-      onPress={() => props.onSend()}
-    />
-  );
-  if (!presentation.offersFollowUpChoice || presentation.action === null || props.disabled) {
-    return button;
-  }
-  const actions = [presentation.action, presentation.alternate].filter(
-    (action): action is ActiveTurnComposerAction => action !== null,
-  );
-  return (
-    <Menu
-      accessibilityLabel={gt`Choose how to send this message`}
-      shouldOpenOnLongPress
-      actions={actions.map((action) => ({
-        id: action,
-        title: m(FOLLOW_UP_ACTION_LABEL[action]),
-        subtitle: m(FOLLOW_UP_ACTION_SUBTITLE[action]),
-        state: action === presentation.action ? ("on" as const) : ("off" as const),
-      }))}
-      onPressAction={({ nativeEvent }) =>
-        props.onSend(nativeEvent.event as ActiveTurnComposerAction)
-      }
-    >
-      {button}
-    </Menu>
-  );
-}
 
 export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps) {
   const gt = useGT();
@@ -445,6 +405,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       deliveryDeferred:
         !draftRunsLocally &&
         (props.connectionState !== "connected" || props.queueCount > 0 || attachmentsUploading),
+      isMailboxMode: props.isMailboxMode === true,
+      isMailboxAdvanceEligible: props.isMailboxAdvanceEligible === true && !draftRunsLocally,
     },
     messages,
   );
@@ -691,8 +653,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     readResetGeneration,
     blocked: voiceInput.blocksSubmission,
     onPasteImages: props.onNativePasteImages,
-    onSubmit: (followUp) => {
-      if (canSend) void handleSend(followUp);
+    onSubmit: (followUp, stayInThread) => {
+      if (canSend) void handleSend(followUp, stayInThread ? { stayInThread: true } : undefined);
     },
   });
 
@@ -746,6 +708,18 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const showRequeueAction = requeueMode !== "hidden";
   const requeueDisabled = props.mailboxRequeueDisabled === true;
   const canTriggerRequeue = showRequeueAction && !requeueDisabled;
+  const requeueOptions =
+    showRequeueAction && props.onMailboxRequeueOption !== undefined
+      ? resolveComposerRequeueOptions({
+          isMailboxMode: props.isMailboxMode === true,
+          isDraft: props.isDraft === true,
+          canOperateThread: props.canOperateThread,
+          isSettled: props.selectedThread.settledOverride === "settled",
+          isArchived: props.selectedThread.archivedAt !== null,
+          canArchive: threadCanArchive(props.selectedThread.runtime),
+          canSettle: props.serverConfig !== null,
+        })
+      : [];
   const requeueLabel = gt({
     context: "verb, moves a mailbox thread to the back of the queue",
   })`Requeue`;
@@ -769,6 +743,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       return;
     }
     props.onMailboxRequeue();
+  };
+  const handleRequeueOption = (option: ComposerRequeueOption) => {
+    if (!canTriggerRequeue || !props.onMailboxRequeueOption) return;
+    props.onMailboxRequeueOption(option);
   };
 
   // A pending sheet presentation or focus restore has no composer left to act on.
@@ -815,10 +793,13 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     settingsSheetPresentation.onEditorFocusChange(false);
     onEditorFocusChange?.(false);
   };
-  const handleSend = async (followUp?: ActiveTurnComposerAction) => {
+  const handleSend = async (
+    followUp?: ActiveTurnComposerAction,
+    options?: { readonly stayInThread?: boolean },
+  ) => {
     if (isSubmissionLocked || sendBlockedReason !== null) return;
     // Native can accept a paste before the render that disables Send.
-    if (nativePasteSubmit.deferSend(followUp)) return;
+    if (nativePasteSubmit.deferSend(followUp, options?.stayInThread)) return;
     if (usageLimitsOffered && isUsageLimitsCommand(draftMessage) && draftAttachments.length === 0) {
       if (openUsageLimits()) onChangeDraftMessage("");
       return;
@@ -831,7 +812,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     if (
       !flushed ||
       !ownsActiveDraft() ||
-      nativePasteSubmit.deferSend(followUp) ||
+      nativePasteSubmit.deferSend(followUp, options?.stayInThread) ||
       appAtomRegistry.get(composerContextImportsAtom)[composerDraftKey]
     ) {
       inFlightThreadIdsRef.current.delete(threadKey);
@@ -877,7 +858,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         )
       );
     };
-    const sent = await settlePromise(() => onSendMessage(followUp, stillSendable));
+    const sent = await settlePromise(() => onSendMessage(followUp, stillSendable, options));
     inFlightThreadIdsRef.current.delete(threadKey);
     if (AsyncResult.isFailure(sent)) {
       console.error("[composer] send failed", squashAtomCommandFailure(sent));
@@ -902,12 +883,18 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     });
   };
 
-  const handleDictationSend = (followUp?: ActiveTurnComposerAction) => {
+  const handleDictationSend = (
+    followUp?: ActiveTurnComposerAction,
+    options?: { readonly stayInThread?: boolean },
+  ) => {
     // Native paste events can precede the render that disables Send.
     if (!canTapSend || nativePasteSubmit.isPending()) return;
-    voiceInput.queueSend(nativePasteSubmit.afterDictation(followUp));
+    voiceInput.queueSend(nativePasteSubmit.afterDictation(followUp, options?.stayInThread));
   };
   const submitDraft = isRecordingDictation ? handleDictationSend : handleSend;
+  const handleSendButtonSubmit = (request?: ComposerSendRequest) => {
+    void submitDraft(request?.followUp, request?.stayInThread ? { stayInThread: true } : undefined);
+  };
 
   const currentModelOption =
     modelOptions.find(
@@ -1418,14 +1405,17 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   onCancel={voiceInput.cancel}
                 />
                 {requeueMode === "beside-primary" ? (
-                  <ComposerActionButton
+                  <ComposerRequeueOptionsButton
                     testID="mobile-composer-requeue-button"
                     size={usesLargeControls ? "large" : "regular"}
                     accessibilityLabel={requeueAccessibilityLabel}
                     icon="arrow.uturn.forward"
                     variant="secondary"
                     disabled={requeueDisabled}
-                    onPress={handleRequeue}
+                    options={requeueOptions}
+                    archiveEverywhere={props.mailboxArchiveEverywhere}
+                    onRequeue={handleRequeue}
+                    onSelectOption={handleRequeueOption}
                   />
                 ) : null}
                 {showStopAction && !dictationOwnsSend ? (
@@ -1446,7 +1436,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     onPress={() => void handleResumeQueue()}
                   />
                 ) : requeueMode === "primary-pill" || requeueMode === "primary-icon" ? (
-                  <ComposerActionButton
+                  <ComposerRequeueOptionsButton
                     testID="mobile-composer-requeue-button"
                     size={usesLargeControls ? "large" : "regular"}
                     accessibilityLabel={requeueAccessibilityLabel}
@@ -1454,15 +1444,19 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     icon="arrow.uturn.forward"
                     variant="secondary"
                     disabled={requeueDisabled}
-                    onPress={handleRequeue}
+                    options={requeueOptions}
+                    archiveEverywhere={props.mailboxArchiveEverywhere}
+                    onRequeue={handleRequeue}
+                    onSelectOption={handleRequeueOption}
                   />
                 ) : (
-                  <SendActionButton
+                  <ComposerSendOptionsButton
                     size={usesLargeControls ? "large" : "regular"}
                     accessibilityLabel={sendBlockedReason ?? sendLabel}
                     presentation={sendPresentation}
+                    options={sendPresentation.options}
                     disabled={!canTapSend}
-                    onSend={submitDraft}
+                    onSend={handleSendButtonSubmit}
                   />
                 )}
               </View>

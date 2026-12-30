@@ -1,6 +1,10 @@
 import {
   alternateComposerDispatchAction,
+  resolveComposerSendOptions,
   type ActiveTurnComposerAction,
+  type ComposerRequeueOptionKind,
+  type ComposerSendOption,
+  type ComposerSendOptionKind,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { canShowMailboxComposerRequeue } from "@t3tools/client-runtime/state/thread-list";
 import { mSource, msg, type Msg } from "gt-react-native";
@@ -8,6 +12,9 @@ import { mSource, msg, type Msg } from "gt-react-native";
 import type { MessageResolver } from "../../i18n/messages";
 
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
+
+export type ComposerSendOptionSymbol = "arrow.up" | "list.number" | "arrow.turn.left.up";
+export type ComposerRequeueOptionSymbol = "envelope.open" | "checkmark.circle" | "archivebox";
 
 export interface ComposerSendPresentation {
   readonly label: string;
@@ -20,6 +27,7 @@ export interface ComposerSendPresentation {
   readonly action: ActiveTurnComposerAction | null;
   readonly alternate: ActiveTurnComposerAction | null;
   readonly offersFollowUpChoice: boolean;
+  readonly options: ReadonlyArray<ComposerSendOption>;
 }
 
 const ACTION_LABEL: Record<ActiveTurnComposerAction, string | Msg> = {
@@ -28,6 +36,34 @@ const ACTION_LABEL: Record<ActiveTurnComposerAction, string | Msg> = {
   restart: msg({ context: "verb, restarts the turn with the message" })`Restart`,
 };
 
+export function resolveComposerSendOptionIcon(
+  kind: ComposerSendOptionKind,
+): ComposerSendOptionSymbol {
+  switch (kind) {
+    case "send_stay":
+      return "arrow.up";
+    case "steer":
+    case "steer_stay":
+      return "arrow.turn.left.up";
+    case "queue":
+    case "queue_stay":
+      return "list.number";
+  }
+}
+
+export function resolveComposerRequeueOptionIcon(
+  kind: ComposerRequeueOptionKind,
+): ComposerRequeueOptionSymbol {
+  switch (kind) {
+    case "mark_read":
+      return "envelope.open";
+    case "settle":
+      return "checkmark.circle";
+    case "archive":
+      return "archivebox";
+  }
+}
+
 export function resolveComposerSendPresentation(
   input: {
     readonly editingQueuedMessage: boolean;
@@ -35,9 +71,20 @@ export function resolveComposerSendPresentation(
     readonly canSteer: boolean;
     readonly followUpBehavior: FollowUpBehavior;
     readonly deliveryDeferred: boolean;
+    readonly isMailboxMode?: boolean | undefined;
+    readonly isMailboxAdvanceEligible?: boolean | undefined;
   },
   resolve: MessageResolver = mSource,
 ): ComposerSendPresentation {
+  const options = resolveComposerSendOptions({
+    editingQueuedMessage: input.editingQueuedMessage,
+    running: input.running,
+    canSteer: input.canSteer,
+    followUpBehavior: input.followUpBehavior,
+    isMailboxMode: input.isMailboxMode === true,
+    isMailboxAdvanceEligible: input.isMailboxAdvanceEligible === true,
+    deliveryDeferred: input.deliveryDeferred,
+  });
   if (input.editingQueuedMessage) {
     return {
       label: resolve(msg("Update queued message")),
@@ -45,6 +92,7 @@ export function resolveComposerSendPresentation(
       action: null,
       alternate: null,
       offersFollowUpChoice: false,
+      options,
     };
   }
   if (!input.running) {
@@ -56,6 +104,7 @@ export function resolveComposerSendPresentation(
       action: null,
       alternate: null,
       offersFollowUpChoice: false,
+      options,
     };
   }
   const action: ActiveTurnComposerAction = input.canSteer ? input.followUpBehavior : "queue";
@@ -66,6 +115,7 @@ export function resolveComposerSendPresentation(
     action,
     alternate: input.canSteer ? alternate : null,
     offersFollowUpChoice: input.canSteer,
+    options,
   };
 }
 

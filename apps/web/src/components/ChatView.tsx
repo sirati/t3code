@@ -4,6 +4,7 @@ import {
 } from "@t3tools/client-runtime/composer-shortcut-context";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { resolveThreadSpawner } from "@t3tools/client-runtime/state/thread-spawner";
 import { msg, useGT, useMessages, plural, part as gtPart } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import {
@@ -1172,6 +1173,13 @@ export default function ChatView(props: ChatViewProps) {
   const sideChatParentRef =
     contextThreadId === null ? null : scopeThreadRef(environmentId, contextThreadId);
   const sideChatParentTitle = useQuietThreadShellSelector(sideChatParentRef, selectShellTitle);
+  const threadSpawner = resolveThreadSpawner(activeThread, serverProjection?.messages);
+  const threadSpawnerEnvLabel = useEnvironmentLabel(threadSpawner?.environmentId ?? null);
+  const threadSpawnerRef =
+    threadSpawner === null
+      ? null
+      : scopeThreadRef(threadSpawner.environmentId ?? environmentId, threadSpawner.threadId);
+  const threadSpawnerTitle = useQuietThreadShellSelector(threadSpawnerRef, selectShellTitle);
   const parentThreadLink = (() => {
     if (sideChatParentRef !== null) {
       const title = sideChatParentTitle ?? gt`Parent thread`;
@@ -1227,22 +1235,57 @@ export default function ChatView(props: ChatViewProps) {
         },
       };
     }
-    if (delegatedFrom === null || delegatedFromRef === null) return null;
-    const parentRef = delegatedFromRef;
+    if (delegatedFrom !== null && delegatedFromRef !== null) {
+      const parentRef = delegatedFromRef;
+      return {
+        title: delegatedFromTitle ?? delegatedFrom.title,
+        environmentLabel: delegatedFromLabel ?? activeThread?.linkOrigin?.label ?? "",
+        // Only an environment this client is connected to can open the parent.
+        ...(delegatedFromLabel === null
+          ? {}
+          : {
+              open: (): void => {
+                void navigate({
+                  to: "/$environmentId/$threadId",
+                  params: buildThreadRouteParams(parentRef),
+                });
+              },
+            }),
+      };
+    }
+    if (threadSpawner === null || threadSpawnerRef === null) return null;
+    const spawnerRef = threadSpawnerRef;
+    const isCrossEnvironment = threadSpawner.environmentId !== null;
+    const canOpen = !isCrossEnvironment || threadSpawnerEnvLabel !== null;
     return {
-      title: delegatedFromTitle ?? delegatedFrom.title,
-      environmentLabel: delegatedFromLabel ?? activeThread?.linkOrigin?.label ?? "",
-      // Only an environment this client is connected to can open the parent.
-      ...(delegatedFromLabel === null
-        ? {}
-        : {
+      title: threadSpawnerTitle ?? threadSpawner.fallbackTitle ?? gt`Parent thread`,
+      relation: {
+        label: gt({
+          context: "divider label; the spawning thread title follows as a link",
+        })`Spawned by`,
+        actionLabel: gt`Open spawning thread`,
+      },
+      ...(isCrossEnvironment
+        ? { environmentLabel: threadSpawnerEnvLabel ?? activeThread?.linkOrigin?.label ?? "" }
+        : {}),
+      ...(canOpen
+        ? {
             open: (): void => {
               void navigate({
                 to: "/$environmentId/$threadId",
-                params: buildThreadRouteParams(parentRef),
+                params: buildThreadRouteParams(
+                  isCrossEnvironment
+                    ? spawnerRef
+                    : resolveThreadOpenRoute(
+                        spawnerRef,
+                        readThreadShell(spawnerRef),
+                        view !== window,
+                      ),
+                ),
               });
             },
-          }),
+          }
+        : {}),
     };
   })();
   // The header's breadcrumb opens a parent in this environment only.

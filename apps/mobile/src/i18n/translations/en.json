@@ -3860,6 +3860,8 @@
     ]
   ],
   "62f99ca5873199c0": [["open"], " open · ", ["linked"], " linked"],
+  "efebda9f5ae6d428": [["title"], " on ", ["environment"]],
+  "5c24409716ccc60f": "Spawned by",
   "e24e37b097fc521a": ["Open in ", ["editor"]],
   "6e1ce29c65b7790b": [
     [
@@ -12824,6 +12826,7 @@
   "0cd2f28e806054ac": "Copy skill",
   "173bb3a942561a0e": "New session",
   "e068ab7312d3a55a": "Context handoff pending",
+  "937287dc8d664646": "Open spawning thread",
   "0eacc25529bfcee6": "Loading skipped activity…",
   "b305d7ec9afe74c5": "Load skipped activity",
   "ded43a280aed9f20": "Open thread",
@@ -13111,6 +13114,7 @@
   "c090d9a671e29ce6": "Reconnect this environment to load the conversation.",
   "b93a0fc300745519": "Could not sync messages",
   "31bba4f1e8eedc76": "Syncing messages…",
+  "8199deb7ae65312b": "Parent thread",
   "df4264a13829e7f0": "Loading messages…",
   "ed12ae36a17a12b7": [
     [

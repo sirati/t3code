@@ -6524,6 +6524,8 @@
   "8199deb7ae65312b": "Parent thread",
   "0e6e50ef4a7327bf": "Step of the workflow run",
   "dbd3febb5f3e109a": "Open run",
+  "5c24409716ccc60f": "Spawned by",
+  "937287dc8d664646": "Open spawning thread",
   "687716a9a272fdbc": ["Could not download ", ["name"]],
   "42c2b330d1501e1d": "The attachment is unavailable.",
   "e4213495c52a2956": "Failed to interrupt the current turn.",

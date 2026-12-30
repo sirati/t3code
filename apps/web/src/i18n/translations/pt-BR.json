@@ -6660,6 +6660,8 @@
   "8199deb7ae65312b": "Thread principal",
   "0e6e50ef4a7327bf": "Etapa da execução do workflow",
   "dbd3febb5f3e109a": "Abrir execução",
+  "5c24409716ccc60f": "Iniciada por",
+  "937287dc8d664646": "Abrir a thread de origem",
   "687716a9a272fdbc": ["Não foi possível baixar ", ["name"]],
   "42c2b330d1501e1d": "O anexo não está disponível.",
   "e4213495c52a2956": "Falha ao interromper o turno atual.",

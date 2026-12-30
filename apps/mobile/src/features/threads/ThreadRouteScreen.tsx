@@ -117,6 +117,7 @@ import { useSelectedThreadRequests } from "../../state/use-selected-thread-reque
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
 import { useMissingWorkspace } from "./useThreadWorkspace";
 import { useThreadComposerState } from "../../state/use-thread-composer-state";
+import { resolveThreadSpawner } from "@t3tools/client-runtime/state/thread-spawner";
 import { resolveMergeBackTargetThreadId } from "@t3tools/client-runtime/state/thread-relationships";
 import { resolveProjectDisplayTitle } from "@t3tools/client-runtime/state/project-grouping";
 import { scratchProjectDefaultLabel } from "@t3tools/client-runtime/state/scratch-project-title";
@@ -933,6 +934,41 @@ function ThreadRouteContent(
       : scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId);
   // The title it had at delegation, until this client sees the parent itself.
   const delegatedFromThread = useQuietThreadShell(delegatedFromRef);
+  const threadSpawner = resolveThreadSpawner(
+    selectedThreadDetail?.thread ?? selectedThread,
+    selectedThreadDetail?.messages,
+  );
+  const threadSpawnerRef =
+    threadSpawner === null || selectedThread === null
+      ? null
+      : scopeThreadRef(
+          threadSpawner.environmentId ?? selectedThread.environmentId,
+          threadSpawner.threadId,
+        );
+  const threadSpawnerThread = useQuietThreadShell(threadSpawnerRef);
+  const threadSpawnerLinkedEnv = useEnvironmentPresentation(threadSpawner?.environmentId ?? null);
+  const spawnerLink =
+    threadSpawner === null || threadSpawnerRef === null
+      ? null
+      : {
+          title: threadSpawnerThread?.title ?? threadSpawner.fallbackTitle ?? gt`Parent thread`,
+          ...(threadSpawner.environmentId !== null
+            ? {
+                environmentLabel:
+                  threadSpawnerLinkedEnv.presentation?.entry.target.label ??
+                  selectedThread?.linkOrigin?.label ??
+                  "",
+              }
+            : {}),
+          targetEnvironmentId:
+            threadSpawner.environmentId === null || threadSpawnerLinkedEnv.presentation !== null
+              ? threadSpawnerRef.environmentId
+              : null,
+          targetThreadId:
+            threadSpawner.environmentId === null || threadSpawnerLinkedEnv.presentation !== null
+              ? threadSpawnerRef.threadId
+              : null,
+        };
   // A linked environment's delegated task names its parent; other linked work its origin.
   const headerOriginLabel =
     delegatedFrom !== null
@@ -1698,6 +1734,7 @@ function ThreadRouteContent(
         respondingUserInputId={requests.respondingUserInputId}
         connectionStateLabel={routeConnectionState}
         historyControls={historyControls}
+        spawnerLink={spawnerLink}
         activeThreadBusy={composer.activeThreadBusy}
         canStopThread={stopTarget !== null}
         queuedRunEdit={composer.queuedRunEdit}

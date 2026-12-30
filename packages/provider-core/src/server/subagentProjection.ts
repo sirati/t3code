@@ -62,6 +62,7 @@ export function makeSubagentChildThread(input: {
   // Nor does a subagent take part in its parent's move, or join its group.
   const {
     delegatedFrom: _delegatedFrom,
+    spawnedBy: _spawnedBy,
     handoff: _handoff,
     group: _group,
     ...inherited

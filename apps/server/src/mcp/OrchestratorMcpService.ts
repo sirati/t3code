@@ -139,6 +139,10 @@ import {
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  isForkedThread,
+  resolveForkReadMetadata,
+} from "../orchestration-v2/ephemeralForkRetention.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -4192,7 +4196,15 @@ const make = Effect.gen(function* () {
       const limit = input.limit ?? DEFAULT_THREAD_READ_LIMIT;
       const maxChars = input.maxCharsPerItem ?? DEFAULT_THREAD_ITEM_MAX_CHARS;
       const newestFirst = input.beforePosition !== undefined || input.afterPosition === undefined;
-      const timeline = yield* threadManagement
+      const isForked = isForkedThread(target.thread);
+      const includeInheritedPrefix = input.includeInheritedPrefix === true;
+      const deltaOnlyFork = isForked && !includeInheritedPrefix;
+      const prefixMode = isForked
+        ? includeInheritedPrefix
+          ? ("include_inherited" as const)
+          : ("local_only" as const)
+        : undefined;
+      const rawTimeline = yield* threadManagement
         .getTimelinePage(shell.id, {
           ...(input.afterPosition === undefined ? {} : { afterPosition: input.afterPosition }),
           ...(newestFirst
@@ -4201,8 +4213,24 @@ const make = Effect.gen(function* () {
           limit,
           view,
           ...(input.itemId === undefined ? {} : { itemId: input.itemId }),
+          ...(prefixMode === undefined ? {} : { prefixMode }),
         })
         .pipe(Effect.mapError(threadManagementFailure));
+      const localFilteredItems =
+        deltaOnlyFork && rawTimeline.items.some((row) => row.visibility !== "local")
+          ? rawTimeline.items.filter((row) => row.visibility === "local")
+          : null;
+      const timeline =
+        localFilteredItems === null
+          ? rawTimeline
+          : {
+              ...rawTimeline,
+              items: localFilteredItems,
+              totalItems: Math.max(
+                localFilteredItems.length,
+                rawTimeline.totalItems - (rawTimeline.items.length - localFilteredItems.length),
+              ),
+            };
       const messageIdsByThread = new Map<ThreadId, Array<MessageId>>();
       for (const row of timeline.items) {
         if (row.item.type !== "user_message" && row.item.type !== "assistant_message") continue;
@@ -4224,6 +4252,18 @@ const make = Effect.gen(function* () {
         input.afterPosition === undefined &&
         input.itemId === undefined &&
         (input.beforePosition === undefined || input.beforePosition >= timeline.totalItems);
+      const { forkPrefix, childForksPayload } = yield* resolveForkReadMetadata({
+        scope,
+        shell,
+        targetThread: target.thread,
+        deltaOnlyFork,
+        firstPage,
+        localItemCount: timeline.totalItems,
+        input,
+        threadManagement,
+        threadManagementFailure,
+        threadStatus,
+      });
       const thread = threadDetail(
         scope,
         target,
@@ -4248,7 +4288,12 @@ const make = Effect.gen(function* () {
           nextPosition: null,
           hasMore: false,
           ...(timeline.hasEarlier ? { earlierPosition: 0 } : {}),
-          note: THREAD_READ_TRUNCATED_NOTE,
+          ...(forkPrefix === undefined ? {} : { forkPrefix }),
+          ...childForksPayload,
+          note:
+            forkPrefix === undefined
+              ? THREAD_READ_TRUNCATED_NOTE
+              : `${forkPrefix.instruction} ${THREAD_READ_TRUNCATED_NOTE}`,
         },
         timeline.items.map((row) => ({
           row,
@@ -4311,6 +4356,15 @@ const make = Effect.gen(function* () {
       }
       const earlierPosition =
         timeline.hasEarlier || start > 0 ? (items[0]?.position ?? null) : null;
+      const hasTruncatedItem = items.some((item) => item.textTruncated);
+      const note =
+        forkPrefix !== undefined
+          ? hasTruncatedItem
+            ? `${forkPrefix.instruction} ${THREAD_READ_TRUNCATED_NOTE}`
+            : forkPrefix.instruction
+          : hasTruncatedItem
+            ? THREAD_READ_TRUNCATED_NOTE
+            : undefined;
       if (!readPastEnd) observe?.(view === "messages" ? "agentMessages" : "agentActivity", page);
       return {
         thread,
@@ -4319,7 +4373,9 @@ const make = Effect.gen(function* () {
         nextPosition: items.at(-1)?.position ?? null,
         hasMore: timeline.hasMore || (!newestFirst && items.length < timeline.items.length),
         ...(earlierPosition === null ? {} : { earlierPosition }),
-        ...(items.some((item) => item.textTruncated) ? { note: THREAD_READ_TRUNCATED_NOTE } : {}),
+        ...(forkPrefix === undefined ? {} : { forkPrefix }),
+        ...childForksPayload,
+        ...(note === undefined ? {} : { note }),
       } satisfies OrchestratorMcpThreadReadResult;
     }),
     sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(function* (scope, input) {

@@ -1094,6 +1094,7 @@
   "501567d807c92c56": "T3 Code ist Open Source. Die Telemetrie zeigt uns, wie viele Menschen es nutzen und welche Anbieter und Modelle sie verwenden.",
   "f5655e9e3559a718": "Arbeitet",
   "8f87dd57633cf866": "Genehmigung nötig",
+  "3bb3c3d5825fa17a": "Geheimnis nötig",
   "775c4a4f12684201": "Braucht deine Eingabe",
   "0a85b907cb9dc873": "Fertig",
   "7648cd8201317d85": "Fehlgeschlagen",
@@ -1203,27 +1204,6 @@
   "8d962e28492f3fd6": [["minutes"], " Min."],
   "410d2dafa1c24692": [["hours"], " Std."],
   "82e06f1c9780e8ed": [["days"], " T."],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": "Subagent wartet auf Genehmigung", "input": "Subagent wartet auf Eingabe", "other": "Subagent braucht dich" }]],
-        "sideChat": [["need", "select", { "approval": "Nebenchat wartet auf Genehmigung", "input": "Nebenchat wartet auf Eingabe", "other": "Nebenchat braucht dich" }]]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": [["count"], " Threads warten auf Genehmigung"], "input": [["count"], " Threads warten auf Eingabe"], "other": [["count"], " Threads brauchen dich"] }]],
-        "sideChat": [["need", "select", { "approval": [["count"], " Nebenchats warten auf Genehmigung"], "input": [["count"], " Nebenchats warten auf Eingabe"], "other": [["count"], " Nebenchats brauchen dich"] }]],
-        "subagent": [["need", "select", { "approval": [["count"], " Subagenten warten auf Genehmigung"], "input": [["count"], " Subagenten warten auf Eingabe"], "other": [["count"], " Subagenten brauchen dich"] }]]
-      }
-    ]
-  ],
   "435de8cfdaf4f8f6": [["total", "plural", { "one": [["live"], " von ", ["total"], " Agenten arbeitet"], "other": [["live"], " von ", ["total"], " Agenten arbeiten"] }]],
   "fdef871fce25764a": [["count", "plural", { "one": [["count"], " Agent fertig"], "other": [["count"], " Agenten fertig"] }]],
   "67ce83f0ee22696e": "View name is required.",
@@ -3710,6 +3690,7 @@
   "e00d3a5841d2ccdc": "Stelle eine Nebenfrage, während dieser Thread weiterarbeitet.",
   "39727ba5f67a4a40": ["Thread auf ", ["label"]],
   "f95dc5670367329e": "Genehmigung nötig",
+  "79b6844df5fa8ef0": "Geheimnis nötig",
   "89d8a5ccb300286d": "Eingabe nötig",
   "d619870e078d6648": "läuft",
   "b89d7e6572690055": "Eine Ansicht öffnen",
@@ -3787,6 +3768,7 @@
   "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
   "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Genehmigung ausstehend",
+  "a60ffc8b207cd701": "Wartet auf Geheimnis",
   "1fa6718f54a57470": "Wartet auf Eingabe",
   "058666c8064ee0d4": "Gastanfrage",
   "81637e5d81ca080e": "Verbinde",
@@ -3885,6 +3867,7 @@
   "6095e59daf8ac2d6": "Verknüpft",
   "957f597e50409e51": "Thread abgeschlossen",
   "641b628eee739c41": "Genehmigung erforderlich",
+  "c48b9620cac2f1b7": "Geheimnis erforderlich",
   "c49b9856256d0529": "Thread fehlgeschlagen",
   "3cfff9baf0809826": "Gastanfrage",
   "fdfb7966ab932a7c": "Eingabe nötig",
@@ -5205,6 +5188,7 @@
   "7fd704ecd22e0262": "Ziel konnte nicht gelöscht werden.",
   "ec4a8e73f4673cde": "Hinweis zur Branch-Änderung schließen",
   "c186a804cc67f057": "Genehmigung öffnen",
+  "edf39dbbbbdea018": "Geheimnis öffnen",
   "f7a70ef48552c98f": "Frage öffnen",
   "9ac6bebc42b426de": "Fortsetzen",
   "426354e32729bb5a": "Löschen",
@@ -9395,7 +9379,6 @@
   "9c44d877725e13a7": "Verbinde dich von deinem Smartphone oder Tablet mit deinem Server.",
   "a70037f5ab490816": [["store"], "-Link"],
   "cdcdc54a444a3636": "Mit der Kamera deines Smartphones scannen.",
-  "b98758fde5f1896b": "Systembenachrichtigungen, wenn ein Thread fertig ist, fehlschlägt oder auf Eingabe oder Genehmigung wartet. Gilt für dieses Gerät, solange T3 Code geöffnet ist.",
   "8f3543ce0f2efc8f": "Benachrichtigungen erfordern einen unterstützten Browser über HTTPS oder die Desktop-App. Nur Ton ist weiterhin verfügbar.",
   "ef17f1556922239b": "Benachrichtigungen sind in diesem Browser nicht verfügbar. Nur Ton ist weiterhin verfügbar.",
   "9ee6f063bf6f5ed6": "Erlaube Benachrichtigungen in deinen Browser- oder Systemeinstellungen und wähle diese Option dann erneut. Nur Ton ist weiterhin verfügbar.",
@@ -10403,8 +10386,8 @@
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Neueste",
-  "80a5a5cada75eaa6": "Genehmigungen, Fragen und Fehler. Fertige Durchläufe bleiben still.",
-  "cbf6a6bbc17e75e1": "Einen Hinweis anzeigen, wenn ein anderer Thread fertig ist, fehlschlägt oder auf Eingabe oder Genehmigung wartet, während die App aktiv ist.",
+  "66ddde73c98f8b5b": "Genehmigungen, Geheimnisse und Fehler. Fertige Durchläufe bleiben still.",
+  "0c75cfc80c3a6f31": "Einen Hinweis anzeigen, wenn ein anderer Thread fertig ist, fehlschlägt oder ein Geheimnis oder eine Genehmigung benötigt, während die App aktiv ist.",
   "83ca942c7163904f": "Gleiche Repositorys aus verschiedenen Umgebungen zusammenfassen.",
   "609da998ca13521e": "Reihenfolge der Projekte in der Projektauswahl der Seitenleiste und in der Befehlspalette.",
   "6bf140af465efa9f": "Laufende und überwachende Threads im Bereich „In Arbeit“ bündeln. Sie rücken im Posteingang wieder nach oben, sobald sie dich brauchen. Die schlichte Seitenleiste hat keinen Bereich „In Arbeit“.",
@@ -11886,6 +11869,7 @@
   "a64bf8a49e0b84ca": "Arbeitet",
   "9842880493c5d4b3": "Wartet",
   "4e36ecfa529e06a6": "Genehmigung",
+  "a1ab537100fd5734": "Geheimnis",
   "853f8ef3cf7eddc8": "Eingabe",
   "6a2627f2d443b9d1": "Anfrage",
   "4e2cda7e59c8b279": "Limitiert",
@@ -12391,6 +12375,7 @@
   "d705a8ecb8581a52": "Fragt dich",
   "59242bf7656eda70": "Pausiert",
   "8abb35a2b7c99f0a": "Bisherige Schritte",
+  "35060ccd7fbb0494": "Geheimnis erforderlich",
   "06e22c4e59d9e3e0": "wartet auf deine Freigabe",
   "f96ef44f51316f7c": "startet",
   "f93922a9de93c2fb": "arbeitet",
@@ -12409,6 +12394,7 @@
   "3d1a88af11cc773c": "hat gewartet",
   "fd9f4d3d3f64f954": "gewartet",
   "eb26df2cde78651e": ["läuft seit ", ["duration"]],
+  "9a9d7c945e7e2c30": "Geheimnis nötig",
   "5cf1711f75abaf49": "Live ansehen",
   "2a1ec0dca9cd50a0": "Transkript",
   "5c79467a48def53e": "kann erst weitergehen, wenn ihre Workflow-Version wieder registriert ist",
@@ -12996,6 +12982,27 @@
   "e48dba0e71d104c4": [["minutes", "plural", { "other": ["Zurückgestellt, noch ", ["remaining"]] }]],
   "1b43172eb12c288d": [["hours", "plural", { "other": ["Zurückgestellt, noch ", ["remaining"]] }]],
   "fcc134741bd4606a": [["days", "plural", { "other": ["Zurückgestellt, noch ", ["remaining"]] }]],
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": "Subagent wartet auf Genehmigung", "input": "Subagent wartet auf Eingabe", "other": "Subagent braucht dich", "secret": "Subagent wartet auf Geheimnis" }]],
+        "sideChat": [["need", "select", { "approval": "Nebenchat wartet auf Genehmigung", "input": "Nebenchat wartet auf Eingabe", "other": "Nebenchat braucht dich", "secret": "Nebenchat wartet auf Geheimnis" }]]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": [["count"], " Threads warten auf Genehmigung"], "input": [["count"], " Threads warten auf Eingabe"], "other": [["count"], " Threads brauchen dich"], "secret": [["count"], " Threads warten auf Geheimnis"] }]],
+        "sideChat": [["need", "select", { "approval": [["count"], " Nebenchats warten auf Genehmigung"], "input": [["count"], " Nebenchats warten auf Eingabe"], "other": [["count"], " Nebenchats brauchen dich"], "secret": [["count"], " Nebenchats warten auf Geheimnis"] }]],
+        "subagent": [["need", "select", { "approval": [["count"], " Subagenten warten auf Genehmigung"], "input": [["count"], " Subagenten warten auf Eingabe"], "other": [["count"], " Subagenten brauchen dich"], "secret": [["count"], " Subagenten warten auf Geheimnis"] }]]
+      }
+    ]
+  ],
   "ecd9aae1a8d3b727": "Kontonutzung von Grok Build",
   "ef9d3e7f01b1a88c": "Zählt den Sitzungsverlauf und prüft Limits über die Anmeldung.",
   "371e4a822142132d": "Zählt den Nutzungsverlauf und prüft Limits über den Go-Schlüssel.",
@@ -13281,6 +13288,7 @@
   "e5b72721f81ce828": "Limits konnten nicht gelesen werden",
   "0c99a61a1bb526cd": "Diese Nutzungsquelle existiert nicht mehr.",
   "05f5b7dd92805b28": ["Wir raten davon ab, mehrere", " ", { "i": 1, "v": "v" }, "-Konten in T3 Code zu verwalten.", " ", { "t": "InlineButton", "i": 2, "c": ["Mehr Infos", { "t": "ExternalLinkIcon", "i": 3 }] }],
+  "82b017dc68eb9865": "Systembenachrichtigungen, wenn ein Thread fertig ist, fehlschlägt oder ein Geheimnis oder eine Genehmigung benötigt. Gilt für dieses Gerät, solange T3 Code geöffnet ist.",
   "9a846ab3fcde34c3": "Noch nicht geprüft",
   "e691be40ec3556a0": ["Angemeldet · ", ["method"]],
   "816a5b426cba009e": "Archiv",

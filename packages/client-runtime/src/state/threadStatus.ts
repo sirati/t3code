@@ -6,6 +6,7 @@ export type ThreadListStatus =
   | "reconnecting"
   | "offline"
   | "approval"
+  | "secret"
   | "input"
   | "action"
   | "request"
@@ -27,6 +28,7 @@ export type ThreadListStatusInput = Pick<
   | "connectionPhase"
   | "remoteWorking"
 > & {
+  readonly hasPendingSecret?: EnvironmentThreadShell["hasPendingSecret"] | undefined;
   readonly pendingBackgroundTasks?: EnvironmentThreadShell["pendingBackgroundTasks"] | undefined;
   readonly source?: Pick<EnvironmentThreadShell["source"], "pendingRuntimeRequest"> | undefined;
 };
@@ -72,9 +74,28 @@ export function waitsOnlyOnUserAction(
   );
 }
 
+export function hasOwnPendingSecret(
+  thread: Pick<ThreadListStatusInput, "hasPendingSecret" | "source">,
+): boolean {
+  return (
+    thread.hasPendingSecret === true ||
+    (thread.source?.pendingRuntimeRequest?.kind === "user_input" &&
+      thread.source.pendingRuntimeRequest.secret === true)
+  );
+}
+
+export function hasPendingSecretRequest(
+  thread: Pick<ThreadListStatusInput, "hasPendingSecret" | "pendingSubagentRequest" | "source">,
+): boolean {
+  return hasOwnPendingSecret(thread) || thread.pendingSubagentRequest === "secret";
+}
+
 export function resolveThreadRequest(thread: ThreadListStatusInput) {
   if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
     return "approval";
+  }
+  if (hasPendingSecretRequest(thread)) {
+    return "secret";
   }
   if (thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input") {
     return waitsOnlyOnUserAction(thread) ? "action" : "input";
@@ -134,6 +155,7 @@ export function shouldRecedeThreadListRow(input: {
   if (
     input.isActive ||
     input.isSelected ||
+    input.status === "secret" ||
     input.status === "input" ||
     input.status === "action" ||
     input.status === "request"

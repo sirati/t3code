@@ -268,6 +268,7 @@
     "./state/thread-settled": "./src/state/threadSettled.ts",
     "./state/thread-search": "./src/state/threadSearch.ts",
     "./state/thread-alert-kinds": "./src/state/threadAlertKinds.ts",
+    "./state/secret-notifications": "./src/state/secretNotifications.ts",
     "./state/thread-visits": "./src/state/threadVisits.ts",
     "./state/triage-target": "./src/state/triageTarget.ts",
     "./state/turn-item-presentation": "./src/state/turnItemPresentation.ts",

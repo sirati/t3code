@@ -584,6 +584,7 @@ export function resolveProjectFolderDot(
   for (const thread of threads) {
     const status = resolveThreadListRowStatus(thread);
     if (
+      status === "secret" ||
       status === "input" ||
       status === "action" ||
       status === "approval" ||

@@ -1424,6 +1424,7 @@
   "501567d807c92c56": "T3 Code to projekt open source. Telemetria pokazuje nam, ile osób z niego korzysta oraz jakich dostawców i modeli używają.",
   "f5655e9e3559a718": "W toku",
   "8f87dd57633cf866": "Wymaga zatwierdzenia",
+  "3bb3c3d5825fa17a": "Wymaga sekretu",
   "775c4a4f12684201": "Wymaga Twojej odpowiedzi",
   "0a85b907cb9dc873": "Gotowe",
   "7648cd8201317d85": "Niepowodzenie",
@@ -1533,27 +1534,6 @@
   "8d962e28492f3fd6": [["minutes"], "m"],
   "410d2dafa1c24692": [["hours"], "h"],
   "82e06f1c9780e8ed": [["days"], "d"],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": "Subagent wymaga zatwierdzenia", "input": "Subagent wymaga odpowiedzi", "other": "Subagent potrzebuje Ciebie" }]],
-        "sideChat": [["need", "select", { "approval": "Czat boczny wymaga zatwierdzenia", "input": "Czat boczny wymaga odpowiedzi", "other": "Czat boczny potrzebuje Ciebie" }]]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": [["count"], " wątki wymagają zatwierdzenia"], "input": [["count"], " wątki wymagają odpowiedzi"], "other": [["count"], " wątki potrzebują Ciebie"] }]],
-        "sideChat": [["need", "select", { "approval": [["count"], " czaty boczne wymagają zatwierdzenia"], "input": [["count"], " czaty boczne wymagają odpowiedzi"], "other": [["count"], " czaty boczne potrzebują Ciebie"] }]],
-        "subagent": [["need", "select", { "approval": [["count"], " subagenty wymagają zatwierdzenia"], "input": [["count"], " subagenty wymagają odpowiedzi"], "other": [["count"], " subagenty potrzebują Ciebie"] }]]
-      }
-    ]
-  ],
   "435de8cfdaf4f8f6": [["total", "plural", { "few": [["live"], " z ", ["total"], " agentów pracuje"], "many": [["live"], " z ", ["total"], " agentów pracuje"], "one": [["live"], " z ", ["total"], " agenta pracuje"], "other": [["live"], " z ", ["total"], " agentów pracuje"] }]],
   "fdef871fce25764a": [["count", "plural", { "few": [["count"], " agenci gotowi"], "many": [["count"], " agentów gotowych"], "one": [["count"], " agent gotowy"], "other": [["count"], " agentów gotowych"] }]],
   "67ce83f0ee22696e": "View name is required.",
@@ -4019,6 +3999,7 @@
   "e00d3a5841d2ccdc": "Zadaj poboczne pytanie, podczas gdy ten wątek dalej pracuje.",
   "39727ba5f67a4a40": ["Wątek na ", ["label"]],
   "f95dc5670367329e": "wymaga zatwierdzenia",
+  "79b6844df5fa8ef0": "wymaga sekretu",
   "89d8a5ccb300286d": "wymaga danych wejściowych",
   "d619870e078d6648": "uruchomiony",
   "b89d7e6572690055": "Otwórz powierzchnię",
@@ -4096,6 +4077,7 @@
   "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
   "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Oczekuje na zatwierdzenie",
+  "a60ffc8b207cd701": "Oczekuje na sekret",
   "1fa6718f54a57470": "Oczekuje na dane",
   "058666c8064ee0d4": "Prośba gościa",
   "81637e5d81ca080e": "Łączenie",
@@ -4194,6 +4176,7 @@
   "6095e59daf8ac2d6": "Powiązane",
   "957f597e50409e51": "Wątek ukończony",
   "641b628eee739c41": "Wymagane zatwierdzenie",
+  "c48b9620cac2f1b7": "Wymagany sekret",
   "c49b9856256d0529": "Wątek nie powiódł się",
   "3cfff9baf0809826": "Prośba gościa",
   "fdfb7966ab932a7c": "Wymagane dane",
@@ -5582,6 +5565,7 @@
   "7fd704ecd22e0262": "Nie udało się wyczyścić celu.",
   "ec4a8e73f4673cde": "Zamknij powiadomienie o zmianie gałęzi",
   "c186a804cc67f057": "Otwórz zatwierdzenie",
+  "edf39dbbbbdea018": "Otwórz sekret",
   "f7a70ef48552c98f": "Otwórz pytanie",
   "9ac6bebc42b426de": "Wznów",
   "426354e32729bb5a": "Wyczyść",
@@ -9848,7 +9832,6 @@
   "9c44d877725e13a7": "Połącz się ze swoim serwerem z telefonu lub tabletu.",
   "a70037f5ab490816": ["Link ", ["store"]],
   "cdcdc54a444a3636": "Zeskanuj aparatem telefonu.",
-  "b98758fde5f1896b": "Alerty systemowe, gdy wątek się zakończy, zakończy się niepowodzeniem albo wymaga danych lub zatwierdzenia. Dotyczy tego urządzenia, gdy T3 Code jest otwarty.",
   "8f3543ce0f2efc8f": "Powiadomienia wymagają obsługiwanej przeglądarki przez HTTPS lub aplikacji pulpitowej. Sam dźwięk nadal jest dostępny.",
   "ef17f1556922239b": "Powiadomienia są niedostępne w tej przeglądarce. Sam dźwięk nadal jest dostępny.",
   "9ee6f063bf6f5ed6": "Zezwól na powiadomienia w ustawieniach przeglądarki lub systemu, a potem wybierz tę opcję ponownie. Sam dźwięk nadal jest dostępny.",
@@ -10854,8 +10837,8 @@
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Najnowsza",
-  "80a5a5cada75eaa6": "Zatwierdzenia, pytania i niepowodzenia. Zakończone tury nie wysyłają powiadomień.",
-  "cbf6a6bbc17e75e1": "Pokazuj powiadomienie, gdy inny wątek kończy się, kończy się niepowodzeniem lub wymaga danych wejściowych lub zatwierdzenia, gdy ta aplikacja ma fokus.",
+  "66ddde73c98f8b5b": "Zatwierdzenia, sekrety i niepowodzenia. Zakończone tury nie wysyłają powiadomień.",
+  "0c75cfc80c3a6f31": "Pokazuj powiadomienie, gdy inny wątek kończy się, kończy się niepowodzeniem lub wymaga sekretu albo zatwierdzenia, gdy ta aplikacja ma fokus.",
   "83ca942c7163904f": "Łącz pasujące repozytoria między środowiskami.",
   "609da998ca13521e": "Kolejność projektów w selektorze projektów na pasku bocznym i palecie poleceń.",
   "6bf140af465efa9f": "Zwiń wątki robocze i monitorowane do sekcji roboczej. Wracają na górę skrzynki odbiorczej, gdy potrzebują Cię. Nudny pasek boczny nie ma sekcji roboczej.",
@@ -12358,6 +12341,7 @@
   "a64bf8a49e0b84ca": "Pracuje",
   "9842880493c5d4b3": "Czeka",
   "4e36ecfa529e06a6": "Zatwierdzenie",
+  "a1ab537100fd5734": "Sekret",
   "853f8ef3cf7eddc8": "Wejście",
   "6a2627f2d443b9d1": "Żądanie",
   "4e2cda7e59c8b279": "Ograniczone",
@@ -12910,6 +12894,7 @@
   "d705a8ecb8581a52": "Pyta Cię",
   "59242bf7656eda70": "Wstrzymane",
   "8abb35a2b7c99f0a": "Kroki do tej pory",
+  "35060ccd7fbb0494": "Wymaga sekretu",
   "06e22c4e59d9e3e0": "czeka na Twoje zatwierdzenie",
   "f96ef44f51316f7c": "startuje",
   "f93922a9de93c2fb": "pracuje",
@@ -12928,6 +12913,7 @@
   "3d1a88af11cc773c": "czekało",
   "fd9f4d3d3f64f954": "w kolejce",
   "eb26df2cde78651e": ["działa od ", ["duration"]],
+  "9a9d7c945e7e2c30": "wymaga sekretu",
   "5cf1711f75abaf49": "Oglądaj na żywo",
   "2a1ec0dca9cd50a0": "Transkrypt",
   "5c79467a48def53e": "nie może kontynuować, dopóki jego wersja workflowu nie zostanie ponownie zarejestrowana",
@@ -13583,6 +13569,27 @@
   "e48dba0e71d104c4": [["minutes", "plural", { "few": ["Uśpione, pozostały ", ["remaining"]], "one": ["Uśpione, pozostała ", ["remaining"]], "other": ["Uśpione, pozostało ", ["remaining"]] }]],
   "1b43172eb12c288d": [["hours", "plural", { "few": ["Uśpione, pozostały ", ["remaining"]], "one": ["Uśpione, pozostała ", ["remaining"]], "other": ["Uśpione, pozostało ", ["remaining"]] }]],
   "fcc134741bd4606a": [["days", "plural", { "few": ["Uśpione, pozostały ", ["remaining"]], "one": ["Uśpione, pozostał ", ["remaining"]], "other": ["Uśpione, pozostało ", ["remaining"]] }]],
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": "Subagent wymaga zatwierdzenia", "input": "Subagent wymaga odpowiedzi", "other": "Subagent potrzebuje Ciebie", "secret": "Subagent wymaga sekretu" }]],
+        "sideChat": [["need", "select", { "approval": "Czat boczny wymaga zatwierdzenia", "input": "Czat boczny wymaga odpowiedzi", "other": "Czat boczny potrzebuje Ciebie", "secret": "Czat boczny wymaga sekretu" }]]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": [["count"], " wątki wymagają zatwierdzenia"], "input": [["count"], " wątki wymagają odpowiedzi"], "other": [["count"], " wątki potrzebują Ciebie"], "secret": [["count"], " wątki wymagają sekretu"] }]],
+        "sideChat": [["need", "select", { "approval": [["count"], " czaty boczne wymagają zatwierdzenia"], "input": [["count"], " czaty boczne wymagają odpowiedzi"], "other": [["count"], " czaty boczne potrzebują Ciebie"], "secret": [["count"], " czaty boczne wymagają sekretu"] }]],
+        "subagent": [["need", "select", { "approval": [["count"], " subagenty wymagają zatwierdzenia"], "input": [["count"], " subagenty wymagają odpowiedzi"], "other": [["count"], " subagenty potrzebują Ciebie"], "secret": [["count"], " subagenty wymagają sekretu"] }]]
+      }
+    ]
+  ],
   "ecd9aae1a8d3b727": "Użycie konta z Grok Build",
   "ef9d3e7f01b1a88c": "Zlicza historię sesji i sprawdza limity za pomocą logowania.",
   "371e4a822142132d": "Zlicza historię użycia i sprawdza limity za pomocą klucza Go.",
@@ -13884,6 +13891,7 @@
   "e5b72721f81ce828": "Nie udało się odczytać limitów",
   "0c99a61a1bb526cd": "To źródło użycia już nie istnieje.",
   "05f5b7dd92805b28": ["Nie zalecamy zarządzania wieloma kontami ", { "i": 1, "v": "v" }, " w aplikacji T3 Code. ", { "t": "InlineButton", "i": 2, "c": ["Więcej informacji", { "t": "ExternalLinkIcon", "i": 3 }] }],
+  "82b017dc68eb9865": "Alerty systemowe, gdy wątek się zakończy, zakończy się niepowodzeniem albo wymaga sekretu lub zatwierdzenia. Dotyczy tego urządzenia, gdy T3 Code jest otwarty.",
   "9a846ab3fcde34c3": "Jeszcze nie sprawdzono",
   "e691be40ec3556a0": ["Zalogowano · ", ["method"]],
   "816a5b426cba009e": "Archiwum",

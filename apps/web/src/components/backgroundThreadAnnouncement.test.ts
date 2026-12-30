@@ -55,6 +55,8 @@ describe("nextBackgroundThreadAnnouncement", () => {
         { threads: [login()] },
         { threads: [login({ request: "approval" })] },
         { threads: [login()] },
+        { threads: [login({ request: "secret" })] },
+        { threads: [login()] },
         { threads: [login({ request: "input" })] },
         { threads: [login({ runStatus: "completed" })] },
         { threads: [login({ runId: secondRun, runStatus: "failed" })] },
@@ -62,6 +64,7 @@ describe("nextBackgroundThreadAnnouncement", () => {
       ]),
     ).toEqual([
       "Needs approval: Fix login redirect",
+      "Needs secret: Fix login redirect",
       "Needs your input: Fix login redirect",
       "Done: Fix login redirect",
       "Failed: Fix login redirect",

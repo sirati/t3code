@@ -3,6 +3,7 @@ import type { RunId } from "@t3tools/contracts/baseSchemas";
 import type { ScreenReaderAnnouncements } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import { workEntryFileAction } from "@t3tools/client-runtime/work-log/presentation";
+import type { ThreadActivityStatus } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import { searchToolLabelParts } from "@t3tools/shared/toolActivity";
 import { type M, mSource, msg } from "gt-react";
 
@@ -186,7 +187,7 @@ export function turnDetail(
 
 export interface TurnDetailSnapshot extends TurnDetail {
   readonly level: ScreenReaderAnnouncements;
-  readonly status: "working" | "approval" | "input" | "idle";
+  readonly status: ThreadActivityStatus;
 }
 
 export interface TurnDetailMemory {

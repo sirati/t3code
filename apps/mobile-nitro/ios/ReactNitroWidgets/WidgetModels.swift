@@ -77,6 +77,7 @@ struct AgentActivityText: Codable, Hashable, Sendable {
   var workCompleted: String?
   var statusOutOfDate: String?
   var approval: String?
+  var secret: String?
   var input: String?
   var noActiveAgents: String?
   var activeAgents: [String: String]?
@@ -104,10 +105,10 @@ enum AgentPhaseStyle {
     }
   }
 
-  static func symbol(_ phase: String) -> String {
+  static func symbol(_ phase: String, status: String? = nil) -> String {
     switch phase {
     case "waiting_for_approval": return "exclamationmark.circle.fill"
-    case "waiting_for_input": return "questionmark.circle.fill"
+    case "waiting_for_input": return status == "Secret" ? "lock.fill" : "questionmark.circle.fill"
     case "failed": return "xmark.octagon.fill"
     case "completed": return "checkmark.circle.fill"
     case "starting": return "circle.dotted"
@@ -118,6 +119,7 @@ enum AgentPhaseStyle {
 
   static func color(
     _ phase: String?,
+    status: String? = nil,
     colorScheme: ColorScheme,
     monochrome: Bool,
     isLuminanceReduced: Bool = false
@@ -127,7 +129,8 @@ enum AgentPhaseStyle {
     let light = colorScheme == .light
     switch phase {
     case "waiting_for_approval": return Color(hex: light ? "#d97706" : "#fcd34d")
-    case "waiting_for_input": return Color(hex: light ? "#4f46e5" : "#a5b4fc")
+    case "waiting_for_input":
+      return Color(hex: status == "Secret" ? (light ? "#d97706" : "#fcd34d") : (light ? "#4f46e5" : "#a5b4fc"))
     case "failed": return Color(hex: light ? "#dc2626" : "#fca5a5")
     case "completed": return Color(hex: light ? "#059669" : "#6ee7b7")
     case "stale": return .secondary

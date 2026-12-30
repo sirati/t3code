@@ -1088,6 +1088,7 @@
   "501567d807c92c56": "T3 Code är öppen källkod. Telemetrin visar oss hur många som använder det och vilka leverantörer och modeller de använder.",
   "f5655e9e3559a718": "Arbetar",
   "8f87dd57633cf866": "Behöver godkännande",
+  "3bb3c3d5825fa17a": "Behöver hemlighet",
   "775c4a4f12684201": "Behöver din input",
   "0a85b907cb9dc873": "Klar",
   "7648cd8201317d85": "Misslyckades",
@@ -1197,27 +1198,6 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], " h"],
   "82e06f1c9780e8ed": [["days"], " d"],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": "Subagenten behöver godkännande", "input": "Subagenten behöver indata", "other": "Subagenten behöver dig" }]],
-        "sideChat": [["need", "select", { "approval": "Sidochatten behöver godkännande", "input": "Sidochatten behöver indata", "other": "Sidochatten behöver dig" }]]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": [["count"], " trådar behöver godkännande"], "input": [["count"], " trådar behöver indata"], "other": [["count"], " trådar behöver dig"] }]],
-        "sideChat": [["need", "select", { "approval": [["count"], " sidochattar behöver godkännande"], "input": [["count"], " sidochattar behöver indata"], "other": [["count"], " sidochattar behöver dig"] }]],
-        "subagent": [["need", "select", { "approval": [["count"], " subagenter behöver godkännande"], "input": [["count"], " subagenter behöver indata"], "other": [["count"], " subagenter behöver dig"] }]]
-      }
-    ]
-  ],
   "435de8cfdaf4f8f6": [["total", "plural", { "one": [["live"], " av ", ["total"], " agent arbetar"], "other": [["live"], " av ", ["total"], " agenter arbetar"] }]],
   "fdef871fce25764a": [["count", "plural", { "one": [["count"], " agent klar"], "other": [["count"], " agenter klara"] }]],
   "67ce83f0ee22696e": "View name is required.",
@@ -3312,6 +3292,7 @@
   "e00d3a5841d2ccdc": "Ställ en sidofråga medan tråden fortsätter arbeta.",
   "39727ba5f67a4a40": ["Tråd på ", ["label"]],
   "f95dc5670367329e": "behöver godkännande",
+  "79b6844df5fa8ef0": "behöver hemlighet",
   "89d8a5ccb300286d": "behöver input",
   "d619870e078d6648": "körs",
   "b89d7e6572690055": "Öppna en yta",
@@ -3389,6 +3370,7 @@
   "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
   "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Väntar på godkännande",
+  "a60ffc8b207cd701": "Väntar på hemlighet",
   "1fa6718f54a57470": "Väntar på input",
   "058666c8064ee0d4": "Gästbegäran",
   "81637e5d81ca080e": "Ansluter",
@@ -3487,6 +3469,7 @@
   "6095e59daf8ac2d6": "Länkad",
   "957f597e50409e51": "Tråden slutfördes",
   "641b628eee739c41": "Godkännande behövs",
+  "c48b9620cac2f1b7": "Hemlighet behövs",
   "c49b9856256d0529": "Tråden misslyckades",
   "3cfff9baf0809826": "Gästbegäran",
   "fdfb7966ab932a7c": "Input behövs",
@@ -4793,6 +4776,7 @@
   "7fd704ecd22e0262": "Det gick inte att rensa målet.",
   "ec4a8e73f4673cde": "Stäng meddelandet om grenbyte",
   "c186a804cc67f057": "Öppna godkännande",
+  "edf39dbbbbdea018": "Öppna hemlighet",
   "f7a70ef48552c98f": "Öppna fråga",
   "9ac6bebc42b426de": "Återuppta",
   "426354e32729bb5a": "Rensa",
@@ -8895,7 +8879,6 @@
   "9c44d877725e13a7": "Anslut till din server från din telefon eller surfplatta.",
   "a70037f5ab490816": ["Länk till ", ["store"]],
   "cdcdc54a444a3636": "Skanna med telefonens kamera.",
-  "b98758fde5f1896b": "Systemaviseringar när en tråd blir klar, misslyckas eller behöver indata eller godkännande. Gäller den här enheten medan T3 Code är öppen.",
   "8f3543ce0f2efc8f": "Aviseringar kräver en webbläsare som stöds via HTTPS, eller skrivbordsappen. Endast ljud är fortfarande tillgängligt.",
   "ef17f1556922239b": "Aviseringar är inte tillgängliga i den här webbläsaren. Endast ljud är fortfarande tillgängligt.",
   "9ee6f063bf6f5ed6": "Tillåt aviseringar i webbläsarens eller systemets inställningar och välj sedan det här alternativet igen. Endast ljud är fortfarande tillgängligt.",
@@ -9897,8 +9880,8 @@
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Senaste",
-  "80a5a5cada75eaa6": "Godkännanden, frågor och fel. Avslutade turer förblir tysta.",
-  "cbf6a6bbc17e75e1": "Visa ett popup-meddelande när en annan tråd blir klar, misslyckas eller behöver indata eller godkännande medan appen har fokus.",
+  "66ddde73c98f8b5b": "Godkännanden, hemligheter och fel. Avslutade turer förblir tysta.",
+  "0c75cfc80c3a6f31": "Visa ett popup-meddelande när en annan tråd blir klar, misslyckas eller behöver en hemlighet eller godkännande medan appen har fokus.",
   "83ca942c7163904f": "Slå ihop matchande repon från olika miljöer.",
   "609da998ca13521e": "Ordningen på projekt i sidofältets projektväljare och kommandopaletten.",
   "6bf140af465efa9f": "Fäll in arbetande och övervakande trådar i avsnittet Arbetar. De återvänder överst i inkorgen när de behöver dig. Det enkla sidofältet har inget avsnitt Arbetar.",
@@ -11376,6 +11359,7 @@
   "a64bf8a49e0b84ca": "Arbetar",
   "9842880493c5d4b3": "Väntar",
   "4e36ecfa529e06a6": "Godkännande",
+  "a1ab537100fd5734": "Hemlighet",
   "853f8ef3cf7eddc8": "Indata",
   "6a2627f2d443b9d1": "Förfrågan",
   "4e2cda7e59c8b279": "Begränsad",
@@ -11881,6 +11865,7 @@
   "d705a8ecb8581a52": "Frågar dig",
   "59242bf7656eda70": "Pausad",
   "8abb35a2b7c99f0a": "Steg hittills",
+  "35060ccd7fbb0494": "Behöver hemlighet",
   "06e22c4e59d9e3e0": "väntar på ditt godkännande",
   "f96ef44f51316f7c": "startar",
   "f93922a9de93c2fb": "arbetar",
@@ -11899,6 +11884,7 @@
   "3d1a88af11cc773c": "väntade",
   "fd9f4d3d3f64f954": "köade",
   "eb26df2cde78651e": ["har körts i ", ["duration"]],
+  "9a9d7c945e7e2c30": "behöver hemlighet",
   "5cf1711f75abaf49": "Följ live",
   "2a1ec0dca9cd50a0": "Transkript",
   "5c79467a48def53e": "kan inte fortsätta förrän dess arbetsflödesversion registreras igen",
@@ -12482,6 +12468,27 @@
   "e48dba0e71d104c4": [["minutes", "plural", { "other": ["Snoozad, ", ["remaining"], " kvar"] }]],
   "1b43172eb12c288d": [["hours", "plural", { "other": ["Snoozad, ", ["remaining"], " kvar"] }]],
   "fcc134741bd4606a": [["days", "plural", { "other": ["Snoozad, ", ["remaining"], " kvar"] }]],
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": "Subagenten behöver godkännande", "input": "Subagenten behöver indata", "other": "Subagenten behöver dig", "secret": "Subagenten behöver en hemlighet" }]],
+        "sideChat": [["need", "select", { "approval": "Sidochatten behöver godkännande", "input": "Sidochatten behöver indata", "other": "Sidochatten behöver dig", "secret": "Sidochatten behöver en hemlighet" }]]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": [["count"], " trådar behöver godkännande"], "input": [["count"], " trådar behöver indata"], "other": [["count"], " trådar behöver dig"], "secret": [["count"], " trådar behöver en hemlighet"] }]],
+        "sideChat": [["need", "select", { "approval": [["count"], " sidochattar behöver godkännande"], "input": [["count"], " sidochattar behöver indata"], "other": [["count"], " sidochattar behöver dig"], "secret": [["count"], " sidochattar behöver en hemlighet"] }]],
+        "subagent": [["need", "select", { "approval": [["count"], " subagenter behöver godkännande"], "input": [["count"], " subagenter behöver indata"], "other": [["count"], " subagenter behöver dig"], "secret": [["count"], " subagenter behöver en hemlighet"] }]]
+      }
+    ]
+  ],
   "ecd9aae1a8d3b727": "Kontoanvändning från Grok Build",
   "ef9d3e7f01b1a88c": "Räknar sessionshistoriken och kontrollerar gränser via inloggningen.",
   "371e4a822142132d": "Räknar användningshistoriken och kontrollerar gränser med Go-nyckeln.",
@@ -12767,6 +12774,7 @@
   "e5b72721f81ce828": "Kunde inte läsa gränserna",
   "0c99a61a1bb526cd": "Den här användningskällan finns inte längre.",
   "05f5b7dd92805b28": ["Vi rekommenderar inte att du hanterar flera", " ", { "i": 1, "v": "v" }, "-konton i T3 Code.", " ", { "t": "InlineButton", "i": 2, "c": ["Mer information", { "t": "ExternalLinkIcon", "i": 3 }] }],
+  "82b017dc68eb9865": "Systemaviseringar när en tråd blir klar, misslyckas eller behöver en hemlighet eller godkännande. Gäller den här enheten medan T3 Code är öppen.",
   "9a846ab3fcde34c3": "Inte kontrollerad än",
   "e691be40ec3556a0": ["Inloggad · ", ["method"]],
   "816a5b426cba009e": "Arkiv",

@@ -145,6 +145,7 @@
   "1e214b4c22f50149": "Travail de l’agent terminé",
   "6b2f7deb47aa1b0f": "Statut de l’agent obsolète",
   "12e4510bcfeef6b2": "Approbation",
+  "412d9915cc66759e": "Secret",
   "7d9704d50fa99df2": "Réponse",
   "9a26c77caf8469e4": "Aucun agent actif",
   "63765670d612e2c0": [["count", "plural", { "one": [["count"], " agent actif"], "other": [["count"], " agents actifs"] }]],
@@ -470,6 +471,7 @@
   "6709f3d2bb833134": "Reconnexion",
   "7ca97056e5a14fad": "Hors ligne",
   "eaea9892f463184a": "Approbation",
+  "24a977787dd3ae37": "Secret",
   "6e1d559a3856612e": "Réponse",
   "9c1bd163f5d267d7": "Demande",
   "a7c7e020c4e22e3b": "Configuration",
@@ -1526,7 +1528,7 @@
   "abc04b5094bd38d5": "Afficher les agents en cours et les approbations en attente sur l’écran verrouillé et Dynamic Island",
   "1d8d992f311ad550": "Activité des agents",
   "4bc673fc6e560b1e": "Notifications de l’appareil",
-  "cf478ef4da4e52df": "Approbations, questions et travail terminé de tous les environnements de votre compte",
+  "0b63797c4e206ea0": "Approbations, secrets et travail terminé de tous les environnements de votre compte",
   "e23d70029f516309": "Désactiver la préférence Live Activity",
   "3282ec1a1be28f04": "Paramètres des Live Updates",
   "e9d767f444ae7a87": "Impossible d’ouvrir les Réglages",
@@ -4019,6 +4021,7 @@
   "8d8b53f61fcb4f53": [["count", "plural", { "one": [["count"], " agent"], "other": [["count"], " agents"] }]],
   "f5655e9e3559a718": "En cours",
   "8f87dd57633cf866": "Approbation requise",
+  "3bb3c3d5825fa17a": "Secret requis",
   "775c4a4f12684201": "Attend votre réponse",
   "7648cd8201317d85": "Échec",
   "cfc3f175863ddf0f": "Arrêté",
@@ -4121,27 +4124,6 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], " h"],
   "82e06f1c9780e8ed": [["days"], " j"],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": "Le sous-agent attend une approbation", "input": "Le sous-agent attend une réponse", "other": "Le sous-agent a besoin de vous" }]],
-        "sideChat": [["need", "select", { "approval": "La discussion annexe attend une approbation", "input": "La discussion annexe attend une réponse", "other": "La discussion annexe a besoin de vous" }]]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": [["count"], " fils attendent une approbation"], "input": [["count"], " fils attendent une réponse"], "other": [["count"], " fils ont besoin de vous"] }]],
-        "sideChat": [["need", "select", { "approval": [["count"], " discussions annexes attendent une approbation"], "input": [["count"], " discussions annexes attendent une réponse"], "other": [["count"], " discussions annexes ont besoin de vous"] }]],
-        "subagent": [["need", "select", { "approval": [["count"], " sous-agents attendent une approbation"], "input": [["count"], " sous-agents attendent une réponse"], "other": [["count"], " sous-agents ont besoin de vous"] }]]
-      }
-    ]
-  ],
   "435de8cfdaf4f8f6": [["total", "plural", { "one": [["live"], " agent sur ", ["total"], " en cours"], "other": [["live"], " agents sur ", ["total"], " en cours"] }]],
   "fdef871fce25764a": [["count", "plural", { "one": [["count"], " agent terminé"], "other": [["count"], " agents terminés"] }]],
   "67ce83f0ee22696e": "View name is required.",
@@ -5905,6 +5887,7 @@
   "25d449961765212f": "Impossible de lire les autorisations de notification.",
   "e2609c7786505d7f": "Impossible de demander les autorisations de notification.",
   "6a23e2b2e563f467": "Alertes des agents",
+  "c48b9620cac2f1b7": "Secret requis",
   "8483b7ab8af1d10a": "Options des fils archivés",
   "28c0be74dd5fad3b": "Actualiser les fils archivés",
   "ef5fd3138f95f318": "Impossible de charger toutes les archives",
@@ -6799,6 +6782,7 @@
   "9a471246c0b75e69": "Sous-agents",
   "9aea90dd2673afd1": "Redimensionner la sortie de la commande",
   "a97a2bca7216d622": "Ouvrir l’approbation",
+  "a6be6438300524a5": "Ouvrir le secret",
   "820ab9da43259b4a": "Ouvrir la question",
   "c3ae82e703d6e80b": "Rien ne s’exécute en arrière-plan.",
   "67fcf7c0cfe9aba4": "Limites d’utilisation indisponibles",
@@ -6834,6 +6818,7 @@
   "a1af3dde46a1f1f9": "Forcer l’arrêt de l’agent",
   "53fefcb6e5f1ac2f": "Il n’a pas répondu à Arrêter. Forcer l’arrêt termine le tour et tue les processus de l’agent, sauf si d’autres fils en cours les partagent.",
   "00a81a460be9ba18": ["Ouvrir l’approbation de ", ["title"]],
+  "752cc590300999e5": ["Ouvrir le secret de ", ["title"]],
   "dbfac68a98ec122a": ["Ouvrir la question de ", ["title"]],
   "3f4ff0cbfbaa6f2b": "Reprendre l’objectif",
   "38333eaa6421616f": "Effacer l’objectif",
@@ -6945,6 +6930,7 @@
   "7e1628e78b2e4870": "Options",
   "33b3a991b631fde5": ["Ouvrir la discussion annexe ", ["title"]],
   "fb66d39aaa1fec32": ["Ouvrir la discussion annexe ", ["title"], ", approbation requise"],
+  "485f36675aac6af5": ["Ouvrir la discussion annexe ", ["title"], ", secret requis"],
   "3ed6c4abd72e6b31": ["Ouvrir la discussion annexe ", ["title"], ", réponse requise"],
   "0393de22f4c75ab3": "Discussions annexes",
   "7f2677966de2725a": ["Workflow ", ["label"], ", ", ["status"]],
@@ -7566,7 +7552,7 @@
   "308d0f4d21435be5": [["target"], " n’est pas en ligne dans T3 Code."],
   "8b02d3cdb4d6ac64": "Lancez T3 Code dessus, puis reconnectez-vous pour associer sans code d’appairage.",
   "652e3e4292197762": "Seulement quand un fil a besoin de vous",
-  "c484a6192b725afd": "Approbations, questions et échecs. Les tours terminés restent silencieux.",
+  "c9528d65ccbcd973": "Approbations, secrets et échecs. Les tours terminés restent silencieux.",
   "733b1f24386eec96": "Impossible de mettre à jour les notifications",
   "4c4d9a8e710982ea": ["Votre choix est enregistré, mais cet appareil n’a pas pu joindre ", ["product"], ". Il sera appliqué à la prochaine ouverture de l’app."],
   "c582e63ceef6b938": "Script de contrôle (facultatif)",
@@ -8066,6 +8052,27 @@
   "e48dba0e71d104c4": [["minutes", "plural", { "other": ["Reporté, encore ", ["remaining"]] }]],
   "1b43172eb12c288d": [["hours", "plural", { "other": ["Reporté, encore ", ["remaining"]] }]],
   "fcc134741bd4606a": [["days", "plural", { "other": ["Reporté, encore ", ["remaining"]] }]],
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": "Le sous-agent attend une approbation", "input": "Le sous-agent attend une réponse", "other": "Le sous-agent a besoin de vous", "secret": "Le sous-agent attend un secret" }]],
+        "sideChat": [["need", "select", { "approval": "La discussion annexe attend une approbation", "input": "La discussion annexe attend une réponse", "other": "La discussion annexe a besoin de vous", "secret": "La discussion annexe attend un secret" }]]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": [["count"], " fils attendent une approbation"], "input": [["count"], " fils attendent une réponse"], "other": [["count"], " fils ont besoin de vous"], "secret": [["count"], " fils attendent un secret"] }]],
+        "sideChat": [["need", "select", { "approval": [["count"], " discussions annexes attendent une approbation"], "input": [["count"], " discussions annexes attendent une réponse"], "other": [["count"], " discussions annexes ont besoin de vous"], "secret": [["count"], " discussions annexes attendent un secret"] }]],
+        "subagent": [["need", "select", { "approval": [["count"], " sous-agents attendent une approbation"], "input": [["count"], " sous-agents attendent une réponse"], "other": [["count"], " sous-agents ont besoin de vous"], "secret": [["count"], " sous-agents attendent un secret"] }]]
+      }
+    ]
+  ],
   "ecd9aae1a8d3b727": "Utilisation du compte depuis Grok Build",
   "ef9d3e7f01b1a88c": "Compte l’historique des sessions et utilise la connexion pour vérifier les limites.",
   "371e4a822142132d": "Compte l’historique d’utilisation et utilise la clé Go pour vérifier les limites.",

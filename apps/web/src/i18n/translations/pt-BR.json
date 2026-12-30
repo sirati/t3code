@@ -1089,6 +1089,7 @@
   "501567d807c92c56": "O T3 Code é de código aberto. A telemetria nos mostra quantas pessoas o usam e quais provedores e modelos elas utilizam.",
   "f5655e9e3559a718": "Trabalhando",
   "8f87dd57633cf866": "Precisa de aprovação",
+  "3bb3c3d5825fa17a": "Precisa de segredo",
   "775c4a4f12684201": "Precisa da sua resposta",
   "0a85b907cb9dc873": "Concluído",
   "7648cd8201317d85": "Falhou",
@@ -1198,27 +1199,6 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], "h"],
   "82e06f1c9780e8ed": [["days"], "d"],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": "O subagente precisa de aprovação", "input": "O subagente precisa de uma resposta", "other": "O subagente precisa de você" }]],
-        "sideChat": [["need", "select", { "approval": "O chat paralelo precisa de aprovação", "input": "O chat paralelo precisa de uma resposta", "other": "O chat paralelo precisa de você" }]]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": [["count"], " threads precisam de aprovação"], "input": [["count"], " threads precisam de uma resposta"], "other": [["count"], " threads precisam de você"] }]],
-        "sideChat": [["need", "select", { "approval": [["count"], " chats paralelos precisam de aprovação"], "input": [["count"], " chats paralelos precisam de uma resposta"], "other": [["count"], " chats paralelos precisam de você"] }]],
-        "subagent": [["need", "select", { "approval": [["count"], " subagentes precisam de aprovação"], "input": [["count"], " subagentes precisam de uma resposta"], "other": [["count"], " subagentes precisam de você"] }]]
-      }
-    ]
-  ],
   "435de8cfdaf4f8f6": [["total", "plural", { "one": [["live"], " de ", ["total"], " agente trabalhando"], "other": [["live"], " de ", ["total"], " agentes trabalhando"] }]],
   "fdef871fce25764a": [["count", "plural", { "one": [["count"], " agente concluído"], "other": [["count"], " agentes concluídos"] }]],
   "67ce83f0ee22696e": "View name is required.",
@@ -3506,6 +3486,7 @@
   "e00d3a5841d2ccdc": "Faça uma pergunta paralela enquanto esta thread continua trabalhando.",
   "39727ba5f67a4a40": ["Thread em ", ["label"]],
   "f95dc5670367329e": "precisa de aprovação",
+  "79b6844df5fa8ef0": "precisa de segredo",
   "89d8a5ccb300286d": "precisa de resposta",
   "d619870e078d6648": "em execução",
   "b89d7e6572690055": "Abrir uma superfície",
@@ -3583,6 +3564,7 @@
   "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
   "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Aprovação pendente",
+  "a60ffc8b207cd701": "Aguardando segredo",
   "1fa6718f54a57470": "Aguardando resposta",
   "058666c8064ee0d4": "Pedido de convidado",
   "81637e5d81ca080e": "Conectando",
@@ -3681,6 +3663,7 @@
   "6095e59daf8ac2d6": "Vinculada",
   "957f597e50409e51": "Thread concluída",
   "641b628eee739c41": "Aprovação necessária",
+  "c48b9620cac2f1b7": "Segredo necessário",
   "c49b9856256d0529": "A thread falhou",
   "3cfff9baf0809826": "Pedido de convidado",
   "fdfb7966ab932a7c": "Resposta necessária",
@@ -4999,6 +4982,7 @@
   "7fd704ecd22e0262": "Falha ao limpar o objetivo.",
   "ec4a8e73f4673cde": "Dispensar aviso de mudança de branch",
   "c186a804cc67f057": "Abrir aprovação",
+  "edf39dbbbbdea018": "Abrir segredo",
   "f7a70ef48552c98f": "Abrir pergunta",
   "9ac6bebc42b426de": "Retomar",
   "426354e32729bb5a": "Limpar",
@@ -9115,7 +9099,6 @@
   "9c44d877725e13a7": "Conecte-se ao seu servidor pelo celular ou tablet.",
   "a70037f5ab490816": ["Link da ", ["store"]],
   "cdcdc54a444a3636": "Escaneie com a câmera do celular.",
-  "b98758fde5f1896b": "Alertas do sistema quando uma thread termina, falha ou precisa de uma resposta ou aprovação. Vale para este dispositivo enquanto o T3 Code está aberto.",
   "8f3543ce0f2efc8f": "As notificações exigem um navegador compatível via HTTPS ou o app desktop. A opção só som continua disponível.",
   "ef17f1556922239b": "As notificações não estão disponíveis neste navegador. A opção só som continua disponível.",
   "9ee6f063bf6f5ed6": "Permita notificações nas configurações do navegador ou do sistema e escolha esta opção novamente. A opção só som continua disponível.",
@@ -10117,8 +10100,8 @@
   "7c0512387c3a42ea": "Estável",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Mais recente",
-  "80a5a5cada75eaa6": "Aprovações, perguntas e falhas. Turnos concluídos ficam em silêncio.",
-  "cbf6a6bbc17e75e1": "Mostra um aviso quando outra thread termina, falha ou precisa de uma resposta ou aprovação enquanto o app está em foco.",
+  "66ddde73c98f8b5b": "Aprovações, segredos e falhas. Turnos concluídos ficam em silêncio.",
+  "0c75cfc80c3a6f31": "Mostra um aviso quando outra thread termina, falha ou precisa de um segredo ou aprovação enquanto o app está em foco.",
   "83ca942c7163904f": "Combina repositórios correspondentes entre ambientes.",
   "609da998ca13521e": "Ordem dos projetos no seletor da barra lateral e na paleta de comandos.",
   "6bf140af465efa9f": "Agrupa as threads em andamento e em monitoramento em uma seção Trabalhando. Elas voltam ao topo da caixa de entrada quando precisam de você. A barra lateral sem graça não tem seção Trabalhando.",
@@ -11594,6 +11577,7 @@
   "a64bf8a49e0b84ca": "Trabalhando",
   "9842880493c5d4b3": "Aguardando",
   "4e36ecfa529e06a6": "Aprovação",
+  "a1ab537100fd5734": "Segredo",
   "853f8ef3cf7eddc8": "Resposta",
   "6a2627f2d443b9d1": "Pedido",
   "4e2cda7e59c8b279": "Limitada",
@@ -12099,6 +12083,7 @@
   "d705a8ecb8581a52": "Pergunta a você",
   "59242bf7656eda70": "Pausada",
   "8abb35a2b7c99f0a": "Etapas até agora",
+  "35060ccd7fbb0494": "Precisa de segredo",
   "06e22c4e59d9e3e0": "aguarda sua aprovação",
   "f96ef44f51316f7c": "iniciando",
   "f93922a9de93c2fb": "trabalhando",
@@ -12117,6 +12102,7 @@
   "3d1a88af11cc773c": "aguardou",
   "fd9f4d3d3f64f954": "na fila",
   "eb26df2cde78651e": ["em execução há ", ["duration"]],
+  "9a9d7c945e7e2c30": "precisa de segredo",
   "5cf1711f75abaf49": "Assistir ao vivo",
   "2a1ec0dca9cd50a0": "Transcrição",
   "5c79467a48def53e": "não pode continuar até que a versão do workflow seja registrada novamente",
@@ -12702,6 +12688,27 @@
   "e48dba0e71d104c4": [["minutes", "plural", { "one": ["Adiada, falta ", ["remaining"]], "other": ["Adiada, faltam ", ["remaining"]] }]],
   "1b43172eb12c288d": [["hours", "plural", { "one": ["Adiada, falta ", ["remaining"]], "other": ["Adiada, faltam ", ["remaining"]] }]],
   "fcc134741bd4606a": [["days", "plural", { "one": ["Adiada, falta ", ["remaining"]], "other": ["Adiada, faltam ", ["remaining"]] }]],
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": "O subagente precisa de aprovação", "input": "O subagente precisa de uma resposta", "other": "O subagente precisa de você", "secret": "O subagente precisa de um segredo" }]],
+        "sideChat": [["need", "select", { "approval": "O chat paralelo precisa de aprovação", "input": "O chat paralelo precisa de uma resposta", "other": "O chat paralelo precisa de você", "secret": "O chat paralelo precisa de um segredo" }]]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": [["count"], " threads precisam de aprovação"], "input": [["count"], " threads precisam de uma resposta"], "other": [["count"], " threads precisam de você"], "secret": [["count"], " threads precisam de um segredo"] }]],
+        "sideChat": [["need", "select", { "approval": [["count"], " chats paralelos precisam de aprovação"], "input": [["count"], " chats paralelos precisam de uma resposta"], "other": [["count"], " chats paralelos precisam de você"], "secret": [["count"], " chats paralelos precisam de um segredo"] }]],
+        "subagent": [["need", "select", { "approval": [["count"], " subagentes precisam de aprovação"], "input": [["count"], " subagentes precisam de uma resposta"], "other": [["count"], " subagentes precisam de você"], "secret": [["count"], " subagentes precisam de um segredo"] }]]
+      }
+    ]
+  ],
   "ecd9aae1a8d3b727": "Uso da conta pelo Grok Build",
   "ef9d3e7f01b1a88c": "Conta o histórico de sessões e usa o login para verificar os limites.",
   "371e4a822142132d": "Conta o histórico de uso e usa a chave Go para verificar os limites.",
@@ -12987,6 +12994,7 @@
   "e5b72721f81ce828": "Não foi possível ler os limites",
   "0c99a61a1bb526cd": "Esta fonte de uso não existe mais.",
   "05f5b7dd92805b28": ["Não recomendamos gerenciar várias contas", " ", { "i": 1, "v": "v" }, " no T3 Code.", " ", { "t": "InlineButton", "i": 2, "c": ["Mais informações", { "t": "ExternalLinkIcon", "i": 3 }] }],
+  "82b017dc68eb9865": "Alertas do sistema quando uma thread termina, falha ou precisa de um segredo ou aprovação. Vale para este dispositivo enquanto o T3 Code está aberto.",
   "9a846ab3fcde34c3": "Ainda não verificado",
   "e691be40ec3556a0": ["Conectado · ", ["method"]],
   "816a5b426cba009e": "Arquivados",

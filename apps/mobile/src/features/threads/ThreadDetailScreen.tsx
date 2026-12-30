@@ -1090,7 +1090,9 @@ function ThreadDetailBody(
         label: childThreadInputsTitle(childThreadInputs, messages),
         accessibilityLabel: childInput.hasPendingApprovals
           ? gt`Open approval from ${{ title: childInput.title }}`
-          : gt`Open question from ${{ title: childInput.title }}`,
+          : childInput.hasPendingSecret === true
+            ? gt`Open secret from ${{ title: childInput.title }}`
+            : gt`Open question from ${{ title: childInput.title }}`,
         onPress: () => {
           Keyboard.dismiss();
           openLinkedThread({ environmentId: childInput.environmentId, threadId: childInput.id });

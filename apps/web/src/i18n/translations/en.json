@@ -1056,6 +1056,7 @@
   "501567d807c92c56": "T3 Code is open source. Telemetry tells us how many people use it and which providers and models they use.",
   "f5655e9e3559a718": "Working",
   "8f87dd57633cf866": "Needs approval",
+  "3bb3c3d5825fa17a": "Needs secret",
   "775c4a4f12684201": "Needs your input",
   "0a85b907cb9dc873": "Done",
   "7648cd8201317d85": "Failed",
@@ -1165,20 +1166,6 @@
   "8d962e28492f3fd6": [["minutes"], "m"],
   "410d2dafa1c24692": [["hours"], "h"],
   "82e06f1c9780e8ed": [["days"], "d"],
-  "758efd84eae21704": [
-    ["kind", "select", { "other": [["need", "select", { "approval": "Subagent needs approval", "input": "Subagent needs input", "other": "Subagent needs you" }]], "sideChat": [["need", "select", { "approval": "Side chat needs approval", "input": "Side chat needs input", "other": "Side chat needs you" }]] }]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": [["count"], " threads need approval"], "input": [["count"], " threads need input"], "other": [["count"], " threads need you"] }]],
-        "sideChat": [["need", "select", { "approval": [["count"], " side chats need approval"], "input": [["count"], " side chats need input"], "other": [["count"], " side chats need you"] }]],
-        "subagent": [["need", "select", { "approval": [["count"], " subagents need approval"], "input": [["count"], " subagents need input"], "other": [["count"], " subagents need you"] }]]
-      }
-    ]
-  ],
   "435de8cfdaf4f8f6": [["total", "plural", { "one": [["live"], " of ", ["total"], " agent working"], "other": [["live"], " of ", ["total"], " agents working"] }]],
   "fdef871fce25764a": [["count", "plural", { "one": [["count"], " agent done"], "other": [["count"], " agents done"] }]],
   "67ce83f0ee22696e": "View name is required.",
@@ -3060,6 +3047,7 @@
   "e00d3a5841d2ccdc": "Ask a side question while this thread keeps working.",
   "39727ba5f67a4a40": ["Thread on ", ["label"]],
   "f95dc5670367329e": "needs approval",
+  "79b6844df5fa8ef0": "needs secret",
   "89d8a5ccb300286d": "needs input",
   "d619870e078d6648": "running",
   "b89d7e6572690055": "Open a surface",
@@ -3137,6 +3125,7 @@
   "5209e322340f84f1": ["Hide from view (", ["count"], ")"],
   "064008c1e294c527": ["Unhide from view (", ["count"], ")"],
   "652b166e9c350086": "Pending Approval",
+  "a60ffc8b207cd701": "Awaiting Secret",
   "1fa6718f54a57470": "Awaiting Input",
   "058666c8064ee0d4": "Guest Request",
   "81637e5d81ca080e": "Connecting",
@@ -3235,6 +3224,7 @@
   "6095e59daf8ac2d6": "Linked",
   "957f597e50409e51": "Thread completed",
   "641b628eee739c41": "Approval needed",
+  "c48b9620cac2f1b7": "Secret needed",
   "c49b9856256d0529": "Thread failed",
   "3cfff9baf0809826": "Guest request",
   "fdfb7966ab932a7c": "Input needed",
@@ -4541,6 +4531,7 @@
   "7fd704ecd22e0262": "Failed to clear goal.",
   "ec4a8e73f4673cde": "Dismiss branch change notice",
   "c186a804cc67f057": "Open approval",
+  "edf39dbbbbdea018": "Open secret",
   "f7a70ef48552c98f": "Open question",
   "9ac6bebc42b426de": "Resume",
   "426354e32729bb5a": "Clear",
@@ -8623,7 +8614,6 @@
   "9c44d877725e13a7": "Connect to your server from your phone or tablet.",
   "a70037f5ab490816": [["store"], " link"],
   "cdcdc54a444a3636": "Scan with your phone camera.",
-  "b98758fde5f1896b": "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open.",
   "8f3543ce0f2efc8f": "Notifications need a supported browser over HTTPS, or the desktop app. Sound only is still available.",
   "ef17f1556922239b": "Notifications are unavailable in this browser. Sound only is still available.",
   "9ee6f063bf6f5ed6": "Allow notifications in your browser or system settings, then choose this option again. Sound only is still available.",
@@ -9625,8 +9615,8 @@
   "7c0512387c3a42ea": "Stable",
   "3476687eaa175b32": "Nightly",
   "0dde92a0e2d0258a": "Latest",
-  "80a5a5cada75eaa6": "Approvals, questions and failures. Finished turns stay quiet.",
-  "cbf6a6bbc17e75e1": "Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.",
+  "66ddde73c98f8b5b": "Approvals, secrets and failures. Finished turns stay quiet.",
+  "0c75cfc80c3a6f31": "Show a toast when another thread finishes, fails, or needs a secret or approval while this app has focus.",
   "83ca942c7163904f": "Combine matching repositories across environments.",
   "609da998ca13521e": "Order of projects in the sidebar project picker and command palette.",
   "6bf140af465efa9f": "Fold working and monitoring threads into a Working section. They return to the top of the inbox when they need you. The boring sidebar has no Working section.",
@@ -11102,6 +11092,7 @@
   "a64bf8a49e0b84ca": "Working",
   "9842880493c5d4b3": "Waiting",
   "4e36ecfa529e06a6": "Approval",
+  "a1ab537100fd5734": "Secret",
   "853f8ef3cf7eddc8": "Input",
   "6a2627f2d443b9d1": "Request",
   "4e2cda7e59c8b279": "Limited",
@@ -11607,6 +11598,7 @@
   "d705a8ecb8581a52": "Asks you",
   "59242bf7656eda70": "Paused",
   "8abb35a2b7c99f0a": "Steps so far",
+  "35060ccd7fbb0494": "Needs secret",
   "06e22c4e59d9e3e0": "waits for your approval",
   "f96ef44f51316f7c": "starting",
   "f93922a9de93c2fb": "working",
@@ -11625,6 +11617,7 @@
   "3d1a88af11cc773c": "waited",
   "fd9f4d3d3f64f954": "queued",
   "eb26df2cde78651e": ["running for ", ["duration"]],
+  "9a9d7c945e7e2c30": "needs secret",
   "5cf1711f75abaf49": "Watch live",
   "2a1ec0dca9cd50a0": "Transcript",
   "5c79467a48def53e": "cannot go on until its workflow version is registered again",
@@ -12208,6 +12201,27 @@
   "e48dba0e71d104c4": ["Snoozed, ", ["minutes", "plural", { "other": [["remaining"], " left"] }]],
   "1b43172eb12c288d": ["Snoozed, ", ["hours", "plural", { "other": [["remaining"], " left"] }]],
   "fcc134741bd4606a": ["Snoozed, ", ["days", "plural", { "other": [["remaining"], " left"] }]],
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": "Subagent needs approval", "input": "Subagent needs input", "other": "Subagent needs you", "secret": "Subagent needs secret" }]],
+        "sideChat": [["need", "select", { "approval": "Side chat needs approval", "input": "Side chat needs input", "other": "Side chat needs you", "secret": "Side chat needs secret" }]]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": [["count"], " threads need approval"], "input": [["count"], " threads need input"], "other": [["count"], " threads need you"], "secret": [["count"], " threads need secret"] }]],
+        "sideChat": [["need", "select", { "approval": [["count"], " side chats need approval"], "input": [["count"], " side chats need input"], "other": [["count"], " side chats need you"], "secret": [["count"], " side chats need secret"] }]],
+        "subagent": [["need", "select", { "approval": [["count"], " subagents need approval"], "input": [["count"], " subagents need input"], "other": [["count"], " subagents need you"], "secret": [["count"], " subagents need secret"] }]]
+      }
+    ]
+  ],
   "ecd9aae1a8d3b727": "Account usage from Grok Build",
   "ef9d3e7f01b1a88c": "Counts its session history, and uses its sign-in to check limits.",
   "371e4a822142132d": "Counts its usage history, and uses its Go key to check limits.",
@@ -12493,6 +12507,7 @@
   "e5b72721f81ce828": "Couldn't read limits",
   "0c99a61a1bb526cd": "This usage source no longer exists.",
   "05f5b7dd92805b28": ["We do not recommend managing multiple", " ", { "i": 1, "v": "v" }, " accounts in T3 Code.", " ", { "t": "InlineButton", "i": 2, "c": ["More info", { "t": "ExternalLinkIcon", "i": 3 }] }],
+  "82b017dc68eb9865": "System alerts when a thread finishes, fails, or needs a secret or approval. Applies to this device while T3 Code is open.",
   "9a846ab3fcde34c3": "Not checked yet",
   "e691be40ec3556a0": ["Signed in · ", ["method"]],
   "816a5b426cba009e": "Archive",

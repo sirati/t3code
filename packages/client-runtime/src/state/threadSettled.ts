@@ -74,19 +74,22 @@ export function hasQueuedTurnStart(
 }
 
 export interface ThreadSnoozeShell extends QueuedThreadShell {
-  readonly source?: Pick<EnvironmentThreadShell["source"], "pendingRuntimeRequest">;
-  readonly snoozedUntil?: string | null;
-  readonly snoozedAt?: string | null;
+  readonly source?: Pick<EnvironmentThreadShell["source"], "pendingRuntimeRequest"> | undefined;
+  readonly snoozedUntil?: string | null | undefined;
+  readonly snoozedAt?: string | null | undefined;
   readonly hasPendingApprovals: boolean;
   readonly hasPendingUserInput: boolean;
-  readonly pendingUserInputAt?: string | null;
-  readonly pendingSubagentRequest?: PendingSubagentRequest | null;
-  readonly pendingGuestMessageCount?: number;
+  readonly hasPendingSecret?: boolean | undefined;
+  readonly pendingUserInputAt?: string | null | undefined;
+  readonly pendingSecretAt?: string | null | undefined;
+  readonly pendingSubagentRequest?: PendingSubagentRequest | null | undefined;
+  readonly pendingGuestMessageCount?: number | undefined;
 }
 
 function pendingQuestionAt(shell: ThreadSnoozeShell): string | null {
   const request = shell.source?.pendingRuntimeRequest;
   return (
+    shell.pendingSecretAt ??
     shell.pendingUserInputAt ??
     (request?.kind === "user_input" ? DateTime.formatIso(request.createdAt) : null)
   );
@@ -104,7 +107,9 @@ function threadRaisedHandWhileSnoozed(shell: ThreadSnoozeShell): boolean {
   // Snoozing an existing question means "ask me later". Only a new question
   // wakes it early; missing or invalid timestamps keep the request visible.
   if (
-    (shell.hasPendingUserInput || request?.kind === "user_input") &&
+    (shell.hasPendingSecret === true ||
+      shell.hasPendingUserInput ||
+      request?.kind === "user_input") &&
     (shell.snoozedAt == null ||
       questionAt == null ||
       !(Date.parse(questionAt) <= Date.parse(shell.snoozedAt)))

@@ -6,6 +6,7 @@ import {
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import { type ThreadListSection } from "@t3tools/client-runtime/state/thread-list";
 import {
+  hasPendingSecretRequest,
   hasUnseenCompletion,
   resolveThreadListRowStatus,
   resolveThreadListStatus,
@@ -960,6 +961,7 @@ type ThreadStatusInput = Pick<
   | "connectionPhase"
   | "remoteWorking"
 > & {
+  hasPendingSecret?: SidebarThreadSummary["hasPendingSecret"] | undefined;
   lastVisitedAt?: string | null | undefined;
   pendingBackgroundTasks?: SidebarThreadSummary["pendingBackgroundTasks"] | undefined;
   source?:
@@ -1211,6 +1213,8 @@ export function resolveWindowTitleThreadStatus(
   switch (resolveThreadListStatus({ ...thread, pendingGuestMessageCount: 0 })) {
     case "approval":
       return resolve(THREAD_STATUS_TEXT.approval);
+    case "secret":
+      return resolve(THREAD_STATUS_TEXT.secret);
     case "input":
       return resolve(THREAD_STATUS_TEXT.input);
     case "preparing":
@@ -1347,6 +1351,15 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
+  if (hasPendingSecretRequest(thread)) {
+    return {
+      label: msg("Awaiting Secret"),
+      colorClass: "text-amber-600 dark:text-amber-300/90",
+      dotClass: "bg-amber-500 dark:bg-amber-300/90",
+      pulse: false,
+    };
+  }
+
   const needsYou = {
     label: msg("Needs you"),
     colorClass: "text-indigo-600 dark:text-indigo-300/90",
@@ -1427,6 +1440,7 @@ export function resolveThreadStatusPill(input: {
   if (backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])) return waiting;
 
   const hasPlanReadyPrompt =
+    !hasPendingSecretRequest(thread) &&
     !thread.hasPendingUserInput &&
     thread.interactionMode === "plan" &&
     isLatestRunSettled(thread.latestRun, thread.runtime) &&

@@ -145,6 +145,7 @@
   "1e214b4c22f50149": "Praca agenta ukończona",
   "6b2f7deb47aa1b0f": "Status agenta nieaktualny",
   "12e4510bcfeef6b2": "Zatwierdzenie",
+  "412d9915cc66759e": "Sekret",
   "7d9704d50fa99df2": "Wkład",
   "9a26c77caf8469e4": "Brak aktywnych agentów",
   "63765670d612e2c0": [["count", "plural", { "few": [["count"], " aktywne agenty"], "many": [["count"], " aktywnych agentów"], "one": [["count"], " aktywny agent"], "other": [["count"], " aktywnych agentów"] }]],
@@ -470,6 +471,7 @@
   "6709f3d2bb833134": "Łączenie ponownie",
   "7ca97056e5a14fad": "Offline",
   "eaea9892f463184a": "Zatwierdzenie",
+  "24a977787dd3ae37": "Sekret",
   "6e1d559a3856612e": "Dane",
   "9c1bd163f5d267d7": "Żądanie",
   "a7c7e020c4e22e3b": "Konfigurowanie",
@@ -1526,7 +1528,7 @@
   "abc04b5094bd38d5": "Pokaż uruchomionych agentów i oczekujące zatwierdzenia na ekranie blokady i Dynamic Island",
   "1d8d992f311ad550": "Aktywność agenta",
   "4bc673fc6e560b1e": "Powiadomienia urządzenia",
-  "cf478ef4da4e52df": "Zatwierdzenia, pytania i ukończona praca ze wszystkich środowisk na Twoim koncie",
+  "0b63797c4e206ea0": "Zatwierdzenia, sekrety i zakończona praca ze wszystkich środowisk na Twoim koncie",
   "e23d70029f516309": "Wyłącz preferencję Live Activity",
   "3282ec1a1be28f04": "Ustawienia aktualizacji na żywo",
   "e9d767f444ae7a87": "Nie udało się otworzyć Ustawień",
@@ -4331,6 +4333,7 @@
   "8d8b53f61fcb4f53": [["count", "plural", { "few": [["count"], " agenty"], "many": [["count"], " agentów"], "one": [["count"], " agent"], "other": [["count"], " agentów"] }]],
   "f5655e9e3559a718": "Pracuje",
   "8f87dd57633cf866": "Wymaga zatwierdzenia",
+  "3bb3c3d5825fa17a": "Wymaga sekretu",
   "775c4a4f12684201": "Wymaga Twojego wkładu",
   "7648cd8201317d85": "Nieudane",
   "cfc3f175863ddf0f": "Zatrzymane",
@@ -4433,27 +4436,6 @@
   "8d962e28492f3fd6": [["minutes"], " min"],
   "410d2dafa1c24692": [["hours"], " godz."],
   "82e06f1c9780e8ed": [["days"], " d."],
-  "758efd84eae21704": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": "Subagent wymaga zatwierdzenia", "input": "Subagent wymaga wkładu", "other": "Subagent potrzebuje Ciebie" }]],
-        "sideChat": [["need", "select", { "approval": "Czat boczny wymaga zatwierdzenia", "input": "Czat boczny wymaga wkładu", "other": "Czat boczny potrzebuje Ciebie" }]]
-      }
-    ]
-  ],
-  "7aeb4495850c05f1": [
-    [
-      "kind",
-      "select",
-      {
-        "other": [["need", "select", { "approval": [["count"], " wątków wymaga zatwierdzenia"], "input": [["count"], " wątków wymaga wkładu"], "other": [["count"], " wątków potrzebuje Ciebie"] }]],
-        "sideChat": [["need", "select", { "approval": [["count"], " czatów bocznych wymaga zatwierdzenia"], "input": [["count"], " czatów bocznych wymaga wkładu"], "other": [["count"], " czatów bocznych potrzebuje Ciebie"] }]],
-        "subagent": [["need", "select", { "approval": [["count"], " subagentów wymaga zatwierdzenia"], "input": [["count"], " subagentów wymaga wkładu"], "other": [["count"], " subagentów potrzebuje Ciebie"] }]]
-      }
-    ]
-  ],
   "435de8cfdaf4f8f6": [["total", "plural", { "few": [["live"], " z ", ["total"], " agentów pracuje"], "many": [["live"], " z ", ["total"], " agentów pracuje"], "one": [["live"], " z ", ["total"], " agenta pracuje"], "other": [["live"], " z ", ["total"], " agentów pracuje"] }]],
   "fdef871fce25764a": [["count", "plural", { "few": [["count"], " agenty gotowe"], "many": [["count"], " agentów gotowych"], "one": [["count"], " agent gotowy"], "other": [["count"], " agentów gotowych"] }]],
   "67ce83f0ee22696e": "View name is required.",
@@ -6307,6 +6289,7 @@
   "25d449961765212f": "Nie udało się odczytać uprawnień do powiadomień.",
   "e2609c7786505d7f": "Nie udało się poprosić o uprawnienia do powiadomień.",
   "6a23e2b2e563f467": "Alerty agentów",
+  "c48b9620cac2f1b7": "Wymagany sekret",
   "8483b7ab8af1d10a": "Opcje zarchiwizowanego wątku",
   "28c0be74dd5fad3b": "Odśwież zarchiwizowane wątki",
   "ef5fd3138f95f318": "Nie udało się wczytać wszystkich archiwów",
@@ -7230,6 +7213,7 @@
   "9a471246c0b75e69": "Podagenci",
   "9aea90dd2673afd1": "Zmień wysokość danych wyjściowych polecenia",
   "a97a2bca7216d622": "Otwórz zatwierdzenie",
+  "a6be6438300524a5": "Otwórz sekret",
   "820ab9da43259b4a": "Otwórz pytanie",
   "c3ae82e703d6e80b": "Nic nie działa w tle.",
   "67fcf7c0cfe9aba4": "Limity użycia niedostępne",
@@ -7277,6 +7261,7 @@
   "a1af3dde46a1f1f9": "Wymuś zatrzymanie agenta",
   "53fefcb6e5f1ac2f": "Nie odpowiedział na Zatrzymaj. Wymuszone zatrzymanie kończy wymianę i ubija procesy agenta, chyba że współdzielą je inne działające wątki.",
   "00a81a460be9ba18": ["Otwórz zatwierdzenie od ", ["title"]],
+  "752cc590300999e5": ["Otwórz sekret od ", ["title"]],
   "dbfac68a98ec122a": ["Otwórz pytanie od ", ["title"]],
   "3f4ff0cbfbaa6f2b": "Wznów cel",
   "38333eaa6421616f": "Wyczyść cel",
@@ -7388,6 +7373,7 @@
   "7e1628e78b2e4870": "Opcje",
   "33b3a991b631fde5": ["Otwórz czat boczny ", ["title"]],
   "fb66d39aaa1fec32": ["Otwórz czat boczny ", ["title"], ", wymaga zatwierdzenia"],
+  "485f36675aac6af5": ["Otwórz czat boczny ", ["title"], ", wymaga sekretu"],
   "3ed6c4abd72e6b31": ["Otwórz czat boczny ", ["title"], ", wymaga danych"],
   "0393de22f4c75ab3": "Czaty boczne",
   "7f2677966de2725a": ["Workflow ", ["label"], ", ", ["status"]],
@@ -8103,7 +8089,7 @@
   "308d0f4d21435be5": [["target"], " nie jest online w T3 Code."],
   "8b02d3cdb4d6ac64": "Uruchom tam T3 Code, a następnie połącz się ponownie, aby połączyć bez kodu parowania.",
   "652e3e4292197762": "Tylko gdy wątek Cię potrzebuje",
-  "c484a6192b725afd": "Zatwierdzenia, pytania i niepowodzenia. Zakończone tury nie wysyłają powiadomień.",
+  "c9528d65ccbcd973": "Zatwierdzenia, sekrety i niepowodzenia. Zakończone tury nie wysyłają powiadomień.",
   "733b1f24386eec96": "Nie udało się zaktualizować powiadomień",
   "4c4d9a8e710982ea": ["Twój wybór został zapisany, ale to urządzenie nie mogło połączyć się z ", ["product"], ". Zostanie zastosowany przy następnym otwarciu aplikacji."],
   "c582e63ceef6b938": "Skrypt warunku (opcjonalnie)",
@@ -8671,6 +8657,27 @@
   "e48dba0e71d104c4": [["minutes", "plural", { "few": ["Uśpione, pozostały ", ["remaining"]], "one": ["Uśpione, pozostała ", ["remaining"]], "other": ["Uśpione, pozostało ", ["remaining"]] }]],
   "1b43172eb12c288d": [["hours", "plural", { "few": ["Uśpione, pozostały ", ["remaining"]], "one": ["Uśpione, pozostała ", ["remaining"]], "other": ["Uśpione, pozostało ", ["remaining"]] }]],
   "fcc134741bd4606a": [["days", "plural", { "few": ["Uśpione, pozostały ", ["remaining"]], "one": ["Uśpione, pozostał ", ["remaining"]], "other": ["Uśpione, pozostało ", ["remaining"]] }]],
+  "da4c77933469ba56": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": "Subagent wymaga zatwierdzenia", "input": "Subagent wymaga wkładu", "other": "Subagent potrzebuje Ciebie", "secret": "Subagent wymaga sekretu" }]],
+        "sideChat": [["need", "select", { "approval": "Czat boczny wymaga zatwierdzenia", "input": "Czat boczny wymaga wkładu", "other": "Czat boczny potrzebuje Ciebie", "secret": "Czat boczny wymaga sekretu" }]]
+      }
+    ]
+  ],
+  "fa556dd02300cae7": [
+    [
+      "kind",
+      "select",
+      {
+        "other": [["need", "select", { "approval": [["count"], " wątków wymaga zatwierdzenia"], "input": [["count"], " wątków wymaga wkładu"], "other": [["count"], " wątków potrzebuje Ciebie"], "secret": [["count"], " wątki wymagają sekretu"] }]],
+        "sideChat": [["need", "select", { "approval": [["count"], " czatów bocznych wymaga zatwierdzenia"], "input": [["count"], " czatów bocznych wymaga wkładu"], "other": [["count"], " czatów bocznych potrzebuje Ciebie"], "secret": [["count"], " czaty boczne wymagają sekretu"] }]],
+        "subagent": [["need", "select", { "approval": [["count"], " subagentów wymaga zatwierdzenia"], "input": [["count"], " subagentów wymaga wkładu"], "other": [["count"], " subagentów potrzebuje Ciebie"], "secret": [["count"], " subagenty wymagają sekretu"] }]]
+      }
+    ]
+  ],
   "ecd9aae1a8d3b727": "Użycie konta z Grok Build",
   "ef9d3e7f01b1a88c": "Zlicza historię sesji i sprawdza limity za pomocą logowania.",
   "371e4a822142132d": "Zlicza historię użycia i sprawdza limity za pomocą klucza Go.",

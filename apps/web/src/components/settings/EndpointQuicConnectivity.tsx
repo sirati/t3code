@@ -11,6 +11,7 @@ import { T, useGT } from "gt-react";
 import { ChevronRightIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
+import { getBrowserWebTransportManager } from "~/connection/quicPlatform";
 import { isLoopbackHostname } from "~/environments/primary/target";
 import { persistClientSettingsUpdate, useClientSettings } from "~/hooks/useSettings";
 import { cn } from "../../lib/utils";
@@ -41,8 +42,16 @@ export function useEndpointQuicConnectivity(input: {
   const [open, setOpen] = useState(false);
   const [quicTunnels, setQuicTunnels] = useState<readonly DesktopQuicTunnelStatus[]>([]);
   const quicBridge = window.desktopBridge?.quic;
+  const webTransportManager = quicBridge === undefined ? getBrowserWebTransportManager() : null;
 
   const remoteRouteHttpBaseUrls = input.routes.flatMap((route) => {
+    if (route.target._tag === "PrimaryConnectionTarget") {
+      const url = route.target.httpBaseUrl;
+      const host = URL.parse(url)?.hostname;
+      if (host && !isLoopbackHostname(host)) {
+        return [url];
+      }
+    }
     if (Option.isSome(route.profile) && route.profile.value._tag === "BearerConnectionProfile") {
       const url = route.profile.value.httpBaseUrl;
       const host = URL.parse(url)?.hostname;
@@ -52,19 +61,26 @@ export function useEndpointQuicConnectivity(input: {
     }
     return [];
   });
-  const supported = quicBridge !== undefined && remoteRouteHttpBaseUrls.length > 0;
+  const supported =
+    (quicBridge !== undefined || webTransportManager !== null) &&
+    remoteRouteHttpBaseUrls.length > 0;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Polls live QUIC/quinn-bulk telemetry for this endpoint row.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Polls live QUIC/WebTransport telemetry for this endpoint row.
   useEffect(() => {
-    if (!quicBridge || !supported) return;
+    if (!supported) return;
+    if (!quicBridge && !webTransportManager) return;
     let active = true;
     const poll = () => {
-      void quicBridge.getTunnelStatuses({ includeHistory: open }).then(
-        (statuses) => {
-          if (active) setQuicTunnels(statuses);
-        },
-        () => {},
-      );
+      if (quicBridge) {
+        void quicBridge.getTunnelStatuses({ includeHistory: open }).then(
+          (statuses) => {
+            if (active) setQuicTunnels(statuses);
+          },
+          () => {},
+        );
+      } else if (webTransportManager) {
+        setQuicTunnels(webTransportManager.getTunnelStatuses({ includeHistory: open }));
+      }
     };
     poll();
     const timer = window.setInterval(poll, open ? 2_000 : 4_000);
@@ -72,7 +88,7 @@ export function useEndpointQuicConnectivity(input: {
       active = false;
       window.clearInterval(timer);
     };
-  }, [quicBridge, supported, open]);
+  }, [quicBridge, webTransportManager, supported, open]);
 
   const tunnels = matchTunnelsForEnvironment(quicTunnels, {
     preparedHttpBaseUrl: input.preparedHttpBaseUrl,
@@ -156,6 +172,7 @@ export function EndpointQuicConnectivityPanel({
 }) {
   const gt = useGT();
   const quicBridge = window.desktopBridge?.quic;
+  const webTransportManager = quicBridge === undefined ? getBrowserWebTransportManager() : null;
   const quicTransportEnabled = useClientSettings((settings) => settings.quicTransportEnabled);
   const quicTransportRedundancy = useClientSettings((settings) => settings.quicTransportRedundancy);
   const quicTransportDisabledClasses = useClientSettings(
@@ -174,7 +191,11 @@ export function EndpointQuicConnectivityPanel({
       ...current,
       quicTransportDisabledClasses: next,
     })).catch(() => {});
-    void quicBridge?.setDisabledClasses?.(next).catch(() => {});
+    if (quicBridge) {
+      void quicBridge.setDisabledClasses?.(next).catch(() => {});
+    } else {
+      webTransportManager?.setDisabledClasses(next);
+    }
   };
 
   const handleChangeQuicRedundancy = (mode: QuicRedundancyMode) => {
@@ -202,6 +223,7 @@ export function EndpointQuicConnectivityPanel({
             size="sm"
             variant="outline"
             onClick={() => {
+              webTransportManager?.setEnabled(true);
               void persistClientSettingsUpdate((current) => ({
                 ...current,
                 quicTransportEnabled: true,
@@ -216,10 +238,18 @@ export function EndpointQuicConnectivityPanel({
           tunnels={connectivity.tunnels}
           disabledClasses={quicTransportDisabledClasses}
           onToggleClass={handleToggleQuicClass}
-          redundancyMode={quicTransportRedundancy}
-          onChangeRedundancyMode={handleChangeQuicRedundancy}
+          {...(quicBridge !== undefined
+            ? {
+                redundancyMode: quicTransportRedundancy,
+                onChangeRedundancyMode: handleChangeQuicRedundancy,
+              }
+            : {})}
           onMigratePath={() => {
-            void quicBridge?.migrateTunnels().catch(() => {});
+            if (quicBridge) {
+              void quicBridge.migrateTunnels().catch(() => {});
+            } else {
+              void webTransportManager?.handleNetworkChange().catch(() => {});
+            }
           }}
           emptyLabel={gt`No active QUIC tunnel for this endpoint yet (using HTTPS/TCP until a QUIC session connects).`}
         />
@@ -234,6 +264,7 @@ export function QuicTransportRow() {
   const updateSettings = useUpdateScopedSettings();
   const gt = useGT();
   const quicBridge = window.desktopBridge?.quic;
+  const webTransportManager = quicBridge === undefined ? getBrowserWebTransportManager() : null;
 
   const redundancyLabels: Record<QuicRedundancyMode, string> = {
     auto: gt`Adaptive (1x-3x)`,
@@ -247,54 +278,64 @@ export function QuicTransportRow() {
     <SettingsRow
       {...searchableSetting("quic-flaky-transport")}
       devicePreference
-      description={gt`Route remote environments over a native Rust QUIC tunnel with semantic traffic classes: prioritized interactive streams, dedicated terminal sockets, unreliable QUIC datagram preview video with XOR FEC, and parallel quinn-bulk transfers.`}
+      description={
+        quicBridge !== undefined
+          ? gt`Route remote environments over a native Rust QUIC tunnel with semantic traffic classes: prioritized interactive streams, dedicated terminal sockets, unreliable QUIC datagram preview video with XOR FEC, and parallel quinn-bulk transfers.`
+          : gt`Route remote environments over browser WebTransport (HTTP/3 over QUIC) with isolated RPC streams, multiplexed HTTP requests, and automatic HTTPS fallback.`
+      }
       control={
         <Switch
           checked={settings.quicTransportEnabled}
-          onCheckedChange={(checked) => updateSettings({ quicTransportEnabled: Boolean(checked) })}
+          onCheckedChange={(checked) => {
+            const next = Boolean(checked);
+            webTransportManager?.setEnabled(next);
+            updateSettings({ quicTransportEnabled: next });
+          }}
           aria-label={gt`QUIC flaky-link transport`}
         />
       }
     >
       {settings.quicTransportEnabled ? (
         <div className="mt-2 mb-2 space-y-2.5 border-l-2 border-border/60 ps-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs text-muted-foreground">
-              <T>Default packet duplication mode</T>
-            </div>
-            <Select
-              value={settings.quicTransportRedundancy}
-              onValueChange={(nextValue) => {
-                if (
-                  nextValue === "auto" ||
-                  nextValue === "1" ||
-                  nextValue === "2" ||
-                  nextValue === "3" ||
-                  nextValue === "off"
-                ) {
-                  updateSettings({ quicTransportRedundancy: nextValue });
-                  void quicBridge?.setRedundancyMode(nextValue).catch(() => {});
-                }
-              }}
-            >
-              <SelectTrigger size="sm" className="w-44" aria-label={gt`Packet duplication mode`}>
-                <SelectValue>
-                  {(value: string | null) =>
-                    value && value in redundancyLabels
-                      ? redundancyLabels[value as QuicRedundancyMode]
-                      : redundancyLabels.auto
+          {quicBridge !== undefined ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-muted-foreground">
+                <T>Default packet duplication mode</T>
+              </div>
+              <Select
+                value={settings.quicTransportRedundancy}
+                onValueChange={(nextValue) => {
+                  if (
+                    nextValue === "auto" ||
+                    nextValue === "1" ||
+                    nextValue === "2" ||
+                    nextValue === "3" ||
+                    nextValue === "off"
+                  ) {
+                    updateSettings({ quicTransportRedundancy: nextValue });
+                    void quicBridge.setRedundancyMode(nextValue).catch(() => {});
                   }
-                </SelectValue>
-              </SelectTrigger>
-              <SelectPopup align="end" alignItemWithTrigger={false}>
-                {(Object.keys(redundancyLabels) as QuicRedundancyMode[]).map((mode) => (
-                  <SelectItem key={mode} hideIndicator value={mode}>
-                    {redundancyLabels[mode]}
-                  </SelectItem>
-                ))}
-              </SelectPopup>
-            </Select>
-          </div>
+                }}
+              >
+                <SelectTrigger size="sm" className="w-44" aria-label={gt`Packet duplication mode`}>
+                  <SelectValue>
+                    {(value: string | null) =>
+                      value && value in redundancyLabels
+                        ? redundancyLabels[value as QuicRedundancyMode]
+                        : redundancyLabels.auto
+                    }
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  {(Object.keys(redundancyLabels) as QuicRedundancyMode[]).map((mode) => (
+                    <SelectItem key={mode} hideIndicator value={mode}>
+                      {redundancyLabels[mode]}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
+          ) : null}
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
             <span>
               <T>

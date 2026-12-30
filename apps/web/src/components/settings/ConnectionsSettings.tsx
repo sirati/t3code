@@ -24,6 +24,7 @@ import {
   EnvironmentId,
   resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
+import { connectionRoutes, connectionStatusTitle } from "@t3tools/client-runtime/connection";
 import { orderPinnedEnvironmentsFirst } from "@t3tools/client-runtime/state/presentation";
 import {
   isAtomCommandInterrupted,
@@ -107,6 +108,7 @@ import {
   readEnvironmentScope,
   useEnvironmentScope,
   useEnvironmentSessionState,
+  usePreparedConnection,
 } from "~/state/session";
 import { useEnvironmentQuery } from "~/state/query";
 import {
@@ -157,6 +159,12 @@ import {
   LocalEnvironmentMcpUrlRow,
   SavedBackendListRow,
 } from "./SavedEnvironmentRows";
+import {
+  EndpointQuicConnectivityPanel,
+  EndpointQuicConnectivityToggle,
+  useEndpointQuicConnectivity,
+} from "./EndpointQuicConnectivity";
+import { EnvironmentRow, environmentTransportLabel } from "./EnvironmentRow";
 import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
 import {
   type ConnectDeviceRevokeRequest,
@@ -180,6 +188,49 @@ function LocalVersionStatusLabel() {
     <span className="text-xs text-muted-foreground">
       {resolveLocalVersionStatusLabel(updateState, m)}
     </span>
+  );
+}
+
+function PrimaryBrowserEnvironmentRow({
+  environment,
+}: {
+  readonly environment: EnvironmentPresentation;
+}) {
+  const m = useMessages();
+  const prepared = usePreparedConnection(environment.environmentId);
+  const quicConnectivity = useEndpointQuicConnectivity({
+    routes: connectionRoutes(environment.entry),
+    preparedHttpBaseUrl: prepared._tag === "Some" ? prepared.value.httpBaseUrl : null,
+  });
+  if (!quicConnectivity.supported) return null;
+  const serverVersion = environment.serverConfig?.environment.serverVersion ?? null;
+  const subtitleText = [
+    environment.displayUrl ?? environmentTransportLabel(environment, null, m),
+    connectionStatusTitle(environment.connection, m),
+    serverVersion,
+  ]
+    .filter((value): value is string => value !== null)
+    .join(" · ");
+  return (
+    <EnvironmentRow
+      kind={resolveEnvironmentMachineKind(environment.serverConfig)}
+      label={environment.label}
+      subtitle={
+        <span className="flex min-w-0 items-center gap-1">
+          <span className="min-w-0 truncate">{subtitleText}</span>
+          <EndpointQuicConnectivityToggle
+            environmentId={environment.environmentId}
+            connectivity={quicConnectivity}
+          />
+        </span>
+      }
+      detail={
+        <EndpointQuicConnectivityPanel
+          environmentId={environment.environmentId}
+          connectivity={quicConnectivity}
+        />
+      }
+    />
   );
 }
 
@@ -1930,6 +1981,9 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
           />
         ) : (
           <>
+            {primaryEnvironment ? (
+              <PrimaryBrowserEnvironmentRow environment={primaryEnvironment} />
+            ) : null}
             {listedEnvironments.map((environment, index) => {
               const showPinnedHeading = hasPinnedListedEnvironments && index === 0;
               const showOtherHeading =

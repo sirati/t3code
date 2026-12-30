@@ -2060,6 +2060,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         applicationEvents,
         input.afterSequence,
         yield* applicationEvents.latestApplicationSequence,
+        threadManagement.listActiveSubagentThreadIds(),
       );
       yield* Effect.annotateCurrentSpan({
         "orchestration_v2.shell_resume": resume.kind,

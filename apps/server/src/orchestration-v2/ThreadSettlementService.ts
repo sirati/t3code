@@ -585,20 +585,27 @@ export const make = Effect.gen(function* () {
     };
     const groups = Map.groupBy(lookupCandidates, lookupKey);
     // A thread with no link of its own does not settle from a pull request another thread links,
-    // archived threads included.
-    const explicitlyLinked = new Set(
-      groups.size === 0
-        ? []
-        : (yield* projections.getThreadsWithPullRequests(undefined, {
-            includeArchived: true,
-          })).flatMap((thread) =>
-            visibleThreadPullRequests(thread.pullRequests ?? []).map(threadPullRequestKeyOf),
+    // archived threads included. This reads every thread's links, and most lookups find no
+    // finished pull request to compare, so only the first one that does pays for it.
+    const explicitlyLinked = yield* Effect.cached(
+      projections
+        .getThreadsWithPullRequests(undefined, { includeArchived: true })
+        .pipe(
+          Effect.map(
+            (threads): ReadonlySet<string> =>
+              new Set(
+                threads.flatMap((thread) =>
+                  visibleThreadPullRequests(thread.pullRequests ?? []).map(threadPullRequestKeyOf),
+                ),
+              ),
           ),
+        ),
     );
     const ownedByAnotherThread = (pullRequest: GitManager.GitBranchPullRequest | null) => {
-      if (pullRequest === null || pullRequest.state === "open") return false;
+      if (pullRequest === null || pullRequest.state === "open") return Effect.succeed(false);
       const key = branchPullRequestKey(pullRequest);
-      return key !== null && explicitlyLinked.has(key);
+      if (key === null) return Effect.succeed(false);
+      return Effect.map(explicitlyLinked, (linked) => linked.has(key));
     };
 
     // wouldSettle and pullRequestFor run per lookup group; the git and pull request reads they make carry the spans.
@@ -631,7 +638,7 @@ export const make = Effect.gen(function* () {
       if (
         thread.linkedPullRequest == null &&
         reference != null &&
-        explicitlyLinked.has(threadPullRequestKeyOf(legacyThreadPullRequestKey(reference)))
+        (yield* explicitlyLinked).has(threadPullRequestKeyOf(legacyThreadPullRequestKey(reference)))
       ) {
         return undefined;
       }
@@ -718,12 +725,12 @@ export const make = Effect.gen(function* () {
       );
       noPullRequestRechecks.record(key, nowMs, remembered !== null);
       if (refresh || remembered === null || remembered.state === "open") {
-        return ownedByAnotherThread(remembered) ? undefined : remembered;
+        return (yield* ownedByAnotherThread(remembered)) ? undefined : remembered;
       }
       // A deferred thread confirms first: a reused branch can have a new open PR.
       if (
         !hasDeferred &&
-        (ownedByAnotherThread(remembered) || !(yield* wouldSettle(group, remembered)))
+        ((yield* ownedByAnotherThread(remembered)) || !(yield* wouldSettle(group, remembered)))
       ) {
         return undefined;
       }
@@ -731,7 +738,7 @@ export const make = Effect.gen(function* () {
         { cwd, branch: thread.branch },
         { freshGitState: true },
       );
-      return ownedByAnotherThread(fresh) ? undefined : fresh;
+      return (yield* ownedByAnotherThread(fresh)) ? undefined : fresh;
     });
 
     // A merge, a shell close and a thread's own events read at once; only scheduled sweeps wait.

@@ -73,6 +73,7 @@ import { PULL_REQUEST_WATCH_CANDIDATE_CONDITION } from "./pullRequestWatch.ts";
 
 import { layerReaderDatabase, traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
 import {
+  makeMessage,
   makeProviderThread,
   makeRun,
   makeThread,
@@ -2893,7 +2894,11 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     ["no-delivery", settledRun, "interrupted", null],
     ["running", settledRun, "running", null],
     ["active-run-delivered", activeRun, "completed", "delivered"],
+    ["native", settledRun, "completed", null],
+    ["active-run-native", activeRun, "completed", null],
   ] as const;
+  const originOf = (name: string) =>
+    name.endsWith("native") ? ("provider_native" as const) : ("app_owned" as const);
   // A follow-up reuses its task's child thread.
   const childThreadIds: Partial<Record<(typeof subagents)[number][0], ThreadId>> = {
     delivered: ThreadId.make("thread:settled-subagents:child-a"),
@@ -2928,7 +2933,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
         completedAt: status === "running" ? null : now,
         updatedAt: now,
         subagentId: id,
-        origin: "app_owned",
+        origin: originOf(name),
         driver,
         providerInstanceId,
         childThreadId,
@@ -2950,7 +2955,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
         threadId,
         runId: run.id,
         parentNodeId: run.rootNodeId!,
-        origin: "app_owned",
+        origin: originOf(name),
         createdBy: "agent",
         driver,
         providerInstanceId,
@@ -3026,7 +3031,14 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     (provider_session_id, thread_id) VALUES (${sharedSessionId}, ${threadId})`;
   // A command drops the node and the provider thread of each task it drops. The provider thread
   // in the shared session stays: detaching that session probes it for background work.
-  const kept = ["active-run-delivered", "claimed", "no-delivery", "pending-delivery", "running"];
+  const kept = [
+    "active-run-delivered",
+    "active-run-native",
+    "claimed",
+    "no-delivery",
+    "pending-delivery",
+    "running",
+  ];
   const commandTrace = traceSqlStatements();
   const commandRecords = yield* store
     .getThreadRecords(threadId, ["nodes", "providerThreads"], {
@@ -3133,7 +3145,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     subagentNames(
       yield* store.getThreadRecords(threadId, ["subagents"], { omitSettledSubagents: true }),
     ),
-    ["active-run-delivered", "claimed", "no-delivery", "pending-delivery", "running"],
+    kept,
   );
   assert.deepEqual(
     subagentNames(yield* store.getThreadRecords(threadId, ["subagents"])),
@@ -3148,6 +3160,7 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
   });
   assert.deepEqual(subagentNames(forTask), [
     "active-run-delivered",
+    "active-run-native",
     "claimed",
     "delivered",
     "no-delivery",
@@ -5429,6 +5442,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const itemId = TurnItemId.make(`item:${key}`);
       const nodeId = NodeId.make(`node:${key}`);
       const providerTurnId = ProviderTurnId.make(`provider-turn:${key}`);
+      const storedItem = sql`
+        SELECT provider_turn_id, node_id, status FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${itemId}
+      `;
 
       const parsedPayloads = yield* Effect.acquireUseRelease(
         Effect.sync(() => vi.spyOn(JSON, "parse")),
@@ -5495,6 +5512,31 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               occurredAt: updatedAt,
               payload: { ...item.payload, providerTurnId, updatedAt },
             });
+            assert.deepStrictEqual(yield* storedItem, [
+              { provider_turn_id: providerTurnId, node_id: null, status: "running" },
+            ]);
+            // Settling keeps the item's IDs, except for a node that arrives late.
+            for (const [step, lateNodeId] of [
+              ["settled", null],
+              ["late-node", nodeId],
+            ] as const) {
+              yield* store.apply({
+                ...item,
+                id: EventId.make(`event:${key}:${step}`),
+                occurredAt: updatedAt,
+                payload: {
+                  ...item.payload,
+                  providerTurnId,
+                  nodeId: lateNodeId,
+                  status: "completed",
+                  completedAt: updatedAt,
+                  updatedAt,
+                },
+              });
+              assert.deepStrictEqual(yield* storedItem, [
+                { provider_turn_id: providerTurnId, node_id: lateNodeId, status: "completed" },
+              ]);
+            }
             return parse.mock.calls
               .filter(([json]) => typeof json === "string" && json.includes(text))
               .map(([json]) => (JSON.parse(json) as { readonly id: string }).id);
@@ -5518,10 +5560,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       assert.deepStrictEqual(
         yield* sql`
-          SELECT updated_at, provider_turn_id FROM orchestration_v2_projection_turn_items
+          SELECT updated_at FROM orchestration_v2_projection_turn_items
           WHERE turn_item_id = ${itemId}
         `,
-        [{ updated_at: DateTime.formatIso(updatedAt), provider_turn_id: providerTurnId }],
+        [{ updated_at: DateTime.formatIso(updatedAt) }],
       );
     }),
   );
@@ -18036,6 +18078,98 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const trimmedSteps = countSteps();
         // Deleting 100 runs (600 items) should barely change vmStep (only 1-2 fewer coarse bucket rows).
         assert.isAtMost(fullSteps, trimmedSteps * 1.25);
+      }),
+  );
+
+  it.effect("threadTouch writes only updated_at and thread readers overlay it", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:column-only-touch");
+      const createdAt = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+      const touchedAt = DateTime.makeUnsafe("2026-12-01T00:05:00.000Z");
+      yield* store.apply(
+        threadCreatedEvent("event:column-only-touch:create", makeThread(threadId, createdAt)),
+      );
+      const [before] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+      `;
+      yield* store.apply(
+        runEvent(
+          "event:column-only-touch:run",
+          "run.created",
+          makeRun(threadId, RunId.make("run:column-only-touch"), touchedAt),
+        ),
+      );
+      const [after] = yield* sql<{ readonly updated_at: string; readonly payload_json: string }>`
+        SELECT updated_at, payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+      `;
+      const touchedIso = DateTime.formatIso(touchedAt);
+      assert.strictEqual(after?.updated_at, touchedIso);
+      assert.strictEqual(after?.payload_json, before?.payload_json);
+      assert.strictEqual(
+        DateTime.formatIso((yield* store.getThread(threadId)).updatedAt),
+        touchedIso,
+      );
+      assert.strictEqual(
+        DateTime.formatIso(
+          (yield* store.getShellSnapshot({ threadIds: [threadId] })).threads[0]!.updatedAt,
+        ),
+        touchedIso,
+      );
+      assert.strictEqual(
+        DateTime.formatIso(
+          (yield* store.getPullRequestSnapshot({ threadId })).threads[0]!.updatedAt,
+        ),
+        touchedIso,
+      );
+    }),
+  );
+
+  it.effect(
+    "scoped FTS thread triggers skip updated_at touches while tracking archive and delete",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.make("thread:scoped-fts-triggers");
+        const createdAt = DateTime.makeUnsafe("2026-12-01T00:00:00.000Z");
+        yield* store.apply(
+          threadCreatedEvent("event:scoped-fts-triggers:create", makeThread(threadId, createdAt)),
+        );
+        yield* store.apply({
+          id: EventId.make("event:scoped-fts-triggers:message"),
+          type: "message.updated",
+          threadId,
+          occurredAt: createdAt,
+          payload: makeMessage(threadId, MessageId.make("message:scoped-fts-triggers"), createdAt, {
+            role: "user",
+            text: "needle 東京検索",
+          }),
+        });
+        const touchExplain = yield* sql<{ readonly opcode: string }>`
+        EXPLAIN UPDATE orchestration_v2_projection_threads
+        SET updated_at = '2026-12-01T00:05:00.000Z' WHERE thread_id = ${threadId}
+      `;
+        assert.strictEqual(touchExplain.filter((row) => row.opcode === "Program").length, 0);
+        const countFts = Effect.gen(function* () {
+          const [trigram] = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM orchestration_v2_message_search
+          WHERE rowid IN (SELECT rowid FROM orchestration_v2_projection_messages WHERE thread_id = ${threadId})
+        `;
+          const [cjk] = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM orchestration_v2_message_cjk_search
+          WHERE rowid IN (SELECT rowid FROM orchestration_v2_projection_messages WHERE thread_id = ${threadId})
+        `;
+          return [trigram?.count ?? 0, cjk?.count ?? 0] as const;
+        });
+        assert.deepStrictEqual(yield* countFts, [1, 1]);
+        yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = '2026-12-01T00:06:00.000Z' WHERE thread_id = ${threadId}`;
+        assert.deepStrictEqual(yield* countFts, [0, 0]);
+        yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = ${threadId}`;
+        assert.deepStrictEqual(yield* countFts, [1, 1]);
+        yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = '2026-12-01T00:07:00.000Z' WHERE thread_id = ${threadId}`;
+        assert.deepStrictEqual(yield* countFts, [0, 0]);
       }),
   );
 });
